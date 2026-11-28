@@ -106,9 +106,18 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      # cargo-nextest runs every test binary of a package concurrently (cargo
+      # test runs them one after another) and each test in its own process.
+      # Doc tests are not nextest's; each nextest run below is followed by
+      # `cargo test --doc` with the same arguments, so nothing stops running.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.146
       - name: Test
         working-directory: cli
-        run: cargo test --profile ci-test --locked
+        # The tunlion package is a binary only, so it has no doc tests.
+        run: cargo nextest run --cargo-profile ci-test --locked --no-fail-fast
       # `tunlion skill` embeds cli/skills/tunlion/SKILL.md with include_str!,
       # and `cargo publish` (publish-registries.yml, cli-v* tags) verifies by
       # building the packaged crate. A file the package leaves out is a failed
@@ -237,6 +246,14 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      # cargo-nextest runs every test binary of a package concurrently (cargo
+      # test runs them one after another) and each test in its own process.
+      # Doc tests are not nextest's; each nextest run below is followed by
+      # `cargo test --doc` with the same arguments, so nothing stops running.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.146
       - name: Test the local crates
         env:
           SHARD: ${{ matrix.shard }}
@@ -258,7 +275,8 @@ jobs:
             esac
             if [ -f "crates/$c/Cargo.toml" ]; then
               echo "::group::$c"
-              cargo test --profile ci-test --locked --manifest-path "crates/$c/Cargo.toml"
+              cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path "crates/$c/Cargo.toml"
+              cargo test --profile ci-test --locked --doc --manifest-path "crates/$c/Cargo.toml"
               echo "::endgroup::"
             fi
           done 2>&1 | tee /tmp/crate-tests.log
@@ -354,8 +372,19 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      # cargo-nextest runs every test binary of a package concurrently (cargo
+      # test runs them one after another) and each test in its own process.
+      # Doc tests are not nextest's; each nextest run below is followed by
+      # `cargo test --doc` with the same arguments, so nothing stops running.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.146
       - name: L3 overlay library (feature l3, no TUN)
-        run: cargo test --profile ci-test --locked -p tunlion-peerloop --features l3
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast -p tunlion-peerloop --features l3
+          cargo test --profile ci-test --locked --doc -p tunlion-peerloop --features l3
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -430,10 +459,18 @@ jobs:
           key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-target-ci-test-
+      # cargo-nextest runs every test binary of a package concurrently (cargo
+      # test runs them one after another) and each test in its own process.
+      # Doc tests are not nextest's; each nextest run below is followed by
+      # `cargo test --doc` with the same arguments, so nothing stops running.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.146
       - name: Test
         working-directory: cli
         shell: bash
-        run: cargo test --profile ci-test --locked
+        run: cargo nextest run --cargo-profile ci-test --locked --no-fail-fast
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -481,26 +518,49 @@ jobs:
           key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-target-ci-test-
+      # cargo-nextest runs every test binary of a package concurrently (cargo
+      # test runs them one after another) and each test in its own process.
+      # Doc tests are not nextest's; each nextest run below is followed by
+      # `cargo test --doc` with the same arguments, so nothing stops running.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.146
       # `filament-transfer::path_bounds` holds the sync receiver's symlink
       # confinement, including the Windows directory-symlink escape test.
       - name: Test the transfer crate (Windows path bounds)
         shell: bash
-        run: cargo test --profile ci-test --locked --manifest-path crates/filament-transfer/Cargo.toml
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-transfer/Cargo.toml
+          cargo test --profile ci-test --locked --doc --manifest-path crates/filament-transfer/Cargo.toml
       - name: Test sync receive (Windows confinement, staging and finalization)
         shell: bash
-        run: cargo test --profile ci-test --locked --manifest-path crates/filament-peerloop/Cargo.toml 'sync::'
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'sync::'
+          cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'sync::'
       - name: Test Windows pinned-handle path primitives
         shell: bash
-        run: cargo test --profile ci-test --locked --manifest-path crates/filament-peerloop/Cargo.toml 'mount_proto::'
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'mount_proto::'
+          cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'mount_proto::'
       - name: Test exec child environment (Windows baseline + Node)
         shell: bash
-        run: cargo test --profile ci-test --locked --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
+          cargo test --profile ci-test --locked --doc --manifest-path crates/filament-peerloop/Cargo.toml 'shell::exec_server::tests::'
       # Windows trusts SSL_CERT_FILE / SSL_CERT_DIR by ADDING them to the OS
       # store (Linux replaces the default locations), so the private-CA
       # signaling test has a Windows-only arm that runs nowhere else.
       - name: Test TLS trust (OS store plus SSL_CERT_FILE / SSL_CERT_DIR)
         shell: bash
-        run: cargo test --profile ci-test --locked --manifest-path crates/filament-signal/Cargo.toml 'tls::'
+        run: |
+          set -euo pipefail
+          cargo nextest run --cargo-profile ci-test --locked --no-fail-fast --manifest-path crates/filament-signal/Cargo.toml 'tls::'
+          cargo test --profile ci-test --locked --doc --manifest-path crates/filament-signal/Cargo.toml 'tls::'
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats

@@ -54,6 +54,11 @@ COUNTS_FILE = "scripts/crate_test_counts.json"
 # so verifying against a download needs `sed 's/##\[group\]/::group::/'` first
 # (the CI job does not, and that is the case that matters).
 RESULT_RE = re.compile(r"test result:\s*(\w+)\.\s*(\d+)\s+passed")
+# cargo-nextest runs every binary of a crate in one invocation and prints one
+# summary for all of them: `Summary [   8.241s] 966 tests run: 966 passed, ...`.
+# The doc tests still come from `cargo test --doc` as a `test result:` line, so
+# a crate's total is the nextest summary plus its doc-test line.
+NEXTEST_RE = re.compile(r"Summary\s*\[[^\]]*\]\s*\d+\s+tests?\s+run:\s*(\d+)\s+passed")
 GROUP_RE = re.compile(r"::group::\s*([A-Za-z0-9_.-]+)")
 
 
@@ -149,6 +154,10 @@ def counts_from_log(text: str, known: set[str] | None = None) -> dict[str, int]:
         r = RESULT_RE.search(line)
         if r and current:
             counts[current] = counts.get(current, 0) + int(r.group(2))
+            continue
+        n = NEXTEST_RE.search(line)
+        if n and current:
+            counts[current] = counts.get(current, 0) + int(n.group(1))
     return counts
 
 
