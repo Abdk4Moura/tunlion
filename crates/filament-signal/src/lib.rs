@@ -704,8 +704,13 @@ async fn connect_inner(base_url: &str, tx: mpsc::UnboundedSender<Incoming>) -> R
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(
         tls_config().context("loading the TLS trust store")?,
     ));
+    // `true` disables Nagle. Every event here is a small, latency-bound write;
+    // with Nagle on, a write waits for the previous segment's ack, so on a
+    // high-RTT link the daemon's signaling left at one segment per round trip
+    // (2026-11-28 trace, 800 ms RTT) and each event, an offer included, could
+    // go out a round trip late.
     let (stream, _resp) =
-        tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(connector))
+        tokio_tungstenite::connect_async_tls_with_config(&url, None, true, Some(connector))
             .await
             .with_context(|| format!("websocket connect to {url}"))?;
     let unacked_bound = tcp_of(&stream).and_then(bound_unacked);
