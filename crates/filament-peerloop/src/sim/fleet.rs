@@ -71,6 +71,11 @@ impl SimFleetMember {
         self.cert.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Sign `msg` with this device's key (a possession proof).
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        self.overlay.sign(msg)
+    }
+
     pub fn renewal_due(&self) -> bool {
         self.renewal_due.load(Ordering::Relaxed)
     }

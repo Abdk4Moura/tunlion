@@ -131,6 +131,13 @@ pub enum Fault {
     ClearSlowDisk {
         node: String,
     },
+    /// While active, the signaling server's `peer-left` notices to `node`
+    /// are lost (delivery of peer-left is best effort: a client can miss
+    /// it), so `node` learns that a peer went only from the link itself.
+    LosePeerLeft {
+        node: String,
+        active: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,6 +208,8 @@ struct NetInner {
     sig_clients: BTreeMap<u64, SigClientState>,
     sid_to_node: BTreeMap<String, String>,
     blackholed: BTreeSet<String>,
+    /// Nodes whose `peer-left` notices are lost (`Fault::LosePeerLeft`).
+    peer_left_lost: BTreeSet<String>,
     impair: BTreeMap<String, ImpairConfig>,
     partitions: BTreeMap<(String, String), Proto>,
     hangs: BTreeMap<(String, HangSite), u64>,
@@ -407,6 +416,7 @@ impl SimNetwork {
                 sig_clients: BTreeMap::new(),
                 sid_to_node: BTreeMap::new(),
                 blackholed: BTreeSet::new(),
+                peer_left_lost: BTreeSet::new(),
                 impair: BTreeMap::new(),
                 partitions: BTreeMap::new(),
                 hangs: BTreeMap::new(),
@@ -565,6 +575,14 @@ impl SimNetwork {
                 g.record(format!("fault:clear_slow_disk:{node}"));
                 g.disks.entry(node).or_default().set_write_ms(0);
             }
+            Fault::LosePeerLeft { node, active } => {
+                g.record(format!("fault:lose_peer_left:{node}:{active}"));
+                if active {
+                    g.peer_left_lost.insert(node);
+                } else {
+                    g.peer_left_lost.remove(&node);
+                }
+            }
         }
     }
 
@@ -588,10 +606,18 @@ impl SimNetwork {
                 }
             }
             let mut raw = Vec::new();
+            let mut lost = Vec::new();
             for sid in &dead_sids {
                 for (_, other) in g.sig_clients.iter() {
+                    if g.peer_left_lost.contains(&other.node) {
+                        lost.push(format!("sig:peer_left_lost:{}:{sid}", other.node));
+                        continue;
+                    }
                     raw.push((other.tx.clone(), "peer-left", json!({ "id": sid })));
                 }
+            }
+            for l in lost {
+                g.record(l);
             }
             g.direct_waiters.retain(|w| w.node != node);
             if let Some(closers) = g.active_closers.remove(node) {
@@ -981,8 +1007,16 @@ impl SignalingBackend for SimSigBackend {
                     g.record(format!("sig:disconnect:{}:{}", self.node, removed.sid));
                     g.emit_proto_event(&self.node, ProtoEvent::SigDisconnected);
                     let mut items = Vec::new();
+                    let mut lost = Vec::new();
                     for (_, other) in g.sig_clients.iter() {
+                        if g.peer_left_lost.contains(&other.node) {
+                            lost.push(format!("sig:peer_left_lost:{}:{}", other.node, removed.sid));
+                            continue;
+                        }
                         items.push((other.tx.clone(), "peer-left", json!({ "id": removed.sid })));
+                    }
+                    for l in lost {
+                        g.record(l);
                     }
                     g.plan_sig_deliveries(items)
                 } else {

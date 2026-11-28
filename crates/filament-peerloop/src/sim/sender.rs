@@ -27,18 +27,29 @@ use crate::l2::warm_send::{encode_data, WS_CONTROL, WS_DATA, WS_INBOUND};
 use crate::sim::net::SimNetwork;
 
 /// One send in a sim world.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SimSend {
     pub at_ms: u64,
     pub from: String,
     pub to: String,
     pub bytes: u64,
+    /// End the first warm send after this many bytes, as a `tunlion send`
+    /// whose warm session ends with the transfer unfinished: the sending
+    /// daemon tells the receiver to park the stream (`file-park`). After
+    /// `RESUME_PAUSE` the same transfer is sent again and resumes from the
+    /// receiver's partial.
+    pub abandon_at: Option<u64>,
+    /// Write every byte but never `file-end`, then wait for an answer that
+    /// does not come (a sender whose link goes before its last frame).
+    pub skip_end: bool,
 }
 
 /// How long the sender waits for each answer (accept, delivery-ack).
 const ANSWER_BOUND: Duration = Duration::from_secs(60);
 /// The data frame size the client writes to the socket.
 const CHUNK: usize = 64 * 1024;
+/// How long an abandoned send waits before it sends the transfer again.
+const RESUME_PAUSE: Duration = Duration::from_secs(3);
 
 fn payload(bytes: u64) -> Vec<u8> {
     (0..bytes).map(|i| (i.wrapping_mul(31) % 251) as u8).collect()
@@ -70,7 +81,35 @@ async fn run(
     tag: &str,
 ) -> Result<(), String> {
     let data = payload(s.bytes);
-    let full: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(stop) = s.abandon_at {
+        // The first session ends part way: dropping the socket ends the warm
+        // send, and the sending daemon parks what it left unsettled.
+        let stop = (stop as usize).min(data.len());
+        if session(net, ctl, s, n, tag, &data, Some(stop)).await? {
+            return Ok(());
+        }
+        net.record_trace(format!("send:abandoned:{tag}:{stop}"));
+        tokio::time::sleep(RESUME_PAUSE).await;
+    }
+    if session(net, ctl, s, n, tag, &data, None).await? {
+        return Ok(());
+    }
+    Err("abandoned".into())
+}
+
+/// One warm send of the transfer: offer, data from the accepted offset and
+/// `file-end`, then the delivery-ack. With `stop`, the data ends at `stop`
+/// and the session is dropped without `file-end`. True when acked.
+async fn session(
+    net: &Arc<SimNetwork>,
+    ctl: &Arc<Mutex<Option<mpsc::UnboundedSender<Req>>>>,
+    s: &SimSend,
+    n: usize,
+    tag: &str,
+    data: &[u8],
+    stop: Option<usize>,
+) -> Result<bool, String> {
+    let full: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
     let id = format!("sim-send-{n}");
     let name = format!("sim-send-{n}.bin");
     let tx = ctl
@@ -106,25 +145,33 @@ async fn run(
         match v["type"].as_str() {
             Some("file-accept") => break v["offset"].as_u64().unwrap_or(0),
             Some("file-decline") => return Err("declined".into()),
-            Some("delivery-ack") => return Ok(()),
+            Some("delivery-ack") => return Ok(true),
             _ => continue,
         }
     };
     net.record_trace(format!("send:accepted:{tag}:{offset}"));
+    let last = stop.unwrap_or(data.len());
     let mut at = offset as usize;
-    while at < data.len() {
-        let end = (at + CHUNK).min(data.len());
+    while at < last {
+        let end = (at + CHUNK).min(last);
         write_frame(r.get_mut(), WS_DATA, &encode_data(sid, at as u64, &data[at..end]))
             .await
             .map_err(|_| "write-data")?;
         at = end;
     }
-    let end = json!({ "type": "file-end", "id": id, "sid": sid });
-    write_frame(r.get_mut(), WS_CONTROL, &control(end)).await.map_err(|_| "write-end")?;
+    if stop.is_some() {
+        // Let the daemon carry what was written before the session ends.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return Ok(false);
+    }
+    if !s.skip_end {
+        let end = json!({ "type": "file-end", "id": id, "sid": sid });
+        write_frame(r.get_mut(), WS_CONTROL, &control(end)).await.map_err(|_| "write-end")?;
+    }
     loop {
         let v = inbound(&mut r).await?;
         match v["type"].as_str() {
-            Some("delivery-ack") => return Ok(()),
+            Some("delivery-ack") => return Ok(true),
             Some("file-decline") => return Err("refused-after-end".into()),
             _ => continue,
         }

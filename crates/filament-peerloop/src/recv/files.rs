@@ -270,6 +270,21 @@ pub async fn flush_inflight(by_sid: &mut HashMap<(String, u32), IncomingFile>) {
     }
 }
 
+/// Flush every by_sid entry to disk (`HostServices::sync_received_file`) and
+/// release it: the streams are parked, their partials kept for a resume.
+pub async fn flush_inflight_via(
+    host: &std::sync::Arc<dyn HostServices>,
+    by_sid: &mut HashMap<(String, u32), IncomingFile>,
+) {
+    for (_, inc) in by_sid.drain() {
+        let (f, h) = (inc.file.clone(), host.clone());
+        let _ = crate::sim_rt::run_blocking(move || {
+            let _ = h.sync_received_file(&f);
+        })
+        .await;
+    }
+}
+
 /// Finalize streams whose bytes are complete but whose sender left before
 /// file-end. `received == size` is exactly the bar the file-end handler uses.
 ///

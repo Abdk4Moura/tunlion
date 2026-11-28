@@ -6007,7 +6007,7 @@ async fn recv_run(
                 if now_active.unwrap_or(false) && had_partials {
                     // Stale per-link sid routing dies with the old link; the
                     // .part files live on and the sender's resume re-offers.
-                    crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                    crate::recv::files::flush_inflight_via(&host, &mut st.by_sid).await;
                 }
             }
             Ev::Signal(v) => {
@@ -10873,9 +10873,9 @@ async fn recv_run(
                         .collect();
                     for key in keys {
                         if let Some(inc) = st.by_sid.remove(&key) {
-                            let f = inc.file.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = f.sync_all();
+                            let (f, h) = (inc.file.clone(), host.clone());
+                            let _ = crate::sim_rt::run_blocking(move || {
+                                let _ = h.sync_received_file(&f);
                             })
                             .await;
                             log.debug(&format!(
@@ -11481,9 +11481,9 @@ async fn recv_run(
                     .collect();
                 for key in stale {
                     if let Some(inc) = st.by_sid.remove(&key) {
-                        let f = inc.file.clone();
+                        let (f, h) = (inc.file.clone(), host.clone());
                         let _ = crate::sim_rt::run_blocking(move || {
-                            let _ = f.sync_all();
+                            let _ = h.sync_received_file(&f);
                         })
                         .await;
                         log.debug(&format!(
@@ -11663,7 +11663,7 @@ async fn recv_run(
                             Tone::Dim,
                             &format!("  sender disconnected mid-transfer, waiting up to {secs}s"),
                         ));
-                        crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                        crate::recv::files::flush_inflight_via(&host, &mut st.by_sid).await;
                     } else if st.completed > 0 && !keep_open {
                         log.say(&format!(
                             "done ({} file{}).",
@@ -11724,7 +11724,7 @@ async fn recv_run(
                             conn.rejoin.rejoin_window.as_secs()
                         ),
                     ));
-                    crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                    crate::recv::files::flush_inflight_via(&host, &mut st.by_sid).await;
                 }
             }
             _ => {}
