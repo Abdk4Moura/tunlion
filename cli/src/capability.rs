@@ -1420,7 +1420,6 @@ pub(crate) mod tests {
     /// trust. This is why certificate revocation is a separate operation and
     /// why the CLI warns after a capability-only revoke.
     #[test]
-    #[test]
     fn revocation_is_only_consultable_once_identity_resolved() {
         // Characterization, written to give the #161 question (WORK-STATE 1v/1w)
         // an evidence base instead of an argument. It asserts what the gate DOES
