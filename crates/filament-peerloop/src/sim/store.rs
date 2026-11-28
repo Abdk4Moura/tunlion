@@ -159,6 +159,19 @@ impl SimStore {
     }
 }
 
+/// The announce sequence record of a node's store, as a
+/// `filament_overlay::SeqStore` the production `AnnounceSeq` can own.
+pub struct SimSeqStore(pub Arc<SimStore>);
+
+impl filament_overlay::SeqStore for SimSeqStore {
+    fn load(&self) -> Option<u64> {
+        filament_overlay::SeqStore::load(&*self.0)
+    }
+    fn store(&self, value: u64) {
+        filament_overlay::SeqStore::store(&*self.0, value)
+    }
+}
+
 /// The announce sequence record on this node's disk. A store is one write of
 /// the sequence file, as `filament_overlay::FileSeqStore` does in production.
 impl filament_overlay::SeqStore for SimStore {

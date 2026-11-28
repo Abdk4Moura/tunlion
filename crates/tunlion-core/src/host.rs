@@ -576,6 +576,8 @@ impl CoreIdentity {
             display_name.clone(),
             Vec::new(),
         );
+        #[cfg(feature = "fleet")]
+        fleet.reserve_announce_seq();
         Self {
             store,
             overlay,

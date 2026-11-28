@@ -251,11 +251,14 @@ impl HostServices for CliHost {
         // Host facts travel in, rather than the library reading CLI settings:
         // the prefixes to advertise, the signaling addresses to carve out of an
         // exit route, the terminal sink, and the PERSISTED announce sequence.
+        // The sequence is opened here, before the receive loop starts, so an
+        // announce signed in the loop takes its number from memory.
+        let seq = crate::overlay::announce_seq();
         let opts = filament_peerloop::l3::L3Options {
             advertised_prefixes: crate::l3::advertised_prefixes(),
             signaling_addrs: crate::exit_route::signaling_addrs(),
             log: Arc::new(CliLog),
-            next_seq: Arc::new(crate::overlay::next_announce_seq),
+            next_seq: Arc::new(move || seq.next()),
         };
         let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
             .map_err(|e| e.to_string())?;

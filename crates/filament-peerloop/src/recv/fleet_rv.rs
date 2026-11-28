@@ -104,10 +104,20 @@ impl FleetService {
         })
     }
 
+    /// Open the announce sequence for this service's file now (one load and
+    /// one store), so the first hello does not. A daemon calls this before
+    /// its event loop starts; `make_hello` runs in that loop.
+    pub fn reserve_announce_seq(&self) {
+        let _ = filament_overlay::announce_seq_for_path(&self.announce_seq_path);
+    }
+
     /// Build our `fleet-hello` for a link whose channel binding is `cb`.
+    /// The sequence comes from the process-wide reservation for the file
+    /// (`filament_overlay::AnnounceSeq`), shared with the overlay's own
+    /// announces, so taking it does not touch the disk.
     pub fn make_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
         let id = self.overlay.identity()?;
-        let seq = filament_overlay::next_announce_seq_at(&self.announce_seq_path);
+        let seq = filament_overlay::announce_seq_for_path(&self.announce_seq_path).next();
         let announce = if self.routes.is_empty() {
             id.announce(seq, cb)
         } else {
