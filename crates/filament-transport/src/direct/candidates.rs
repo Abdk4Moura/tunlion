@@ -241,9 +241,9 @@ pub fn local_ip_snapshot() -> Vec<String> {
 const PUBIP_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) struct PubIpEntry {
-    server: String,
-    ip: IpAddr,
-    at: crate::clock::Instant,
+    pub(super) server: String,
+    pub(super) ip: IpAddr,
+    pub(super) at: crate::clock::Instant,
 }
 
 
