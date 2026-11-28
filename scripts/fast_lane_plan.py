@@ -27,8 +27,11 @@ scripts/ci_changes.py, whose browser-only rule it reuses:
   GITHUB_WORKSPACE, env::current_dir, .ancestors(), a non-literal include!).
   Today that is the CLI, whose tests scan other crates' sources.
 
-This follows scripts/ci_impact.py (Project 1), which decides test.yml shards
-from the same two kinds of evidence; that file's docstring has the long form.
+When the commit under test carries scripts/ci_impact.py (Project 1, #817),
+that file decides the two rules above, per crate: a crate is tested when
+`ci_impact.shard_needed([its dir], changed)` says so, which covers its path
+dependencies, every `../` input it names, and its reviewed list of open
+constructs. The scan in this file is the fallback for commits that predate it.
 
 A wrong "skip" here would turn the fast lane green on a broken crate, so every
 doubt runs more. The final-boss lane never reads this plan.
@@ -196,6 +199,53 @@ def impact(graph: dict[str, dict] | None, paths: list[str], reach: dict | None =
     }
 
 
+def load_ci_impact(src: Path):
+    """scripts/ci_impact.py from the checkout under test (its ROOT is then that
+    checkout), or None when the commit predates it."""
+    f = src / "scripts" / "ci_impact.py"
+    if not f.is_file():
+        return None
+    import functools
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ci_impact_under_test", f)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # shard_needed walks each crate's closure; cache the per-crate reads so
+    # asking once per member stays linear.
+    mod.crate_inputs = functools.lru_cache(maxsize=None)(mod.crate_inputs)
+    mod._path_deps = functools.lru_cache(maxsize=None)(mod._path_deps)
+    return mod
+
+
+def impact_ci(mod, graph: dict[str, dict], paths: list[str]) -> dict:
+    """Per-crate impact decided by ci_impact.shard_needed (fails open)."""
+    paths = [p.strip().removeprefix("./") for p in paths if p.strip()]
+    if not paths:
+        return {"scope": "all", "why": "no changed paths could be listed; testing every crate"}
+    rust = [p for p in paths if not is_browser_only(p)]
+    outside = [p for p in rust if not mod._confined(p)]
+    if outside:
+        shown = ", ".join(outside[:3]) + (" ..." if len(outside) > 3 else "")
+        return {"scope": "all", "why": f"{len(outside)} changed path(s) outside every crate: {shown}; testing every crate"}
+    hit, open_ = [], []
+    for n, info in graph.items():
+        # Browser-only paths go in too: a crate can name one (the CLI names
+        # README.md), and then it is an input of that crate.
+        needed, why = mod.shard_needed([info["dir"].rstrip("/")], paths)
+        if needed:
+            hit.append(n)
+            if " is open " in why:
+                open_.append(n)
+    if not hit:
+        if rust:
+            return {"scope": "all", "why": "ci_impact selected no crate for a Rust change; testing every crate"}
+        return {"scope": "none", "why": f"all {len(paths)} changed paths are browser-only or docs"}
+    why = f"ci_impact: {len(hit)} of {len(graph)} crates"
+    if open_:
+        why += f" (open: {', '.join(sorted(open_))})"
+    return {"scope": "crates", "why": why, "packages": sorted(hit)}
+
+
 def commands(plan: dict, graph: dict[str, dict] | None) -> list[dict]:
     """The test sets for a plan, in the order they should start.
 
@@ -257,8 +307,12 @@ def main() -> int:
         plan = {"scope": "all", "why": "full run requested"}
     else:
         try:
-            reach = scan(graph, Path(a.src)) if (a.src and graph is not None) else None
-            plan = impact(graph, paths, reach)
+            mod = load_ci_impact(Path(a.src)) if (a.src and graph is not None) else None
+            if mod is not None:
+                plan = impact_ci(mod, graph, paths)
+            else:
+                reach = scan(graph, Path(a.src)) if (a.src and graph is not None) else None
+                plan = impact(graph, paths, reach)
         except Exception as e:  # fail open: an error must never skip tests
             plan = {"scope": "all", "why": f"could not classify the change ({e!r}); testing every crate"}
     if graph is None:
