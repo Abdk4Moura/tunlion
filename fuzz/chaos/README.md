@@ -163,8 +163,9 @@ machine's: every device (and every world) shares it, `target` only says where
 the load is written. It is skipped when the work dir is on tmpfs, where an
 fsync costs nothing. It is what #768 (fsync'd state writes on the event loop,
 O11) needed: that only reproduced with the worker's disk loaded by hand. Under
-it main still trips O11 in receive-completion handlers (MaybeComplete,
-Control:file-end), so no disk schedule is in `corpus/` until that is fixed.
+it main tripped O11 in the receive-completion handlers (MaybeComplete,
+Control:file-end) until #802 moved that work off the loop;
+`corpus/loop-pcstate-after-thaw-disk.json` is that case.
 
     {"at": 0.5, "dur": 150.0, "fault": "disk.slow", "target": "alpha"}
 
