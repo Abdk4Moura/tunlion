@@ -28,6 +28,19 @@ const CONFIRM_TTL: Duration = Duration::from_secs(30);
 /// healthy session re-asserts (CONFIRM_TTL) adds no load over the normal
 /// state. A changed desire, `touch()` or a fresh sid still syncs at once.
 const TRUNCATED_RESYNC_INTERVAL: Duration = CONFIRM_TTL;
+/// How long a `sync` that went on the wire waits for its `synced` before the
+/// SAME desire is sent again on the same socket. The socket is TCP: a written
+/// sync reaches the server unless the socket dies, and a dead socket re-dials,
+/// gets a `welcome` and [`Session::invalidate`] re-asserts at once. A repeat on
+/// the same socket can only queue behind the first. On a lossy link it did
+/// worse: the answer to one sync (the digest, plus a `known-peer` per channel
+/// peer) waited behind a retransmission in RTO backoff, every repeat 5 s later
+/// queued another such answer behind it, and a presence push or a peer's
+/// transport-offer sat behind all of them (2026-11-28: 7 KB queued, 12 s with
+/// nothing delivered). Retrying no faster than a healthy session re-asserts
+/// adds no load over the normal state. A changed desire, `touch()`, a fresh sid
+/// or a sync that never reached the wire still syncs on the normal cadence.
+const ANSWER_WAIT: Duration = CONFIRM_TTL;
 
 /// The signaling server accepts at most this many channels in one `subscribe`
 /// or `sync` and silently drops the rest (`MAX_CHANNELS` in
@@ -81,6 +94,10 @@ pub struct Session {
     /// digest of the last server-confirmed state + when
     confirmed: Option<(String, Instant)>,
     last_attempt: Option<Instant>,
+    /// The desire digest the last cadence `sync` put on the wire, until the
+    /// server answers it (see [`ANSWER_WAIT`]). None when that sync never left
+    /// (a failed write or the gate L shim), or once it was answered.
+    on_wire: Option<String>,
     /// The channels the last cadence `sync` put on the wire, in wire order:
     /// what the ack's accepted count is checked against.
     last_sent: Option<Vec<String>>,
@@ -190,6 +207,7 @@ impl Session {
             channels: Vec::new(),
             confirmed: None,
             last_attempt: None,
+            on_wire: None,
             last_sent: None,
             truncated: None,
             channel_warning: None,
@@ -262,6 +280,7 @@ impl Session {
         if v["ok"].as_bool() != Some(true) {
             return None; // error digests carry no roster (server contract)
         }
+        self.on_wire = None; // answered
         let roster = SyncedRoster {
             peers: v["peers"].as_array().cloned().unwrap_or_default(),
             channel_peers: v["channel_peers"].as_array().cloned().unwrap_or_default(),
@@ -349,6 +368,7 @@ impl Session {
     /// tick syncs immediately.
     pub fn touch(&mut self) {
         self.last_attempt = None;
+        self.on_wire = None;
     }
 
     /// A fresh sid (welcome after reconnect) voids everything the server held
@@ -359,6 +379,7 @@ impl Session {
     pub fn invalidate(&mut self) {
         self.confirmed = None;
         self.last_attempt = None;
+        self.on_wire = None;
     }
 
     /// xorshift64*, deterministic, no rand crate; gate L replays by seed.
@@ -376,10 +397,15 @@ impl Session {
     /// for that reason). Under gate L the shim drops a deterministic fraction;
     /// the tick loop is what must repair the damage.
     pub async fn emit(&mut self, sio: &Client, event: &str, payload: Value) {
+        let _ = self.emit_reporting(sio, event, payload).await;
+    }
+
+    /// [`Session::emit`], saying whether the event was written to the socket.
+    async fn emit_reporting(&mut self, sio: &Client, event: &str, payload: Value) -> bool {
         if self.loss > 0.0 && self.roll() < self.loss {
-            return; // gate L: this emit "died in a half-open socket"
+            return false; // gate L: this emit "died in a half-open socket"
         }
-        let _ = sio.emit(event, payload).await;
+        sio.emit(event, payload).await.is_ok()
     }
 
     /// A code typed into a listening session is being claimed: stop asserting
@@ -415,6 +441,13 @@ impl Session {
     fn sync_due(&self, now: Instant) -> bool {
         if self.room.is_none() {
             return false;
+        }
+        if let (Some(sent), Some(at)) = (&self.on_wire, &self.last_attempt) {
+            // This exact desire is on the wire and unanswered: it is queued
+            // in front of anything a repeat would add (ANSWER_WAIT).
+            if *sent == self.desired_digest() && now.duration_since(*at) < ANSWER_WAIT {
+                return false;
+            }
         }
         match (&self.confirmed, &self.last_attempt) {
             // never confirmed: retry on the attempt cadence
@@ -452,7 +485,8 @@ impl Session {
         }
         self.last_attempt = Some(now);
         self.last_sent = Some(self.channels.clone());
-        self.emit(sio, "sync", self.sync_payload()).await;
+        let written = self.emit_reporting(sio, "sync", self.sync_payload()).await;
+        self.on_wire = written.then(|| self.desired_digest());
     }
 }
 
@@ -606,6 +640,57 @@ mod tests {
 
     fn ack(accepted: usize) -> Value {
         json!({ "v": 1, "ok": true, "channels": accepted, "peers": [], "channel_peers": [] })
+    }
+
+    /// A sync that went on the wire is not repeated on the same socket while
+    /// its answer is outstanding: on a lossy link every repeat queued another
+    /// digest and `known-peer` burst behind the first, in front of the pushes
+    /// that matter. A changed desire, `touch()`, a fresh sid and a sync that
+    /// never reached the wire still go on the normal cadence; an answer ends
+    /// the wait.
+    #[test]
+    fn an_unanswered_sync_on_the_wire_is_not_repeated() {
+        let mut s = Session::new("n", "u");
+        s.room = Some("r".into());
+        s.channels = vec![chan(1)];
+        let t0 = Instant::now();
+        // As `tick` records a sync it wrote.
+        s.last_attempt = Some(t0);
+        s.last_sent = Some(s.channels.clone());
+        s.on_wire = Some(s.desired_digest());
+        assert!(!s.sync_due(t0 + SYNC_MIN_INTERVAL), "no repeat while the answer is outstanding");
+        assert!(!s.sync_due(t0 + ANSWER_WAIT - Duration::from_millis(1)));
+        assert!(s.sync_due(t0 + ANSWER_WAIT), "an answer that never comes is retried");
+
+        // A stale confirmation re-asserted: the same wait applies.
+        s.confirmed = Some((s.desired_digest(), t0 - CONFIRM_TTL * 2));
+        assert!(!s.sync_due(t0 + SYNC_MIN_INTERVAL));
+
+        // A changed desire is sent on the normal cadence.
+        s.channels.push(chan(2));
+        assert!(s.sync_due(t0 + SYNC_MIN_INTERVAL));
+        s.channels.pop();
+
+        // A sync that never reached the wire (gate L shim, failed write).
+        s.on_wire = None;
+        assert!(s.sync_due(t0 + SYNC_MIN_INTERVAL));
+
+        // touch() and a fresh sid sync at once.
+        s.on_wire = Some(s.desired_digest());
+        s.touch();
+        assert!(s.sync_due(t0));
+        s.last_attempt = Some(t0);
+        s.on_wire = Some(s.desired_digest());
+        s.invalidate();
+        assert!(s.sync_due(t0));
+
+        // The answer ends the wait and confirms.
+        s.last_attempt = Some(t0);
+        s.on_wire = Some(s.desired_digest());
+        let _ = s.on_synced(&ack(1));
+        assert!(s.on_wire.is_none());
+        assert!(s.confirmed.is_some());
+        assert!(!s.sync_due(t0 + SYNC_MIN_INTERVAL), "confirmed and fresh: nothing due");
     }
 
     /// The server's cap cut the list: the ack says it accepted fewer channels
