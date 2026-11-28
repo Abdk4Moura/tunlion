@@ -503,3 +503,75 @@ mod context_cache_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_port_parses_scheme_defaults_and_explicit() {
+        assert_eq!(
+            host_port_from_url("https://api.tunlion.autumated.com"),
+            Some(("api.tunlion.autumated.com".to_string(), 443))
+        );
+        assert_eq!(
+            host_port_from_url("http://example.com/api/config?x=1"),
+            Some(("example.com".to_string(), 80))
+        );
+        assert_eq!(
+            host_port_from_url("https://example.com:8443/api/config"),
+            Some(("example.com".to_string(), 8443))
+        );
+        assert_eq!(
+            host_port_from_url("wss://relay.example.com"),
+            Some(("relay.example.com".to_string(), 443))
+        );
+        // userinfo is dropped; path/query ignored.
+        assert_eq!(
+            host_port_from_url("https://user:pass@host.example/path"),
+            Some(("host.example".to_string(), 443))
+        );
+        // IPv6 literal with and without explicit port.
+        assert_eq!(
+            host_port_from_url("https://[2606:4700::1]:443/api"),
+            Some(("2606:4700::1".to_string(), 443))
+        );
+        assert_eq!(
+            host_port_from_url("http://[::1]"),
+            Some(("::1".to_string(), 80))
+        );
+        // Unknown scheme: no default port, decline.
+        assert_eq!(host_port_from_url("ftp://example.com"), None);
+        assert_eq!(host_port_from_url("not a url"), None);
+    }
+
+    #[test]
+    fn cached_addrs_select_host_and_apply_port() {
+        let doc = json!({
+            "api.tunlion.autumated.com": ["104.21.73.85", "172.67.142.8"],
+            "other.example": ["10.0.0.1"]
+        });
+        let mut got = cached_addrs_from_doc(&doc, "api.tunlion.autumated.com", 443);
+        got.sort();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&"104.21.73.85:443".parse::<SocketAddr>().unwrap()));
+        assert!(got.contains(&"172.67.142.8:443".parse::<SocketAddr>().unwrap()));
+        // Other host, different port applied.
+        let other = cached_addrs_from_doc(&doc, "other.example", 8443);
+        assert_eq!(other, vec!["10.0.0.1:8443".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn cached_addrs_robust_to_missing_or_malformed() {
+        // Host absent.
+        assert!(cached_addrs_from_doc(&json!({}), "nope.example", 443).is_empty());
+        // Entry not an array.
+        assert!(cached_addrs_from_doc(&json!({"h": "oops"}), "h", 443).is_empty());
+        // Array with junk: only valid IPs survive, no panic.
+        let doc = json!({"h": ["not-an-ip", "192.0.2.7", 42, null]});
+        assert_eq!(
+            cached_addrs_from_doc(&doc, "h", 443),
+            vec!["192.0.2.7:443".parse::<SocketAddr>().unwrap()]
+        );
+    }
+}

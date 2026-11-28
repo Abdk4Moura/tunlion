@@ -39,7 +39,7 @@ fn map_incoming(msg: filament_signal::Incoming) -> Option<Ev> {
 /// connection reaches the driver" a property rather than a hope. It checks
 /// `stop` BEFORE forwarding, so a packet already queued when the connection was
 /// torn down is dropped instead of delivered after shutdown.
-pub(super) fn spawn_signal_forwarder(
+fn spawn_signal_forwarder(
     mut raw_rx: mpsc::UnboundedReceiver<filament_signal::Incoming>,
     tx: mpsc::UnboundedSender<Ev>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -308,10 +308,237 @@ pub async fn subscribe_with_ack(sio: &Client, channels: Vec<String>, tx: mpsc::U
 /// like an async `known-peer` push, so the caller can replay them through the
 /// same `Ev::KnownPeer` path. Factored out so the (otherwise socket-bound)
 /// forwarding is unit-testable. Robust to a missing/empty/non-array `peers`.
-pub(super) fn roster_from_ack(vals: &[Value]) -> Vec<Value> {
+fn roster_from_ack(vals: &[Value]) -> Vec<Value> {
     vals.iter()
         .filter_map(|v| v["peers"].as_array())
         .flatten()
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -------------------------------------------------- signaling ownership --
+
+    /// Build a `Signaling` around a loopback client and a forwarder fed by a
+    /// channel the test controls, so its ownership semantics can be exercised
+    /// without a signaling server. The far socket keeps emits from failing.
+    async fn owned_test_signaling() -> (
+        Signaling,
+        mpsc::UnboundedSender<filament_signal::Incoming>,
+        mpsc::UnboundedReceiver<Ev>,
+        tokio::net::TcpStream,
+    ) {
+        let (sio, far) = filament_signal::Client::loopback().await.unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<filament_signal::Incoming>();
+        let (tx, rx) = mpsc::unbounded_channel::<Ev>();
+        let forwarder = spawn_signal_forwarder(raw_rx, tx, stop.clone());
+        let sig = Signaling {
+            client: sio,
+            stop,
+            task: std::sync::Mutex::new(Some(forwarder)),
+            shutdown_gate: Mutex::new(()),
+            owns_task: std::sync::atomic::AtomicBool::new(true),
+        };
+        (sig, raw_tx, rx, far)
+    }
+
+    /// The forwarder maps every modeled packet and drops unmodeled ones, and a
+    /// `Down` still carries the connection id it belongs to.
+    #[tokio::test]
+    async fn signal_forwarder_maps_modeled_events_and_drops_unknown_ones() {
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<filament_signal::Incoming>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = spawn_signal_forwarder(raw_rx, tx, stop.clone());
+
+        raw_tx
+            .send(filament_signal::Incoming::Event {
+                name: "welcome".into(),
+                data: json!({ "sid": "s" }),
+            })
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a modeled event must be forwarded")
+            .expect("channel open");
+        assert!(matches!(ev, Ev::Welcome(_)), "welcome must map to Ev::Welcome");
+
+        // An event a newer server added must be dropped, not surfaced. A
+        // following `Down` is the marker that the unknown packet was passed
+        // over rather than merely slow.
+        raw_tx
+            .send(filament_signal::Incoming::Event {
+                name: "added-by-a-newer-server".into(),
+                data: json!({}),
+            })
+            .unwrap();
+        raw_tx
+            .send(filament_signal::Incoming::Down { conn: 7, reason: "test".into() })
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("Down must be forwarded")
+            .expect("channel open");
+        assert!(
+            matches!(next, Ev::SignalingDown(ref r, 7) if r == "test"),
+            "an unmodeled event must be dropped, not surfaced"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        drop(raw_tx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("forwarder must exit")
+            .unwrap();
+    }
+
+    /// A stop set before the packet is read suppresses it: the forwarder checks
+    /// the flag BEFORE forwarding, so a packet already queued when the
+    /// connection was torn down is never delivered.
+    #[tokio::test]
+    async fn signal_forwarder_drops_a_queued_packet_once_stopped() {
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<filament_signal::Incoming>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let task = spawn_signal_forwarder(raw_rx, tx, stop);
+        raw_tx
+            .send(filament_signal::Incoming::Event { name: "signal".into(), data: json!({}) })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("forwarder must exit")
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "a stopped forwarder must not emit the queued packet"
+        );
+    }
+
+    /// `shutdown` joins the forwarder; after it returns nothing more is emitted,
+    /// and repeated or concurrent shutdowns are safe.
+    #[tokio::test]
+    async fn signaling_shutdown_joins_the_forwarder_and_is_idempotent() {
+        let (sig, raw_tx, mut rx, _far) = owned_test_signaling().await;
+        raw_tx
+            .send(filament_signal::Incoming::Event { name: "welcome".into(), data: json!({}) })
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("welcome before shutdown")
+            .expect("channel open");
+        assert!(matches!(first, Ev::Welcome(_)));
+
+        tokio::time::timeout(Duration::from_secs(5), sig.shutdown())
+            .await
+            .expect("shutdown must complete");
+
+        // The forwarder is joined and the producer is stopped, so a packet sent
+        // now cannot be delivered.
+        let _ = raw_tx.send(filament_signal::Incoming::Event {
+            name: "signal".into(),
+            data: json!({}),
+        });
+        assert!(rx.try_recv().is_err(), "no event may be emitted after shutdown");
+
+        // Idempotent, and safe from two callers at once.
+        tokio::time::timeout(Duration::from_secs(5), sig.shutdown())
+            .await
+            .expect("repeat shutdown must complete");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sig.shutdown(), sig.shutdown());
+        })
+        .await
+        .expect("concurrent shutdown must complete");
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Each connection is its own generation: the id is stable on the handle and
+    /// differs between two connects, so a re-dial never looks like the
+    /// connection it replaced.
+    #[tokio::test]
+    async fn signaling_generation_is_the_connection_id() {
+        let (a, _raw_a, _rx_a, _far_a) = owned_test_signaling().await;
+        let (b, _raw_b, _rx_b, _far_b) = owned_test_signaling().await;
+        assert_eq!(a.generation(), a.client().id());
+        assert_ne!(a.generation(), b.generation(), "two connects are two generations");
+    }
+
+    /// The compatibility path hands back the bare client and leaves the forwarder
+    /// running: events keep flowing exactly as before this handle existed.
+    #[tokio::test]
+    async fn into_client_keeps_the_forwarder_running() {
+        let (sig, raw_tx, mut rx, _far) = owned_test_signaling().await;
+        let client = sig.into_client();
+        let _ = client.id();
+        raw_tx
+            .send(filament_signal::Incoming::Event { name: "synced".into(), data: json!({}) })
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a detached forwarder keeps forwarding")
+            .expect("channel open");
+        assert!(matches!(ev, Ev::Synced(_)));
+    }
+
+    /// A failed connect cancels and joins the forwarder instead of leaving a task
+    /// behind: the startup-failure half of the ownership contract.
+    #[tokio::test]
+    async fn connect_signaling_owned_cleans_up_on_startup_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Accept, then drop at once: the websocket handshake can never
+            // complete.
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(25),
+            connect_signaling_owned(
+                &crate::TransportContext::default(),
+                &format!("http://{addr}"),
+                tx,
+            ),
+        )
+        .await
+        .expect("connect must not hang on a server that closes");
+        assert!(result.is_err(), "connect to a closed server must fail");
+        assert!(rx.try_recv().is_err(), "a failed connect must emit nothing");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn roster_from_ack_extracts_present_peers() {
+        // A real subscribe ACK: {ok, n, peers:[...]}. Every roster entry is
+        // shaped like a known-peer push and must be forwarded.
+        let ack = json!({
+            "ok": true, "n": 1,
+            "peers": [
+                {"id": "sidA", "name": "dovm", "uid": "cli-r-1", "channel": "ch"},
+                {"id": "sidB", "name": "dovm2", "uid": "cli-r-2", "channel": "ch"}
+            ]
+        });
+        let out = roster_from_ack(&[ack]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["id"], "sidA");
+        assert_eq!(out[1]["id"], "sidB");
+        assert_eq!(out[0]["channel"], "ch");
+    }
+
+    #[test]
+    fn roster_from_ack_robust_to_empty_or_missing() {
+        // Empty roster (nobody present yet): no entries, no panic.
+        assert!(roster_from_ack(&[json!({"ok": true, "n": 1, "peers": []})]).is_empty());
+        // `peers` absent entirely (error ack / older server): no entries.
+        assert!(roster_from_ack(&[json!({"ok": false, "n": 0})]).is_empty());
+        // `peers` present but not an array: ignored, no panic.
+        assert!(roster_from_ack(&[json!({"peers": "oops"})]).is_empty());
+        // No payload values at all.
+        assert!(roster_from_ack(&[]).is_empty());
+    }
 }
