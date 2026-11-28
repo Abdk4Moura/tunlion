@@ -228,6 +228,20 @@ def impact_ci(mod, graph: dict[str, dict], paths: list[str]) -> dict:
         shown = ", ".join(outside[:3]) + (" ..." if len(outside) > 3 else "")
         return {"scope": "all", "why": f"{len(outside)} changed path(s) outside every crate: {shown}; testing every crate"}
     hit, open_ = [], []
+    if not rust:
+        # Docs and browser paths only. An open crate runs on every RUST change
+        # (ci_impact's rule); here a crate runs only when it names one of these
+        # paths as an input (the CLI names README.md).
+        for n, info in graph.items():
+            ins: set[str] = set()
+            for c in mod.closure([info["dir"].rstrip("/")]):
+                ins |= mod.crate_inputs(c)[0]
+            if any(mod._under(p, i) for p in paths for i in ins):
+                hit.append(n)
+        if not hit:
+            return {"scope": "none", "why": f"all {len(paths)} changed paths are browser-only or docs"}
+        return {"scope": "crates", "why": f"ci_impact: {len(hit)} crates name a changed doc path",
+                "packages": sorted(hit)}
     for n, info in graph.items():
         # Browser-only paths go in too: a crate can name one (the CLI names
         # README.md), and then it is an input of that crate.

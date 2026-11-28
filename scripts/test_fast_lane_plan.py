@@ -131,6 +131,63 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(sorted(r["open"]), ["tunlion"])
             self.assertEqual(r["inputs"], {"tunlion-peerloop": ["cli/src/cli_def.rs"]})
 
+class FakeCiImpact:
+    """The slice of scripts/ci_impact.py that impact_ci uses: the CLI is open,
+    peerloop names cli/src/cli_def.rs and the CLI names README.md."""
+    INPUTS = {"cli": {"cli", "README.md"}, "crates/filament-peerloop": {"crates/filament-peerloop", "cli/src/cli_def.rs"}}
+    DEPS = {"cli": ["crates/filament-peerloop"], "crates/filament-peerloop": ["crates/filament-transport"],
+            "crates/filament-transport": ["crates/filament-proto"]}
+
+    @staticmethod
+    def _under(path, prefix):
+        return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+    def _confined(self, p):
+        return p.startswith(("cli/", "crates/"))
+
+    def closure(self, dirs):
+        seen, todo = [], list(dirs)
+        while todo:
+            c = todo.pop()
+            if c not in seen:
+                seen.append(c)
+                todo += self.DEPS.get(c, [])
+        return seen
+
+    def crate_inputs(self, c):
+        return self.INPUTS.get(c, {c}), (["x"] if c == "cli" else [])
+
+    def shard_needed(self, dirs, changed):
+        ins = set()
+        for c in self.closure(dirs):
+            i, open_ = self.crate_inputs(c)
+            if open_:
+                return True, f"{c} is open (x)"
+            ins |= i
+        return any(self._under(p, i) for p in changed for i in ins), ""
+
+
+class CiImpactTests(unittest.TestCase):
+    def run_ci(self, paths):
+        return plan.impact_ci(FakeCiImpact(), GRAPH, paths)
+
+    def test_docs_only_is_none_even_with_an_open_cli(self):
+        self.assertEqual(self.run_ci(["docs/a.md"])["scope"], "none")
+
+    def test_a_named_doc_tests_the_crate_that_names_it(self):
+        self.assertEqual(self.run_ci(["README.md"])["packages"], ["tunlion"])
+
+    def test_named_cli_file_tests_peerloop(self):
+        self.assertIn("tunlion-peerloop", self.run_ci(["cli/src/cli_def.rs"])["packages"])
+
+    def test_outside_paths_fail_open(self):
+        self.assertEqual(self.run_ci(["Cargo.lock", "cli/src/main.rs"])["scope"], "all")
+
+    def test_dependency_change_tests_dependents(self):
+        p = self.run_ci(["crates/filament-proto/src/lib.rs"])
+        self.assertEqual(p["packages"], ["tunlion", "tunlion-peerloop", "tunlion-proto", "tunlion-transport"])
+
+
 class CommandTests(unittest.TestCase):
     def names(self, paths):
         return [c["name"] for c in plan.commands(impact(paths), GRAPH)]
