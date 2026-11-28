@@ -29,6 +29,15 @@
 //! finds the daemon that served it), and the explicit `--env` pairs, which win.
 //! A daemon-only variable reaches the child only when the account's own
 //! default environment also defines it, and then with that value.
+//!
+//! Unix also gets what `pam_systemd` gives an ssh login: `XDG_RUNTIME_DIR`
+//! and `DBUS_SESSION_BUS_ADDRESS` for the child's own uid, when that uid has
+//! a live session (`/run/user/<uid>` owned by it with mode 0700, and a `bus`
+//! socket in it owned by it). Without them the Secret Service keyring,
+//! `systemctl --user`, notifications and gpg-agent are unreachable from a
+//! remote shell. They are derived from the child's uid and checked on disk
+//! (`session_runtime_env`), never copied from the daemon, and a value the
+//! account defaults or `--env` already set is kept.
 
 use super::exec::ExecUserContext;
 use std::path::Path;
@@ -185,6 +194,81 @@ fn set(out: &mut Vec<(String, String)>, k: &str, v: &str, windows: bool) {
     }
 }
 
+/// The kind of a filesystem node, as `lstat` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Dir,
+    Socket,
+    /// A symlink, regular file or anything else: never accepted.
+    Other,
+}
+
+/// What `lstat` says about a path: the final component is not followed, so a
+/// symlink reports as [`NodeKind::Other`] with the link's own owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeFacts {
+    pub kind: NodeKind,
+    pub owner: u32,
+    /// Permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+}
+
+/// The session variables `pam_systemd` sets for an ssh login of `uid`, each
+/// only when the disk shows that uid's own live session:
+///
+/// - `XDG_RUNTIME_DIR=/run/user/<uid>` when that path is a directory (not a
+///   symlink) owned by `uid` with mode 0700, as systemd-logind creates it;
+/// - `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus` when, in that
+///   accepted directory, `bus` is a socket (not a symlink) owned by `uid`.
+///
+/// `probe` is `lstat` (see [`lstat_facts`]); it is a parameter so the rule is
+/// testable without a session. The path is built from `uid` alone, so the
+/// child of one account is never pointed at another account's runtime dir.
+pub fn session_runtime_env(
+    uid: u32,
+    probe: &dyn Fn(&Path) -> Option<NodeFacts>,
+) -> Vec<(String, String)> {
+    let dir = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    let dir_ok = probe(&dir)
+        .is_some_and(|f| f.kind == NodeKind::Dir && f.owner == uid && f.mode == 0o700);
+    if !dir_ok {
+        return Vec::new();
+    }
+    let mut out = vec![("XDG_RUNTIME_DIR".to_string(), dir.to_string_lossy().into_owned())];
+    let bus = dir.join("bus");
+    if probe(&bus).is_some_and(|f| f.kind == NodeKind::Socket && f.owner == uid) {
+        out.push((
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path={}", bus.to_string_lossy()),
+        ));
+    }
+    out
+}
+
+/// `lstat(path)` as [`NodeFacts`]; `None` when it does not exist or cannot be
+/// read, and always `None` off Unix.
+pub fn lstat_facts(path: &Path) -> Option<NodeFacts> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let ft = meta.file_type();
+        let kind = if ft.is_dir() {
+            NodeKind::Dir
+        } else if ft.is_socket() {
+            NodeKind::Socket
+        } else {
+            NodeKind::Other
+        };
+        Some(NodeFacts { kind, owner: meta.uid(), mode: meta.mode() & 0o7777 })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The child's environment; see the module docs for the rule.
 ///
 /// `account` is the platform default for a new process of the daemon's
@@ -198,6 +282,20 @@ pub fn child_env(
     account: Result<Vec<(String, String)>, String>,
     daemon: &[(String, String)],
     explicit: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    child_env_with(windows, user, dropped, account, daemon, explicit, &lstat_facts)
+}
+
+/// [`child_env`] with the filesystem probe for the session variables passed
+/// in (`session_runtime_env`), so tests do not depend on the host's sessions.
+pub fn child_env_with(
+    windows: bool,
+    user: &ExecUserContext,
+    dropped: bool,
+    account: Result<Vec<(String, String)>, String>,
+    daemon: &[(String, String)],
+    explicit: &[(String, String)],
+    probe: &dyn Fn(&Path) -> Option<NodeFacts>,
 ) -> Result<Vec<(String, String)>, String> {
     if windows && dropped {
         return Err(format!(
@@ -243,6 +341,19 @@ pub fn child_env(
     }
     for (k, v) in explicit {
         set(&mut out, k, v, windows);
+    }
+    // The uid's own login session, as pam_systemd gives ssh. Last, and only
+    // where nothing above set the name, so the account defaults and `--env`
+    // win. `user.uid` is the account the child runs as (the target under
+    // `--shell-user`); with no uid nothing is derived.
+    if !windows {
+        if let Some(uid) = user.uid {
+            for (k, v) in session_runtime_env(uid, probe) {
+                if !out.iter().any(|(name, _)| *name == k) {
+                    out.push((k, v));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -427,6 +538,36 @@ mod tests {
         ])
     }
 
+    /// A host with no `/run/user` at all.
+    fn no_session(_: &Path) -> Option<NodeFacts> {
+        None
+    }
+
+    /// A host where `uid` has a logind session (`/run/user/<uid>` 0700 and a
+    /// `bus` socket, both its own), and nothing else exists.
+    fn live_session(uid: u32) -> impl Fn(&Path) -> Option<NodeFacts> {
+        move |p: &Path| {
+            let dir = format!("/run/user/{uid}");
+            if p == Path::new(&dir) {
+                Some(NodeFacts { kind: NodeKind::Dir, owner: uid, mode: 0o700 })
+            } else if p == Path::new(&format!("{dir}/bus")) {
+                Some(NodeFacts { kind: NodeKind::Socket, owner: uid, mode: 0o666 })
+            } else {
+                None
+            }
+        }
+    }
+
+    /// `live_session(uid)` with one path's facts replaced (`None`: missing).
+    fn session_with(
+        uid: u32,
+        path: &'static str,
+        facts: Option<NodeFacts>,
+    ) -> impl Fn(&Path) -> Option<NodeFacts> {
+        let live = live_session(uid);
+        move |p: &Path| if p == Path::new(path) { facts } else { live(p) }
+    }
+
     fn assert_nothing_else_of_the_daemon(env: &[(String, String)]) {
         for k in ["TUNLION_AUTHKEY", "HTTPS_PROXY", "SSH_AUTH_SOCK"] {
             assert_eq!(get(env, k), None, "{k} exists only in the daemon process");
@@ -498,7 +639,8 @@ mod tests {
         assert_nothing_else_of_the_daemon(&env);
 
         // No readable defaults: identity, a standard PATH and the session.
-        let env = child_env(false, &me(false), false, Err("none".into()), &daemon(), &[]).unwrap();
+        let env =
+            child_env_with(false, &me(false), false, Err("none".into()), &daemon(), &[], &no_session).unwrap();
         let mut names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         names.sort_unstable();
         assert_eq!(
@@ -538,6 +680,145 @@ mod tests {
         assert!(env.iter().any(|(k, v)| k == "term" && v == "screen"), "Unix names stay case-sensitive");
         assert!(env.iter().any(|(k, v)| k == "TERM" && v == "xterm-256color"));
         assert!(env.iter().any(|(k, v)| k == "PATH" && v == "/explicit"));
+    }
+
+    #[test]
+    fn a_live_session_gives_the_runtime_dir_and_bus_like_pam_systemd() {
+        let env =
+            child_env_with(false, &me(false), false, Ok(vec![]), &daemon(), &[], &live_session(1000)).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), Some("/run/user/1000"));
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), Some("unix:path=/run/user/1000/bus"));
+        assert_nothing_else_of_the_daemon(&env);
+    }
+
+    #[test]
+    fn no_session_dir_means_neither_variable() {
+        let env = child_env_with(false, &me(false), false, Ok(vec![]), &daemon(), &[], &no_session).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), None);
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), None);
+        // A bus socket with no accepted dir around it is not trusted either.
+        let probe = session_with(1000, "/run/user/1000", None);
+        assert!(session_runtime_env(1000, &probe).is_empty());
+    }
+
+    #[test]
+    fn a_runtime_dir_owned_by_another_uid_or_with_a_loose_mode_is_refused() {
+        for facts in [
+            NodeFacts { kind: NodeKind::Dir, owner: 0, mode: 0o700 },
+            NodeFacts { kind: NodeKind::Dir, owner: 1001, mode: 0o700 },
+            NodeFacts { kind: NodeKind::Dir, owner: 1000, mode: 0o755 },
+            NodeFacts { kind: NodeKind::Dir, owner: 1000, mode: 0o770 },
+            NodeFacts { kind: NodeKind::Dir, owner: 1000, mode: 0o1700 },
+            // A symlink (lstat does not follow it), even one the uid owns.
+            NodeFacts { kind: NodeKind::Other, owner: 1000, mode: 0o777 },
+        ] {
+            let probe = session_with(1000, "/run/user/1000", Some(facts));
+            assert!(session_runtime_env(1000, &probe).is_empty(), "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn a_bus_that_is_a_symlink_or_not_the_uids_own_socket_is_refused() {
+        for facts in [
+            None,
+            Some(NodeFacts { kind: NodeKind::Other, owner: 1000, mode: 0o777 }),
+            Some(NodeFacts { kind: NodeKind::Socket, owner: 0, mode: 0o666 }),
+            Some(NodeFacts { kind: NodeKind::Socket, owner: 1001, mode: 0o666 }),
+            Some(NodeFacts { kind: NodeKind::Dir, owner: 1000, mode: 0o700 }),
+        ] {
+            let probe = session_with(1000, "/run/user/1000/bus", facts);
+            assert_eq!(
+                session_runtime_env(1000, &probe),
+                kv(&[("XDG_RUNTIME_DIR", "/run/user/1000")]),
+                "{facts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn already_set_session_variables_are_kept() {
+        let explicit = kv(&[("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/mine")]);
+        let account = kv(&[("XDG_RUNTIME_DIR", "/run/custom")]);
+        let env =
+            child_env_with(false, &me(false), false, Ok(account), &daemon(), &explicit, &live_session(1000))
+                .unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), Some("/run/custom"));
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), Some("unix:path=/tmp/mine"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "XDG_RUNTIME_DIR").count(), 1);
+        assert_eq!(env.iter().filter(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS").count(), 1);
+    }
+
+    #[test]
+    fn a_root_daemon_never_points_another_users_child_at_its_session() {
+        // A root daemon serving `--shell-user guest`: the daemon's session
+        // variables are not copied, root's runtime dir is never used, and the
+        // child gets guest's own session only when guest has one.
+        let mut root_daemon = daemon();
+        root_daemon.push(("XDG_RUNTIME_DIR".into(), "/run/user/0".into()));
+        root_daemon.push(("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/run/user/0/bus".into()));
+        let guest = ExecUserContext {
+            name: "guest".into(),
+            home: PathBuf::from("/home/guest"),
+            shell: Some("/bin/bash".into()),
+            uid: Some(1001),
+        };
+        let env = child_env_with(false, &guest, true, Ok(vec![]), &root_daemon, &[], &live_session(0)).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), None);
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), None);
+
+        let env =
+            child_env_with(false, &guest, true, Ok(vec![]), &root_daemon, &[], &live_session(1001)).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), Some("/run/user/1001"));
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), Some("unix:path=/run/user/1001/bus"));
+
+        // guest's path, but the directory is root's: refused.
+        let planted = session_with(
+            1001,
+            "/run/user/1001",
+            Some(NodeFacts { kind: NodeKind::Dir, owner: 0, mode: 0o700 }),
+        );
+        let env = child_env_with(false, &guest, true, Ok(vec![]), &root_daemon, &[], &planted).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), None);
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), None);
+
+        // No uid known: nothing derived.
+        let anon = ExecUserContext { uid: None, ..guest };
+        let env =
+            child_env_with(false, &anon, true, Ok(vec![]), &root_daemon, &[], &live_session(1001)).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), None);
+    }
+
+    #[test]
+    fn windows_children_get_no_session_variables() {
+        let env =
+            child_env_with(true, &me(true), false, Ok(vec![]), &daemon(), &[], &live_session(1000)).unwrap();
+        assert_eq!(get(&env, "XDG_RUNTIME_DIR"), None);
+        assert_eq!(get(&env, "DBUS_SESSION_BUS_ADDRESS"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lstat_facts_reports_symlinks_and_sockets_without_following() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("tunlion-lstat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let owner = std::fs::metadata(&real).unwrap().uid();
+        assert_eq!(lstat_facts(&real).map(|f| (f.kind, f.owner)), Some((NodeKind::Dir, owner)));
+        assert_eq!(lstat_facts(&link).map(|f| f.kind), Some(NodeKind::Other));
+        let sock = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(lstat_facts(&sock).map(|f| f.kind), Some(NodeKind::Socket));
+        let sock_link = dir.join("s-link");
+        std::os::unix::fs::symlink(&sock, &sock_link).unwrap();
+        assert_eq!(lstat_facts(&sock_link).map(|f| f.kind), Some(NodeKind::Other));
+        assert_eq!(lstat_facts(&dir.join("missing")), None);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

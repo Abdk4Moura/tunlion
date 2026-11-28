@@ -134,7 +134,14 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         let daemon: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
-        let user = crate::platform::Paths::exec_user_context(None)?;
+        let mut user = crate::platform::Paths::exec_user_context(None)?;
+        if dropped {
+            // `user` is the daemon's account here, not the shell's: never
+            // derive the daemon uid's XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS
+            // for another account. `runuser -l` opens the target's own
+            // session through PAM instead.
+            user.uid = None;
+        }
         let env = filament_peerloop::shell::user_env::child_env(
             false,
             &user,
