@@ -1,0 +1,29 @@
+# The warm CI pool manager (scripts/warm-pool/pool.py). It only coordinates:
+# git ls-remote, gh, tunlion exec. It never runs cargo; the leases build.
+# Installed by scripts/warm-pool/install.sh; see docs/fast-test-loop.md.
+[Unit]
+Description=tunlion warm CI pool (coordinator only; builds run on leases)
+After=network-online.target tunlion.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=WARM_POOL_DIR=/root/warm-pool
+EnvironmentFile=-/root/warm-pool/pool.env
+ExecStart=/usr/bin/python3 -u /root/warm-pool/app/scripts/warm-pool/pool.py run
+# SIGTERM keeps the leases: a restart re-adopts the warm runners. Use
+# `pool.py down` to release them.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=60
+# The owner box is small and also production: cap what the coordinator can take.
+CPUQuota=20%
+MemoryMax=400M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

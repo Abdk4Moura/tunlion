@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""Warm CI pool manager: keep N leased runners warm and give every push a
+fast-lane verdict as the `fast-lane` commit status.
+
+Runs on the owner box (dovm), which only COORDINATES: it polls branch heads
+with `git ls-remote`, dispatches lease workflows with `gh`, drives runners with
+`tunlion exec`, and posts commit statuses. It never runs cargo. All building
+and testing happens on the leases (scripts/warm-pool/runner.sh).
+
+    pool.py run      [options]   the service (systemd: deploy/warm-pool/)
+    pool.py status   [--json]    pool, queue and recent verdicts
+    pool.py submit   SHA BRANCH  queue a job by hand
+    pool.py drain                stop leasing; release runners as they idle
+    pool.py undrain              resume normal operation
+    pool.py down                 release every lease now (cancel + forget)
+
+Lifecycle of a lease: requested -> booting (workflow dispatched, waiting for
+the device) -> warming (tooling shipped, full fast-lane build of main) ->
+ready <-> busy -> retiring (near its deadline; a replacement is started) ->
+releasing -> released. A lease is admitted to the pool only after its warm-up
+build, so a replacement never serves a cold job: the handover is a rebuild on
+the new box that runs while the old box still serves.
+
+Safety:
+- HARD CAP: never more than --max-leases leases alive at once (every state but
+  released counts, including ones being requested or released), and never
+  more than --max-leases-per-day requested in 24 h (each lease spends one use
+  of the TUNLION_CI_WORKER_INVITE invitation).
+- Provisioning failures back off exponentially (1, 2, 4 ... 60 min); after
+  --breaker consecutive failures the pool stops leasing until `undrain`, so an
+  enrollment problem never turns into a retry storm against the owner daemon.
+- Released leases have their workflow run cancelled and their ephemeral
+  device forgotten once it is offline (same rule as release_lease.py).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import io
+import threading
+import time
+import traceback
+from pathlib import Path
+
+REPO = "Abdk4Moura/tunlion"
+CONTEXT = "fast-lane"
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+REMOTE_ROOT = "/home/runner/work/_temp/tunlion-work"
+REMOTE_BIN = REMOTE_ROOT + "/warm-pool/bin"
+WENV = ["--env", "HOME=/home/runner"]
+LIVE = ("requested", "booting", "warming", "ready", "busy", "retiring", "releasing")
+SERVING = ("ready", "busy")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+LABEL_BASE = 90000
+
+# Probed on a candidate device: is this the daemon started by OUR run?
+# (Same check as appropriator-guardrails/lease_worker.py.)
+IDENTITY = r'''
+import os,json,sys
+expected=sys.argv[1]
+found=[]
+for p in os.listdir('/proc'):
+    if not p.isdigit(): continue
+    try:
+        cmd=open('/proc/'+p+'/cmdline','rb').read().split(b'\0')
+        if b'up' not in cmd or b'tunlion' not in cmd[0]: continue
+        env=dict(x.split(b'=',1) for x in open('/proc/'+p+'/environ','rb').read().split(b'\0') if b'=' in x)
+        if env.get(b'GITHUB_RUN_ID',b'').decode()==expected: found.append(int(p))
+    except OSError: pass
+assert len(found)==1, 'not this run'
+assert os.path.isfile('/home/runner/work/_temp/tunlion-work/worker.env'), 'not serving yet'
+print('LEASE_IDENTITY='+json.dumps({'run':expected,'daemon_pid':found[0]}))
+'''
+
+
+def utcnow() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def log(*a) -> None:
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def run(argv, timeout=30, input=None, env=None):
+    """subprocess.run that never raises on timeout: returns (rc, out, err)."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=input is None or isinstance(input, str),
+                           timeout=timeout, input=input, env=env)
+        out = r.stdout if isinstance(r.stdout, str) else r.stdout.decode(errors="replace")
+        err = r.stderr if isinstance(r.stderr, str) else r.stderr.decode(errors="replace")
+        return r.returncode, out, err
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def gh_api(path, method="GET", fields=None, timeout=30):
+    argv = ["gh", "api", "-X", method, "repos/" + REPO + "/" + path]
+    for k, v in (fields or {}).items():
+        argv += ["-f", f"{k}={v}"]
+    rc, out, err = run(argv, timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"gh api {method} {path}: rc={rc} {err.strip()[:200]}")
+    return json.loads(out) if out.strip() else {}
+
+
+class Pool:
+    def __init__(self, a):
+        self.a = a
+        self.dir = Path(a.state_dir)
+        (self.dir / "logs").mkdir(parents=True, exist_ok=True)
+        (self.dir / "submit").mkdir(exist_ok=True)
+        self.state_path = self.dir / "state.json"
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.inflight: dict[str, list[threading.Thread]] = {}
+        self.s = self.load()
+
+    # ---- state -----------------------------------------------------------
+    def load(self):
+        if self.state_path.exists():
+            s = json.loads(self.state_path.read_text())
+        else:
+            s = {}
+        s.setdefault("leases", {})
+        s.setdefault("queue", [])
+        s.setdefault("heads", {})
+        s.setdefault("counter", 0)
+        s.setdefault("requests", [])  # request timestamps, for the daily cap
+        s.setdefault("failures", 0)
+        s.setdefault("backoff_until", 0)
+        s.setdefault("mode", "normal")  # normal | drain | breaker
+        s.setdefault("judged", [])  # recent SHAs with a verdict, newest last
+        return s
+
+    def save(self):
+        with self.lock:
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.s, indent=1) + "\n")
+            os.replace(tmp, self.state_path)
+
+    def event(self, kind, **kw):
+        rec = {"t": utcnow(), "ts": round(time.time(), 3), "kind": kind, **kw}
+        with open(self.dir / "events.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        log(kind, json.dumps(kw)[:300])
+
+    def live_leases(self):
+        return {k: v for k, v in self.s["leases"].items() if v["state"] in LIVE}
+
+    # ---- GitHub statuses ---------------------------------------------------
+    def status(self, sha, state, description, url=None):
+        fields = {"state": state, "context": CONTEXT, "description": description[:139]}
+        if url:
+            fields["target_url"] = url
+        try:
+            gh_api(f"statuses/{sha}", "POST", fields, timeout=20)
+        except Exception as e:  # a status that fails to post is logged, not fatal
+            self.event("status_post_failed", sha=sha, state=state, error=str(e)[:200])
+
+    def pending_status(self, sha, description, url=None):
+        """A pending status posted in the background. final_status waits for
+        every one of them first, so a slow pending POST can never land after
+        the verdict and leave the commit pending."""
+        t = threading.Thread(target=self.status, args=(sha, "pending", description, url), daemon=True)
+        with self.lock:
+            self.inflight.setdefault(sha, []).append(t)
+        t.start()
+
+    def final_status(self, sha, state, description, url=None):
+        with self.lock:
+            waits = self.inflight.pop(sha, [])
+        for t in waits:
+            t.join(30)
+        self.status(sha, state, description, url)
+
+    # ---- branch polling ----------------------------------------------------
+    def poll_heads(self):
+        rc, out, err = run(["git", "ls-remote", "--heads", f"https://github.com/{REPO}.git"], timeout=20)
+        if rc != 0:
+            return None
+        heads = {}
+        for line in out.splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.startswith("refs/heads/") and SHA_RE.match(sha):
+                heads[ref[len("refs/heads/"):]] = sha
+        return heads
+
+    def poller(self):
+        excl = re.compile(self.a.exclude)
+        first = not self.s["heads"]
+        while not self.stop.is_set():
+            t0 = time.time()
+            heads = self.poll_heads()
+            if heads is not None:
+                with self.lock:
+                    old = self.s["heads"]
+                    main = heads.get("main", "")
+                    for br, sha in heads.items():
+                        if old.get(br) == sha or excl.search(br):
+                            continue
+                        # A commit already judged (or queued) needs no second
+                        # verdict: a new branch cut from main's tip, a branch
+                        # fast-forwarded to a tested commit.
+                        if sha in self.s["judged"] or any(j["sha"] == sha for j in self.s["queue"]):
+                            continue
+                        if br != "main" and sha == main:
+                            continue
+                        prev = old.get(br)
+                        if not first:
+                            base = prev if br == "main" and prev else (main or sha)
+                            self.enqueue(sha, br, base, seen_at=t0)
+                    self.s["heads"] = heads
+                    first = False
+                    self.save()
+            self.stop.wait(max(0.2, self.a.poll_s - (time.time() - t0)))
+
+    def enqueue(self, sha, branch, base, seen_at=None, full=False):
+        with self.lock:
+            # A newer push supersedes a queued (not running) job of the branch.
+            for j in [j for j in self.s["queue"] if j["branch"] == branch]:
+                self.s["queue"].remove(j)
+                threading.Thread(target=self.final_status, daemon=True, args=(
+                    j["sha"], "error", "superseded by a newer push to the branch before it ran")).start()
+            job = {"id": f"{sha[:12]}-{int(time.time() * 1000) % 10**9}", "sha": sha, "branch": branch,
+                   "base": base, "seen_at": seen_at or time.time(), "enqueued_at": time.time(), "full": full,
+                   "attempts": 0}
+            self.s["queue"].append(job)
+            self.save()
+        self.event("enqueued", id=job["id"], branch=branch, sha=sha)
+        self.pending_status(sha, "queued for a warm runner")
+
+    # ---- dispatch ----------------------------------------------------------
+    def pick(self, job, free):
+        if job.get("prefer") in free:
+            return job["prefer"]
+        for name in free:
+            if self.s["leases"][name].get("last_branch") == job["branch"]:
+                return name
+        # Otherwise the least recently used runner.
+        return min(free, key=lambda n: self.s["leases"][n].get("last_used", 0))
+
+    def dispatch(self):
+        with self.lock:
+            if not self.s["queue"]:
+                return
+            free = [k for k, v in self.s["leases"].items() if v["state"] == "ready" and not v.get("job")
+                    and v.get("expires", 0) - time.time() > self.a.drain_margin_min * 60]
+            # A retiring lease still serves until its drain margin.
+            free += [k for k, v in self.s["leases"].items() if v["state"] == "retiring" and not v.get("job")
+                     and v.get("expires", 0) - time.time() > self.a.drain_margin_min * 60]
+            while self.s["queue"] and free:
+                job = self.s["queue"].pop(0)
+                name = self.pick(job, free)
+                free.remove(name)
+                lease = self.s["leases"][name]
+                lease["job"] = job["id"]
+                lease["job_spec"] = job
+                if lease["state"] == "ready":
+                    lease["state"] = "busy"
+                self.save()
+                threading.Thread(target=self.run_job, args=(name, job), daemon=True).start()
+
+    def run_job(self, name, job):
+        lease = self.s["leases"][name]
+        worker = lease["worker"]
+        url = lease.get("run_url")
+        job["attempts"] += 1
+        t_start = time.time()
+        # Off the critical path: the job does not wait for this round trip.
+        self.pending_status(job["sha"], f"running on {worker}", url)
+        argv = ["tunlion", "exec", worker, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "job",
+                job["id"], job["sha"], job["base"]] + (["--all"] if job.get("full") else [])
+        rc, out, err = run(argv, timeout=self.a.job_timeout_s)
+        result = parse_result(out)
+        tries = 0
+        while result is None and tries < 3 and not self.stop.is_set():
+            # The exec link dropped; the job runs detached on the runner.
+            tries += 1
+            time.sleep(5 * tries)
+            rc, more, err2 = run(["tunlion", "exec", worker, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh",
+                                  "wait", job["id"]], timeout=self.a.job_timeout_s)
+            out += more
+            result = parse_result(more)
+        (self.dir / "logs" / f"{job['id']}.log").write_text(out + ("\n--- stderr ---\n" + err if err.strip() else ""))
+        t_end = time.time()
+        with self.lock:
+            lease = self.s["leases"][name]
+            lease["job"] = None
+            lease.pop("job_spec", None)
+            lease["last_used"] = t_end
+            if lease["state"] == "busy":
+                lease["state"] = "ready"
+            if result is None:
+                lease["fails"] = lease.get("fails", 0) + 1
+                if job["attempts"] < 2:
+                    self.s["queue"].insert(0, job)   # once more, on any runner
+                self.save()
+        if result is None:
+            self.event("job_lost", id=job["id"], worker=worker, rc=rc, err=err.strip()[-200:])
+            if job["attempts"] >= 2:
+                self.final_status(job["sha"], "error", "the runner was lost twice; no verdict", url)
+            return
+        with self.lock:
+            self.s["judged"] = (self.s["judged"] + [job["sha"]])[-500:]
+            lease["fails"] = 0
+            lease["last_branch"] = job["branch"]
+            lease["last_head"] = job["sha"]
+            self.save()
+        v = result.get("verdict")
+        state = {"pass": "success", "fail": "failure"}.get(v, "error")
+        took = round(t_end - job["seen_at"], 1)
+        desc = f"{v} in {took}s on {worker}: {result.get('summary', '')}"
+        self.final_status(job["sha"], state, desc, url)
+        posted = time.time()
+        rec = {"id": job["id"], "sha": job["sha"], "branch": job["branch"], "worker": worker, "verdict": v,
+               "summary": result.get("summary"), "scope": (result.get("plan") or {}).get("scope"),
+               "seen_to_verdict_s": round(posted - job["seen_at"], 2),
+               "queue_s": round(t_start - job["enqueued_at"], 2),
+               "exec_s": round(t_end - t_start, 2), "runner_total_s": result.get("total_s"),
+               "timings": result.get("timings"), "seen_at": job["seen_at"], "posted_at": posted}
+        with open(self.dir / "jobs.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        self.event("verdict", id=job["id"], branch=job["branch"], verdict=v, seconds=rec["seen_to_verdict_s"],
+                   worker=worker)
+
+    # ---- leases ------------------------------------------------------------
+    def lease_tick(self):
+        now = time.time()
+        with self.lock:
+            live = self.live_leases()
+            for name, l in live.items():
+                if l["state"] in ("ready", "busy") and l.get("expires", 0) - now < self.a.replace_margin_min * 60:
+                    l["state"] = "retiring"
+                    self.event("retiring", lease=name, minutes_left=round((l["expires"] - now) / 60, 1))
+            # Retire: idle and (a replacement serves, or past the drain margin).
+            serving = [k for k, v in live.items() if v["state"] in SERVING]
+            for name, l in live.items():
+                if l["state"] != "retiring" or l.get("job"):
+                    continue
+                late = l.get("expires", 0) - now < self.a.drain_margin_min * 60
+                if late or len(serving) >= self.a.size:
+                    self.release(name, "retired")
+            if self.s["mode"] == "drain":
+                for name, l in live.items():
+                    if l["state"] in ("ready", "retiring") and not l.get("job"):
+                        self.release(name, "drained")
+                return
+            if self.s["mode"] == "breaker":
+                return
+            self.s["requests"] = [t for t in self.s["requests"] if now - t < 86400]
+            live = self.live_leases()
+            counting = [k for k, v in live.items() if v["state"] in ("requested", "booting", "warming", "ready", "busy")]
+            inflight = [k for k, v in live.items() if v["state"] in ("requested", "booting", "warming")]
+            want = self.a.size - len(counting)
+            if want <= 0 or now < self.s["backoff_until"]:
+                return
+            if len(inflight) >= self.a.max_inflight:
+                return
+            if len(live) >= self.a.max_leases:
+                return  # the hard cap
+            if len(self.s["requests"]) >= self.a.max_leases_per_day:
+                if not self.s.get("day_cap_logged"):
+                    self.event("daily_cap_reached", cap=self.a.max_leases_per_day)
+                    self.s["day_cap_logged"] = True
+                return
+            self.s["day_cap_logged"] = False
+            self.s["counter"] += 1
+            label = f"ci-worker-dovm-{LABEL_BASE + self.s['counter']}"
+            minutes = self.stagger_minutes(now)
+            self.s["leases"][label] = {"state": "requested", "label": label, "minutes": minutes,
+                                       "requested": now, "expires": now + minutes * 60}
+            self.s["requests"].append(now)
+            self.save()
+        self.event("lease_requested", lease=label, minutes=minutes)
+        threading.Thread(target=self.provision, args=(label,), daemon=True).start()
+
+    def stagger_minutes(self, now):
+        """Lease length that keeps expiries apart, so replacements never all
+        fall due at once: the longest length whose expiry is at least
+        --stagger-min from every live lease's, else the maximum."""
+        exps = [v["expires"] for v in self.live_leases().values()]
+        for m in range(self.a.lease_minutes, self.a.lease_minutes // 2, -5):
+            if all(abs(now + m * 60 - e) >= self.a.stagger_min * 60 for e in exps):
+                return m
+        return self.a.lease_minutes
+
+    def fail_provision(self, label, why):
+        with self.lock:
+            l = self.s["leases"][label]
+            l["error"] = why[:300]
+            self.s["failures"] += 1
+            k = self.s["failures"]
+            self.s["backoff_until"] = time.time() + min(60, 2 ** (k - 1)) * 60
+            if k >= self.a.breaker:
+                self.s["mode"] = "breaker"
+            self.save()
+        self.event("provision_failed", lease=label, why=why[:300], consecutive=k,
+                   breaker=self.s["mode"] == "breaker")
+        self.release(label, "provision_failed")
+
+    def provision(self, label):
+        self._guard(label, lambda: self._provision(label))
+
+    def _guard(self, label, fn):
+        try:
+            fn()
+        except Exception as e:
+            self.fail_provision(label, "exception: " + repr(e) + " " + traceback.format_exc()[-300:])
+
+    def _provision(self, label, resume=False):
+        l = self.s["leases"][label]
+        before = set()
+        if not resume:
+            before = {r["id"] for r in gh_api("actions/workflows/ci-dogfood.yml/runs?per_page=30")["workflow_runs"]}
+            # Dispatch exactly once: a retried dispatch could start a second lease.
+            rc, out, err = run(["gh", "workflow", "run", "ci-dogfood.yml", "-R", REPO, "--ref", self.a.lease_ref,
+                                "-f", "runner_name=" + label, "-f", "host_name=" + self.a.host_name,
+                                "-f", "worker_minutes=" + str(l["minutes"])], timeout=60)
+            if rc != 0:
+                return self.fail_provision(label, "workflow dispatch failed: " + err.strip()[:200])
+            with self.lock:
+                l["state"] = "booting"
+                self.save()
+        deadline = time.time() + 900
+        run_id = l.get("run")
+        while time.time() < deadline and not self.stop.is_set():
+            if run_id is None:
+                for r in gh_api("actions/workflows/ci-dogfood.yml/runs?per_page=30")["workflow_runs"]:
+                    if r["id"] in before or r["head_branch"] != self.a.lease_ref:
+                        continue
+                    jobs = gh_api(f"actions/runs/{r['id']}/jobs")["jobs"]
+                    if any(label in j["name"] for j in jobs):
+                        run_id = str(r["id"])
+                        with self.lock:
+                            l["run"] = run_id
+                            l["run_url"] = r["html_url"]
+                            self.save()
+                        break
+            if run_id:
+                r = gh_api(f"actions/runs/{run_id}")
+                if r["status"] == "completed":
+                    return self.fail_provision(label, f"lease run ended before it served: {r['conclusion']}")
+                name = self.find_worker(run_id)
+                if name:
+                    with self.lock:
+                        l["worker"] = name
+                        l["verified"] = time.time()
+                        l["state"] = "warming"
+                        self.save()
+                    self.event("lease_serving", lease=label, worker=name, run=run_id,
+                               boot_s=round(time.time() - l["requested"], 1))
+                    return self.warm(label)
+            time.sleep(8)
+        self.fail_provision(label, "the lease never served within 15 minutes")
+
+    def find_worker(self, run_id):
+        with self.lock:
+            taken = {v.get("worker") for v in self.live_leases().values() if v.get("worker")}
+        rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
+        if rc != 0:
+            return None
+        devs = json.loads(out).get("data", {}).get("devices", [])
+        env = dict(os.environ, TUNLION_NO_WARM_REUSE="1")
+        for d in devs:
+            n = d.get("name", "")
+            if not n.startswith("ci-worker-") or not d.get("online") or n in taken:
+                continue
+            rc, out, err = run(["tunlion", "exec", n, "--", "python3", "-c", IDENTITY, run_id], timeout=25, env=env)
+            if rc == 0 and "LEASE_IDENTITY=" in out:
+                return n
+        return None
+
+    def ship(self, worker):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            t.add(str(HERE / "runner.sh"), "runner.sh")
+            t.add(str(HERE / "fast_lane_exec.py"), "fast_lane_exec.py")
+            t.add(str(SCRIPTS / "fast_lane_plan.py"), "fast_lane_plan.py")
+            t.add(str(SCRIPTS / "ci_changes.py"), "ci_changes.py")
+        return run(["tunlion", "exec", worker, "--", "bash", "-c",
+                    f"mkdir -p {REMOTE_BIN} && tar -xzf - -C {REMOTE_BIN}"], timeout=60, input=buf.getvalue())
+
+    def warm(self, label):
+        l = self.s["leases"][label]
+        w = l["worker"]
+        t0 = time.time()
+        rc, out, err = self.ship(w)
+        if rc != 0:
+            return self.fail_provision(label, "could not ship the runner tooling: " + err.strip()[:200])
+        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "setup"], timeout=300)
+        if rc != 0 or "SETUP_OK" not in out:
+            return self.fail_provision(label, "runner setup failed: " + (out + err).strip()[-300:])
+        with self.lock:
+            main = self.s["heads"].get("main")
+        if not main:
+            heads = self.poll_heads() or {}
+            main = heads.get("main")
+        if not main:
+            return self.fail_provision(label, "could not read main's head")
+        # The warm-up: the full fast lane on main. Its verdict is not posted
+        # (main gets its own job); what matters is the warm target dir.
+        wid = f"warm-{label.rsplit('-', 1)[1]}"
+        rc, out, err = run(["tunlion", "exec", w, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "job", wid,
+                            main, main, "--all"], timeout=3600)
+        res = parse_result(out)
+        (self.dir / "logs" / f"{wid}-{label}.log").write_text(out + "\n--- stderr ---\n" + err)
+        if res is None or res.get("verdict") == "error":
+            return self.fail_provision(label, "warm-up job gave no result: " + (out + err).strip()[-300:])
+        with self.lock:
+            l["state"] = "ready"
+            l["admitted"] = time.time()
+            l["warm_s"] = round(time.time() - t0, 1)
+            l["warm_result"] = {"verdict": res.get("verdict"), "timings": res.get("timings")}
+            l["last_branch"] = "main"
+            l["last_head"] = main
+            self.s["failures"] = 0
+            self.save()
+        self.event("lease_ready", lease=label, worker=w, warm_s=l["warm_s"], warm_verdict=res.get("verdict"),
+                   request_to_ready_s=round(time.time() - l["requested"], 1))
+
+    def release(self, label, why):
+        with self.lock:
+            l = self.s["leases"][label]
+            if l["state"] in ("releasing", "released"):
+                return
+            l["state"] = "releasing"
+            l["release_reason"] = why
+            self.save()
+        threading.Thread(target=self._release, args=(label,), daemon=True).start()
+
+    def _release(self, label):
+        l = self.s["leases"][label]
+        run_id = l.get("run")
+        note = {}
+        try:
+            if l.get("state") == "releasing" and not run_id and l.get("label"):
+                # Dispatched but its run was never found: look once more.
+                for r in gh_api("actions/workflows/ci-dogfood.yml/runs?per_page=30")["workflow_runs"]:
+                    if r["head_branch"] == self.a.lease_ref and r["status"] != "completed":
+                        jobs = gh_api(f"actions/runs/{r['id']}/jobs")["jobs"]
+                        if any(label in j["name"] for j in jobs):
+                            run_id = str(r["id"])
+                            break
+            if run_id:
+                deadline = time.time() + 600
+                cancelled = False
+                while time.time() < deadline:
+                    r = gh_api(f"actions/runs/{run_id}")
+                    if r["status"] == "completed":
+                        break
+                    if not cancelled:
+                        run(["gh", "run", "cancel", run_id, "-R", REPO], timeout=30)
+                        cancelled = True
+                    time.sleep(10)
+                note["run_completed"] = True
+            name = l.get("worker")
+            if name and re.fullmatch(r"ci-worker-dovm-\d+", name):
+                deadline = time.time() + 180
+                while time.time() < deadline:
+                    rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
+                    devs = {d["name"]: d for d in json.loads(out).get("data", {}).get("devices", [])} if rc == 0 else None
+                    if devs is not None and (name not in devs or not devs[name].get("online")):
+                        if name in devs:
+                            run(["tunlion", "devices", "forget", "-y", name], timeout=30)
+                            note["forgot"] = name
+                        break
+                    time.sleep(10)
+        except Exception as e:
+            note["error"] = repr(e)[:200]
+        with self.lock:
+            l["state"] = "released"
+            l["released"] = time.time()
+            l["release"] = note
+            self.save()
+        self.event("lease_released", lease=label, worker=l.get("worker"), reason=l.get("release_reason"), **note)
+
+    def health_tick(self):
+        """Idle serving runners answer a bounded exec; three misses in a row
+        and the lease is released. A completed lease run is dead at once."""
+        with self.lock:
+            idle = [(k, v["worker"], v.get("run")) for k, v in self.s["leases"].items()
+                    if v["state"] in ("ready", "retiring") and not v.get("job") and v.get("worker")]
+        for name, worker, run_id in idle:
+            rc, out, err = run(["tunlion", "exec", worker, "--", "true"], timeout=20)
+            dead_run = False
+            if run_id:
+                try:
+                    dead_run = gh_api(f"actions/runs/{run_id}")["status"] == "completed"
+                except Exception:
+                    pass
+            with self.lock:
+                l = self.s["leases"][name]
+                if l.get("job"):
+                    continue
+                l["health_misses"] = 0 if rc == 0 else l.get("health_misses", 0) + 1
+                if dead_run or l["health_misses"] >= 3:
+                    self.event("lease_dead", lease=name, worker=worker, run_ended=dead_run)
+                    self.release(name, "dead")
+                self.save()
+
+    def control_tick(self):
+        for f in sorted((self.dir / "submit").glob("*.json")):
+            try:
+                j = json.loads(f.read_text())
+                if SHA_RE.match(j["sha"]):
+                    with self.lock:
+                        base = j.get("base") or self.s["heads"].get("main") or j["sha"]
+                    self.enqueue(j["sha"], j.get("branch", "manual"), base, full=bool(j.get("full")))
+            except Exception as e:
+                self.event("bad_submit", file=f.name, error=repr(e)[:200])
+            f.unlink(missing_ok=True)
+
+    def adopt(self):
+        """On start: requeue jobs that were running, and drop leases whose
+        provisioning was interrupted (they cannot be resumed safely)."""
+        with self.lock:
+            for k, v in self.s["leases"].items():
+                if v.get("job"):
+                    # The job keeps running detached on the runner; the same
+                    # id reattaches to it (runner.sh job on an existing id).
+                    spec = v.pop("job_spec", None)
+                    if spec and not any(j["id"] == spec["id"] for j in self.s["queue"]):
+                        spec["attempts"] = max(0, spec.get("attempts", 1) - 1)
+                        spec["prefer"] = k
+                        self.s["queue"].insert(0, spec)
+                    v["job"] = None
+                if v["state"] == "busy":
+                    v["state"] = "ready"
+            interrupted = [k for k, v in self.s["leases"].items() if v["state"] in ("requested", "booting", "warming")]
+            releasing = [k for k, v in self.s["leases"].items() if v["state"] == "releasing"]
+            self.save()
+        for k in interrupted:
+            v = self.s["leases"][k]
+            if v.get("run"):
+                # Its run is known: pick it up where it stopped (the warm-up
+                # job reattaches by id), instead of spending another lease.
+                self.event("resumed_provision", lease=k, state=v["state"])
+                if v["state"] == "warming" and v.get("worker"):
+                    target = lambda k=k: self.warm(k)  # noqa: E731
+                else:
+                    target = lambda k=k: self._provision(k, resume=True)  # noqa: E731
+                threading.Thread(target=self._guard, args=(k, target), daemon=True).start()
+            else:
+                # Dispatched, or maybe dispatched, with no run on record: release
+                # (it looks the run up by label once more before giving up).
+                self.event("interrupted_provision", lease=k)
+                self.release(k, "interrupted")
+        for k in releasing:
+            threading.Thread(target=self._release, args=(k,), daemon=True).start()
+        # Serving runners get this version's runner tooling, so an update to
+        # the manager reaches them without a new lease.
+        for k, v in list(self.s["leases"].items()):
+            if v["state"] in ("ready", "retiring") and v.get("worker"):
+                rc, out, err = self.ship(v["worker"])
+                self.event("reshipped", lease=k, worker=v["worker"], ok=rc == 0)
+
+    def serve(self):
+        self.adopt()
+        threading.Thread(target=self.poller, daemon=True).start()
+        last_health = 0.0
+        while not self.stop.is_set():
+            try:
+                self.control_tick()
+                self.lease_tick()
+                self.dispatch()
+                if time.time() - last_health > 60:
+                    last_health = time.time()
+                    threading.Thread(target=self.health_tick, daemon=True).start()
+            except Exception:
+                self.event("tick_error", tb=traceback.format_exc()[-500:])
+            self.stop.wait(0.5)
+        self.save()
+
+
+def parse_result(out):
+    for line in reversed(out.splitlines()):
+        if line.startswith("FASTLANE_RESULT "):
+            try:
+                return json.loads(line[len("FASTLANE_RESULT "):])
+            except ValueError:
+                return None
+    return None
+
+
+def cmd_status(a):
+    p = Path(a.state_dir) / "state.json"
+    if not p.exists():
+        print("no pool state at", p)
+        return 1
+    s = json.loads(p.read_text())
+    if a.json:
+        print(json.dumps(s, indent=1))
+        return 0
+    now = time.time()
+    print(f"mode={s.get('mode')} failures={s.get('failures')} "
+          f"backoff={max(0, round((s.get('backoff_until', 0) - now) / 60, 1))}min "
+          f"requests_24h={len([t for t in s.get('requests', []) if now - t < 86400])}")
+    for k, v in s["leases"].items():
+        if v["state"] == "released" and now - v.get("released", 0) > 3600:
+            continue
+        left = round((v.get("expires", now) - now) / 60)
+        print(f"  {k:22} {v['state']:9} {v.get('worker', '-'):18} {left:4}min left  job={v.get('job') or '-'}"
+              f"  last={v.get('last_branch', '-')}  warm_s={v.get('warm_s', '-')}")
+    print(f"queue: {len(s['queue'])}")
+    for j in s["queue"]:
+        print(f"  {j['id']} {j['branch']} waiting {round(now - j['enqueued_at'])}s")
+    jl = Path(a.state_dir) / "jobs.jsonl"
+    if jl.exists():
+        print("recent verdicts:")
+        for line in jl.read_text().splitlines()[-10:]:
+            r = json.loads(line)
+            print(f"  {r['verdict']:5} {r['seen_to_verdict_s']:6}s {r['branch'][:40]:40} {r['sha'][:10]} {r.get('scope')}")
+    return 0
+
+
+def write_mode(a, mode):
+    p = Path(a.state_dir) / "control-mode"
+    p.write_text(mode)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["run", "status", "submit", "drain", "undrain", "down"])
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("--state-dir", default=os.environ.get("WARM_POOL_DIR", "/root/warm-pool"))
+    ap.add_argument("--size", type=int, default=int(os.environ.get("WARM_POOL_SIZE", "3")))
+    ap.add_argument("--max-leases", type=int, default=int(os.environ.get("WARM_POOL_MAX_LEASES", "5")),
+                    help="hard cap on leases alive at once, in any state")
+    ap.add_argument("--max-leases-per-day", type=int, default=int(os.environ.get("WARM_POOL_MAX_PER_DAY", "20")))
+    ap.add_argument("--max-inflight", type=int, default=2, help="leases being provisioned at once")
+    ap.add_argument("--lease-minutes", type=int, default=330)
+    ap.add_argument("--replace-margin-min", type=int, default=35,
+                    help="start a replacement this long before a lease's deadline")
+    ap.add_argument("--drain-margin-min", type=int, default=8, help="stop giving a lease jobs this close to its deadline")
+    ap.add_argument("--stagger-min", type=int, default=40)
+    ap.add_argument("--breaker", type=int, default=4, help="consecutive provisioning failures that stop leasing")
+    ap.add_argument("--poll-s", type=float, default=1.5)
+    ap.add_argument("--job-timeout-s", type=int, default=1800)
+    ap.add_argument("--lease-ref", default=os.environ.get("WARM_POOL_LEASE_REF", "ci/tunlion-worker-cache-20261020"))
+    ap.add_argument("--host-name", default="dovm")
+    ap.add_argument("--exclude", default=r"^(dependabot/|ci/devloop-results|gh-pages$)")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    d = Path(a.state_dir)
+    if a.cmd == "status":
+        return cmd_status(a)
+    if a.cmd == "submit":
+        sha, branch = (a.args + ["", "manual"])[:2]
+        if not SHA_RE.match(sha):
+            ap.error("submit needs a full 40-hex SHA")
+        (d / "submit").mkdir(parents=True, exist_ok=True)
+        (d / "submit" / f"{time.time_ns()}.json").write_text(json.dumps({"sha": sha, "branch": branch}))
+        print("queued", sha, branch)
+        return 0
+    if a.cmd in ("drain", "undrain", "down"):
+        d.mkdir(parents=True, exist_ok=True)
+        write_mode(a, {"drain": "drain", "undrain": "normal", "down": "down"}[a.cmd])
+        print("requested:", a.cmd, "(the service applies it within a second)")
+        return 0
+    pool = Pool(a)
+    signal.signal(signal.SIGTERM, lambda *_: pool.stop.set())
+    signal.signal(signal.SIGINT, lambda *_: pool.stop.set())
+
+    def mode_watch():
+        p = d / "control-mode"
+        while not pool.stop.is_set():
+            if p.exists():
+                m = p.read_text().strip()
+                p.unlink(missing_ok=True)
+                with pool.lock:
+                    if m == "down":
+                        pool.s["mode"] = "drain"
+                        for k, v in pool.live_leases().items():
+                            if v["state"] not in ("releasing",):
+                                pool.release(k, "down")
+                    elif m in ("drain", "normal"):
+                        pool.s["mode"] = m
+                        if m == "normal":
+                            pool.s["failures"] = 0
+                            pool.s["backoff_until"] = 0
+                    pool.save()
+                pool.event("mode", mode=m)
+            pool.stop.wait(1)
+
+    threading.Thread(target=mode_watch, daemon=True).start()
+    log("warm pool:", json.dumps({k: v for k, v in vars(a).items() if k not in ("args",)}))
+    pool.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
