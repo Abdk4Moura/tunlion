@@ -111,3 +111,101 @@ Nothing was rebuilt because of differing RUSTFLAGS, features or profiles between
 - **`build (aarch64-apple-darwin)` is the slowest required check (about 12.5 min)**, then `build (x86_64-pc-windows-msvc)` (about 9 to 12 min). Both build `--release` with fat LTO and one codegen unit. Making them faster means a different profile for the per-PR compile check, which changes what that check proves, so it needs an owner decision.
 - **Runner queueing.** Under load, jobs waited 10 to 25 minutes to start, more than any job ran. More shards mean more jobs; impact filtering offsets that for narrow changes.
 - **Local loop.** On a 4-core lease, `--profile fast-test` rebuilds peerloop's test binary in 5.2 s after a real edit and runs its lib tests in 8.7 s, about 14 s together.
+
+## Two lanes: the fast lane and the final boss
+
+CI is split by what a check needs to be true, not by how long it takes.
+
+| Lane | Gates | Runs | Where |
+|---|---|---|---|
+| **Fast lane** (`fast-lane` commit status) | every push | incremental `--profile fast-test` build of the crates the change can reach, then `cargo nextest` on their unit tests, the crates' own in-process `tests/`, the CLI binary's unit tests, and the deterministic simulation (`tunlion-peerloop --features sim`: `dst_sim` plus the `sim::` unit tests) | the warm pool: leased runners that stay up and keep their target dirs |
+| **Final boss** | merge | everything that needs a real kernel, a real network or a real platform: `Test` (full `cargo test --profile ci-test`, doctests, the l3 netns step), Gate Suite, Revoke Gates, browser gates, chaos, Windows and macOS builds and suites, Capability CI | GitHub-hosted runners, unchanged |
+
+The fast lane never replaces a final-boss check and never skips one: it is an extra, earlier verdict. Nothing in the final boss reads the fast lane's plan.
+
+### What the fast lane selects (scripts/fast_lane_plan.py)
+
+Per-crate impact on the workspace graph (`cargo metadata --no-deps`), failing open:
+
+- a changed path inside a workspace member selects that member and every member that depends on it (normal, dev or build dependency, transitively);
+- a browser-only or docs path (`ci_changes.is_browser_only`) selects nothing; a docs-only push gets a green verdict without a build;
+- an *open* crate is selected by every Rust change. A crate is open when its code can read outside its own directory (`../` paths, `CARGO_MANIFEST_DIR`, `current_dir`, `ancestors()`, a non-literal `include!`). Today that is `tunlion` (CLI tests scan other crates' sources), `tunlion-peerloop` (it `include_str!`s `cli/src/cli_def.rs`), `filament-pair`, `tunlion-transfer` and `tunlion-lan`;
+- any other path (`Cargo.lock`, the root `Cargo.toml`, `scripts/`, `.github/`, `backend/`, an unknown tree), an empty diff, or an unreadable graph selects every crate.
+
+The diff is taken from the merge base with `main` (for a push to `main`, from the commit's first parent). The CLI's `cli/tests/*.rs` suites spawn real daemons on real sockets with wall-clock timeouts, so they stay in the final boss; the fast lane runs the CLI binary's unit tests.
+
+When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the crate rules above are decided by it: a crate is tested when `ci_impact.shard_needed([its dir], changed)` says so (its path dependencies, every `../` input it names, its reviewed open constructs). The scan in `fast_lane_plan.py` is the fallback for older commits. Warmth comes only from the persistent incremental target dirs on the runner: sccache cannot cache linked units (test harnesses, bins, proc-macros) and the Actions cache is full, so neither is used.
+
+## The warm pool (scripts/warm-pool/)
+
+```
+ owner box (dovm): pool.py  -- coordinator only, never runs cargo
+   |  git ls-remote every 1.5 s      -> new branch heads become jobs
+   |  gh workflow run ci-dogfood.yml -> leases (worker mode, TUNLION_CI_WORKER_INVITE)
+   |  tunlion exec                   -> runner.sh on a lease
+   |  gh api statuses                -> `fast-lane` on the commit
+   v
+ lease 1..N (GitHub-hosted ubuntu, up to 330 min each, joined as ephemeral devices)
+   warm-pool/src      ONE git checkout, moved with `git checkout` (only changed files get new mtimes)
+   warm-pool/target   default-feature test sets      \
+   warm-pool/target-cli  the CLI binary's unit tests   } separate dirs so the three builds run in parallel
+   warm-pool/target-sim  peerloop with --features sim /
+```
+
+- **Pool.** `pool.py` keeps `--size` (default 3) leases serving. A lease is admitted only after its warm-up: the full fast lane on `main`'s tip. Lease lengths are staggered (330, 285, 240 ... minutes) so replacements never fall due together.
+- **Handover.** 35 minutes before a lease's deadline it turns *retiring*: it keeps serving, a replacement is requested, and the old lease is released once the replacement serves (or 8 minutes before its deadline). The replacement warms itself by building, which takes about 8 minutes on a 4-core runner while the old lease is still serving, so the pool never serves a cold job. See "Handover options" below for why a rebuild beats copying the target dir.
+- **Dispatch.** One job per runner, a FIFO queue when all are busy, and no shared target dirs. A job goes to the free runner that last built the same branch (commit affinity), else the least recently used. A newer push to a branch supersedes its queued job (the old commit gets an `error` status that says so). A commit already judged is not judged again (a branch cut from `main`'s tip, a fast-forward).
+- **Runner side.** `runner.sh job` fetches the commit, checks it out in the stable dir, plans with `fast_lane_plan.py` and runs `fast_lane_exec.py`: each test set builds with `cargo nextest list` and runs with `cargo nextest run --binaries-metadata`, so a set's tests run while the next set builds. The job runs detached (setsid) and prints `FASTLANE_RESULT {json}`; if the exec link drops, the pool reattaches with `runner.sh wait`.
+- **Failures.** A lost job is retried once on another runner, then reported as `error`. An idle runner that misses three health probes in a row, or whose workflow run has ended, is released. Provisioning failures back off 1, 2, 4 ... 60 minutes; four in a row open a breaker that stops leasing until `pool.py undrain`. This is the defence against the 2026-11-26 owner retry storm: the pool never re-requests in a tight loop.
+- **Hard caps.** At most `--max-leases` (default 5) leases alive at once in any state, including ones being requested or released; at most 2 being provisioned at once; at most `--max-leases-per-day` (default 20) requests per 24 h. Each lease spends one use of `TUNLION_CI_WORKER_INVITE`.
+
+### Operating it
+
+```sh
+scripts/warm-pool/install.sh                 # copy code to /root/warm-pool/app, install the unit
+systemctl enable --now tunlion-warm-pool     # start (and on boot)
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py status    # leases, queue, recent verdicts
+journalctl -u tunlion-warm-pool -f           # live log; /root/warm-pool/events.jsonl has every event
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py drain     # stop leasing, release runners as they idle
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py down      # release every lease now
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also resets the breaker)
+systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
+```
+
+Tunables go in `/root/warm-pool/pool.env` (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+
+`scripts/warm-pool/bench.py KIND RUNS` measures push-to-verdict from outside: it commits one line through the GitHub contents API on a throwaway `bench/` branch (`[skip ci]`, so no final-boss runs start), polls the commit's `fast-lane` status and deletes the branch.
+
+### Measured (2026-11-28, pool of 3 four-core leases, `main` at 1fa7b5fe7)
+
+Push-to-verdict from outside (`bench.py`): a one-line code change committed on a fresh branch, until the commit's `fast-lane` status is final.
+
+| change | runs | median | min | max |
+|---|---:|---:|---:|---:|
+| one line in `cli/src/main.rs` | 7 | 17.7 s | 16.4 s | 18.3 s |
+| one line in `crates/filament-peerloop/src/lib.rs` | 7 | 29.5 s | 24.5 s | 31.0 s |
+| one line in `docs/fast-test-loop.md` | 7 | 4.8 s | 3.5 s | 5.7 s |
+
+Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a555a96b, 5 runs each, started right after `main` had moved: cli median 21.7 s (15.2 to 45.9), peerloop 28.2 s (26.4 to 78.5), docs 4.7 s (4.0 to 4.8). The slow runs are each runner's first job after the move, which rebuilds what changed on `main` since its last checkout; later runs match the table above.
+
+- cli: 2.5 s outside the runner (commit, poll interval, status round trip), 1 s fetch + checkout + plan, 4.4 s build, 8.5 s for the CLI's 978 unit tests.
+- peerloop: the three builds run in parallel in 10 to 16 s (they share 4 cores), then the CLI unit tests (about 10 s) are the tail. Sequential builds and test runs measured 48 s; overlapping them brought it to about 26 s on the runner.
+- A new lease: 1.7 to 5.8 min to a serving device, 6.6 to 14.5 min to warm three target dirs from nothing, 15 to 16 min from request to admission. A replacement is requested 35 minutes before a deadline, so this never reaches a job. In the measured window (38 jobs) no job ran on a cold target dir; the slowest builds (36 to 110 s) were commits far from the runner's last checkout (a different base, or a branch that touched peerloop right after one that did not).
+
+### Handover options
+
+| option | cost | verdict |
+|---|---|---|
+| rebuild on the new lease before admission (used) | 6.6 to 14.5 min of lease time, zero job latency, no shared storage | robust, free |
+| Actions cache of the target dir | restore measured at 16 s for 3 GB, but the repo's Actions cache is at its 10 GB limit (11.7 GB in use), a 4 to 6 GB entry would evict the final boss's caches, it saves only when a lease ends at its deadline, and a fresh checkout's mtimes make cargo rebuild every workspace crate unless the checkout is pinned to the cached commit first | rejected |
+| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dovm is the heavy work dovm must not do | rejected |
+| R2 sccache (rbuild) | helps only third-party crates; its credentials are rbuild's, not this repo's | not used |
+
+### The remaining gap to ~12 s
+
+The floor on a 4-core lease is build plus the slowest test binary: 4.4 s + 8.5 s for a CLI change, and for peerloop three parallel builds that share four cores. What would close it:
+
+1. **An always-on box with more cores** (16+). The three builds stop contending and the CLI unit tests' 22.6 s of total test time spreads across more threads (the longest single test is 4.1 s). Expected: cli about 9 s, peerloop about 12 s, plus 2.5 s of round trips. This also removes leases, invite uses and the 15-minute warm-up.
+2. **A push hook instead of polling** (a webhook to dovm): saves the 0.75 s average poll delay.
+3. **Virtual time in the slow unit tests** (section 4.2): `transfer_history::tests::concurrent_process_append_preserves_both_outcomes` (4.1 s) and the `l2::h1_tests` sessions (2.0 s, 0.8 s) bound the CLI set; peerloop's `warm_identity_tests` (5.1 s, 3.0 s) bound its set.
+4. **Cranelift for the workspace crates** (section 1.2: 4.2 s rebuilds) once the CLI's clap stack overflow and the crypto AVX-512 abort are handled.

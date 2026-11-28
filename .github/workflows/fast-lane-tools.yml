@@ -1,0 +1,34 @@
+name: Fast lane tools
+
+# Unit tests for the fast-lane planner (scripts/fast_lane_plan.py) and a
+# syntax check of the warm-pool scripts. Not a required check; the pool itself
+# runs on leases (docs/fast-test-loop.md).
+on:
+  pull_request:
+    paths:
+      - 'scripts/fast_lane_plan.py'
+      - 'scripts/test_fast_lane_plan.py'
+      - 'scripts/ci_changes.py'
+      - 'scripts/warm-pool/**'
+      - '.github/workflows/fast-lane-tools.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Planner tests
+        run: python3 scripts/test_fast_lane_plan.py -v
+      - name: Syntax
+        run: |
+          bash -n scripts/warm-pool/runner.sh
+          bash -n scripts/warm-pool/install.sh
+          python3 -m py_compile scripts/warm-pool/pool.py scripts/warm-pool/fast_lane_exec.py scripts/warm-pool/bench.py
