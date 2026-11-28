@@ -30,6 +30,7 @@ gen keeps the session its socket was given).
 import os
 import re
 import secrets
+import socket
 import threading
 import time as _time
 from collections import deque
@@ -66,6 +67,44 @@ def _push(event, payload, **kw):
     if event in _DROP_PUSH:
         return
     emit(event, payload, **kw)
+
+
+# Linux's TCP_THIN_LINEAR_TIMEOUTS (16; Python's socket module has no name for
+# it). Getattr first in case a later Python adds one.
+_TCP_THIN_LINEAR_TIMEOUTS = getattr(socket, "TCP_THIN_LINEAR_TIMEOUTS", 16)
+
+
+def _tune_signaling_tcp(environ):
+    """Make a signaling socket's pushes leave promptly on a lossy, high-RTT link.
+
+    A signaling socket is a thin stream: small events, rarely more than a few
+    segments in flight. On such a stream TCP has too few segments in flight to
+    get duplicate acks, so every lost segment waits for the retransmission
+    timer, which doubles on each further loss, and everything queued behind it
+    waits too. Measured 2026-11-28 with 20 % loss and 800 ms RTT on a device: the
+    retransmission timer went 1.7 s, 3.3 s, 6.6 s while the device's
+    `known-peer` and a peer's transport-offer sat queued behind it, 12 s with
+    nothing delivered. TCP_THIN_LINEAR_TIMEOUTS keeps the timer linear for
+    the first retransmissions while fewer than four segments are in flight
+    (Linux tcp_thin_linear_timeouts). TCP_NODELAY stops a small push from
+    waiting for the previous segment's ack. Best effort: a socket we cannot
+    reach (a proxy in front, another server) is left as it is.
+    """
+    sock = None
+    try:
+        if "eventlet.input" in environ:
+            sock = environ["eventlet.input"].get_socket()
+        elif "gunicorn.socket" in environ:
+            sock = environ["gunicorn.socket"]
+    except Exception:
+        sock = None
+    if sock is None:
+        return
+    for opt in (socket.TCP_NODELAY, _TCP_THIN_LINEAR_TIMEOUTS):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, 1)
+        except (OSError, AttributeError):
+            pass
 
 
 def _norm_code(raw):
@@ -1023,6 +1062,7 @@ def register(socketio, registry, poll_watch=None):
 
     @socketio.on("connect")
     def on_connect():
+        _tune_signaling_tcp(request.environ)
         local_sids.add(request.sid)
         registry.refresh([request.sid])  # liveness lease from the first moment
         _tel("connect", sid=request.sid)

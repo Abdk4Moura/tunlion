@@ -682,6 +682,28 @@ fn bound_unacked(tcp: &tokio::net::TcpStream) -> Option<std::time::Duration> {
     }
 }
 
+/// Keep the retransmission timer linear on this thin stream (Linux and
+/// Android `TCP_THIN_LINEAR_TIMEOUTS`), best effort.
+///
+/// A signaling socket rarely has more than a few small segments in flight, too
+/// few for duplicate acks, so each lost segment waits for the retransmission
+/// timer, which doubles on every further loss while everything written after
+/// it waits too. With 20 % loss at 800 ms RTT (2026-11-28) one event's
+/// retransmissions ran 1.7 s, 3.3 s, 6.6 s apart. With the option the kernel
+/// keeps the timer at its base value for the first retransmissions while
+/// fewer than four segments are in flight, and backs off as before after
+/// that, so a dead path still ends at [`UNACKED_BOUND`].
+fn thin_stream(tcp: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let _ = socket2::SockRef::from(tcp).set_thin_linear_timeouts(true);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = tcp;
+    }
+}
+
 /// Connect, complete both handshakes, and start the read loop.
 ///
 /// Returns once the Socket.IO namespace is joined, so a caller that immediately
@@ -714,6 +736,9 @@ async fn connect_inner(base_url: &str, tx: mpsc::UnboundedSender<Incoming>) -> R
             .await
             .with_context(|| format!("websocket connect to {url}"))?;
     let unacked_bound = tcp_of(&stream).and_then(bound_unacked);
+    if let Some(tcp) = tcp_of(&stream) {
+        thin_stream(tcp);
+    }
     let (writer, mut reader) = stream.split();
     let writer: Writer = Arc::new(Mutex::new(Some(writer)));
     let (stop_tx, stop_rx) = watch::channel(false);
