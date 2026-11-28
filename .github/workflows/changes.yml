@@ -21,6 +21,17 @@ on:
       rust:
         description: "'false' only when the change provably cannot affect the CLI"
         value: ${{ jobs.classify.outputs.rust }}
+      # test.yml's crate shards (scripts/ci_impact.py). 'false' only when the
+      # change provably cannot reach that shard's crates; callers test != 'false'.
+      peerloop:
+        description: "'false' only when the change cannot reach tunlion-peerloop's tests"
+        value: ${{ jobs.classify.outputs.peerloop }}
+      crates_rest:
+        description: "'false' only when the change cannot reach the other crates' tests"
+        value: ${{ jobs.classify.outputs.crates_rest }}
+      windows_crates:
+        description: "'false' only when the change cannot reach the Windows crate tests"
+        value: ${{ jobs.classify.outputs.windows_crates }}
 
 jobs:
   classify:
@@ -28,6 +39,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.c.outputs.rust }}
+      peerloop: ${{ steps.c.outputs.peerloop }}
+      crates_rest: ${{ steps.c.outputs.crates_rest }}
+      windows_crates: ${{ steps.c.outputs.windows_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
