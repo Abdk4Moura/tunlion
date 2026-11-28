@@ -435,6 +435,63 @@ fn test_cert_renewal_writes_stay_off_the_loop() {
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
+/// Owner roster push: the primary mints the roster (`mint_roster`), which
+/// writes its owner state durably when the epoch or the validity changes,
+/// and pushes it to every live link; each member stores a newer roster
+/// (`verify_and_store_roster`), also a durable write. With every disk slower
+/// than the loop budget, none of it may run on the event loop: the
+/// loop-budget oracle fires on `roster-push` (owner) or `Control:roster`
+/// (member) if it does. A member must accept the roster only after the
+/// owner wrote its state, and the epoch must not move or repeat across an
+/// owner restart.
+#[test]
+fn test_roster_push_writes_stay_off_the_loop() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 45_000;
+    cfg.fleet_primary = Some("alpha".to_string());
+    cfg.restart_node = Some(("alpha".to_string(), 20_000, 23_000));
+    cfg.schedule = ["alpha", "bravo", "charlie"]
+        .iter()
+        .map(|n| ScheduledFault {
+            at_ms: 0,
+            fault: Fault::SlowDisk { node: n.to_string(), write_ms: 1_500 },
+        })
+        .collect();
+    let out = SimWorld::run(cfg.clone());
+    let again = SimWorld::run(cfg);
+    let lines: Vec<(usize, &str, u64, &str)> = out
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.message.contains("roster: "))
+        .map(|(i, e)| (i, e.node.as_str(), e.at_ms, e.message.as_str()))
+        .collect();
+    println!("ROSTER: {lines:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    let written: Vec<usize> = lines
+        .iter()
+        .filter(|(_, n, _, m)| *n == "alpha" && m.contains("owner state written"))
+        .map(|(i, ..)| *i)
+        .collect();
+    // The first mint writes epoch 1; the restarted owner reads it back and
+    // does not write (or reissue) an epoch again.
+    assert_eq!(written.len(), 1, "owner state writes: {lines:?}");
+    for member in ["bravo", "charlie"] {
+        let accepted: Vec<(usize, &str)> = lines
+            .iter()
+            .filter(|(_, n, _, m)| *n == member && m.contains("accepted epoch"))
+            .map(|(i, _, _, m)| (*i, *m))
+            .collect();
+        // Not vacuous: the roster reached the member, under the slow disk.
+        assert_eq!(accepted.len(), 1, "{member} accepted: {accepted:?}");
+        assert!(accepted[0].1.contains("accepted epoch 1 "), "{member}: {accepted:?}");
+        // Pushed only after the owner's durable write.
+        assert!(accepted[0].0 > written[0], "{member} accepted before the owner wrote its state");
+    }
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
+}
+
 /// Receive completion: the fsync of the received file, the whole-file check
 /// and the rename. With the receiver's disk slower than the loop budget,
 /// none of it may run on the event loop: the loop-budget oracle fires on

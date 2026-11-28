@@ -4,7 +4,9 @@ use crate::sim_rt::{SimHashMap, SimHashSet};
 use filament_transport::clock::Instant;
 use filament_transport::net::Ev;
 use serde_json::{Value, json};
+use filament_transport::net::Transport;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A link absent from a channel/room digest is retired only after its transport
@@ -39,6 +41,61 @@ pub(super) const DIGEST_ACTIVE_MS: u64 = 3_000;
 pub enum DigestSurface {
     Channel,
     Room,
+}
+
+/// How long one roster or grant push may wait on a link before it counts as
+/// not delivered (and is re-tried on the next tick).
+const PUSH_SEND_BOUND: Duration = Duration::from_millis(750);
+
+/// One bounded push: delivered only if the send finished, without error,
+/// within `PUSH_SEND_BOUND`.
+async fn push_bounded(t: &Arc<dyn Transport>, msg: &Value) -> bool {
+    tokio::time::timeout(PUSH_SEND_BOUND, t.send_control(msg))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
+/// What the owner's mint job returns: the roster and, per live link (pid and
+/// link generation), that device's grant set. Each was written durably, when
+/// it changed, before it was returned.
+pub(super) struct OwnerMint {
+    roster: Option<String>,
+    grants: Vec<(String, u32, Option<String>)>,
+}
+
+/// One link's share of a push round.
+struct PlannedPush {
+    t: Arc<dyn Transport>,
+    roster: Option<Value>,
+    grants: Option<((u64, u64), Value)>,
+}
+
+/// What a push round delivered: the roster mark with the live links it was
+/// meant for and the ones it reached, and the grant marks that were sent.
+pub(super) struct OwnerSent {
+    roster: Option<((u64, u64, HashSet<String>), HashSet<String>)>,
+    grants: Vec<(String, (u64, u64))>,
+}
+
+/// The owner push round in flight, if any (see `Conn::roster_maintenance`).
+#[derive(Default)]
+pub(super) enum OwnerPush {
+    #[default]
+    Idle,
+    Minting {
+        task: tokio::task::JoinHandle<()>,
+        slot: Arc<Mutex<Option<OwnerMint>>>,
+    },
+    Sending {
+        task: tokio::task::JoinHandle<()>,
+        slot: Arc<Mutex<Option<OwnerSent>>>,
+    },
+}
+
+impl OwnerPush {
+    fn is_idle(&self) -> bool {
+        matches!(self, OwnerPush::Idle)
+    }
 }
 
 /// Digest reconciliation, deferred-departure tracking, and owner roster/grant
@@ -89,6 +146,8 @@ pub struct DigestTracker {
     /// Owner-only: the `(epoch, valid_until)` of the fleet grant set last
     /// delivered on each link, so an unchanged set is not resent every tick.
     pub(super) fleet_grants_pushed: HashMap<String, (u64, u64)>,
+    /// Owner-only: the roster/grant push round in flight.
+    pub(super) owner_push: OwnerPush,
 }
 
 impl DigestTracker {
@@ -130,75 +189,36 @@ impl Conn {
         self.digest.clear_surface_absent(surface, pid);
     }
 
-    /// Owner-only: mint the current roster and push it to every live link whose
-    /// view is stale (membership changed = new epoch, validity refreshed = new
-    /// valid_until, or a newly-established link). A push that fails is dropped
-    /// silently here; the next tick re-tries because `roster_pushed` still holds
-    /// the old mark, so a lost push is not a fact we swallow.
-    pub async fn roster_maintenance(&mut self) {
-        let Some(blob_json) = self.host.roster_snapshot_json() else {
-            return;
-        };
-        let Ok(blob) = serde_json::from_str::<Value>(&blob_json) else {
-            return;
-        };
-        let epoch = blob["epoch"].as_u64().unwrap_or(0);
-        let until = blob["valid_until"].as_u64().unwrap_or(0);
-        let live: HashSet<String> = self
-            .links
-            .iter()
-            .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
-            .map(|(pid, _)| pid.clone())
-            .collect();
-        let should_push = match &self.digest.roster_pushed {
-            None => true,
-            Some((e, u, pids)) => *e != epoch || *u != until || *pids != live,
-        };
-        if !should_push {
-            return;
+    /// Owner-only roster and fleet-grant push, run without holding the loop.
+    ///
+    /// Minting a roster or a grant set writes its state file (a tmp write, an
+    /// fsync and a rename) when the epoch or the validity changes, and each push
+    /// may wait up to `PUSH_SEND_BOUND` on a link. Both used to run inline in
+    /// the `roster-push` stretch, so a slow disk or a stalled link held the
+    /// event loop. Now one round is in flight at a time, in two steps:
+    ///
+    /// 1. mint (when `due`): the snapshots are taken on a blocking thread. The
+    ///    state file is written there, before the snapshot is returned, so a
+    ///    roster or a grant set is only ever handed out after its durable
+    ///    write, and a crash never reissues an epoch.
+    /// 2. push: once the mint reports back (`Ev::BuildWake`), the loop decides
+    ///    which links are stale, exactly as before, and hands the sends to a
+    ///    task. Each send is still bounded at `PUSH_SEND_BOUND`; a send that
+    ///    times out or fails is not counted as delivered. On a later pass the
+    ///    marks are advanced for the links that were reached only, so a missed
+    ///    push is re-tried next tick.
+    ///
+    /// Called on every loop pass; `due` is the 5 s tick that starts a round.
+    pub fn roster_maintenance(&mut self, due: bool) {
+        self.harvest_owner_push();
+        if due && self.digest.owner_push.is_idle() {
+            self.start_owner_mint();
         }
-        let mut msg = blob.clone();
-        msg["type"] = json!("roster");
-        let mut pushed_to: HashSet<String> = HashSet::new();
-        let mut sends = tokio::task::JoinSet::new();
-        for pid in &live {
-            if let Some(t) = self.transport_of(pid) {
-                let msg = msg.clone();
-                let pid = pid.clone();
-                sends.spawn(async move {
-                    let sent = tokio::time::timeout(
-                        Duration::from_millis(750),
-                        t.send_control(&msg),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                    (pid, sent)
-                });
-            }
-        }
-        while let Some(result) = sends.join_next().await {
-            if let Ok((pid, true)) = result {
-                pushed_to.insert(pid);
-            }
-        }
-        if pushed_to.len() != live.len() {
-            // A failed push is a fact worth surfacing: a spoke that missed it
-            // stays stale until the next successful push. Re-tried next tick.
-            let missed = live.len() - pushed_to.len();
-            self.log.say(&format!(
-                "  {} roster push did not reach {missed} device(s); will retry",
-                self.log.paint(Tone::Warn, self.log.glyph_warn())
-            ));
-        }
-        self.digest.roster_pushed = Some((epoch, until, pushed_to));
     }
 
-    /// Owner-only: deliver each live link's device the owner-signed grant set
-    /// ABOUT THAT DEVICE, when it changed (new epoch or refreshed validity) or
-    /// the link is new. Each device only ever receives its own set. A failed
-    /// send is retried next tick because the mark is not advanced.
-    pub async fn fleet_grants_maintenance(&mut self) {
-        let targets: Vec<(String, [u8; 32])> = self
+    /// Step 1: snapshot the roster and every live link's grant set off the loop.
+    fn start_owner_mint(&mut self) {
+        let targets: Vec<(String, u32, [u8; 32])> = self
             .links
             .iter()
             .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
@@ -211,19 +231,102 @@ impl Conn {
                     let (name, _) = l.expected_secret.as_ref()?;
                     self.host.device_cert_for(name).map(|c| c.device_pub)
                 })?;
-                Some((pid.clone(), dev))
+                Some((pid.clone(), l.generation, dev))
             })
             .collect();
+        let host = self.host.clone();
+        let slot: Arc<Mutex<Option<OwnerMint>>> = Default::default();
+        let out = slot.clone();
+        let wake = self.tx.clone();
+        let task = tokio::spawn(async move {
+            let mint = crate::sim_rt::run_blocking(move || OwnerMint {
+                roster: host.roster_snapshot_json(),
+                grants: targets
+                    .into_iter()
+                    .map(|(pid, generation, dev)| (pid, generation, host.fleet_grants_snapshot_json(&dev)))
+                    .collect(),
+            })
+            .await;
+            if let Ok(m) = mint {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+                let _ = wake.send(Ev::BuildWake);
+            }
+        });
+        self.digest.owner_push = OwnerPush::Minting { task, slot };
+    }
+
+    /// Apply whatever the round in flight finished with.
+    fn harvest_owner_push(&mut self) {
+        match std::mem::take(&mut self.digest.owner_push) {
+            OwnerPush::Idle => {}
+            OwnerPush::Minting { task, slot } => {
+                let done = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match done {
+                    Some(mint) => self.start_owner_sends(mint),
+                    // A mint that panicked yields nothing: the round is over.
+                    None if task.is_finished() => {}
+                    None => self.digest.owner_push = OwnerPush::Minting { task, slot },
+                }
+            }
+            OwnerPush::Sending { task, slot } => {
+                let done = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match done {
+                    Some(sent) => self.apply_owner_sent(sent),
+                    None if task.is_finished() => {}
+                    None => self.digest.owner_push = OwnerPush::Sending { task, slot },
+                }
+            }
+        }
+    }
+
+    /// Step 2: decide what is stale against the links as they are now, and
+    /// send it. One task per link, the roster first, then that link's grants.
+    fn start_owner_sends(&mut self, mint: OwnerMint) {
+        let live: HashSet<String> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        let mut per_pid: Vec<(String, PlannedPush)> = Vec::new();
+
+        // Roster: re-push on a new epoch, a refreshed validity or a new link.
+        let roster = mint
+            .roster
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .and_then(|blob| {
+                let epoch = blob["epoch"].as_u64().unwrap_or(0);
+                let until = blob["valid_until"].as_u64().unwrap_or(0);
+                let should_push = match &self.digest.roster_pushed {
+                    None => true,
+                    Some((e, u, pids)) => *e != epoch || *u != until || *pids != live,
+                };
+                should_push.then(|| {
+                    let mut msg = blob;
+                    msg["type"] = json!("roster");
+                    (epoch, until, msg)
+                })
+            });
+        if let Some((_, _, msg)) = &roster {
+            let mut pids: Vec<&String> = live.iter().collect();
+            pids.sort();
+            for pid in pids {
+                if let Some(t) = self.transport_of(pid) {
+                    per_pid.push((pid.clone(), PlannedPush { t, roster: Some(msg.clone()), grants: None }));
+                }
+            }
+        }
+
+        // Grants: each link's own set, when it changed or the link is new. Only
+        // to the link the set was minted for (same generation).
         self.digest.fleet_grants_pushed.retain(|pid, _| self.links.contains_key(pid));
-        let mut pending = Vec::new();
-        for (pid, target) in targets {
-            let Some(blob) = self
-                .host
-                .fleet_grants_snapshot_json(&target)
-                .and_then(|j| serde_json::from_str::<Value>(&j).ok())
-            else {
+        for (pid, generation, blob) in mint.grants {
+            let Some(blob) = blob.and_then(|j| serde_json::from_str::<Value>(&j).ok()) else {
                 continue;
             };
+            if !live.contains(&pid) || self.link(&pid).is_none_or(|l| l.generation != generation) {
+                continue;
+            }
             let mark = (
                 blob["epoch"].as_u64().unwrap_or(0),
                 blob["valid_until"].as_u64().unwrap_or(0),
@@ -233,24 +336,72 @@ impl Conn {
             }
             let mut msg = blob;
             msg["type"] = json!("fleet-grants");
-            if let Some(t) = self.transport_of(&pid) {
-                pending.push((pid, mark, t, msg));
+            if let Some(i) = per_pid.iter().position(|(p, _)| *p == pid) {
+                per_pid[i].1.grants = Some((mark, msg));
+            } else if let Some(t) = self.transport_of(&pid) {
+                per_pid.push((pid, PlannedPush { t, roster: None, grants: Some((mark, msg)) }));
             }
         }
-        let mut sends = tokio::task::JoinSet::new();
-        for (pid, mark, t, msg) in pending {
-            sends.spawn(async move {
-                let sent = tokio::time::timeout(
-                    Duration::from_millis(750),
-                    t.send_control(&msg),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok());
-                (pid, mark, sent)
-            });
+
+        if roster.is_none() && per_pid.is_empty() {
+            return;
         }
-        while let Some(result) = sends.join_next().await {
-            if let Ok((pid, mark, true)) = result {
+        let roster_mark = roster.map(|(e, u, _)| (e, u, live));
+        let slot: Arc<Mutex<Option<OwnerSent>>> = Default::default();
+        let out = slot.clone();
+        let wake = self.tx.clone();
+        let task = tokio::spawn(async move {
+            let mut sends = tokio::task::JoinSet::new();
+            for (pid, p) in per_pid {
+                sends.spawn(async move {
+                    let roster = match p.roster {
+                        Some(msg) => Some(push_bounded(&p.t, &msg).await),
+                        None => None,
+                    };
+                    let grants = match p.grants {
+                        Some((mark, msg)) => push_bounded(&p.t, &msg).await.then_some(mark),
+                        None => None,
+                    };
+                    (pid, roster, grants)
+                });
+            }
+            let mut sent = OwnerSent {
+                roster: roster_mark.map(|m| (m, HashSet::new())),
+                grants: Vec::new(),
+            };
+            while let Some(result) = sends.join_next().await {
+                let Ok((pid, roster, grants)) = result else { continue };
+                if roster == Some(true) {
+                    if let Some((_, reached)) = sent.roster.as_mut() {
+                        reached.insert(pid.clone());
+                    }
+                }
+                if let Some(mark) = grants {
+                    sent.grants.push((pid, mark));
+                }
+            }
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(sent);
+            let _ = wake.send(Ev::BuildWake);
+        });
+        self.digest.owner_push = OwnerPush::Sending { task, slot };
+    }
+
+    /// Advance the marks for the links the round reached.
+    fn apply_owner_sent(&mut self, sent: OwnerSent) {
+        if let Some(((epoch, until, live), reached)) = sent.roster {
+            if reached.len() != live.len() {
+                // A failed push is a fact worth surfacing: a spoke that missed it
+                // stays stale until the next successful push. Re-tried next tick.
+                let missed = live.len() - reached.len();
+                self.log.say(&format!(
+                    "  {} roster push did not reach {missed} device(s); will retry",
+                    self.log.paint(Tone::Warn, self.log.glyph_warn())
+                ));
+            }
+            self.digest.roster_pushed = Some((epoch, until, reached));
+        }
+        for (pid, mark) in sent.grants {
+            if self.links.contains_key(&pid) {
                 self.digest.fleet_grants_pushed.insert(pid, mark);
             }
         }

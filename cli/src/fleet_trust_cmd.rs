@@ -3,7 +3,7 @@
 //! The owner device authors a grant ABOUT another of its devices. It is kept
 //! here as plain local state; the daemon signs the current set about each
 //! target with the owner key and delivers it over the link to that target only
-//! (`Conn::fleet_grants_maintenance`). The target judges it with
+//! (`Conn::roster_maintenance`). The target judges it with
 //! `filament_cap::fleet_grants::judge_grant_set` and keeps it outside its
 //! capability store.
 //!

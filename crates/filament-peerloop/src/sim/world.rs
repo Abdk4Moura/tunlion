@@ -199,7 +199,21 @@ struct SimHost {
     fleet_member: Option<Arc<SimFleetMember>>,
     /// The node's disk: a received file's fsync takes its write latency.
     disk: Arc<SimDisk>,
+    /// This node's name, its fleet (when it is a member) and its store, for
+    /// the owner roster a primary mints.
+    node: String,
+    fleet: Option<Arc<SimFleet>>,
+    store: Arc<SimStore>,
+    log: Arc<dyn LogSink>,
 }
+
+/// The roster clock. Production mints against the wall clock; the sim fixes
+/// "now" so a roster's bytes replay. It lies after any real wall clock a run
+/// can see, so the spoke's expiry check (which reads the wall clock) passes.
+/// With a fixed clock the validity is never refreshed: only a membership
+/// change (and the first mint) writes the owner state.
+const SIM_ROSTER_NOW: u64 = 4_000_000_000;
+const SIM_ROSTER_TTL: u64 = 15 * 60;
 
 #[async_trait]
 impl HostServices for SimHost {
@@ -240,8 +254,38 @@ impl HostServices for SimHost {
         crate::recv::store::channel_of(secret)
     }
 
+    /// As production `roster::mint_roster`: a primary snapshots the other
+    /// members, moves the epoch or the validity by the production rule
+    /// (`roster::next_roster_mark`) and, when either changed, writes the owner
+    /// state durably on this node's disk before it returns the signed roster.
+    /// Any other node holds no owner key and mints nothing.
     fn roster_snapshot_json(&self) -> Option<String> {
-        None
+        let f = self.fleet.as_ref().filter(|f| f.is_primary(&self.node))?;
+        let devices = f.roster_devices(&self.node);
+        let hash = crate::recv::roster::snapshot_hash(&devices);
+        let (pe, ph, pu) = self.store.owner_roster_state();
+        let (epoch, valid_until) = crate::recv::roster::next_roster_mark(
+            pe,
+            &ph,
+            pu,
+            &hash,
+            SIM_ROSTER_NOW,
+            SIM_ROSTER_TTL,
+        );
+        let roster = filament_id::MeshRoster {
+            owner_pub: f.owner_pub(),
+            epoch,
+            valid_until,
+            devices,
+        };
+        let sig = f.sign_roster(&roster).ok()?;
+        if epoch != pe || valid_until != pu {
+            self.store.save_owner_roster_state(epoch, hash, valid_until);
+            self.log.debug(&format!("roster: owner state written, epoch {epoch}"));
+        }
+        let mut blob = roster.to_json();
+        blob["sig"] = serde_json::json!(hex::encode(sig));
+        serde_json::to_string(&blob).ok()
     }
 
     fn fleet_rv_present(&self) -> bool {
@@ -648,13 +692,40 @@ impl RecvIdentity for SimIdentity {
         self.base.is_armed()
     }
 
+    /// As production `roster::verify_and_store_roster` for a fleet member:
+    /// the owner key and the signature are checked, an expired or not newer
+    /// roster is a no-op, and a newer one is one durable write.
     fn verify_and_store_roster(
         &self,
         v: &Value,
         from_pub: &[u8; 32],
         now: u64,
     ) -> Result<bool> {
-        self.base.verify_and_store_roster(v, from_pub, now)
+        if self.fleet.is_none() {
+            return self.base.verify_and_store_roster(v, from_pub, now);
+        }
+        let Some(roster) = filament_id::MeshRoster::from_json(v) else {
+            anyhow::bail!("malformed roster");
+        };
+        if roster.owner_pub != *from_pub {
+            anyhow::bail!("roster owner does not match the owner key in this device's certificate");
+        }
+        let sig: [u8; 64] = hex::decode(v["sig"].as_str().unwrap_or(""))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("roster signature has the wrong length"))?;
+        roster.verify(&sig)?;
+        if roster.valid_until <= now {
+            return Ok(false);
+        }
+        let (seen_epoch, seen_until) = match self.store.stored_roster() {
+            Some((e, u)) => (Some(e), Some(u)),
+            None => (None, None),
+        };
+        if !crate::recv::roster::roster_is_newer(roster.epoch, roster.valid_until, seen_epoch, seen_until) {
+            return Ok(false);
+        }
+        self.store.store_roster(roster.epoch, roster.valid_until);
+        Ok(true)
     }
 
     fn verify_depart(
@@ -986,6 +1057,10 @@ fn spawn_daemon(
         ctl_slot: ctl_slot.clone(),
         fleet_member: fleet.as_ref().map(|(_, m)| m.clone()),
         disk: net.disk(&spec.name),
+        node: spec.name.clone(),
+        fleet: fleet.as_ref().map(|(f, _)| f.clone()),
+        store: store.clone(),
+        log: log.clone(),
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
