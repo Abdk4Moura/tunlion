@@ -1,0 +1,289 @@
+//! The QUIC endpoint setup and the pair-secret handshake: TLS configs that
+//! give an encrypted pipe, and the keying-material MAC that authenticates it.
+
+use super::*;
+
+// =============================================================== TLS configs ==
+
+/// Client verifier that accepts ANY server cert. This is SAFE here and ONLY
+/// here: authentication does NOT come from the PKI, it comes from the
+/// keying-material MAC bound to the pair secret (below). A wrong/forged cert
+/// still produces a valid encrypted pipe, but the post-handshake MAC fails
+/// unless the peer holds the secret. We deliberately skip CA validation.
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Explicit ring provider, we never rely on a process-default crypto provider
+/// (webrtc + reqwest both pull rustls into the tree; the default is ambiguous).
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// rung-2 reuses these QUIC configs verbatim, same ALPN, same accept-any-cert +
+/// keying-material auth, only the underlying socket differs (a punched one).
+/// Keep idle direct-QUIC links alive across NAT UDP-mapping timeouts. Residential
+/// NAT drops an idle UDP mapping in ~30-120s, but CONTAINER/relay paths (e.g. a
+/// Coder workspace behind DERP) evict far faster, observed ~10s: a warm link gone
+/// idle for ten seconds is already dead, yet quinn (and is_alive) only notice it
+/// at max_idle_timeout, so warm-reuse grabs the zombie and the next ssh/pty hangs.
+/// A 7s keepalive sits UNDER that ~10s window, so the mapping is refreshed before
+/// it dies (the link stays genuinely alive across idle gaps); max_idle_timeout
+/// (must exceed 2x the keepalive) then closes a TRULY dead peer in ~21s so
+/// teardown and warm-link liveness checks see it instead of hanging on a zombie.
+fn direct_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut tc = quinn::TransportConfig::default();
+    tc.keep_alive_interval(Some(std::time::Duration::from_secs(7)));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(21)) {
+        tc.max_idle_timeout(Some(idle));
+    }
+    // 2 Gbps × 1 ms RTT = ~250 KB BDP. Raise all windows well above that so
+    // the pipe stays full and the congestion controller can probe beyond the
+    // initial slow-start cwnd. 16 MB each is generous both ways.
+    tc.stream_receive_window(quinn::VarInt::from_u32(16_777_216));
+    tc.receive_window(quinn::VarInt::from_u32(33_554_432));
+    tc.send_window(16_777_216_u64);
+    // Congestion control: BBR by default (tolerates non-congestion loss).
+    // CUBIC can be selected via TUNLION_CUBIC=1 — it responds more
+    // aggressively to policer loss (rate-limit drops), which can hold closer
+    // to the link ceiling on policed paths (e.g. DO 2 Gbps VM cap).
+    if std::env::var("TUNLION_CUBIC").map(|v| v == "1").unwrap_or(false) {
+        use quinn_proto::congestion::CubicConfig;
+        tc.congestion_controller_factory(Arc::new(CubicConfig::default()));
+    } else {
+        tc.congestion_controller_factory(Arc::new(quinn_proto::congestion::BbrConfig::default()));
+    }
+    // L3 data plane: enable QUIC unreliable DATAGRAMs (the serve_tun path rides
+    // these, not the reliable streams L2 uses, to avoid TCP-over-TCP meltdown).
+    // A 1 MiB receive ring absorbs bursts; advertising it lets the peer send to us.
+    tc.datagram_receive_buffer_size(Some(1024 * 1024));
+    tc.datagram_send_buffer_size(1024 * 1024);
+    Arc::new(tc)
+}
+
+fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
+    let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()])
+        .context("self-signed cert")?;
+    let cert_der = CertificateDer::from(ck.cert.der().clone());
+    let key_der = PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .context("server tls versions")?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der.into())
+        .context("server single cert")?;
+    crypto.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+
+    let qsc = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+        .context("quic server config")?;
+    let mut sc = quinn::ServerConfig::with_crypto(Arc::new(qsc));
+    sc.transport_config(direct_transport_config());
+    Ok(sc)
+}
+
+pub fn server_config() -> Result<quinn::ServerConfig> {
+    server_config_with_alpn(&[ALPN])
+}
+
+/// The LAN listener accepts both the frozen direct ALPN and the pairing
+/// carrier. Only the LAN adapter ever uses this config.
+pub(crate) fn server_config_lan() -> Result<quinn::ServerConfig> {
+    server_config_with_alpn(&[ALPN, PAIR_ALPN])
+}
+
+fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .context("client tls versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![alpn.to_vec()];
+
+    let qcc = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
+        .context("quic client config")?;
+    let mut cc = quinn::ClientConfig::new(Arc::new(qcc));
+    cc.transport_config(direct_transport_config());
+    Ok(cc)
+}
+
+pub fn client_config() -> Result<quinn::ClientConfig> {
+    client_config_with_alpn(ALPN)
+}
+
+/// Client config for the pairing carrier only: a pairing dial never offers
+/// `filament-direct/1`, so it can never be answered by a direct-only listener.
+pub(crate) fn pair_client_config() -> Result<quinn::ClientConfig> {
+    client_config_with_alpn(PAIR_ALPN)
+}
+
+/// Bind a quinn endpoint on an EPHEMERAL UDP port that BOTH accepts and dials
+/// (simultaneous-open over one socket). Returns the endpoint and its port.
+/// Uses socket2 for large SO_RCVBUF/SO_SNDBUF to reduce UDP packet loss at
+/// high throughput (the default ~208KB kernel buffer overflows at ~1.2 Gbps).
+///
+/// TESTS THAT REACH FOR THIS MUST BOUND EVERY AWAIT -- see the note at the top of
+/// the test module below. An unbounded await in a test does not fail, it HANGS,
+/// and a hang has no verdict at all: no failing test name, no count, just a job
+/// that times out and reads as infrastructure.
+pub fn bind_endpoint_with_context(context: &crate::TransportContext) -> Result<(BoundEndpoint, u16)> {
+    #[cfg(feature = "sim")]
+    if let Some(backend) = context.direct_backend() {
+        let port = backend.bind_port()?;
+        return Ok((BoundEndpoint::Sim { port }, port));
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        let _ = context;
+        bind_endpoint()
+    }
+    #[cfg(feature = "sim")]
+    {
+        let (ep, port) = bind_endpoint()?;
+        Ok((BoundEndpoint::Real(ep), port))
+    }
+}
+
+pub fn bind_endpoint() -> Result<(Endpoint, u16)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .context("socket2 UDP socket")?;
+    let buf_size: usize = 8 * 1024 * 1024; // 8 MiB
+    sock.set_recv_buffer_size(buf_size)
+        .or_else(|_| sock.set_recv_buffer_size(4 * 1024 * 1024))
+        .or_else(|_| sock.set_recv_buffer_size(1024 * 1024))
+        .context("set SO_RCVBUF")?;
+    sock.set_send_buffer_size(buf_size)
+        .or_else(|_| sock.set_send_buffer_size(4 * 1024 * 1024))
+        .or_else(|_| sock.set_send_buffer_size(1024 * 1024))
+        .context("set SO_SNDBUF")?;
+    sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())
+        .context("bind socket")?;
+    let port = sock.local_addr().context("sock local addr")?.as_socket().unwrap().port();
+    let socket: std::net::UdpSocket = sock.into();
+    socket.set_nonblocking(true).context("set nonblocking")?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
+    let mut ep = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server_config()?),
+        runtime.wrap_udp_socket(socket)?,
+        runtime,
+    )?;
+    ep.set_default_client_config(client_config()?);
+    Ok((ep, port))
+}
+
+// ====================================================== authenticated handshake
+
+/// 32-byte RFC-5705 exporter value, the session-unique channel binding. A
+/// MITM relay terminating TLS on each leg gets a DIFFERENT value, so the MAC it
+/// would have to forward cannot validate against its own peer's binding.
+pub(crate) fn keying_material(conn: &quinn::Connection) -> Result<[u8; 32]> {
+    keying_material_label(conn, KEYING_MATERIAL_LABEL)
+}
+
+fn keying_material_label(conn: &quinn::Connection, label: &[u8]) -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, label, b"")
+        .map_err(|e| anyhow!("export_keying_material failed: {e:?}"))?;
+    Ok(out)
+}
+
+/// The pairing session's channel binding. Role separation happens in the
+/// caller: both ends add `|host` or `|joiner` to the hex of this value, so a
+/// confirmation cannot be reflected onto the other role.
+pub(crate) fn pairing_keying_material(conn: &quinn::Connection) -> Result<[u8; 32]> {
+    keying_material_label(conn, PAIR_KEYING_MATERIAL_LABEL)
+}
+
+/// Auth tag: HMAC(transport_key, keying_material || who). `who` direction-tags
+/// the tag so each side's tag differs and neither can be reflected back.
+pub(crate) fn auth_tag(tkey: &[u8; 32], km: &[u8; 32], who: &str) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(32 + 16);
+    msg.extend_from_slice(km);
+    msg.push(b'|');
+    msg.extend_from_slice(who.as_bytes());
+    hmac_sha256_raw(tkey, &msg)
+}
+
+/// Run the mutual confirm-MAC over a fresh bidirectional QUIC stream BEFORE any
+/// transfer byte. Both sides SEND their tag and VERIFY the peer's; mismatch ⇒
+/// reject. `is_dialer` only decides the two direction tags (so dialer-tag and
+/// acceptor-tag are distinct and can't be reflected). On success the stream is
+/// returned for reuse as the control/data stream.
+pub(crate) async fn authenticate(
+    conn: &quinn::Connection,
+    tkey: &[u8; 32],
+    is_dialer: bool,
+) -> Result<(SendStream, RecvStream)> {
+    let km = keying_material(conn)?;
+    let (my_who, their_who) = if is_dialer { ("dialer", "acceptor") } else { ("acceptor", "dialer") };
+    let my_tag = auth_tag(tkey, &km, my_who);
+    let their_expected = auth_tag(tkey, &km, their_who);
+
+    // Dialer opens the auth stream; acceptor accepts it. Deterministic so the
+    // two sides never both wait.
+    let (mut send, mut recv) = if is_dialer {
+        conn.open_bi().await.context("open auth stream")?
+    } else {
+        conn.accept_bi().await.context("accept auth stream")?
+    };
+
+    // Exchange tags. 32-byte fixed frame each way; no length prefix needed.
+    send.write_all(&my_tag).await.context("write auth tag")?;
+    let mut peer_tag = [0u8; 32];
+    recv.read_exact(&mut peer_tag).await.context("read auth tag")?;
+
+    if !ct_eq(&peer_tag, &their_expected) {
+        // Don't leak which byte differed; the log marker is for the gates.
+        bail!("DIRECT-AUTH-FAIL: pair-secret MAC mismatch, rejecting peer");
+    }
+    Ok((send, recv))
+}
+
