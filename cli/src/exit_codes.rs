@@ -1029,7 +1029,17 @@ mod tests {
         // up's codes. status's own codes are decided in one function,
         // status_exit_code, and asserted below.
         let sources: [(&str, &str); 7] = [
-            ("send", concat!(include_str!("send_cmd.rs"), include_str!("send_report.rs"), include_str!("send_source.rs"))),
+            (
+                "send",
+                concat!(
+                    include_str!("send_cmd.rs"),
+                    include_str!("send_cmd/policy.rs"),
+                    include_str!("send_cmd/spool.rs"),
+                    include_str!("send_cmd/wording.rs"),
+                    include_str!("send_report.rs"),
+                    include_str!("send_source.rs")
+                ),
+            ),
             ("sync", include_str!("sync_cmd.rs")),
             ("exec", include_str!("exec_send.rs")),
             ("reach", include_str!("ping.rs")),
