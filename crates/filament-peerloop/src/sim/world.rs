@@ -751,7 +751,12 @@ impl RecvIdentity for SimIdentity {
 
     fn make_fleet_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
         match &self.fleet {
-            Some((_, m)) => m.make_hello(cb, name),
+            // The production sequence rule over this node's disk.
+            Some((_, m)) => {
+                let seq = filament_overlay::next_announce_seq_in(&*self.store);
+                self.log.debug(&format!("sim: fleet-hello announce seq {seq}"));
+                m.make_hello(seq, cb, name)
+            }
             None => anyhow::bail!("sim identity has no fleet cert"),
         }
     }

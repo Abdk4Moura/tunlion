@@ -390,6 +390,61 @@ fn test_first_fleet_hello_index_write_stays_off_the_loop() {
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
+/// Every `fleet-hello` carries an announce sequence that must stay strictly
+/// increasing across a restart (`filament_overlay::next_announce_seq_at`), so
+/// it is kept on disk. With every disk slower than the loop budget, taking the
+/// next number must not wait for that disk on the event loop: the hello is
+/// signed in the `ChannelReady` handler, and the loop-budget oracle fires
+/// there if it does. The numbers must still only go up, also after alpha
+/// restarts, or its siblings would refuse its announces.
+#[test]
+fn test_fleet_hello_announce_seq_stays_off_the_loop() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 45_000;
+    cfg.restart_node = Some(("alpha".to_string(), 20_000, 23_000));
+    cfg.schedule = ["alpha", "bravo", "charlie"]
+        .iter()
+        .map(|n| ScheduledFault {
+            at_ms: 0,
+            fault: Fault::SlowDisk { node: n.to_string(), write_ms: 1_500 },
+        })
+        .collect();
+    let out = SimWorld::run(cfg.clone());
+    let again = SimWorld::run(cfg);
+    let seqs: Vec<(u64, u64)> = out
+        .events
+        .iter()
+        .filter(|e| e.node == "alpha")
+        .filter_map(|e| {
+            let (_, n) = e.message.split_once("sim: fleet-hello announce seq ")?;
+            Some((e.at_ms, n.trim().parse().ok()?))
+        })
+        .collect();
+    let verified = |node: &str, after_ms: u64| {
+        out.events
+            .iter()
+            .filter(|e| e.node == node && e.at_ms >= after_ms && e.message.contains("step=verified"))
+            .count()
+    };
+    println!("ALPHA_SEQS: {seqs:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    // Not vacuous: alpha signed hellos before and after its restart, and its
+    // siblings verified them on both sides of it.
+    assert!(seqs.iter().any(|(t, _)| *t < 20_000), "no hello before the restart: {seqs:?}");
+    assert!(seqs.iter().any(|(t, _)| *t >= 23_000), "no hello after the restart: {seqs:?}");
+    for member in ["bravo", "charlie"] {
+        assert!(verified(member, 0) > 0, "{member} verified no hello");
+        assert!(verified(member, 23_000) > 0, "{member} verified no hello after alpha restarted");
+    }
+    // Strictly increasing over the whole run, the restart included.
+    assert!(
+        seqs.windows(2).all(|w| w[1].1 > w[0].1),
+        "announce sequence went back: {seqs:?}"
+    );
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
+}
+
 /// A certificate renewal writes on both ends: the owner upserts the renewed
 /// certificate into its device record before it acks
 /// (`renew_device_cert`), and the requester writes its own certificate

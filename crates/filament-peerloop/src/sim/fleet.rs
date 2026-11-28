@@ -7,7 +7,7 @@
 //! production `verify_hello` over the link's channel binding.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -59,7 +59,6 @@ pub struct SimFleetMember {
     /// (`renewal::renewal_due` in production, which reads the wall clock; the
     /// sim states it, so a run does not depend on when it happened).
     renewal_due: AtomicBool,
-    announce_seq: AtomicU64,
 }
 
 impl SimFleetMember {
@@ -86,16 +85,16 @@ impl SimFleetMember {
         self.renewal_due.store(false, Ordering::Relaxed);
     }
 
-    /// The production hello shape: an announce bound to `cb` plus our cert.
+    /// The production hello shape: an announce with sequence `seq`, bound to
+    /// `cb`, plus our cert. The caller takes `seq` from the node's store.
     #[cfg(feature = "fleet")]
-    pub fn make_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
-        let seq = self.announce_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    pub fn make_hello(&self, seq: u64, cb: &[u8], name: &str) -> Result<Value> {
         let announce = self.overlay.announce(seq, cb);
         Ok(filament_fleet::build_hello(&announce, &self.cert(), name))
     }
 
     #[cfg(not(feature = "fleet"))]
-    pub fn make_hello(&self, _cb: &[u8], _name: &str) -> Result<Value> {
+    pub fn make_hello(&self, _seq: u64, _cb: &[u8], _name: &str) -> Result<Value> {
         anyhow::bail!("fleet is not compiled into this build")
     }
 }
@@ -137,7 +136,6 @@ impl SimFleet {
                     overlay,
                     cert: Mutex::new(cert),
                     renewal_due: AtomicBool::new(due.contains(name)),
-                    announce_seq: AtomicU64::new(0),
                 }),
             );
         }
@@ -240,7 +238,7 @@ mod tests {
         let names = vec!["alpha".to_string()];
         let f = SimFleet::new(9, &names).unwrap();
         let cb = [5u8; 32];
-        let hello = f.member("alpha").unwrap().make_hello(&cb, "alpha").unwrap();
+        let hello = f.member("alpha").unwrap().make_hello(1, &cb, "alpha").unwrap();
         let ok = filament_fleet::verify_hello(&hello, &cb, &f.owner_pub(), filament_id::now_secs())
             .unwrap();
         assert_eq!(ok.device_pub, f.member("alpha").unwrap().device_pub());

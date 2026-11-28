@@ -161,20 +161,59 @@ pub fn addr_v4_from_pubkey(pubkey: &[u8; 32]) -> std::net::Ipv4Addr {
 /// Path-taking form, so the persistence behaviour is testable without mutating
 /// the process environment (which races under parallel test execution).
 pub fn next_announce_seq_at(path: &std::path::Path) -> u64 {
-    let current = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(1)
-        });
+    next_announce_seq_in(&FileSeqStore::new(path))
+}
+
+/// Where the announce sequence lives: a file beside the identity key in
+/// production ([`FileSeqStore`]), the node's simulated disk in the sim.
+pub trait SeqStore: Send + Sync {
+    /// The stored value, `None` when there is none or it does not parse.
+    fn load(&self) -> Option<u64>;
+    /// Store `value`. Best effort: a failed write is not an error (see
+    /// [`next_announce_seq_at`]).
+    fn store(&self, value: u64);
+}
+
+/// The sequence file: one decimal number, owner-only.
+pub struct FileSeqStore {
+    path: std::path::PathBuf,
+}
+
+impl FileSeqStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl SeqStore for FileSeqStore {
+    fn load(&self) -> Option<u64> {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+    }
+    fn store(&self, value: u64) {
+        let _ = write_owner_only(&self.path, value.to_string().as_bytes());
+    }
+}
+
+/// The first value when nothing is stored: the current time in seconds, never
+/// 0 (see [`next_announce_seq_at`]).
+fn seq_floor() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+/// [`next_announce_seq_at`] over any [`SeqStore`]: one load and one store per
+/// call.
+pub fn next_announce_seq_in(store: &dyn SeqStore) -> u64 {
+    let current = store.load().unwrap_or_else(seq_floor);
     let next = current.saturating_add(1);
     // Best-effort persist. If this fails we still return a value the receiver
     // will accept for this session; the next restart falls back to the branch
     // above rather than to zero.
-    let _ = write_owner_only(path, next.to_string().as_bytes());
+    store.store(next);
     next
 }
 
