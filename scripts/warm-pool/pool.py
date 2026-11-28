@@ -10,6 +10,7 @@ and testing happens on the leases (scripts/warm-pool/runner.sh).
     pool.py run      [options]   the service (systemd: deploy/warm-pool/)
     pool.py status   [--json]    pool, queue and recent verdicts
     pool.py submit   SHA BRANCH  queue a job by hand
+    pool.py retire   LABEL       hand a lease over now (replacement first)
     pool.py drain                stop leasing; release runners as they idle
     pool.py undrain              resume normal operation
     pool.py down                 release every lease now (cancel + forget)
@@ -612,7 +613,17 @@ class Pool:
         for f in sorted((self.dir / "submit").glob("*.json")):
             try:
                 j = json.loads(f.read_text())
-                if SHA_RE.match(j["sha"]):
+                if "retire" in j:
+                    # Hand a lease over now, as if its deadline were near: a
+                    # replacement warms, then the old one is released.
+                    with self.lock:
+                        l = self.s["leases"].get(j["retire"])
+                        if l and l["state"] in SERVING:
+                            l["expires"] = min(l["expires"], time.time() + self.a.replace_margin_min * 60 - 1)
+                            l["early_retire"] = True
+                            self.save()
+                    self.event("retire_requested", lease=j["retire"], found=bool(l))
+                elif SHA_RE.match(j["sha"]):
                     with self.lock:
                         base = j.get("base") or self.s["heads"].get("main") or j["sha"]
                     self.enqueue(j["sha"], j.get("branch", "manual"), base, full=bool(j.get("full")))
@@ -730,7 +741,7 @@ def write_mode(a, mode):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["run", "status", "submit", "drain", "undrain", "down"])
+    ap.add_argument("cmd", choices=["run", "status", "submit", "retire", "drain", "undrain", "down"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state-dir", default=os.environ.get("WARM_POOL_DIR", "/root/warm-pool"))
     ap.add_argument("--size", type=int, default=int(os.environ.get("WARM_POOL_SIZE", "3")))
@@ -761,6 +772,13 @@ def main():
         (d / "submit").mkdir(parents=True, exist_ok=True)
         (d / "submit" / f"{time.time_ns()}.json").write_text(json.dumps({"sha": sha, "branch": branch}))
         print("queued", sha, branch)
+        return 0
+    if a.cmd == "retire":
+        if not a.args:
+            ap.error("retire needs a lease label (see status)")
+        (d / "submit").mkdir(parents=True, exist_ok=True)
+        (d / "submit" / f"{time.time_ns()}.json").write_text(json.dumps({"retire": a.args[0]}))
+        print("retire requested:", a.args[0])
         return 0
     if a.cmd in ("drain", "undrain", "down"):
         d.mkdir(parents=True, exist_ok=True)
