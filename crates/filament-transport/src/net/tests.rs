@@ -1,5 +1,5 @@
 use super::*;
-use super::resolve::{cached_addrs_from_doc, host_port_from_url};
+use super::resolve::cached_addrs_from_doc;
 use super::signaling::{roster_from_ack, spawn_signal_forwarder};
 
 /// A waking sink puts the event straight on the channel (no task, so it

@@ -1288,6 +1288,7 @@ impl Transport for DataChannelTransport {
 
 mod resolve;
 mod signaling;
+use resolve::{host_port_from_url, resolve_warm};
 pub use resolve::{fetch_auto_room, fetch_config, http_get_json, is_stun_only, ServerConfig};
 pub use signaling::{
     connect_signaling, connect_signaling_owned, heartbeat, reconnect_signaling, reconnect_signaling_owned,
