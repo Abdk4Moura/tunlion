@@ -19,6 +19,7 @@ on:
       - 'crates/filament-transport/src/turn_bridge.rs'
       - 'crates/filament-transport/src/turn_bridge_tests.rs'
       - 'crates/filament-transport/src/net.rs'
+      - 'crates/filament-transport/src/net/**'
       - 'crates/filament-transport/src/http.rs'
       - 'crates/filament-transport/Cargo.toml'
       - 'cli/tests/turn-stream-gates.sh'
