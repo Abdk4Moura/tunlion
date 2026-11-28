@@ -102,7 +102,7 @@ Nothing was rebuilt because of differing RUSTFLAGS, features or profiles between
 ### 5.2 What changed
 - **Sharding (#811).** The Linux suite runs as four jobs on separate runners (CLI, peerloop, other crates, l3) and Windows as two (CLI, crates). The required checks `cargo test (linux)` / `cargo test (windows)` are small jobs that pass only when every shard passed. The uncacheable compiles now overlap instead of queueing behind each other.
 - **cargo-nextest (#812).** Every test.yml suite runs under nextest, followed by `cargo test --doc` with the same arguments. Test execution (not compile) of the CLI suite went from 40 s to 33 s on Linux and 23 s to 18 s on Windows. Each test also runs in its own process.
-- **Impact filtering (#813).** `scripts/ci_impact.py` lets a crate shard skip when the change provably cannot reach its crates (see that file's docstring for the four conditions). A CLI-only change runs only the two CLI shards.
+- **Impact filtering (#817).** `scripts/ci_impact.py` lets a crate shard skip when the change provably cannot reach its crates (see that file's docstring for the four conditions). A CLI-only change runs only the two CLI shards.
 - **Prelinked dependency dylib: not done.** With mold, linking the peerloop test binary takes 0.31 s and the CLI test binary 0.33 s of a 5.2 s / 7.5 s incremental rebuild under `--profile fast-test` after a real edit. A dylib could save at most that, so it is not a clear win.
 
 ### 5.3 What is left toward seconds
