@@ -208,6 +208,47 @@ def self_test() -> int:
     expect(is_browser_only("frontend/package.json"), "frontend deps are browser-only")
     expect(not is_browser_only("scripts/ci_changes.py"), "scripts are not browser-only")
 
+    # Per-crate impact (scripts/ci_impact.py): skips only what provably cannot
+    # be reached, runs everything on any doubt.
+    from ci_impact import shards
+    from check_crate_test_loop import loop_crates
+
+    loop = loop_crates(ROOT)
+
+    def run(diff):
+        return {k: v[0] for k, v in shards(diff, loop).items()}
+
+    every = {"peerloop": True, "crates_rest": True, "windows_crates": True}
+    expect(run(None) == every, "unknown paths run every shard")
+    expect(run([]) == every, "an empty diff runs every shard")
+    expect(run(["Cargo.lock"]) == every, "Cargo.lock runs every shard")
+    expect(run(["Cargo.toml"]) == every, "the root manifest (profiles) runs every shard")
+    expect(run(["cli/src/main.rs", ".github/workflows/test.yml"]) == every, "a workflow change runs every shard")
+    expect(run(["crates/no-such-crate/src/lib.rs"]) == every, "a path under an unknown crate runs every shard")
+    expect(run(["crates/filament-pair/src/lib.rs"]) == every, "a crate every shard depends on runs every shard")
+    expect(run(["cli/src/main.rs"]) == {"peerloop": False, "crates_rest": False, "windows_crates": False},
+           "a CLI-only change skips the crate shards")
+    expect(run(["cli/src/cli_def.rs"])["peerloop"] is True,
+           "peerloop's include_str! of cli/src/cli_def.rs makes that file a peerloop input")
+    expect(run(["crates/tunlion-core/src/lib.rs"]) == {"peerloop": False, "crates_rest": True, "windows_crates": False},
+           "a tunlion-core change runs only the shard that tests it")
+    expect(run(["crates/filament-peerloop/src/lib.rs"])["crates_rest"] is True,
+           "tunlion-core depends on peerloop, so a peerloop change runs the rest shard too")
+
+    from ci_impact import OPEN_PATTERNS
+
+    def opens(line):
+        return any(p.search(line) for p in OPEN_PATTERNS)
+
+    for line in ('let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("x");', 'let up = dir.join("..");',
+                 'for d in here.ancestors() {', 'let r = std::env::current_exe().unwrap().parent().unwrap();',
+                 'let cwd = std::env::current_dir()?;', 'include_str!(concat!(env!("SRC"), "/x"))',
+                 'include!(some_macro!())'):
+        expect(opens(line), f"an escape the scanner must treat as open: {line}")
+    for line in ('let exe = std::env::current_exe()?;', 'cmd.current_dir(&home);',
+                 'include_str!("../tests/x.txt")', 'include!(concat!(env!("OUT_DIR"), "/gen.rs"));'):
+        expect(not opens(line), f"not an escape: {line}")
+
     # Checker, on the real workflows.
     real = load()
     errs = check(real)

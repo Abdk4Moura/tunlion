@@ -14,6 +14,12 @@ passed on GitHub, so a wrong "skip" would wave a broken CLI through; a wrong
 "run" only costs minutes.
 
 Writes `rust=true|false` to $GITHUB_OUTPUT and prints the reasoning.
+
+When rust=true it also writes one `true|false` per test.yml crate shard
+(`peerloop`, `crates_rest`, `windows_crates`), from scripts/ci_impact.py: a
+shard is `false` only when the change provably cannot reach its crates. Every
+doubt, error or unknown writes `true`, and the callers test `!= 'false'`, so a
+missing output also runs the shard.
 """
 from __future__ import annotations
 
@@ -89,17 +95,36 @@ def changed_paths() -> tuple[list[str] | None, str]:
         if not (_has_commit(base) and _has_commit(head)):
             return None, "pull request base or head commit is not in the checkout"
         # Three dots: what the PR changes relative to where it branched, not
-        # what landed on the base since.
-        return _git("diff", "--name-only", f"{base}...{head}").splitlines(), f"{event} {base[:8]}...{head[:8]}"
+        # what landed on the base since. --no-renames: a moved file must list
+        # its old path too, or a file moved out of a crate would hide that the
+        # crate changed.
+        return _git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines(), f"{event} {base[:8]}...{head[:8]}"
     if event == "push":
         before, after = payload.get("before", ""), payload.get("after", "")
         if not (_has_commit(before) and _has_commit(after)):
             return None, "push has no usable 'before' commit (new branch or force push)"
-        return _git("diff", "--name-only", before, after).splitlines(), f"push {before[:8]}..{after[:8]}"
+        return _git("diff", "--name-only", "--no-renames", before, after).splitlines(), f"push {before[:8]}..{after[:8]}"
     return None, f"event '{event or 'unknown'}' always runs everything"
 
 
+def shard_outputs(paths: list[str] | None) -> dict[str, str]:
+    """{shard: 'true'|'false'} for test.yml's crate shards. Fails open."""
+    from ci_impact import shards  # noqa: PLC0415 (keeps the classifier importable alone)
+    from check_crate_test_loop import loop_crates  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    root = Path(__file__).resolve().parent.parent
+    rust_paths = None if paths is None else [p for p in paths if p.strip() and not is_browser_only(p)]
+    decided = shards(rust_paths, loop_crates(root))
+    out = {}
+    for name, (run, why) in sorted(decided.items()):
+        out[name] = "true" if run else "false"
+        print(f"{name}={out[name]}: {why}")
+    return out
+
+
 def main() -> int:
+    paths = None
     try:
         paths, source = changed_paths()
         if paths is None:
@@ -112,10 +137,15 @@ def main() -> int:
     except Exception as e:  # fail open: an error must never skip tests
         rust, why = True, f"could not classify the change ({e!r}); running everything"
     print(f"rust={'true' if rust else 'false'}: {why}")
+    lines = [f"rust={'true' if rust else 'false'}"]
+    try:
+        lines += [f"{k}={v}" for k, v in shard_outputs(paths).items()]
+    except Exception as e:  # fail open: no shard output means the shard runs
+        print(f"crate shards: could not decide ({e!r}); every shard runs")
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
-            f.write(f"rust={'true' if rust else 'false'}\n")
+            f.write("".join(line + "\n" for line in lines))
     return 0
 
 
