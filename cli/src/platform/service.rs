@@ -1,0 +1,870 @@
+use anyhow::Result;
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
+
+// --------------------------------------------------------- ServiceHost --
+
+/// Whether this process holds elevated privileges (root on Unix, an elevated
+/// token on Windows).
+///
+/// Shared with the Windows TUN backend: Wintun 0.5 reports only "Failed to
+/// create adapter" and discards the Win32 error, so the token state is what
+/// separates "not elevated" from an unrelated adapter failure.
+pub(crate) fn process_is_elevated() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        // #173: this used to return true unconditionally, on the
+        // assumption that the only caller was an already-elevated
+        // re-launch. It is ALSO the first, non-elevated call, so the UAC
+        // re-launch could never run. Query the token elevation state
+        // instead.
+        unsafe {
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn OpenProcessToken(h: isize, access: u32, tok: *mut isize) -> i32;
+                fn GetTokenInformation(tok: isize, cls: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32;
+                fn CloseHandle(h: isize) -> i32;
+            }
+            const TOKEN_QUERY: u32 = 0x0008;
+            const TOKEN_ELEVATION: u32 = 20;
+            let mut tok: isize = 0;
+            let h = GetCurrentProcess();
+            if OpenProcessToken(h, TOKEN_QUERY, &mut tok) == 0 {
+                return false;
+            }
+            let mut elev: u32 = 0;
+            let mut ret: u32 = 0;
+            let ok = GetTokenInformation(
+                tok,
+                TOKEN_ELEVATION,
+                (&mut elev as *mut u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret,
+            );
+            CloseHandle(tok);
+            ok != 0 && elev != 0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    { false }
+}
+
+/// The detected service manager on this platform.
+///
+/// Supports two install tiers:
+/// - **system**: privileged, kernel TUN, autostart at boot (requires admin).
+/// - **user**: unprivileged, userspace-only, autostart at logon.
+///
+/// `tunlion up --install` installs the user tier and nothing else. The system
+/// tier is only ever an explicit `--install --system`: a root service is a
+/// different consent from "keep receiving while I am logged in", and asking
+/// for it implicitly (the old "try system first" order) handed the receiver to
+/// root on any machine where elevation happened to succeed.
+///
+/// Every installer takes the daemon's argv as a LIST (`["up", "--shell", ..]`)
+/// and encodes it for its own format: a quoted systemd ExecStart, one plist
+/// `<string>` per element, a CommandLineToArgvW-safe command line. Splicing a
+/// pre-joined string was how the plist ended up with `--shell` as raw text
+/// between `<string>` elements, which launchd never passes as an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceHost {
+    Systemd,
+    Launchd,
+    WindowsService,
+    None,
+}
+
+/// Outcome of an install attempt.
+pub enum InstallResult {
+    /// Privileged system-level service installed. (There is no "fell back to
+    /// a user service" outcome: a declined elevation is an error, never a
+    /// quiet switch to the other tier.)
+    System,
+}
+
+/// On Android the app is the service manager: it runs `tunlion up --userspace`
+/// in its own foreground service, so there is nothing for `--install` to create.
+pub const ANDROID_NO_INSTALL: &str = "`up --install` is not available on Android: the Android app keeps the daemon running. Run `tunlion up --userspace` (the app does this for you).";
+
+impl ServiceHost {
+    pub fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if Self::has_systemd() { return ServiceHost::Systemd; }
+            ServiceHost::None
+        }
+        #[cfg(target_os = "macos")]
+        { ServiceHost::Launchd }
+        #[cfg(target_os = "windows")]
+        { ServiceHost::WindowsService }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        { ServiceHost::None }
+    }
+
+    pub fn supports_install(&self) -> bool {
+        !matches!(self, ServiceHost::None)
+    }
+
+    pub fn install_instructions(&self) -> &'static str {
+        match self {
+            ServiceHost::Systemd => "",
+            ServiceHost::Launchd => "On macOS, create a LaunchAgent plist in ~/Library/LaunchAgents/ and load it with launchctl.",
+            ServiceHost::WindowsService => "On Windows, create a Scheduled Task (trigger: at logon) or register a Service with sc.exe.",
+            ServiceHost::None if cfg!(target_os = "android") => ANDROID_NO_INSTALL,
+            ServiceHost::None => "No service manager detected. Start tunlion with `tunlion up` in a terminal, or configure your init system manually.",
+        }
+    }
+
+    /// Attempt privileged install (system-level). Returns Ok if the privileged
+    /// path completed, Err if elevation was declined or unavailable, or the
+    /// install itself failed. Never falls back to a user service: the caller
+    /// asked for a system one, and the other tier is a different thing.
+    ///
+    /// Linux does not come through here: `up --install --system` there is
+    /// `install_service::install_system_service`, which writes a unit with
+    /// `User=` and ambient CAP_NET_ADMIN instead of a bare root service.
+    pub fn install_system(&self, exe: &Path, argv: &[String]) -> Result<InstallResult> {
+        // If already elevated (root on unix, admin on Windows), do the actual
+        // system install directly. Otherwise, try to elevate.
+        if self.is_elevated() {
+            self.do_install_system(exe, argv)?;
+            return Ok(InstallResult::System);
+        }
+        let elevated = self.try_elevate(exe, argv)?;
+        if elevated {
+            return Ok(InstallResult::System);
+        }
+        Err(anyhow::anyhow!("elevation declined"))
+    }
+
+    fn is_elevated(&self) -> bool {
+        process_is_elevated()
+    }
+
+    fn do_install_system(&self, exe: &Path, argv: &[String]) -> Result<()> {
+        // No Linux arm. The one that lived here wrote a unit with no `User=`,
+        // so the receiver ran as root, and ignored both systemctl results.
+        // Linux's system tier is `up --install --system` (install_service.rs).
+        let _ = (exe, argv);
+        match self {
+            #[cfg(target_os = "windows")]
+            ServiceHost::WindowsService => {
+                // 0.8.5 (rec 4): a machine-wide Windows service cannot work yet.
+                // `sc create` registers the exe as an SCM service, but tunlion
+                // is a plain console program with no service protocol, so
+                // `sc start` always times out (exit 1053). Until that protocol
+                // exists, refuse clearly instead of half-installing. The default
+                // per-user autostart (HKCU Run) is unaffected and never reaches
+                // this path.
+                Err(anyhow::anyhow!(
+                    "a machine-wide Windows service is not supported yet: tunlion has no service protocol, \
+                     so the installed service could never start. The per-user autostart (the default) is \
+                     already installed. See #177."
+                ))
+            }
+            #[cfg(target_os = "macos")]
+            ServiceHost::Launchd => {
+                // The plist file is named after LAUNCHD_LABEL.
+                let plist = std::path::Path::new("/Library/LaunchDaemons/autumated.tunlion.plist");
+                std::fs::write(plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+                launchctl_bootstrap("system", plist)
+            }
+            ServiceHost::Systemd => Err(anyhow::anyhow!(
+                "a system service on Linux is `tunlion up --install --system`"
+            )),
+            _ => Err(anyhow::anyhow!("system install not supported")),
+        }
+    }
+
+    /// Install user-level autostart (no elevation needed).
+    pub fn install_user(&self, exe: &Path, argv: &[String]) -> Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            ServiceHost::Systemd => {
+                install_systemd_user(exe, argv)
+            }
+            #[cfg(target_os = "windows")]
+            ServiceHost::WindowsService => {
+                // #173: per-user autostart via HKCU Run. No elevation needed:
+                // autostarting a user's own file receiver at logon is not an
+                // administrative act, and the first-run wizard must not demand
+                // UAC for it (matches systemd --user and the LaunchAgent). A
+                // machine-wide service is the explicit --install-system path.
+                install_run_key(exe, argv)
+            }
+            #[cfg(target_os = "macos")]
+            ServiceHost::Launchd => {
+                install_launch_agent(exe, argv)
+            }
+            _ if cfg!(target_os = "android") => Err(anyhow::anyhow!(ANDROID_NO_INSTALL)),
+            _ => Err(anyhow::anyhow!("no service manager detected")),
+        }
+    }
+
+    /// Uninstall any previously-registered service or autostart.
+    pub fn uninstall(&self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            ServiceHost::Systemd => {
+                let _ = crate::platform::command("systemctl")
+                    .args(["--user", "disable", "--now", SYSTEMD_UNIT])
+                    .status();
+                let _ = crate::platform::command("systemctl")
+                    .args(["disable", "--now", SYSTEMD_UNIT])
+                    .status();
+            }
+            #[cfg(target_os = "windows")]
+            ServiceHost::WindowsService => {
+                // #173: `sc delete` needs admin; only run it when elevated (the
+                // machine-wide service path). The per-user autostart is removed
+                // with the HKCU Run entry, which needs no elevation.
+                if self.is_elevated() {
+                    let _ = crate::platform::command("sc")
+                        .args(["delete", WINDOWS_SERVICE_NAME])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                let _ = crate::platform::command("reg")
+                    .args([
+                        "delete",
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                        "/v", WINDOWS_AUTOSTART_NAME,
+                        "/f",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = crate::platform::command("schtasks")
+                    .args(["/delete", "/tn", WINDOWS_AUTOSTART_NAME, "/f"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            #[cfg(target_os = "macos")]
+            ServiceHost::Launchd => {
+                let _ = crate::platform::command("launchctl")
+                    .arg("bootout")
+                    .arg(format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }))
+                    .status();
+            }
+            _ => {}
+        }
+    }
+
+    /// Try to elevate and re-run ourselves with admin privileges. Returns
+    /// true if the elevation dialog was accepted, false if declined.
+    fn try_elevate(&self, exe: &Path, argv: &[String]) -> Result<bool> {
+        // The elevated child re-runs `up` with the same daemon flags plus the
+        // hidden `--install-system`, which makes it write the system service
+        // and exit. (The pkexec arm that lived here ran `<exe> --install-system
+        // <every flag as ONE argument>`, which clap rejects before any install.)
+        let elevated_argv = elevated_install_argv(argv);
+        let _ = (exe, &elevated_argv);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+
+            unsafe extern "system" {
+                fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32;
+                fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+                fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+                fn CloseHandle(h: isize) -> i32;
+                fn GetLastError() -> u32;
+            }
+
+            // SHELLEXECUTEINFOW, fields through hProcess. repr(C) keeps the
+            // Windows x64 layout (int nShow is followed by pointer alignment).
+            #[repr(C)]
+            struct SHELLEXECUTEINFOW {
+                cb_size: u32,
+                f_mask: u32,
+                hwnd: isize,
+                lp_verb: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show: i32,
+                h_inst_app: isize,
+                lp_id_list: isize,
+                lp_class: *const u16,
+                hkey_class: isize,
+                dw_hot_key: u32,
+                h_icon: isize,
+                h_process: isize,
+            }
+
+            const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+            const SW_HIDE: i32 = 0;
+
+            let exe_win: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let args = windows_args_line(&elevated_argv);
+            let args_win: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+            let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+
+            let mut sei = SHELLEXECUTEINFOW {
+                cb_size: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                f_mask: SEE_MASK_NOCLOSEPROCESS,
+                hwnd: 0,
+                lp_verb: verb.as_ptr(),
+                lp_file: exe_win.as_ptr(),
+                lp_parameters: args_win.as_ptr(),
+                lp_directory: std::ptr::null(),
+                n_show: SW_HIDE,
+                h_inst_app: 0,
+                lp_id_list: 0,
+                lp_class: std::ptr::null(),
+                hkey_class: 0,
+                dw_hot_key: 0,
+                h_icon: 0,
+                h_process: 0,
+            };
+
+            let ret = unsafe { ShellExecuteExW(&mut sei) };
+            if ret == 0 {
+                let code = unsafe { GetLastError() };
+                if code == 1223 {
+                    // ERROR_CANCELLED — user declined UAC
+                    return Ok(false);
+                }
+                anyhow::bail!("elevation failed to launch: {}", code);
+            }
+            let h = sei.h_process;
+            if h == 0 {
+                return Ok(false);
+            }
+            // #177: wait for the elevated child and read its exit code. The
+            // old ShellExecuteW returned the moment the UAC prompt was shown,
+            // so the parent claimed "installed as a system service" before the
+            // child had even run. A failed install must never print success.
+            unsafe {
+                WaitForSingleObject(h, 120_000); // generous bound; sc create is fast
+                let mut exit_code: u32 = 0;
+                GetExitCodeProcess(h, &mut exit_code);
+                CloseHandle(h);
+                if exit_code == 0 {
+                    return Ok(true);
+                }
+            }
+            anyhow::bail!("elevated install failed; the service was not created")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Each word is single-quoted for `sh` (do shell script runs sh), then
+            // the whole line is escaped for the AppleScript string around it.
+            let mut line = sh_quote(&exe.display().to_string());
+            for a in &elevated_argv {
+                line.push(' ');
+                line.push_str(&sh_quote(a));
+            }
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "do shell script \"{}\" with administrator privileges",
+                esc(&line)
+            );
+            let ok = crate::platform::command("osascript")
+                .args(["-e", &script])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            return Ok(ok);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        { Ok(false) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_systemd() -> bool {
+        Path::new("/run/systemd/system").is_dir()
+    }
+}
+
+// The names registered with the OS service managers (systemd unit
+// `tunlion.service`, launchd label `autumated.tunlion`, HKCU Run value and
+// scheduled task `Tunlion`, SCM service `tunlion`, firewall rule `Tunlion
+// QUIC`). Every start, stop, status, log, uninstall and sudoers rule must name
+// the SAME thing, and none may be filament's, since both tools can be
+// installed side by side. Pinned by `frozen_service_names`.
+pub(crate) const SYSTEMD_UNIT: &str = "tunlion";
+#[allow(dead_code)] // macOS only
+pub(super) const LAUNCHD_LABEL: &str = "autumated.tunlion";
+#[allow(dead_code)] // Windows only
+const WINDOWS_AUTOSTART_NAME: &str = "Tunlion";
+#[allow(dead_code)] // Windows only
+const WINDOWS_SERVICE_NAME: &str = "tunlion";
+#[allow(dead_code)] // Windows only
+const WINDOWS_FIREWALL_RULE: &str = "name=Tunlion QUIC";
+
+#[cfg(test)]
+mod frozen_service_names {
+    /// Each digest is SHA-256 of the literal (`printf '%s' '<name>' |
+    /// sha256sum`); a find-and-replace cannot keep a digest in step.
+    #[test]
+    fn frozen_service_names() {
+        use sha2::{Digest, Sha256};
+        for (name, value, digest) in [
+            ("SYSTEMD_UNIT", super::SYSTEMD_UNIT, "931e7d3a2f5b8af576a8b7401605527f62ef670364021e8b7ea8bbcd76a5b828"),
+            ("LAUNCHD_LABEL", super::LAUNCHD_LABEL, "1682586d67d66cdd3064800d94e8e5450f72a33a6410484969822f45977f8276"),
+            ("WINDOWS_AUTOSTART_NAME", super::WINDOWS_AUTOSTART_NAME, "5a48d0f29c16f94f2c7d9ec0ee1a94a814a225d4385e4ab8961ae3506bda6d21"),
+            ("WINDOWS_SERVICE_NAME", super::WINDOWS_SERVICE_NAME, "931e7d3a2f5b8af576a8b7401605527f62ef670364021e8b7ea8bbcd76a5b828"),
+            ("WINDOWS_FIREWALL_RULE", super::WINDOWS_FIREWALL_RULE, "bcc6d3bc87bccdca4e38f824d518b8509a592fd4635ad9322d6d9b7e22ec5bfa"),
+        ] {
+            let got: String = Sha256::digest(value.as_bytes())
+                .as_slice()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(got, digest, "frozen service name {name} changed");
+        }
+    }
+}
+
+// ----------------------------------------------- service argv encoders --
+//
+// The daemon's argv reaches four service formats. Each gets the SAME list and
+// encodes it for itself, so an argument is either passed exactly or the format
+// says it cannot be. These are pure so their output is unit-tested on every
+// platform, not just the one that ships the format.
+
+/// Escape text for an XML element body or attribute value.
+#[allow(dead_code)] // macOS (plist) and Windows (task XML) only
+pub(crate) fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A launchd plist that runs `exe` with `argv`, one `<string>` per element.
+#[allow(dead_code)] // macOS only
+pub(crate) fn launchd_plist(label: &str, exe: &Path, argv: &[String]) -> String {
+    let mut args = format!("    <string>{}</string>\n", xml_escape(&exe.display().to_string()));
+    for a in argv {
+        args.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args}  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+"#,
+        xml_escape(label)
+    )
+}
+
+/// One word for a systemd `ExecStart=` line. systemd expands `%` specifiers
+/// and `$VAR` everywhere in the line, so those are doubled; anything that
+/// would split or confuse the word is double-quoted with C-style escapes.
+fn systemd_word(s: &str) -> String {
+    let escaped = s.replace('%', "%%").replace('$', "$$");
+    let plain = !escaped.is_empty()
+        && escaped
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._,=:@+-%$".contains(c));
+    if plain {
+        return escaped;
+    }
+    let mut out = String::from("\"");
+    for c in escaped.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The `ExecStart=` value (without the key) that runs `exe` with `argv`.
+#[allow(dead_code)] // Linux only
+pub(crate) fn systemd_exec_start(exe: &Path, argv: &[String]) -> String {
+    let mut line = systemd_word(&exe.display().to_string());
+    for a in argv {
+        line.push(' ');
+        line.push_str(&systemd_word(a));
+    }
+    line
+}
+
+/// Service lines every tunlion systemd unit carries, user and system alike.
+///
+/// Remote shells (`tunlion shell`, `exec`) run as children of the daemon, so
+/// they live in its cgroup. With the default `KillMode=control-group` every
+/// restart (the 45 s watchdog, an upgrade, `down`) killed every session that
+/// had been opened through tunlion, including the one doing the upgrade.
+/// `KillMode=process` stops only the daemon, as sshd.service does for the same
+/// reason. `OOMPolicy=continue`: the default (`stop`) stops the whole service
+/// when the kernel OOM-kills any one process in it, so one runaway shell
+/// command would take the daemon down with it.
+pub(crate) const SYSTEMD_SESSION_LINES: &str = "KillMode=process\nOOMPolicy=continue\n";
+
+/// The per-user systemd unit `up --install` writes on Linux.
+#[allow(dead_code)] // Linux only
+pub(crate) fn systemd_user_unit(exe: &Path, argv: &[String]) -> String {
+    format!(
+        "[Unit]\nDescription=Tunlion drop target (trusted devices only)\nAfter=network-online.target\n\n[Service]\nType=notify\nExecStart={}\nRestart=always\nRestartSec=2\nWatchdogSec=45\n{SYSTEMD_SESSION_LINES}\n[Install]\nWantedBy=default.target\n",
+        systemd_exec_start(exe, argv)
+    )
+}
+
+/// The machine-wide unit `up --install --system` writes
+/// (`/etc/systemd/system/tunlion.service`).
+#[allow(dead_code)] // Linux only
+pub(crate) fn systemd_system_unit(user: &str, home: &str, exec_start: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Tunlion drop target (trusted devices only)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=notify\n\
+         User={user}\n\
+         Environment=HOME={home}\n\
+         Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+         ExecStart={exec_start}\n\
+         AmbientCapabilities=CAP_NET_ADMIN\n\
+         CapabilityBoundingSet=CAP_NET_ADMIN\n\
+         Restart=always\n\
+         RestartSec=2\n\
+         WatchdogSec=45\n\
+         {SYSTEMD_SESSION_LINES}\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+/// Quote one argument the way CommandLineToArgvW (and the MSVC runtime)
+/// splits it back: backslashes are literal except before a quote, where they
+/// must be doubled.
+#[allow(dead_code)] // Windows only
+fn windows_arg(s: &str) -> String {
+    if !s.is_empty() && !s.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '"')) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// The arguments part of a Windows command line (no program name).
+#[allow(dead_code)] // Windows only
+pub(crate) fn windows_args_line(argv: &[String]) -> String {
+    argv.iter().map(|a| windows_arg(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// A full Windows command line: quoted program, then the arguments.
+#[allow(dead_code)] // Windows only
+pub(crate) fn windows_command_line(exe: &Path, argv: &[String]) -> String {
+    let exe = format!("\"{}\"", exe.display());
+    if argv.is_empty() {
+        exe
+    } else {
+        format!("{exe} {}", windows_args_line(argv))
+    }
+}
+
+/// Single-quote one word for `sh`.
+#[allow(dead_code)] // macOS only (osascript elevation)
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The argv an elevated child runs: the daemon argv with the hidden
+/// `--install-system` added to `up`, so the child installs and exits.
+fn elevated_install_argv(argv: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = argv.to_vec();
+    let at = out.iter().position(|a| a == "up").map(|i| i + 1).unwrap_or(0);
+    if at == 0 {
+        out.insert(0, "up".into());
+        out.insert(1, "--install-system".into());
+    } else {
+        out.insert(at, "--install-system".into());
+    }
+    out
+}
+
+/// Run a command and turn anything but a zero exit into an error that names
+/// the command, so a caller can say exactly which step failed.
+#[allow(dead_code)] // Linux and macOS installers
+fn run_checked(program: &str, args: &[&str]) -> Result<()> {
+    let shown = std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match crate::platform::command(program).args(args).status() {
+        Ok(st) if st.success() => Ok(()),
+        Ok(st) => anyhow::bail!("`{shown}` failed ({st})"),
+        Err(e) => anyhow::bail!("could not run `{shown}`: {e}"),
+    }
+}
+
+// ------------------------------------------------- platform installers --
+
+#[cfg(target_os = "linux")]
+fn install_systemd_user(exe: &Path, argv: &[String]) -> Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let unit_dir = PathBuf::from(&home).join(".config/systemd/user");
+    std::fs::create_dir_all(&unit_dir)?;
+    let unit = unit_dir.join(format!("{SYSTEMD_UNIT}.service"));
+    std::fs::write(&unit, systemd_user_unit(exe, argv))?;
+    // Each step's result is checked: `daemon-reload` failing (no user bus, as
+    // in a bare ssh session or a container) means `enable` cannot work either,
+    // and the user must hear which one broke, not "installed".
+    run_checked("systemctl", &["--user", "daemon-reload"])
+        .and_then(|_| run_checked("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT]))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "wrote {} but {e}. Finish by hand: systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_UNIT}",
+                unit.display()
+            )
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn install_run_key(exe: &Path, argv: &[String]) -> Result<()> {
+    // Per-user autostart via HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+    // Runs as the current user at logon with no elevation. This is the default
+    // background receiver on Windows.
+    let cmd = windows_command_line(exe, argv);
+    let out = crate::platform::command("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v", WINDOWS_AUTOSTART_NAME,
+            "/t", "REG_SZ",
+            "/d", &cmd,
+            "/f",
+        ])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("reg add HKCU Run failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+fn install_scheduled_task(exe: &Path, argv: &[String]) -> Result<()> {
+    let task_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger/></Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType></Principal></Principals>
+  <Actions><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>
+</Task>"#,
+        xml_escape(&exe.display().to_string()),
+        xml_escape(&windows_args_line(argv))
+    );
+    let tmp = std::env::temp_dir().join("tunlion-task.xml");
+    std::fs::write(&tmp, &task_xml)?;
+    let out = crate::platform::command("schtasks")
+        .args(["/create", "/tn", WINDOWS_AUTOSTART_NAME, "/xml", &tmp.to_string_lossy(), "/f"])
+        .output()?;
+    let _ = std::fs::remove_file(&tmp);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("schtasks failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// Load a plist into a launchd domain, replacing any copy already loaded
+/// (bootstrap refuses a label that is already there, which is every re-run of
+/// `up --install`). The bootout is allowed to fail: nothing loaded is fine.
+#[cfg(target_os = "macos")]
+fn launchctl_bootstrap(domain: &str, plist: &Path) -> Result<()> {
+    let _ = crate::platform::command("launchctl")
+        .arg("bootout")
+        .arg(format!("{domain}/{LAUNCHD_LABEL}"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let path = plist.display().to_string();
+    run_checked("launchctl", &["bootstrap", domain, &path]).map_err(|e| {
+        anyhow::anyhow!("wrote {path} but {e}. Load it by hand: launchctl bootstrap {domain} {path}")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn install_launch_agent(exe: &Path, argv: &[String]) -> Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let dir = PathBuf::from(&home).join("Library/LaunchAgents");
+    std::fs::create_dir_all(&dir)?;
+    let plist = dir.join(format!("{LAUNCHD_LABEL}.plist"));
+    std::fs::write(&plist, launchd_plist(LAUNCHD_LABEL, exe, argv))?;
+    launchctl_bootstrap(&format!("gui/{}", unsafe { libc::getuid() }), &plist)
+}
+
+#[cfg(test)]
+mod service_argv_encoding {
+    use super::*;
+
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The plist carries every argument as its own `<string>`, escaped. The
+    /// defect this pins: `--shell` spliced as raw text inside `<array>`, which
+    /// launchd does not pass to the program at all.
+    #[test]
+    fn plist_has_one_string_element_per_argument() {
+        let a = argv(&["up", "--shell-only=a,b", "--dir=/Users/k/A&B <x>", "--i-know"]);
+        let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a);
+        let start = p.find("<array>").expect("array");
+        let end = p.find("</array>").expect("array end");
+        let body = &p[start + "<array>".len()..end];
+        let strings: Vec<&str> = body
+            .split("<string>")
+            .skip(1)
+            .map(|s| s.split("</string>").next().unwrap())
+            .collect();
+        assert_eq!(
+            strings,
+            vec![
+                "/opt/tun lion/tunlion",
+                "up",
+                "--shell-only=a,b",
+                "--dir=/Users/k/A&amp;B &lt;x&gt;",
+                "--i-know",
+            ]
+        );
+        // Nothing but whitespace between the elements: no raw argument text.
+        let stripped: String = body
+            .split("<string>")
+            .map(|s| s.split("</string>").nth(1).unwrap_or(""))
+            .collect::<String>();
+        assert!(stripped.trim().is_empty(), "raw text inside <array>: {stripped:?}");
+        assert!(p.contains("<key>Label</key><string>autumated.tunlion</string>"));
+    }
+
+    #[test]
+    fn xml_escape_covers_the_five_entities() {
+        assert_eq!(xml_escape(r#"a&b<c>d"e'f"#), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    }
+
+    #[test]
+    fn systemd_exec_start_quotes_what_would_split_or_expand() {
+        let a = argv(&[
+            "up",
+            "--shell-only=a,b",
+            "--dir=/home/u/My Files",
+            "--shell-program=bash -l",
+            "--name-as=100%",
+            "--server=https://x.example/$HOME",
+            "--shell-user=say \"hi\"",
+        ]);
+        let line = systemd_exec_start(Path::new("/usr/local/bin/tunlion"), &a);
+        assert_eq!(
+            line,
+            "/usr/local/bin/tunlion up --shell-only=a,b \"--dir=/home/u/My Files\" \
+             \"--shell-program=bash -l\" --name-as=100%% \
+             --server=https://x.example/$$HOME \"--shell-user=say \\\"hi\\\"\""
+        );
+        let unit = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up", "--shell"]));
+        assert!(unit.contains("\nExecStart=/usr/local/bin/tunlion up --shell\n"), "{unit}");
+    }
+
+    /// A restart must not kill the shells tunlion opened, and one OOM-killed
+    /// child must not stop the service: both units say so, inside [Service].
+    #[test]
+    fn systemd_units_keep_sessions_across_restarts() {
+        let user = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up"]));
+        let system = systemd_system_unit("u", "/home/u", "/usr/local/bin/tunlion up");
+        for unit in [&user, &system] {
+            let service = unit
+                .split("[Service]\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n[Install]").next())
+                .unwrap_or_else(|| panic!("no [Service] section:\n{unit}"));
+            let lines: Vec<&str> = service.lines().collect();
+            assert!(lines.contains(&"KillMode=process"), "{unit}");
+            assert!(lines.contains(&"OOMPolicy=continue"), "{unit}");
+            assert!(lines.contains(&"Restart=always"), "{unit}");
+            assert!(lines.contains(&"WatchdogSec=45"), "{unit}");
+        }
+        assert!(system.contains("\nUser=u\n") && system.contains("\nExecStart=/usr/local/bin/tunlion up\n"));
+        assert!(system.contains("\n\n[Install]\nWantedBy=multi-user.target\n"), "{system}");
+        assert!(user.contains("\n\n[Install]\nWantedBy=default.target\n"), "{user}");
+    }
+
+    #[test]
+    fn windows_command_line_round_trips_the_msvc_rules() {
+        assert_eq!(windows_arg("plain"), "plain");
+        assert_eq!(windows_arg(""), "\"\"");
+        assert_eq!(windows_arg("a b"), "\"a b\"");
+        assert_eq!(windows_arg("C:\\x y\\"), "\"C:\\x y\\\\\"");
+        assert_eq!(windows_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(
+            windows_command_line(Path::new("C:\\T\\tunlion.exe"), &argv(&["up", "--dir=C:\\My Files"])),
+            "\"C:\\T\\tunlion.exe\" up \"--dir=C:\\My Files\""
+        );
+    }
+
+    #[test]
+    fn elevated_child_runs_up_with_install_system() {
+        assert_eq!(
+            elevated_install_argv(&argv(&["up", "--shell", "--dir=/x"])),
+            argv(&["up", "--install-system", "--shell", "--dir=/x"])
+        );
+        assert_eq!(elevated_install_argv(&[]), argv(&["up", "--install-system"]));
+    }
+
+    #[test]
+    fn sh_quote_survives_single_quotes() {
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn add_firewall_rule(exe: &Path) {
+    let _ = crate::platform::command("netsh")
+        .args(["advfirewall", "firewall", "add", "rule",
+            WINDOWS_FIREWALL_RULE, "dir=in", "action=allow",
+            "protocol=udp",
+            "program=", &exe.display().to_string(),
+            "enable=yes"])
+        .output();
+}
+
