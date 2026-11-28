@@ -186,6 +186,8 @@ Push-to-verdict from outside (`bench.py`): a one-line code change committed on a
 | one line in `crates/filament-peerloop/src/lib.rs` | 7 | 29.5 s | 24.5 s | 31.0 s |
 | one line in `docs/fast-test-loop.md` | 7 | 4.8 s | 3.5 s | 5.7 s |
 
+Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a555a96b, 5 runs each, started right after `main` had moved: cli median 21.7 s (15.2 to 45.9), peerloop 28.2 s (26.4 to 78.5), docs 4.7 s (4.0 to 4.8). The slow runs are each runner's first job after the move, which rebuilds what changed on `main` since its last checkout; later runs match the table above.
+
 - cli: 2.5 s outside the runner (commit, poll interval, status round trip), 1 s fetch + checkout + plan, 4.4 s build, 8.5 s for the CLI's 978 unit tests.
 - peerloop: the three builds run in parallel in 10 to 16 s (they share 4 cores), then the CLI unit tests (about 10 s) are the tail. Sequential builds and test runs measured 48 s; overlapping them brought it to about 26 s on the runner.
 - A new lease: 1.7 to 5.8 min to a serving device, 6.6 to 14.5 min to warm three target dirs from nothing, 15 to 16 min from request to admission. A replacement is requested 35 minutes before a deadline, so this never reaches a job. In the measured window (38 jobs) no job ran on a cold target dir; the slowest builds (36 to 110 s) were commits far from the runner's last checkout (a different base, or a branch that touched peerloop right after one that did not).
