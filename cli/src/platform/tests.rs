@@ -1,4 +1,4 @@
-use super::locks::{lock_holder_in, read_proc_file};
+use super::locks::lock_holder_in;
 use super::*;
 use filament_peerloop::shell::ShellHost;
 
@@ -683,7 +683,7 @@ fn with_home_unset_the_home_dir_is_the_password_databases_and_absolute() {
 
 #[cfg(test)]
 mod hostile_env_tests {
-    use super::super::control::{config_dir_key, private_dir_check, stale_temp_pid};
+    use super::super::control::stale_temp_pid;
     use super::super::*;
 
     fn scratch(tag: &str) -> PathBuf {
