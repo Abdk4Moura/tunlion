@@ -30,6 +30,12 @@ Usage:
     python3 scripts/check_crate_test_loop.py                     # static check
     python3 scripts/check_crate_test_loop.py --verify-log LOG    # ratchet
     python3 scripts/check_crate_test_loop.py --record-log LOG    # refresh counts
+
+    --only A,B / --exclude A,B restrict --verify-log to part of the baseline.
+    CI runs the loop as shards on separate runners (test.yml `test-crates`), and
+    each shard verifies exactly the crates it owns: one shard passes `--only
+    filament-peerloop` and the other `--exclude filament-peerloop`, so between
+    them every baseline entry is checked once.
 """
 import argparse
 import json
@@ -164,7 +170,7 @@ def verify_counts(log_text: str, baseline: dict[str, int],
             errors.append(
                 f"{crate}: no `test result:` line in this run at all. A suite that "
                 "is collected but produces nothing passes a presence check and "
-                "proves nothing. Expected at least {floor} passing test(s).")
+                f"proves nothing. Expected at least {floor} passing test(s).")
         elif got < floor:
             errors.append(
                 f"{crate}: {got} passing test(s), baseline {floor} -- the count "
@@ -184,6 +190,8 @@ def main() -> int:
     ap.add_argument("--root", default=".", help="repository root")
     ap.add_argument("--verify-log", help="cargo-test log to ratchet against the baseline")
     ap.add_argument("--record-log", help="cargo-test log to record baselines from")
+    ap.add_argument("--only", default="", help="comma-separated crates: verify only these")
+    ap.add_argument("--exclude", default="", help="comma-separated crates: verify all but these")
     args = ap.parse_args()
     root = pathlib.Path(args.root).resolve()
 
@@ -208,7 +216,20 @@ def main() -> int:
             print(f"\ncrate test loop: FAIL ({COUNTS_FILE} is missing or empty; "
                   "record it with --record-log)")
             return 1
-        errors += verify_counts(text, baseline, set(loop_crates(root)))
+        known = set(loop_crates(root))
+        only = {c for c in args.only.split(",") if c}
+        exclude = {c for c in args.exclude.split(",") if c}
+        for c in sorted((only | exclude) - known):
+            errors.append(f"{c}: named by --only/--exclude but not in test.yml's loop")
+        if only:
+            baseline = {c: n for c, n in baseline.items() if c in only}
+            known &= only
+        if exclude:
+            baseline = {c: n for c, n in baseline.items() if c not in exclude}
+            known -= exclude
+        if not baseline:
+            errors.append("--only/--exclude left no baseline crate to verify")
+        errors += verify_counts(text, baseline, known)
 
     if errors:
         print("\ncrate test loop: FAIL")
