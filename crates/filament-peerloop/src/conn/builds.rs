@@ -1,9 +1,9 @@
 #[cfg(test)]
 use super::test_inline;
+use super::direct::{BUILD_REAP_GRACE, buffered_offer_signal, held_signal_ttl, is_candidate_sdp_signal};
 use super::{
-    Conn, DirectAuthDomain, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence, BUILD_REAP_GRACE,
-    buffered_offer_signal, ev_weight, held_signal_ttl, ice_fallback_allowed,
-    is_candidate_sdp_signal, schedule_retry, stuck_backoff,
+    Conn, DirectAuthDomain, Link, LinkEvents, MAX_ATTEMPTS, MAX_LINKS, Presence,
+    ev_weight, ice_fallback_allowed, schedule_retry, stuck_backoff,
 };
 use crate::host::Tone;
 use crate::sim_rt::{SimHashMap, SimHashSet};
@@ -645,6 +645,7 @@ impl Conn {
         // Peek here and take the hold only after the role is decided, so a role
         // error leaves it in place for the next build.
         let held_offer = self
+            .direct
             .held_signals
             .get(&peer_id)
             .is_some_and(|h| h.has_offer && h.since.elapsed() < held_signal_ttl());
@@ -914,6 +915,7 @@ impl Conn {
         // Finished candidate gatherings: their pendings can now race.
         let gathered = std::mem::take(
             &mut *self
+                .direct
                 .direct_gathered
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
@@ -1252,7 +1254,7 @@ impl Conn {
         binding: Option<(String, String)>,
         pending_active: bool,
     ) {
-        let webrtc_only = self.webrtc_only.contains(&built.peer_id);
+        let webrtc_only = self.direct.webrtc_only.contains(&built.peer_id);
         // A candidate that reached apply with a binding the store still holds
         // is a fresh authorized intent: the old revoked generation stays
         // retired (monotonic generations), but the pid is no longer blocked.
@@ -1281,7 +1283,7 @@ impl Conn {
         // already answered), one staged under another build generation, or
         // one for a peer a direct attempt already owns. Those are dropped
         // with the old link, as before this replay existed.
-        let staged_offer = self.buffered_offers.remove(&built.peer_id);
+        let staged_offer = self.direct.buffered_offers.remove(&built.peer_id);
         let replay_offer = staged_offer.and_then(|staged| {
             let first_link = built.replace == Replace::NeverLive
                 && !self.links.contains_key(&built.peer_id);
@@ -1311,7 +1313,7 @@ impl Conn {
             .flatten();
         self.drop_link(&built.peer_id);
         if webrtc_only {
-            self.webrtc_only.insert(built.peer_id.clone());
+            self.direct.webrtc_only.insert(built.peer_id.clone());
         }
         self.links.insert(
             built.peer_id.clone(),

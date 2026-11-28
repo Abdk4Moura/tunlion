@@ -292,7 +292,7 @@ impl Conn {
                 return self.source_current(&pid, source, &inner).then_some((inner, Some(source)));
             }
             Ev::AttemptDrained(attempt) => {
-                self.retired_attempts.remove(&attempt);
+                self.direct.retired_attempts.remove(&attempt);
                 None
             }
             Ev::Sourced { pid, source, inner } => {

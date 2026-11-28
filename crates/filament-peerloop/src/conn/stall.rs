@@ -1,0 +1,1276 @@
+use super::direct::DirectReadyCheck;
+use super::{Conn, DirectAdoption, DirectAuth, Link, MAX_ATTEMPTS, PendingSource, Presence};
+use crate::host::Tone;
+use crate::limits::{STALL_MAX_REPAIRS, VERIFY_PROBE_SID};
+use crate::resilience;
+use crate::sim_rt::{SimHashMap, SimHashSet};
+use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
+use filament_transport::clock::Instant;
+use filament_transport::direct;
+use filament_transport::net::{self, Ev, Transport};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The longest the event loop waits on a best-effort control send to one link
+/// (the periodic `state` ping, the stall probe). Those sends run inline, so an
+/// unbounded one hands the whole loop to whichever peer stopped acknowledging.
+pub const CONTROL_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+/// RESILIENCE state, split out of the `Conn` god-struct so the stall/relay/
+/// warm-standby/upgrade-probe bookkeeping is one named bag, not mixed in with
+/// signaling + protocol state. The pure decisions live in `resilience.rs`.
+#[derive(Default)]
+pub struct ResilienceState {
+    /// P0 (GAP-1): per-peer stall-repair bookkeeping for the bytes-moved
+    /// watchdog. Tracks how many correction-ladder repairs we've already run for
+    /// the current stall episode (bounded by MAX_ATTEMPTS) and whether a repair
+    /// is in flight, so a single stall can't re-fire the ladder every tick while
+    /// a repair is converging. Reset once the link starts flowing again.
+    pub stall_repairs: SimHashMap<String, StallState>,
+    /// P1 (GAP-4): peers this session has COMMITTED to the relay route after the
+    /// direct ladder exhausted (rung d). Once a pid is in here, we stop dialing /
+    /// answering direct-QUIC for it (the direct path is what just failed and would
+    /// only re-freeze, racing the relay link); all (re)establishment for it goes
+    /// over relay-only WebRTC. Survives link drops (keyed by pid, not stored on the
+    /// Link), so a re-establish never bounces back to the known-bad direct path.
+    pub relay_committed: SimHashSet<String>,
+    /// P3 (GAP-3): the WARM-REDUNDANCY selectivity gate. TRUE only for long-lived
+    /// / interactive sessions (the `up`/`up --shell` daemon acceptor; a transfer
+    /// flagged interactive via `TUNLION_WARM_STANDBY=1` standing in for a tunnel),
+    /// the sessions §2.4 says a mid-session drop is intolerable for. When set,
+    /// `correct_stall` keeps the relay path as a pre-designated WARM standby and
+    /// CUTS OVER to it on the FIRST stall (rung b) instead of grinding through the
+    /// slow direct-repair rung (c)'s up-to-MAX_ATTEMPTS cold re-dials, so the
+    /// failover is near-instant rather than a perceptible gap. FALSE for one-shot
+    /// file `send` (the 90% case): the on-disk partial + C7 resume make the cold
+    /// repair ladder correct and bounded, and a warm standby isn't worth a second
+    /// socket / NAT mapping / keepalive for a single transfer (the honest cost
+    /// tradeoff, §2.4 / §6). Defaulted by session kind at construction, overridable
+    /// by `net::warm_standby_override()` (`TUNLION_WARM_STANDBY`).
+    pub warm_standby: bool,
+    /// P3: per-peer warm-standby bookkeeping, peers whose relay standby has
+    /// already been cut over to in the current stall episode, so a flapping relay
+    /// path can't re-fire the instant cutover every tick (it falls through to the
+    /// bounded relay-stalled `Exhausted` honesty instead). Cleared by
+    /// `note_progress` once bytes move again.
+    pub warm_cutover: SimHashSet<String>,
+    /// P5 (GAP-6): per-peer relay->direct UPGRADE-PROBE bookkeeping. Present only
+    /// for peers currently committed to relay (`relay_committed`) on a session
+    /// where the prober is eligible (warm_standby/daemon, relay permitted). Drives
+    /// the backoff schedule (probe soon, then steady cadence) and the
+    /// verify-before-upgrade window for a connected direct standby. Removed on a
+    /// successful upgrade (cutover) or when the peer leaves.
+    pub upgrade_probe: SimHashMap<String, UpgradeProbe>,
+    /// P5: a snapshot of the local interface set (sorted IP strings) at the last
+    /// probe schedule. A change (new/removed interface, wifi<->cellular,
+    /// default-route move surfacing a new local IP) is the "walked home onto wifi"
+    /// signal, we re-probe IMMEDIATELY. Polled cheaply each tick (no platform
+    /// netlink dependency); the portable best-effort trigger the plan asks for.
+    pub iface_snapshot: Vec<String>,
+    /// When each peer's current inbound/outbound transfer became in flight, so
+    /// the bytes-moved watchdog measures silence since the transfer began, not
+    /// since the link was opened. See `detect_stall`.
+    pub in_flight_since: SimHashMap<String, Instant>,
+}
+
+/// P0: one peer's stall-repair episode state.
+#[derive(Default)]
+pub struct StallState {
+    /// Repairs attempted in the current episode (rung a is the first).
+    pub attempts: u32,
+    /// `true` between firing the ladder and the next observed byte of progress,
+    /// so the per-tick watchdog doesn't re-arm while a repair is converging.
+    pub pending: bool,
+    /// P1 (GAP-4): `true` once this episode escalated to relay (rung d) and a
+    /// FRESH relay WebRTC link is establishing (no transport yet). The new link
+    /// isn't tracked by `direct_pending`, so without this latch `detect_stall`
+    /// would keep seeing the (transport-less) link idle and re-fire the ladder
+    /// into a premature `Exhausted` before relay even connects. Cleared by
+    /// `note_progress` on the first byte over the relay path.
+    pub relayed: bool,
+}
+
+/// P5 (GAP-6): one peer's relay->direct UPGRADE-PROBE state. Lifecycle:
+///   IDLE  : armed (relay-committed); `next_at` is when the next probe fires,
+///            `attempt` drives the exponential backoff (first_ms → steady_ms).
+///   PROBING: a direct dial is in flight (a `DirectPending{probe:true}` exists);
+///            we don't re-fire until it resolves (win → VERIFYING, or expiry →
+///            back to IDLE with a longer backoff).
+///   VERIFYING: a direct standby CONNECTED (`standby` set). It must move data
+///            CONTINUOUSLY for `verify_ms` before we cut over; `verify_started`
+///            marks when it connected. If it goes idle past `verify_idle_ms` or
+///            never reaches `verify_ms` of sustained progress, it is DISCARDED
+///            and we go back to IDLE (stay on relay, the no-flap guard).
+pub struct UpgradeProbe {
+    /// failed-probe count; each failure backs the cadence off toward steady_ms.
+    pub attempt: u32,
+    /// when the next probe may fire (None ⇒ probe ASAP, e.g. just armed or a
+    /// network-change re-probe).
+    pub next_at: Option<Instant>,
+    /// the connected-but-unverified direct standby transport (VERIFYING state).
+    pub standby: Option<Arc<dyn Transport>>,
+    /// the route label of the standby (`direct-quic` / `holepunched`).
+    pub standby_route: &'static str,
+    /// when the standby connected, the start of the verify window.
+    pub verify_started: Option<Instant>,
+    /// the standby's `idle_ms()` floor observed so far in the verify window, used
+    /// to require SUSTAINED progress (it must keep moving, not just connect).
+    pub verify_last_idle: u64,
+    /// Authorization token of the current standby, captured at readiness.
+    pub token: Option<net::AttemptId>,
+    /// Immutable authorization snapshot copied from the probe's DirectPending.
+    pub auth: Option<DirectAuth>,
+}
+
+impl UpgradeProbe {
+    pub fn armed() -> Self {
+        UpgradeProbe {
+            attempt: 0,
+            next_at: None, // first probe is scheduled by the prober tick
+            standby: None,
+            standby_route: "direct-quic",
+            verify_started: None,
+            verify_last_idle: u64::MAX,
+            token: None,
+            auth: None,
+        }
+    }
+}
+
+/// P0: which correction rung the stall ladder took (see `Conn::correct_stall`).
+#[derive(Debug, PartialEq)]
+pub enum Rung {
+    /// (a) re-offer unfinished transfers on the SAME transport (resume:true).
+    Resume,
+    /// (c) the transport was repaired in place (fresh direct dial / ICE-restart).
+    Repaired,
+    /// (d) P1: direct rungs a→c spent → the link was RE-ESTABLISHED over the TURN
+    /// relay (relay-only ICE), preserving the on-disk partial. The fresh relay
+    /// transport's ChannelReady re-offers the unfinished transfers (resume:true)
+    /// and prints the honest relay banner.
+    Relayed,
+    /// rungs a→d unavailable: direct rungs spent AND relay is forbidden
+    /// (`--no-relay`) or we were already on relay. The caller FAILS CLEANLY, a
+    /// kept partial, a clear error, never a hang.
+    Exhausted,
+}
+
+/// What principal a relay->direct upgrade's rebuilt Link should carry.
+///
+/// Extracted as a PURE fn so the invariant is testable: `Conn::for_command`
+/// needs a live socket.io client, so the calling method cannot be unit-tested,
+/// and before this the only check on the rule was reading it.
+///
+/// The rule: carry the pre-upgrade principal. `adopt_direct_transport` used to
+/// hardcode `(true, OwnerDevice)`, so an upgrade PROMOTED any link to
+/// owner-equivalence, the escalation `adopt_direct` fail-safes against and whose
+/// comment records a REVOKED device delivering a file. `None` keeps the old
+/// default, since it means the link vanished and that is a separate question.
+pub fn upgrade_principal(
+    carried: &Option<(bool, PrincipalKind)>,
+) -> (bool, PrincipalKind) {
+    match carried {
+        Some((trusted, kind)) => (*trusted, kind.clone()),
+        None => (true, PrincipalKind::OwnerDevice),
+    }
+}
+
+impl Conn {
+    // --- P0 (GAP-1): the bytes-moved STALL watchdog + correction ladder ------
+    //
+    // The single byte-flow primitive `Transport::idle_ms()` already exists
+    // (net.rs) and is stamped at the unambiguous "a data byte moved" point on
+    // both send and receive. #28 wired it ONLY to the supersede decision; this
+    // is the second consumer the audit calls the core gap: a watchdog that
+    // declares an OPEN, ALIVE link bad when an in-flight transfer moves zero
+    // bytes, the "stuck at 0%" hang, and drives the least-disruptive
+    // correction. Run from the main event loop's tick (no new concurrency: F8).
+
+    /// Build the detector's transport observation without treating presence or
+    /// an idle sentinel as proof of liveness. Dead transports are excluded from
+    /// the activity sample, and the maximum idle age prevents a worker from
+    /// masking a stalled primary.
+    /// Whether a transport can never carry another byte: latched dead, or
+    /// reporting itself not alive. A WebRTC data channel answers both the same
+    /// way (its `is_dead` is the latch `is_alive` reads). Both are still asked
+    /// because a direct QUIC link disagrees for a moment: quinn has closed the
+    /// connection (`is_alive() == false`) before the reader latched `dead`, and
+    /// a link in that window is just as gone.
+    pub fn transport_severed(t: &dyn Transport) -> bool {
+        t.is_dead() || !t.is_alive()
+    }
+
+    pub fn stall_observation(
+        transport: Option<&dyn Transport>,
+        workers: &[Arc<dyn Transport>],
+    ) -> (bool, bool, u64) {
+        let mut transport_up = false;
+        let mut flowed = false;
+        let mut idle_ms: Option<u64> = None;
+
+        let mut observe = |t: &dyn Transport| {
+            if !t.is_alive() {
+                return;
+            }
+            transport_up = true;
+            if let Some(idle) = t.idle_ms_tracked() {
+                flowed = true;
+                idle_ms = Some(idle_ms.map_or(idle, |current| current.max(idle)));
+            }
+        };
+        if let Some(t) = transport {
+            observe(t);
+        }
+        for worker in workers {
+            observe(worker.as_ref());
+        }
+
+        (transport_up, flowed, idle_ms.unwrap_or(u64::MAX))
+    }
+
+    /// Per-tick check: if a transfer is in flight (`in_flight`) on a link whose
+    /// `idle_ms()` has crossed the stall threshold, return its (pid, idle_ms) so
+    /// the loop can emit `Ev::TransferStalled`. Returns `None` for a flowing or
+    /// idle-but-empty link. Resetting bookkeeping on observed progress lives in
+    /// `note_progress`, so a slow-but-MOVING link (which keeps advancing
+    /// idle_ms's baseline) never trips, the threshold is on time-since-last-byte,
+    /// never on throughput.
+    ///
+    /// `dead_is_stall`: whether a transport that latched dead counts as a stall.
+    /// The SENDER passes true: it owns the offer, so it owns re-establishing a
+    /// link whose channel died, and nothing else does while the peer connection
+    /// still reads connected. The receiver passes false: it answers the
+    /// sender's re-dial, and parking its partials plus dropping the link on its
+    /// own would let a one-shot receive with one file done and one mid-transfer
+    /// quiet-exit as "done".
+    pub fn detect_stall(&mut self, pid: &str, in_flight: bool, dead_is_stall: bool) -> Option<u64> {
+        let in_episode = self
+            .resil
+            .stall_repairs
+            .get(pid)
+            .map(|s| s.pending)
+            .unwrap_or(false);
+        // The liveness PHASE is the single source of truth (resilience::classify):
+        // it pairs each phase with its own clock, so an ESTABLISHING link (no first
+        // byte yet) is judged by the generous grace and a FLOWING one by the tight
+        // stall threshold. This makes "judge a still-establishing link by the 6 s
+        // flowing threshold" - the high-RTT relay repair loop - unrepresentable.
+        // See docs/transfer-state-machine.md.
+        // Aggregate across primary + worker transports: during multi-stream
+        // transfers data rides the workers, so the primary can appear idle.
+        // Do not infer liveness from presence or idle sentinels.
+        let link = self.links.get(pid);
+        let transport = link.and_then(|l| l.transport.as_ref());
+        let workers: Vec<Arc<dyn Transport>> = link.map(|l| l.workers.clone()).unwrap_or_default();
+        let (transport_up, flowed, idle_ms) =
+            Self::stall_observation(transport.map(|t| t.as_ref()), &workers);
+        // A severed primary with no live worker beside it: the link
+        // had a transport and lost it. The send loop already routes a dead
+        // transport to the ladder (`transport_dead || link_alive`); without
+        // this the classifier read it as an establishment and never got there.
+        let transport_dead = dead_is_stall
+            && transport.is_some_and(|t| Self::transport_severed(t.as_ref()))
+            && workers.iter().all(|w| Self::transport_severed(w.as_ref()));
+        // The stall clock starts when THIS transfer did. A link's idle time
+        // counts from when it opened (or last moved bytes), so a link that sat
+        // idle before a transfer was offered on it read as stalled the moment
+        // the transfer began: measured in CI (gate 14b at -vv), a restarted
+        // daemon's link idle 16.98 s accepted a resume and declared "inbound
+        // stall: 16983ms" in the same second, tearing down the link it had just
+        // accepted on, before one byte could move.
+        let idle_ms = if in_flight {
+            let since = *self
+                .resil
+                .in_flight_since
+                .entry(pid.to_string())
+                .or_insert_with(Instant::now);
+            idle_ms.min(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX))
+        } else {
+            self.resil.in_flight_since.remove(pid);
+            idle_ms
+        };
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[STALL] pid={pid} in_flight={in_flight} transport_up={transport_up} flowed={flowed} idle_ms={idle_ms} workers={} cluster={:?}",
+            workers.len(),
+            transport
+                .map(|t| t.idle_ms())
+                .into_iter()
+                .chain(workers.iter().map(|w| w.idle_ms()))
+                .collect::<Vec<_>>()
+        );
+        let obs = resilience::LiveObs {
+            in_flight,
+            transport_up,
+            transport_dead,
+            flowed,
+            idle_ms,
+            grace_ms: net::establish_grace_ms(),
+            stall_ms: net::stall_ms(),
+        };
+        match resilience::classify(&obs) {
+            resilience::Liveness::Flowing => {
+                self.note_progress(pid);
+                None
+            }
+            resilience::Liveness::Establishing => {
+                // During an active repair cycle (new transport not yet
+                // established), the episode must survive so the next stall
+                // picks up at the correct rung instead of restarting from
+                // Resume (which fails because the link was dropped).
+                let in_repair = self
+                    .resil
+                    .stall_repairs
+                    .get(pid)
+                    .map(|s| s.pending)
+                    .unwrap_or(false);
+                if !in_repair {
+                    self.note_progress(pid);
+                }
+                None
+            }
+            // Nothing in flight: drop stray bookkeeping.
+            resilience::Liveness::Idle => {
+                self.resil.stall_repairs.remove(pid);
+                None
+            }
+            // No progress past the phase threshold. Open a new episode, or (if one
+            // is already open) re-fire the ladder UNLESS a repair is converging -
+            // re-emitting every tick would thrash while the replacement transport
+            // is still establishing.
+            resilience::Liveness::Stalled => {
+                if in_episode && self.repair_in_flight(pid) {
+                    None
+                } else {
+                    Some(obs.idle_ms)
+                }
+            }
+        }
+    }
+
+    /// Is a repair for this peer's stall episode currently converging (a re-dial
+    /// in flight or the ladder mid-step)? Used to avoid re-firing every tick.
+    pub(super) fn repair_in_flight(&self, pid: &str) -> bool {
+        // A direct re-dial is pending, OR the ladder just acted and we're waiting
+        // on the next observation. We treat `direct_pending` as the convergence
+        // signal for rung (c)'s fresh dial. P1: a relay escalation (rung d) builds
+        // a fresh WebRTC link NOT tracked by `direct_pending`, so the per-episode
+        // `relayed` latch is its convergence signal, both keep the watchdog from
+        // re-firing while the replacement transport is still establishing.
+        if self.direct_pending.contains_key(pid) {
+            return true;
+        }
+        self.resil
+            .stall_repairs
+            .get(pid)
+            .map(|s| s.relayed)
+            .unwrap_or(false)
+    }
+
+    /// Clear a peer's stall episode, called when bytes are observed moving
+    /// again (the link recovered) or nothing is in flight.
+    pub fn note_progress(&mut self, pid: &str) {
+        self.resil.stall_repairs.remove(pid);
+        // P3: a fresh byte means the (warm-cut-over) path is healthy again, let a
+        // FUTURE episode warm-cut-over once more if it too stalls.
+        self.resil.warm_cutover.remove(pid);
+    }
+
+    /// P0 liveness cross-check: is the link's CONTROL path still answering? A
+    /// black-holed *data* path (the case we recover) still carries reliable,
+    /// ordered control frames, so a successful control send distinguishes
+    /// "data wedged, link alive" (→ correction ladder) from "link dead" (→ the
+    /// established C3/C4 establishment-retry path, which already handles it).
+    /// We send a cheap `ping` control frame; success ⇒ alive. We do NOT await a
+    /// pong (F8: the event loop must never block on something a remote controls),
+    /// a send that returns Ok over a reliable channel is sufficient evidence
+    /// the transport itself is up; a dead transport errors or is flagged dead and
+    /// returns Err here.
+    ///
+    /// BOUNDED by [`CONTROL_PROBE_BUDGET`]: this runs inline in the event loop,
+    /// and a write to a peer that vanished without closing the association does
+    /// not error, it waits for an acknowledgement that never comes. A probe that
+    /// cannot even be queued within the budget is a link that is not answering.
+    pub async fn link_alive(&self, pid: &str) -> bool {
+        match self.transport_of(pid) {
+            Some(t) => matches!(
+                tokio::time::timeout(
+                    CONTROL_PROBE_BUDGET,
+                    t.send_control(&json!({ "type": "ping", "v": 1, "reason": "stall-probe" })),
+                )
+                .await,
+                Ok(Ok(()))
+            ),
+            None => false,
+        }
+    }
+
+    /// Decide the correction RUNG for the current stall episode and (for rung c)
+    /// repair the transport in place WITHOUT tearing the session down. Returns:
+    ///   `Rung::Resume`: rung (a): caller re-offers unfinished transfers with
+    ///                     resume:true on the SAME transport (cheapest).
+    ///   `Rung::Repaired`: rung (c): the transport was repaired in place
+    ///                     (direct: fresh QUIC dial of the known device;
+    ///                     WebRTC: restart_ice), caller re-offers once it's back.
+    ///   `Rung::Relayed`, rung (b)/(d): re-established over the TURN relay. P3
+    ///                     reaches this on the FIRST stall for a warm-standby
+    ///                     (interactive) session, instant failover to the
+    ///                     pre-designated warm alternate; P1 reaches it at the
+    ///                     ladder ceiling for a one-shot transfer.
+    ///   `Rung::Exhausted`: rungs a→c spent (MAX_ATTEMPTS) AND relay unavailable
+    ///                     (forbidden / already on relay), fail clean, kept partial.
+    /// Bounds the episode by MAX_ATTEMPTS, reusing the same ceiling as on_stuck.
+    pub async fn correct_stall(&mut self, pid: &str) -> Rung {
+        // P3 (GAP-3): once this episode has CUT OVER to the warm relay standby, a
+        // SECOND Ev::TransferStalled that was already QUEUED before the cutover ran
+        // (the loops emit one per tick while the stall holds) must NOT re-enter the
+        // ladder and run a COLD in-place repair on top of the converging cutover,
+        // that tore the fresh relay link down ("ICE Agent can not be restarted when
+        // gathering"). Swallow it as a no-op (`Repaired` is the benign "in flight,
+        // nothing to do" for both handlers). This guard is keyed on `warm_cutover`,
+        // which is ONLY ever set on the warm path, so the COLD ladder (P0/P1) is
+        // byte-for-byte unchanged and still climbs rung a→c→d normally. Cleared by
+        // `note_progress` when the relay path moves a byte.
+        if self.resil.warm_cutover.contains(pid) {
+            return Rung::Repaired;
+        }
+        // The send loop measures a stall on every pass and the event that
+        // carries it is handled later, so several are queued before the first
+        // one repairs anything. Once a repair is converging (a re-dial pending,
+        // or the link rebuilding with no transport yet), the rest were measured
+        // on the link that repair already replaced. Counting them climbed the
+        // ladder from attempt 1 to the relay escalation in one second, and with
+        // no TURN server that relay-only re-dial could never connect.
+        if self.resil.stall_repairs.get(pid).is_some_and(|s| s.pending)
+            && (self.direct_pending.contains_key(pid) || self.transport_of(pid).is_none())
+        {
+            return Rung::Repaired;
+        }
+        // Check transport dead BEFORE the mutable borrow so the borrow-split
+        // is unambiguous. When the transport is structurally dead (I/O error,
+        // not a vanished peer), rung (a) Resume (re-offer on the same transport)
+        // is guaranteed wasted — send_frame checks the dead flag and errors
+        // immediately. Skip ahead to rung (c) Repair (re-dial direct QUIC) on
+        // the first ladder tick, collapsing a wasted stall cycle.
+        let dead_on_entry = self
+            .transport_of(pid)
+            .is_some_and(|t| Self::transport_severed(t.as_ref()));
+        let st = self.resil.stall_repairs.entry(pid.to_string()).or_default();
+        st.pending = true;
+        if dead_on_entry && st.attempts == 0 {
+            st.attempts = 1;
+        }
+        let attempt = st.attempts;
+        st.attempts += 1;
+
+        // P3 (GAP-3): WARM-REDUNDANCY instant failover (rung b). For a long-lived
+        // / interactive session (`warm_standby`), the relay is a PRE-DESIGNATED
+        // WARM standby kept ready alongside the primary direct path. On the FIRST
+        // detected stall we CUT OVER to it IMMEDIATELY rather than grinding through
+        // the slow direct-repair rungs, rung (a)'s resume-and-wait-another-stall,
+        // then rung (c)'s up-to-MAX_ATTEMPTS cold re-dials, each of which costs a
+        // full stall threshold before it gives up. Those rungs are correct for a
+        // one-shot file (the on-disk partial makes a cold repair fine), but for an
+        // interactive session every one of those windows is a visible, intolerable
+        // gap. Cutting straight to the warm relay collapses N×stall_ms of cold
+        // re-establish into a single relay cutover (rung d's machinery, but reached
+        // on stall #1 instead of stall #~6), preserving the on-disk partial / PTY
+        // stream / tunnel state via the same C7 resume seam.
+        //
+        // Gated tightly so we never pay this on the wrong session:
+        //   - `warm_standby` (session-kind selectivity) must be on;
+        //   - relay must be PERMITTED (`--no-relay` keeps the hard direct-only
+        //     promise → fall through to the normal ladder, which fails clean);
+        //   - we must not be ON relay already (`relay_only`), then relay is the
+        //     PRIMARY that stalled, so there's no warmer alternate; fall through to
+        //     the ladder, which lands on the honest "still stalled on relay" exit;
+        //   - we cut over at most ONCE per episode (`warm_cutover`), a flapping
+        //     relay can't re-fire instant cutover every tick; the second stall on
+        //     the relay path falls through to the bounded relay-stalled honesty.
+        let warm_eligible = self.resil.warm_standby
+            && !self.host.relay_forbidden()
+            && !self.relay_only
+            && !self.resil.warm_cutover.contains(pid);
+        // The ladder DECISION (which rung) is pure and lives in resilience.rs; this
+        // method owns the state mutation + the rung's side effect.
+        match resilience::decide_stall_action(
+            attempt,
+            STALL_MAX_REPAIRS,
+            warm_eligible,
+            self.host.relay_forbidden(),
+            self.relay_only,
+        ) {
+            resilience::StallAction::WarmCutover => {
+                // P3 (GAP-3) WARM-REDUNDANCY instant failover (rung b): cut straight
+                // to the pre-designated warm relay standby instead of grinding the
+                // slow direct-repair rungs (intolerable for an interactive session).
+                // DEBUG, resilience internal; visible at -v / TUNLION_LOG=debug.
+                self.log.debug(&self.log.paint(
+                    Tone::Warn,
+                    "  transfer stalled, cutting over to the warm relay standby (instant failover)",
+                ));
+                self.resil.warm_cutover.insert(pid.to_string());
+                // Latch the episode as relaying so detect_stall waits for the fresh
+                // relay path to move a byte (clearing the episode) instead of
+                // re-firing the ladder while the cutover converges.
+                if let Some(st) = self.resil.stall_repairs.get_mut(pid) {
+                    st.relayed = true;
+                }
+                self.escalate_to_relay(pid).await;
+                Rung::Relayed
+            }
+            resilience::StallAction::Resume => {
+                // Rung (a): cheapest, re-issue on the same transport. The caller
+                // owns `outgoing` and does the actual re-offer; we just classify.
+                // DEBUG, resilience internal (rung (a) resume on the same link).
+                self.log.debug(&self.log.paint(
+                    Tone::Warn,
+                    "  transfer stalled, resuming on the same link",
+                ));
+                Rung::Resume
+            }
+            resilience::StallAction::ExhaustedRelayForbidden => {
+                // The hard direct-only promise: never silently fall to a relay.
+                // CRITICAL, a clean fatal path-decision the user must see (-q too).
+                self.log.critical(&self.log.paint(
+                    Tone::Warn,
+                    "  couldn't establish a direct path; relay disabled (--no-relay), \
+                    partial kept on disk. Re-run to resume, or drop --no-relay to \
+                     allow relay fallback.",
+                ));
+                Rung::Exhausted
+            }
+            resilience::StallAction::ExhaustedAlreadyRelay => {
+                // We already re-established over relay and it ALSO stalled: no harder
+                // rung. Stop honestly with the partial preserved.
+                // CRITICAL, a terminal honesty line the user must see (-q too).
+                self.log.critical(&self.log.paint(
+                    Tone::Warn,
+                    "  transfer still stalled on the relay route, partial kept on disk. \
+                     Re-run to resume.",
+                ));
+                Rung::Exhausted
+            }
+            resilience::StallAction::RelayEscalate => {
+                // Rung (d): re-establish over the TURN relay, preserving the on-disk
+                // partial (C7 resume). Bounded: one escalation per episode.
+                // CRITICAL, P1's value-prop: the never-flaky promise kicking in.
+                self.log.critical(&self.log.paint(
+                    Tone::Warn,
+                    "  direct paths exhausted, falling back to the TURN relay",
+                ));
+                if let Some(st) = self.resil.stall_repairs.get_mut(pid) {
+                    st.relayed = true;
+                }
+                self.escalate_to_relay(pid).await;
+                Rung::Relayed
+            }
+            resilience::StallAction::Repair => {
+                // Rung (c): repair the transport IN PLACE under the live session.
+                // DEBUG, resilience internal (in-place repair).
+                self.log.debug(&self.log.paint(
+                    Tone::Warn,
+                    &format!(
+                        "  transfer stalled, repairing the link in place (attempt {}/{})",
+                        attempt, STALL_MAX_REPAIRS
+                    ),
+                ));
+                self.repair_link_in_place(pid).await;
+                Rung::Repaired
+            }
+        }
+    }
+
+    /// Rung (c): rebuild a path under the LIVE session, preserving the on-disk
+    /// partial (C7 resume re-offers from the saved offset on the new transport).
+    /// - direct-QUIC link: drop the wedged transport and re-arm the known-device
+    ///   direct dial (`start_direct`), which re-advertises candidates; the peer's
+    ///   matching re-dial (it runs the same watchdog) completes a FRESH
+    ///   authenticated QUIC connection → `Ev::DirectReady` → `adopt_direct` swaps
+    ///   in the new transport → ChannelReady re-offers the unfinished transfers.
+    /// - WebRTC link: `restart_ice()`, keeps the RTCPeerConnection + DTLS keys;
+    ///   only ICE re-gathers, so transfers resume on the same channel once ICE
+    ///   re-converges (no re-key, the preferred repair when available). Not for
+    ///   a channel that already latched dead: that one is rebuilt like a direct
+    ///   link, since no ICE restart revives it.
+    async fn repair_link_in_place(&mut self, pid: &str) {
+        let Some(l) = self.links.get(pid) else { return };
+        // An ICE restart renews the PATH under a data channel; it cannot revive
+        // a channel that already latched dead (a write or flush the association
+        // never acknowledged). That transport stays dead whatever ICE does, so
+        // a dead WebRTC link is rebuilt the way a wedged direct one is.
+        let dead = l.transport.as_ref().is_some_and(|t| Self::transport_severed(t.as_ref()))
+            && l.workers.iter().all(|w| Self::transport_severed(w.as_ref()));
+        if l.direct || dead {
+            // Fresh QUIC dial of the known device. Pull the (name,secret) the
+            // link was born with so the re-dial re-authenticates to the SAME pair
+            // secret (session identity is stable across the swap; only the wire
+            // keys rotate, documented in §2.5).
+            let known = l.expected_secret.clone();
+            let info = l.info.clone();
+            let was_active = self.is_active(pid);
+            self.drop_link(pid); // tears down the wedged transport (frees the port)
+            if let Some((name, secret)) = known {
+                self.start_direct(pid, &name, &secret).await;
+                if was_active {
+                    // start_direct creates no Link yet; keep the slot pointed here
+                    // so adopt_direct's ChannelReady re-offers to the right target.
+                    self.active = Some(pid.to_string());
+                }
+            } else {
+                // No stored secret to re-dial direct, fall back to a WebRTC
+                // re-establish under the session (still preserves the partial).
+                // This IS the fallback: swallowing its failure is how a lost
+                // direct race became a transfer with no link and no diagnostic.
+                if was_active {
+                    self.note_active(pid);
+                }
+                if let Err(e) = self.establish_as(info, None).await {
+                    self.log.debug(&format!("  WebRTC fallback for {pid} failed: {e}"));
+                }
+            }
+        } else if let Some(p) = l.peer.clone() {
+            // WebRTC: ICE-restart in place, no teardown, no re-key.
+            p.restart_ice();
+        }
+    }
+
+    /// Rung (d), P1 (GAP-4): the direct/in-place ladder is exhausted, so
+    /// RE-ESTABLISH this transfer over the TURN relay (relay-only ICE), the
+    /// automatic version of the manual `--relay` the Pixel delivery and the runner
+    /// both had to perform by hand. The on-disk partial is preserved at the seam:
+    /// we re-establish a fresh WebRTC link with `RTCIceTransportPolicy::Relay`, and
+    /// its ChannelReady re-offers the unfinished transfers with `resume:true` from
+    /// the saved `.part` offset (no restart-from-zero, C7). Flipping the
+    /// connection-wide `relay_only` flag also makes any subsequent repair on this
+    /// session relay-only, so we don't bounce back to a known-bad direct path.
+    /// Session identity (the pair secret / verified petname) is stable across the
+    /// swap, only the wire keys rotate (§2.5). Bounded: one escalation per stall
+    /// episode (the caller returns `Rung::Relayed` and the `stall_repairs` counter
+    /// is already at the ceiling, so the ladder can't re-fire until progress
+    /// resumes and resets it).
+    pub(super) async fn escalate_to_relay(&mut self, pid: &str) {
+        // Latch the whole connection onto relay-only ICE: the re-establish below
+        // and every later (re)establish for this session now forces TURN.
+        self.relay_only = true;
+        // Commit THIS peer to relay: stop dialing/answering direct-QUIC for it, so
+        // the known-bad direct path can't keep winning the race and re-freezing
+        // while the relay link tries to form (the exact thrash the sim exposed).
+        self.resil.relay_committed.insert(pid.to_string());
+        let Some(l) = self.links.get(pid) else { return };
+        let info = l.info.clone();
+        let known = l.expected_secret.clone();
+        let was_active = self.is_active(pid);
+        // Tear down the wedged (direct) transport, then re-establish over WebRTC
+        // relay-only. We deliberately do NOT re-arm the direct-QUIC dial here even
+        // if a secret is known: direct is what just failed, and relay is a WebRTC
+        // path, so we go straight to `establish` (relay-only ICE). The metadata is
+        // captured AFTER the drop: drop_link cancels a build and clears it.
+        self.drop_link(pid);
+        if let Some((name, secret)) = &known {
+            self.note_binding(pid, (name.clone(), secret.clone()));
+        }
+        if was_active {
+            self.note_active(pid);
+        }
+        // Clear any stray pending direct attempt so `establish` (which early-
+        // returns while a direct attempt owns the peer, to keep the ladder
+        // sequential) is never suppressed for the relay re-establish.
+        let _ = self.take_direct_pending(pid);
+        // Carry the proven identity into the fresh relay link so the post-channel
+        // pair-proof still binds to the same device (set after establish creates
+        // the Link below).
+        if let Err(e) = self.establish_as(info, None).await {
+            self.log.debug(&format!("  relay-only re-establish for {pid} failed: {e}"));
+        }
+        // Honest, loud: the user must know this session is now on a relay.
+        // CRITICAL, the value-prop path label; shown even under -q.
+        self.log.critical(&format!("  {}", self.host.relay_banner()));
+        // P5 (GAP-6): ARM the relay->direct upgrade prober for this peer. Relay is
+        // a way-station, not a destination: while we serve on relay we keep probing
+        // for a direct path and upgrade back the moment one is confirmed stable.
+        // Eligibility mirrors warm redundancy (long-lived/interactive sessions +
+        // the daemon, a one-shot send that already completed doesn't need it) and
+        // requires relay to be PERMITTED. The kill switch (`TUNLION_UPGRADE_PROBE=0`)
+        // and `--no-relay` both make this a no-op.
+        if self.upgrade_eligible() {
+            self.resil
+                .upgrade_probe
+                .entry(pid.to_string())
+                .or_insert_with(UpgradeProbe::armed);
+            self.log.say(&self.log.paint(
+                Tone::Dim,
+                "  on relay, will keep trying for a direct path and upgrade automatically",
+            ));
+        }
+    }
+
+    /// P5 (GAP-6): is this session eligible to run the relay->direct prober?
+    /// Selective like P3's warm redundancy: ON for long-lived / interactive
+    /// sessions (the `up`/`up --shell` daemon acceptor; a transfer flagged
+    /// interactive via `TUNLION_WARM_STANDBY=1`). Gated off by the kill switch
+    /// and by `--no-relay` (which never reaches relay anyway).
+    fn upgrade_eligible(&self) -> bool {
+        self.resil.warm_standby && net::upgrade_prober_enabled() && !self.host.relay_forbidden()
+    }
+
+    /// P5 (GAP-6): a portable network-change-ish event fired (a signaling
+    /// reconnect / fresh welcome). Re-probe every relay-committed peer IMMEDIATELY
+    /// (reset its backoff to fire now), unless it's already mid-verify on a standby.
+    /// Cheap and idempotent, the prober tick does the actual dialing.
+    pub fn reprobe_on_network_event(&mut self) {
+        if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
+            return;
+        }
+        for up in self.resil.upgrade_probe.values_mut() {
+            if up.standby.is_none() {
+                up.next_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// P5 (GAP-6): record a failed/expired probe and back the cadence off toward
+    /// the steady cadence (exponential, capped at steady_ms). Also clears any
+    /// stale standby/verify state so the next probe starts clean.
+    pub(super) fn mark_probe_failed(&mut self, pid: &str) {
+        let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
+            return;
+        };
+        up.attempt = up.attempt.saturating_add(1);
+        up.standby = None;
+        up.verify_started = None;
+        up.verify_last_idle = u64::MAX;
+        // Backoff: first failure → first_ms; then double toward steady_ms (cap).
+        let first = net::upgrade_first_ms();
+        let steady = net::upgrade_steady_ms();
+        let backoff = first.saturating_mul(1u64 << up.attempt.min(8)).min(steady);
+        up.next_at = Some(Instant::now() + Duration::from_millis(backoff));
+    }
+
+    /// P5 (GAP-6): the per-tick prober. Run from each live-session event loop's
+    /// tick (no new concurrency, F8). For every peer currently committed to relay
+    /// with an armed `UpgradeProbe`: (1) if a direct standby is mid-VERIFY, judge
+    /// it (cut over if it has sustained progress for verify_ms; discard + back off
+    /// if it regressed); (2) else if a probe is due (`next_at`), fire a fresh
+    /// direct dial ALONGSIDE the relay link (warm direct standby) without
+    /// disturbing it. Also detects a local interface change (`iface_snapshot`) and
+    /// re-probes IMMEDIATELY, the "walked home onto wifi" trigger.
+    pub async fn tick_upgrade_prober(&mut self) {
+        if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
+            return;
+        }
+        if self.resil.upgrade_probe.is_empty() {
+            return;
+        }
+        // Network-change trigger: a change to the local interface set is the
+        // strongest "a new direct path may exist NOW" signal we can read without a
+        // platform netlink dependency. On change, reset every armed probe's
+        // backoff to fire immediately (catches the wifi/cellular handoff instantly).
+        let snap = direct::local_ip_snapshot_with_context(&self.transport_context);
+        if snap != self.resil.iface_snapshot {
+            if !self.resil.iface_snapshot.is_empty() {
+                // DEBUG, resilience internal (upgrade-probe trigger).
+                self.log.debug(&self.log.paint(
+                    Tone::Dim,
+                    "  network changed, re-probing for a direct path now",
+                ));
+                for up in self.resil.upgrade_probe.values_mut() {
+                    if up.standby.is_none() {
+                        up.next_at = Some(Instant::now()); // fire ASAP
+                    }
+                }
+            }
+            self.resil.iface_snapshot = snap;
+        }
+
+        let now = Instant::now();
+        let pids: Vec<String> = self.resil.upgrade_probe.keys().cloned().collect();
+        for pid in pids {
+            // A peer that is no longer relay-committed (already upgraded or gone)
+            // shouldn't be probed; drop its entry.
+            if !self.resil.relay_committed.contains(&pid) || !self.links.contains_key(&pid) {
+                self.resil.upgrade_probe.remove(&pid);
+                let _ = self.take_direct_pending(&pid);
+                continue;
+            }
+            // VERIFYING: a standby connected, judge it before scheduling anything.
+            let verifying = self
+                .resil
+                .upgrade_probe
+                .get(&pid)
+                .map(|u| u.standby.is_some())
+                .unwrap_or(false);
+            if verifying {
+                self.judge_upgrade_standby(&pid).await;
+                continue;
+            }
+            // PROBING: a direct dial is in flight (its DirectPending), wait for it
+            // to win (→ DirectUpgradeReady) or expire (→ expired_direct backoff).
+            if self.direct_pending.contains_key(&pid) {
+                continue;
+            }
+            // IDLE: schedule / fire the next probe per the backoff.
+            let due = match self.resil.upgrade_probe.get(&pid).and_then(|u| u.next_at) {
+                None => true,          // armed but unscheduled → schedule first probe
+                Some(at) => now >= at, // due
+            };
+            if let Some(up) = self.resil.upgrade_probe.get_mut(&pid) {
+                if up.next_at.is_none() {
+                    // First scheduling after arming: probe after first_ms.
+                    up.next_at = Some(now + Duration::from_millis(net::upgrade_first_ms()));
+                    continue;
+                }
+            }
+            if !due {
+                continue;
+            }
+            // Fire a probe: dial direct ALONGSIDE the relay link.
+            let known = self.links.get(&pid).and_then(|l| l.expected_secret.clone());
+            let Some((name, secret)) = known else {
+                // No stored secret to authenticate a direct dial, can't probe;
+                // disarm so we don't spin.
+                self.resil.upgrade_probe.remove(&pid);
+                continue;
+            };
+            // DEBUG, resilience internal (upgrade probe attempt).
+            self.log.debug(&self.log.paint(
+                Tone::Dim,
+                "  probing for a direct path (alongside the relay)...",
+            ));
+            // Pre-set the NEXT backoff deadline so a probe that silently makes no
+            // progress still re-schedules (expired_direct also calls
+            // mark_probe_failed on budget expiry; whichever fires first wins).
+            self.start_upgrade_probe(&pid, &name, &secret).await;
+        }
+    }
+
+    /// P5 (GAP-6): VERIFY-before-upgrade. A direct standby has connected for
+    /// `pid`. Decide whether it is STABLE enough to cut over to:
+    ///   - if it has been moving data (idle_ms stays low) CONTINUOUSLY for
+    ///     `verify_ms`, perform the upgrade (clear relay_committed/relay_only, cut
+    ///     over to the direct transport, tear down relay, re-offer transfers);
+    ///   - if it goes idle past `verify_idle_ms` before that, DISCARD it and stay
+    ///     on relay (back off), the mandatory no-flap guard against a flaky direct
+    ///     path that connects then immediately re-stalls.
+    /// We drive a tiny VERIFY heartbeat over the standby (a control ping) so a
+    /// healthy path keeps stamping its `idle_ms()` low even before the session's
+    /// real transfer bytes are re-routed onto it.
+    pub async fn judge_upgrade_standby(&mut self, pid: &str) {
+        let verify_ms = net::upgrade_verify_ms();
+        let verify_idle_ms = net::upgrade_verify_idle_ms();
+        // Heartbeat the standby with a real DATA frame (reserved verify sid) so a
+        // healthy path advances its activity clock (`idle_ms()` stays low) while a
+        // stalled/flaky standby, which black-holes the DATA path, not the control
+        // path, either errors here or lets idle climb. A control ping would wrongly
+        // pass on a flaky standby (whose control path stays alive), so we MUST probe
+        // the data path. The peer drops the unknown-sid chunk harmlessly but stamps
+        // its inbound activity, so its side's idle drops too (symmetric verify).
+        let standby = self
+            .resil
+            .upgrade_probe
+            .get(pid)
+            .and_then(|u| u.standby.clone());
+        let Some(standby) = standby else { return };
+        // BOUND the heartbeat (F8: never block the event loop on something a remote
+        // / a wedged path controls). A flaky standby's data path black-holes, the
+        // send_frame would park forever, so a timeout reads as "didn't hold".
+        let beat_ok = matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                standby.send_frame(VERIFY_PROBE_SID, 0, b"upgrade-verify"),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        let idle = standby.idle_ms();
+        let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
+            return;
+        };
+        use crate::link_manager::{VerifyAction, decide_upgrade_verify};
+        let elapsed_ms = up.verify_started.map(|t| t.elapsed().as_millis() as u64);
+        match decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms) {
+            VerifyAction::StartWindow => {
+                up.verify_started = Some(Instant::now());
+                up.verify_last_idle = idle;
+                return;
+            }
+            // Regressed: control send failed OR the path went idle past the guard.
+            // Discard the standby, stay on relay, back off (the no-flap guard).
+            VerifyAction::Discard => {
+                // DEBUG, resilience internal (no-flap guard rejecting a standby).
+                self.log.debug(&self.log.paint(
+                    Tone::Warn,
+                    "  direct path connected but didn't hold, staying on relay (no flap)",
+                ));
+                self.take_direct_pending(pid);
+                self.mark_probe_failed(pid);
+                return;
+            }
+            VerifyAction::Wait | VerifyAction::Upgrade => {}
+        }
+        up.verify_last_idle = up.verify_last_idle.min(idle);
+        // Sustained: moved data continuously for the whole verify window → upgrade.
+        if decide_upgrade_verify(elapsed_ms, beat_ok, idle, verify_idle_ms, verify_ms)
+            == VerifyAction::Upgrade
+        {
+            let t = standby;
+            let route = self
+                .resil
+                .upgrade_probe
+                .get(pid)
+                .map(|u| u.standby_route)
+                .unwrap_or("direct-quic");
+            self.perform_upgrade(pid, t, route).await;
+        }
+    }
+
+    /// P5 (GAP-6): the upgrade cutover. The direct standby is CONFIRMED stable,
+    /// commit it as the session's transport, preserving the session (the same
+    /// cutover seam P1/P3 use): clear `relay_committed` + `relay_only` so direct
+    /// may win again, swap the verified direct transport into the link (the relay
+    /// link/transport is dropped), and re-offer any unfinished transfers
+    /// (resume:true) on the new direct path. Honest + loud, mirroring the relay
+    /// banner: the user is told they're back on a direct path.
+    pub(super) async fn perform_upgrade(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) {
+        let was_active = self.is_active(pid);
+        let known = self.links.get(pid).and_then(|l| l.expected_secret.clone());
+        // CARRY the pre-upgrade principal across the swap. `drop_link` below
+        // destroys the old link, and `adopt_direct_transport` rebuilt it with a
+        // hardcoded `trusted: true` + OwnerDevice, so a relay->direct upgrade
+        // PROMOTED whatever the link was into owner-equivalence.
+        //
+        // That is the same escalation `adopt_direct` fail-safes against a
+        // thousand lines up, where the comment records it being caught live: "a
+        // device whose transfer grant had been REVOKED still delivered a file,
+        // because the acceptor had granted it owner-equivalence at link birth."
+        // The fix landed there and not in this sibling.
+        //
+        // It also contradicts this function's own contract, which says it reuses
+        // the known identity so only the wire path changes.
+        let carried = self
+            .links
+            .get(pid)
+            .map(|l| (l.trusted, l.principal_kind.clone()));
+        // Validate ownership BEFORE clearing relay state or dropping the serving
+        // link. A rejected/stale standby must leave the relay path intact.
+        let Some(expected_attempt) = self
+            .resil
+            .upgrade_probe
+            .get(pid)
+            .and_then(|probe| probe.token)
+        else {
+            t.force_close();
+            return;
+        };
+        let auth = self
+            .resil
+            .upgrade_probe
+            .get(pid)
+            .and_then(|probe| probe.auth.clone());
+        match self.check_direct_ready(pid, &t, expected_attempt, auth.as_ref(), None) {
+            DirectReadyCheck::Duplicate => return,
+            DirectReadyCheck::Reject => {
+                self.log.debug(&format!(
+                    "tunlion: UPGRADE-REFUSED peer={pid}: standby failed validation"
+                ));
+                t.force_close();
+                return;
+            }
+            DirectReadyCheck::Accept { .. } => {}
+        }
+        if self
+            .direct_pending
+            .get(pid)
+            .is_some_and(|pending| pending.attempt != expected_attempt)
+        {
+            t.force_close();
+            return;
+        }
+        // Clear the relay commitment FIRST so the new direct link isn't treated as
+        // a known-bad path and so a future stall can escalate cleanly again.
+        self.resil.relay_committed.remove(pid);
+        self.relay_only = false;
+        self.resil.upgrade_probe.remove(pid);
+        // Transfer the matching producer; never raw-remove another pending.
+        let _ = self.take_pending_for_adoption(pid, expected_attempt);
+        // Swap the verified direct transport into the link, dropping the relay
+        // link/transport (drop_link tears down the WebRTC peer). adopt the new
+        // transport via the same direct-link shape adopt_direct builds, but reusing
+        // the existing identity so the session is preserved across the swap.
+        self.drop_link(pid);
+        let adopted = self.adopt_direct_transport(
+            pid,
+            t.clone(),
+            route,
+            expected_attempt,
+            known,
+            carried,
+            auth,
+        );
+        let tkey = match adopted {
+            DirectAdoption::Adopted { tkey, .. } => tkey,
+            DirectAdoption::Duplicate => return,
+            DirectAdoption::Rejected => return,
+        };
+        if let Some(k) = tkey {
+            self.spawn_direct_workers(pid, &t, k);
+        }
+        if was_active {
+            self.active = Some(pid.to_string());
+        }
+        // CRITICAL, P5's value-prop line: relay released, back on a direct path.
+        self.log.critical(&self.log.paint(
+            Tone::Ok,
+            &format!("  upgraded back to a direct path (route: {route}), relay released"),
+        ));
+        // Re-offer unfinished transfers on the new direct transport (resume:true);
+        // the ChannelReady re-emit drives the same path for the send loop.
+        let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t));
+    }
+
+    /// P5 (GAP-6): build the post-upgrade DIRECT link from a verified standby
+    /// transport, reusing the known identity (so the session/petname is stable
+    /// across the relay->direct swap, only the wire path changes). Mirrors
+    /// `adopt_direct` but takes an already-connected transport and a carried
+    /// (name,secret) instead of consuming a `DirectPending`.
+    pub(super) fn adopt_direct_transport(
+        &mut self,
+        pid: &str,
+        t: Arc<dyn Transport>,
+        route: &'static str,
+        expected_attempt: net::AttemptId,
+        known: Option<(String, String)>,
+        // (trusted, principal_kind) carried from the pre-upgrade link. None only
+        // if the link vanished, where the previous defaults are kept so this
+        // change stays scoped to the escalation it fixes.
+        carried: Option<(bool, PrincipalKind)>,
+        // Immutable authorization captured before the probe was consumed.
+        auth: Option<DirectAuth>,
+    ) -> DirectAdoption {
+        let attempt = expected_attempt;
+        let tkey = auth.as_ref().and_then(DirectAuth::transport_key);
+        let source = match self.check_direct_ready(pid, &t, attempt, auth.as_ref(), None) {
+            DirectReadyCheck::Duplicate => return DirectAdoption::Duplicate,
+            DirectReadyCheck::Reject => {
+                self.log.debug(&format!(
+                    "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: upgrade failed validation"
+                ));
+                t.force_close();
+                return DirectAdoption::Rejected;
+            }
+            DirectReadyCheck::Accept { source, .. } => source,
+        };
+        let info = self
+            .roster
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| json!({ "id": pid, "name": known.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| "peer".into()) }));
+        let name = known
+            .as_ref()
+            .map(|(n, _)| n.clone())
+            .or_else(|| info["name"].as_str().map(String::from))
+            .unwrap_or_else(|| "peer".into());
+        let uid = info["uid"].as_str().map(|s| s.to_string());
+        self.next_gen += 1;
+        let generation = self.next_gen;
+        self.links.insert(
+            pid.to_string(),
+            Link {
+                peer: None,
+                info,
+                name,
+                uid,
+                transport: Some(t),
+                workers: vec![],
+                generation,
+                source,
+                attempt: Some(attempt),
+                worker_sources: SimHashSet::default(),
+                attempts: 0,
+                trusted: upgrade_principal(&carried).0,
+                verified_name: known.as_ref().map(|(n, _)| n.clone()),
+                expected_secret: known,
+                lan_binding: None,
+                presence: Presence::Ready,
+                direct: true,
+                direct_route: route,
+                established_at: Some(Instant::now()),
+                identity_device_pub: None,
+                identity_user_pub: None,
+                identity_binding: BindingStrength::None,
+                identity_state: IdentityState::Pending,
+                identity_cert_expires: None,
+                principal_kind: upgrade_principal(&carried).1,
+                host: self.host.clone(),
+            },
+        );
+        self.flush_pending_source(source);
+        self.discard_held(pid, "the direct path was adopted");
+        DirectAdoption::Adopted { attempt, tkey }
+    }
+
+    /// P5 (GAP-6): a relay->direct upgrade probe's direct standby CONNECTED. Stash
+    /// it on the peer's `UpgradeProbe` and START the verify window. Crucially, do
+    /// NOT touch `links`, the relay link keeps serving until the standby is proven
+    /// stable. If we have no armed probe for this peer (it upgraded/left while the
+    /// race was in flight), just drop the transport (it closes on drop). Idempotent:
+    /// a second DirectUpgradeReady for an already-stashed standby is ignored.
+    pub fn stash_upgrade_standby(
+        &mut self,
+        pid: &str,
+        t: Arc<dyn Transport>,
+        route: &'static str,
+    ) {
+        let Some(source) = t.source_id() else {
+            self.log.debug(&format!(
+                "tunlion: STANDBY-REFUSED peer={pid}: transport has no source identity"
+            ));
+            t.force_close();
+            return;
+        };
+        let Some(attempt) = t.attempt_id() else {
+            self.log.debug(&format!(
+                "tunlion: STANDBY-REFUSED peer={pid}: transport has no attempt identity"
+            ));
+            t.force_close();
+            return;
+        };
+        // A post-PAKE promotion's winner rides this event too (it must not
+        // clobber the serving link any more than a probe's may). Validate its
+        // ownership BEFORE inserting a pending source or consuming pending state.
+        let promotion_branch = self.promote.entries.contains_key(pid)
+            || self.direct_pending.get(pid).is_some_and(|p| p.ephemeral && !p.probe);
+        if promotion_branch {
+            let (expected, auth, held, handed) = {
+                let Some(st) = self.promote.entries.get(pid) else {
+                    t.force_close();
+                    return;
+                };
+                (
+                    st.attempt,
+                    st.auth.clone(),
+                    st.standby.as_ref().map(|(held, _)| held.clone()),
+                    st.handed,
+                )
+            };
+            if handed {
+                if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, &t)) {
+                    return;
+                }
+                t.force_close();
+                return;
+            }
+            let Some(expected) = expected else {
+                t.force_close();
+                return;
+            };
+            if self
+                .direct_pending
+                .get(pid)
+                .is_some_and(|pending| pending.attempt != expected)
+            {
+                t.force_close();
+                return;
+            }
+            match self.check_direct_ready(pid, &t, expected, auth.as_ref(), held.as_ref()) {
+                DirectReadyCheck::Duplicate => return,
+                DirectReadyCheck::Reject => {
+                    self.log.debug(&format!(
+                        "tunlion: STANDBY-REFUSED peer={pid}: promotion failed validation"
+                    ));
+                    t.force_close();
+                    return;
+                }
+                DirectReadyCheck::Accept { .. } => {}
+            }
+            self.sources.pending_sources.insert(
+                source,
+                PendingSource {
+                    pid: pid.to_string(),
+                    attempt: Some(attempt),
+                    at: Instant::now(),
+                    events: std::collections::VecDeque::new(),
+                    bytes: 0,
+                },
+            );
+            self.on_promote_standby(pid, t, route);
+            return;
+        }
+        // Probe branch: require an armed probe and matching token BEFORE taking
+        // any pending or inserting a source entry. Validation is shared with the
+        // promotion/adoption paths and uses the stored pending authorization.
+        let (probe_token, held) = match self.resil.upgrade_probe.get(pid) {
+            Some(up) => (
+                up.token,
+                up.standby.clone(),
+            ),
+            None => {
+                t.force_close();
+                return;
+            }
+        };
+        let Some(probe_token) = probe_token else {
+            t.force_close();
+            return;
+        };
+        let Some(pending) = self.direct_pending.get(pid) else {
+            t.force_close();
+            return;
+        };
+        if pending.attempt != attempt || probe_token != attempt {
+            self.log.debug(&format!(
+                "tunlion: STANDBY-REFUSED peer={pid}: standby attempt does not match pending"
+            ));
+            t.force_close();
+            return;
+        }
+        let auth = pending.auth.clone();
+        match self.check_direct_ready(pid, &t, attempt, Some(&auth), held.as_ref()) {
+            DirectReadyCheck::Duplicate => return,
+            DirectReadyCheck::Reject => {
+                self.log.debug(&format!(
+                    "tunlion: STANDBY-REFUSED peer={pid}: probe failed validation"
+                ));
+                t.force_close();
+                return;
+            }
+            DirectReadyCheck::Accept { .. } => {}
+        }
+        self.sources.pending_sources.insert(
+            source,
+            PendingSource {
+                pid: pid.to_string(),
+                attempt: Some(attempt),
+                at: Instant::now(),
+                events: std::collections::VecDeque::new(),
+                bytes: 0,
+            },
+        );
+        let _ = self.take_pending_for_adoption(pid, attempt);
+        let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
+            t.force_close();
+            return;
+        };
+        if up.token.is_some_and(|token| token != attempt) {
+            t.force_close();
+            return;
+        }
+        if let Some(held) = &up.standby {
+            if !Arc::ptr_eq(held, &t) {
+                t.force_close();
+            }
+            return; // already verifying a standby; ignore the duplicate.
+        }
+        up.token = Some(attempt);
+        up.standby = Some(t);
+        up.standby_route = route;
+        up.verify_started = None; // judge_upgrade_standby stamps it on first look
+        up.verify_last_idle = u64::MAX;
+        // DEBUG, resilience internal (upgrade verify window opening).
+        self.log.debug(&self.log.paint(
+            Tone::Dim,
+            "  direct path connected, verifying it holds before upgrading...",
+        ));
+    }
+}

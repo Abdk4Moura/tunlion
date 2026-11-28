@@ -291,7 +291,7 @@ impl Conn {
         }
         for pid in &gone {
             self.roster.remove(pid);
-            self.webrtc_only.remove(pid);
+            self.direct.webrtc_only.remove(pid);
             self.digest.roster_absent.remove(pid);
             self.log.debug(&format!("roster: forgot {pid} (absent from two digests)"));
         }
