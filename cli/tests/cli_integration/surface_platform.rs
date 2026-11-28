@@ -80,7 +80,13 @@ fn budget() -> BTreeMap<&'static str, usize> {
         // 40 -> 39 measured on the integration of #378..#394.
         // 39 -> 38: the SOCKS and HTTP CONNECT paths share one mesh-connect
         // helper, so their two warm-path gates became one.
-        ("l2.rs", 38),
+        // 38 -> 37 across l2.rs + submodules after splitting l2 into domain
+        // submodules (3 extra cfg(unix) import gates offset by prior headroom).
+        ("l2.rs", 11),
+        ("l2/terminal.rs", 8),
+        ("l2/proxy.rs", 3),
+        ("l2/ssh.rs", 12),
+        ("l2/h1_tests.rs", 3),
         // Should approach zero as the armed set stops needing IPC at all.
         ("ctl.rs", 6),
         // 6 -> 8: tun/mod.rs IS the backend selector, one `mod` + `pub use` pair
