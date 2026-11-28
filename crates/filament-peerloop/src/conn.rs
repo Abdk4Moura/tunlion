@@ -42,19 +42,28 @@
 //!     frozen `recv_cmd`; the abstraction waits on the `Link` move.
 //!   - `crate::test_hooks` and the FLEET/REJOIN constants: process/test facts, not
 //!     host services.
+mod builds;
 mod digest;
+mod promote;
 mod source_routing;
 
+pub use self::builds::{
+    BuildDone, BuildPipeline, BuildPlan, BuildState, BuiltPeer, IceCache, RetiredIntent,
+    SharedIceCache, StuckRetry,
+};
+#[cfg(test)]
+use self::builds::{BuildCancel, BuildStart, Replace, lock_ice, stun_only_ice_config};
+use self::builds::{MAX_BUILD_EVENTS, MAX_BUILD_SIGNALS, MAX_BUILD_SIGNAL_BYTES};
 pub use self::digest::{DigestSurface, DigestTracker};
 #[cfg(test)]
 use self::digest::DIGEST_ABSENT_IDLE_GRACE;
+pub use self::promote::{PromoteRole, PromoteState, Promotion, PromotionController};
 pub use self::source_routing::{
     AckWatch, ClosingLink, LinkEvents, PendingSource, RefusalOutcome, SourceRouting,
     deliver_refusal,
 };
 use self::source_routing::{QueueDrain, ev_weight};
 
-use crate::handoff::{self, HandoffTransport};
 use crate::holepunch;
 use crate::host::{peer_entry, HostServices, Level, LogSink, Tone};
 use crate::identity::resolve_peer_identity;
@@ -120,99 +129,8 @@ pub struct CodeAuthorityCache {
 /// `answerer: true`, `has_flowed() -> true`, `expected_secret: None`. This
 /// makes the meaningless combination unrepresentable instead of merely
 /// unreachable-by-convention.
-/// What a promotion leaves behind: the serving WebRTC link, always.
-///
-/// A promotion used to have two outcomes. `Replaced` tore the authenticated
-/// WebRTC link down and waited for direct QUIC to bring a successor (Option A),
-/// so the transfer could not start until QUIC was up, 1.35 to 1.5 s after
-/// `authenticated` on every cross-network code transfer, and a lost race meant
-/// rebuilding WebRTC from scratch. `Retained` was the case where direct was off.
-///
-/// Promotion is now make-before-break (see `handoff`): the WebRTC link keeps
-/// serving, the transfer starts on it, and a direct link that wins its race
-/// takes over at a frame boundary through an explicit round trip. So the link
-/// is retained and must be announced, which is what this token is for. The one
-/// exception is a peer that does not advertise `handoff` (an older CLI, which
-/// tears its own side down at confirm): against it the promotion still
-/// replaces the link, exactly as before, and reports `Replaced`.
-///
-/// The `#[must_use]` is the point, and so is taking this by value in
-/// `rearm_channel_ready`: it keeps re-announcement unreachable from a `Normal`
-/// or `Probe` start_direct, whose winners adopt or verify on their own. A
-/// promotion's winner never clobbers the serving link (it is routed to the
-/// handoff as a standby), so announcing the retained link is always right.
-/// Same argument that made `DirectIntent` an enum rather than two bools.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[must_use = "a promotion RETAINS the serving link and leaves its transport \
-              unannounced, and nothing else will announce it. Pass this to \
-              `rearm_channel_ready`, or explain in a comment why this command \
-              does not need the retained link announced."]
-pub enum Promotion {
-    /// Only against a peer that does not run make-before-break (an older
-    /// CLI): the link was torn down at confirm, as that peer does on its own
-    /// side, and the direct link will announce itself.
-    Replaced,
-    Retained,
-}
-
-/// Which end of a make-before-break promotion this is. The end that sends the
-/// data leads, because only it can stop its frames at a boundary.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PromoteRole {
-    /// Sends the file: asks the peer to move once its own direct link is up.
-    Lead,
-    /// Receives it: moves when asked, and only then.
-    Follow,
-}
-
-/// One post-PAKE promotion in progress. Exists from `start_direct_promote`
-/// until the direct link is adopted, the race is lost, or the link goes away.
-pub struct PromoteState {
-    pub role: PromoteRole,
-    /// The direct transport, once our race won (authenticated QUIC). Held
-    /// beside the serving link, which it does not touch, until the handoff.
-    standby: Option<(Arc<dyn Transport>, &'static str)>,
-    /// Lead: the wrapper around the serving transport whose frame gate is the
-    /// boundary.
-    gate: Option<Arc<HandoffTransport>>,
-    /// Lead: resolves the barrier with the peer's answer.
-    answer: Option<oneshot::Sender<Option<Arc<dyn Transport>>>>,
-    /// Follow: the peer asked before our own race finished.
-    asked: bool,
-    /// The handoff completed; the next `adopt_direct` for this peer retires
-    /// the serving WebRTC link and installs the direct one in its place.
-    handed: bool,
-    /// Authorization token of the held direct standby.
-    attempt: Option<net::AttemptId>,
-    /// Immutable authorization snapshot copied from the pending that armed it.
-    auth: Option<DirectAuth>,
-}
-
-impl PromoteState {
-    fn new(role: PromoteRole) -> Self {
-        PromoteState {
-            role,
-            standby: None,
-            gate: None,
-            answer: None,
-            asked: false,
-            handed: false,
-            attempt: None,
-            auth: None,
-        }
-    }
-
-    fn has_standby(&self) -> bool {
-        self.standby.is_some()
-    }
-}
-
-/// How long a retired WebRTC link keeps delivering what the peer queued on it
-/// before the handoff, before it is closed.
-const RETIRE_GRACE: Duration = DROP_CLOSE_GRACE;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DirectIntent {
+pub(super) enum DirectIntent {
     /// Never disturb a live link.
     Normal,
     /// Upgrade probe: bypass the live-link guard, but never drop.
@@ -229,48 +147,6 @@ enum DirectIntent {
     Fleet,
 }
 
-/// Which existing link an establish may replace. Two values, not a bool, so a
-/// call site says what it means.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Replace {
-    /// Every caller but one: an existing live link satisfies the request and
-    /// is kept (the establish is refused and logged).
-    NeverLive,
-    /// The retry ladder rebuilding the stuck attempt it was scheduled for.
-    StuckAttempt,
-}
-
-/// `ice_config` reuses a config younger than this without asking again.
-const ICE_CONFIG_FRESH: Duration = Duration::from_secs(60);
-/// Ceiling on the config GET when the cache is not fresh.
-const ICE_CONFIG_BUDGET: Duration = Duration::from_secs(3);
-/// A failed GET falls back to a cached config younger than this.
-const ICE_CONFIG_STALE_OK: Duration = Duration::from_secs(20 * 60);
-/// The STUN server used when the config API does not answer in time; the same
-/// default the backend hands out (backend/config.py DEFAULT_ICE).
-const FALLBACK_STUN: &str = "stun:stun.l.google.com:19302";
-
-/// A config that finds direct paths without the API: STUN only, default chunks.
-fn stun_only_ice_config() -> net::ServerConfig {
-    net::ServerConfig {
-        ice_servers: vec![webrtc::ice_transport::ice_server::RTCIceServer {
-            urls: vec![FALLBACK_STUN.to_string()],
-            username: String::new(),
-            credential: String::new(),
-        }],
-        chunk_size: 64 * 1024,
-    }
-}
-/// Ceiling on building a WebRTC peer connection inside an establish.
-const PEER_BUILD_BUDGET: Duration = Duration::from_secs(5);
-/// Off-loop build lifecycle bounds. Four concurrent candidates is enough for a
-/// fleet join; more wait in a deduped intent map instead of spawning tasks.
-const MAX_PENDING_BUILDS: usize = 8;
-const MAX_DEFERRED_BUILDS: usize = 64;
-const MAX_BUILD_EVENTS: usize = 64;
-const MAX_BUILD_EVENT_BYTES: usize = 256 * 1024;
-const MAX_BUILD_SIGNALS: usize = 64;
-const MAX_BUILD_SIGNAL_BYTES: usize = 256 * 1024;
 /// Peers whose WebRTC offer may be held while our direct attempt for them is
 /// pending (`hold_for_direct`). Beyond this a new peer's offer is not held.
 const MAX_HELD_PEERS: usize = 32;
@@ -338,14 +214,14 @@ const RETIRED_TOMBSTONE_TTL: Duration = Duration::from_secs(60);
 /// Direct attempts that expired at the same time are handed to the caller one
 /// per call, not as a batch. The fallback caller awaits a full WebRTC establish
 /// for each entry, and that establish can take up to the ICE config budget plus
-/// [`PEER_BUILD_BUDGET`]. A fleet join starts one attempt per sibling, so they
+/// [`builds::PEER_BUILD_BUDGET`](crate::conn::builds::PEER_BUILD_BUDGET). A fleet join starts one attempt per sibling, so they
 /// expire together; draining the batch in one daemon-loop iteration made N
 /// joins add up to a stall longer than the 20 s loop watchdog. The caller runs
 /// this once per iteration, so the remaining peers fall back on later ticks.
 const DIRECT_FALLBACKS_PER_CALL: usize = 1;
 /// How long `drop_link` lets a dropped link's last frames reach the peer
 /// before it closes the QUIC connection under them.
-const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub(super) const DROP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// One bound for a revoked link's last act: write the `link-revoked` refusal
 /// and wait for the peer's `link-revoked-ack`. The link is already out of
 /// routing when this starts, so the bound only decides how long the cut
@@ -1263,183 +1139,6 @@ fn is_candidate_sdp_signal(envelope: &Value) -> bool {
     )
 }
 
-/// One prepared establish that has done only loop-local work: guards, role,
-/// generation and the ICE cache decision. No network call has run yet.
-#[derive(Clone)]
-pub struct BuildPlan {
-    peer_id: String,
-    info: Value,
-    name: String,
-    uid: Option<String>,
-    carried_secret: Option<(String, String)>,
-    generation: u32,
-    polite: bool,
-    relay_ice: bool,
-    config: BuildIce,
-    replace: Replace,
-    active_on_apply: bool,
-    caller: &'static std::panic::Location<'static>,
-    attempt: u8,
-    prior_generation: Option<u32>,
-    signals: std::collections::VecDeque<Value>,
-    signal_bytes: usize,
-}
-
-#[derive(Clone)]
-pub(crate) enum BuildIce {
-    Cached(net::ServerConfig),
-    Fetch,
-}
-
-/// The bounded, cancellable build task for one peer. `signals` is the per-pid
-/// staging area for inbound signaling that arrives before the candidate is
-/// installed. `early` holds candidate-origin events drained from the build's
-/// OWN channel; that channel is the immutable provenance, so an event from the
-/// previously serving link can never be replayed onto the installed candidate.
-pub struct BuildState {
-    generation: u32,
-    cancel: Arc<BuildCancel>,
-    handle: tokio::task::JoinHandle<()>,
-    started: Instant,
-    signals: std::collections::VecDeque<Value>,
-    signal_bytes: usize,
-    early: std::collections::VecDeque<Ev>,
-    early_bytes: usize,
-    events_rx: std::sync::Mutex<mpsc::UnboundedReceiver<Ev>>,
-    /// Binding this intent was prepared with (authoritative pair secret). Used
-    /// only to decide whether a re-pair supersedes the in-flight intent.
-    binding: Option<(String, String)>,
-}
-
-pub(crate) struct BuildCancel {
-    flag: AtomicBool,
-    notify: tokio::sync::Notify,
-}
-
-impl BuildCancel {
-    fn new() -> Self {
-        Self { flag: AtomicBool::new(false), notify: tokio::sync::Notify::new() }
-    }
-    fn cancel(&self) {
-        self.flag.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
-    }
-    fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
-    }
-    async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        self.notify.notified().await;
-    }
-}
-
-/// A fully built candidate, produced only by the build task. `early` holds the
-/// Ev callbacks queued during construction; `events_rx` keeps the same
-/// candidate-local channel for later events and is forwarded only after
-/// installation.
-pub struct BuiltPeer {
-    peer_id: String,
-    generation: u32,
-    /// Source identity captured from the Peer before any callback was enqueued.
-    source: net::SourceId,
-    peer: Arc<net::Peer>,
-    info: Value,
-    name: String,
-    uid: Option<String>,
-    carried_secret: Option<(String, String)>,
-    active_on_apply: bool,
-    replace: Replace,
-    caller: &'static std::panic::Location<'static>,
-    prior_generation: Option<u32>,
-}
-
-pub(crate) enum BuildStart {
-    Started(u32),
-    AlreadyBuilding,
-    Deferred,
-    Busy,
-}
-
-/// See `Conn::stuck_episode`.
-struct StuckEpisode {
-    attempts: u32,
-    presence: Presence,
-    channel_absent: Option<u8>,
-    room_absent: Option<u8>,
-    digest_deferred: Option<Instant>,
-}
-
-/// A build always reports a terminal result, so a failed task releases its
-/// per-peer slot instead of blocking retries until the reap grace.
-pub enum BuildDone {
-    Ready(BuiltPeer),
-    Failed { plan: BuildPlan, reason: String },
-    Cancelled { plan: BuildPlan },
-}
-
-
-fn close_built(peer: Arc<net::Peer>) {
-    peer.mark_closed();
-    tokio::spawn(async move { peer.close().await });
-}
-
-fn discard_built(built: BuiltPeer) {
-    close_built(built.peer);
-}
-
-fn discard_pending_state(mut state: BuildState) {
-    let early = std::mem::take(&mut state.early);
-    let queued: Vec<Ev> = {
-        let rx = state
-            .events_rx
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
-    };
-    for ev in early.into_iter().chain(queued) {
-        let inner = match ev {
-            Ev::Sourced { inner, .. } => *inner,
-            other => other,
-        };
-        if let Ev::ChannelReady(_, transport) = inner {
-            transport.force_close();
-        }
-    }
-}
-
-fn discard_state(state: BuildState, peer: Arc<net::Peer>) {
-    discard_pending_state(state);
-    close_built(peer);
-}
-
-/// Move the build's own queued events into its bounded early buffer. Returns
-/// false when a bound was hit; the caller cancels that build. Nothing from the
-/// previous link can enter this channel, so everything here is candidate-local.
-fn drain_candidate_events(state: &mut BuildState) -> bool {
-    loop {
-        let ev = {
-            let mut rx = state
-                .events_rx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            rx.try_recv().ok()
-        };
-        let Some(ev) = ev else {
-            return true;
-        };
-        let weight = ev_weight(&ev);
-        if state.early.len() >= MAX_BUILD_EVENTS
-            || state.early_bytes.saturating_add(weight) > MAX_BUILD_EVENT_BYTES
-        {
-            return false;
-        }
-        state.early_bytes += weight;
-        state.early.push_back(ev);
-    }
-}
-
 /// How long a pending direct attempt may spend gathering its candidates
 /// before the fallback reaper gives up on it. Gathering is bounded by its own
 /// timeouts (whoami 3 s; with hole-punching the config fetch's retries and
@@ -1689,133 +1388,6 @@ async fn gather_srflx(
     .ok()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_build_task(
-    plan: BuildPlan,
-    candidate: mpsc::UnboundedSender<Ev>,
-    wake: mpsc::UnboundedSender<Ev>,
-    wake_pending: Arc<AtomicBool>,
-    cancel: Arc<BuildCancel>,
-    out: mpsc::UnboundedSender<BuildDone>,
-    context: filament_transport::TransportContext,
-    server: String,
-    sio: filament_signal::Client,
-    my_uid: String,
-    cache: SharedIceCache,
-    relay_forbidden: bool,
-) {
-    let connect_pid = plan.peer_id.clone();
-    let connect_polite = plan.polite;
-    let connect_relay = plan.relay_ice;
-    let connect_gen = plan.generation;
-    // The peer's events wake the loop: the candidate channel is drained only
-    // by `pump_builds`, and nothing else turns the loop when a data-channel
-    // event lands in it (see `EvSink::waking`).
-    let candidate = net::EvSink::waking(candidate, wake.clone(), wake_pending);
-    let wake_tx = wake;
-    let retry_plan = plan.clone();
-    let connect_cfg = plan.config;
-    let delay_pid = plan.peer_id.clone();
-    let build = async move {
-        let mut cfg = match connect_cfg {
-            BuildIce::Cached(cfg) => cfg,
-            BuildIce::Fetch => match tokio::time::timeout(
-                ICE_CONFIG_BUDGET,
-                net::fetch_config(&context, &server),
-            )
-            .await
-            {
-                Ok(Ok(cfg)) => {
-                    lock_ice(&cache).cfg = Some((Instant::now(), cfg.clone()));
-                    cfg
-                }
-                _ if ice_fallback_allowed(connect_relay) => stun_only_ice_config(),
-                _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
-            },
-        };
-        if relay_forbidden {
-            cfg.ice_servers.retain(|s| net::is_stun_only(s));
-        }
-        let delay = test_hooks::establish_delay_ms();
-        if delay > 0 {
-            filament_transport::hooks::debug(&format!(
-                "BUILD-DELAY peer={} ms={delay}",
-                delay_pid
-            ));
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        match tokio::time::timeout(
-            PEER_BUILD_BUDGET,
-            net::Peer::connect_with_context(
-                &context,
-                connect_pid,
-                my_uid,
-                connect_polite,
-                cfg.ice_servers,
-                connect_relay,
-                sio,
-                candidate,
-                connect_gen,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(peer)) => Ok(peer),
-            Ok(Err(error)) => Err(error),
-            Err(_) => anyhow::bail!("building the peer connection took over {PEER_BUILD_BUDGET:?}"),
-        }
-    };
-    tokio::pin!(build);
-    let peer = tokio::select! {
-        result = &mut build => match result {
-            Ok(peer) => peer,
-            Err(error) => {
-                let _ = out.send(BuildDone::Failed {
-                    plan: retry_plan,
-                    reason: error.to_string(),
-                });
-                let _ = wake_tx.send(Ev::BuildWake);
-                return;
-            }
-        },
-        _ = cancel.cancelled() => {
-            let _ = out.send(BuildDone::Cancelled { plan: retry_plan });
-            let _ = wake_tx.send(Ev::BuildWake);
-            return;
-        }
-    };
-    let hold = test_hooks::build_hold_ms(&plan.peer_id);
-    if hold > 0 {
-        filament_transport::hooks::debug(&format!("BUILD-HOLD peer={} ms={hold}", plan.peer_id));
-        tokio::time::sleep(Duration::from_millis(hold)).await;
-    }
-    let source = peer.source();
-    let _ = out.send(BuildDone::Ready(BuiltPeer {
-        peer_id: plan.peer_id,
-        generation: plan.generation,
-        source,
-        peer,
-        info: plan.info,
-        name: plan.name,
-        uid: plan.uid,
-        carried_secret: plan.carried_secret,
-        active_on_apply: plan.active_on_apply,
-        replace: plan.replace,
-        caller: plan.caller,
-        prior_generation: plan.prior_generation,
-    }));
-    let _ = wake_tx.send(Ev::BuildWake);
-}
-
-/// One peer's retired build generation. Cancelled generations are terminal:
-/// the completion pump will not retry or apply them. Cancellation is per peer,
-/// not a global epoch, so retiring A leaves B and C free to build.
-#[derive(Clone, Copy)]
-pub struct RetiredIntent {
-    pub generation: u32,
-    pub at: Instant,
-}
-
 /// Result of a side-effect-free readiness validation. `Duplicate` means the
 /// exact same live or held transport is already owned, so the caller must not
 /// close it or mutate state. `Reject` requires closing only the incoming
@@ -1941,10 +1513,7 @@ pub struct Conn {
     /// `Conn` with a struct literal (cli/src/membership.rs); its contents stay
     /// private, so start it as `HashMap::new()` and never insert directly.
     pub held_signals: SimHashMap<String, HeldSignals>,
-    /// Post-PAKE promotions in progress (make-before-break; see `handoff`),
-    /// keyed by peer sid. Each pairs with an ephemeral `direct_pending` entry
-    /// that must survive beside the serving link until the handoff resolves.
-    pub promotions: SimHashMap<String, PromoteState>,
+    pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
     pub resil: ResilienceState,
     /// Is the rung-1 direct-QUIC path allowed for THIS session? Normally this is
@@ -1979,47 +1548,7 @@ pub struct Conn {
     /// `worker-ports` control message handler delivers the acceptor's port list
     /// through it. Removed by the receiver on delivery (one-shot).
     pub worker_port_tx: HashMap<String, oneshot::Sender<Vec<u16>>>,
-    /// Retry ladder: the stuck attempt per peer sid whose backoff timer is
-    /// running. `on_stuck` records it and returns; `Ev::RetryLink` resumes it.
-    pub stuck_retry: SimHashMap<String, StuckRetry>,
-    /// Last good ICE config and when it was fetched, so an establish does not
-    /// block the event loop on the config GET (see `ice_config`). Shared with
-    /// the off-loop refresh task.
-    pub ice_cache: SharedIceCache,
-    /// Off-loop WebRTC build lifecycle: one bounded task per peer, a deferred
-    /// intent map for the global cap, and the completion channel the drivers
-    /// pump each iteration. No driver holds a lock across a build await.
-    pub builds: SimHashMap<String, BuildState>,
-    pub build_deferred: std::collections::BTreeMap<String, (BuildPlan, Instant)>,
-    pub build_tx: mpsc::UnboundedSender<BuildDone>,
-    pub build_rx: std::sync::Mutex<mpsc::UnboundedReceiver<BuildDone>>,
-    /// Pair bindings and active intent captured by the caller before a build
-    /// starts, applied only when the candidate is installed.
-    pub pending_bindings: SimHashMap<String, (String, String)>,
-    pub pending_active: SimHashSet<String>,
-    /// Per-peer intent generations retired by cancel/drop/peer-left/reap. A
-    /// Ready or Failed completion at or below the retired generation is dead:
-    /// a queued failure cannot retry a peer that already left, and an older
-    /// completion cannot remove a newer intent. A fresh intent gets a higher
-    /// `next_gen`, so cancelling one peer never blocks another.
-    pub cancelled_intents: SimHashMap<String, RetiredIntent>,
-    /// The generation of the newest intent prepared for each pid. Any older
-    /// spawn/deferred retry/apply is stale, so a re-pair supersedes an older
-    /// retry instead of racing it.
-    pub current_intent: SimHashMap<String, u32>,
-    /// Peers whose current intent was explicitly forgotten/revoked, with the
-    /// generation retired. A same-pid rebuild is refused unless it carries a
-    /// fresh authorized binding; a new-signaling-session pid is a new peer.
-    pub revoked_peers: SimHashMap<String, RetiredIntent>,
-    /// Stable device secrets the store has forgotten. A build carrying one is
-    /// refused regardless of pid, so a reconnect cannot re-use a stale label;
-    /// only an authenticated re-pair/vouch clears that exact secret. Fleet
-    /// rendezvous secrets are NOT device identities and never enter this set.
-    pub revoked_bindings: SimHashSet<String>,
-    /// Set by a candidate sender when it has queued a `BuildWake`, cleared by
-    /// `pump_builds` before it drains. One wake is outstanding at a time, so a
-    /// busy data channel cannot flood the main queue with wakes.
-    pub candidate_wake: Arc<AtomicBool>,
+    pub builds: BuildPipeline,
     /// Direct attempts whose candidates are still being gathered off the
     /// loop, keyed by pid (`start_direct_inner`, `apply_direct_gathered`).
     pub direct_gathering: HashMap<String, DirectGathering>,
@@ -2038,28 +1567,6 @@ pub struct Conn {
     /// `cli::ui`, so a screen-less consumer gets the same loop with `NoScreen`.
     /// See `filament_peerloop::present`.
     pub present: Arc<dyn Presentation>,
-}
-
-/// The cached ICE config (see `Conn::ice_config`).
-#[derive(Default)]
-pub struct IceCache {
-    pub cfg: Option<(Instant, net::ServerConfig)>,
-    refreshing: bool,
-}
-pub type SharedIceCache = Arc<std::sync::Mutex<IceCache>>;
-
-/// Poison-tolerant: a panicked refresh task must not wedge every establish.
-fn lock_ice(cache: &SharedIceCache) -> std::sync::MutexGuard<'_, IceCache> {
-    cache.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A stuck link whose retry is scheduled (see `Conn::on_stuck`).
-pub struct StuckRetry {
-    /// Generation of the stuck attempt. The retry fires only if the link still
-    /// carries it: a link replaced or recovered meanwhile makes it stale.
-    pub generation: u32,
-    /// Attempt number the retry will be (already counted against MAX_ATTEMPTS).
-    pub attempts: u32,
 }
 
 /// What principal a relay->direct upgrade's rebuilt Link should carry.
@@ -2136,7 +1643,7 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
                 l,
                 l.authenticated_device_name(
                     &devices,
-                    &conn.revoked_bindings,
+                    &conn.builds.revoked_bindings,
                     &|name: &str| conn.host.device_record_revoked(name),
                 )
                 .map(str::to_string),
@@ -2195,7 +1702,6 @@ impl Conn {
         log: Arc<dyn LogSink>,
         host: Arc<dyn HostServices>,
     ) -> Self {
-        let (build_tx, build_rx) = mpsc::unbounded_channel();
         Conn {
             transport_context,
             server: server.to_string(),
@@ -2226,7 +1732,7 @@ impl Conn {
             webrtc_only: SimHashSet::default(),
             buffered_offers: SimHashMap::default(),
             held_signals: SimHashMap::default(),
-            promotions: SimHashMap::default(),
+            promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
                 relay_committed: SimHashSet::default(),
@@ -2242,19 +1748,7 @@ impl Conn {
             direct_endpoint: None,
             warm_hold: WarmHold::default(),
             worker_port_tx: HashMap::new(),
-            stuck_retry: SimHashMap::default(),
-            ice_cache: SharedIceCache::default(),
-            builds: SimHashMap::default(),
-            build_deferred: std::collections::BTreeMap::new(),
-            build_tx,
-            build_rx: std::sync::Mutex::new(build_rx),
-            pending_bindings: SimHashMap::default(),
-            pending_active: SimHashSet::default(),
-            cancelled_intents: SimHashMap::default(),
-            current_intent: SimHashMap::default(),
-            revoked_peers: SimHashMap::default(),
-            revoked_bindings: SimHashSet::default(),
-            candidate_wake: Arc::new(AtomicBool::new(false)),
+            builds: BuildPipeline::new(),
             direct_gathering: HashMap::new(),
             direct_gathered: Arc::new(std::sync::Mutex::new(Vec::new())),
             log,
@@ -2689,7 +2183,7 @@ impl Conn {
                 return Ok(false);
             }
             self.establish_as(v.clone(), None).await?;
-        } else if let Some(binding) = self.pending_bindings.get(&peer_id).cloned() {
+        } else if let Some(binding) = self.builds.pending_bindings.get(&peer_id).cloned() {
             // The establish below is skipped because a link already exists, so
             // this is the LAST chance to act on the claim: a live link with no
             // binding yet cannot claim the target slot and would otherwise
@@ -2752,7 +2246,7 @@ impl Conn {
     pub fn buffer_offer(&mut self, pid: &str, offer: BufferedOffer) {
         let staged = StagedOffer {
             offer,
-            intent: self.current_intent.get(pid).copied(),
+            intent: self.builds.current_intent.get(pid).copied(),
             linked: self.links.contains_key(pid),
         };
         self.buffered_offers.insert(pid.to_string(), staged);
@@ -3018,17 +2512,13 @@ impl Conn {
         self.digest.clear_peer(pid);
         self.buffered_offers.remove(pid);
         self.held_signals.remove(pid);
-        self.stuck_retry.remove(pid);
+        self.builds.stuck_retry.remove(pid);
         // A promotion dies with its link: nothing will adopt the standby, and a
         // barrier still waiting on the peer must release onto the old path. One
         // already handed over is the exception: its adoption is queued and needs
         // the entry to keep its ephemeral pending from being reaped first.
-        let promotion_attempt = if self.promotions.get(pid).is_some_and(|s| s.handed) {
-            None
-        } else {
-            self.promotions.get(pid).and_then(|s| s.attempt)
-        };
-        if !self.promotions.get(pid).is_some_and(|s| s.handed) {
+        let promotion_attempt = self.promote.unhanded_attempt(pid);
+        if !self.promote.is_handed(pid) {
             self.abandon_promotion(pid);
         }
         // Retire only the exact ownership removed with this link. A newer
@@ -3064,10 +2554,7 @@ impl Conn {
             }
         }
         // A promotion's direct standby is a live QUIC connection too.
-        for (t, _) in self.promotions.values().filter_map(|p| p.standby.as_ref()) {
-            t.force_close();
-            n += 1;
-        }
+        n += self.promote.close_standbys();
         n
     }
 
@@ -3342,931 +2829,6 @@ impl Conn {
         self.warm_hold.resume(peer);
     }
 
-    /// `force_polite: Some(true)` builds a pure responder link (no local offer)
-    /// regardless of uid comparison, required when the link exists to ANSWER
-    /// an incoming offer (ensure_responder / glare rebuild). The uid-based role
-    /// can come out impolite there (especially on the bare `{id}` roster-miss
-    /// fallback, which compares sids), making the "responder" offer too: glare.
-    #[track_caller]
-    pub fn establish_as(
-        &mut self,
-        info: Value,
-        force_polite: Option<bool>,
-    ) -> impl std::future::Future<Output = Result<()>> + '_ {
-        let caller = std::panic::Location::caller();
-        async move {
-            self.establish_as_inner(info, force_polite, caller, Replace::NeverLive)
-                .await
-        }
-    }
-
-    /// The retry ladder's rebuild of a STUCK link (`on_retry_due`): the only
-    /// establish allowed to replace a link `has_live_transport` still counts as
-    /// live. A stuck WebRTC attempt is exactly that shape (its peer is still
-    /// New/Connecting, which #246 counts as progress), and replacing it is the
-    /// whole point of the ladder. `on_retry_due` has already checked that the
-    /// link is the stuck generation and not connected.
-    #[track_caller]
-    fn reestablish_stuck(
-        &mut self,
-        info: Value,
-    ) -> impl std::future::Future<Output = Result<()>> + '_ {
-        let caller = std::panic::Location::caller();
-        async move {
-            self.establish_as_inner(info, None, caller, Replace::StuckAttempt)
-                .await
-        }
-    }
-
-    /// ICE config for an establish without letting the config GET hold the
-    /// event loop. `fetch_config` retries 3x with a 10s timeout each, and it
-    /// was awaited inline on every establish, so one slow API answer could
-    /// freeze the daemon for ~30s.
-    ///
-    /// A config younger than ICE_CONFIG_FRESH is reused outright. One younger
-    /// than ICE_CONFIG_STALE_OK is reused while a background task refreshes it
-    /// OFF the loop. Only with nothing usable cached (the first establish, or
-    /// after a long idle) does an establish wait, and then for at most
-    /// ICE_CONFIG_BUDGET. TURN credentials are expiry-stamped (backend
-    /// FIL_TURN_TTL, 1h default), so every reused config is still valid (C5:
-    /// fresh credentials, just not a round trip per attempt).
-    async fn ice_config(&mut self) -> Result<net::ServerConfig> {
-        let cached = lock_ice(&self.ice_cache).cfg.clone();
-        if let Some((at, cfg)) = cached {
-            if at.elapsed() < ICE_CONFIG_FRESH {
-                return Ok(cfg);
-            }
-            if at.elapsed() < ICE_CONFIG_STALE_OK {
-                self.refresh_ice_config_off_loop();
-                return Ok(cfg);
-            }
-        }
-        let got = match tokio::time::timeout(ICE_CONFIG_BUDGET, net::fetch_config(&self.transport_context, &self.server)).await {
-            Ok(Ok(cfg)) => {
-                lock_ice(&self.ice_cache).cfg = Some((Instant::now(), cfg.clone()));
-                return Ok(cfg);
-            }
-            Ok(Err(e)) => Err(e.context("ICE config")),
-            Err(_) => Err(anyhow::anyhow!(
-                "ICE config: no answer within {ICE_CONFIG_BUDGET:?}"
-            )),
-        };
-        // A slow config API must not fail the whole connection (a `join` whose
-        // first establish found the API slow used to exit 1 after 3 s). STUN is
-        // enough to find a direct path, so proceed with it and keep asking for
-        // the full config (with TURN) off the loop for the next attempt. A forced
-        // relay is the exception: without TURN it cannot work, so say why.
-        if ice_fallback_allowed(self.relay_only) {
-            if let Err(e) = &got {
-                self.log.debug(&format!("{e:#}; continuing with STUN only, TURN when the config arrives"));
-            }
-            self.refresh_ice_config_off_loop();
-            return Ok(stun_only_ice_config());
-        }
-        got
-    }
-
-    /// Refresh the cached ICE config on a spawned task (at most one in flight).
-    fn refresh_ice_config_off_loop(&self) {
-        {
-            let mut cache = lock_ice(&self.ice_cache);
-            if cache.refreshing {
-                return;
-            }
-            cache.refreshing = true;
-        }
-        let cache = self.ice_cache.clone();
-        let server = self.server.clone();
-        let context = self.transport_context.clone();
-        tokio::spawn(async move {
-            let got = net::fetch_config(&context, &server).await;
-            let mut cache = lock_ice(&cache);
-            cache.refreshing = false;
-            if let Ok(cfg) = got {
-                cache.cfg = Some((Instant::now(), cfg));
-            }
-        });
-    }
-
-    /// Prepare a build without touching the network. Guards and role election
-    /// are loop-local; the ICE cache is read synchronously and a cold fetch is
-    /// handed to the build task.
-    fn prepare_build(
-        &mut self,
-        info: Value,
-        force_polite: Option<bool>,
-        caller: &'static std::panic::Location<'static>,
-        replace: Replace,
-    ) -> Result<Option<BuildPlan>> {
-        let peer_id = info["id"].as_str().unwrap_or_default().to_string();
-        let carried_secret = self
-            .pending_bindings
-            .get(&peer_id)
-            .cloned()
-            .or_else(|| self.links.get(&peer_id).and_then(|l| l.expected_secret.clone()));
-        // Per-peer intent guard. A forgotten binding refuses every pid that
-        // presents it; a forgotten pid refuses a bare rebuild but accepts a
-        // fresh authorized binding (a real re-pair). No display name is a key.
-        if self.intent_blocked(&peer_id, carried_secret.as_ref()) {
-            self.log.debug(&format!(
-                "tunlion: ESTABLISH-REFUSED peer={peer_id} caller={caller}: \
-                 its intent was revoked and no fresh binding authorized it"
-            ));
-            return Ok(None);
-        }
-        if self.direct_pending.contains_key(&peer_id) {
-            return Ok(None);
-        }
-        if self.resil.relay_committed.contains(&peer_id) && self.links.contains_key(&peer_id) {
-            return Ok(None);
-        }
-        if replace == Replace::NeverLive && self.has_live_transport(&peer_id) {
-            self.log.debug(&format!(
-                "tunlion: ESTABLISH-REFUSED peer={peer_id} caller={caller}: \
-                 keeping its live link ({})",
-                self.link_kind(&peer_id)
-            ));
-            // Reuse, do not strand: a live link that has no binding yet cannot
-            // claim the target slot, and a refusal is the LAST establish that
-            // peer will get. Claim the store-authorized binding onto THIS link
-            // and announce the transport it already serves, with that
-            // transport's own immutable source, so the ordinary ChannelReady
-            // path takes the slot. Nothing is reattributed: the announcement
-            // names the serving Arc, never a replaced one.
-            self.claim_live_unbound_link(&peer_id, carried_secret);
-            return Ok(None);
-        }
-        if self.builds.contains_key(&peer_id) {
-            let supersedes = self
-                .builds
-                .get(&peer_id)
-                .is_some_and(|state| self.authorized_replacement(&state.binding, &carried_secret));
-            if !supersedes {
-                // Join, do not retire: the candidate already building is the
-                // one the peer can answer (it may carry that very offer), and a
-                // binding claim is authorization, not a new negotiation.
-                // Retiring it here deleted the only channel that could carry
-                // the answer while the replacement waited for a readiness the
-                // peer never sent -- it still held the link it had answered.
-                self.claim_binding_on_pending_build(&peer_id, carried_secret);
-                return Ok(None);
-            }
-            self.retire_build(&peer_id);
-        }
-        if let Some((plan, _)) = self.build_deferred.get(&peer_id) {
-            if !self.authorized_replacement(&plan.carried_secret, &carried_secret) {
-                self.claim_binding_on_pending_build(&peer_id, carried_secret);
-                return Ok(None);
-            }
-            self.retire_build(&peer_id);
-        }
-        let uid = info["uid"].as_str().map(|s| s.to_string());
-        let peer_present = self.roster.contains_key(&peer_id);
-        let name = info["name"].as_str().unwrap_or("peer").to_string();
-        // An offer held during the direct attempt makes this build its
-        // responder: the peer already offered, so answering it is the only role
-        // that cannot glare (the same reason `ensure_responder` forces polite).
-        // Peek here and take the hold only after the role is decided, so a role
-        // error leaves it in place for the next build.
-        let held_offer = self
-            .held_signals
-            .get(&peer_id)
-            .is_some_and(|h| h.has_offer && h.since.elapsed() < held_signal_ttl());
-        let polite = match force_polite {
-            Some(value) => value,
-            None if held_offer => true,
-            None => match uid.as_deref() {
-                Some(uid) => net::polite_role(&self.my_uid, uid, &self.my_id, &peer_id)?,
-                None => {
-                    let source = if peer_present { "presence" } else { "absent-roster" };
-                    net::polite_role_legacy(
-                        &self.my_uid,
-                        None,
-                        &self.my_id,
-                        &peer_id,
-                        source,
-                        peer_present,
-                    )?
-                }
-            },
-        };
-        let (signals, signal_bytes) = match self.take_held(&peer_id) {
-            Some(h) => {
-                self.log.debug(&format!(
-                    "tunlion: HOLD-REPLAY peer={peer_id} caller={caller}: {} held signal(s) staged into its build",
-                    h.signals.len()
-                ));
-                (h.signals, h.bytes)
-            }
-            None => (std::collections::VecDeque::new(), 0),
-        };
-        self.next_gen += 1;
-        let generation = self.next_gen;
-        let relay_ice = self.relay_only || test_hooks::webrtc_relay_only();
-        // This is now the only intent allowed to run/install for this pid. A
-        // re-pair therefore supersedes an older deferred retry instead of
-        // racing it; the older generation remains retired.
-        self.current_intent.insert(peer_id.clone(), generation);
-        // Bind the cached value, not the guard: a `match lock_ice(...).cfg.clone()`
-        // keeps the temporary MutexGuard alive for the whole match, and the
-        // stale arm calls refresh_ice_config_off_loop(), which locks the SAME
-        // non-reentrant std::Mutex. That self-deadlocked the daemon loop for the
-        // watchdog's 20 s window once the cache aged past ICE_CONFIG_FRESH
-        // (caught live on the Android emulator during a stuck-link retry).
-        let cached = lock_ice(&self.ice_cache).cfg.clone();
-        let config = match cached {
-            Some((at, cfg)) if at.elapsed() < ICE_CONFIG_FRESH => {
-                self.chunk_size = cfg.chunk_size;
-                BuildIce::Cached(cfg)
-            }
-            Some((at, cfg)) if at.elapsed() < ICE_CONFIG_STALE_OK => {
-                self.refresh_ice_config_off_loop();
-                self.chunk_size = cfg.chunk_size;
-                BuildIce::Cached(cfg)
-            }
-            _ => BuildIce::Fetch,
-        };
-        let config = match config {
-            BuildIce::Cached(mut cfg) => {
-                if self.host.relay_forbidden() {
-                    cfg.ice_servers.retain(|s| net::is_stun_only(s));
-                }
-                BuildIce::Cached(cfg)
-            }
-            other => other,
-        };
-        let active_on_apply = self.pending_active.contains(&peer_id) || self.is_active(&peer_id);
-        let prior_generation = self.links.get(&peer_id).map(|l| l.generation);
-        Ok(Some(BuildPlan {
-            peer_id,
-            info,
-            name,
-            uid,
-            carried_secret,
-            generation,
-            polite,
-            relay_ice,
-            config,
-            replace,
-            active_on_apply,
-            caller,
-            attempt: 0,
-            prior_generation,
-            signals,
-            signal_bytes,
-        }))
-    }
-
-    async fn establish_as_inner(
-        &mut self,
-        info: Value,
-        force_polite: Option<bool>,
-        caller: &'static std::panic::Location<'static>,
-        replace: Replace,
-    ) -> Result<()> {
-        let Some(plan) = self.prepare_build(info, force_polite, caller, replace)? else {
-            return Ok(());
-        };
-        #[cfg(test)]
-        if test_inline::enabled() {
-            return self.establish_inline(plan).await;
-        }
-        match self.start_build(plan) {
-            BuildStart::Busy => anyhow::bail!("too many concurrent link builds; retry"),
-            _ => Ok(()),
-        }
-    }
-
-    /// Test-only synchronous path. It uses the same plan, peer construction and
-    /// installer as the build task; only the task boundary is absent.
-    #[cfg(test)]
-    async fn establish_inline(&mut self, mut plan: BuildPlan) -> Result<()> {
-        let pid = plan.peer_id.clone();
-        // Signals staged into the plan (an offer held during a direct attempt)
-        // replay on install exactly as the off-loop build's do.
-        let staged = std::mem::take(&mut plan.signals);
-        let mut cfg = match plan.config {
-            BuildIce::Cached(cfg) => cfg,
-            BuildIce::Fetch => match tokio::time::timeout(
-                ICE_CONFIG_BUDGET,
-                net::fetch_config(&self.transport_context, &self.server),
-            )
-            .await
-            {
-                Ok(Ok(cfg)) => cfg,
-                _ if ice_fallback_allowed(plan.relay_ice) => stun_only_ice_config(),
-                _ => anyhow::bail!("ICE config: no answer within {ICE_CONFIG_BUDGET:?}"),
-            },
-        };
-        if self.host.relay_forbidden() {
-            cfg.ice_servers.retain(|s| net::is_stun_only(s));
-        }
-        let peer = tokio::time::timeout(
-            PEER_BUILD_BUDGET,
-            net::Peer::connect_with_context(
-                &self.transport_context,
-                plan.peer_id.clone(),
-                self.my_uid.clone(),
-                plan.polite,
-                cfg.ice_servers,
-                plan.relay_ice,
-                self.sio.clone(),
-                self.tx.clone(),
-                plan.generation,
-            ),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("building the peer connection took over {PEER_BUILD_BUDGET:?}"))??;
-        let source = peer.source();
-        let binding = self
-            .pending_bindings
-            .remove(&pid)
-            .or(plan.carried_secret.clone());
-        let pending_active = self.pending_active.remove(&pid);
-        self.install_built(
-            BuiltPeer {
-                peer_id: pid.clone(),
-                generation: plan.generation,
-                source,
-                peer,
-                info: plan.info,
-                name: plan.name,
-                uid: plan.uid,
-                carried_secret: plan.carried_secret,
-                active_on_apply: plan.active_on_apply,
-                replace: plan.replace,
-                caller: plan.caller,
-                prior_generation: plan.prior_generation,
-            },
-            std::collections::VecDeque::new(),
-            staged,
-            binding,
-            pending_active,
-        );
-        Ok(())
-    }
-
-    fn start_build(&mut self, plan: BuildPlan) -> BuildStart {
-        if self.intent_retired(&plan.peer_id, plan.generation)
-            || self.current_intent.get(&plan.peer_id) != Some(&plan.generation)
-            || self.intent_blocked(&plan.peer_id, plan.carried_secret.as_ref())
-        {
-            return BuildStart::AlreadyBuilding;
-        }
-        if self.builds.contains_key(&plan.peer_id) {
-            return BuildStart::AlreadyBuilding;
-        }
-        if self.builds.len() >= MAX_PENDING_BUILDS {
-            if self.build_deferred.len() < MAX_DEFERRED_BUILDS
-                || self.build_deferred.contains_key(&plan.peer_id)
-            {
-                self.build_deferred.insert(plan.peer_id.clone(), (plan, Instant::now()));
-                return BuildStart::Deferred;
-            }
-            return BuildStart::Busy;
-        }
-        let generation = plan.generation;
-        self.spawn_build(plan);
-        BuildStart::Started(generation)
-    }
-
-    fn spawn_build(&mut self, mut plan: BuildPlan) {
-        let pid = plan.peer_id.clone();
-        let generation = plan.generation;
-        let signals = std::mem::take(&mut plan.signals);
-        let signal_bytes = plan.signal_bytes;
-        let binding = plan.carried_secret.clone();
-        let cancel = Arc::new(BuildCancel::new());
-        let task_cancel = cancel.clone();
-        let out = self.build_tx.clone();
-        // Candidate events go to this build's OWN channel, never the main
-        // queue. That is the immutable provenance: the previously serving
-        // link's events stay on the main queue, and stale callbacks cannot be
-        // replayed onto the candidate after installation.
-        let (candidate_tx, candidate_rx) = mpsc::unbounded_channel();
-        let wake = self.tx.clone();
-        let wake_pending = self.candidate_wake.clone();
-        let context = self.transport_context.clone();
-        let server = self.server.clone();
-        let sio = self.sio.clone();
-        let my_uid = self.my_uid.clone();
-        let cache = self.ice_cache.clone();
-        let relay_forbidden = self.host.relay_forbidden();
-        let handle = tokio::spawn(async move {
-            run_build_task(
-                plan,
-                candidate_tx,
-                wake,
-                wake_pending,
-                task_cancel,
-                out,
-                context,
-                server,
-                sio,
-                my_uid,
-                cache,
-                relay_forbidden,
-            )
-            .await;
-        });
-        self.builds.insert(
-            pid,
-            BuildState {
-                generation,
-                cancel,
-                handle,
-                started: Instant::now(),
-                signals,
-                signal_bytes,
-                early: std::collections::VecDeque::new(),
-                early_bytes: 0,
-                events_rx: std::sync::Mutex::new(candidate_rx),
-                binding,
-            },
-        );
-    }
-
-    /// Poll the build lifecycle: drain candidate-local events into their
-    /// bounded buffers, apply finished candidates, start deferred intents while
-    /// slots are free, and reap a task that outlived its grace. Every Conn
-    /// driver calls this once per loop turn; it never awaits.
-    pub fn pump_builds(&mut self) -> usize {
-        // Clear BEFORE draining. An event queued after this point sees the
-        // flag clear and sends a fresh wake, so it is never left for an
-        // unrelated event to collect; one queued before it is drained below.
-        self.candidate_wake.store(false, Ordering::SeqCst);
-        // Finished candidate gatherings: their pendings can now race.
-        let gathered = std::mem::take(
-            &mut *self
-                .direct_gathered
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        for done in gathered {
-            self.apply_direct_gathered(done);
-        }
-        // Installed-link event streams are candidate-local. Forward them only
-        // while the link still carries the generation that created the stream;
-        // a replaced/dropped link's queued events are discarded, never applied
-        // to a newer link that reused the pid.
-        let linked: Vec<(String, u32)> = self
-            .sources.link_events
-            .iter()
-            .map(|(pid, events)| (pid.clone(), events.generation))
-            .collect();
-        for (pid, generation) in linked {
-            let current = self.links.get(&pid).map(|l| l.generation) == Some(generation);
-            if !current {
-                self.sources.link_events.remove(&pid);
-                continue;
-            }
-            let tx = self.tx.clone();
-            if let Some(events) = self.sources.link_events.get_mut(&pid) {
-                let mut rx = events
-                    .rx
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                while let Ok(ev) = rx.try_recv() {
-                    let _ = tx.send(ev);
-                }
-            }
-        }
-        self.pump_closing();
-        // Candidate events are drained here, never taken from the main queue.
-        // An event from the previously serving link therefore cannot be
-        // replayed onto a candidate that is about to install.
-        let mut overflow: Vec<String> = Vec::new();
-        for (pid, state) in self.builds.iter_mut() {
-            if !drain_candidate_events(state) {
-                overflow.push(pid.clone());
-            }
-        }
-        for pid in overflow {
-            self.cancel_build(&pid);
-        }
-        // Retirement entries are bounded by outstanding work plus the build
-        // reap grace. A build task is aborted/reaped at that bound, and its
-        // completion is drained in the same pump, so no queued completion can
-        // outlive this window; pruning therefore cannot revive a stale apply.
-        let now = Instant::now();
-        let active: HashSet<String> = self
-            .builds
-            .keys()
-            .chain(self.build_deferred.keys())
-            .chain(self.links.keys())
-            .cloned()
-            .collect();
-        self.cancelled_intents.retain(|pid, retired| {
-            now.duration_since(retired.at) < BUILD_REAP_GRACE || active.contains(pid)
-        });
-        self.revoked_peers.retain(|pid, retired| {
-            now.duration_since(retired.at) < BUILD_REAP_GRACE || active.contains(pid)
-        });
-        self.current_intent.retain(|pid, _| active.contains(pid));
-        let stale_sources: Vec<net::SourceId> = self
-            .sources.pending_sources
-            .iter()
-            .filter(|(_, pending)| now.duration_since(pending.at) >= BUILD_REAP_GRACE)
-            .map(|(source, _)| *source)
-            .collect();
-        for source in stale_sources {
-            self.drop_pending_source(source);
-        }
-        let mut applied = 0usize;
-        loop {
-            let done = {
-                let mut rx = self
-                    .build_rx
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                rx.try_recv().ok()
-            };
-            let Some(done) = done else { break; };
-            match done {
-                BuildDone::Ready(built) => {
-                    self.apply_built_peer(built);
-                    applied += 1;
-                }
-                BuildDone::Failed { plan, reason } => {
-                    let pid = plan.peer_id.clone();
-                    let generation = plan.generation;
-                    if self
-                        .builds
-                        .get(&pid)
-                        .is_some_and(|state| state.generation == generation)
-                    {
-                        self.builds.remove(&pid);
-                    }
-                    self.log.debug(&format!(
-                        "tunlion: BUILD-FAILED peer={pid} attempt={} reason={reason}",
-                        plan.attempt
-                    ));
-                    // A failure queued before peer-left/drop/cancel belongs to
-                    // a retired intent. It is terminal: no retry and no link
-                    // teardown (the cancel already decided this peer's fate).
-                    if self.intent_retired(&pid, generation) {
-                        self.log.debug(&format!(
-                            "tunlion: BUILD-FAILED peer={pid} gen={generation} retired, not retrying"
-                        ));
-                        continue;
-                    }
-                    if plan.attempt + 1 < 3
-                        && self.current_intent.get(&pid) == Some(&generation)
-                        && !self.builds.contains_key(&pid)
-                        && (self.build_deferred.len() < MAX_DEFERRED_BUILDS
-                            || self.build_deferred.contains_key(&pid))
-                    {
-                        let mut retry = plan;
-                        retry.attempt += 1;
-                        let delay = Duration::from_millis(250u64 << retry.attempt.min(3));
-                        let due = Instant::now() + delay;
-                        self.build_deferred.insert(pid.clone(), (retry, due));
-                        let tx = self.tx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(delay).await;
-                            let _ = tx.send(Ev::BuildWake);
-                        });
-                    } else {
-                        // Terminal failure: restore the ladder's observable
-                        // outcome instead of leaving a silent half-link.
-                        self.log.say(&format!(
-                            "tunlion: could not build a WebRTC link for {pid}: {reason}"
-                        ));
-                        // Drop only the generation this failed intent owned. A
-                        // newer direct link that landed meanwhile must survive.
-                        if self
-                            .links
-                            .get(&pid)
-                            .is_none_or(|l| Some(l.generation) == plan.prior_generation)
-                        {
-                            self.drop_link(&pid);
-                        }
-                    }
-                }
-                BuildDone::Cancelled { plan } => {
-                    let pid = plan.peer_id.clone();
-                    let generation = plan.generation;
-                    self.log.debug(&format!("tunlion: BUILD-CANCELLED peer={pid}"));
-                    // Cancelled is terminal for THIS generation. A newer intent
-                    // (higher generation) must keep its slot.
-                    let matches = self
-                        .builds
-                        .get(&pid)
-                        .is_some_and(|state| state.generation == generation);
-                    if matches {
-                        self.builds.remove(&pid);
-                    }
-                    self.retire_intent(&pid, generation);
-                }
-            }
-        }
-        let expired: Vec<String> = self
-            .builds
-            .iter()
-            .filter(|(_, s)| s.started.elapsed() > BUILD_REAP_GRACE)
-            .map(|(pid, _)| pid.clone())
-            .collect();
-        for pid in expired {
-            self.cancel_build(&pid);
-        }
-        while self.builds.len() < MAX_PENDING_BUILDS {
-            let now = Instant::now();
-            let next = self
-                .build_deferred
-                .iter()
-                .find(|(_, (_, due))| *due <= now)
-                .map(|(pid, _)| pid.clone());
-            let Some(pid) = next else { break };
-            let Some((plan, _)) = self.build_deferred.remove(&pid) else { break };
-            if self.builds.contains_key(&pid)
-                || self.current_intent.get(&pid) != Some(&plan.generation)
-                || self.intent_retired(&pid, plan.generation)
-                || self.intent_blocked(&pid, plan.carried_secret.as_ref())
-            {
-                continue;
-            }
-            self.spawn_build(plan);
-        }
-        applied
-    }
-
-    fn apply_built_peer(&mut self, built: BuiltPeer) {
-        let Some(mut state) = self.builds.remove(&built.peer_id) else {
-            discard_built(built);
-            return;
-        };
-        if state.generation != built.generation
-            || state.cancel.is_cancelled()
-            || self.current_intent.get(&built.peer_id) != Some(&built.generation)
-            || self.intent_retired(&built.peer_id, built.generation)
-        {
-            discard_built(built);
-            return;
-        }
-        let live = self.has_live_transport(&built.peer_id);
-        let newer = self
-            .links
-            .get(&built.peer_id)
-            .is_some_and(|l| Some(l.generation) != built.prior_generation);
-        if live && (built.replace != Replace::StuckAttempt || newer) {
-            self.log.debug(&format!(
-                "tunlion: ESTABLISH-REFUSED peer={} caller={}: a newer link won the race",
-                built.peer_id, built.caller
-            ));
-            discard_state(state, built.peer);
-            return;
-        }
-        if !self.links.contains_key(&built.peer_id) && self.links.len() >= MAX_LINKS {
-            self.log.debug(&format!(
-                "tunlion: ESTABLISH-REFUSED peer={} caller={}: link cap reached at apply",
-                built.peer_id, built.caller
-            ));
-            discard_state(state, built.peer);
-            return;
-        }
-        debug_assert!(
-            built.replace == Replace::StuckAttempt || !live,
-            "apply_built_peer must never drop a link with a live transport"
-        );
-        let pid = built.peer_id.clone();
-        let generation = built.generation;
-        let binding = self
-            .pending_bindings
-            .remove(&built.peer_id)
-            .or(built.carried_secret.clone());
-        // A revocation that landed after prepare must still fence the apply.
-        if self.intent_blocked(&pid, binding.as_ref()) {
-            discard_state(state, built.peer);
-            return;
-        }
-        // Anything already emitted during construction is replayed first, in
-        // order; then the SAME candidate channel is forwarded for the life of
-        // the link. No old-link event can enter it.
-        if !drain_candidate_events(&mut state) {
-            discard_state(state, built.peer);
-            return;
-        }
-        let early = std::mem::take(&mut state.early);
-        let candidate_rx = state
-            .events_rx
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let pending_active = self.pending_active.remove(&built.peer_id);
-        self.install_built(built, early, state.signals, binding, pending_active);
-        // The forwarder is owned by the link: pump_builds drains this receiver
-        // only while the link still carries `generation`, and drop_link/
-        // replacement removes it, discarding queued stale events.
-        self.sources.link_events.insert(pid, LinkEvents { generation, rx: std::sync::Mutex::new(candidate_rx), departure_ready: None, departure_pending: None });
-    }
-
-    /// The retry-episode state a stuck-attempt rebuild must not lose: the
-    /// ladder count (`on_retry_due` stamps it on the old link before the
-    /// build lands), the presence it reports, and the departure evidence the
-    /// digest reapers have gathered. None when there is no link to carry from.
-    fn stuck_episode(&self, pid: &str) -> Option<StuckEpisode> {
-        let l = self.links.get(pid)?;
-        Some(StuckEpisode {
-            attempts: l.attempts,
-            presence: l.presence,
-            channel_absent: self.digest.channel_digest_absent.get(pid).copied(),
-            room_absent: self.digest.room_digest_absent.get(pid).copied(),
-            digest_deferred: self.digest.digest_deferred.get(pid).copied(),
-        })
-    }
-
-    fn restore_stuck_episode(&mut self, pid: &str, episode: StuckEpisode) {
-        if let Some(l) = self.links.get_mut(pid) {
-            l.attempts = episode.attempts;
-            l.presence = episode.presence;
-        }
-        if let Some(n) = episode.channel_absent {
-            self.digest.channel_digest_absent.insert(pid.to_string(), n);
-        }
-        if let Some(n) = episode.room_absent {
-            self.digest.room_digest_absent.insert(pid.to_string(), n);
-        }
-        if let Some(at) = episode.digest_deferred {
-            self.digest.digest_deferred.insert(pid.to_string(), at);
-        }
-    }
-
-    /// At the link cap, a fresh contact may displace a link the retry ladder
-    /// is still failing to (re)connect: it has failed at least once, its peer
-    /// is not connected and no transport or worker carries bytes. A full table
-    /// of such links is exactly what starved enrollment on the owner daemon
-    /// (every new device was refused silently while dead sids kept retrying).
-    /// Never evicts the active target or a link that is up. Returns true when
-    /// a slot was freed.
-    fn evict_retrying_link(&mut self, for_pid: &str) -> bool {
-        let victim = self
-            .links
-            .iter()
-            .filter(|(pid, l)| {
-                pid.as_str() != for_pid
-                    && !l.direct
-                    && l.attempts > 0
-                    && l.peer.as_ref().is_some_and(|p| !p.is_connected())
-                    && l.transport.as_ref().is_none_or(|t| t.is_dead())
-                    && l.workers.iter().all(|w| w.is_dead())
-                    && self.active.as_deref() != Some(pid.as_str())
-            })
-            .max_by_key(|(_, l)| l.attempts)
-            .map(|(pid, _)| pid.clone());
-        let Some(victim) = victim else {
-            return false;
-        };
-        self.log.debug(&format!(
-            "tunlion: link cap ({MAX_LINKS}) reached; dropping retrying link {victim} for new contact {for_pid}"
-        ));
-        // Evicting a failing link gives up on that sid as an exhausted ladder
-        // does: neither digest adoption nor warm-hold may restart it (a fresh
-        // episode at attempt 0) until the sid itself makes contact. Without
-        // this an evicted departed sid was re-dialled by warm-hold seconds
-        // later and its ladder never got to exhaust.
-        self.digest.suppressed_digest_adoptions.insert(victim.clone());
-        self.drop_link(&victim);
-        true
-    }
-
-    fn install_built(
-        &mut self,
-        built: BuiltPeer,
-        early: std::collections::VecDeque<Ev>,
-        signals: std::collections::VecDeque<Value>,
-        binding: Option<(String, String)>,
-        pending_active: bool,
-    ) {
-        let webrtc_only = self.webrtc_only.contains(&built.peer_id);
-        // A candidate that reached apply with a binding the store still holds
-        // is a fresh authorized intent: the old revoked generation stays
-        // retired (monotonic generations), but the pid is no longer blocked.
-        if let Some((_, secret)) = &binding {
-            if self.store_holds_binding(secret) && !self.revoked_bindings.contains(secret) {
-                self.revoked_peers.remove(&built.peer_id);
-            }
-        }
-        // Room adoption can select this target after its asynchronous build
-        // captured active_on_apply. Keep that current selection across the
-        // old-link cleanup, which also clears the active slot.
-        let selected_while_building = self.is_active(&built.peer_id);
-        // A transport-offer buffered while this candidate was building (no
-        // pending and no link existed, so the driver could not arm one) must
-        // outlive the old-link cleanup below: `drop_link` clears
-        // `buffered_offers`, and nothing else would ever replay it. Take it
-        // here, before the cleanup, and requeue it once the link exists.
-        //
-        // Only for a FIRST-LINK install. Whether this pid already had a link
-        // is read here, before the cleanup removes it, never from the
-        // plan-time snapshot. An install that replaces a link (a stuck-attempt
-        // rebuild, a same-pid reconnect) keeps a single dialer: the offer was
-        // the old incarnation's, and replaying it would re-arm a direct
-        // attempt against the link this install just put up. So would an
-        // offer buffered while a link existed (a re-emit of an offer that link
-        // already answered), one staged under another build generation, or
-        // one for a peer a direct attempt already owns. Those are dropped
-        // with the old link, as before this replay existed.
-        let staged_offer = self.buffered_offers.remove(&built.peer_id);
-        let replay_offer = staged_offer.and_then(|staged| {
-            let first_link = built.replace == Replace::NeverLive
-                && !self.links.contains_key(&built.peer_id);
-            let same_intent =
-                staged.intent.is_none() || staged.intent == Some(built.generation);
-            let owned_elsewhere = self.direct_pending.contains_key(&built.peer_id);
-            if first_link && !staged.linked && same_intent && !owned_elsewhere {
-                Some(staged.offer)
-            } else {
-                self.log.debug(&format!(
-                    "dropping buffered transport-offer from {} on link install: \
-                     first_link={first_link} buffered_with_link={} intent={:?} \
-                     generation={} direct_pending={owned_elsewhere}",
-                    built.peer_id, staged.linked, staged.intent, built.generation
-                ));
-                None
-            }
-        });
-        // A stuck-attempt rebuild continues the SAME retry episode against the
-        // same sid. `drop_link` below wipes everything keyed by that sid, which
-        // made each off-loop rebuild install at attempts 0 with fresh digest
-        // clocks: the ladder logged "retrying (2/5)" forever and a departed
-        // peer was never retired (prod owner daemon, 12 dead sids re-dialled
-        // every ~16 s until the link cap starved enrollment). Carry the episode.
-        let carried = (built.replace == Replace::StuckAttempt)
-            .then(|| self.stuck_episode(&built.peer_id))
-            .flatten();
-        self.drop_link(&built.peer_id);
-        if webrtc_only {
-            self.webrtc_only.insert(built.peer_id.clone());
-        }
-        self.links.insert(
-            built.peer_id.clone(),
-            Link {
-                peer: Some(built.peer),
-                info: built.info,
-                name: built.name,
-                uid: built.uid,
-                transport: None,
-                workers: vec![],
-                generation: built.generation,
-                source: built.source,
-                attempt: None,
-                worker_sources: SimHashSet::default(),
-                attempts: 0,
-                trusted: false,
-                expected_secret: binding,
-                lan_binding: None,
-                verified_name: None,
-                presence: Presence::Connecting,
-                direct: false,
-                direct_route: "direct-quic",
-                established_at: Some(Instant::now()),
-                identity_device_pub: None,
-                identity_user_pub: None,
-                identity_binding: BindingStrength::None,
-                identity_state: IdentityState::Pending,
-                identity_cert_expires: None,
-                principal_kind: PrincipalKind::OwnerDevice,
-                host: self.host.clone(),
-            },
-        );
-        if let Some(episode) = carried {
-            self.restore_stuck_episode(&built.peer_id, episode);
-        }
-        if built.active_on_apply || pending_active || selected_while_building {
-            self.active = Some(built.peer_id.clone());
-        }
-        self.log.debug(&format!(
-            "tunlion: ESTABLISH peer={} caller={} early={} signals={}",
-            built.peer_id, built.caller, early.len(), signals.len()
-        ));
-        for ev in early {
-            let _ = self.tx.send(ev);
-        }
-        for signal in signals {
-            let _ = self.tx.send(Ev::Signal(signal));
-        }
-        // Invariant: an offer buffered before any link or pending existed for
-        // a never-live peer is replayed once, when that peer's first link
-        // installs. Hand it back to the driver's own transport-offer arm
-        // (refusal, re-arm, answer, or buffer again), whose single-dialer and
-        // live-link guards still apply. It was removed from the map above, so
-        // it replays once, and its envelope names exactly this pid.
-        if let Some(offer) = replay_offer {
-            self.log.debug(&format!(
-                "replaying buffered transport-offer from {} on link install",
-                built.peer_id
-            ));
-            let _ = self
-                .tx
-                .send(Ev::Signal(buffered_offer_signal(&built.peer_id, offer)));
-        }
-    }
-
-    /// Final pre-dispatch gate. Transport-origin Control/PcState/ChannelReady/Chunk
-    /// must carry an immutable SourceId; the event is accepted only if that
-    /// source still belongs to the pid's CURRENT link at the moment the driver
-    /// is about to handle it. A replacement after forwarding therefore cannot
-    /// replay an old callback. Returns the inner event plus its source (used by
-    /// handlers that defer/requeue the event).
     /// Stage an inbound signal for a candidate that is still being built.
     /// Returns true when consumed. Callers must invoke this before their normal
     /// signal handler. The candidate is named by the server-stamped envelope
@@ -4279,37 +2841,6 @@ impl Conn {
     /// not-recognized, ...) returns false and takes the normal handler NOW. Held
     /// here it was invisible for the whole build and was discarded with the
     /// build when the build was cancelled.
-    pub fn stage_signal(&mut self, data: &Value) -> bool {
-        if !is_candidate_sdp_signal(data) {
-            return false;
-        }
-        let Some(pid) = data["from"].as_str() else {
-            return false;
-        };
-        if let Some(state) = self.builds.get_mut(pid) {
-            if state.signals.len() >= MAX_BUILD_SIGNALS
-                || state.signal_bytes + data.to_string().len() > MAX_BUILD_SIGNAL_BYTES
-            {
-                state.cancel.cancel();
-                return true;
-            }
-            state.signal_bytes += data.to_string().len();
-            state.signals.push_back(data.clone());
-            return true;
-        }
-        if let Some((plan, _)) = self.build_deferred.get_mut(pid) {
-            if plan.signals.len() >= MAX_BUILD_SIGNALS
-                || plan.signal_bytes + data.to_string().len() > MAX_BUILD_SIGNAL_BYTES
-            {
-                return true;
-            }
-            plan.signal_bytes += data.to_string().len();
-            plan.signals.push_back(data.clone());
-            return true;
-        }
-        false
-    }
-
     /// Hold a WebRTC offer or candidate that cannot be answered yet because our
     /// direct attempt for that sid is still pending (`prepare_build` refuses
     /// any build during a pending, and there is neither a link nor a build to
@@ -4416,13 +2947,6 @@ impl Conn {
         Some(held)
     }
 
-    /// True when a build for this peer is pending and no transport is installed
-    /// yet. A signal that starts the candidate must be staged after this check.
-    pub fn build_pending(&self, pid: &str) -> bool {
-        (self.builds.contains_key(pid) || self.build_deferred.contains_key(pid))
-            && self.transport_of(pid).is_none()
-    }
-
     /// True while anything connects us to `pid`: an installed link, a WebRTC
     /// build that has not installed one yet, or a direct attempt. The build
     /// runs off the loop, so right after adoption a present peer has a build
@@ -4430,481 +2954,9 @@ impl Conn {
     /// one transport must survive that window.
     pub fn connecting_or_linked(&self, pid: &str) -> bool {
         self.links.contains_key(pid)
-            || self.builds.contains_key(pid)
-            || self.build_deferred.contains_key(pid)
+            || self.builds.builds.contains_key(pid)
+            || self.builds.build_deferred.contains_key(pid)
             || self.direct_pending.contains_key(pid)
-    }
-
-    /// A different binding the store still authorizes is a real re-pair and may
-    /// supersede an older in-flight/deferred intent for the same pid. Any other
-    /// case is a duplicate establish and is deduped.
-    ///
-    /// A candidate that has NO binding yet is not stale authority: it is the
-    /// candidate the peer may be answering at that moment, and a binding claim
-    /// is an authorization fact, not a new negotiation. Retiring it here is the
-    /// cross-dial hang: the outbound fallback's claim retired the inbound
-    /// responder candidate that carried the peer's offer, and the replacement
-    /// then waited for a readiness the peer never sent, because the peer still
-    /// held the link it had already answered.
-    fn authorized_replacement(
-        &self,
-        current: &Option<(String, String)>,
-        incoming: &Option<(String, String)>,
-    ) -> bool {
-        let Some((name, new)) = incoming else {
-            return false;
-        };
-        if !self.binding_authorized(name, new) {
-            return false;
-        }
-        match current {
-            Some((_, old)) => old != new,
-            None => false,
-        }
-    }
-
-    /// The current device store is the authority for a binding. A hint, a stale
-    /// envelope or an arbitrary string is not enough, and a revoked or
-    /// forgotten secret never authorizes anything (it stays fail-closed). The
-    /// durable record revocation is checked too: `devices_load` deliberately
-    /// retains revoked rows with their pair secret until the next sweep.
-    fn binding_authorized(&self, name: &str, secret: &str) -> bool {
-        !secret.is_empty()
-            && !self.revoked_bindings.contains(secret)
-            && !self.host.device_record_revoked(name)
-            && self.store_holds_binding(secret)
-    }
-
-    /// Keep a store-authorized binding claim on the candidate that is already
-    /// building instead of minting a rival generation for the same pid.
-    ///
-    /// `apply_built_peer` reads `pending_bindings` at apply time, so recording
-    /// it here is enough for the retained candidate to install bound to the
-    /// claimed device. A DIFFERENT claim is never overwritten: that is a re-pair
-    /// and takes the supersede path instead.
-    fn claim_binding_on_pending_build(
-        &mut self,
-        peer_id: &str,
-        carried: Option<(String, String)>,
-    ) {
-        let Some(binding) = carried.filter(|(name, secret)| self.binding_authorized(name, secret)) else {
-            return;
-        };
-        if self
-            .pending_bindings
-            .get(peer_id)
-            .is_some_and(|held| held.1 != binding.1)
-        {
-            return;
-        }
-        if let Some(state) = self.builds.get_mut(peer_id) {
-            if state.binding.is_none() {
-                state.binding = Some(binding.clone());
-            }
-        }
-        if let Some((plan, _)) = self.build_deferred.get_mut(peer_id) {
-            if plan.carried_secret.is_none() {
-                plan.carried_secret = Some(binding.clone());
-            }
-        }
-        self.pending_bindings.insert(peer_id.to_string(), binding);
-    }
-
-    /// Bind a LIVE, non-direct link that carries no binding yet to a
-    /// store-authorized pair secret, then re-announce the transport it already
-    /// serves, tagged with that transport's own immutable source.
-    ///
-    /// This is the reuse half of the cross-dial fix: refusing an establish must
-    /// not leave behind a live-but-unclaimable link. Deliberately narrow -- a
-    /// link that already holds a binding is left untouched (so a daemon's
-    /// steady roster ticks never re-offer), and a direct link's binding stays
-    /// owned by its attempt, never claimed here.
-    fn claim_live_unbound_link(&mut self, peer_id: &str, carried: Option<(String, String)>) {
-        let Some(binding) = carried.filter(|(name, secret)| self.binding_authorized(name, secret)) else {
-            return;
-        };
-        let Some(link) = self.links.get(peer_id) else {
-            return;
-        };
-        if link.direct || link.lan_binding.is_some() || link.expected_secret.is_some() {
-            return;
-        }
-        let Some(t) = link.transport.as_ref().filter(|t| !t.is_dead()).cloned() else {
-            return;
-        };
-        if let Some(link) = self.links.get_mut(peer_id) {
-            link.expected_secret = Some(binding);
-        }
-        let _ = self.tx.send(Ev::sourced_channel_ready(peer_id.to_string(), t));
-    }
-
-    /// True when this build generation is no longer allowed to run or install.
-    /// Both tombstones are per peer: a retirement for A says nothing about B.
-    fn intent_retired(&self, pid: &str, generation: u32) -> bool {
-        let cancelled = self
-            .cancelled_intents
-            .get(pid)
-            .is_some_and(|r| generation <= r.generation);
-        let revoked = self
-            .revoked_peers
-            .get(pid)
-            .is_some_and(|r| generation <= r.generation);
-        cancelled || revoked
-    }
-
-    /// Record a generation as terminal. Only the highest retired generation is
-    /// kept; `next_gen` is monotonic, so a fresh intent is always above it.
-    fn retire_intent(&mut self, pid: &str, generation: u32) {
-        let entry = self
-            .cancelled_intents
-            .entry(pid.to_string())
-            .or_insert(RetiredIntent { generation, at: Instant::now() });
-        if generation > entry.generation {
-            entry.generation = generation;
-            entry.at = Instant::now();
-        }
-    }
-
-    /// The current device store is the authority for a re-pair's binding. A
-    /// hint, a stale envelope, or an arbitrary new string is not enough.
-    fn store_holds_binding(&self, secret: &str) -> bool {
-        !secret.is_empty()
-            && self
-                .host
-                .devices_load()
-                .iter()
-                .any(|(_, held)| held == secret)
-    }
-
-    /// Is `pid`'s link the target device `(name, secret)` for ROUTING?
-    ///
-    /// A pair/proof link answers from its `expected_secret` SECRET alone (the
-    /// historical rule; aliases and brokered rendezvous names must keep
-    /// working). A LAN link answers only from an exact authenticated DEVICE
-    /// reservation whose `(name, secret)` is still a LIVE current-store record
-    /// (not revoked) and whose secret is not in the revoked set. Used by send's
-    /// active-target selection so a LAN link authenticated with the target's
-    /// pair secret is recognized without minting `verified_name`, `trusted`,
-    /// Proven, or a worker key. This decides WHICH link carries the request,
-    /// never what the peer may do.
-    pub fn link_matches_device(&self, pid: &str, name: &str, secret: &str) -> bool {
-        let Some(link) = self.links.get(pid) else { return false };
-        // Preserve the pre-existing NON-LAN target rule exactly: the link's
-        // pair-secret hypothesis matches on the SECRET only, so an alias or a
-        // brokered rendezvous name that differs from `expected_secret.0` still
-        // selects its link.
-        if link
-            .expected_secret
-            .as_ref()
-            .is_some_and(|(_, s)| s.as_str() == secret)
-        {
-            return true;
-        }
-        // LAN: only an exact authenticated DEVICE reservation (name AND
-        // secret, live current-store record, not revoked) selects the target.
-        let Some((_, bound_secret)) = link
-            .lan_binding
-            .as_ref()
-            .and_then(|binding| binding.device.as_ref())
-        else {
-            return false;
-        };
-        if bound_secret.as_str() != secret {
-            return false;
-        }
-        let devices = self.host.devices_load();
-        link.authenticated_device_name(
-            &devices,
-            &self.revoked_bindings,
-            &|name: &str| self.host.device_record_revoked(name),
-        )
-        .is_some_and(|held| held.eq_ignore_ascii_case(name))
-    }
-
-    /// The canonical stored device name of an exact authenticated LAN DEVICE
-    /// link, for the daemon's BASELINE transfer consent only.
-    ///
-    /// The local LAN handshake already verified this device's pair-secret MAC,
-    /// so for the transfer capability every paired device holds, a daemon may
-    /// accept the offer without asking. This lookup sets nothing; a live LAN
-    /// device link is already trusted as the pair from adoption.
-    /// A revoked record, or a record that denies transfer, fails closed here
-    /// even while its pair secret is still present in the store.
-    pub fn authenticated_lan_peer(&self, pid: &str) -> Option<String> {
-        let link = self.links.get(pid)?;
-        let devices = self.host.devices_load();
-        let name = link
-            .authenticated_device_name(
-                &devices,
-                &self.revoked_bindings,
-                &|name: &str| self.host.device_record_revoked(name),
-            )?
-            .to_string();
-        if self.host.device_record_revoked(&name)
-            || !self.host.device_allows(&name, "transfer")
-            || self.host.device_capability_denied(&name, "transfer")
-        {
-            return None;
-        }
-        Some(name)
-    }
-
-    /// The name a link-keyed reply (the `reach-pong` registry) may key this link
-    /// by: a PROVEN `verified_name`, else the canonical current-store name of an
-    /// exact authenticated LAN DEVICE binding. Display/roster names are NEVER
-    /// used; a revoked, unbound or fleet link answers `None`.
-    pub fn link_peer_name(&self, pid: &str) -> Option<String> {
-        self.links
-            .get(pid)
-            .and_then(|l| l.verified_name.clone())
-            .or_else(|| self.authenticated_lan_peer(pid))
-    }
-
-
-    /// Refusal predicate for a build intent.
-    ///
-    /// A secret the store dropped refuses EVERY pid that presents it. A pid
-    /// whose intent was explicitly revoked refuses a bare rebuild, and accepts
-    /// only a binding the current store still holds (a real re-pair). Display
-    /// names are never keys: several devices may share one.
-    fn intent_blocked(&self, pid: &str, binding: Option<&(String, String)>) -> bool {
-        if let Some((_, secret)) = binding {
-            if !secret.is_empty() {
-                if self.revoked_bindings.contains(secret) {
-                    return true;
-                }
-                if self.revoked_peers.contains_key(pid) {
-                    return !self.store_holds_binding(secret);
-                }
-                return false;
-            }
-        }
-        self.revoked_peers.contains_key(pid)
-    }
-
-    /// Explicit forget/revoke invalidation for the departed set only.
-    ///
-    /// `revoked_secrets` are DEVICE secrets the store dropped (never a fleet
-    /// rendezvous secret). Doomed pids are retired by pid+generation, which is
-    /// enough for fleet links whose binding is shared across siblings. A build
-    /// is retired only when its own binding is one of the dropped device
-    /// secrets; a shared display name is not evidence and never names a target.
-    pub fn invalidate_peers(
-        &mut self,
-        doomed: &[(String, String)],
-        revoked_secrets: &HashSet<String>,
-    ) {
-        for secret in revoked_secrets {
-            if !secret.is_empty() {
-                self.revoked_bindings.insert(secret.clone());
-            }
-        }
-        // Direct ownership is invalidated by exact attempt, never by pid alone
-        // and never by a display name. A revoked DEVICE binding selects only
-        // device-domain attempts; fleet and ephemeral attempts are selected only
-        // when their own pid is doomed. A newer same-pid device attempt that the
-        // current store proves survives its old link's forget.
-        let doomed_pids: HashSet<String> =
-            doomed.iter().map(|(pid, _)| pid.clone()).collect();
-        let mut direct_targets: Vec<(String, net::AttemptId)> = Vec::new();
-        let mut push_target = |pid: &str,
-                               attempt: net::AttemptId,
-                               targets: &mut Vec<(String, net::AttemptId)>| {
-            if !targets.iter().any(|(p, a)| p.as_str() == pid && *a == attempt) {
-                targets.push((pid.to_string(), attempt));
-            }
-        };
-        for (pid, pending) in &self.direct_pending {
-            let revoked_device = pending.auth.domain == DirectAuthDomain::Device
-                && pending
-                    .auth
-                    .device_binding
-                    .as_ref()
-                    .is_some_and(|(_, secret)| revoked_secrets.contains(secret));
-            let doomed_attempt = doomed_pids.contains(pid.as_str())
-                && !self.direct_auth_survives_forget(pid, &pending.auth);
-            if revoked_device || doomed_attempt {
-                push_target(pid, pending.attempt, &mut direct_targets);
-            }
-        }
-        // A standby may already have consumed its pending. Its immutable attempt
-        // and authorization snapshot still identify exactly what to retire.
-        for (pid, probe) in &self.resil.upgrade_probe {
-            let Some(attempt) = probe.token else {
-                continue;
-            };
-            let Some(auth) = probe.auth.as_ref() else {
-                continue;
-            };
-            let revoked_device = auth.domain == DirectAuthDomain::Device
-                && auth
-                    .device_binding
-                    .as_ref()
-                    .is_some_and(|(_, secret)| revoked_secrets.contains(secret));
-            let doomed_attempt =
-                doomed_pids.contains(pid.as_str()) && !self.direct_auth_survives_forget(pid, auth);
-            if revoked_device || doomed_attempt {
-                push_target(pid, attempt, &mut direct_targets);
-            }
-        }
-        for (pid, promotion) in &self.promotions {
-            let (Some(attempt), Some(auth)) = (promotion.attempt, promotion.auth.as_ref()) else {
-                continue;
-            };
-            let revoked_device = auth.domain == DirectAuthDomain::Device
-                && auth
-                    .device_binding
-                    .as_ref()
-                    .is_some_and(|(_, secret)| revoked_secrets.contains(secret));
-            let doomed_attempt =
-                doomed_pids.contains(pid.as_str()) && !self.direct_auth_survives_forget(pid, auth);
-            if revoked_device || doomed_attempt {
-                push_target(pid, attempt, &mut direct_targets);
-            }
-        }
-        for (pid, attempt) in direct_targets {
-            self.retire_direct_ownership(&pid, attempt);
-        }
-        let build_pids: Vec<(String, Option<String>)> = self
-            .builds
-            .keys()
-            .map(|pid| {
-                let secret = self
-                    .pending_bindings
-                    .get(pid)
-                    .map(|(_, s)| s.clone())
-                    .or_else(|| {
-                        self.links
-                            .get(pid)
-                            .and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.clone()))
-                    });
-                (pid.clone(), secret)
-            })
-            .chain(self.build_deferred.iter().map(|(pid, (plan, _))| {
-                (pid.clone(), plan.carried_secret.as_ref().map(|(_, s)| s.clone()))
-            }))
-            .collect();
-        let mut targets: HashMap<String, u32> = HashMap::new();
-        {
-            let mut add = |pid: &str, generation: u32| {
-                let entry = targets.entry(pid.to_string()).or_insert(0);
-                *entry = (*entry).max(generation);
-            };
-            for (pid, _) in doomed {
-                // Retire the LINK generation, not a newer authorized build
-                // that may already be superseding it for the same pid.
-                let generation = self.links.get(pid).map(|l| l.generation).unwrap_or(0);
-                add(pid, generation);
-            }
-            for (pid, secret) in build_pids {
-                if secret.as_deref().is_some_and(|s| revoked_secrets.contains(s)) {
-                    let generation = self
-                        .builds
-                        .get(&pid)
-                        .map(|state| state.generation)
-                        .or_else(|| {
-                            self.build_deferred
-                                .get(&pid)
-                                .map(|(plan, _)| plan.generation)
-                        })
-                        .unwrap_or(0);
-                    add(&pid, generation);
-                }
-            }
-        }
-        for (pid, generation) in targets {
-            let entry = self
-                .revoked_peers
-                .entry(pid.clone())
-                .or_insert(RetiredIntent { generation, at: Instant::now() });
-            if generation > entry.generation {
-                entry.generation = generation;
-                entry.at = Instant::now();
-            }
-            // Retire only intents at or below the revoked generation. A newer
-            // authorized re-pair for the same pid must keep building.
-            self.cancel_intent_through(&pid, generation);
-        }
-    }
-
-    /// Cancel a build/deferred intent only when it belongs to the retired
-    /// generation or older. A newer authorized intent survives.
-    fn cancel_intent_through(&mut self, pid: &str, generation: u32) {
-        let mut removed = false;
-        if self
-            .builds
-            .get(pid)
-            .is_some_and(|state| state.generation <= generation)
-        {
-            if let Some(state) = self.builds.remove(pid) {
-                state.cancel.cancel();
-                state.handle.abort();
-                self.retire_intent(pid, state.generation);
-                discard_pending_state(state);
-                removed = true;
-            }
-        }
-        if self
-            .build_deferred
-            .get(pid)
-            .is_some_and(|(plan, _)| plan.generation <= generation)
-        {
-            if let Some((plan, _)) = self.build_deferred.remove(pid) {
-                self.retire_intent(pid, plan.generation);
-                removed = true;
-            }
-        }
-        if removed {
-            self.pending_bindings.remove(pid);
-            self.pending_active.remove(pid);
-        }
-    }
-
-    /// An authenticated vouch authorizes exactly this introduced secret again.
-    /// Callers must already have passed trusted + same-owner + not-introduced
-    /// and the store write. A different forgotten secret stays revoked.
-    pub fn authorize_binding(&mut self, secret: &str) {
-        if !secret.is_empty() {
-            self.revoked_bindings.remove(secret);
-        }
-    }
-
-    pub fn note_binding(&mut self, pid: &str, binding: (String, String)) {
-        self.pending_bindings.insert(pid.to_string(), binding);
-    }
-
-    pub fn note_active(&mut self, pid: &str) {
-        self.pending_active.insert(pid.to_string());
-    }
-
-    pub fn cancel_build(&mut self, pid: &str) {
-        self.retire_build(pid);
-        self.pending_bindings.remove(pid);
-        self.pending_active.remove(pid);
-    }
-
-    /// Retire an in-flight/deferred intent without discarding the caller's
-    /// just-recorded binding. Used when a re-pair supersedes an older intent.
-    fn retire_build(&mut self, pid: &str) {
-        if let Some(state) = self.builds.remove(pid) {
-            state.cancel.cancel();
-            state.handle.abort();
-            self.retire_intent(pid, state.generation);
-            discard_pending_state(state);
-        }
-        if let Some((plan, _)) = self.build_deferred.remove(pid) {
-            // Deferred-only peers still need a tombstone: a queued Failed for
-            // that generation must not re-queue a retry after this cancel.
-            self.retire_intent(pid, plan.generation);
-        }
-    }
-
-    pub fn cancel_builds(&mut self) {
-        let pids: Vec<String> = self.builds.keys().cloned().collect();
-        for pid in pids {
-            self.cancel_build(&pid);
-        }
-        self.build_deferred.clear();
     }
 
     // --- rung-1 direct-QUIC path (TUNLION_DIRECT) ---------------------------
@@ -5043,10 +3095,10 @@ impl Conn {
                 let Some((_, secret)) = auth.device_binding.as_ref() else {
                     return false;
                 };
-                if self.revoked_bindings.contains(secret) {
+                if self.builds.revoked_bindings.contains(secret) {
                     return false;
                 }
-                if let Some(revoked) = self.revoked_peers.get(pid) {
+                if let Some(revoked) = self.builds.revoked_peers.get(pid) {
                     if auth.generation <= revoked.generation {
                         return false;
                     }
@@ -5057,16 +3109,16 @@ impl Conn {
                 true
             }
             DirectAuthDomain::Ephemeral | DirectAuthDomain::Fleet => {
-                !self.revoked_peers.contains_key(pid)
+                !self.builds.revoked_peers.contains_key(pid)
             }
             DirectAuthDomain::Lan => {
                 let Some((name, secret)) = auth.device_binding.as_ref() else {
                     return false;
                 };
-                if self.revoked_bindings.contains(secret) {
+                if self.builds.revoked_bindings.contains(secret) {
                     return false;
                 }
-                if let Some(revoked) = self.revoked_peers.get(pid) {
+                if let Some(revoked) = self.builds.revoked_peers.get(pid) {
                     if auth.generation <= revoked.generation {
                         return false;
                     }
@@ -5143,7 +3195,7 @@ impl Conn {
         let Some((_, secret)) = auth.device_binding.as_ref() else {
             return false;
         };
-        if self.revoked_bindings.contains(secret) || !self.store_holds_binding(secret) {
+        if self.builds.revoked_bindings.contains(secret) || !self.store_holds_binding(secret) {
             return false;
         }
         let old_generation = self.links.get(pid).map(|link| link.generation).unwrap_or(0);
@@ -5168,7 +3220,7 @@ impl Conn {
         let Some((_, old_secret)) = existing.expected_secret.as_ref() else {
             return false;
         };
-        self.revoked_bindings.contains(old_secret) || !self.store_holds_binding(old_secret)
+        self.builds.revoked_bindings.contains(old_secret) || !self.store_holds_binding(old_secret)
     }
 
     /// Retire exactly one attempt and only the promotion, probe, or source
@@ -5177,11 +3229,11 @@ impl Conn {
     fn retire_direct_ownership(&mut self, pid: &str, attempt: net::AttemptId) {
         let _ = self.take_direct_pending_if(pid, attempt);
         if self
-            .promotions
+            .promote.entries
             .get(pid)
             .is_some_and(|promotion| promotion.attempt == Some(attempt))
         {
-            if let Some(st) = self.promotions.remove(pid) {
+            if let Some(st) = self.promote.entries.remove(pid) {
                 if let Some(answer) = st.answer {
                     let _ = answer.send(None);
                 }
@@ -5335,102 +3387,6 @@ impl Conn {
     pub async fn start_direct_fleet(&mut self, pid: &str, secret: &str) {
         self.start_direct_inner(pid, FLEET_LINK_NAME, secret, DirectIntent::Fleet)
             .await
-    }
-
-    /// Post-PAKE promotion, make-before-break. Dials direct QUIC with the
-    /// ceremony secret while the authenticated WebRTC link keeps serving: the
-    /// caller announces the retained link (`rearm_channel_ready`) and the
-    /// transfer starts on it at once. When the race wins, the direct link is
-    /// held as a standby and the two ends move to it at a frame boundary (see
-    /// `handoff`); a race that never wins leaves WebRTC serving with nothing to
-    /// rebuild. `role` says which end this is: the sender leads the handoff.
-    ///
-    /// This used to tear the WebRTC link down here ("Option A") and make the
-    /// transfer wait for QUIC, 1.35 to 1.5 s after `authenticated` on every
-    /// cross-network code transfer (and a full WebRTC rebuild when QUIC lost).
-    pub async fn start_direct_promote(
-        &mut self,
-        pid: &str,
-        name: &str,
-        secret: &str,
-        role: PromoteRole,
-        peer_handoff: bool,
-    ) -> Promotion {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Promote)
-            .await;
-        // An armed promotion is exactly an ephemeral pending: every early return
-        // in start_direct_inner (direct off, browser peer, bind failure) leaves
-        // none, and then there is nothing to hand off and nothing to track.
-        let armed = self.direct_pending.get(pid).is_some_and(|p| p.ephemeral);
-        if armed && !peer_handoff {
-            // The peer is an older CLI (no `handoff` in its ceremony): it tears
-            // its own WebRTC link down at confirm and adopts direct QUIC the
-            // moment its race wins, and it would never answer `path-promote`.
-            // Keeping our side of a link it is closing, or gating frames on an
-            // answer it cannot give, only adds a stall. So do exactly what it
-            // does: replace the link now (the pending is registered, so the
-            // fallback reaper still has an attempt to expire).
-            self.drop_link(pid);
-            return Promotion::Replaced;
-        }
-        if armed {
-            self.abandon_promotion(pid);
-            let pending = self.direct_pending.get(pid);
-            let attempt = pending.map(|pending| pending.attempt);
-            let auth = pending.map(|pending| pending.auth.clone());
-            let mut state = PromoteState::new(role);
-            state.attempt = attempt;
-            state.auth = auth;
-            self.promotions.insert(pid.to_string(), state);
-            self.gate_for_promotion(pid);
-        }
-        Promotion::Retained
-    }
-
-    /// Lead end: put the frame gate around the serving WebRTC transport, so a
-    /// transfer that starts on it can be moved at a boundary. Idempotent; a
-    /// no-op until the link has a transport (the channel may open after the
-    /// ceremony; `mark_ready` calls this again when it does).
-    fn gate_for_promotion(&mut self, pid: &str) {
-        let Some(st) = self.promotions.get_mut(pid) else {
-            return;
-        };
-        if st.role != PromoteRole::Lead || st.handed {
-            return;
-        }
-        let Some(l) = self.links.get_mut(pid) else {
-            return;
-        };
-        if l.direct {
-            return;
-        }
-        let Some(t) = l.transport.clone() else {
-            return;
-        };
-        if handoff::as_handoff(&t).is_some() {
-            return; // already gated
-        }
-        let gate = HandoffTransport::wrap(t);
-        let wrapped: Arc<dyn Transport> = gate.clone();
-        l.transport = Some(wrapped);
-        st.gate = Some(gate);
-    }
-
-    /// Forget a promotion: release a barrier still waiting on the peer onto the
-    /// serving path, and close a standby nothing will adopt.
-    fn abandon_promotion(&mut self, pid: &str) {
-        if let Some(st) = self.promotions.remove(pid) {
-            if let Some(answer) = st.answer {
-                let _ = answer.send(None);
-            }
-            if let Some((t, _)) = st.standby {
-                t.force_close();
-            }
-            if let Some(attempt) = st.attempt {
-                self.sources.pending_sources
-                    .retain(|_, pending| !(pending.pid == pid && pending.attempt == Some(attempt)));
-            }
-        }
     }
 
     /// P5 (GAP-6): arm a relay->direct UPGRADE probe, a direct dial run
@@ -5860,7 +3816,7 @@ impl Conn {
         // A post-PAKE promotion's winner must not clobber the serving WebRTC
         // link either: it is a standby for the make-before-break handoff, and
         // every loop that promotes routes this event to the same stash.
-        let standby = is_probe || (p.ephemeral && self.promotions.contains_key(pid));
+        let standby = is_probe || (p.ephemeral && self.promote.entries.contains_key(pid));
         // rung-2: hand the punch socket + peer's srflx to the chained ladder.
         let punch_sock = p.punch_sock.take();
         let peer_srflx_addr = peer_srflx
@@ -6123,7 +4079,7 @@ impl Conn {
                 return DirectAdoption::Rejected;
             }
         } else if !self
-            .promotions
+            .promote.entries
             .get(pid)
             .is_some_and(|promotion| promotion.attempt == Some(attempt))
         {
@@ -6141,7 +4097,7 @@ impl Conn {
             .direct_pending
             .get(pid)
             .map(|pending| pending.auth.clone())
-            .or_else(|| self.promotions.get(pid).and_then(|promotion| promotion.auth.clone()));
+            .or_else(|| self.promote.entries.get(pid).and_then(|promotion| promotion.auth.clone()));
         if !self.direct_attempt_authorized(pid, attempt, auth.as_ref()) {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: attempt authorization revoked"
@@ -6179,8 +4135,8 @@ impl Conn {
         // WebRTC link in the same step that installs its successor below, so
         // the peer is never without a link. The old channel keeps delivering
         // what was already queued on it for a grace (`retire_serving_link`).
-        if self.promotions.get(pid).is_some_and(|s| s.handed) {
-            self.promotions.remove(pid);
+        if self.promote.entries.get(pid).is_some_and(|s| s.handed) {
+            self.promote.entries.remove(pid);
             if self.links.contains_key(pid) {
                 self.retire_serving_link(pid);
             }
@@ -6303,7 +4259,7 @@ impl Conn {
             authenticated_lan_device_name(
                 lan_binding.as_ref(),
                 &devices,
-                &self.revoked_bindings,
+                &self.builds.revoked_bindings,
                 &|n: &str| self.host.device_record_revoked(n),
             )
             .map(str::to_string)
@@ -6676,7 +4632,7 @@ impl Conn {
                     && now >= p.deadline
                     && !direct_race_still_owed(p, now)
                     && !self.links.contains_key(*pid)
-                    && !self.promotions.contains_key(*pid)
+                    && !self.promote.entries.contains_key(*pid)
             })
             .map(|(pid, _)| pid.clone())
             .collect();
@@ -6745,7 +4701,7 @@ impl Conn {
             .direct_pending
             .iter()
             .filter(|(pid, p)| {
-                if p.probe || self.promotions.contains_key(*pid) {
+                if p.probe || self.promote.entries.contains_key(*pid) {
                     return false;
                 }
                 let Some(link) = self.links.get(*pid) else {
@@ -6759,164 +4715,6 @@ impl Conn {
             let _ = self.take_direct_pending(&pid);
         }
         fell_back
-    }
-
-    /// C3/C4: watchdog or grace expiry, retry that LINK with fresh config,
-    /// up to MAX_ATTEMPTS, then drop it. Returns true when the exhausted link
-    /// was the active transfer target (send decides whether that is fatal).
-    pub async fn on_stuck(&mut self, pid: &str, generation: u32, why: &str) -> Result<bool> {
-        // C21: don't burn retry attempts against a peer that told us it's
-        // away, re-dialing a suspended tab is wasted attrition.
-        if self.is_away(pid) {
-            return Ok(false);
-        }
-        let Some(l) = self.links.get(pid) else {
-            return Ok(false);
-        };
-        // rung-1: a direct link has no WebRTC watchdog (no Peer::connect timer),
-        // so on_stuck can't fire for it; defensively no-op if it ever does.
-        if l.direct {
-            return Ok(false);
-        }
-        if l.generation != generation || l.peer.as_ref().map(|p| p.is_connected()).unwrap_or(true) {
-            return Ok(false); // stale timer from a superseded attempt
-        }
-        // Stuck and GraceExpired can both fire for one attempt; a retry already
-        // scheduled for it owns the ladder step, so a second one must not
-        // count another attempt or arm a second timer.
-        if self
-            .stuck_retry
-            .get(pid)
-            .is_some_and(|r| r.generation == generation)
-        {
-            return Ok(false);
-        }
-        // Gate-18 Mode B: the transfer is COMPLETE (recv_done; recomputed per
-        // tick by the recv loop, so this can only be true with by_sid empty and
-        // !keep_open) and this link just went stuck/lost. Reconnecting would
-        // fetch nothing and merely FLAP the link, resetting attempts and
-        // re-arming expected_secret each cycle, so conn.links never empties and
-        // the quiet-exit can't fire (RC=124 hang under contention). DROP it
-        // instead: links empties, quiet-exit fires. Fenced to complete-only, so
-        // a mid-transfer link (recv_done=false) reconnects normally (gate 2/11c).
-        // TUNLION_TEST_DISABLE_MODEB_DROP reverts to the old reconnect-always
-        // behaviour so the gate proves A/B with ONE binary: baseline (toggle set)
-        // hangs to RC=124 under the churn hook; fix (toggle unset) exits cleanly.
-        if self.recv_done && !test_hooks::disable_modeb_drop() {
-            let was_active = self.is_active(pid);
-            self.log.debug(&self.log.paint(
-                Tone::Dim,
-                &format!(
-                    "dropping peer (connection {why} after completion, nothing left to fetch)"
-                ),
-            ));
-            self.drop_link(pid);
-            return Ok(was_active);
-        }
-        let attempts = l.attempts + 1;
-        if attempts >= MAX_ATTEMPTS {
-            let was_active = self.is_active(pid);
-            self.log.debug(&format!(
-                "tunlion: STALL-LADDER-EXHAUSTED peer={pid} attempts={attempts} reason={why}"
-            ));
-            self.log.debug(&self.log.paint(
-                Tone::Dim,
-                &format!("dropping peer (connection {why} after {attempts} attempts)"),
-            ));
-            self.digest.suppressed_digest_adoptions.insert(pid.to_string());
-            self.drop_link(pid);
-            return Ok(was_active);
-        }
-        // DEBUG, resilience internal (link retry).
-        self.log.debug(&format!(
-            "connection {why}, retrying ({}/{})",
-            attempts + 1,
-            MAX_ATTEMPTS
-        ));
-        // Exponential backoff between retries so the attempts are not burned
-        // instantly. SCHEDULED, never slept: this runs on the event loop, and
-        // sleeping here froze every control request, peer exec and signaling
-        // event for the whole ladder (measured: ctl latency up to 4008ms against
-        // 7-10ms normal, the loop frozen ~30% of the time with 2-3 ladders).
-        let backoff = stuck_backoff(attempts);
-        self.stuck_retry.insert(
-            pid.to_string(),
-            StuckRetry {
-                generation,
-                attempts,
-            },
-        );
-        schedule_retry(&self.tx, pid, generation, backoff);
-        Ok(false)
-    }
-
-    /// `Ev::RetryLink`: the backoff `on_stuck` scheduled has elapsed. Re-check
-    /// that the stuck attempt is still the link's CURRENT one (nothing
-    /// replaced, dropped or recovered it meanwhile), then rebuild it. Returns
-    /// what `on_stuck` returns: true when the ladder is exhausted and the
-    /// dropped link was the active transfer target.
-    ///
-    /// A rebuild failure is not propagated (it used to escape through `?` and
-    /// end the caller's loop): it counts as another stuck attempt instead, so
-    /// the ladder stays bounded by MAX_ATTEMPTS either way.
-    pub async fn on_retry_due(&mut self, pid: &str, generation: u32) -> Result<bool> {
-        let Some(pending) = self.stuck_retry.get(pid) else {
-            return Ok(false);
-        };
-        if pending.generation != generation {
-            return Ok(false); // a later on_stuck superseded this timer
-        }
-        let attempts = pending.attempts;
-        self.stuck_retry.remove(pid);
-        let Some(l) = self.links.get(pid) else {
-            return Ok(false); // dropped meanwhile (peer-left, reap): nothing to retry
-        };
-        if l.generation != generation {
-            return Ok(false); // replaced meanwhile (direct adopt, supersede)
-        }
-        if l.peer.as_ref().map(|p| p.is_connected()).unwrap_or(true) {
-            return Ok(false); // recovered on its own during the backoff
-        }
-        let info = l.info.clone();
-        let secret = l.expected_secret.clone();
-        // C26: a link that was ever up is *re*connecting; one that never
-        // connected is still just connecting, keeps "recovered" honest.
-        let prev = match l.presence {
-            Presence::Connecting => Presence::Connecting,
-            _ => Presence::Reconnecting,
-        };
-        let was_active = self.is_active(pid);
-        if let Err(e) = self.reestablish_stuck(info).await {
-            self.log.debug(&format!(
-                "connection retry for {pid} failed to build: {e}; counting it as an attempt"
-            ));
-            if let Some(l) = self.links.get_mut(pid) {
-                l.attempts = attempts;
-            }
-            return self.on_stuck(pid, generation, "retry failed").await;
-        }
-        if self.builds.contains_key(pid) {
-            if let Some((name, secret)) = &secret {
-                self.note_binding(pid, (name.clone(), secret.clone()));
-            }
-            if was_active {
-                self.note_active(pid);
-            }
-            if let Some(l) = self.links.get_mut(pid) {
-                l.attempts = attempts;
-                l.presence = prev;
-            }
-            return Ok(false);
-        }
-        if let Some(nl) = self.links.get_mut(pid) {
-            nl.attempts = attempts;
-            nl.expected_secret = secret;
-            nl.presence = prev;
-        }
-        if was_active {
-            self.active = Some(pid.to_string());
-        }
-        Ok(false)
     }
 
     // --- P0 (GAP-1): the bytes-moved STALL watchdog + correction ladder ------
@@ -7852,446 +5650,6 @@ impl Conn {
         DirectAdoption::Adopted { attempt, tkey }
     }
 
-    // --- POST-PAKE PROMOTION: the make-before-break handoff (see `handoff`) ---
-
-    /// Our promotion race won: an authenticated direct link is up beside the
-    /// serving WebRTC link, which keeps carrying the transfer. The lead end
-    /// asks the peer to move now; a follower that was already asked moves now.
-    /// With nothing serving (the WebRTC link died while the race ran) there is
-    /// nothing to hand off from, and the direct link is adopted at once, as the
-    /// promotion always did.
-    fn on_promote_standby(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) {
-        let serving = self
-            .links
-            .get(pid)
-            .and_then(|l| l.transport.as_ref())
-            .is_some_and(|tr| !tr.is_dead());
-        if !serving || !self.promotions.contains_key(pid) {
-            self.promote_adopt_now(pid, t, route);
-            return;
-        }
-        let (expected, auth, held, handed) = {
-            let Some(st) = self.promotions.get(pid) else {
-                t.force_close();
-                return;
-            };
-            (
-                st.attempt,
-                st.auth.clone(),
-                st.standby.as_ref().map(|(held, _)| held.clone()),
-                st.handed,
-            )
-        };
-        if handed {
-            if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, &t)) {
-                return; // duplicate held standby
-            }
-            t.force_close();
-            return;
-        }
-        let Some(expected) = expected else {
-            t.force_close();
-            return;
-        };
-        match self.check_direct_ready(pid, &t, expected, auth.as_ref(), held.as_ref()) {
-            DirectReadyCheck::Duplicate => return,
-            DirectReadyCheck::Reject => {
-                t.force_close();
-                return;
-            }
-            DirectReadyCheck::Accept { .. } => {}
-        }
-        let Some(st) = self.promotions.get_mut(pid) else {
-            t.force_close();
-            return;
-        };
-        if st.handed {
-            return;
-        }
-        st.attempt = Some(expected);
-        st.standby = Some((t, route));
-        let role = st.role;
-        let asked = st.asked;
-        self.log.debug(&format!(
-            "tunlion: PROMOTE-STANDBY peer={pid} route={route}: direct link up beside the serving link"
-        ));
-        match role {
-            PromoteRole::Lead => self.begin_handoff(pid),
-            PromoteRole::Follow if asked => self.follow_moves(pid),
-            PromoteRole::Follow => {}
-        }
-    }
-
-    /// Adopt a promotion's direct link with nothing to hand off from. It goes to
-    /// the loop as a plain `DirectReady`, whose arm adopts it exactly as before
-    /// make-before-break. The entry stays (`handed`) until that adoption so the
-    /// ephemeral pending it needs cannot be reaped in between: adopting with no
-    /// pending would be born trusted.
-    fn promote_adopt_now(&mut self, pid: &str, t: Arc<dyn Transport>, route: &'static str) {
-        let expected = self
-            .promotions
-            .get(pid)
-            .and_then(|state| state.attempt)
-            .or_else(|| self.direct_pending.get(pid).map(|pending| pending.attempt));
-        let Some(expected) = expected else {
-            t.force_close();
-            return;
-        };
-        let auth = self
-            .promotions
-            .get(pid)
-            .and_then(|s| s.auth.clone())
-            .or_else(|| self.direct_pending.get(pid).map(|p| p.auth.clone()));
-        let held = self
-            .promotions
-            .get(pid)
-            .and_then(|s| s.standby.as_ref().map(|(held, _)| held.clone()));
-        match self.check_direct_ready(pid, &t, expected, auth.as_ref(), held.as_ref()) {
-            DirectReadyCheck::Duplicate => return,
-            DirectReadyCheck::Reject => {
-                self.log.debug(&format!(
-                    "tunlion: PROMOTE-REFUSED peer={pid}: standby failed validation"
-                ));
-                t.force_close();
-                return;
-            }
-            DirectReadyCheck::Accept { .. } => {}
-        }
-        if self
-            .direct_pending
-            .get(pid)
-            .is_some_and(|pending| pending.attempt != expected)
-        {
-            t.force_close();
-            return;
-        }
-        let attempt = expected;
-        let role = self
-            .promotions
-            .get(pid)
-            .map(|s| s.role)
-            .unwrap_or(PromoteRole::Follow);
-        if let Some(st) = self.promotions.remove(pid) {
-            if let Some(answer) = st.answer {
-                let _ = answer.send(None);
-            }
-            if let Some((held, _)) = st.standby {
-                if !Arc::ptr_eq(&held, &t) {
-                    held.force_close();
-                }
-            }
-        }
-        let mut st = PromoteState::new(role);
-        st.handed = true;
-        st.attempt = Some(attempt);
-        st.auth = auth;
-        self.promotions.insert(pid.to_string(), st);
-        self.log.debug(&format!(
-            "tunlion: PROMOTE-ADOPT peer={pid} route={route}: no serving link to hand off from"
-        ));
-        let _ = self.tx.send(Ev::DirectReady(pid.to_string(), t, route));
-    }
-
-    /// Lead end: close the frame gate and ask the peer to move. Runs off the
-    /// event loop; the loop's only part is delivering the answer
-    /// (`on_promote_control`). A transfer that does not ride the gate (its
-    /// channel was re-announced with a raw transport) cannot be stopped at a
-    /// boundary, so then the promotion stays on WebRTC instead.
-    fn begin_handoff(&mut self, pid: &str) {
-        let serving = self.links.get(pid).and_then(|l| l.transport.clone());
-        let gate = self
-            .promotions
-            .get(pid)
-            .and_then(|st| st.gate.clone())
-            .filter(|g| {
-                serving
-                    .as_ref()
-                    .and_then(handoff::as_handoff)
-                    .is_some_and(|h| std::ptr::eq(h, g.as_ref()))
-            });
-        let Some(gate) = gate else {
-            self.promotion_stays(pid, "the serving transport is not gated");
-            if let Some(s) = serving {
-                // The follower may already hold a standby; it must not move.
-                tokio::spawn(async move {
-                    let msg = handoff::message(handoff::PATH_STAY);
-                    let _ = tokio::time::timeout(Duration::from_secs(2), s.send_control(&msg)).await;
-                });
-            }
-            return;
-        };
-        let (answer, rx) = oneshot::channel();
-        if let Some(st) = self.promotions.get_mut(pid) {
-            st.answer = Some(answer);
-        }
-        let log = self.log.clone();
-        let who = pid.to_string();
-        // Longer than the follower's own race can run, so it has always answered
-        // (moved or declined) before this gives up and withdraws the ask.
-        let backstop = if holepunch::holepunch_enabled() {
-            direct::DIRECT_BUDGET + holepunch::PUNCH_BUDGET + Duration::from_secs(5)
-        } else {
-            direct::DIRECT_BUDGET + Duration::from_secs(2)
-        };
-        tokio::spawn(async move {
-            let ask = handoff::message(handoff::PATH_PROMOTE);
-            let stay = handoff::message(handoff::PATH_STAY);
-            let outcome = gate.hand_off(&ask, &stay, rx, backstop).await;
-            log.debug(&format!("tunlion: PROMOTE-HANDOFF peer={who} outcome={outcome:?}"));
-        });
-    }
-
-    /// Follow end: asked to move with our direct link up. Answer on the serving
-    /// channel, then hand the direct link to the loop's `DirectReady` arm; its
-    /// `adopt_direct` retires the WebRTC link (still read for `RETIRE_GRACE`,
-    /// so nothing the lead queued on it is lost) and installs the direct one in
-    /// the same step, so the peer is never without a link.
-    fn follow_moves(&mut self, pid: &str) {
-        let serving = self.links.get(pid).and_then(|l| l.transport.clone());
-        let Some(st) = self.promotions.get_mut(pid) else {
-            return;
-        };
-        let Some((t, route)) = st.standby.clone() else {
-            return;
-        };
-        let Some(attempt) = t.attempt_id() else {
-            t.force_close();
-            return;
-        };
-        if t.source_id().is_none() || st.attempt != Some(attempt) {
-            t.force_close();
-            return;
-        }
-        if self.links.get(pid).is_some_and(|link| {
-            link.attempt == Some(attempt)
-                && link
-                    .transport
-                    .as_ref()
-                    .is_some_and(|live| Arc::ptr_eq(live, &t))
-        }) {
-            return; // duplicate of the already-active link
-        }
-        st.handed = true;
-        if let Some(s) = serving {
-            tokio::spawn(async move {
-                let msg = handoff::message(handoff::PATH_PROMOTED);
-                let _ = tokio::time::timeout(Duration::from_secs(2), s.send_control(&msg)).await;
-            });
-        }
-        self.log.debug(&format!(
-            "tunlion: PROMOTED peer={pid} route={route}: moving to the direct link at the lead's boundary"
-        ));
-        let _ = self.tx.send(Ev::DirectReady(pid.to_string(), t, route));
-    }
-
-    /// Lead end: the peer moved. Open the gate onto the direct link (frames
-    /// resume there from the next chunk), then retire the WebRTC link and
-    /// install the direct one, exactly as the promotion's adoption always built
-    /// it. Nothing is re-offered: what was offered on WebRTC is answered on
-    /// whichever path the peer is using.
-    fn lead_moves(&mut self, pid: &str) {
-        let Some(st) = self.promotions.get_mut(pid) else {
-            return;
-        };
-        if st.handed || st.gate.as_ref().is_none_or(|g| !g.asked()) {
-            return; // not an answer to anything we asked
-        }
-        let Some((t, route)) = st.standby.clone() else {
-            return;
-        };
-        let Some(attempt) = t.attempt_id() else {
-            t.force_close();
-            return;
-        };
-        if t.source_id().is_none() || st.attempt != Some(attempt) {
-            t.force_close();
-            return;
-        }
-        if self.links.get(pid).is_some_and(|link| {
-            link.attempt == Some(attempt)
-                && link
-                    .transport
-                    .as_ref()
-                    .is_some_and(|live| Arc::ptr_eq(live, &t))
-        }) {
-            return; // duplicate of the already-active link
-        }
-        match st.answer.take() {
-            Some(answer) if !answer.is_closed() => {
-                let _ = answer.send(Some(t.clone()));
-            }
-            _ => {
-                // Our barrier already gave up (the answer crossed our
-                // `path-stay`), but the peer has moved and will close the old
-                // path, so follow it rather than strand the transfer there.
-                if let Some(g) = &st.gate {
-                    g.force_switch(t.clone());
-                }
-            }
-        }
-        st.handed = true;
-        let verdict = self.adopt_direct(pid, t.clone(), route);
-        let tkey = match verdict {
-            DirectAdoption::Adopted { tkey, .. } => tkey,
-            _ => return,
-        };
-        if let Some(k) = tkey {
-            self.spawn_direct_workers(pid, &t, k);
-        }
-        self.log.debug(&format!(
-            "tunlion: PROMOTED peer={pid} route={route}: the transfer moved to the direct link at a frame boundary"
-        ));
-        // A handoff REPLACES the serving link's source, so the re-armed
-        // ChannelReady queued at PAKE confirm is rejected by the exact-source
-        // gate (the `begin_handoff` ask and the offer cross the same boundary).
-        // Re-announce the link just installed, exactly as the relay->direct
-        // upgrade does: without it a sender whose offer was dropped in that
-        // window has no second chance ("Nothing is re-offered" below), and the
-        // receiver waits forever for a first byte after "authenticated,
-        // sending". The handler offers only the transfers still unfinished.
-        let _ = self.tx.send(Ev::sourced_channel_ready(pid.to_string(), t));
-    }
-
-    /// The promotion ends with the WebRTC link still serving.
-    fn promotion_stays(&mut self, pid: &str, why: &str) {
-        self.abandon_promotion(pid);
-        let _ = self.take_direct_pending(pid);
-        self.log.debug(&format!(
-            "tunlion: PROMOTE-STAY peer={pid} ({why}): the WebRTC link keeps serving"
-        ));
-    }
-
-    /// Take the serving WebRTC link out of `links` without cutting off what it
-    /// is still delivering: the peer may have queued messages on it before it
-    /// moved, so its channel keeps being read for `RETIRE_GRACE`, then closes.
-    /// The active slot stays with the peer; the caller installs the successor.
-    fn retire_serving_link(&mut self, pid: &str) {
-        let peer = self.links.get_mut(pid).and_then(|l| {
-            // On the lead end this is the handoff gate, which now forwards to
-            // the direct link: closing it with the link would close that.
-            l.transport = None;
-            l.peer.take()
-        });
-        let was_active = self.is_active(pid);
-        self.drop_link(pid);
-        if was_active {
-            self.active = Some(pid.to_string());
-        }
-        if let Some(p) = peer {
-            tokio::spawn(async move {
-                tokio::time::sleep(RETIRE_GRACE).await;
-                p.mark_closed();
-                p.close().await;
-            });
-        }
-    }
-
-    /// The handoff's control messages (`handoff::PATH_*`). Returns true when
-    /// `v` was one of them, so the loop does not dispatch it further.
-    pub async fn on_promote_control(&mut self, pid: &str, v: &Value) -> bool {
-        let Some(kind) = v["type"].as_str() else {
-            return false;
-        };
-        let role = self.promotions.get(pid).map(|s| s.role);
-        match kind {
-            handoff::PATH_PROMOTE => {
-                if role == Some(PromoteRole::Follow) {
-                    let Some(st) = self.promotions.get_mut(pid) else {
-                        return true;
-                    };
-                    if st.handed {
-                        return true;
-                    }
-                    if st.has_standby() {
-                        self.follow_moves(pid);
-                    } else {
-                        // Our race is still running; answer when it resolves
-                        // (moved on a win, declined at its deadline).
-                        st.asked = true;
-                    }
-                } else if let Some(t) = self.transport_of(pid) {
-                    // No direct link is coming at this end.
-                    let msg = handoff::message(handoff::PATH_DECLINED);
-                    let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
-                }
-            }
-            handoff::PATH_PROMOTED => {
-                if role == Some(PromoteRole::Lead) {
-                    self.lead_moves(pid);
-                }
-            }
-            handoff::PATH_DECLINED => {
-                if role == Some(PromoteRole::Lead)
-                    && !self.promotions.get(pid).is_some_and(|s| s.handed)
-                {
-                    self.promotion_stays(pid, "the peer has no direct link");
-                }
-            }
-            handoff::PATH_STAY => {
-                if role == Some(PromoteRole::Follow)
-                    && !self.promotions.get(pid).is_some_and(|s| s.handed)
-                {
-                    self.promotion_stays(pid, "the lead withdrew the handoff");
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// Per tick: settle promotions whose race did not end in a handoff. A won
-    /// race whose serving link has since died is adopted directly; one whose
-    /// lead barrier gave up stays; a race past its deadline with no winner
-    /// leaves WebRTC serving (a follower that was asked says so), with no
-    /// rebuild because nothing was torn down.
-    fn settle_promotions(&mut self, now: Instant) {
-        let pids: Vec<String> = self.promotions.keys().cloned().collect();
-        for pid in pids {
-            let serving = self
-                .links
-                .get(&pid)
-                .and_then(|l| l.transport.as_ref())
-                .is_some_and(|t| !t.is_dead());
-            let Some(st) = self.promotions.get(&pid) else {
-                continue;
-            };
-            if st.handed {
-                continue; // its adoption is already queued
-            }
-            if let Some((t, route)) = st.standby.clone() {
-                if !serving {
-                    self.promote_adopt_now(&pid, t, route);
-                } else if st.answer.as_ref().is_some_and(|a| a.is_closed()) {
-                    self.promotion_stays(&pid, "the peer never answered the handoff");
-                }
-                continue;
-            }
-            let expired = self
-                .direct_pending
-                .get(&pid)
-                .is_none_or(|p| now >= p.deadline);
-            if !expired {
-                continue;
-            }
-            if serving {
-                let decline = (st.role == PromoteRole::Follow && st.asked)
-                    .then(|| self.transport_of(&pid))
-                    .flatten();
-                self.promotion_stays(&pid, "no direct path in budget");
-                if let Some(t) = decline {
-                    tokio::spawn(async move {
-                        let msg = handoff::message(handoff::PATH_DECLINED);
-                        let _ = tokio::time::timeout(Duration::from_secs(2), t.send_control(&msg)).await;
-                    });
-                }
-            } else {
-                // No live link: the pending's own expiry rebuilds WebRTC, as
-                // it always has. Only the promotion's bookkeeping goes.
-                self.abandon_promotion(&pid);
-            }
-        }
-    }
-
     /// P5 (GAP-6): a relay->direct upgrade probe's direct standby CONNECTED. Stash
     /// it on the peer's `UpgradeProbe` and START the verify window. Crucially, do
     /// NOT touch `links`, the relay link keeps serving until the standby is proven
@@ -8321,11 +5679,11 @@ impl Conn {
         // A post-PAKE promotion's winner rides this event too (it must not
         // clobber the serving link any more than a probe's may). Validate its
         // ownership BEFORE inserting a pending source or consuming pending state.
-        let promotion_branch = self.promotions.contains_key(pid)
+        let promotion_branch = self.promote.entries.contains_key(pid)
             || self.direct_pending.get(pid).is_some_and(|p| p.ephemeral && !p.probe);
         if promotion_branch {
             let (expected, auth, held, handed) = {
-                let Some(st) = self.promotions.get(pid) else {
+                let Some(st) = self.promote.entries.get(pid) else {
                     t.force_close();
                     return;
                 };
@@ -8609,7 +5967,7 @@ impl Conn {
         let pid = pid_val.to_string();
         self.roster.remove(&pid);
         self.webrtc_only.remove(&pid);
-        if let Some(_state) = self.builds.get(&pid) {
+        if let Some(_state) = self.builds.builds.get(&pid) {
             #[cfg(feature = "test-hooks")]
             let generation = format!(" gen={}", _state.generation);
             #[cfg(not(feature = "test-hooks"))]

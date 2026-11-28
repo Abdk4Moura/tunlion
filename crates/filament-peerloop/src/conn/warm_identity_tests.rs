@@ -1,4 +1,6 @@
+use super::builds::MAX_BUILD_EVENT_BYTES;
 use super::*;
+use crate::handoff;
 use std::sync::atomic::AtomicUsize;
 
 /// A direct-QUIC-shaped transport whose liveness, activity and close are
@@ -278,7 +280,7 @@ async fn test_conn_with_host(
         Arc::new(crate::host::NoLog),
         host,
     );
-    lock_ice(&conn.ice_cache).cfg = Some((
+    lock_ice(&conn.builds.ice_cache).cfg = Some((
         Instant::now(),
         net::ServerConfig {
             ice_servers: vec![],
@@ -435,7 +437,7 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     // A re-pair (different secret) resolves nothing.
     assert!(!conn.link_matches_device(pid, "boxb", "other"));
     // A session-revoked binding resolves nothing.
-    conn.revoked_bindings.insert("s1".to_string());
+    conn.builds.revoked_bindings.insert("s1".to_string());
     assert!(warm_link_for(&conn, "boxb").is_none());
     assert_eq!(conn.authenticated_lan_peer(pid), None);
 
@@ -451,7 +453,7 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     });
     let (mut revoked_conn, _far, _rx) = test_conn_with_host(revoked_host.clone()).await;
     revoked_conn.links.insert(pid.to_string(), lan_link(pid));
-    assert!(revoked_conn.revoked_bindings.is_empty(), "no sweep has run yet");
+    assert!(revoked_conn.builds.revoked_bindings.is_empty(), "no sweep has run yet");
     assert!(
         warm_link_for(&revoked_conn, "boxb").is_none(),
         "a revoked record with a retained secret routed reach"
@@ -581,7 +583,7 @@ async fn a_lan_link_is_the_pair_only_while_its_binding_is_live() {
     async fn try_adopt(host: TestHost, session_revoked: bool) -> Option<Link> {
         let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
         if session_revoked {
-            conn.revoked_bindings.insert("s1".to_string());
+            conn.builds.revoked_bindings.insert("s1".to_string());
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pid = "sid-lan-binding";
@@ -1979,10 +1981,10 @@ async fn a_stale_retry_is_ignored() {
     .unwrap();
     let g = conn.links[pid].generation;
     assert!(!conn.on_stuck(pid, g, "stuck").await.unwrap());
-    assert!(conn.stuck_retry.contains_key(pid));
+    assert!(conn.builds.stuck_retry.contains_key(pid));
     // A second watchdog for the same attempt does not count again.
     assert!(!conn.on_stuck(pid, g, "lost").await.unwrap());
-    assert_eq!(conn.stuck_retry[pid].attempts, 1);
+    assert_eq!(conn.builds.stuck_retry[pid].attempts, 1);
     // The link is replaced meanwhile: the retry must not touch it.
     let t = FakeQuic::live();
     conn.links
@@ -2453,7 +2455,7 @@ fn armed_promotion(
     let mut state = PromoteState::new(role);
     state.attempt = Some(attempt);
     state.auth = auth;
-    conn.promotions.insert(pid.to_string(), state);
+    conn.promote.entries.insert(pid.to_string(), state);
     conn.gate_for_promotion(pid);
     attempt
 }
@@ -2550,7 +2552,7 @@ async fn an_old_peer_gets_the_old_promotion() {
         .await;
     assert_eq!(promo, Promotion::Replaced);
     assert!(!conn.links.contains_key(pid), "kept a link the old peer is closing");
-    assert!(conn.promotions.is_empty(), "armed a handoff the old peer cannot answer");
+    assert!(conn.promote.entries.is_empty(), "armed a handoff the old peer cannot answer");
     assert!(conn.direct_pending.get(pid).is_some_and(|p| p.ephemeral));
     conn.rearm_channel_ready(pid, promo);
     assert!(
@@ -2785,7 +2787,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
 
     let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
     {
-        let promotion = conn.promotions.get_mut(pid).expect("a promotion");
+        let promotion = conn.promote.entries.get_mut(pid).expect("a promotion");
         promotion.standby = Some((quic.clone(), "direct-quic"));
         promotion.handed = true;
     }
@@ -2794,7 +2796,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     assert_eq!(conn.adopt_direct(pid, foreign.clone(), "direct-quic"), DirectAdoption::Rejected);
     assert!(foreign.is_dead());
     assert!(!conn.link(pid).expect("the serving link").direct);
-    assert!(conn.promotions.get(pid).is_some_and(|p| p.handed));
+    assert!(conn.promote.entries.get(pid).is_some_and(|p| p.handed));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(matches!(
         conn.adopt_direct(pid, quic.clone(), "direct-quic"),
@@ -2807,7 +2809,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     // Retired and replaced, not updated in place: the serving link's own
     // attempt is retired and the promotion is gone.
     assert!(conn.retired_attempts.contains_key(&webrtc_attempt));
-    assert!(!conn.promotions.contains_key(pid));
+    assert!(!conn.promote.entries.contains_key(pid));
     let mut cache = CodeAuthorityCache::default();
     assert_eq!(conn.code_authority(pid).await, Ok(()));
     assert_eq!(conn.code_continuation(pid, &mut cache).await, CodeContinuation::Holds);
@@ -2842,7 +2844,7 @@ async fn a_lost_race_leaves_webrtc_serving_with_nothing_to_rebuild() {
     let fell_back = conn.expired_direct();
     assert!(fell_back.is_empty(), "a lost race rebuilt WebRTC: {fell_back:?}");
     assert!(conn.links.contains_key(pid), "the serving link was dropped");
-    assert!(conn.direct_pending.is_empty() && conn.promotions.is_empty());
+    assert!(conn.direct_pending.is_empty() && conn.promote.entries.is_empty());
     let t = conn.transport_of(pid).unwrap();
     t.send_frame(1, 0, b"x").await.unwrap();
     assert_eq!(rec_log(&log), vec!["webrtc:@0"], "the transfer did not stay on WebRTC");
@@ -3134,7 +3136,7 @@ async fn candidate_events_are_candidate_local() {
     link.transport = Some(old.clone());
     conn.links.insert(pid.to_string(), link);
     let (state, candidate_tx) = build_state_with_tx(7);
-    conn.builds.insert(pid.to_string(), state);
+    conn.builds.builds.insert(pid.to_string(), state);
     // A loop-authored event passes straight through the main queue.
     let old_event = Ev::LocalControl(pid.to_string(), json!({ "type": "ping" }));
     assert!(conn.stage_event(old_event).is_some());
@@ -3144,7 +3146,7 @@ async fn candidate_events_are_candidate_local() {
         .send(Ev::ChannelReady(pid.to_string(), candidate))
         .unwrap();
     conn.pump_builds();
-    assert_eq!(conn.builds[pid].early.len(), 1);
+    assert_eq!(conn.builds.builds[pid].early.len(), 1);
 }
 
 /// An installed WebRTC link's events wake the loop: the first event queues
@@ -3171,7 +3173,7 @@ async fn an_installed_links_events_wake_the_loop_once_per_drain() {
             departure_pending: None,
         },
     );
-    let sink = net::EvSink::waking(candidate_tx, conn.tx.clone(), conn.candidate_wake.clone());
+    let sink = net::EvSink::waking(candidate_tx, conn.tx.clone(), conn.builds.candidate_wake.clone());
     let wakes = |rx: &mut mpsc::UnboundedReceiver<Ev>| {
         let mut n = 0;
         while let Ok(ev) = rx.try_recv() {
@@ -3212,7 +3214,7 @@ async fn an_installed_links_events_wake_the_loop_once_per_drain() {
 async fn a_sent_event_is_in_the_queue_at_departure_and_a_dropped_queue_wakes_nothing() {
     let (conn, _far, mut rx) = test_conn().await;
     let (candidate_tx, mut candidate_rx) = mpsc::unbounded_channel();
-    let sink = net::EvSink::waking(candidate_tx, conn.tx.clone(), conn.candidate_wake.clone());
+    let sink = net::EvSink::waking(candidate_tx, conn.tx.clone(), conn.builds.candidate_wake.clone());
     sink.send(Ev::Control("p".into(), json!({ "type": "l2-close", "sid": 1 })))
         .unwrap();
     // No await between the send and the drain: nothing else had to run.
@@ -3221,7 +3223,7 @@ async fn a_sent_event_is_in_the_queue_at_departure_and_a_dropped_queue_wakes_not
         _ => panic!("the final control was not in the link's queue"),
     }
     while rx.try_recv().is_ok() {}
-    conn.candidate_wake.store(false, Ordering::SeqCst);
+    conn.builds.candidate_wake.store(false, Ordering::SeqCst);
     drop(candidate_rx);
     assert!(
         sink.send(Ev::Control("p".into(), json!({ "type": "late" }))).is_err(),
@@ -3239,12 +3241,12 @@ async fn a_sent_event_is_in_the_queue_at_departure_and_a_dropped_queue_wakes_not
 async fn candidate_signals_are_staged_by_from_and_bounded_on_cancel() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-signal";
-    conn.builds.insert(pid.to_string(), build_state(3));
+    conn.builds.builds.insert(pid.to_string(), build_state(3));
     assert!(conn.stage_signal(&json!({ "from": pid, "data": { "type": "description" } })));
     assert!(!conn.stage_signal(&json!({ "from": "someone-else", "data": {} })));
     conn.cancel_build(pid);
-    assert!(!conn.builds.contains_key(pid));
-    assert!(conn.pending_bindings.is_empty());
+    assert!(!conn.builds.builds.contains_key(pid));
+    assert!(conn.builds.pending_bindings.is_empty());
 }
 
 /// The shipping path, not the inline test convenience: establish spawns a
@@ -3277,7 +3279,7 @@ async fn shipping_path_spawns_and_pumps_a_link() {
         conn.links.contains_key(pid),
         "the shipping task path never installed its link"
     );
-    assert!(conn.builds.is_empty());
+    assert!(conn.builds.builds.is_empty());
 }
 
 /// A present peer is being connected from adoption on, before its build
@@ -3288,7 +3290,7 @@ async fn a_peer_with_an_uninstalled_build_is_connecting() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-building";
     assert!(!conn.connecting_or_linked(pid));
-    conn.builds.insert(pid.to_string(), build_state(1));
+    conn.builds.builds.insert(pid.to_string(), build_state(1));
     assert!(!conn.links.contains_key(pid), "premise: no link while it builds");
     assert!(conn.connecting_or_linked(pid));
     conn.cancel_build(pid);
@@ -3464,13 +3466,13 @@ async fn a_failed_build_is_retried_with_backoff() {
         .expect("prepare")
         .expect("plan");
     let generation = plan.generation;
-    conn.builds.insert(pid.to_string(), build_state(generation));
-    conn.build_tx
+    conn.builds.builds.insert(pid.to_string(), build_state(generation));
+    conn.builds.build_tx
         .send(BuildDone::Failed { plan, reason: "test cause".into() })
         .unwrap();
     conn.pump_builds();
-    assert!(!conn.builds.contains_key(pid), "the failed build kept its slot");
-    let (retry, due) = conn.build_deferred.get(pid).expect("retry intent");
+    assert!(!conn.builds.builds.contains_key(pid), "the failed build kept its slot");
+    let (retry, due) = conn.builds.build_deferred.get(pid).expect("retry intent");
     assert_eq!(retry.attempt, 1);
     assert!(*due > Instant::now(), "the retry is not delayed");
 }
@@ -3492,8 +3494,8 @@ async fn failed_builds_exhaust_after_three_attempts() {
         .expect("plan");
     for attempt in 0..3 {
         let generation = plan.generation;
-        conn.builds.insert(pid.to_string(), build_state(generation));
-        conn.build_tx
+        conn.builds.builds.insert(pid.to_string(), build_state(generation));
+        conn.builds.build_tx
             .send(BuildDone::Failed {
                 plan: plan.clone(),
                 reason: "test cause".into(),
@@ -3501,13 +3503,13 @@ async fn failed_builds_exhaust_after_three_attempts() {
             .unwrap();
         conn.pump_builds();
         if attempt < 2 {
-            let (next, _due) = conn.build_deferred.remove(pid).expect("retry intent");
+            let (next, _due) = conn.builds.build_deferred.remove(pid).expect("retry intent");
             assert_eq!(next.attempt, attempt + 1);
             plan = next;
         }
     }
-    assert!(!conn.build_deferred.contains_key(pid), "a failed build retried forever");
-    assert!(!conn.builds.contains_key(pid));
+    assert!(!conn.builds.build_deferred.contains_key(pid), "a failed build retried forever");
+    assert!(!conn.builds.builds.contains_key(pid));
 }
 
 /// Relay escalation must carry the old link's pair binding into the build
@@ -3534,9 +3536,9 @@ async fn relay_escalation_keeps_the_pair_binding() {
 async fn peer_left_cancels_a_build_only_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-left";
-    conn.builds.insert(pid.to_string(), build_state(4));
+    conn.builds.builds.insert(pid.to_string(), build_state(4));
     conn.on_peer_left(&json!({ "id": pid }));
-    assert!(!conn.builds.contains_key(pid));
+    assert!(!conn.builds.builds.contains_key(pid));
 }
 
 /// A terminal failure must not tear down a newer successful direct link.
@@ -3562,8 +3564,8 @@ async fn a_terminal_failure_keeps_a_newer_direct_link() {
     link.generation = 99;
     link.transport = Some(direct.clone());
     conn.links.insert(pid.to_string(), link);
-    conn.builds.insert(pid.to_string(), build_state(generation));
-    conn.build_tx
+    conn.builds.builds.insert(pid.to_string(), build_state(generation));
+    conn.builds.build_tx
         .send(BuildDone::Failed { plan, reason: "terminal".into() })
         .unwrap();
     conn.pump_builds();
@@ -3580,14 +3582,14 @@ async fn a_terminal_failure_keeps_a_newer_direct_link() {
 #[tokio::test]
 async fn shutdown_cancels_every_pending_build() {
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.builds.insert("sid-a".into(), build_state(1));
-    conn.builds.insert("sid-b".into(), build_state(2));
+    conn.builds.builds.insert("sid-a".into(), build_state(1));
+    conn.builds.builds.insert("sid-b".into(), build_state(2));
     conn.note_binding("sid-a", ("a".into(), "1".into()));
     conn.note_active("sid-b");
     conn.cancel_builds();
-    assert!(conn.builds.is_empty());
-    assert!(conn.pending_bindings.is_empty());
-    assert!(conn.pending_active.is_empty());
+    assert!(conn.builds.builds.is_empty());
+    assert!(conn.builds.pending_bindings.is_empty());
+    assert!(conn.builds.pending_active.is_empty());
 }
 
 /// A drop invalidates a candidate building for the same peer. This covers
@@ -3596,11 +3598,11 @@ async fn shutdown_cancels_every_pending_build() {
 async fn dropping_a_link_cancels_a_pending_candidate() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-drop";
-    conn.builds.insert(pid.to_string(), build_state(11));
+    conn.builds.builds.insert(pid.to_string(), build_state(11));
     conn.note_binding(pid, ("peer".into(), "secret".into()));
     conn.drop_link(pid);
-    assert!(!conn.builds.contains_key(pid), "a dropped peer kept its build");
-    assert!(!conn.pending_bindings.contains_key(pid));
+    assert!(!conn.builds.builds.contains_key(pid), "a dropped peer kept its build");
+    assert!(!conn.builds.pending_bindings.contains_key(pid));
 }
 
 /// A newer direct link that landed while a WebRTC candidate was building
@@ -3616,7 +3618,7 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
     link.generation = 99;
     link.transport = Some(direct.clone());
     conn.links.insert(pid.to_string(), link);
-    conn.builds.insert(pid.to_string(), build_state(42));
+    conn.builds.builds.insert(pid.to_string(), build_state(42));
     let peer = net::Peer::connect(
         pid.to_string(),
         conn.my_uid.clone(),
@@ -3629,7 +3631,7 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
     )
     .await
     .expect("build a local candidate");
-    conn.current_intent.insert(pid.to_string(), 42);
+    conn.builds.current_intent.insert(pid.to_string(), 42);
     let source = peer.source();
     conn.apply_built_peer(BuiltPeer {
         peer_id: pid.to_string(),
@@ -3652,7 +3654,7 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
             .is_some_and(|t| Arc::ptr_eq(t, &direct)),
         "the newer direct link was replaced by the released candidate"
     );
-    assert!(conn.builds.is_empty(), "the rejected candidate held its slot");
+    assert!(conn.builds.builds.is_empty(), "the rejected candidate held its slot");
 }
 
 /// Cancelling a build releases the slot and the captured binding without
@@ -3661,13 +3663,13 @@ async fn a_newer_direct_link_survives_a_released_candidate() {
 async fn cancel_build_releases_the_slot_and_binding() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-cancel";
-    conn.builds.insert(pid.to_string(), build_state(9));
+    conn.builds.builds.insert(pid.to_string(), build_state(9));
     conn.note_binding(pid, ("peer".into(), "secret".into()));
     conn.note_active(pid);
     conn.cancel_build(pid);
-    assert!(conn.builds.is_empty());
-    assert!(!conn.pending_bindings.contains_key(pid));
-    assert!(!conn.pending_active.contains(pid));
+    assert!(conn.builds.builds.is_empty());
+    assert!(!conn.builds.pending_bindings.contains_key(pid));
+    assert!(!conn.builds.pending_active.contains(pid));
 }
 
 /// Forget A must not freeze B or an unrelated build-only peer C. The
@@ -3685,19 +3687,19 @@ async fn forgetting_one_peer_leaves_unrelated_peers_building() {
     let mut link = direct_link("sid-a", "a", "a", a);
     link.expected_secret = Some(("a".into(), "secret-a".into()));
     conn.links.insert("sid-a".into(), link);
-    conn.builds.insert("sid-b".into(), build_state(5));
+    conn.builds.builds.insert("sid-b".into(), build_state(5));
     conn.note_binding("sid-b", ("b".into(), "secret-b".into()));
-    conn.builds.insert("sid-c".into(), build_state(6));
+    conn.builds.builds.insert("sid-c".into(), build_state(6));
     conn.note_binding("sid-c", ("c".into(), "secret-c".into()));
     let mut dropped = HashSet::new();
     dropped.insert("secret-a".to_string());
     conn.invalidate_peers(&[("sid-a".into(), "a".into())], &dropped);
-    assert!(conn.revoked_bindings.contains("secret-a"));
-    assert!(!conn.revoked_bindings.contains("secret-b"));
-    assert!(!conn.revoked_peers.contains_key("sid-b"));
-    assert!(!conn.revoked_peers.contains_key("sid-c"));
-    assert!(conn.builds.contains_key("sid-b"), "forget A cancelled B's build");
-    assert!(conn.builds.contains_key("sid-c"), "forget A cancelled C's build");
+    assert!(conn.builds.revoked_bindings.contains("secret-a"));
+    assert!(!conn.builds.revoked_bindings.contains("secret-b"));
+    assert!(!conn.builds.revoked_peers.contains_key("sid-b"));
+    assert!(!conn.builds.revoked_peers.contains_key("sid-c"));
+    assert!(conn.builds.builds.contains_key("sid-b"), "forget A cancelled B's build");
+    assert!(conn.builds.builds.contains_key("sid-c"), "forget A cancelled C's build");
     assert!(conn.intent_blocked("sid-a", Some(&("a".into(), "secret-a".into()))));
     assert!(
         !conn.intent_blocked("sid-a", Some(&("a".into(), "secret-a2".into()))),
@@ -3721,15 +3723,15 @@ async fn a_re_pair_supersedes_an_older_deferred_retry() {
     let pid = "sid-repair";
     let old = prepared_plan(&mut conn, pid, Some(("dev", "old-secret")));
     let old_generation = old.generation;
-    conn.build_deferred.insert(pid.into(), (old.clone(), Instant::now()));
+    conn.builds.build_deferred.insert(pid.into(), (old.clone(), Instant::now()));
     let new = prepared_plan(&mut conn, pid, Some(("dev", "new-secret")));
     assert!(new.generation > old_generation);
     assert!(
-        !conn.build_deferred.contains_key(pid),
+        !conn.builds.build_deferred.contains_key(pid),
         "an older deferred retry survived the re-pair"
     );
     assert!(matches!(conn.start_build(old), BuildStart::AlreadyBuilding));
-    assert_eq!(conn.current_intent.get(pid), Some(&new.generation));
+    assert_eq!(conn.builds.current_intent.get(pid), Some(&new.generation));
 }
 
 /// A failure queued before peer-left/drop/cancel must not requeue a retry.
@@ -3739,8 +3741,8 @@ async fn a_failure_queued_before_drop_does_not_retry() {
         let (mut conn, _far, _rx) = test_conn().await;
         let pid = "sid-fail-cancel";
         let plan = prepared_plan(&mut conn, pid, None);
-        conn.builds.insert(pid.into(), build_state(plan.generation));
-        conn.build_tx
+        conn.builds.builds.insert(pid.into(), build_state(plan.generation));
+        conn.builds.build_tx
             .send(BuildDone::Failed { plan, reason: "held".into() })
             .unwrap();
         if left {
@@ -3749,8 +3751,8 @@ async fn a_failure_queued_before_drop_does_not_retry() {
             conn.cancel_build(pid);
         }
         conn.pump_builds();
-        assert!(conn.builds.is_empty(), "retired build was re-created");
-        assert!(conn.build_deferred.is_empty(), "retired build was retried");
+        assert!(conn.builds.builds.is_empty(), "retired build was re-created");
+        assert!(conn.builds.build_deferred.is_empty(), "retired build was retried");
         assert!(conn.links.is_empty(), "retired build installed a link");
     }
 }
@@ -3762,15 +3764,15 @@ async fn an_older_cancelled_completion_cannot_remove_a_newer_intent() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-older";
     let old = prepared_plan(&mut conn, pid, None);
-    conn.builds.insert(pid.into(), build_state(old.generation));
-    conn.build_tx
+    conn.builds.builds.insert(pid.into(), build_state(old.generation));
+    conn.builds.build_tx
         .send(BuildDone::Cancelled { plan: old.clone() })
         .unwrap();
-    conn.builds.insert(pid.into(), build_state(old.generation + 1));
-    conn.current_intent.insert(pid.into(), old.generation + 1);
+    conn.builds.builds.insert(pid.into(), build_state(old.generation + 1));
+    conn.builds.current_intent.insert(pid.into(), old.generation + 1);
     conn.pump_builds();
     assert_eq!(
-        conn.builds.get(pid).map(|state| state.generation),
+        conn.builds.builds.get(pid).map(|state| state.generation),
         Some(old.generation + 1),
         "an older Cancelled removed a newer intent"
     );
@@ -3790,7 +3792,7 @@ async fn revoking_a_fleet_sibling_does_not_revoke_the_shared_rendezvous() {
     dropped.insert("device-secret".to_string());
     conn.invalidate_peers(&[("sid-fleet".into(), "sib".into())], &dropped);
     assert!(
-        !conn.revoked_bindings.contains("fleet-rv"),
+        !conn.builds.revoked_bindings.contains("fleet-rv"),
         "the shared fleet rendezvous secret was revoked"
     );
     assert!(!conn.intent_blocked(
@@ -3803,11 +3805,11 @@ async fn revoking_a_fleet_sibling_does_not_revoke_the_shared_rendezvous() {
 #[tokio::test]
 async fn authorize_binding_clears_only_the_vouched_secret() {
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.revoked_bindings.insert("forgotten".into());
-    conn.revoked_bindings.insert("vouched".into());
+    conn.builds.revoked_bindings.insert("forgotten".into());
+    conn.builds.revoked_bindings.insert("vouched".into());
     conn.authorize_binding("vouched");
-    assert!(!conn.revoked_bindings.contains("vouched"));
-    assert!(conn.revoked_bindings.contains("forgotten"));
+    assert!(!conn.builds.revoked_bindings.contains("vouched"));
+    assert!(conn.builds.revoked_bindings.contains("forgotten"));
 }
 
 /// Signal staging follows the server-stamped `from`, never a payload `to`.
@@ -3815,7 +3817,7 @@ async fn authorize_binding_clears_only_the_vouched_secret() {
 async fn stage_signal_attributes_only_the_server_envelope_from() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-signal-attr";
-    conn.builds.insert(pid.to_string(), build_state(3));
+    conn.builds.builds.insert(pid.to_string(), build_state(3));
     assert!(conn.stage_signal(&json!({
         "from": pid,
         "data": { "to": "decoy", "type": "description" }
@@ -3824,7 +3826,7 @@ async fn stage_signal_attributes_only_the_server_envelope_from() {
         "from": "someone-else",
         "data": { "to": pid, "type": "description" }
     })));
-    assert_eq!(conn.builds[pid].signals.len(), 1);
+    assert_eq!(conn.builds.builds[pid].signals.len(), 1);
 }
 
 /// P4: a transport-offer that arrived while the peer had neither a pending
@@ -3979,8 +3981,8 @@ async fn a_first_link_install_replays_only_its_own_buffered_offer() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let bob = "sid-bob";
     let carol = "sid-carol";
-    conn.current_intent.insert(bob.to_string(), 7);
-    conn.current_intent.insert(carol.to_string(), 9);
+    conn.builds.current_intent.insert(bob.to_string(), 7);
+    conn.builds.current_intent.insert(carol.to_string(), 9);
     conn.buffer_offer(bob, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
     conn.buffer_offer(carol, (vec!["10.0.0.3:4433".to_string()], None, None, 2, None));
     assert_eq!(conn.buffered_offers[bob].intent, Some(7));
@@ -4008,7 +4010,7 @@ async fn a_first_link_install_replays_only_its_own_buffered_offer() {
 async fn an_install_that_supersedes_a_link_does_not_replay_a_buffered_offer() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let pid = "sid-superseded";
-    conn.current_intent.insert(pid.to_string(), 8);
+    conn.builds.current_intent.insert(pid.to_string(), 8);
     // Buffered before any link, so only the supersede itself can refuse it.
     conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4040,11 +4042,11 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
     let mut old = direct_link(pid, "peer", "peer", t);
     old.uid = Some("uid-same".to_string());
     conn.links.insert(pid.to_string(), old);
-    conn.current_intent.insert(pid.to_string(), 7);
+    conn.builds.current_intent.insert(pid.to_string(), 7);
     conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
     assert!(conn.buffered_offers[pid].linked, "the offer was not tagged with its link");
     // The reconnect's candidate takes the next intent.
-    conn.current_intent.insert(pid.to_string(), 9);
+    conn.builds.current_intent.insert(pid.to_string(), 9);
 
     let offers = install_candidate_offers(
         &mut conn,
@@ -4066,10 +4068,10 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
 async fn a_stale_generation_buffered_offer_is_not_replayed() {
     let (mut conn, _far, mut rx) = test_conn().await;
     let pid = "sid-stale-gen";
-    conn.current_intent.insert(pid.to_string(), 3);
+    conn.builds.current_intent.insert(pid.to_string(), 3);
     conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
     // A re-pair superseded generation 3 before it installed.
-    conn.current_intent.insert(pid.to_string(), 4);
+    conn.builds.current_intent.insert(pid.to_string(), 4);
 
     let offers =
         install_candidate_offers(&mut conn, &mut rx, pid, 4, Replace::NeverLive, None).await;
@@ -4086,7 +4088,7 @@ async fn a_stale_generation_buffered_offer_is_not_replayed() {
 async fn a_build_stages_only_sdp_and_cancel_keeps_other_frames() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-stage-sdp";
-    conn.builds.insert(pid.to_string(), build_state(3));
+    conn.builds.builds.insert(pid.to_string(), build_state(3));
     let non_sdp = [
         json!({ "from": pid, "data": { "type": "transport-hint", "direct": false } }),
         json!({ "from": pid, "data": { "type": "transport-offer", "v": 1, "addrs": [] } }),
@@ -4107,9 +4109,9 @@ async fn a_build_stages_only_sdp_and_cancel_keeps_other_frames() {
         "from": pid,
         "data": { "type": "candidate", "candidate": { "candidate": "candidate:1" } }
     })));
-    assert_eq!(conn.builds[pid].signals.len(), 2, "only the SDP payloads are staged");
+    assert_eq!(conn.builds.builds[pid].signals.len(), 2, "only the SDP payloads are staged");
     assert!(
-        conn.builds[pid]
+        conn.builds.builds[pid]
             .signals
             .iter()
             .all(|v| matches!(v["data"]["type"].as_str(), Some("description") | Some("candidate"))),
@@ -4126,14 +4128,14 @@ async fn a_build_stages_only_sdp_and_cancel_keeps_other_frames() {
         )
         .expect("prepare")
         .expect("plan");
-    conn.build_deferred.insert(other.to_string(), (plan, Instant::now()));
+    conn.builds.build_deferred.insert(other.to_string(), (plan, Instant::now()));
     assert!(!conn.stage_signal(&json!({ "from": other, "data": { "type": "transport-offer" } })));
     assert!(conn.stage_signal(&json!({ "from": other, "data": { "type": "candidate" } })));
-    assert_eq!(conn.build_deferred[other].0.signals.len(), 1);
+    assert_eq!(conn.builds.build_deferred[other].0.signals.len(), 1);
     // Cancelling the build discards only the staged SDP; every non-SDP frame
     // was already returned to its handler and still is after the cancel.
     conn.cancel_build(pid);
-    assert!(!conn.builds.contains_key(pid));
+    assert!(!conn.builds.builds.contains_key(pid));
     for frame in &non_sdp {
         assert!(!conn.stage_signal(frame), "a frame was held after the cancel");
     }
@@ -4197,14 +4199,14 @@ async fn a_forget_does_not_kill_a_newer_authorized_build() {
     link.generation = 7;
     link.expected_secret = Some(("dev".into(), "old-secret".into()));
     conn.links.insert(pid.into(), link);
-    conn.builds.insert(pid.into(), build_state(8));
+    conn.builds.builds.insert(pid.into(), build_state(8));
     conn.note_binding(pid, ("dev".into(), "new-secret".into()));
-    conn.current_intent.insert(pid.into(), 8);
+    conn.builds.current_intent.insert(pid.into(), 8);
     let mut dropped = HashSet::new();
     dropped.insert("old-secret".to_string());
     conn.invalidate_peers(&[(pid.into(), "dev".into())], &dropped);
     assert!(
-        conn.builds.contains_key(pid),
+        conn.builds.builds.contains_key(pid),
         "a newer authorized build was cancelled by the old link's revocation"
     );
     assert!(!conn.intent_retired(pid, 8));
@@ -4216,19 +4218,19 @@ async fn a_forget_does_not_kill_a_newer_authorized_build() {
 #[tokio::test]
 async fn a_duplicate_display_name_does_not_select_an_unrelated_build() {
     let (mut conn, _far, _rx) = test_conn().await;
-    conn.builds.insert("sid-one".into(), build_state(5));
+    conn.builds.builds.insert("sid-one".into(), build_state(5));
     conn.note_binding("sid-one", ("same-name".into(), "secret-one".into()));
-    conn.builds.insert("sid-two".into(), build_state(6));
+    conn.builds.builds.insert("sid-two".into(), build_state(6));
     conn.note_binding("sid-two", ("same-name".into(), "secret-two".into()));
     let mut dropped = HashSet::new();
     dropped.insert("secret-one".to_string());
     conn.invalidate_peers(&[], &dropped);
     assert!(
-        !conn.builds.contains_key("sid-one"),
+        !conn.builds.builds.contains_key("sid-one"),
         "the forgotten device's build was not retired"
     );
     assert!(
-        conn.builds.contains_key("sid-two"),
+        conn.builds.builds.contains_key("sid-two"),
         "a same-named unrelated device was retired"
     );
 }
@@ -4280,7 +4282,7 @@ async fn revocation_cleans_only_matching_promotion_probe_and_sources() {
     promotion.attempt = Some(promo_attempt);
     promotion.auth = Some(DirectAuth::ephemeral(8));
     promotion.standby = Some((promo_standby.clone(), "direct-quic"));
-    conn.promotions.insert(promo_pid.into(), promotion);
+    conn.promote.entries.insert(promo_pid.into(), promotion);
     conn.sources.pending_sources.insert(
         net::SourceId::next(),
         PendingSource {
@@ -4339,7 +4341,7 @@ async fn revocation_cleans_only_matching_promotion_probe_and_sources() {
         &[(promo_pid.into(), "dev".into()), (probe_pid.into(), "dev".into())],
         &dropped,
     );
-    assert!(!conn.promotions.contains_key(promo_pid));
+    assert!(!conn.promote.entries.contains_key(promo_pid));
     assert!(!conn.resil.upgrade_probe.contains_key(probe_pid));
     assert!(promo_standby.is_dead() && probe_standby.is_dead());
     assert!(conn
@@ -4454,7 +4456,7 @@ async fn fleet_sibling_attempts_are_isolated_by_pid() {
     conn.invalidate_peers(&[(a_pid.into(), "sib-a".into())], &dropped);
     assert!(!conn.direct_pending.contains_key(a_pid));
     assert!(conn.direct_pending.contains_key(b_pid), "sibling B was revoked");
-    assert!(!conn.revoked_bindings.contains("fleet-rv"));
+    assert!(!conn.builds.revoked_bindings.contains("fleet-rv"));
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let b_transport: Arc<dyn Transport> = Rec::new("fleet-b", &log);
     if let Some(pending) = conn.direct_pending.get_mut(b_pid) {
@@ -4483,7 +4485,7 @@ async fn revoked_binding_is_rejected_before_adoption_mutation() {
     let mut pending = direct_pending_with(attempt, ("dev", "revoked-secret"));
     pending.auth = DirectAuth::device(8, "dev", "revoked-secret");
     conn.direct_pending.insert(pid.into(), pending);
-    conn.revoked_bindings.insert("revoked-secret".into());
+    conn.builds.revoked_bindings.insert("revoked-secret".into());
     assert!(matches!(
         conn.adopt_direct(pid, incoming.clone(), "direct-quic"),
         DirectAdoption::Rejected
@@ -4526,7 +4528,7 @@ async fn revoked_or_retired_upgrade_is_rejected_pre_mutation() {
                 RetiredAttempt::new(pid),
             );
         } else {
-            conn.revoked_bindings.insert("old-secret".into());
+            conn.builds.revoked_bindings.insert("old-secret".into());
         }
         conn.perform_upgrade(pid, incoming.clone(), "direct-quic").await;
         assert!(incoming.is_dead());
@@ -5076,7 +5078,7 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
     let mut promotion = PromoteState::new(PromoteRole::Lead);
     promotion.attempt = Some(newer_attempt);
     promotion.auth = Some(DirectAuth::device(9, "dev", "new-secret"));
-    conn.promotions.insert(pid.into(), promotion);
+    conn.promote.entries.insert(pid.into(), promotion);
     let source = net::SourceId::next();
     conn.sources.pending_sources.insert(
         source,
@@ -5098,7 +5100,7 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
         Some(newer_attempt)
     );
     assert_eq!(
-        conn.promotions.get(pid).and_then(|p| p.attempt),
+        conn.promote.entries.get(pid).and_then(|p| p.attempt),
         Some(newer_attempt)
     );
     assert!(conn.sources.pending_sources.contains_key(&source));
@@ -5162,9 +5164,9 @@ async fn promotion_helpers_reject_before_mutation() {
     let mut promotion = PromoteState::new(PromoteRole::Lead);
     promotion.attempt = Some(attempt);
     promotion.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.promotions.insert(pid.into(), promotion);
+    conn.promote.entries.insert(pid.into(), promotion);
     let held: Arc<dyn Transport> = Rec::with_attempt("held", &log, attempt);
-    conn.promotions.get_mut(pid).unwrap().standby = Some((held.clone(), "direct-quic"));
+    conn.promote.entries.get_mut(pid).unwrap().standby = Some((held.clone(), "direct-quic"));
     let no_source: Arc<dyn Transport> = Rec::without_source("nosource", &log, attempt);
     conn.stash_upgrade_standby(pid, no_source.clone(), "direct-quic");
     assert!(no_source.is_dead());
@@ -5172,12 +5174,12 @@ async fn promotion_helpers_reject_before_mutation() {
     conn.stash_upgrade_standby(pid, different.clone(), "direct-quic");
     assert!(different.is_dead());
     assert!(!held.is_dead());
-    conn.promotions.get_mut(pid).unwrap().standby = None;
-    conn.revoked_bindings.insert("secret".into());
+    conn.promote.entries.get_mut(pid).unwrap().standby = None;
+    conn.builds.revoked_bindings.insert("secret".into());
     let revoked: Arc<dyn Transport> = Rec::with_attempt("revoked", &log, attempt);
     conn.stash_upgrade_standby(pid, revoked.clone(), "direct-quic");
     assert!(revoked.is_dead());
-    conn.revoked_bindings.remove("secret");
+    conn.builds.revoked_bindings.remove("secret");
     conn.retired_attempts.insert(
         attempt,
         RetiredAttempt::new(pid),
@@ -5185,7 +5187,7 @@ async fn promotion_helpers_reject_before_mutation() {
     let retired: Arc<dyn Transport> = Rec::with_attempt("retired", &log, attempt);
     conn.stash_upgrade_standby(pid, retired.clone(), "direct-quic");
     assert!(retired.is_dead());
-    assert!(conn.promotions.contains_key(pid));
+    assert!(conn.promote.entries.contains_key(pid));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(conn.sources.pending_sources.values().all(|p| p.pid != pid));
     assert!(conn.is_active(pid));
@@ -5208,11 +5210,11 @@ async fn handed_promotion_duplicate_leaves_no_orphan() {
     promotion.handed = true;
     promotion.attempt = Some(attempt);
     promotion.auth = Some(DirectAuth::device(1, "peer", "secret"));
-    conn.promotions.insert(pid.into(), promotion);
+    conn.promote.entries.insert(pid.into(), promotion);
     let incoming: Arc<dyn Transport> = Rec::with_attempt("incoming", &log, attempt);
     conn.stash_upgrade_standby(pid, incoming.clone(), "direct-quic");
     assert!(incoming.is_dead());
-    assert!(conn.promotions.get(pid).is_some_and(|p| p.handed));
+    assert!(conn.promote.entries.get(pid).is_some_and(|p| p.handed));
     assert!(conn.sources.pending_sources.values().all(|p| p.pid != pid));
 }
 
@@ -5352,7 +5354,7 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     probe.token = Some(net::AttemptId::next());
     probe.auth = Some(DirectAuth::device(1, "dev", "secret"));
     conn.resil.upgrade_probe.insert(other.into(), probe);
-    conn.pending_bindings
+    conn.builds.pending_bindings
         .insert("sid-lan-provision".into(), ("dev".into(), "secret".into()));
 
     assert!(matches!(
@@ -5373,7 +5375,7 @@ async fn lan_reservation_adopts_once_and_duplicate_is_harmless() {
     assert!(!conn.direct_pending.contains_key(pid), "LAN reservation survived adoption");
     assert!(conn.direct_pending.contains_key(other));
     assert!(conn.resil.upgrade_probe.contains_key(other));
-    assert!(conn.pending_bindings.contains_key("sid-lan-provision"));
+    assert!(conn.builds.pending_bindings.contains_key("sid-lan-provision"));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Duplicate
@@ -5698,7 +5700,7 @@ async fn lan_mismatch_and_forgotten_secret_reject() {
         Rec::with_attempt("forgotten", &log, net::AttemptId::next());
     let forgotten_attempt = forgotten.attempt_id().unwrap();
     conn.seed_lan(forgotten_pid, "dev", "forgotten-secret", false, forgotten_attempt);
-    conn.revoked_bindings.insert("forgotten-secret".into());
+    conn.builds.revoked_bindings.insert("forgotten-secret".into());
     assert!(matches!(
         conn.adopt_direct(forgotten_pid, forgotten.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
@@ -6363,7 +6365,7 @@ async fn standby_promotion_none_token_preserves_pending() {
     let mut pending = direct_pending_with(attempt, ("peer", "keep"));
     pending.ephemeral = true;
     conn.direct_pending.insert(pid.into(), pending);
-    conn.promotions
+    conn.promote.entries
         .insert(pid.into(), PromoteState::new(PromoteRole::Lead));
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     let source = incoming.source_id().unwrap();
@@ -6372,7 +6374,7 @@ async fn standby_promotion_none_token_preserves_pending() {
     assert_eq!(pending.attempt, attempt);
     assert_eq!(pending.secret, ("peer".to_string(), "keep".to_string()));
     assert!(!conn.sources.pending_sources.contains_key(&source));
-    assert!(conn.promotions[pid].attempt.is_none());
+    assert!(conn.promote.entries[pid].attempt.is_none());
     assert!(incoming.is_dead());
 }
 
@@ -6386,7 +6388,7 @@ async fn promote_adopt_now_without_upstream_token_is_rejected() {
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     conn.promote_adopt_now(pid, incoming.clone(), "direct-quic");
     assert!(!conn.links.contains_key(pid));
-    assert!(!conn.promotions.contains_key(pid));
+    assert!(!conn.promote.entries.contains_key(pid));
     assert!(incoming.is_dead());
 }
 
@@ -6399,11 +6401,11 @@ async fn on_promote_standby_none_token_is_rejected() {
     let pid = "sid-promo-standby-none";
     let serving: Arc<dyn Transport> = Rec::new("serving", &log);
     conn.links.insert(pid.into(), relay_link(pid, "peer", "peer", serving));
-    conn.promotions
+    conn.promote.entries
         .insert(pid.into(), PromoteState::new(PromoteRole::Lead));
     let incoming: Arc<dyn Transport> = Rec::new("incoming", &log);
     conn.on_promote_standby(pid, incoming.clone(), "direct-quic");
-    assert!(conn.promotions[pid].standby.is_none());
+    assert!(conn.promote.entries[pid].standby.is_none());
     assert!(incoming.is_dead());
 }
 
@@ -6445,7 +6447,7 @@ async fn a_won_race_survives_the_deadline_and_the_linked_cleanup() {
     conn.direct_pending.get_mut(pid).unwrap().deadline = Instant::now() - Duration::from_millis(1);
     assert!(conn.expired_direct().is_empty());
     assert!(conn.direct_pending.contains_key(pid), "the won race's pending was reaped");
-    assert!(conn.promotions.get(pid).is_some_and(|s| s.has_standby()));
+    assert!(conn.promote.entries.get(pid).is_some_and(|s| s.has_standby()));
     assert!(!conn.link(pid).unwrap().direct, "the follower moved before it was asked");
 }
 
@@ -6486,7 +6488,7 @@ async fn the_lead_moves_frames_to_quic_only_after_the_peer_answers() {
     assert!(Arc::ptr_eq(l.transport.as_ref().unwrap(), &(quic as Arc<dyn Transport>)));
     assert!(!l.trusted, "a ceremony-keyed direct link was born trusted");
     assert!(conn.is_active(pid), "the move released the transfer slot");
-    assert!(conn.promotions.is_empty() && conn.direct_pending.is_empty());
+    assert!(conn.promote.entries.is_empty() && conn.direct_pending.is_empty());
 }
 
 /// The follower's half: asked before its own race finished, it moves when
@@ -6531,7 +6533,7 @@ async fn the_follower_moves_when_asked_and_its_race_wins() {
     assert!(l.direct && !l.trusted);
     assert!(Arc::ptr_eq(l.transport.as_ref().unwrap(), &(quic as Arc<dyn Transport>)));
     assert!(conn.is_active(pid));
-    assert!(conn.promotions.is_empty() && conn.direct_pending.is_empty());
+    assert!(conn.promote.entries.is_empty() && conn.direct_pending.is_empty());
 }
 
 /// No direct link at this end: the ask is declined at once; asked with a
@@ -6560,7 +6562,7 @@ async fn a_follower_without_a_direct_link_declines() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rec_log(&log2), vec!["webrtc:path-declined"]);
     assert!(!conn.link(pid).unwrap().direct);
-    assert!(conn.promotions.is_empty() && conn.direct_pending.is_empty());
+    assert!(conn.promote.entries.is_empty() && conn.direct_pending.is_empty());
 }
 
 /// The lead stays on WebRTC when the peer declines, and its frames, held
@@ -6587,7 +6589,7 @@ async fn a_declined_handoff_resumes_on_webrtc() {
     held.await.unwrap().unwrap();
     assert_eq!(rec_log(&log), vec!["webrtc:path-promote", "webrtc:@0"]);
     assert!(!conn.link(pid).unwrap().direct);
-    assert!(conn.promotions.is_empty() && conn.direct_pending.is_empty());
+    assert!(conn.promote.entries.is_empty() && conn.direct_pending.is_empty());
 }
 
 /// A finished receive does not wait out the deferral for a sender that has
@@ -7182,23 +7184,23 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
     // 1. The inbound responder candidate the peer is answering: it is
     //    building and carries no binding yet.
     let gen1: u32 = 11;
-    conn.current_intent.insert(pid.to_string(), gen1);
-    conn.builds.insert(pid.to_string(), build_state(gen1));
+    conn.builds.current_intent.insert(pid.to_string(), gen1);
+    conn.builds.builds.insert(pid.to_string(), build_state(gen1));
     conn.note_binding(pid, ("boxb".into(), "pair-secret".into()));
     let plan = conn
         .prepare_build(info.clone(), Some(true), std::panic::Location::caller(), Replace::NeverLive)
         .expect("prepare");
     assert!(plan.is_none(), "the binding claim minted a rival candidate");
-    assert_eq!(conn.current_intent[pid], gen1, "the answered candidate was retired");
+    assert_eq!(conn.builds.current_intent[pid], gen1, "the answered candidate was retired");
     assert_eq!(
-        conn.builds[pid].binding.as_ref().map(|(_, s)| s.as_str()),
+        conn.builds.builds[pid].binding.as_ref().map(|(_, s)| s.as_str()),
         Some("pair-secret"),
         "the retained candidate did not take the claim"
     );
 
     // 2. That candidate installs: live transport, active target, but its
     //    readiness was already consumed while it was still unbound.
-    conn.builds.clear();
+    conn.builds.builds.clear();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let serving = Rec::new("serving", &log);
     let serving_arc: Arc<dyn Transport> = serving.clone();
@@ -7263,8 +7265,8 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
     )
     .await
     .expect("local candidate");
-    conn.builds.insert(pid.to_string(), build_state(12));
-    conn.current_intent.insert(pid.to_string(), 12);
+    conn.builds.builds.insert(pid.to_string(), build_state(12));
+    conn.builds.current_intent.insert(pid.to_string(), 12);
     conn.apply_built_peer(BuiltPeer {
         peer_id: pid.to_string(),
         generation: 12,
@@ -7279,7 +7281,7 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
         caller: std::panic::Location::caller(),
         prior_generation: Some(gen1),
     });
-    assert!(conn.builds.is_empty(), "the refused candidate held its slot");
+    assert!(conn.builds.builds.is_empty(), "the refused candidate held its slot");
     assert_eq!(conn.links[pid].source, serving_source, "the serving source was replaced");
     assert!(
         conn.links[pid]
@@ -7343,9 +7345,9 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
     let other = "sid-repair";
     let mut stale = build_state(21);
     stale.binding = Some(("boxb".into(), "old-secret".into()));
-    conn.builds.insert(other.to_string(), stale);
-    conn.current_intent.insert(other.to_string(), 21);
-    conn.revoked_bindings.insert("old-secret".into());
+    conn.builds.builds.insert(other.to_string(), stale);
+    conn.builds.current_intent.insert(other.to_string(), 21);
+    conn.builds.revoked_bindings.insert("old-secret".into());
     conn.note_binding(other, ("boxb".into(), "pair-secret".into()));
     let plan = conn
         .prepare_build(
@@ -7356,7 +7358,7 @@ async fn a_binding_claim_joins_the_answered_candidate_and_reannounces_the_servin
         )
         .expect("prepare");
     assert!(plan.is_some(), "a changed authorized binding could not replace");
-    assert!(!conn.builds.contains_key(other), "the revoked-bound candidate survived");
+    assert!(!conn.builds.builds.contains_key(other), "the revoked-bound candidate survived");
 }
 
 /// A transport for the revoked-link closer: it records each control it

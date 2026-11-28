@@ -1,4 +1,5 @@
-use super::{Conn, MAX_BUILD_EVENTS, MAX_BUILD_EVENT_BYTES, MAX_PENDING_BUILDS};
+use super::builds::{MAX_BUILD_EVENTS, MAX_BUILD_EVENT_BYTES, MAX_PENDING_BUILDS};
+use super::Conn;
 use crate::sim_rt::SimHashMap;
 use filament_transport::clock::Instant;
 use filament_transport::net::{self, Ev, Transport};
@@ -488,7 +489,7 @@ impl Conn {
         let Some(pending) = self.sources.pending_sources.remove(&source) else {
             return;
         };
-        if let Some(promotion) = self.promotions.get_mut(&pending.pid) {
+        if let Some(promotion) = self.promote.entries.get_mut(&pending.pid) {
             let matches = promotion
                 .standby
                 .as_ref()
