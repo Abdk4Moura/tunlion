@@ -3616,6 +3616,23 @@ async fn recv_run(
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
+                StoreDone::RosterStored { epoch, result } => match result {
+                    Ok(true) => {
+                        log.debug(&format!("roster: accepted epoch {epoch} from owner"));
+                        // The roster is the owner's revocation channel for
+                        // siblings: sweep NOW, so a sibling the owner removed
+                        // loses its link at once rather than on the next store
+                        // change.
+                        revocation_sweep_now = true;
+                        for (hp, hv) in std::mem::take(&mut fleet_unlisted_hellos) {
+                            if conn.links.contains_key(&hp) {
+                                let _ = tx.send(hv.into_event(&hp));
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => log.debug(&format!("roster: rejected: {e}")),
+                },
                 StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome } => {
                     let reoffers = st
                         .completing
@@ -4661,11 +4678,15 @@ async fn recv_run(
         // ROSTER (v1, owner-only): push the mesh roster over live links on a
         // membership change, a validity refresh, or a newly-established link.
         // Runs faster than the sweep so a new link gets the roster promptly.
+        // The mint (a state-file write) and the pushes run off the loop; this
+        // starts a round every 5 s and applies a finished one on any pass.
         loop_budget.enter("roster-push");
-        if daemon && last_roster_push.elapsed() >= Duration::from_secs(5) {
-            last_roster_push = Instant::now();
-            conn.roster_maintenance().await;
-            conn.fleet_grants_maintenance().await;
+        if daemon {
+            let due = last_roster_push.elapsed() >= Duration::from_secs(5);
+            if due {
+                last_roster_push = Instant::now();
+            }
+            conn.roster_maintenance(due);
         }
 
         // Daemon-managed mount health check: the host server owns the mount
@@ -8833,31 +8854,19 @@ async fn recv_run(
                     }
                 }
                 Some("roster") => {
+                    // A newer roster is stored (a tmp write, an fsync and a
+                    // rename) before it counts: off the loop, in order
+                    // (StoreLane). What it means for the loop is applied when
+                    // the write is done.
                     if let Some(cert) = ports.identity.local_device_cert() {
-                        match ports.identity.verify_and_store_roster(
-                            &v,
-                            &cert.user_pub,
-                            identity::now_secs(),
-                        ) {
-                            Ok(true) => {
-                                log.debug(&format!(
-                                    "roster: accepted epoch {} from owner",
-                                    v["epoch"].as_u64().unwrap_or(0)
-                                ));
-                                // The roster is the owner's revocation channel
-                                // for siblings: sweep NOW, so a sibling the owner
-                                // removed loses its link at once rather than on
-                                // the next store change.
-                                revocation_sweep_now = true;
-                                    for (hp, hv) in std::mem::take(&mut fleet_unlisted_hellos) {
-                                        if conn.links.contains_key(&hp) {
-                                            let _ = tx.send(hv.into_event(&hp));
-                                        }
-                                    }
-                            }
-                            Ok(false) => {}
-                            Err(e) => log.debug(&format!("roster: rejected: {e}")),
-                        }
+                        let (identity, v, now) =
+                            (ports.identity.clone(), v.clone(), identity::now_secs());
+                        store_lane.write(move || StoreDone::RosterStored {
+                            epoch: v["epoch"].as_u64().unwrap_or(0),
+                            result: identity
+                                .verify_and_store_roster(&v, &cert.user_pub, now)
+                                .map_err(|e| e.to_string()),
+                        });
                     }
                 }
                 _ if !conn.links.contains_key(&pid) => {}
@@ -12064,6 +12073,10 @@ enum StoreDone {
         sender: Option<String>,
         placed: Result<bool>,
     },
+    /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
+    /// was accepted; the loop sweeps revocations and re-drives the fleet
+    /// hellos that waited for a roster listing them.
+    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.
