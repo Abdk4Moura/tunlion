@@ -750,6 +750,12 @@ pub fn apply_identity_proof(
         pid,
         principal
     ));
+    say_pin_outcome(rec, petname, log);
+}
+
+/// Say what the pin of a first identity for `petname` came to, if one was
+/// attempted.
+pub fn say_pin_outcome(rec: &ExposeRecord, petname: &str, log: &dyn LogSink) {
     match &rec.pinned {
         None => {}
         Some(Ok(())) => log.say(&format!(

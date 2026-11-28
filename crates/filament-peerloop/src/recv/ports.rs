@@ -22,6 +22,7 @@
 use crate::conn::Conn;
 use crate::host::HostServices;
 use crate::l2::Mux;
+use crate::recv::identity::ExposeRecord;
 use crate::recv::MeshTunnel;
 use crate::recv::{IncomingFile, RecvReport};
 use crate::shell_gate::ShellPolicy;
@@ -152,13 +153,23 @@ pub trait RecvIdentity: Send + Sync {
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     );
     async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value);
-    fn handle_identity_expose(
+    /// Check an `identity-expose` against the challenge held for link `pid`:
+    /// the certificate it proves, or None (the drop is logged). Writes
+    /// nothing; the dispatch calls it on its event loop.
+    fn verify_identity_expose(
         &self,
-        conn: &mut Conn,
+        conn: &Conn,
         pid: &str,
         v: &Value,
-        identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-    ) -> bool;
+        identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+    ) -> Option<DeviceCert>;
+    /// The durable side of a verified proof: store the provisional identity
+    /// record for link `pid`, read the principal the device records give
+    /// `cert`, and pin a first identity for the paired device `petname`.
+    /// BLOCKING (a durable write): the dispatch runs it off its event loop
+    /// and marks the link proven only with what it returns.
+    fn record_exposed_identity(&self, pid: &str, petname: &str, cert: &DeviceCert)
+        -> ExposeRecord;
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()>;
     fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert>;
     fn clear_provisional_identity(&self, name: &str);
@@ -581,13 +592,16 @@ pub mod test_support {
         async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value) {
             fail()
         }
-        fn handle_identity_expose(
+        fn verify_identity_expose(
             &self,
-            _: &mut Conn,
+            _: &Conn,
             _: &str,
             _: &Value,
-            _: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-        ) -> bool {
+            _: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        ) -> Option<DeviceCert> {
+            fail()
+        }
+        fn record_exposed_identity(&self, _: &str, _: &str, _: &DeviceCert) -> ExposeRecord {
             fail()
         }
         fn store_provisional_identity(&self, _: &str, _: &DeviceCert) -> anyhow::Result<()> {

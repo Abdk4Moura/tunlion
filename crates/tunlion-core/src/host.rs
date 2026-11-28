@@ -23,7 +23,7 @@ use filament_peerloop::l2::Mux;
 use filament_peerloop::recv::enrollment::EnrollmentService;
 #[cfg(feature = "fleet")]
 use filament_peerloop::recv::fleet_rv::FleetService;
-use filament_peerloop::recv::identity::IdentityService;
+use filament_peerloop::recv::identity::{ExposeRecord, IdentityService};
 use filament_peerloop::recv::ports::{
     CertRenewal, RawMode, RecvDaemon, RecvIdentity, RecvPrompt, RecvServers,
 };
@@ -608,15 +608,23 @@ impl RecvIdentity for CoreIdentity {
     async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
         self.identity.respond_to_identity_challenge(t, v).await
     }
-    fn handle_identity_expose(
+    fn verify_identity_expose(
         &self,
-        conn: &mut Conn,
+        conn: &Conn,
         pid: &str,
         v: &Value,
-        identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-    ) -> bool {
+        identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+    ) -> Option<DeviceCert> {
         self.identity
-            .handle_identity_expose(conn, pid, v, identity_nonces)
+            .verify_identity_expose(conn, pid, v, identity_nonces)
+    }
+    fn record_exposed_identity(
+        &self,
+        pid: &str,
+        petname: &str,
+        cert: &DeviceCert,
+    ) -> ExposeRecord {
+        self.identity.record_exposed_identity(pid, petname, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()> {
         self.identity.store().store_provisional_identity(name, cert)

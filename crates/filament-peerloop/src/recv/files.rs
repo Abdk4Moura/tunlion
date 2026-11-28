@@ -270,43 +270,13 @@ pub async fn flush_inflight(by_sid: &mut HashMap<(String, u32), IncomingFile>) {
     }
 }
 
-/// Flush every by_sid entry to disk (`HostServices::sync_received_file`) and
-/// release it: the streams are parked, their partials kept for a resume.
-pub async fn flush_inflight_via(
-    host: &std::sync::Arc<dyn HostServices>,
-    by_sid: &mut HashMap<(String, u32), IncomingFile>,
-) {
-    for (_, inc) in by_sid.drain() {
-        let (f, h) = (inc.file.clone(), host.clone());
-        let _ = crate::sim_rt::run_blocking(move || {
-            let _ = h.sync_received_file(&f);
-        })
-        .await;
-    }
-}
-
-/// Finalize streams whose bytes are complete but whose sender left before
-/// file-end. `received == size` is exactly the bar the file-end handler uses.
-///
-/// Returns the AUTHENTICATED names (`IncomingFile::sender`, captured when each
-/// stream was accepted) of the senders whose transfer completed here, so the
-/// caller can record them as warm. The link is gone by now, so the captured
-/// name is the only proven one left.
-#[allow(clippy::too_many_arguments)]
-pub async fn sweep_completed_streams(
-    host: &std::sync::Arc<dyn HostServices>,
-    log: &dyn LogSink,
+/// Take the streams whose bytes are complete but whose sender left before
+/// file-end: `received == size` (exactly the bar the file-end handler uses)
+/// and the link is gone. The caller finalizes them.
+pub fn take_swept_streams(
     by_sid: &mut HashMap<(String, u32), IncomingFile>,
     conn: &crate::conn::Conn,
-    dir: &Path,
-    output: &Option<String>,
-    to_stdout: bool,
-    daemon: bool,
-    report: &RecvReport,
-    completed: &mut usize,
-    delivery: &std::sync::Arc<Mutex<HashMap<String, crate::recv::ports::DeliveredFile>>>,
-) -> Result<Vec<String>> {
-    let mut senders: Vec<String> = Vec::new();
+) -> Vec<((String, u32), IncomingFile)> {
     let done_sids: Vec<(String, u32)> = by_sid
         .iter()
         .filter(|((pid, _), inc)| {
@@ -314,61 +284,34 @@ pub async fn sweep_completed_streams(
         })
         .map(|(k, _)| k.clone())
         .collect();
-    for key in done_sids {
-        if let Some(inc) = by_sid.remove(&key) {
-            if to_stdout {
-                let (f, h) = (inc.file.clone(), host.clone());
-                let _ = crate::sim_rt::run_blocking(move || {
-                    let _ = h.sync_received_file(&f);
-                })
-                .await;
-                // Every byte arrived, but arriving is not what stdout holds:
-                // count it complete only when what was WRITTEN is the file.
-                if let Some(sink) = &inc.stdout {
-                    let verdict = sink
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("the stdout writer for {} failed", inc.name))?
-                        .verdict(inc.size, inc.full.as_deref());
-                    if let Err(why) = verdict {
-                        anyhow::bail!("{}: {why}", inc.name);
-                    }
-                }
-                *completed += 1;
-                senders.extend(inc.sender.clone());
-                continue;
-            }
-            let rename_to = if *completed == 0 {
-                output.clone()
-            } else {
-                None
-            };
-            log.say(&log.paint(
-                Tone::Dim,
-                &format!(
-                    "  ({} fully received, sender left before file-end; finalizing)",
-                    inc.name
-                ),
-            ));
-            let sender = inc.sender.clone();
-            if finalize_incoming(
-                host,
-                log,
-                inc,
-                dir,
-                rename_to.as_deref(),
-                daemon,
-                "",
-                report,
-                delivery,
-            )
-            .await?
-            {
-                *completed += 1;
-                senders.extend(sender);
-            }
+    done_sids
+        .into_iter()
+        .filter_map(|k| by_sid.remove(&k).map(|inc| (k, inc)))
+        .collect()
+}
+
+/// A swept `-o -` stream: every byte arrived, but arriving is not what
+/// stdout holds. It counts as complete only when what was WRITTEN is the
+/// file. One-shot only.
+pub async fn finish_swept_stdout(
+    host: &std::sync::Arc<dyn HostServices>,
+    inc: &IncomingFile,
+) -> Result<()> {
+    let (f, h) = (inc.file.clone(), host.clone());
+    let _ = crate::sim_rt::run_blocking(move || {
+        let _ = h.sync_received_file(&f);
+    })
+    .await;
+    if let Some(sink) = &inc.stdout {
+        let verdict = sink
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the stdout writer for {} failed", inc.name))?
+            .verdict(inc.size, inc.full.as_deref());
+        if let Err(why) = verdict {
+            anyhow::bail!("{}: {why}", inc.name);
         }
     }
-    Ok(senders)
+    Ok(())
 }
 
 /// The inbox marker the daemon writes beside its pidfile.

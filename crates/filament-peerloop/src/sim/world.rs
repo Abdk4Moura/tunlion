@@ -434,34 +434,38 @@ impl RecvIdentity for SimIdentity {
         }
     }
 
-    /// As `IdentityService::handle_identity_expose`: the production check,
-    /// the durable write of the provisional identity record, then the link
-    /// marked proven. Only with `identity_proofs`.
-    fn handle_identity_expose(
+    /// As `IdentityService::verify_identity_expose`: the production check,
+    /// against this member's own device key. Only with `identity_proofs`.
+    fn verify_identity_expose(
         &self,
-        conn: &mut Conn,
+        conn: &Conn,
         pid: &str,
         v: &Value,
-        identity_nonces: &mut HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
-    ) -> bool {
-        let Some((_, m)) = self.prover() else { return false };
-        let cert = match crate::recv::identity::verify_expose(
+        identity_nonces: &HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
+    ) -> Option<filament_id::DeviceCert> {
+        let (_, m) = self.prover()?;
+        match crate::recv::identity::verify_expose(
             conn,
             pid,
             v,
             identity_nonces,
             Some(m.device_pub()),
         ) {
-            Ok(cert) => cert,
+            Ok(cert) => Some(cert),
             Err(why) => {
                 self.log.debug(&format!("identity-expose dropped for {pid}: {why}"));
-                return false;
+                None
             }
-        };
-        let rec = self.record_exposed(&cert);
-        crate::recv::identity::apply_identity_proof(conn, pid, &cert, &rec, "", self.log.as_ref());
-        identity_nonces.remove(pid);
-        true
+        }
+    }
+
+    fn record_exposed_identity(
+        &self,
+        _: &str,
+        _: &str,
+        cert: &filament_id::DeviceCert,
+    ) -> crate::recv::identity::ExposeRecord {
+        self.record_exposed(cert)
     }
 
     fn store_provisional_identity(

@@ -27,7 +27,7 @@ use filament_peerloop::recv::dispatch::{self, settle_timeout_reason};
 use filament_peerloop::recv::dispatch::{ParkKind, ParkedOpen};
 use filament_peerloop::recv::enrollment::EnrollmentService;
 use filament_peerloop::recv::fleet_rv::FleetService;
-use filament_peerloop::recv::identity::IdentityService;
+use filament_peerloop::recv::identity::{ExposeRecord, IdentityService};
 use filament_peerloop::recv::ports::{
     CertRenewal, RawMode, RecvDaemon, RecvEnv, RecvIdentity, RecvPorts, RecvPrompt, RecvServers,
     RecvStore,
@@ -267,15 +267,23 @@ impl RecvIdentity for CliRecv {
     async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
         self.identity().respond_to_identity_challenge(t, v).await
     }
-    fn handle_identity_expose(
+    fn verify_identity_expose(
         &self,
-        conn: &mut Conn,
+        conn: &Conn,
         pid: &str,
         v: &Value,
-        identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-    ) -> bool {
+        identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+    ) -> Option<identity::DeviceCert> {
         self.identity()
-            .handle_identity_expose(conn, pid, v, identity_nonces)
+            .verify_identity_expose(conn, pid, v, identity_nonces)
+    }
+    fn record_exposed_identity(
+        &self,
+        pid: &str,
+        petname: &str,
+        cert: &identity::DeviceCert,
+    ) -> ExposeRecord {
+        self.identity().record_exposed_identity(pid, petname, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &identity::DeviceCert) -> Result<()> {
         self.identity()
