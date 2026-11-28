@@ -7,5 +7,5 @@
 
 pub(crate) use filament_peerloop::send::liveness::{
     disconnect_line, ladder_exhausted_message, link_down_window, receiver_gone_message,
-    still_waiting_line, DownClock, HEARTBEAT,
+    still_waiting_line, link_identity, DownClock, LinkHeard, HEARTBEAT,
 };

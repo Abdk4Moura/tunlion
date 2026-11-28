@@ -1008,6 +1008,8 @@ pub(crate) async fn send_cmd(
     // The clock behind it: one episode across the warm link, the wait for the
     // daemon's repaired link and the send's own dials (send_liveness::DownClock).
     let mut down_clock = crate::send_liveness::DownClock::default();
+    // The receiver's silence on a link that does not track it (direct QUIC).
+    let mut link_heard = crate::send_liveness::LinkHeard::default();
     let mut remedy_said = false;
     let peer_label = known_target
         .as_ref()
@@ -1162,7 +1164,15 @@ pub(crate) async fn send_cmd(
                         || t.is_dead()
                         || heard == Some(u64::MAX)
                         || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
-                    t.keepalive_silence_ms().map(Duration::from_millis),
+                    match (t.keepalive_silence_ms(), heard) {
+                        (Some(ms), _) => Some(Duration::from_millis(ms)),
+                        // Tracks nothing itself: what this loop heard on it.
+                        (None, None) => Some(link_heard.silence(
+                            crate::send_liveness::link_identity(&t),
+                            Instant::now(),
+                        )),
+                        (None, Some(_)) => None,
+                    },
                 )
             }
             None => (established, None),
@@ -1623,6 +1633,14 @@ pub(crate) async fn send_cmd(
         let Some(ev) = ev else { continue };
 
         let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        // A frame from the receiver on the active link: it is talking.
+        if let Ev::Control(pid, _) | Ev::Chunk(pid, ..) = &ev {
+            if conn.active.as_deref() == Some(pid.as_str()) {
+                if let Some(t) = conn.transport_of(pid) {
+                    link_heard.heard(crate::send_liveness::link_identity(&t), Instant::now());
+                }
+            }
+        }
         // The ceremony authenticates one signaling peer, not its room or the
         // UID a later room member advertises. A replacement needs a fresh code.
         if use_code {
