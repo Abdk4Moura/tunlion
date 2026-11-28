@@ -435,6 +435,63 @@ fn test_cert_renewal_writes_stay_off_the_loop() {
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }
 
+/// Owner roster push: the primary mints the roster (`mint_roster`), which
+/// writes its owner state durably when the epoch or the validity changes,
+/// and pushes it to every live link; each member stores a newer roster
+/// (`verify_and_store_roster`), also a durable write. With every disk slower
+/// than the loop budget, none of it may run on the event loop: the
+/// loop-budget oracle fires on `roster-push` (owner) or `Control:roster`
+/// (member) if it does. A member must accept the roster only after the
+/// owner wrote its state, and the epoch must not move or repeat across an
+/// owner restart.
+#[test]
+fn test_roster_push_writes_stay_off_the_loop() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 45_000;
+    cfg.fleet_primary = Some("alpha".to_string());
+    cfg.restart_node = Some(("alpha".to_string(), 20_000, 23_000));
+    cfg.schedule = ["alpha", "bravo", "charlie"]
+        .iter()
+        .map(|n| ScheduledFault {
+            at_ms: 0,
+            fault: Fault::SlowDisk { node: n.to_string(), write_ms: 1_500 },
+        })
+        .collect();
+    let out = SimWorld::run(cfg.clone());
+    let again = SimWorld::run(cfg);
+    let lines: Vec<(usize, &str, u64, &str)> = out
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.message.contains("roster: "))
+        .map(|(i, e)| (i, e.node.as_str(), e.at_ms, e.message.as_str()))
+        .collect();
+    println!("ROSTER: {lines:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    let written: Vec<usize> = lines
+        .iter()
+        .filter(|(_, n, _, m)| *n == "alpha" && m.contains("owner state written"))
+        .map(|(i, ..)| *i)
+        .collect();
+    // The first mint writes epoch 1; the restarted owner reads it back and
+    // does not write (or reissue) an epoch again.
+    assert_eq!(written.len(), 1, "owner state writes: {lines:?}");
+    for member in ["bravo", "charlie"] {
+        let accepted: Vec<(usize, &str)> = lines
+            .iter()
+            .filter(|(_, n, _, m)| *n == member && m.contains("accepted epoch"))
+            .map(|(i, _, _, m)| (*i, *m))
+            .collect();
+        // Not vacuous: the roster reached the member, under the slow disk.
+        assert_eq!(accepted.len(), 1, "{member} accepted: {accepted:?}");
+        assert!(accepted[0].1.contains("accepted epoch 1 "), "{member}: {accepted:?}");
+        // Pushed only after the owner's durable write.
+        assert!(accepted[0].0 > written[0], "{member} accepted before the owner wrote its state");
+    }
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
+}
+
 /// Receive completion: the fsync of the received file, the whole-file check
 /// and the rename. With the receiver's disk slower than the loop budget,
 /// none of it may run on the event loop: the loop-budget oracle fires on
@@ -455,6 +512,7 @@ fn test_receive_completion_stays_off_the_loop() {
         from: "alpha".to_string(),
         to: "bravo".to_string(),
         bytes: 1 << 20,
+        ..Default::default()
     }];
     let out = SimWorld::run(cfg.clone());
     let again = SimWorld::run(cfg);
@@ -498,5 +556,205 @@ fn test_receive_completion_stays_off_the_loop() {
     assert!(verified <= acked, "acked at {acked} ms before bravo verified at {verified} ms");
     let stored = std::fs::metadata("/tmp/sim-send-inbox-bravo/sim-send-1.bin").map(|m| m.len());
     assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+}
+
+/// Every disk in the world slower than the loop budget, from t=0.
+fn slow_disks(nodes: &[&str], write_ms: u64) -> Vec<ScheduledFault> {
+    nodes
+        .iter()
+        .map(|n| ScheduledFault {
+            at_ms: 0,
+            fault: Fault::SlowDisk { node: n.to_string(), write_ms },
+        })
+        .collect()
+}
+
+/// Run `cfg` twice: the outcome, after checking that it replays.
+fn run_replayed(cfg: SimConfig) -> filament_peerloop::sim::SimOutcome {
+    let out = SimWorld::run(cfg.clone());
+    let again = SimWorld::run(cfg);
+    if out.trace_hash != again.trace_hash {
+        if let Some((a, b)) = out.events.iter().zip(again.events.iter()).find(|(a, b)| a != b) {
+            println!("FIRST_EV_DIFF: {a:?}\n          vs {b:?}");
+        }
+    }
+    assert_eq!(out.trace_hash, again.trace_hash, "did not replay");
+    out
+}
+
+fn lines(out: &filament_peerloop::sim::SimOutcome, node: &str, needle: &str) -> Vec<String> {
+    out.events
+        .iter()
+        .filter(|e| e.node == node && e.message.contains(needle))
+        .map(|e| format!("{}@{}: {}", e.node, e.at_ms, e.message))
+        .collect()
+}
+
+/// A verified `identity-expose` stores the provisional identity record (a
+/// tmp write, an fsync and a rename) before the link is marked proven. With
+/// every disk slower than the loop budget, that write may not run on the
+/// event loop: the loop-budget oracle fires on `Control:identity-expose` if
+/// it does. The link must still be proven, after the write.
+#[test]
+fn test_identity_expose_record_stays_off_the_loop() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.identity_proofs = true;
+    cfg.schedule = slow_disks(&["alpha", "bravo", "charlie"], 1_500);
+    let out = run_replayed(cfg);
+    let received: Vec<String> = ["alpha", "bravo", "charlie"]
+        .iter()
+        .flat_map(|n| lines(&out, n, "identity-expose received on"))
+        .collect();
+    let proven: Vec<String> = ["alpha", "bravo", "charlie"]
+        .iter()
+        .flat_map(|n| lines(&out, n, "identity proven for peer"))
+        .collect();
+    println!("EXPOSE_RECEIVED: {received:?}");
+    println!("PROVEN: {proven:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    // Not vacuous: proofs arrived and links were proven, under the slow disk.
+    assert!(!proven.is_empty(), "no link was proven: {received:?}");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+}
+
+/// A warm send that ends part way leaves the sending daemon to park the
+/// stream (`file-park`); the receiver fsyncs the partial and releases the
+/// stream so the resume is not a duplicate. With the receiver's disk slower
+/// than the loop budget, that fsync may not run on the event loop. The
+/// resume must still pick up the partial and the file must arrive whole.
+#[test]
+fn test_parked_stream_fsync_stays_off_the_loop() {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.inbox_tag = "park".to_string();
+    cfg.schedule = slow_disks(&["bravo"], 1_500);
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes: 1 << 20,
+        abandon_at: Some(1 << 19),
+        ..Default::default()
+    }];
+    let out = run_replayed(cfg);
+    let sends: Vec<String> = out
+        .net_events
+        .iter()
+        .filter(|e| e.event.starts_with("send:"))
+        .map(|e| format!("{}@{}", e.event, e.at_ms))
+        .collect();
+    let parked = lines(&out, "bravo", "for resume (the sender moved it to another link)");
+    println!("SENDS: {sends:?}");
+    println!("PARKED: {parked:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    // Not vacuous: the stream was parked, the transfer resumed from the
+    // partial and was acked.
+    assert!(!parked.is_empty(), "bravo never parked the stream: {sends:?}");
+    assert!(
+        sends.iter().any(|e| e.starts_with("send:accepted:alpha:bravo:")
+            && !e.starts_with("send:accepted:alpha:bravo:0@")),
+        "the second send did not resume from the partial: {sends:?}"
+    );
+    assert!(
+        sends.iter().any(|e| e.starts_with("send:acked:alpha:bravo")),
+        "not acked: {sends:?}"
+    );
+    let stored =
+        std::fs::metadata("/tmp/sim-send-inbox-park-bravo/sim-send-1.bin").map(|m| m.len());
+    assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+}
+
+/// A 64 MiB send from alpha to bravo at 10 s, bravo's disk slower than the
+/// loop budget, inboxes named `tag`.
+fn sender_gone_config(tag: &str, bytes: u64, skip_end: bool) -> SimConfig {
+    let mut cfg = fleet_config(3, vec![]);
+    cfg.duration_ms = 60_000;
+    cfg.inbox_tag = tag.to_string();
+    cfg.schedule = slow_disks(&["bravo"], 1_500);
+    cfg.sends = vec![SimSend {
+        at_ms: 10_000,
+        from: "alpha".to_string(),
+        to: "bravo".to_string(),
+        bytes,
+        skip_end,
+        ..Default::default()
+    }];
+    cfg
+}
+
+/// The length of bravo's partial of the send, if one is on disk.
+fn partial_len(tag: &str) -> Option<u64> {
+    std::fs::metadata(format!("/tmp/sim-send-inbox-{tag}-bravo/sim-send-1.bin.part"))
+        .map(|m| m.len())
+        .ok()
+}
+
+/// The sender's daemon dies mid-transfer: bravo hears `peer-left`, keeps the
+/// partial for a resume and fsyncs it. With bravo's disk slower than the
+/// loop budget, that fsync may not run on the event loop (the oracle fires
+/// on `PeerLeft`). The partial must still be kept.
+#[test]
+fn test_peer_left_park_stays_off_the_loop() {
+    let mut cfg = sender_gone_config("peerleft", 64 << 20, false);
+    cfg.restart_node = Some(("alpha".to_string(), 13_000, 25_000));
+    let out = run_replayed(cfg);
+    let parked = lines(&out, "bravo", "sender disconnected mid-transfer");
+    println!("PARKED: {parked:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    // Not vacuous: bravo parked the stream when the sender left.
+    assert!(!parked.is_empty(), "bravo never parked the stream on peer-left");
+    let kept = partial_len("peerleft");
+    assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+}
+
+/// The link to the sender goes silent mid-transfer (a partition): bravo's
+/// stall detector parks the stream for the resume on a repaired link and
+/// fsyncs the partial. With bravo's disk slower than the loop budget, that
+/// fsync may not run on the event loop (the oracle fires on
+/// `TransferStalled`). The partial must still be kept.
+#[test]
+fn test_stalled_stream_park_stays_off_the_loop() {
+    let mut cfg = sender_gone_config("stalled", 64 << 20, false);
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 13_000,
+        fault: Fault::Partition { a: "alpha".into(), b: "bravo".into(), proto: Proto::All },
+    });
+    let out = run_replayed(cfg);
+    let parked = lines(&out, "bravo", "sim-send-1.bin: parked at");
+    println!("PARKED: {parked:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    assert!(!parked.is_empty(), "bravo never parked the stalled stream");
+    let kept = partial_len("stalled");
+    assert!(kept.is_some_and(|n| n > 0), "the partial was not kept: {kept:?}");
+    assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
+}
+
+/// Every byte arrived but the sender's daemon died before `file-end`, and
+/// bravo never heard the `peer-left`: when the link goes, the completion
+/// sweep finalizes the stream (fsync, rename, record). With bravo's disk
+/// slower than the loop budget, that may not run on the event loop (the
+/// oracle fires on the `completion-sweep` stretch). The file must still be
+/// stored whole.
+#[test]
+fn test_completion_sweep_finalize_stays_off_the_loop() {
+    let mut cfg = sender_gone_config("sweep", 1 << 20, true);
+    cfg.schedule.push(ScheduledFault {
+        at_ms: 0,
+        fault: Fault::LosePeerLeft { node: "bravo".into(), active: true },
+    });
+    cfg.restart_node = Some(("alpha".to_string(), 13_000, 25_000));
+    let out = run_replayed(cfg);
+    let swept = lines(&out, "bravo", "sender left before file-end; finalizing");
+    println!("SWEPT: {swept:?}");
+    println!("BUDGET_VIOLATIONS: {:?}", out.budget_violations);
+    // Not vacuous: the sweep finalized the stream.
+    assert!(!swept.is_empty(), "bravo never swept the stream");
+    let stored =
+        std::fs::metadata("/tmp/sim-send-inbox-sweep-bravo/sim-send-1.bin").map(|m| m.len());
+    assert_eq!(stored.ok(), Some(1 << 20), "the file was not stored whole");
+    assert_eq!(partial_len("sweep"), None, "the partial was left behind");
     assert!(out.budget_violations.is_empty(), "{:?}", out.budget_violations);
 }

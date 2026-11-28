@@ -31,6 +31,7 @@ use crate::mesh::{
 use crate::present::{Ask, Presentation};
 use crate::recv::ceremony::{Ceremony, Inbound as PakeInbound};
 use crate::recv::fleet_bind;
+use crate::recv::identity::ExposeRecord;
 use crate::recv::ports::{CertRenewal, RecvDaemon, RecvPorts, RecvServers};
 use crate::recv::report::{RecvReport, RefusalClass};
 use crate::recv::signaling_health;
@@ -1073,6 +1074,9 @@ pub struct RecvState {
     pub recv_pending_offers: HashMap<String, DeferredControl>,
     pub recv_cers: HashMap<String, Ceremony>,
     pub recv_deadlines: HashMap<String, Instant>,
+    /// The fsyncs of parked streams' partials, running off the loop
+    /// (`RecvState::park`). The exit joins them before it reports done.
+    pub parking: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// One receive completion running off the loop (`start_completion`).
@@ -1087,6 +1091,30 @@ pub struct CompletionInFlight {
 }
 
 impl RecvState {
+    /// Park a stream that left `by_sid`: its partial is kept for a resume.
+    /// The fsync runs OFF the loop. It only protects the partial against a
+    /// crash: a resume reads the offset the writes left (the file's length
+    /// and its meta), not what reached the platter, and no answer waits on
+    /// it. The exit joins it.
+    pub fn park(&mut self, host: &Arc<dyn HostServices>, inc: IncomingFile) {
+        self.parking.retain(|h| !h.is_finished());
+        let (f, h) = (inc.file.clone(), host.clone());
+        self.parking.push(tokio::spawn(async move {
+            let _ = crate::sim_rt::run_blocking(move || {
+                let _ = h.sync_received_file(&f);
+            })
+            .await;
+        }));
+    }
+
+    /// Park every stream in `by_sid` (see [`RecvState::park`]).
+    pub fn park_all(&mut self, host: &Arc<dyn HostServices>) {
+        let streams: Vec<IncomingFile> = self.by_sid.drain().map(|(_, inc)| inc).collect();
+        for inc in streams {
+            self.park(host, inc);
+        }
+    }
+
     /// No stream is receiving and none is completing.
     pub fn streams_idle(&self) -> bool {
         self.by_sid.is_empty() && self.completing.is_empty()
@@ -1536,6 +1564,9 @@ impl RecvCleanup {
         self.note_phase("tasks");
         let had_state = self.state.is_some();
         if let Some(st) = &mut self.state {
+            for h in st.parking.drain(..) {
+                let _ = h.await;
+            }
             crate::recv::files::flush_inflight(&mut st.by_sid).await;
         }
         if had_state {
@@ -1949,6 +1980,7 @@ async fn recv_run(
         recv_pending_offers: HashMap::new(),
         recv_cers: HashMap::new(),
         recv_deadlines: HashMap::new(),
+        parking: Vec::new(),
     });
     let mut devices = host.devices_load(); // channel -> identity lookup for proofs
                                            // C30: the convergent session repairs whatever the one-shot emits below
@@ -2719,6 +2751,12 @@ async fn recv_run(
     let mut fleet_indexing: HashSet<[u8; 32]> = HashSet::new();
     // Device keys whose certificate renewal is queued or running (owner side).
     let mut cert_renewing: HashSet<[u8; 32]> = HashSet::new();
+    // Links whose verified identity-expose is being recorded (StoreLane).
+    let mut exposing: HashSet<String> = HashSet::new();
+    // The sender became unreachable (its reconnect ladder ran out) while a
+    // completion of its bytes was still running: once the last completion is
+    // answered with nothing stored, the receive fails as it would have then.
+    let mut sender_exhausted = false;
     // Offers that arrived while this link's `fleet-hello` was still in flight.
     // Verification is MUTUAL and the two directions are not synchronized: the
     // sender proves US, then offers, and its offer can beat our verification of
@@ -3526,6 +3564,75 @@ async fn recv_run(
                     }
                 }
                 StoreDone::CertAdopted => {}
+                StoreDone::IdentityExposed { pid, nonce, cert, petname, record } => {
+                    exposing.remove(&pid);
+                    // The proof answered the challenge held for this link
+                    // when it was checked. A challenge re-issued since (a
+                    // replaced transport, an expired hold) gets its own
+                    // answer; a link that went has nothing to prove.
+                    let held = nonce.is_some()
+                        && identity_nonces.get(&pid).map(|(n, _, _)| *n) == nonce;
+                    if !held || conn.link(&pid).is_none() {
+                        log.debug(&format!(
+                            "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
+                        ));
+                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else if crate::recv::identity::admitted_as_another_device(&conn, &pid, &cert) {
+                        log.say(&format!(
+                            "l2: identity-expose dropped for {pid}: the certificate names a different device than the sibling admitted on this link"
+                        ));
+                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else {
+                        crate::recv::identity::apply_identity_proof(
+                            &mut conn,
+                            &pid,
+                            &cert,
+                            &record,
+                            &petname,
+                            log.as_ref(),
+                        );
+                        identity_nonces.remove(&pid);
+                        // Release held ChannelReady: Proven settled before timeout.
+                        if let Some((held_t, _deadline)) =
+                            st.pending_proven.lock().unwrap().remove(&pid)
+                        {
+                            let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
+                        }
+                    }
+                }
+                StoreDone::Swept { pid, sid, sender, placed } => {
+                    let reoffers = st
+                        .completing
+                        .remove(&(pid.clone(), sid))
+                        .map(|c| c.reoffers)
+                        .unwrap_or_default();
+                    if placed? {
+                        st.completed += 1;
+                        if let Some(name) = sender {
+                            conn.note_warm_use(&name);
+                        }
+                    }
+                    for (p, ov) in reoffers {
+                        let _ = tx.send(ov.into_event(&p));
+                    }
+                }
+                StoreDone::RosterStored { epoch, result } => match result {
+                    Ok(true) => {
+                        log.debug(&format!("roster: accepted epoch {epoch} from owner"));
+                        // The roster is the owner's revocation channel for
+                        // siblings: sweep NOW, so a sibling the owner removed
+                        // loses its link at once rather than on the next store
+                        // change.
+                        revocation_sweep_now = true;
+                        for (hp, hv) in std::mem::take(&mut fleet_unlisted_hellos) {
+                            if conn.links.contains_key(&hp) {
+                                let _ = tx.send(hv.into_event(&hp));
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => log.debug(&format!("roster: rejected: {e}")),
+                },
                 StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome } => {
                     let reoffers = st
                         .completing
@@ -3682,6 +3789,23 @@ async fn recv_run(
                         }
                     }
                 }
+            }
+        }
+
+        // The sender's reconnect ladder ran out while a completion of its
+        // bytes was running. Now that none is, fail as the exhaustion would
+        // have if nothing was stored.
+        if sender_exhausted && st.completing.is_empty() {
+            sender_exhausted = false;
+            if st.completed == 0 {
+                bail!(crate::recv::transfer_truth::sender_gone_message(
+                    &format!(
+                        "the sender is unreachable: the connection to it failed {MAX_ATTEMPTS} times"
+                    ),
+                    &crate::recv::transfer_truth::kept_partials(&session_parts),
+                    &dir,
+                    code_claimed,
+                ));
             }
         }
 
@@ -4554,11 +4678,15 @@ async fn recv_run(
         // ROSTER (v1, owner-only): push the mesh roster over live links on a
         // membership change, a validity refresh, or a newly-established link.
         // Runs faster than the sweep so a new link gets the roster promptly.
+        // The mint (a state-file write) and the pushes run off the loop; this
+        // starts a round every 5 s and applies a finished one on any pass.
         loop_budget.enter("roster-push");
-        if daemon && last_roster_push.elapsed() >= Duration::from_secs(5) {
-            last_roster_push = Instant::now();
-            conn.roster_maintenance().await;
-            conn.fleet_grants_maintenance().await;
+        if daemon {
+            let due = last_roster_push.elapsed() >= Duration::from_secs(5);
+            if due {
+                last_roster_push = Instant::now();
+            }
+            conn.roster_maintenance(due);
         }
 
         // Daemon-managed mount health check: the host server owns the mount
@@ -4994,18 +5122,20 @@ async fn recv_run(
 
         // G-k completion sweep (top-of-loop): see sweep_completed_streams.
         loop_budget.enter("completion-sweep");
-        let mut swept_senders = crate::recv::files::sweep_completed_streams(
-            &host,
-            log.as_ref(),
-            &mut st.by_sid,
+        let mut swept_senders = sweep_completed_streams(
+            st,
+            &recv_lane,
             &conn,
-            &dir,
-            &output,
             to_stdout,
-            daemon,
-            &report,
-            &mut st.completed,
-            &ports.env.delivery,
+            CompletionCtx {
+                dir: &dir,
+                output: &output,
+                daemon,
+                host: &host,
+                log: &log,
+                report: &report,
+                delivery: &ports.env.delivery,
+            },
         )
         .await?;
 
@@ -6007,7 +6137,7 @@ async fn recv_run(
                 if now_active.unwrap_or(false) && had_partials {
                     // Stale per-link sid routing dies with the old link; the
                     // .part files live on and the sender's resume re-offers.
-                    crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                    st.park_all(&host);
                 }
             }
             Ev::Signal(v) => {
@@ -8418,18 +8548,32 @@ async fn recv_run(
                 // Needed by the dispatch-only Core profile, not just mesh.
                 Some("identity-expose") => {
                     log.debug(&format!("identity-expose received on {pid}"));
-                    if ports.identity.handle_identity_expose(
-                        &mut conn,
-                        &pid,
-                        &v,
-                        &mut identity_nonces,
-                    ) {
-                        // Release held ChannelReady — Proven settled before timeout.
-                        if let Some((held_t, _deadline)) =
-                            st.pending_proven.lock().unwrap().remove(&pid)
-                        {
-                            let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
-                        }
+                    // One proof per link is recorded at a time. A repeat (the
+                    // peer answers every re-sent challenge) is not checked
+                    // again: the one being recorded decides.
+                    if exposing.contains(&pid) {
+                        log.debug(&format!(
+                            "  identity-expose on {pid} not checked again: its proof is being recorded"
+                        ));
+                        continue;
+                    }
+                    // The check is on the loop and writes nothing. The
+                    // provisional identity record (a tmp write, an fsync and
+                    // a rename) and the first-identity pin are durable
+                    // writes: off the loop, in order (StoreLane). The link is
+                    // marked proven, and a held ChannelReady released, only
+                    // when the write is done (the store-lane stretch).
+                    if let Some(cert) =
+                        ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces)
+                    {
+                        let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
+                        let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+                        exposing.insert(pid.clone());
+                        let (identity, pid) = (ports.identity.clone(), pid.clone());
+                        store_lane.write(move || {
+                            let record = identity.record_exposed_identity(&pid, &petname, &cert);
+                            StoreDone::IdentityExposed { pid, nonce, cert, petname, record }
+                        });
                     }
                 }
                 Some("worker-ports") => {
@@ -8710,31 +8854,19 @@ async fn recv_run(
                     }
                 }
                 Some("roster") => {
+                    // A newer roster is stored (a tmp write, an fsync and a
+                    // rename) before it counts: off the loop, in order
+                    // (StoreLane). What it means for the loop is applied when
+                    // the write is done.
                     if let Some(cert) = ports.identity.local_device_cert() {
-                        match ports.identity.verify_and_store_roster(
-                            &v,
-                            &cert.user_pub,
-                            identity::now_secs(),
-                        ) {
-                            Ok(true) => {
-                                log.debug(&format!(
-                                    "roster: accepted epoch {} from owner",
-                                    v["epoch"].as_u64().unwrap_or(0)
-                                ));
-                                // The roster is the owner's revocation channel
-                                // for siblings: sweep NOW, so a sibling the owner
-                                // removed loses its link at once rather than on
-                                // the next store change.
-                                revocation_sweep_now = true;
-                                    for (hp, hv) in std::mem::take(&mut fleet_unlisted_hellos) {
-                                        if conn.links.contains_key(&hp) {
-                                            let _ = tx.send(hv.into_event(&hp));
-                                        }
-                                    }
-                            }
-                            Ok(false) => {}
-                            Err(e) => log.debug(&format!("roster: rejected: {e}")),
-                        }
+                        let (identity, v, now) =
+                            (ports.identity.clone(), v.clone(), identity::now_secs());
+                        store_lane.write(move || StoreDone::RosterStored {
+                            epoch: v["epoch"].as_u64().unwrap_or(0),
+                            result: identity
+                                .verify_and_store_roster(&v, &cert.user_pub, now)
+                                .map_err(|e| e.to_string()),
+                        });
                     }
                 }
                 _ if !conn.links.contains_key(&pid) => {}
@@ -10480,10 +10612,7 @@ async fn recv_run(
                             // as long as the disk took.
                             for k in dup_keys {
                                 if let Some(inc) = st.by_sid.remove(&k) {
-                                    let (f, h) = (inc.file.clone(), host.clone());
-                                    tokio::spawn(crate::sim_rt::run_blocking(move || {
-                                        let _ = h.sync_received_file(&f);
-                                    }));
+                                    st.park(&host, inc);
                                 }
                             }
                         }
@@ -10873,16 +11002,12 @@ async fn recv_run(
                         .collect();
                     for key in keys {
                         if let Some(inc) = st.by_sid.remove(&key) {
-                            let f = inc.file.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = f.sync_all();
-                            })
-                            .await;
                             log.debug(&format!(
                                 "{}: parked at {} for resume (the sender moved it to another link)",
                                 inc.name,
                                 crate::present::human(inc.received.load(Ordering::Relaxed))
                             ));
+                            st.park(&host, inc);
                         }
                     }
                 }
@@ -11481,16 +11606,12 @@ async fn recv_run(
                     .collect();
                 for key in stale {
                     if let Some(inc) = st.by_sid.remove(&key) {
-                        let f = inc.file.clone();
-                        let _ = crate::sim_rt::run_blocking(move || {
-                            let _ = f.sync_all();
-                        })
-                        .await;
                         log.debug(&format!(
                             "{}: parked at {} for resume",
                             inc.name,
                             crate::present::human(inc.received.load(Ordering::Relaxed))
                         ));
+                        st.park(&host, inc);
                     }
                 }
                 match conn.correct_stall(&pid).await {
@@ -11528,22 +11649,30 @@ async fn recv_run(
                 {
                     // G-k: the dropped link may have delivered every byte but
                     // lost its file-end, finalize before deciding it's fatal.
-                    let swept = crate::recv::files::sweep_completed_streams(
-                        &host,
-                        log.as_ref(),
-                        &mut st.by_sid,
+                    let swept = sweep_completed_streams(
+                        st,
+                        &recv_lane,
                         &conn,
-                        &dir,
-                        &output,
                         to_stdout,
-                        daemon,
-                        &report,
-                        &mut st.completed,
-                        &ports.env.delivery,
+                        CompletionCtx {
+                            dir: &dir,
+                            output: &output,
+                            daemon,
+                            host: &host,
+                            log: &log,
+                            report: &report,
+                            delivery: &ports.env.delivery,
+                        },
                     )
                     .await?;
                     for name in swept {
                         conn.note_warm_use(&name);
+                    }
+                    // A completion still running decides: answered with
+                    // nothing stored, the receive fails then (see
+                    // `sender_exhausted`).
+                    if st.completed == 0 && !st.completing.is_empty() {
+                        sender_exhausted = true;
                     }
                     if st.completed == 0 && st.completing.is_empty() {
                         bail!(crate::recv::transfer_truth::sender_gone_message(
@@ -11569,22 +11698,30 @@ async fn recv_run(
                     _ => false,
                 };
                 if exhausted && paired && !keep_open {
-                    let swept = crate::recv::files::sweep_completed_streams(
-                        &host,
-                        log.as_ref(),
-                        &mut st.by_sid,
+                    let swept = sweep_completed_streams(
+                        st,
+                        &recv_lane,
                         &conn,
-                        &dir,
-                        &output,
                         to_stdout,
-                        daemon,
-                        &report,
-                        &mut st.completed,
-                        &ports.env.delivery,
+                        CompletionCtx {
+                            dir: &dir,
+                            output: &output,
+                            daemon,
+                            host: &host,
+                            log: &log,
+                            report: &report,
+                            delivery: &ports.env.delivery,
+                        },
                     )
                     .await?;
                     for name in swept {
                         conn.note_warm_use(&name);
+                    }
+                    // A completion still running decides: answered with
+                    // nothing stored, the receive fails then (see
+                    // `sender_exhausted`).
+                    if st.completed == 0 && !st.completing.is_empty() {
+                        sender_exhausted = true;
                     }
                     if st.completed == 0 && st.completing.is_empty() {
                         bail!(crate::recv::transfer_truth::sender_gone_message(
@@ -11663,7 +11800,7 @@ async fn recv_run(
                             Tone::Dim,
                             &format!("  sender disconnected mid-transfer, waiting up to {secs}s"),
                         ));
-                        crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                        st.park_all(&host);
                     } else if st.completed > 0 && !keep_open {
                         log.say(&format!(
                             "done ({} file{}).",
@@ -11724,7 +11861,7 @@ async fn recv_run(
                             conn.rejoin.rejoin_window.as_secs()
                         ),
                     ));
-                    crate::recv::files::flush_inflight(&mut st.by_sid).await;
+                    st.park_all(&host);
                 }
             }
             _ => {}
@@ -11917,6 +12054,29 @@ enum StoreDone {
     /// Requesting side: a renewal ack was judged and, if accepted, written
     /// as this device's certificate record.
     CertAdopted,
+    /// A verified `identity-expose` was recorded (provisional identity
+    /// record, first-identity pin). The loop marks the link proven only now,
+    /// after the write, and only while the challenge it answered (`nonce`)
+    /// is still the one held for the link.
+    IdentityExposed {
+        pid: String,
+        nonce: Option<[u8; 32]>,
+        cert: identity::DeviceCert,
+        petname: String,
+        record: ExposeRecord,
+    },
+    /// The completion sweep finalized a stream whose sender left before
+    /// `file-end` (`finalize_incoming`): whether it was stored.
+    Swept {
+        pid: String,
+        sid: u32,
+        sender: Option<String>,
+        placed: Result<bool>,
+    },
+    /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
+    /// was accepted; the loop sweeps revocations and re-drives the fleet
+    /// hellos that waited for a roster listing them.
+    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.
@@ -12205,6 +12365,68 @@ async fn stdout_delivered(
         }
     }
     Ok(())
+}
+
+/// Finalize streams whose bytes are complete but whose sender left before
+/// `file-end` (`files::take_swept_streams`). The finalize (fsync, rename,
+/// record) runs on the receive lane, OFF the loop; each stream is held in
+/// `completing` until it is answered (`StoreDone::Swept`), so the one-shot
+/// exits wait for it. `-o -` keeps its inline path: it is one-shot only.
+///
+/// Returns the senders whose stdout transfer completed here.
+async fn sweep_completed_streams(
+    st: &mut RecvState,
+    lane: &StoreLane,
+    conn: &Conn,
+    to_stdout: bool,
+    cx: CompletionCtx<'_>,
+) -> Result<Vec<String>> {
+    let mut senders: Vec<String> = Vec::new();
+    for ((pid, sid), inc) in crate::recv::files::take_swept_streams(&mut st.by_sid, conn) {
+        if to_stdout {
+            crate::recv::files::finish_swept_stdout(cx.host, &inc).await?;
+            st.completed += 1;
+            senders.extend(inc.sender.clone());
+            continue;
+        }
+        cx.log.say(&cx.log.paint(
+            Tone::Dim,
+            &format!(
+                "  ({} fully received, sender left before file-end; finalizing)",
+                inc.name
+            ),
+        ));
+        // `-o NAME` names the first file stored, as in `start_completion`.
+        let rename_to = if st.completed == 0 && st.completing.is_empty() {
+            cx.output.clone()
+        } else {
+            None
+        };
+        st.completing.insert(
+            (pid.clone(), sid),
+            CompletionInFlight { id: inc.id.clone(), reoffers: Vec::new() },
+        );
+        let sender = inc.sender.clone();
+        let (host, log, report, delivery) =
+            (cx.host.clone(), cx.log.clone(), cx.report.clone(), cx.delivery.clone());
+        let (dir, daemon) = (cx.dir.to_path_buf(), cx.daemon);
+        lane.run(async move {
+            let placed = crate::recv::files::finalize_incoming(
+                &host,
+                log.as_ref(),
+                inc,
+                &dir,
+                rename_to.as_deref(),
+                daemon,
+                "",
+                &report,
+                &delivery,
+            )
+            .await;
+            StoreDone::Swept { pid, sid, sender, placed }
+        });
+    }
+    Ok(senders)
 }
 
 /// The invocation-wide inputs of a receive completion.
@@ -12753,6 +12975,7 @@ mod lifecycle_tests {
             recv_pending_offers: HashMap::new(),
             recv_cers: HashMap::new(),
             recv_deadlines: HashMap::new(),
+            parking: Vec::new(),
         }
     }
 

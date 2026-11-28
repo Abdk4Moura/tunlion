@@ -180,7 +180,8 @@ pub fn evaluate_oracles(outcome: &SimOutcome, config: &SimConfig) -> Vec<OracleV
                     | Fault::SetMessageChaos { .. }
                     | Fault::ClearMessageChaos
                     | Fault::SlowDisk { .. }
-                    | Fault::ClearSlowDisk { .. } => {}
+                    | Fault::ClearSlowDisk { .. }
+                    | Fault::LosePeerLeft { .. } => {}
                 }
             }
         } else {

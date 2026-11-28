@@ -71,6 +71,11 @@ impl SimFleetMember {
         self.cert.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Sign `msg` with this device's key (a possession proof).
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        self.overlay.sign(msg)
+    }
+
     pub fn renewal_due(&self) -> bool {
         self.renewal_due.load(Ordering::Relaxed)
     }
@@ -179,6 +184,28 @@ impl SimFleet {
 
     pub fn member(&self, name: &str) -> Option<Arc<SimFleetMember>> {
         self.members.get(name).cloned()
+    }
+
+    /// The owner's other devices as a roster lists them, for the member
+    /// `self_node` that mints it: every member but itself, sorted by device
+    /// key (as `roster::owner_snapshot`).
+    pub fn roster_devices(&self, self_node: &str) -> Vec<filament_id::RosterDevice> {
+        let mut out: Vec<filament_id::RosterDevice> = self
+            .members
+            .iter()
+            .filter(|(name, _)| name.as_str() != self_node)
+            .map(|(name, m)| filament_id::RosterDevice {
+                device_pub: m.device_pub(),
+                petname: name.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.device_pub.cmp(&b.device_pub));
+        out
+    }
+
+    /// Sign a roster with the owner key.
+    pub fn sign_roster(&self, roster: &filament_id::MeshRoster) -> Result<[u8; 64]> {
+        roster.sign(self.owner.keypair())
     }
 
     /// The owner's roster lists this device key.
