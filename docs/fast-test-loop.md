@@ -145,3 +145,35 @@ systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT
 Tunables go in `/root/warm-pool/pool.env` (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
 
 `scripts/warm-pool/bench.py KIND RUNS` measures push-to-verdict from outside: it commits one line through the GitHub contents API on a throwaway `bench/` branch (`[skip ci]`, so no final-boss runs start), polls the commit's `fast-lane` status and deletes the branch.
+
+### Measured (2026-11-28, pool of 3 four-core leases, `main` at 1fa7b5fe7)
+
+Push-to-verdict from outside (`bench.py`): a one-line code change committed on a fresh branch, until the commit's `fast-lane` status is final.
+
+| change | runs | median | min | max |
+|---|---:|---:|---:|---:|
+| one line in `cli/src/main.rs` | 7 | 17.7 s | 16.4 s | 18.3 s |
+| one line in `crates/filament-peerloop/src/lib.rs` | 7 | 29.5 s | 24.5 s | 31.0 s |
+| one line in `docs/fast-test-loop.md` | 7 | 4.8 s | 3.5 s | 5.7 s |
+
+- cli: 2.5 s outside the runner (commit, poll interval, status round trip), 1 s fetch + checkout + plan, 4.4 s build, 8.5 s for the CLI's 978 unit tests.
+- peerloop: the three builds run in parallel in 10 to 16 s (they share 4 cores), then the CLI unit tests (about 10 s) are the tail. Sequential builds and test runs measured 48 s; overlapping them brought it to about 26 s on the runner.
+- A new lease: 1.7 to 5.8 min to a serving device, 6.6 to 14.5 min to warm three target dirs from nothing, 15 to 16 min from request to admission. A replacement is requested 35 minutes before a deadline, so this never reaches a job. In the measured window (38 jobs) no job ran on a cold target dir; the slowest builds (36 to 110 s) were commits far from the runner's last checkout (a different base, or a branch that touched peerloop right after one that did not).
+
+### Handover options
+
+| option | cost | verdict |
+|---|---|---|
+| rebuild on the new lease before admission (used) | 6.6 to 14.5 min of lease time, zero job latency, no shared storage | robust, free |
+| Actions cache of the target dir | restore measured at 16 s for 3 GB, but the repo's Actions cache is at its 10 GB limit (11.7 GB in use), a 4 to 6 GB entry would evict the final boss's caches, it saves only when a lease ends at its deadline, and a fresh checkout's mtimes make cargo rebuild every workspace crate unless the checkout is pinned to the cached commit first | rejected |
+| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dovm is the heavy work dovm must not do | rejected |
+| R2 sccache (rbuild) | helps only third-party crates; its credentials are rbuild's, not this repo's | not used |
+
+### The remaining gap to ~12 s
+
+The floor on a 4-core lease is build plus the slowest test binary: 4.4 s + 8.5 s for a CLI change, and for peerloop three parallel builds that share four cores. What would close it:
+
+1. **An always-on box with more cores** (16+). The three builds stop contending and the CLI unit tests' 22.6 s of total test time spreads across more threads (the longest single test is 4.1 s). Expected: cli about 9 s, peerloop about 12 s, plus 2.5 s of round trips. This also removes leases, invite uses and the 15-minute warm-up.
+2. **A push hook instead of polling** (a webhook to dovm): saves the 0.75 s average poll delay.
+3. **Virtual time in the slow unit tests** (section 4.2): `transfer_history::tests::concurrent_process_append_preserves_both_outcomes` (4.1 s) and the `l2::h1_tests` sessions (2.0 s, 0.8 s) bound the CLI set; peerloop's `warm_identity_tests` (5.1 s, 3.0 s) bound its set.
+4. **Cranelift for the workspace crates** (section 1.2: 4.2 s rebuilds) once the CLI's clap stack overflow and the crypto AVX-512 abort are handled.
