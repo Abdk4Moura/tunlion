@@ -1,5 +1,6 @@
+use super::direct::DirectReadyCheck;
 use super::{
-    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DirectReadyCheck,
+    Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent,
 };
 use crate::handoff::{self, HandoffTransport};
 use crate::holepunch;
