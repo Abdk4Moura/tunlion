@@ -123,6 +123,15 @@ pub struct SimConfig {
     pub renewal_due: Vec<String>,
     /// Files sent between daemons over their held link (see `sim::sender`).
     pub sends: Vec<SimSend>,
+    /// With `fleet`: the daemons run the possession challenge on a link
+    /// whose identity is not yet known (`identity-nonce-challenge`, answered
+    /// with `identity-expose`), with the production checks. Off, the sim
+    /// identity issues no challenge, as before.
+    pub identity_proofs: bool,
+    /// With `sends`: names this world's inboxes, so two worlds that send
+    /// files can run at once (`/tmp/sim-send-inbox-<tag>-<node>`). Empty is
+    /// `/tmp/sim-send-inbox-<node>`.
+    pub inbox_tag: String,
 }
 
 /// A one-shot dial of `target` starting at `at_ms` (see `sim::oneshot`).
@@ -299,30 +308,164 @@ struct SimIdentity {
     fleet: Option<(Arc<SimFleet>, Arc<SimFleetMember>)>,
     store: Arc<SimStore>,
     log: Arc<dyn LogSink>,
+    /// `SimConfig::identity_proofs`: run the possession challenge.
+    proofs: bool,
+    /// Challenge nonces are derived from this counter, so a run replays.
+    nonce_seq: std::sync::atomic::AtomicU64,
+}
+
+impl SimIdentity {
+    /// The fleet member this node is, when it runs possession proofs.
+    fn prover(&self) -> Option<&(Arc<SimFleet>, Arc<SimFleetMember>)> {
+        self.fleet.as_ref().filter(|_| self.proofs)
+    }
+
+    /// The durable side of a verified proof, as
+    /// `IdentityService::record_exposed_identity`: one durable write of the
+    /// provisional identity record on this node's disk, then the production
+    /// principal rule over this node's records.
+    fn record_exposed(&self, cert: &filament_id::DeviceCert) -> crate::recv::identity::ExposeRecord {
+        self.store.write_provisional_identity();
+        let Some((f, _)) = self.prover() else {
+            return crate::recv::identity::ExposeRecord {
+                principal_kind: filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
+                deadline: 0,
+                recognized: false,
+                pinned: None,
+            };
+        };
+        let recorded = self.store.name_for_pub(&cert.device_pub).is_some();
+        // An index record carries no principal kind (`devices_upsert_atomic`).
+        let records: Vec<Value> = if recorded {
+            vec![serde_json::json!({ "deviceCert": cert.to_json() })]
+        } else {
+            Vec::new()
+        };
+        let (principal_kind, not_after, max_offline, last_seen) =
+            crate::recv::store::principal_from_records(&records, cert, Some(&f.owner_pub()));
+        let (deadline, _) = crate::recv::store::effective_principal_deadline(
+            cert.expires,
+            not_after,
+            last_seen,
+            max_offline,
+        );
+        // `DeviceStore::sibling_recognized`: a record, or (on a joined
+        // device, not the owner's) the owner's roster.
+        let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
+        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized, pinned: None }
+    }
 }
 
 #[async_trait]
 impl RecvIdentity for SimIdentity {
+    /// As `IdentityService::issue_proven_challenge_and_hold`: register the
+    /// hold (deduped on a live one for the same transport), then send the
+    /// challenge with a fresh nonce. Only with `identity_proofs`.
     async fn issue_proven_challenge_and_hold(
         &self,
         _: &Conn,
-        _: &str,
-        _: &Arc<dyn Transport>,
-        _: &Arc<Mutex<HashMap<String, (Arc<dyn Transport>, filament_transport::clock::Instant)>>>,
-        _: &mut HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
+        pid: &str,
+        t: &Arc<dyn Transport>,
+        pending_proven: &Arc<Mutex<HashMap<String, (Arc<dyn Transport>, filament_transport::clock::Instant)>>>,
+        identity_nonces: &mut HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
     ) {
+        let Some((_, m)) = self.prover() else { return };
+        let now = filament_transport::clock::Instant::now();
+        {
+            let mut pend = pending_proven.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((held_t, deadline)) = pend.get(pid) {
+                if now < *deadline && Arc::ptr_eq(held_t, t) {
+                    return;
+                }
+            }
+            pend.insert(
+                pid.to_string(),
+                (t.clone(), now + crate::recv::identity::PROVEN_CHALLENGE_DEADLINE),
+            );
+        }
+        let n = self.nonce_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"tunlion-sim-identity-nonce:");
+            h.update(self.node.as_bytes());
+            h.update(n.to_le_bytes());
+            h.finalize().into()
+        };
+        let own = m.device_pub();
+        identity_nonces.insert(pid.to_string(), (nonce, now, own));
+        let challenge = serde_json::json!({
+            "type": "identity-nonce-challenge",
+            "nonce": hex::encode(nonce),
+            "receiver_device_pub": hex::encode(own),
+        });
+        if t.send_control(&challenge).await.is_err() {
+            self.log.say(&format!("l2: identity challenge to {pid} could NOT be sent"));
+        }
     }
 
-    async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value) {}
+    /// As `IdentityService::respond_to_identity_challenge`: sign the
+    /// production possession message with this member's device key and
+    /// answer with `identity-expose`. Only with `identity_proofs`.
+    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
+        let Some((_, m)) = self.prover() else { return };
+        let decode32 = |k: &str| -> Option<[u8; 32]> {
+            hex::decode(v[k].as_str().unwrap_or_default()).ok()?.try_into().ok()
+        };
+        let (Some(nonce), Some(receiver)) = (decode32("nonce"), decode32("receiver_device_pub")) else {
+            self.log.debug("identity challenge ignored: malformed nonce/receiver fields");
+            return;
+        };
+        if receiver == m.device_pub() {
+            let _ = t
+                .send_control(&serde_json::json!({ "type": "identity-unavailable", "nonce": hex::encode(nonce) }))
+                .await;
+            return;
+        }
+        let cert = m.cert();
+        let msg = crate::recv::identity::possession_message(&nonce, &cert, &receiver);
+        let sig = m.sign(&msg);
+        if t
+            .send_control(&crate::recv::identity::expose_answer(&nonce, &cert, &sig))
+            .await
+            .is_ok()
+        {
+            self.log.debug("identity challenge answered (identity-expose sent)");
+        }
+    }
 
-    fn handle_identity_expose(
+    /// As `IdentityService::verify_identity_expose`: the production check,
+    /// against this member's own device key. Only with `identity_proofs`.
+    fn verify_identity_expose(
         &self,
-        _: &mut Conn,
+        conn: &Conn,
+        pid: &str,
+        v: &Value,
+        identity_nonces: &HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
+    ) -> Option<filament_id::DeviceCert> {
+        let (_, m) = self.prover()?;
+        match crate::recv::identity::verify_expose(
+            conn,
+            pid,
+            v,
+            identity_nonces,
+            Some(m.device_pub()),
+        ) {
+            Ok(cert) => Some(cert),
+            Err(why) => {
+                self.log.debug(&format!("identity-expose dropped for {pid}: {why}"));
+                None
+            }
+        }
+    }
+
+    fn record_exposed_identity(
+        &self,
         _: &str,
-        _: &Value,
-        _: &mut HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
-    ) -> bool {
-        false
+        _: &str,
+        cert: &filament_id::DeviceCert,
+    ) -> crate::recv::identity::ExposeRecord {
+        self.record_exposed(cert)
     }
 
     fn store_provisional_identity(
@@ -748,9 +891,11 @@ impl RecvDaemon for SimDaemon {
 /// A node's receive inbox. A world that sends files has its own, which it
 /// empties at start: worlds run side by side in one test process, and one
 /// that removes an inbox another is using changes what that one logs.
-fn sim_inbox(node: &str, sends: bool) -> PathBuf {
-    if sends {
+fn sim_inbox(node: &str, sends: bool, tag: &str) -> PathBuf {
+    if sends && tag.is_empty() {
         PathBuf::from(format!("/tmp/sim-send-inbox-{node}"))
+    } else if sends {
+        PathBuf::from(format!("/tmp/sim-send-inbox-{tag}-{node}"))
     } else {
         PathBuf::from(format!("/tmp/sim-inbox-{node}"))
     }
@@ -796,6 +941,10 @@ struct NodeState {
     sends: bool,
     stores: Arc<Mutex<BTreeMap<String, Arc<SimStore>>>>,
     fleet: Option<Arc<SimFleet>>,
+    /// `SimConfig::identity_proofs`.
+    identity_proofs: bool,
+    /// `SimConfig::inbox_tag`.
+    inbox_tag: String,
 }
 
 impl NodeState {
@@ -846,6 +995,8 @@ fn spawn_daemon(
             fleet,
             store: store.clone(),
             log: log.clone(),
+            proofs: state.identity_proofs,
+            nonce_seq: std::sync::atomic::AtomicU64::new(0),
         }),
         store,
         Box::new(NoServers),
@@ -859,7 +1010,7 @@ fn spawn_daemon(
         Arc::new(crate::present::NoScreen),
         env,
     );
-    let dir = sim_inbox(&spec.name, state.sends);
+    let dir = sim_inbox(&spec.name, state.sends, &state.inbox_tag);
     let cancel = Cancellation::default();
     // Every poll of the daemon future is "the loop is running" for the
     // blocking-time charge (sim_rt::LoopScoped).
@@ -1196,6 +1347,8 @@ impl SimWorld {
             let net = SimNetwork::with_options(config.seed, config.mutant.clone(), config.reach);
             let node_state = NodeState {
                 sends: !config.sends.is_empty(),
+                identity_proofs: config.identity_proofs,
+                inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
                 fleet: if config.fleet {
                     let names: Vec<String> = config.nodes.iter().map(|n| n.name.clone()).collect();
@@ -1227,7 +1380,7 @@ impl SimWorld {
             // renamed around, and the run would not replay.
             if !config.sends.is_empty() {
                 for n in &config.nodes {
-                    let _ = std::fs::remove_dir_all(sim_inbox(&n.name, true));
+                    let _ = std::fs::remove_dir_all(sim_inbox(&n.name, true, &config.inbox_tag));
                 }
             }
             let logs = Arc::new(Mutex::new(Vec::<SimTraceEntry>::new()));

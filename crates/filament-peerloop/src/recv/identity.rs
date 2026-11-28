@@ -196,7 +196,13 @@ impl IdentityService {
     }
 
     /// Handle a possession-sig identity-expose response sent by a peer after we
-    /// challenged it.
+    /// challenged it, inline: check it, write the provisional identity record
+    /// (and pin a first identity) and mark the link proven. BLOCKING: the
+    /// write is a durable one. The daemon loop does not call this; it runs the
+    /// same three steps with the write off the loop
+    /// ([`verify_identity_expose`](Self::verify_identity_expose),
+    /// [`record_exposed_identity`](Self::record_exposed_identity),
+    /// [`apply_identity_proof`]).
     pub fn handle_identity_expose(
         &self,
         conn: &mut Conn,
@@ -204,150 +210,72 @@ impl IdentityService {
         v: &Value,
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     ) -> bool {
-        let fail = |why: &'static str| self.reject_expose(pid, why);
-        let nonce_hex = v["nonce"].as_str().unwrap_or_default();
-        let Ok(nonce_bytes) = hex::decode(nonce_hex) else {
-            return fail("malformed nonce");
+        let Some(cert) = self.verify_identity_expose(conn, pid, v, identity_nonces) else {
+            return false;
         };
-        if nonce_bytes.len() != 32 {
-            return fail("nonce wrong length");
+        let petname = conn.link(pid).map(|l| l.name.clone()).unwrap_or_default();
+        let rec = self.record_exposed_identity(pid, &petname, &cert);
+        apply_identity_proof(conn, pid, &cert, &rec, &petname, self.log.as_ref());
+        identity_nonces.remove(pid);
+        true
+    }
+
+    /// Check an identity-expose against the challenge held for its link: the
+    /// certificate it proves, or None (the drop is logged). Reads the held
+    /// nonce, the link and this device's key; writes nothing.
+    pub fn verify_identity_expose(
+        &self,
+        conn: &Conn,
+        pid: &str,
+        v: &Value,
+        identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+    ) -> Option<DeviceCert> {
+        let own_dpub = self.overlay.public_key_bytes().ok();
+        match verify_expose(conn, pid, v, identity_nonces, own_dpub) {
+            Ok(cert) => Some(cert),
+            Err(why) => {
+                self.reject_expose(pid, why);
+                None
+            }
         }
-        let mut nonce_arr = [0u8; 32];
-        nonce_arr.copy_from_slice(&nonce_bytes);
-        let Some((held_nonce, _ts, _held_recv_dpub)) = identity_nonces.get(pid) else {
-            return fail("no challenge is held for this link (proof arrived on a different link?)");
-        };
-        if held_nonce != &nonce_arr {
-            return fail("nonce does not match the one held for this link");
-        }
-        let Some(cert_json) = v.get("cert") else {
-            return fail("no certificate in the frame");
-        };
-        let Some(cert) = DeviceCert::from_json(cert_json) else {
-            return fail("unparseable certificate");
-        };
-        if cert.verify(now_secs()).is_err() {
-            return fail("certificate expired or malformed");
-        }
-        let Some(sig_hex) = v.get("possession_sig").and_then(|x| x.as_str()) else {
-            return fail("no possession signature");
-        };
-        let Ok(sig_bytes) = hex::decode(sig_hex) else {
-            return fail("possession signature is not hex");
-        };
-        if sig_bytes.len() != 64 {
-            return fail("possession signature wrong length");
-        }
-        let mut sig_arr = [0u8; 64];
-        sig_arr.copy_from_slice(&sig_bytes);
-        let scope = IntroScope::User.to_byte();
-        let caps_d = filament_id::caps_digest("transfer");
-        let chash = filament_id::cert_hash(&cert);
-        let Ok(own_dpub) = self.overlay.public_key_bytes() else {
-            return fail("this device has no overlay key");
-        };
-        let sender_dpub = cert.device_pub;
-        let receiver_dpub = own_dpub;
-        let msg = filament_id::possession_msg(
-            0x02,
-            &nonce_arr,
-            scope,
-            &caps_d,
-            &chash,
-            &sender_dpub,
-            &receiver_dpub,
-        );
-        if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_err() {
-            return fail("possession signature does not verify");
-        }
-        if cert.device_pub == own_dpub {
-            return fail("reflection: the certificate is this device's own");
-        }
-        // A fleet-admitted sibling link may only be proven by the key it was
-        // admitted on. Checked before anything is stored or changed.
-        if conn.link(pid).is_some_and(|l| {
-            let f = ProofFacts {
-                current: &l.principal_kind,
-                admitted_device: l.identity_device_pub.as_ref(),
-                proven_device: &cert.device_pub,
-                recognized: true,
-                cert_expires: cert.expires,
-            };
-            principal_after_proof(&f, PrincipalKind::OwnerDevice, 0, 0).is_none()
-        }) {
-            return fail("the certificate names a different device than the sibling admitted on this link");
-        }
+    }
+
+    /// The durable side of a verified proof: store the provisional identity
+    /// record (a tmp write, an fsync and a rename), read the principal the
+    /// device records give the certificate, and pin a first identity for the
+    /// paired device named `petname` when it has none. BLOCKING.
+    pub fn record_exposed_identity(
+        &self,
+        pid: &str,
+        petname: &str,
+        cert: &DeviceCert,
+    ) -> ExposeRecord {
         let _ = self
             .store
-            .store_provisional_identity(&format!("peer-{pid}"), &cert);
+            .store_provisional_identity(&format!("peer-{pid}"), cert);
         let own_user_pub = self.store.owner_pub_from_keystore();
         let (principal_kind, not_after, max_offline, last_seen) = self
             .store
-            .persisted_principal_for_cert(&cert, own_user_pub.as_ref());
+            .persisted_principal_for_cert(cert, own_user_pub.as_ref());
         // Is the proven key a recognized sibling (recorded, or on a joined
-        // device listed by the owner's roster)? Read before the link is
-        // borrowed mutably.
+        // device listed by the owner's roster)?
         let recognized = self.store.sibling_recognized(&cert.device_pub);
-        if let Some(l) = conn.link_mut(pid) {
-            let (deadline, _clock) =
-                effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
-            // Decided against the link's state BEFORE it is overwritten: a
-            // sibling stays a sibling, with its certificate's own expiry rather
-            // than a persisted deadline (see `principal_after_proof`).
-            let f = ProofFacts {
-                current: &l.principal_kind,
-                admitted_device: l.identity_device_pub.as_ref(),
-                proven_device: &cert.device_pub,
-                recognized,
-                cert_expires: cert.expires,
-            };
-            let (next, expires) = principal_after_proof(&f, principal_kind, deadline, now_secs())
-                .unwrap_or((PrincipalKind::Delegated { caps: Vec::new() }, 0));
-            l.identity_device_pub = Some(cert.device_pub);
-            l.identity_user_pub = Some(cert.user_pub);
-            l.identity_binding = BindingStrength::Proven;
-            l.identity_state = IdentityState::Resolved;
-            l.identity_cert_expires = Some(expires);
-            l.principal_kind = next;
+        let (deadline, _clock) =
+            effective_principal_deadline(cert.expires, not_after, last_seen, max_offline);
+        let pinned = (!petname.is_empty()
+            && self.store.device_cert_valid_for(petname).is_none()
+            && self.store.devices_load().iter().any(|(n, _)| n == petname))
+        .then(|| {
+            self.store
+                .update_peer_identity(petname, cert, VOUCH_CERT_SCOPE)
+                .map_err(|e| e.to_string())
+        });
+        ExposeRecord {
+            principal_kind,
+            deadline,
+            recognized,
+            pinned,
         }
-        let principal = conn
-            .link(pid)
-            .map(|l| format!("{:?}", l.principal_kind))
-            .unwrap_or_default();
-        self.log.debug(&format!(
-            "{} identity proven for peer {} principal={}",
-            self.log.paint(Tone::Ok, self.log.glyph_ok()),
-            pid,
-            principal
-        ));
-        let petname = conn.link(pid).map(|l| l.name.clone()).unwrap_or_default();
-        if !petname.is_empty()
-            && self.store.device_cert_valid_for(&petname).is_none()
-            && self.store.devices_load().iter().any(|(n, _)| n == &petname)
-        {
-            match self
-                .store
-                .update_peer_identity(&petname, &cert, VOUCH_CERT_SCOPE)
-            {
-                Ok(()) => self.log.say(&format!(
-                    "  {} first identity for '{}' pinned; `tunlion demote {} --to cut` can now reach it",
-                    self.log.paint(Tone::Ok, self.log.glyph_ok()),
-                    petname,
-                    petname
-                )),
-                Err(e) => self.log.caution(
-                    &format!("'{petname}' is paired but not certified"),
-                    Some(&format!(
-                        "its certificate was not stored ({e}), so revoke has nothing to key on."
-                    )),
-                    &[format!(
-                        "remove it instead: tunlion devices forget {petname} -y"
-                    )],
-                ),
-            }
-        }
-        identity_nonces.remove(pid);
-        true
     }
 
     async fn say_identity_unavailable(t: &Arc<dyn Transport>, nonce_hex: &str) {
@@ -410,28 +338,9 @@ impl IdentityService {
                 return;
             }
         }
-        let scope = IntroScope::User.to_byte();
-        let caps_d = filament_id::caps_digest("transfer");
-        let chash = filament_id::cert_hash(&local_cert);
-        let sender_dpub = local_cert.device_pub;
-        let msg = filament_id::possession_msg(
-            0x02,
-            &nonce_arr,
-            scope,
-            &caps_d,
-            &chash,
-            &sender_dpub,
-            &recv_dpub_arr,
-        );
+        let msg = possession_message(&nonce_arr, &local_cert, &recv_dpub_arr);
         if let Ok(sig) = self.overlay.sign(&msg) {
-            let payload = json!({
-                "type": "identity-expose",
-                "v": 2,
-                "binding_type": 0x02,
-                "nonce": hex::encode(nonce_arr),
-                "cert": local_cert.to_json(),
-                "possession_sig": hex::encode(sig)
-            });
+            let payload = expose_answer(&nonce_arr, &local_cert, &sig);
             match t.send_control(&payload).await {
                 Ok(()) => self
                     .log
@@ -667,6 +576,202 @@ pub fn local_device_cert(
         }
     }
     None
+}
+
+/// What the durable side of a verified identity-expose found and wrote
+/// ([`IdentityService::record_exposed_identity`]): the facts the link is
+/// marked proven with.
+#[derive(Debug, Clone)]
+pub struct ExposeRecord {
+    /// The principal the device records give the certificate.
+    pub principal_kind: PrincipalKind,
+    /// Its composed deadline (`effective_principal_deadline`).
+    pub deadline: u64,
+    /// The proven key is a recognized sibling (recorded, or on a joined
+    /// device listed by the owner's roster).
+    pub recognized: bool,
+    /// The first identity for the paired device the link names: pinned, or
+    /// why not. None when there was nothing to pin.
+    pub pinned: Option<std::result::Result<(), String>>,
+}
+
+/// Check an identity-expose against the challenge held for link `pid`: the
+/// certificate it proves, or why it is dropped. `own_dpub` is this device's
+/// key (None when it has none). Pure: reads the held nonce and the link,
+/// writes nothing.
+pub fn verify_expose(
+    conn: &Conn,
+    pid: &str,
+    v: &Value,
+    identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+    own_dpub: Option<[u8; 32]>,
+) -> std::result::Result<DeviceCert, &'static str> {
+    let nonce_hex = v["nonce"].as_str().unwrap_or_default();
+    let Ok(nonce_bytes) = hex::decode(nonce_hex) else {
+        return Err("malformed nonce");
+    };
+    if nonce_bytes.len() != 32 {
+        return Err("nonce wrong length");
+    }
+    let mut nonce_arr = [0u8; 32];
+    nonce_arr.copy_from_slice(&nonce_bytes);
+    let Some((held_nonce, _ts, _held_recv_dpub)) = identity_nonces.get(pid) else {
+        return Err("no challenge is held for this link (proof arrived on a different link?)");
+    };
+    if held_nonce != &nonce_arr {
+        return Err("nonce does not match the one held for this link");
+    }
+    let Some(cert_json) = v.get("cert") else {
+        return Err("no certificate in the frame");
+    };
+    let Some(cert) = DeviceCert::from_json(cert_json) else {
+        return Err("unparseable certificate");
+    };
+    if cert.verify(now_secs()).is_err() {
+        return Err("certificate expired or malformed");
+    }
+    let Some(sig_hex) = v.get("possession_sig").and_then(|x| x.as_str()) else {
+        return Err("no possession signature");
+    };
+    let Ok(sig_bytes) = hex::decode(sig_hex) else {
+        return Err("possession signature is not hex");
+    };
+    if sig_bytes.len() != 64 {
+        return Err("possession signature wrong length");
+    }
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&sig_bytes);
+    let Some(own_dpub) = own_dpub else {
+        return Err("this device has no overlay key");
+    };
+    let msg = possession_message(&nonce_arr, &cert, &own_dpub);
+    if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_err() {
+        return Err("possession signature does not verify");
+    }
+    if cert.device_pub == own_dpub {
+        return Err("reflection: the certificate is this device's own");
+    }
+    // A fleet-admitted sibling link may only be proven by the key it was
+    // admitted on. Checked before anything is stored or changed.
+    if admitted_as_another_device(conn, pid, &cert) {
+        return Err("the certificate names a different device than the sibling admitted on this link");
+    }
+    Ok(cert)
+}
+
+/// Link `pid` was admitted as a sibling on a different device key than the
+/// one `cert` names: one link cannot be two devices.
+pub fn admitted_as_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> bool {
+    conn.link(pid).is_some_and(|l| {
+        let f = ProofFacts {
+            current: &l.principal_kind,
+            admitted_device: l.identity_device_pub.as_ref(),
+            proven_device: &cert.device_pub,
+            recognized: true,
+            cert_expires: cert.expires,
+        };
+        principal_after_proof(&f, PrincipalKind::OwnerDevice, 0, 0).is_none()
+    })
+}
+
+/// The possession message a `0x02` (nonce) proof signs: the challenge nonce,
+/// the transfer scope and caps, the certificate's hash and both device keys.
+pub fn possession_message(
+    nonce: &[u8; 32],
+    cert: &DeviceCert,
+    receiver_dpub: &[u8; 32],
+) -> Vec<u8> {
+    let scope = IntroScope::User.to_byte();
+    let caps_d = filament_id::caps_digest("transfer");
+    let chash = filament_id::cert_hash(cert);
+    filament_id::possession_msg(
+        0x02,
+        nonce,
+        scope,
+        &caps_d,
+        &chash,
+        &cert.device_pub,
+        receiver_dpub,
+    )
+}
+
+/// The `identity-expose` answer to a challenge with `nonce`: our certificate
+/// and the possession signature over [`possession_message`].
+pub fn expose_answer(nonce: &[u8; 32], cert: &DeviceCert, sig: &[u8; 64]) -> Value {
+    json!({
+        "type": "identity-expose",
+        "v": 2,
+        "binding_type": 0x02,
+        "nonce": hex::encode(nonce),
+        "cert": cert.to_json(),
+        "possession_sig": hex::encode(sig)
+    })
+}
+
+/// Mark link `pid` proven by `cert`, with the principal `rec` found, and say
+/// so (and what the pin of a first identity for `petname` came to). Decided
+/// against the link's state as it is now, before it is overwritten. No store
+/// access.
+pub fn apply_identity_proof(
+    conn: &mut Conn,
+    pid: &str,
+    cert: &DeviceCert,
+    rec: &ExposeRecord,
+    petname: &str,
+    log: &dyn LogSink,
+) {
+    if let Some(l) = conn.link_mut(pid) {
+        // A sibling stays a sibling, with its certificate's own expiry rather
+        // than a persisted deadline (see `principal_after_proof`).
+        let f = ProofFacts {
+            current: &l.principal_kind,
+            admitted_device: l.identity_device_pub.as_ref(),
+            proven_device: &cert.device_pub,
+            recognized: rec.recognized,
+            cert_expires: cert.expires,
+        };
+        let (next, expires) =
+            principal_after_proof(&f, rec.principal_kind.clone(), rec.deadline, now_secs())
+                .unwrap_or((PrincipalKind::Delegated { caps: Vec::new() }, 0));
+        l.identity_device_pub = Some(cert.device_pub);
+        l.identity_user_pub = Some(cert.user_pub);
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_state = IdentityState::Resolved;
+        l.identity_cert_expires = Some(expires);
+        l.principal_kind = next;
+    }
+    let principal = conn
+        .link(pid)
+        .map(|l| format!("{:?}", l.principal_kind))
+        .unwrap_or_default();
+    log.debug(&format!(
+        "{} identity proven for peer {} principal={}",
+        log.paint(Tone::Ok, log.glyph_ok()),
+        pid,
+        principal
+    ));
+    say_pin_outcome(rec, petname, log);
+}
+
+/// Say what the pin of a first identity for `petname` came to, if one was
+/// attempted.
+pub fn say_pin_outcome(rec: &ExposeRecord, petname: &str, log: &dyn LogSink) {
+    match &rec.pinned {
+        None => {}
+        Some(Ok(())) => log.say(&format!(
+            "  {} first identity for '{}' pinned; `tunlion demote {} --to cut` can now reach it",
+            log.paint(Tone::Ok, log.glyph_ok()),
+            petname,
+            petname
+        )),
+        Some(Err(e)) => log.caution(
+            &format!("'{petname}' is paired but not certified"),
+            Some(&format!(
+                "its certificate was not stored ({e}), so revoke has nothing to key on."
+            )),
+            &[format!("remove it instead: tunlion devices forget {petname} -y")],
+        ),
+    }
 }
 
 /// The intro scope a vouch stores. A vouch introduces a DEVICE, not a user.

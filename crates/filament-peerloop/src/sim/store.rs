@@ -107,6 +107,13 @@ impl SimStore {
         self.disk.durable_write("write_local_device_cert_record");
     }
 
+    /// The provisional identity record a verified `identity-expose` leaves
+    /// (`store_provisional_identity` in production: a tmp write, an fsync and
+    /// a rename of the sidecar).
+    pub fn write_provisional_identity(&self) {
+        self.disk.durable_write("store_provisional_identity");
+    }
+
     fn put(&self, name: &str, device_pub: Option<[u8; 32]>) {
         let mut g = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let slot = g.entry(name.to_string()).or_insert(None);

@@ -40,7 +40,7 @@
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use tokio::sync::mpsc;
 
 /// Client -> daemon: one control frame (JSON) for the peer.
@@ -76,8 +76,7 @@ const SID_LIMIT: u32 = 0x7000_0000;
 /// using. Wraps far below the limit; a wrap can only meet a range of a session
 /// that ended long ago.
 pub fn alloc_sids(n: u32) -> u32 {
-    static NEXT: Mutex<u32> = Mutex::new(SID_FIRST);
-    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = next_sid().lock().unwrap_or_else(|e| e.into_inner());
     let n = n.max(1);
     if next.saturating_add(n) >= SID_LIMIT {
         *next = SID_FIRST;
@@ -87,6 +86,25 @@ pub fn alloc_sids(n: u32) -> u32 {
     base
 }
 
+// Under `sim` a world is one thread (its current-thread runtime) and test
+// worlds run side by side in one process: the sid allocator and the session
+// table are per world, so one world's warm sends neither shift another's
+// sids nor see its sessions (two worlds can hold the same pid and transfer
+// id). Each world thread leaks one small table.
+#[cfg(not(feature = "sim"))]
+fn next_sid() -> &'static Mutex<u32> {
+    static NEXT: Mutex<u32> = Mutex::new(SID_FIRST);
+    &NEXT
+}
+
+#[cfg(feature = "sim")]
+fn next_sid() -> &'static Mutex<u32> {
+    thread_local! {
+        static NEXT: &'static Mutex<u32> = Box::leak(Box::new(Mutex::new(SID_FIRST)));
+    }
+    NEXT.with(|n| *n)
+}
+
 struct Session {
     pid: String,
     ids: HashSet<String>,
@@ -94,9 +112,19 @@ struct Session {
     tx: mpsc::UnboundedSender<Value>,
 }
 
+#[cfg(not(feature = "sim"))]
 fn sessions() -> &'static Mutex<HashMap<u64, Session>> {
-    static S: OnceLock<Mutex<HashMap<u64, Session>>> = OnceLock::new();
+    static S: std::sync::OnceLock<Mutex<HashMap<u64, Session>>> = std::sync::OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "sim")]
+fn sessions() -> &'static Mutex<HashMap<u64, Session>> {
+    thread_local! {
+        static S: &'static Mutex<HashMap<u64, Session>> =
+            Box::leak(Box::new(Mutex::new(HashMap::new())));
+    }
+    S.with(|s| *s)
 }
 
 /// One registered session. Dropping it removes the route, so a session that
