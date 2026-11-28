@@ -23,7 +23,7 @@ pub(crate) async fn answering_links_now() -> Option<Value> {
     answering_links(ctl::try_list_warm().await).await
 }
 
-async fn answering_links(warm: Option<Value>) -> Option<Value> {
+pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
     let mut warm = warm?;
     let names: Vec<String> = crate::warm_device_names(Some(&warm)).into_iter().collect();
     let live: std::collections::HashSet<String> = futures_util::future::join_all(
