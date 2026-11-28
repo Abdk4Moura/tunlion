@@ -67,7 +67,7 @@ fn save_owner_state(store: &DeviceStore, st: &OwnerState) -> Result<()> {
     Ok(())
 }
 
-fn snapshot_hash(devices: &[RosterDevice]) -> String {
+pub fn snapshot_hash(devices: &[RosterDevice]) -> String {
     let mut h = Sha256::new();
     for d in devices {
         h.update(d.device_pub);
@@ -116,6 +116,33 @@ pub fn owner_snapshot(
     out
 }
 
+/// The `(epoch, valid_until)` the next roster carries, from the last minted
+/// state `(epoch, hash, valid_until)` and the current snapshot hash. The epoch
+/// moves on a membership change (or on the first mint) and never goes back;
+/// the validity is refreshed once less than half of `ttl_secs` is left. When
+/// either changes, the state must be written durably before the roster is
+/// handed to anyone, so a crash never reissues an epoch.
+pub fn next_roster_mark(
+    epoch: u64,
+    hash: &str,
+    valid_until: u64,
+    current_hash: &str,
+    now: u64,
+    ttl_secs: u64,
+) -> (u64, u64) {
+    let next_epoch = if epoch == 0 || hash != current_hash {
+        epoch.saturating_add(1)
+    } else {
+        epoch
+    };
+    let next_until = if valid_until > now.saturating_add(ttl_secs / 2) && hash == current_hash {
+        valid_until
+    } else {
+        now.saturating_add(ttl_secs)
+    };
+    (next_epoch, next_until)
+}
+
 /// Mint + sign the current roster. Returns the signed blob and whether its
 /// content changed vs the last mint (epoch bumped, or `valid_until` refreshed).
 pub fn mint_roster(
@@ -129,19 +156,8 @@ pub fn mint_roster(
     let devices = owner_snapshot(store, &owner_pub, self_pub, now);
     let hash = snapshot_hash(&devices);
     let state = load_owner_state(store);
-
-    let epoch = if state.epoch == 0 || state.hash != hash {
-        state.epoch.saturating_add(1)
-    } else {
-        state.epoch
-    };
-    let refresh_horizon = ttl_secs / 2;
-    let valid_until =
-        if state.valid_until > now.saturating_add(refresh_horizon) && state.hash == hash {
-            state.valid_until
-        } else {
-            now.saturating_add(ttl_secs)
-        };
+    let (epoch, valid_until) =
+        next_roster_mark(state.epoch, &state.hash, state.valid_until, &hash, now, ttl_secs);
 
     let roster = MeshRoster {
         owner_pub,

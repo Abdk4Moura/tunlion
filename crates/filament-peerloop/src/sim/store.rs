@@ -74,6 +74,12 @@ impl SimDisk {
 pub struct SimStore {
     disk: Arc<SimDisk>,
     records: Mutex<BTreeMap<String, Option<[u8; 32]>>>,
+    /// The owner's last minted roster `(epoch, hash, valid_until)`
+    /// (`roster-state.json` in production).
+    owner_roster: Mutex<(u64, String, u64)>,
+    /// The last roster this device accepted, `(epoch, valid_until)`
+    /// (`roster.json` in production).
+    roster: Mutex<Option<(u64, u64)>>,
 }
 
 impl SimStore {
@@ -81,7 +87,33 @@ impl SimStore {
         Self {
             disk,
             records: Mutex::new(BTreeMap::new()),
+            owner_roster: Mutex::new((0, String::new(), 0)),
+            roster: Mutex::new(None),
         }
+    }
+
+    /// The owner's last minted roster mark.
+    pub fn owner_roster_state(&self) -> (u64, String, u64) {
+        self.owner_roster.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record a newly minted roster mark: one durable write, as
+    /// `roster::save_owner_state` is in production.
+    pub fn save_owner_roster_state(&self, epoch: u64, hash: String, valid_until: u64) {
+        self.disk.durable_write("save_owner_roster_state");
+        *self.owner_roster.lock().unwrap_or_else(|e| e.into_inner()) = (epoch, hash, valid_until);
+    }
+
+    /// The last accepted roster's `(epoch, valid_until)`.
+    pub fn stored_roster(&self) -> Option<(u64, u64)> {
+        *self.roster.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep an accepted roster: one durable write, as
+    /// `roster::verify_and_store_roster` is in production.
+    pub fn store_roster(&self, epoch: u64, valid_until: u64) {
+        self.disk.durable_write("verify_and_store_roster");
+        *self.roster.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, valid_until));
     }
 
     /// The record name holding `device_pub`, as the real store resolves a
