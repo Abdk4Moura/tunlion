@@ -1,0 +1,758 @@
+//! EVERY AWAIT IN A TEST THAT TOUCHES A REAL SOCKET OR ENDPOINT IS BOUNDED.
+//!
+//! A bound on the part you thought of is still an unbounded await somewhere
+//! else. The first version of the T2 pair bounded its handshake and then hung
+//! in the test BODY, and the job's whole 25-minute budget went twice: the
+//! only thing that named the cause was the cleanup line
+//! (`Terminate orphan process: ... (filament_transport-...)`) while the test
+//! binary printed 20 tests `ok` and named neither of the new ones.
+//!
+//! A test that HANGS is worse than a test that fails: it names nothing and
+//! reports as infrastructure, so nobody looks at the test. Hence the general
+//! rule rather than "the setup is bounded": every await here sits inside a
+//! `tokio::time::timeout` whose panic sentence says what did not complete.
+use super::*;
+use super::candidates::pubip_fresh;
+
+#[test]
+fn answerer_role_is_opposite_for_both_quic_ends() {
+    let a = answerer_for("uid-a", "uid-b", "sid-a", "sid-b").unwrap();
+    let b = answerer_for("uid-b", "uid-a", "sid-b", "sid-a").unwrap();
+    assert_ne!(a, b, "QUIC ends must allocate opposite sid halves");
+}
+
+#[test]
+fn answerer_role_rejects_non_ascii_session_id() {
+    assert!(answerer_for("uid-a", "uid-b", "sid-😀", "sid-b").is_err());
+}
+
+#[test]
+fn hkdf_is_deterministic_and_independent() {
+    let a = transport_key("secret-one");
+    let b = transport_key("secret-one");
+    let c = transport_key("secret-two");
+    assert_eq!(a, b, "same secret -> same key");
+    assert_ne!(a, c, "different secret -> different key");
+    // Not equal to the raw secret bytes (independence sanity).
+    assert_ne!(&a[..], b"secret-one\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+}
+
+#[test]
+fn pubip_cache_freshness() {
+    use std::time::Duration;
+    let ttl = Duration::from_secs(300);
+    let server = "https://api.tunlion.autumated.com";
+    // Same server, well within TTL -> reusable.
+    assert!(pubip_fresh(server, Duration::from_secs(10), server, ttl));
+    // Same server, exactly at the boundary -> expired (strict <).
+    assert!(!pubip_fresh(server, ttl, server, ttl));
+    // Same server, past TTL -> expired.
+    assert!(!pubip_fresh(server, Duration::from_secs(600), server, ttl));
+    // Different server, even when fresh -> never reused (avoids serving one
+    // deployment's reflexive IP to another).
+    assert!(!pubip_fresh("https://other.example.com", Duration::from_secs(1), server, ttl));
+}
+
+#[test]
+fn ct_eq_basic() {
+    assert!(ct_eq(b"abc", b"abc"));
+    assert!(!ct_eq(b"abc", b"abd"));
+    assert!(!ct_eq(b"abc", b"ab"));
+}
+
+/// Build one authenticated in-process connection pair over loopback and hand
+/// back both ends' stream halves, so a test can drive the reader without a
+/// daemon.
+async fn connected_pair() -> (
+    (quinn::Connection, SendStream, RecvStream),
+    (quinn::Connection, SendStream, RecvStream),
+) {
+    // BOTH ENDS MUST BE DRIVEN CONCURRENTLY, and the whole thing is BOUNDED.
+    //
+    // The first version awaited the accept before the dial, so the dialer's
+    // handshake was a future nobody polled and the accept never arrived; and
+    // the two `authenticate` calls were sequential, which deadlocks the same
+    // way if the exchange is mutual. A test that HANGS is worse than one that
+    // fails: it prints no test name and consumes the job's whole timeout, so
+    // CI reports "timed out" rather than "this test". That is exactly how
+    // this was found -- the linux job died at 25m with `filament_transport-...`
+    // as its orphaned process and neither T2 test named anywhere in the log.
+    let exchange = async {
+        let (dial_ep, _) = bind_endpoint().expect("dialer endpoint");
+        let (acc_ep, acc_port) = bind_endpoint().expect("acceptor endpoint");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], acc_port));
+        let dialing = dial_ep.connect(addr, "filament-direct").expect("connect");
+        let tkey = transport_key("t2-secret");
+        let (conn, incoming) = tokio::join!(
+            async { dialing.await.expect("dial handshake") },
+            async { acc_ep.accept().await.expect("accept").await.expect("handshake") },
+        );
+        let (dial_auth, acc_auth) = tokio::join!(
+            authenticate(&conn, &tkey, true),
+            authenticate(&incoming, &tkey, false),
+        );
+        let (send_d, recv_d) = dial_auth.expect("dialer auth");
+        let (send_a, recv_a) = acc_auth.expect("acceptor auth");
+        ((conn, send_d, recv_d), (incoming, send_a, recv_a))
+    };
+    // A STALL MUST FAIL LOUDLY: a bounded wait turns a deadlock into a named
+    // assertion failure instead of a job-wide timeout.
+    tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+        .await
+        .expect("connected_pair: the QUIC handshake/authenticate exchange did not                      complete within 20s (it must FAIL here, never hang the job)")
+}
+
+/// Poll a predicate for a bounded time, so a test states HOW LONG it is
+/// willing to wait instead of assuming the reader has already run.
+async fn within(mut f: impl FnMut() -> bool, ms: u64) -> bool {
+    let deadline = crate::clock::Instant::now() + std::time::Duration::from_millis(ms);
+    while crate::clock::Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    f()
+}
+
+/// A peer that stays connected but stops reading must not freeze every
+/// other write on the link. Before the bound, the data writer parked on flow
+/// control holding the send lock, and a control send (what the daemon's event
+/// loop does) waited on that lock forever: the production daemon hang.
+#[tokio::test]
+async fn a_peer_that_stops_reading_cannot_wedge_control_sends() {
+    TEST_STALL_MS.with(|c| c.set(1500));
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
+        // The peer side never reads `_recv_a`: alive, connected, not draining.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let writer = ours.clone();
+        let flood = tokio::spawn(async move {
+            let chunk = vec![7u8; 60 * 1024];
+            for i in 0..2000u64 {
+                if writer.send_frame(0x8000_0001, i, &chunk).await.is_err() {
+                    return true;
+                }
+            }
+            false
+        });
+        // Let the flood fill the peer's receive window and park.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let t0 = crate::clock::Instant::now();
+        let r = ours.send_control(&serde_json::json!({"type": "liveness-pong"})).await;
+        assert!(r.is_err(), "a control send behind a wedged peer must fail, not succeed silently");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "the control send must give up within its bound, took {:?}",
+            t0.elapsed()
+        );
+        assert!(ours.is_dead(), "a link whose peer stopped reading must be marked dead");
+        let flood_failed = tokio::time::timeout(std::time::Duration::from_secs(10), flood)
+            .await
+            .expect("the parked data writer must be woken when the link is closed")
+            .expect("flood task");
+        assert!(flood_failed, "the parked data writer must get an error once the link is closed");
+    })
+    .await
+    .expect("a control send behind a peer that stopped reading HUNG (the daemon-wedge bug)");
+    TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// The data path's own bound. `send_frame`'s production path wrote under
+/// the shared send lock with no timeout, so a peer that stops reading
+/// parked it forever (and every write queued behind the lock with it). It
+/// must now give up within the stall budget, mark the link dead and close
+/// it, exactly like `write_framed`.
+#[tokio::test]
+async fn a_peer_that_stops_reading_cannot_park_send_frame() {
+    TEST_STALL_MS.with(|c| c.set(1000));
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
+        // The peer side never reads `_recv_a`: alive, connected, not draining.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let chunk = vec![7u8; 60 * 1024];
+        let mut stalled = None;
+        for i in 0..2000u64 {
+            let t0 = crate::clock::Instant::now();
+            if ours.send_frame(0x8000_0001, i, &chunk).await.is_err() {
+                stalled = Some(t0.elapsed());
+                break;
+            }
+        }
+        let took = stalled.expect("send_frame to a peer that stopped reading must eventually fail");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the parked send_frame must give up within its 1 s bound, took {took:?}"
+        );
+        assert!(ours.is_dead(), "a link whose data write stalled must be marked dead");
+        assert!(
+            ours.send_frame(0x8000_0001, 0, &chunk).await.is_err(),
+            "a later send_frame on the stalled link must fail at once, not park"
+        );
+    })
+    .await
+    .expect("send_frame to a peer that stopped reading HUNG (unbounded data write)");
+    TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// The bound is on PROGRESS, not on the whole frame. A receiver that reads
+/// slowly but continuously must keep the link however long each frame
+/// takes: the whole-frame bound turned a slow link into a throughput floor
+/// and killed it (the Android emulator transfer failure). The reader drains
+/// in bursts larger than quinn's stream window-update step (1/8 of the
+/// 16 MiB window), pausing well inside the stall budget between bursts, so
+/// every write makes progress within the budget while each 16 MiB frame
+/// takes clearly longer than it.
+#[tokio::test]
+async fn a_slow_but_progressing_reader_keeps_the_link() {
+    const BUDGET_MS: u64 = 1000;
+    const FRAMES: u64 = 3;
+    const FRAME: usize = 16 * 1024 * 1024;
+    const BURST: usize = 2 * 1024 * 1024 + 512 * 1024;
+    const PAUSE_MS: u64 = 300;
+    const SID: u32 = 0x8000_0001;
+    TEST_STALL_MS.with(|c| c.set(BUDGET_MS));
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let total = FRAMES as usize * (5 + 4 + 8 + FRAME);
+        let reader = tokio::spawn(async move {
+            let mut recv = recv_a;
+            let mut got: Vec<u8> = Vec::with_capacity(total);
+            let mut burst = 0usize;
+            let mut buf = vec![0u8; 256 * 1024];
+            while got.len() < total {
+                let want = (total - got.len()).min(buf.len());
+                match recv.read(&mut buf[..want]).await {
+                    Ok(Some(n)) => {
+                        got.extend_from_slice(&buf[..n]);
+                        burst += n;
+                    }
+                    Ok(None) => break,
+                    Err(e) => panic!("slow reader: read failed: {e}"),
+                }
+                if burst >= BURST {
+                    burst = 0;
+                    tokio::time::sleep(std::time::Duration::from_millis(PAUSE_MS)).await;
+                }
+            }
+            got
+        });
+        let pattern: Vec<u8> = (0..251u32).map(|b| b as u8).collect();
+        let mut expected: Vec<u8> = Vec::with_capacity(total);
+        let mut slowest = std::time::Duration::ZERO;
+        for i in 0..FRAMES {
+            let mut payload: Vec<u8> = Vec::with_capacity(FRAME + pattern.len());
+            payload.extend_from_slice(&pattern[i as usize..]);
+            while payload.len() < FRAME {
+                payload.extend_from_slice(&pattern);
+            }
+            payload.truncate(FRAME);
+            let offset = i * FRAME as u64;
+            expected.push(KIND_DATA);
+            expected.extend_from_slice(&((4 + 8 + FRAME) as u32).to_be_bytes());
+            expected.extend_from_slice(&SID.to_be_bytes());
+            expected.extend_from_slice(&offset.to_be_bytes());
+            expected.extend_from_slice(&payload);
+            let t0 = crate::clock::Instant::now();
+            if let Err(e) = ours.send_frame(SID, offset, &payload).await {
+                panic!("send_frame {i} to a slow but draining reader failed: {e}");
+            }
+            slowest = slowest.max(t0.elapsed());
+            assert!(!ours.is_dead(), "a slow but draining reader must not kill the link (frame {i})");
+        }
+        assert!(
+            slowest > std::time::Duration::from_millis(BUDGET_MS),
+            "the test must make a whole frame outlast the {BUDGET_MS} ms stall budget \
+             (else it proves nothing), slowest frame took {slowest:?}"
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), reader)
+            .await
+            .expect("the slow reader must finish draining")
+            .expect("reader task");
+        assert_eq!(got.len(), expected.len(), "every byte sent must arrive");
+        assert!(got == expected, "the bytes must arrive intact and in order");
+        assert!(!ours.is_dead(), "the link must still be alive after the transfer");
+    })
+    .await
+    .expect("a transfer to a slow but draining reader HUNG");
+    TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// Waiting on the shared send lock has its own bound, and running out of it
+/// is contention, not a dead peer: every holder is progress-bounded and
+/// closes the link itself if it stalls. So a write that cannot get the lock
+/// in time fails on its own, and the link (and whoever holds the lock) is
+/// kept.
+#[tokio::test]
+async fn a_contended_send_lock_fails_the_write_but_keeps_the_link() {
+    TEST_STALL_MS.with(|c| c.set(200));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, _send_a, _recv_a)) = connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport("peer".to_string(), conn_d, send_d, recv_d, tx, false, None, true, None);
+        let dt = ours
+            .as_any()
+            .downcast_ref::<DirectTransport>()
+            .expect("make_transport builds a DirectTransport");
+        let data_bound = send_lock_budget(KIND_DATA);
+        let control_bound = send_lock_budget(KIND_CONTROL);
+        // Another writer holds the lock for longer than either bound.
+        let held = dt.send.lock().await;
+        let t0 = crate::clock::Instant::now();
+        let r = ours.send_frame(0x8000_0001, 0, b"queued").await;
+        let took = t0.elapsed();
+        assert!(r.is_err(), "a data write that cannot get the send lock in time must fail");
+        assert!(
+            took >= data_bound / 2 && took < data_bound + std::time::Duration::from_secs(3),
+            "the data write must give up at its lock bound ({data_bound:?}), took {took:?}"
+        );
+        assert!(!ours.is_dead(), "lock contention must not mark the link dead");
+        let t0 = crate::clock::Instant::now();
+        let r = ours.send_control(&serde_json::json!({"type": "liveness-pong"})).await;
+        let took = t0.elapsed();
+        assert!(r.is_err(), "a control write that cannot get the send lock in time must fail");
+        assert!(
+            took < control_bound + std::time::Duration::from_secs(3),
+            "the control write must give up at its lock bound ({control_bound:?}), took {took:?}"
+        );
+        assert!(!ours.is_dead(), "lock contention must not mark the link dead");
+        drop(held);
+        ours.send_frame(0x8000_0001, 0, b"after")
+            .await
+            .expect("once the lock is free the same link must carry data again");
+        ours.send_control(&serde_json::json!({"type": "liveness-pong"}))
+            .await
+            .expect("once the lock is free the same link must carry control again");
+        assert!(!ours.is_dead(), "the link must still be alive");
+    })
+    .await
+    .expect("a write behind a held send lock HUNG");
+    TEST_STALL_MS.with(|c| c.set(0));
+}
+
+/// The join hang's direct twin: the peer writes the moment its side is up,
+/// so the frame is already waiting when we build our primary. The consumer
+/// must see DirectReady (which attaches the transport to the link) before
+/// that frame, or a handler finds `transport_of(pid)` empty and drops it.
+/// The frame is made to arrive BEFORE we announce, which is exactly the
+/// case the old order lost: with the reader started inside
+/// `make_transport`, the Control was queued first.
+#[tokio::test]
+async fn direct_ready_is_queued_before_a_frame_the_peer_already_sent() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer = make_transport(
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport_unread(
+            "peer".to_string(), conn_a, send_a, recv_a, tx.clone(), true, None, true, None,
+        );
+        peer.send_control(&serde_json::json!({ "type": "identity-auth-key-enroll-request" }))
+            .await
+            .expect("peer sends its first frame");
+        // Let the frame land in our stream before we announce.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing may be queued before the link is announced"
+        );
+        let announced_source = ours.transport().source_id().expect("source id");
+        ours.announce(&tx, |t| crate::net::Ev::DirectReady("peer".to_string(), t, "direct-quic"));
+        let first = rx.recv().await.expect("an event");
+        assert!(
+            matches!(first, crate::net::Ev::DirectReady(ref p, _, _) if p == "peer"),
+            "a Control from the peer was queued before its DirectReady"
+        );
+        let second = rx.recv().await.expect("the peer's frame");
+        match second {
+            crate::net::Ev::Sourced { pid, source, inner } => {
+                assert_eq!(pid, "peer");
+                assert_eq!(source, announced_source, "envelope source must be the originating transport");
+                assert!(
+                    matches!(*inner, crate::net::Ev::Control(ref p, ref v)
+                        if p == "peer" && v["type"] == "identity-auth-key-enroll-request"),
+                    "the buffered frame must still be delivered, after DirectReady"
+                );
+            }
+            other => panic!("expected a Sourced Control, got {other:?}"),
+        }
+    })
+    .await
+    .expect("announce-order test did not finish within 20s (a stall must FAIL here)");
+}
+
+#[tokio::test]
+async fn worker_ready_precedes_actual_sourced_chunk() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer = make_transport("us".into(), conn_d, send_d, recv_d, peer_tx, false, None, false, None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = make_transport_unread("peer".into(), conn_a, send_a, recv_a, tx.clone(), true, None, false, None);
+        let source = worker.transport().source_id().unwrap();
+        let primary = SourceId::next();
+        peer.send_frame(42, 17, b"payload").await.unwrap();
+        announce_workers(vec![worker], &tx, "peer".into(), primary);
+        assert!(matches!(rx.recv().await, Some(crate::net::Ev::DirectWorkersReady(ref pid, ref workers, s))
+            if pid == "peer" && s == primary && workers[0].source_id() == Some(source)));
+        match rx.recv().await.unwrap() {
+            crate::net::Ev::Sourced { pid, source: seen, inner } => {
+                assert_eq!(pid, "peer");
+                assert_eq!(seen, source);
+                assert!(matches!(*inner, crate::net::Ev::Chunk(ref p, 42, Some(17), ref data)
+                    if p == "peer" && data.as_ref() == b"payload"));
+            }
+            other => panic!("expected sourced chunk from actual worker reader, got {other:?}"),
+        }
+    }).await.expect("worker reader test timed out");
+}
+
+/// Dropping an unannounced link must still start its reader: a link that
+/// never reads would be a silent hang of its own.
+#[tokio::test]
+async fn an_unannounced_link_still_reads_when_dropped() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (conn_a, send_a, recv_a)) = connected_pair().await;
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer = make_transport(
+            "us".to_string(), conn_d, send_d, recv_d, peer_tx, false, None, true, None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ours = make_transport_unread(
+            "peer".to_string(), conn_a, send_a, recv_a, tx, true, None, true, None,
+        );
+        let t = ours.transport().clone();
+        let source = t.source_id().expect("source id");
+        drop(ours);
+        peer.send_control(&serde_json::json!({ "type": "ping" }))
+            .await
+            .expect("peer sends");
+        let ev = rx.recv().await.expect("the reader runs after a drop");
+        match ev {
+            crate::net::Ev::Sourced { pid, source: seen, inner } => {
+                assert_eq!(pid, "peer");
+                assert_eq!(seen, source, "the dropped link's reader must keep its source");
+                assert!(matches!(*inner, crate::net::Ev::Control(ref p, _) if p == "peer"));
+            }
+            other => panic!("expected a Sourced Control, got {other:?}"),
+        }
+        drop(t);
+    })
+    .await
+    .expect("drop test did not finish within 20s (a stall must FAIL here)");
+}
+
+/// #312 T2: a PRIMARY link whose peer ends its send half must report DEAD
+/// within a stated bound, so the reaper re-establishes it instead of writing
+/// into a link that can never answer. Before the fix this stayed alive for
+/// the life of the process -- the one-way link: writes succeed (the comment
+/// at the EOF arm is why `dead` was deliberately left false), nothing is ever
+/// received again, and no health check notices.
+#[tokio::test]
+async fn primary_link_reports_dead_when_the_peer_ends_its_send_half() {
+    // EVERY await in a socket-touching test is bounded. The first version of
+    // this pair bounded the handshake but not the body, and the worker arm
+    // then hung the linux job to its 25-minute timeout while printing no
+    // failing test name -- a hang is worse than a failure because it names
+    // nothing and reports as infrastructure.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, mut send_a, _recv_a)) =
+            connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let primary = make_transport(
+            "peer".to_string(),
+            conn_d,
+            send_d,
+            recv_d,
+            tx,
+            true,
+            None,
+            true, // PRIMARY: its inbound path is the link's inbound path
+            None,
+        );
+        assert!(!primary.is_dead(), "a fresh link is alive");
+        // The peer cleanly ends its send half, exactly as a dropped or
+        // one-shot sender does.
+        let _ = send_a.finish();
+        assert!(
+            within(|| primary.is_dead(), 2_000).await,
+            "a primary link must report dead once the peer can no longer send to it"
+        );
+    })
+    .await
+    .expect("primary-link test did not finish within 20s (a stall must FAIL here)");
+}
+
+/// #312 T2, the other arm: the SAME event on a one-shot WORKER stream must
+/// NOT kill the transport. Workers end this way as a matter of course (the
+/// final file chunk), and their write half is still owed a delivery-ack.
+#[tokio::test]
+async fn worker_stream_is_not_killed_by_its_peers_send_half_ending() {
+    // Deliberately the SAME pair and the same event as the test above, with
+    // `primary=false`: that is what makes the two an A/B rather than two
+    // unrelated tests. The first version opened a second bi stream for the
+    // worker and awaited `open_bi`/`accept_bi` in sequence, which hung on a
+    // runner -- and an extra stream was never needed, because a worker is
+    // defined by the FLAG, not by how its stream was obtained.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let ((conn_d, send_d, recv_d), (_conn_a, mut send_a, _recv_a)) =
+            connected_pair().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = make_transport(
+            "peer".to_string(),
+            conn_d,
+            send_d,
+            recv_d,
+            tx,
+            false,
+            None,
+            false, // WORKER: ending a one-shot stream is normal
+            None,
+        );
+        let _ = send_a.finish();
+        // Give the reader time to see the EOF, then require it NOT to be
+        // death: the worker still owes its delivery-ack write half.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            !worker.is_dead(),
+            "a worker stream ending must not be reported as link death"
+        );
+    })
+    .await
+    .expect("worker-arm test did not finish within 20s (a stall must FAIL here)");
+}
+
+#[test]
+fn auth_tags_directional_and_secret_bound() {
+    let k1 = transport_key("right");
+    let k2 = transport_key("wrong");
+    let km = [7u8; 32];
+    let dialer = auth_tag(&k1, &km, "dialer");
+    let acceptor = auth_tag(&k1, &km, "acceptor");
+    assert_ne!(dialer, acceptor, "direction-tagged tags differ");
+    // Wrong secret -> wrong tag (the negative-auth property).
+    assert_ne!(auth_tag(&k2, &km, "dialer"), dialer);
+}
+
+/// Finding 83e2d5588e: the preferred-direction grace capped the whole race
+/// at a quarter of the budget, so a connection that took longer than that
+/// to authenticate was never taken.
+#[tokio::test]
+async fn a_slow_handshake_still_wins_the_race() {
+    use futures_util::stream::FuturesUnordered;
+    type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u32, bool)>> + Send>>;
+    let after = |ms: u64, id: u32, preferred: bool| -> Fut {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            Ok((id, preferred))
+        })
+    };
+    let grace = |_: &(u32, bool)| std::time::Duration::from_millis(50);
+    let bound = std::time::Duration::from_secs(5);
+    // One connection, arriving well past the grace: it is the winner.
+    let mut set: FuturesUnordered<Fut> = vec![after(200, 1, false)].into_iter().collect();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "a slow sole connection was dropped");
+    // A preferred one inside the grace after a non-preferred one beats it.
+    let mut set: FuturesUnordered<Fut> =
+        vec![after(10, 1, false), after(40, 2, true)].into_iter().collect();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2));
+    // Past the grace, the non-preferred one held is taken; the race does
+    // not wait for a preferred one that is still far off.
+    let mut set: FuturesUnordered<Fut> =
+        vec![after(10, 1, false), after(3_000, 2, true)].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
+    assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "waited past the grace");
+    // Nothing at all within the budget: no direct path.
+    let mut set: FuturesUnordered<Fut> = vec![after(3_000, 1, true)].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_millis(100), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(100))).await;
+    assert!(got.expect("race bounded").is_none() && t0.elapsed() < std::time::Duration::from_millis(1_500));
+    // A connection held when the budget runs out is kept, not dropped.
+    let mut set: FuturesUnordered<Fut> =
+        vec![after(80, 1, false), after(3_000, 2, true)].into_iter().collect();
+    let long = |_: &(u32, bool)| std::time::Duration::from_secs(2);
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, long, std::time::Duration::from_millis(300), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_millis(300))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
+    assert!(t0.elapsed() < std::time::Duration::from_millis(1_500), "the grace ran past the budget");
+    // Only errors: nothing, once the set is exhausted.
+    let mut set: FuturesUnordered<Fut> =
+        vec![Box::pin(async { Err(anyhow!("unreachable")) }) as Fut].into_iter().collect();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, std::time::Duration::from_secs(2), &AtomicBool::new(false), &AtomicBool::new(false), std::time::Duration::from_secs(2))).await;
+    assert!(got.expect("race bounded").is_none());
+}
+
+/// Cold sends on send-slow-lossy-link (800 ms RTT, 20 % loss each way):
+/// the handshake completed inside the budget, the authentication a moment
+/// after it, and the race had already given up. A path that answered runs
+/// to the answered budget; one that never answered still ends at the base
+/// budget.
+#[tokio::test]
+async fn a_race_on_a_path_that_answered_waits_for_its_authentication() {
+    use futures_util::stream::FuturesUnordered;
+    type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u32, bool)>> + Send>>;
+    let ms = std::time::Duration::from_millis;
+    let grace = |_: &(u32, bool)| ms(50);
+    let bound = std::time::Duration::from_secs(5);
+    let auth_after = |answered: Arc<AtomicBool>, hs: u64, auth: u64| -> Fut {
+        Box::pin(async move {
+            tokio::time::sleep(ms(hs)).await;
+            answered.store(true, Ordering::Relaxed);
+            tokio::time::sleep(ms(auth)).await;
+            Ok((1, true))
+        })
+    };
+    // Handshake at 100 ms, authenticated at 500 ms, base budget 300 ms.
+    let answered = Arc::new(AtomicBool::new(false));
+    let mut set: FuturesUnordered<Fut> =
+        vec![auth_after(answered.clone(), 100, 400)].into_iter().collect();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1), "an answered path was given up");
+    // Never answered: ends at the base budget, not the answered one.
+    let answered = Arc::new(AtomicBool::new(false));
+    let never: Fut = Box::pin(async {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Ok((1, true))
+    });
+    let mut set: FuturesUnordered<Fut> = vec![never].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(2_000))).await;
+    assert!(got.expect("race bounded").is_none());
+    assert!(t0.elapsed() < ms(1_000), "a path that never answered waited for the answered budget");
+    // Answered but the authentication never completes: still bounded.
+    let answered = Arc::new(AtomicBool::new(false));
+    let mut set: FuturesUnordered<Fut> =
+        vec![auth_after(answered.clone(), 50, 60_000)].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &answered, &AtomicBool::new(false), ms(800))).await;
+    assert!(got.expect("race bounded").is_none());
+    assert!(t0.elapsed() < ms(1_500), "the answered budget did not bound the race");
+}
+
+/// The two ends must take the same connection. Holding the non-preferred
+/// one past its grace while the preferred one's handshake had completed,
+/// the race took the held one and dropped the one the other end took:
+/// "connection lost" with zero frames at both ends. A preferred connection
+/// whose handshake completed is waited for; one that never answered is
+/// not.
+#[tokio::test]
+async fn a_preferred_connection_that_answered_is_waited_for() {
+    use futures_util::stream::FuturesUnordered;
+    type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u32, bool)>> + Send>>;
+    let ms = std::time::Duration::from_millis;
+    let grace = |_: &(u32, bool)| ms(50);
+    let bound = std::time::Duration::from_secs(5);
+    let held: Fut = Box::pin(async move {
+        tokio::time::sleep(ms(10)).await;
+        Ok((1, false))
+    });
+    let pref = Arc::new(AtomicBool::new(false));
+    let p = pref.clone();
+    let preferred: Fut = Box::pin(async move {
+        tokio::time::sleep(ms(30)).await;
+        p.store(true, Ordering::Relaxed); // its handshake completed
+        tokio::time::sleep(ms(400)).await; // the authentication is slow
+        Ok((2, true))
+    });
+    let any = AtomicBool::new(true);
+    let mut set: FuturesUnordered<Fut> = vec![held, preferred].into_iter().collect();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &pref, ms(2_000))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(2), "the answered preferred connection was dropped");
+    // The preferred one never answered: the held one at its grace.
+    let held: Fut = Box::pin(async move {
+        tokio::time::sleep(ms(10)).await;
+        Ok((1, false))
+    });
+    let silent: Fut = Box::pin(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Ok((2, true))
+    });
+    let mut set: FuturesUnordered<Fut> = vec![held, silent].into_iter().collect();
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(bound, pick_preferred(&mut set, |w| w.1, grace, ms(300), &any, &AtomicBool::new(false), ms(2_000))).await;
+    assert_eq!(got.expect("race bounded").map(|w| w.0), Some(1));
+    assert!(t0.elapsed() < ms(250), "waited for a preferred connection that never answered");
+}
+
+#[test]
+fn the_preferred_grace_covers_a_slow_path() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(preferred_grace(ms(1)), DIRECT_BUDGET / 4);
+    assert_eq!(preferred_grace(ms(800)), ms(3_200));
+    assert!(preferred_grace(ms(800)) < DIRECT_BUDGET);
+}
+
+#[test]
+fn preferred_connection_matches_on_both_ends() {
+    assert!(preferred_connection(true, false));
+    assert!(!preferred_connection(true, true));
+    assert!(!preferred_connection(false, false));
+    assert!(preferred_connection(false, true));
+}
+
+/// #237 regression: once a peer has observed our address, `gather_candidates`
+/// advertises THAT and does not consult the `/api/whoami` cache (which
+/// `warm_public_ip` pre-warms at daemon start with a server assertion). The
+/// server is unreachable here, so if whoami WERE consulted it would return
+/// None and no public candidate would exist; the observed address being
+/// present proves whoami was bypassed. The carried `adopted_server_public`
+/// must be None (a peer-observed address is NOT server-asserted), so the
+/// relay fallback would not name anything for a connection adopted this way.
+/// #237: the fallback may name a peer's claimed server-asserted address only
+/// when that EXACT address was dialed. `dials_claimed` is the two-value
+/// comparison at the dial site: parse-normalized equality (so a merely
+/// cosmetic difference in the label cannot defeat the claim), and false for
+/// everything that does not prove a dial of the claim - a claim that does
+/// not parse surfaces as `None` and can never match, a candidate that does
+/// not parse is skipped by the dial loop, and an address that merely looks
+/// close is not the dialed one.
+#[test]
+fn claimed_means_dialed_exactly() {
+    let claimed = Some("8.8.8.8:53".parse::<SocketAddr>().unwrap());
+    assert!(dials_claimed(claimed, "8.8.8.8:53"));
+    assert!(dials_claimed(claimed, "8.8.8.8:0053"), "cosmetic port formatting must match");
+    assert!(!dials_claimed(claimed, "8.8.8.9:53"), "a look-alike address is not the dialed one");
+    assert!(!dials_claimed(None, "8.8.8.8:53"), "an absent/unparseable claim is never a dialed claim");
+    assert!(
+        !dials_claimed(claimed, "8.8.8.8:notaport"),
+        "an unparseable candidate is skipped by the dial loop, never a dial of the claim"
+    );
+}
+/// #237 regression: once a peer has observed our address, `gather_candidates`
+/// advertises THAT and does not consult the `/api/whoami` cache (which
+/// `warm_public_ip` pre-warms at daemon start with a server assertion). The
+/// server is unreachable here, so if whoami WERE consulted it would return
+/// None and no public candidate would exist; the observed address being
+/// present proves whoami was bypassed. The carried `adopted_server_public`
+/// must be None (a peer-observed address is NOT server-asserted), so the
+/// relay fallback would not name anything for a connection adopted this way.
+#[test]
+fn peer_observed_address_supersedes_whoami() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let context = crate::TransportContext::default();
+        record_observed_ip(&context, "192.0.2.55".parse().unwrap()).await;
+        let (cands, adopted) = gather_candidates(&context, "http://127.0.0.1:1", 4242).await;
+        assert!(
+            cands.iter().any(|c| c.starts_with("192.0.2.55:4242")),
+            "the peer-observed address must be advertised and whoami bypassed, got: {cands:?}"
+        );
+        assert!(
+            adopted.is_none(),
+            "a peer-observed address must not be reported as server-asserted, got: {adopted:?}"
+        );
+    });
+}

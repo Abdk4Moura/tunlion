@@ -1,6 +1,7 @@
 use super::builds::MAX_BUILD_EVENT_BYTES;
 use super::*;
 use crate::handoff;
+use filament_transport::direct;
 use std::sync::atomic::AtomicUsize;
 
 /// A direct-QUIC-shaped transport whose liveness, activity and close are
@@ -362,7 +363,7 @@ async fn a_stale_gathering_report_touches_no_newer_attempt() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-bravo";
     let stale = net::AttemptId::next();
-    conn.direct_gathering.insert(
+    conn.direct.direct_gathering.insert(
         pid.into(),
         DirectGathering {
             attempt: stale,
@@ -375,10 +376,10 @@ async fn a_stale_gathering_report_touches_no_newer_attempt() {
         punch_sock: None,
         my_srflx: None,
     });
-    assert!(!conn.direct_gathering.contains_key(pid), "the stale gathering lingered");
+    assert!(!conn.direct.direct_gathering.contains_key(pid), "the stale gathering lingered");
     assert!(!conn.direct_pending.contains_key(pid), "a stale report armed an attempt");
     assert_eq!(
-        conn.buffered_offers.get(pid).map(|s| s.offer.0.clone()),
+        conn.direct.buffered_offers.get(pid).map(|s| s.offer.0.clone()),
         Some(vec!["127.0.0.1:9".to_string()]),
         "the held peer offer was lost"
     );
@@ -2091,7 +2092,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
         Some(("web".to_string(), "00".to_string())),
         "the fallback link lost the cancelled direct attempt's pair binding"
     );
-    assert!(conn.webrtc_only.contains(pid));
+    assert!(conn.direct.webrtc_only.contains(pid));
 
     // The periodic KnownPeer push replaces the roster entry and has no
     // `direct` field. The fact lives in the dedicated set, so it survives.
@@ -2102,7 +2103,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
     .await
     .unwrap();
     assert!(
-        conn.webrtc_only.contains(pid),
+        conn.direct.webrtc_only.contains(pid),
         "a KnownPeer push erased the WebRTC-only fact"
     );
 
@@ -2231,18 +2232,18 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
 async fn a_transport_hint_is_cleared_with_its_link_or_peer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-scoped";
-    conn.webrtc_only.insert(pid.to_string());
+    conn.direct.webrtc_only.insert(pid.to_string());
     conn.drop_link(pid);
-    assert!(!conn.webrtc_only.contains(pid), "drop_link kept the hint");
-    conn.webrtc_only.insert(pid.to_string());
+    assert!(!conn.direct.webrtc_only.contains(pid), "drop_link kept the hint");
+    conn.direct.webrtc_only.insert(pid.to_string());
     conn.on_known_peer_left(&json!({ "id": pid, "channel": "chan" }));
     assert!(
-        !conn.webrtc_only.contains(pid),
+        !conn.direct.webrtc_only.contains(pid),
         "known-peer-left kept the hint"
     );
-    conn.webrtc_only.insert(pid.to_string());
+    conn.direct.webrtc_only.insert(pid.to_string());
     conn.on_peer_left(&json!({ "id": pid }));
-    assert!(!conn.webrtc_only.contains(pid), "peer-left kept the hint");
+    assert!(!conn.direct.webrtc_only.contains(pid), "peer-left kept the hint");
 }
 
 /// The L2/exec initiator deliberately races WebRTC against direct. Its
@@ -2808,7 +2809,7 @@ async fn a_handed_promotion_carries_code_authority_to_its_own_direct_link() {
     assert_eq!(l.attempt, Some(attempt));
     // Retired and replaced, not updated in place: the serving link's own
     // attempt is retired and the promotion is gone.
-    assert!(conn.retired_attempts.contains_key(&webrtc_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&webrtc_attempt));
     assert!(!conn.promote.entries.contains_key(pid));
     let mut cache = CodeAuthorityCache::default();
     assert_eq!(conn.code_authority(pid).await, Ok(()));
@@ -2941,8 +2942,8 @@ async fn expired_lan_reservation_retires_without_webrtc_fallback() {
     assert_eq!(batch[0].0, normal_pid);
     assert!(!conn.direct_pending.contains_key(lan_pid));
     assert!(!conn.direct_pending.contains_key(fleet_pid));
-    assert!(conn.retired_attempts.contains_key(&lan_attempt));
-    assert!(conn.retired_attempts.contains_key(&fleet_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&lan_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&fleet_attempt));
     assert!(!conn.direct_pending.contains_key(normal_pid));
 }
 
@@ -2968,7 +2969,7 @@ async fn a_fleet_direct_attempt_outlives_its_unbound_webrtc_link() {
         "the fleet race was reaped by an unproven WebRTC link"
     );
     assert!(
-        !conn.retired_attempts.contains_key(&attempt),
+        !conn.direct.retired_attempts.contains_key(&attempt),
         "the direct attempt was retired before its connection could be adopted"
     );
 
@@ -2979,7 +2980,7 @@ async fn a_fleet_direct_attempt_outlives_its_unbound_webrtc_link() {
     assert!(conn.expired_direct().is_empty());
     assert!(!conn.direct_pending.contains_key(pid), "an expired fleet pending leaked");
     assert!(
-        conn.retired_attempts.contains_key(&attempt),
+        conn.direct.retired_attempts.contains_key(&attempt),
         "an expired fleet attempt was not retired"
     );
 }
@@ -2999,7 +3000,7 @@ async fn a_normal_direct_attempt_is_still_reaped_by_its_link() {
 
     assert!(conn.expired_direct().is_empty());
     assert!(!conn.direct_pending.contains_key(pid), "a redundant direct attempt survived");
-    assert!(conn.retired_attempts.contains_key(&attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&attempt));
 }
 
 /// The dispatch loop's shape: one reaper call and one awaited establish per
@@ -3886,11 +3887,11 @@ async fn a_buffered_offer_is_replayed_once_when_its_link_installs() {
         );
         assert!(conn.links.contains_key(pid), "the candidate was not installed");
         assert!(
-            !conn.buffered_offers.contains_key(pid),
+            !conn.direct.buffered_offers.contains_key(pid),
             "the replayed offer stayed buffered and could apply twice"
         );
         assert!(
-            conn.buffered_offers.contains_key(other),
+            conn.direct.buffered_offers.contains_key(other),
             "another peer's buffered offer was consumed by this install"
         );
         let mut replayed: Vec<Value> = Vec::new();
@@ -3985,17 +3986,17 @@ async fn a_first_link_install_replays_only_its_own_buffered_offer() {
     conn.builds.current_intent.insert(carol.to_string(), 9);
     conn.buffer_offer(bob, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
     conn.buffer_offer(carol, (vec!["10.0.0.3:4433".to_string()], None, None, 2, None));
-    assert_eq!(conn.buffered_offers[bob].intent, Some(7));
-    assert!(!conn.buffered_offers[bob].linked);
+    assert_eq!(conn.direct.buffered_offers[bob].intent, Some(7));
+    assert!(!conn.direct.buffered_offers[bob].linked);
 
     let offers =
         install_candidate_offers(&mut conn, &mut rx, bob, 7, Replace::NeverLive, None).await;
     assert_eq!(offers.len(), 1, "the first-link install did not replay its offer");
     assert_eq!(offers[0]["from"].as_str(), Some(bob), "the replay named another peer");
     assert_eq!(offers[0]["data"]["addrs"][0].as_str(), Some("10.0.0.2:4433"));
-    assert!(!conn.buffered_offers.contains_key(bob), "the replayed offer stayed buffered");
+    assert!(!conn.direct.buffered_offers.contains_key(bob), "the replayed offer stayed buffered");
     assert_eq!(
-        conn.buffered_offers.get(carol).map(|s| s.offer.0.clone()),
+        conn.direct.buffered_offers.get(carol).map(|s| s.offer.0.clone()),
         Some(vec!["10.0.0.3:4433".to_string()]),
         "another peer's buffered offer was consumed or altered by this install"
     );
@@ -4024,7 +4025,7 @@ async fn an_install_that_supersedes_a_link_does_not_replay_a_buffered_offer() {
     assert_eq!(conn.links[pid].generation, 8, "the old link was kept");
     assert!(offers.is_empty(), "a supersede replayed a buffered offer onto the new link");
     assert!(
-        !conn.buffered_offers.contains_key(pid),
+        !conn.direct.buffered_offers.contains_key(pid),
         "the refused offer survived the supersede and could replay later"
     );
 }
@@ -4044,7 +4045,7 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
     conn.links.insert(pid.to_string(), old);
     conn.builds.current_intent.insert(pid.to_string(), 7);
     conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
-    assert!(conn.buffered_offers[pid].linked, "the offer was not tagged with its link");
+    assert!(conn.direct.buffered_offers[pid].linked, "the offer was not tagged with its link");
     // The reconnect's candidate takes the next intent.
     conn.builds.current_intent.insert(pid.to_string(), 9);
 
@@ -4058,7 +4059,7 @@ async fn a_same_uid_reconnect_does_not_replay_an_offer_buffered_under_the_old_li
     )
     .await;
     assert!(offers.is_empty(), "a same-uid reconnect replayed the old link's offer");
-    assert!(!conn.buffered_offers.contains_key(pid));
+    assert!(!conn.direct.buffered_offers.contains_key(pid));
 }
 
 /// An offer staged under an older build generation is stale for the
@@ -4077,7 +4078,7 @@ async fn a_stale_generation_buffered_offer_is_not_replayed() {
         install_candidate_offers(&mut conn, &mut rx, pid, 4, Replace::NeverLive, None).await;
     assert!(conn.links.contains_key(pid), "the candidate was not installed");
     assert!(offers.is_empty(), "an offer from an older generation was replayed");
-    assert!(!conn.buffered_offers.contains_key(pid));
+    assert!(!conn.direct.buffered_offers.contains_key(pid));
 }
 
 /// P5: a build stages ONLY its own SDP traffic. A transport-hint,
@@ -4253,7 +4254,7 @@ async fn a_revoked_armed_pending_cannot_be_resurrected_by_late_ready() {
     conn.invalidate_peers(&[], &dropped);
     assert!(!conn.direct_pending.contains_key(pid), "revoked pending survived");
     assert!(
-        conn.retired_attempts.contains_key(&attempt),
+        conn.direct.retired_attempts.contains_key(&attempt),
         "the exact attempt was not tombstoned for its drain barrier"
     );
     assert!(matches!(
@@ -4395,7 +4396,7 @@ async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     assert!(conn.direct_pending.contains_key(pid), "the new store binding was swept");
     assert_eq!(conn.links[pid].attempt, Some(old_attempt));
     assert_eq!(conn.links[pid].source, old_source);
-    assert!(!conn.retired_attempts.contains_key(&successor_attempt));
+    assert!(!conn.direct.retired_attempts.contains_key(&successor_attempt));
     assert!(matches!(
         conn.adopt_direct(pid, successor.clone(), "direct-quic"),
         DirectAdoption::Adopted { attempt, .. } if attempt == successor_attempt
@@ -4408,9 +4409,9 @@ async fn a_newer_current_store_device_attempt_survives_old_link_forget() {
     assert_ne!(conn.links[pid].source, old_source);
     assert!(!conn.links[pid].worker_sources.contains(&old_worker_source));
     assert!(conn.is_active(pid), "active was lost while replacing the primary");
-    assert!(conn.retired_attempts.contains_key(&old_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(
-        !conn.retired_attempts.contains_key(&successor_attempt),
+        !conn.direct.retired_attempts.contains_key(&successor_attempt),
         "the old link's drop retired the newer attempt"
     );
     assert!(!conn.direct_pending.contains_key(pid));
@@ -4523,7 +4524,7 @@ async fn revoked_or_retired_upgrade_is_rejected_pre_mutation() {
         probe.auth = Some(DirectAuth::device(8, "dev", "old-secret"));
         conn.resil.upgrade_probe.insert(pid.into(), probe);
         if retired {
-            conn.retired_attempts.insert(
+            conn.direct.retired_attempts.insert(
                 attempt,
                 RetiredAttempt::new(pid),
             );
@@ -4627,7 +4628,7 @@ async fn an_offer_during_a_pending_direct_attempt_is_held_then_answered() {
     });
     assert!(conn.hold_for_direct(&offer), "the offer was not held");
     assert!(conn.hold_for_direct(&cand), "its candidate was not held");
-    assert_eq!(conn.held_signals[pid].signals.len(), 2);
+    assert_eq!(conn.direct.held_signals[pid].signals.len(), 2);
     // A signal for a sid with no pending is not ours to hold.
     assert!(!conn.hold_for_direct(&json!({ "from": "sid-other", "data": offer["data"].clone() })));
 
@@ -4638,7 +4639,7 @@ async fn an_offer_during_a_pending_direct_attempt_is_held_then_answered() {
     conn.establish_as(json!({ "id": pid, "uid": "cli-l2-far", "name": "far" }), None)
         .await
         .expect("fallback establish");
-    assert!(conn.held_signals.is_empty(), "the hold outlived its replay");
+    assert!(conn.direct.held_signals.is_empty(), "the hold outlived its replay");
     let peer = conn.links[pid].peer.clone().expect("responder link");
     assert!(peer.polite, "a held offer must make the fallback its responder");
 
@@ -4681,13 +4682,13 @@ async fn a_held_offer_is_discarded_when_direct_adopts() {
     });
     assert!(conn.hold_for_direct(&first));
     assert!(conn.hold_for_direct(&second));
-    assert_eq!(conn.held_signals[pid].pc, Some(2), "a newer connection replaces the hold");
-    assert_eq!(conn.held_signals[pid].signals.len(), 1);
+    assert_eq!(conn.direct.held_signals[pid].pc, Some(2), "a newer connection replaces the hold");
+    assert_eq!(conn.direct.held_signals[pid].signals.len(), 1);
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), "direct-quic"),
         DirectAdoption::Adopted { attempt: seen, .. } if seen == attempt
     ));
-    assert!(!conn.held_signals.contains_key(pid), "direct adopted but the offer stayed held");
+    assert!(!conn.direct.held_signals.contains_key(pid), "direct adopted but the offer stayed held");
 }
 
 /// Cause 3: an offer from a NEW peer connection on the same sid (the
@@ -4777,13 +4778,13 @@ async fn the_driver_sdp_tail_holds_during_a_pending_direct_attempt() {
     conn.ensure_responder(pid, &offer["data"]).await.expect("no error during a pending");
     assert!(!conn.links.contains_key(pid), "a responder was built during the pending");
     conn.deliver_sdp_signal(&offer).await;
-    assert!(conn.held_signals.get(pid).is_some_and(|h| h.has_offer), "the offer was not held");
+    assert!(conn.direct.held_signals.get(pid).is_some_and(|h| h.has_offer), "the offer was not held");
 
     let other = "sid-driver-tail-nopending";
     let offer2 = offer_from(&conn, other, 1).await;
     conn.ensure_responder(other, &offer2["data"]).await.expect("responder");
     conn.deliver_sdp_signal(&offer2).await;
-    assert!(!conn.held_signals.contains_key(other), "held with no pending");
+    assert!(!conn.direct.held_signals.contains_key(other), "held with no pending");
     let p = conn.links[other].peer.clone().expect("responder");
     assert!(p.raw_pc().local_description().await.is_some(), "the offer was not applied");
 }
@@ -4794,7 +4795,7 @@ async fn upgrade_adoption_discards_a_held_offer() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let pid = "sid-upgrade-held";
-    conn.held_signals.insert(
+    conn.direct.held_signals.insert(
         pid.to_string(),
         HeldSignals {
             since: Instant::now(),
@@ -4816,7 +4817,7 @@ async fn upgrade_adoption_discards_a_held_offer() {
         Some(DirectAuth::device(1, "peer", "secret")),
     );
     assert!(matches!(adopted, DirectAdoption::Adopted { .. }));
-    assert!(!conn.held_signals.contains_key(pid), "upgrade adopted but the offer stayed held");
+    assert!(!conn.direct.held_signals.contains_key(pid), "upgrade adopted but the offer stayed held");
 }
 
 /// A hold whose direct attempt ended with nothing built to take it is
@@ -4828,7 +4829,7 @@ async fn an_orphan_hold_is_purged_by_the_reaper() {
     let live = "sid-still-pending";
     expired_direct_pending(&mut conn, live, Instant::now() + Duration::from_secs(30));
     for p in [pid, live] {
-        conn.held_signals.insert(
+        conn.direct.held_signals.insert(
             p.to_string(),
             HeldSignals {
                 since: Instant::now(),
@@ -4840,8 +4841,8 @@ async fn an_orphan_hold_is_purged_by_the_reaper() {
         );
     }
     let _ = conn.expired_direct();
-    assert!(!conn.held_signals.contains_key(pid), "an orphan hold survived the reaper");
-    assert!(conn.held_signals.contains_key(live), "a pending's hold was purged");
+    assert!(!conn.direct.held_signals.contains_key(pid), "an orphan hold survived the reaper");
+    assert!(conn.direct.held_signals.contains_key(live), "a pending's hold was purged");
 }
 
 /// Cold adoption keys workers from the immutable AUTHORIZATION, exactly
@@ -5094,7 +5095,7 @@ async fn newer_same_pid_probe_and_promotion_survive_old_retirement() {
     dropped.insert("old-secret".into());
     conn.invalidate_peers(&[(pid.into(), "dev".into())], &dropped);
     assert!(!conn.direct_pending.contains_key(pid));
-    assert!(conn.retired_attempts.contains_key(&old_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert_eq!(
         conn.resil.upgrade_probe.get(pid).and_then(|p| p.token),
         Some(newer_attempt)
@@ -5139,7 +5140,7 @@ async fn exact_drop_link_preserves_unrelated_new_state() {
         },
     );
     conn.drop_link(pid);
-    assert!(conn.retired_attempts.contains_key(&old_attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&old_attempt));
     assert!(conn.direct_pending.contains_key(pid));
     assert!(conn.resil.upgrade_probe.contains_key(pid));
     assert!(conn.sources.pending_sources.contains_key(&source));
@@ -5180,7 +5181,7 @@ async fn promotion_helpers_reject_before_mutation() {
     conn.stash_upgrade_standby(pid, revoked.clone(), "direct-quic");
     assert!(revoked.is_dead());
     conn.builds.revoked_bindings.remove("secret");
-    conn.retired_attempts.insert(
+    conn.direct.retired_attempts.insert(
         attempt,
         RetiredAttempt::new(pid),
     );
@@ -5532,7 +5533,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
         DirectAdoption::Adopted { .. }
     ));
     conn.drop_link(pid);
-    assert!(conn.retired_attempts.contains_key(&attempt));
+    assert!(conn.direct.retired_attempts.contains_key(&attempt));
     assert!(matches!(
         conn.adopt_direct(pid, t.clone(), filament_transport::lan::ROUTE_LAN),
         DirectAdoption::Rejected
@@ -5544,7 +5545,7 @@ async fn retired_lan_attempt_cannot_resurrect() {
         Rec::with_attempt("lan-retired", &log, net::AttemptId::next());
     let fresh_attempt = fresh.attempt_id().unwrap();
     conn.seed_lan(fresh_pid, "dev", "secret", false, fresh_attempt);
-    conn.retired_attempts.insert(
+    conn.direct.retired_attempts.insert(
         fresh_attempt,
         RetiredAttempt::new(fresh_pid),
     );
@@ -5568,7 +5569,7 @@ async fn a_full_drain_still_re_establishes_a_relay_committed_peer() {
     conn.log = log.clone() as Arc<dyn LogSink>;
     // Live producers: the backstop cannot reap any of them.
     for _ in 0..MAX_RETIRED_ATTEMPTS {
-        conn.retired_attempts
+        conn.direct.retired_attempts
             .insert(net::AttemptId::next(), RetiredAttempt::new("sid-other"));
     }
     let pid = "sid-relay";
@@ -5615,27 +5616,27 @@ async fn only_a_drained_tombstone_is_reaped_past_its_ttl() {
         at,
         drained: Arc::new(AtomicBool::new(drained)),
     };
-    conn.retired_attempts.insert(drained_old, tombstone(true));
-    conn.retired_attempts.insert(live_old, tombstone(false));
+    conn.direct.retired_attempts.insert(drained_old, tombstone(true));
+    conn.direct.retired_attempts.insert(live_old, tombstone(false));
     conn.reap_drained_tombstones(at + RETIRED_TOMBSTONE_TTL / 2);
-    assert_eq!(conn.retired_attempts.len(), 2, "nothing is reaped inside the TTL");
+    assert_eq!(conn.direct.retired_attempts.len(), 2, "nothing is reaped inside the TTL");
 
-    conn.retired_attempts.insert(drained_young, RetiredAttempt {
+    conn.direct.retired_attempts.insert(drained_young, RetiredAttempt {
         pid: "sid-retired".into(),
         at: at + RETIRED_TOMBSTONE_TTL,
         drained: Arc::new(AtomicBool::new(true)),
     });
     conn.reap_drained_tombstones(at + RETIRED_TOMBSTONE_TTL + Duration::from_secs(1));
     assert!(
-        !conn.retired_attempts.contains_key(&drained_old),
+        !conn.direct.retired_attempts.contains_key(&drained_old),
         "a drained tombstone past its TTL must be reaped"
     );
     assert!(
-        conn.retired_attempts.contains_key(&live_old),
+        conn.direct.retired_attempts.contains_key(&live_old),
         "a tombstone whose producer is still live must keep its slot past the TTL"
     );
     assert!(
-        conn.retired_attempts.contains_key(&drained_young),
+        conn.direct.retired_attempts.contains_key(&drained_young),
         "a drained tombstone inside its TTL must be kept"
     );
 }
@@ -5651,7 +5652,7 @@ async fn retire_marks_drained_only_after_the_producer_is_terminal() {
     });
     let attempt = net::AttemptId::next();
     conn.retire_attempt("sid-producer", attempt, Some(producer));
-    let drained = conn.retired_attempts[&attempt].drained.clone();
+    let drained = conn.direct.retired_attempts[&attempt].drained.clone();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !drained.load(Ordering::Acquire),
@@ -5669,7 +5670,7 @@ async fn retire_marks_drained_only_after_the_producer_is_terminal() {
     let sync_attempt = net::AttemptId::next();
     conn.retire_attempt("sid-sync", sync_attempt, None);
     assert!(
-        conn.retired_attempts[&sync_attempt].drained.load(Ordering::Acquire),
+        conn.direct.retired_attempts[&sync_attempt].drained.load(Ordering::Acquire),
         "a retirement with no async producer is drained at once"
     );
 }

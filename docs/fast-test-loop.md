@@ -82,6 +82,36 @@ scripts/fast-test.sh --cranelift --linker wild peerloop
 3. **Crate-graph impact filtering in `scripts/ci_changes.py`:** Upgrade binary `rust=true|false` classification to fail-open per-crate outputs (while keeping required status check names green) so leaf-crate changes skip unrelated heavy suites.
 4. **Prelinked dynamic dependency crate (`dylib` monolith) for `--profile fast-test`:** Extract heavy third-party dependencies (`tokio`, `webrtc`, `quinn`, `rustls`, `reqwest`, `serde_json`, `clap`) into an opt-in workspace `dylib` dev-only wrapper so 1-line workspace edits only relink thin test binaries instead of re-linking 100+ static `.rlib` archives.
 
+## 5. Phase 3: what the rebuilds were, and what changed
+
+### 5.1 Root cause of the 2-minute rebuilds (main run 46186176069)
+`cargo test (linux)` took 686 s. Three steps compiled for more than 2 minutes each with a 98.5% sccache hit rate and a primary-key hit on the target cache. The sccache stats of that run say why: 282 compile requests, 202 hits, 3 misses, and 72 requests it refused to cache (`crate-type 32`, `crate-type (bin) 17`, `crate-type (proc-macro) 11`, build scripts). sccache caches rlibs only. A test harness (`--test`), a binary and a proc-macro link, so rustc always runs them from scratch. The minutes were those units:
+
+| Step | Compile | Uncacheable units |
+|---|---:|---|
+| Test (cli) | 2m49s | `tunlion` bin, its test harness, `cli_integration`, `pty_flows` |
+| crate loop, filament-peerloop | 2m22s | peerloop lib test harness, default features |
+| L3 overlay library | 2m37s | peerloop lib test harness, `default + l3` |
+
+Measured on a 4-core lease (same runner class), ci-test profile, after touching the crate: peerloop rlib alone 70 s (cacheable), peerloop lib test harness alone 110 s (never cacheable), CLI bin 65 s and CLI bin test harness 54 s (both never cacheable).
+
+The target-dir cache cannot fill the gap. Its key is `hashFiles('Cargo.lock')`, so after the first save every run is a primary-key hit and nothing new is saved, and the repo's Actions cache is at its 10 GB limit, so per-commit caching of linked test binaries is not available.
+
+Nothing was rebuilt because of differing RUSTFLAGS, features or profiles between steps: each distinct (package, features, target kind) unit was compiled once. The per-crate `--manifest-path` loop does resolve dependency features per crate, which re-reads about 200 rlibs from sccache (0.28 s each), but that is cache reads, not compiles.
+
+### 5.2 What changed
+- **Sharding (#811).** The Linux suite runs as four jobs on separate runners (CLI, peerloop, other crates, l3) and Windows as two (CLI, crates). The required checks `cargo test (linux)` / `cargo test (windows)` are small jobs that pass only when every shard passed. The uncacheable compiles now overlap instead of queueing behind each other.
+- **cargo-nextest (#812).** Every test.yml suite runs under nextest, followed by `cargo test --doc` with the same arguments. Test execution (not compile) of the CLI suite went from 40 s to 33 s on Linux and 23 s to 18 s on Windows. Each test also runs in its own process.
+- **Impact filtering (#817).** `scripts/ci_impact.py` lets a crate shard skip when the change provably cannot reach its crates (see that file's docstring for the four conditions). A CLI-only change runs only the two CLI shards.
+- **Prelinked dependency dylib: not done.** With mold, linking the peerloop test binary takes 0.31 s and the CLI test binary 0.33 s of a 5.2 s / 7.5 s incremental rebuild under `--profile fast-test` after a real edit. A dylib could save at most that, so it is not a clear win.
+
+### 5.3 What is left toward seconds
+- **The uncacheable floor.** A CI shard cannot be faster than its slowest linked unit: about 110 s for the peerloop test harness and 65 s for the CLI binary on a 4-core runner. Getting below that needs either fewer, smaller test harnesses (split peerloop's in-crate tests into modules compiled as separate, smaller crates) or a persistent build machine with a warm incremental target dir (the lease approach) instead of hosted runners.
+- **Virtual time (next, not started).** The multi-second real sleeps in `crates/filament-peerloop/src/l2/{mux,warm_send,warm_exec}.rs` and `sync.rs` tests can move to `tokio::time::pause()` + `advance()`. Deferred while other work is active in `crates/filament-peerloop`. The CLI-side sleeps (`daemon_identity_tests.rs` 20 s listener, `timeout_tests.rs` ~10 s) are in `cli/tests/` and can be done independently.
+- **`build (aarch64-apple-darwin)` is the slowest required check (about 12.5 min)**, then `build (x86_64-pc-windows-msvc)` (about 9 to 12 min). Both build `--release` with fat LTO and one codegen unit. Making them faster means a different profile for the per-PR compile check, which changes what that check proves, so it needs an owner decision.
+- **Runner queueing.** Under load, jobs waited 10 to 25 minutes to start, more than any job ran. More shards mean more jobs; impact filtering offsets that for narrow changes.
+- **Local loop.** On a 4-core lease, `--profile fast-test` rebuilds peerloop's test binary in 5.2 s after a real edit and runs its lib tests in 8.7 s, about 14 s together.
+
 ## Two lanes: the fast lane and the final boss
 
 CI is split by what a check needs to be true, not by how long it takes.
@@ -104,7 +134,7 @@ Per-crate impact on the workspace graph (`cargo metadata --no-deps`), failing op
 
 The diff is taken from the merge base with `main` (for a push to `main`, from the commit's first parent). The CLI's `cli/tests/*.rs` suites spawn real daemons on real sockets with wall-clock timeouts, so they stay in the final boss; the fast lane runs the CLI binary's unit tests.
 
-`scripts/ci_impact.py` (Project 1) answers a different question with the same fail-open stance: which `test.yml` shards a change can reach.
+When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the crate rules above are decided by it: a crate is tested when `ci_impact.shard_needed([its dir], changed)` says so (its path dependencies, every `../` input it names, its reviewed open constructs). The scan in `fast_lane_plan.py` is the fallback for older commits. Warmth comes only from the persistent incremental target dirs on the runner: sccache cannot cache linked units (test harnesses, bins, proc-macros) and the Actions cache is full, so neither is used.
 
 ## The warm pool (scripts/warm-pool/)
 
