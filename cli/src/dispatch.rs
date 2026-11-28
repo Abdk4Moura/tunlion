@@ -2242,9 +2242,6 @@ fn add_code_needs_people(named: Option<&str>) -> anyhow::Error {
     crate::exit_codes::reported(crate::exit_codes::ExitKind::Usage)
 }
 
-/// The rows of `devices --json` (`data.devices`), one per stored device: what
-/// the gate enforces now, liveness from the daemon's answering links, and the
-/// address. Shared by `devices --json` and the dashboard so both say the same.
 /// `tunlion grant`: the one owner-signed grant path, shared with `promote`.
 pub(crate) async fn grant_cmd(
     device: Option<String>,
