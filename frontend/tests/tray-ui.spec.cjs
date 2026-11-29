@@ -13,7 +13,10 @@
 //      "Extends all of <guest>'s access to <date>", or sends anything but the
 //      dashboard's extend (device, capability, minutes to 7 days past the
 //      end); an extend refused as ended does not say "This invitation has
-//      ended; send a new code."; an ended row still offers Extend;
+//      ended; send a new code."; an ended row still offers Extend; an extend
+//      refused because there is no access (never granted, or denied) does not
+//      say "<name> has no access to extend; grant it first.", or a row with no
+//      access still offers Extend;
 //   6. a code does not pass through asking, shown, waiting and done, or the
 //      code is still in the page after "Copy and hide";
 //   7. Send a file offers an enabled file choice (the API has no send), or
@@ -100,6 +103,14 @@ function startServer() {
       if (url === '/api/act') {
         const a = JSON.parse(body); state.acts.push(a);
         if (a.verb === 'approve' || a.verb === 'deny') state.data.requests = state.data.requests.filter((r) => r.id !== a.id);
+        if (a.verb === 'extend' && state.noAccessNext) {
+          // The CLI's refusal for a capability that is denied or not granted,
+          // and the state the next refresh then shows (no effective access).
+          state.noAccessNext = false;
+          for (const p of state.data.perms) if (p.name === a.device) for (const c of p.caps) c.effective = false;
+          for (const d of state.data.devices) if (d.name === a.device) { d.caps = []; d.accessUntil = NOW + 2 * 86400; }
+          return send(200, { ok: false, exit: 2, message: `Error: ${a.device} has no ${a.cap} access to extend; grant it first` });
+        }
         if (a.verb === 'extend' && state.endedNext) {
           // What the CLI says for an invitation that has run out, and the
           // state the next refresh then shows.
@@ -207,6 +218,20 @@ function startServer() {
   const got = ex && /^\d+m$/.test(ex.for) ? parseInt(ex.for, 10) : NaN;
   if (!ex || ex.device !== 'jane-phone' || ex.cap !== 'transfer' || !(Math.abs(got - want) <= 2) || Object.keys(ex).length !== 4) fail(`extend sent ${JSON.stringify(ex)}, want ~${want}m`);
   await shot('extended');
+  // Access denied in the meantime (a revoke): refused, said plainly, and the
+  // row stops offering Extend.
+  state.noAccessNext = true;
+  await p.getByTestId('tray-extend').first().click();
+  await p.getByTestId('tray-extend-go').click();
+  await p.getByTestId('tray-status').getByText('jane-phone has no transfer access to extend; grant it first.').waitFor({ timeout: 5000 });
+  await p.getByTestId('tray-no-access').getByText('jane-phone has no access to extend; grant it first.').waitFor({ timeout: 5000 });
+  if (await p.getByTestId('tray-soon').filter({ hasText: 'jane-phone' }).getByTestId('tray-extend').count()) fail('a row with no access still offers Extend');
+  await shot('extend-no-access'); await clean('extend-no-access');
+  // Access back, for the ended case below.
+  for (const q of state.data.perms) if (q.name === 'jane-phone') for (const c of q.caps) c.effective = true;
+  for (const d of state.data.devices) if (d.name === 'jane-phone') { d.caps = ['transfer']; delete d.accessUntil; }
+  await p.reload();
+  await p.getByTestId('tray-extend').first().waitFor({ timeout: 10000 });
   // An invitation that ran out in the meantime: refused, said plainly, and
   // the row stops offering Extend.
   state.endedNext = true;
@@ -216,7 +241,7 @@ function startServer() {
   await p.getByTestId('tray-ended').waitFor({ timeout: 5000 });
   if (await p.getByTestId('tray-soon').filter({ hasText: 'jane-phone' }).getByTestId('tray-extend').count()) fail('an ended invitation still offers Extend');
   await shot('extend-ended'); await clean('extend-ended');
-  ok('Extend says what it moves, sends extend for 7 days past the end, and an ended invitation says send a new code');
+  ok('Extend says what it moves, sends extend for 7 days past the end; no access and an ended invitation each say why and drop Extend');
 
   // 4. details and device rows open the window
   state.data.requests = [{ id: 11, peer: 'nas', capability: 'shell', ago: 'now' }];

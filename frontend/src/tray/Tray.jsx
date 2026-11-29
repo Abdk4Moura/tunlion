@@ -23,6 +23,9 @@ const ACCEPT_FOR = '1d'
 const EXTEND_DAYS = 7
 const ENDED_TEXT = 'This invitation has ended; send a new code.'
 const ENDED_RE = /invitation has ended/
+// `grant --for` changes only the end of access that exists and is not denied.
+const NO_ACCESS_RE = /has no \S+ access to extend; grant it first/
+const noAccess = (name) => `${name} has no access to extend; grant it first.`
 const MAX_DEVICES = 6
 
 const Ctx = React.createContext(THEMES.dark)
@@ -170,7 +173,8 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
     setBusy(null)
     setConfirming(null)
     await S.refresh()
-    if (!res.ok) say({ bad: true, text: ENDED_RE.test(res.message || '') ? ENDED_TEXT : (res.error || res.message || 'That did not work.') })
+    const why = res.message || ''
+    if (!res.ok) say({ bad: true, text: ENDED_RE.test(why) ? ENDED_TEXT : NO_ACCESS_RE.test(why) ? why.replace(/^[\s\S]*?(\S+ has no \S+ access to extend; grant it first)[\s\S]*$/, '$1.') : (res.error || why || 'That did not work.') })
     else say({ ok: true, text: `Applied on ${me}. ${r.name}'s access now ends ${utc(to)}.` })
   }
   const answer = async (a, yes) => {
@@ -232,11 +236,12 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
             <div key={r.name} data-testid="tray-soon" style={{ display: 'grid', gap: 6, padding: '5px 0' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 40 }}>
                 <span style={{ flex: 1, minWidth: 0, fontSize: 13.5, display: 'grid', gap: 1, lineHeight: 1.35 }}><span>{r.name}</span><span style={{ fontSize: 12, color: T.sub }}>{r.caps.map(capWord).join(', ') || 'nothing'} on {me} · ends {shortDate(r.until)}</span></span>
-                {r.until > state.now && confirming !== r.name && (
+                {r.until > state.now && r.caps.length > 0 && confirming !== r.name && (
                   <Btn testid="tray-extend" disabled={busy === 'extend-' + r.name} label={`Extend ${r.name} by ${EXTEND_DAYS} days`} onClick={() => (r.invited ? setConfirming(r.name) : extend(r))}>Extend {EXTEND_DAYS} days</Btn>
                 )}
               </div>
               {r.until <= state.now && <div data-testid="tray-ended" style={{ fontSize: 12.5, color: T.sub, lineHeight: 1.4 }}>{ENDED_TEXT}</div>}
+              {r.until > state.now && r.caps.length === 0 && <div data-testid="tray-no-access" style={{ fontSize: 12.5, color: T.sub, lineHeight: 1.4 }}>{noAccess(r.name)}</div>}
               {confirming === r.name && (
                 <div data-testid="tray-extend-confirm" style={{ display: 'grid', gap: 7 }}>
                   <span style={{ fontSize: 13, lineHeight: 1.4 }}>Extends all of {r.name}'s access to {utc(extendTo(r))}</span>
