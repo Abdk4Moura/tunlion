@@ -121,6 +121,20 @@ REDIAL_QUIET = 150.0
 # A whole visitor's life: join, being seen, one send, its stay, its removal.
 OP_DEADLINE["visit"] = VISIT_JOIN_DEADLINE + VISIT_SEEN_DEADLINE + OP_DEADLINE["send"] + VISIT_STAY_MAX + 30.0
 
+# O16: after heal, a daemon that says its signaling is connected must be
+# HEARD on it. TCP doubles its retransmit timeout from at least 200 ms on every
+# expiry, so a server socket in retransmit backoff UNHEARD_BACKOFF has had
+# data unacknowledged for at least 0.2 * (2^7 - 1) = 25.4 s, and it is
+# sampled again UNHEARD_RECHECK later, with every fault healed, to show the
+# path is open and it still delivers nothing. Every write the daemon makes
+# (an exec answer, a heartbeat, a pong) queues behind the lost one until a
+# retransmit timer that, after a minute's outage, is a minute away: #761, a
+# daemon resumed after the network healed whose answers waited 37 s while
+# `status` said connected. The exec after heal only fails when its 15 s and
+# its retry's fall inside that window; the socket says it directly.
+UNHEARD_BACKOFF = 7
+UNHEARD_RECHECK = 3.0
+
 # CHAOS: device to device (FORWARD). CHAOS_IN: device to the backend (INPUT).
 # CHAOS_OUT: the backend's replies to a device (OUTPUT), needed to isolate it.
 # These are ROLE names; World.chain() maps a role to the world's own chain.
@@ -147,6 +161,16 @@ RECOVERABLE_HOOKS = {
     "TUNLION_TEST_ESTABLISH_DELAY_MS": ["500", "4000"],
     "TUNLION_TEST_DROP_PEER_LEFT": ["1"],
     "TUNLION_TEST_CORRUPT_ONCE": ["1"],
+}
+
+# The same, for the COMMANDS a device runs (a schedule's `op_env`), for faults
+# that live in the CLI rather than the daemon. `chaos.py hookcheck` validates
+# them too. Only the owner sends, so they are drawn for the owner.
+RECOVERABLE_OP_HOOKS = {
+    # The warm link a send rides dies between the send adopting it and its
+    # first write (#773: a LAN link reset in the same second), once per
+    # command. A window of microseconds, so no network fault can aim at it.
+    "TUNLION_TEST_WARM_LINK_DIES_AT_FIRST_WRITE": ["1"],
 }
 
 
@@ -275,6 +299,22 @@ def random_op(rng: random.Random) -> dict:
     return {"op": "reach", "at": at, "src": OWNER, "dst": rng.choice(DELEGATES)}
 
 
+def random_suspend(rng: random.Random) -> list[dict]:
+    """A machine that drops off the network and is then suspended while
+    offline (the lid closes: Wi-Fi goes, then the machine sleeps), and wakes
+    after the network is back. Drawn as one pair, since two independent draws
+    almost never line up so: a write the daemon made in its last seconds
+    offline is still unacknowledged when it stops, and the wake finds a socket
+    a minute deep in retransmit backoff (#761, O16)."""
+    d = rng.choice(DEVICES)
+    at = round(rng.uniform(0, 10), 1)
+    dur = round(rng.uniform(35, 85), 1)
+    freeze_at = round(at + rng.uniform(5, 20), 1)
+    wake = at + dur + rng.uniform(1, 10)
+    return [{"fault": "net.isolate", "target": d, "at": at, "dur": dur},
+            {"fault": "proc.freeze", "target": d, "at": freeze_at, "dur": round(wake - freeze_at, 1)}]
+
+
 def random_schedule(rng: random.Random) -> dict:
     hooks: dict = {}
     if rng.random() < 0.3:
@@ -282,8 +322,14 @@ def random_schedule(rng: random.Random) -> dict:
         k = rng.choice(sorted(RECOVERABLE_HOOKS))
         hooks[d] = {k: rng.choice(RECOVERABLE_HOOKS[k])}
     steps = [random_fault(rng) for _ in range(rng.randint(1, 3))]
+    if rng.random() < 0.1:
+        steps += random_suspend(rng)
     steps += [random_op(rng) for _ in range(rng.randint(1, 4))]
-    return normalize({"version": 1, "seed": rng.randrange(1 << 30), "hooks": hooks, "steps": steps})
+    s = {"version": 1, "seed": rng.randrange(1 << 30), "hooks": hooks, "steps": steps}
+    if rng.random() < 0.15:
+        k = rng.choice(sorted(RECOVERABLE_OP_HOOKS))
+        s["op_env"] = {OWNER: {k: rng.choice(RECOVERABLE_OP_HOOKS[k])}}
+    return normalize(s)
 
 
 def normalize(s: dict) -> dict:
@@ -297,8 +343,10 @@ def mutate(parent: dict, rng: random.Random) -> dict:
     for _ in range(rng.randint(1, 3)):
         faults = [st for st in s["steps"] if "fault" in st]
         r = rng.random()
-        if r < 0.25:
+        if r < 0.22:
             s["steps"].append(random_fault(rng))
+        elif r < 0.25:
+            s["steps"].extend(random_suspend(rng))
         elif r < 0.40:
             s["steps"].append(random_op(rng))
         elif r < 0.55 and len(faults) > 1:
@@ -309,6 +357,13 @@ def mutate(parent: dict, rng: random.Random) -> dict:
         elif r < 0.90 and faults:
             st = rng.choice(faults)
             st["dur"] = round(max(1.0, st["dur"] * rng.choice([0.25, 0.5, 2, 3])), 1)
+        elif r < 0.95:
+            k = rng.choice(sorted(RECOVERABLE_OP_HOOKS))
+            env = s.setdefault("op_env", {}).setdefault(OWNER, {})
+            if k in env:
+                del env[k]
+            else:
+                env[k] = rng.choice(RECOVERABLE_OP_HOOKS[k])
         else:
             d = rng.choice(DEVICES)
             k = rng.choice(sorted(RECOVERABLE_HOOKS))
@@ -669,7 +724,8 @@ class World:
             extra_env: dict | None = None) -> tuple[int | None, str, str, float]:
         """Run one CLI command as device d. rc None means it overran `timeout`."""
         t0 = time.monotonic()
-        # A schedule's `op_env` (diagnosis variants only, e.g. TUNLION_LOG)
+        # A schedule's `op_env` (diagnosis variants such as TUNLION_LOG, and
+        # RECOVERABLE_OP_HOOKS)
         # reaches the commands a device runs; `hooks` reach only its daemon.
         env = {**getattr(self, "op_env", {}).get(d, {}), **(extra_env or {})}
         p = subprocess.Popen(self.as_dev(d, args), env=self.env_for(d, env), stdout=subprocess.PIPE,
@@ -2102,6 +2158,9 @@ def run_schedule(w: World, sched: dict, label: str) -> dict:
                                         "what": f"{d} daemon does not answer its control socket after heal"})
             if d not in verdict["thread_dumps"]:
                 verdict["thread_dumps"][d] = thread_dump(w.daemons[d].pid)
+    # O16: connected, but heard? Before the checks below, so only the daemons'
+    # own sockets are there to sample.
+    verdict["findings"].extend(unheard_signaling(w, [d for d, (st, _) in seen.items() if st == "connected"]))
     post = []
     # A send to a paired device rides its daemon's warm link, which a
     # signaling outage does not touch, so it says nothing about whether the
@@ -2306,6 +2365,70 @@ def stale_links(w: World, gone: str, secs: float) -> list[dict]:
             if l.get("name") == gone and l.get("warm"):
                 out.append({"oracle": "O10-stale-link", "hard": False,
                             "what": f"{d} still reports a warm link to {gone} after {secs:.0f}s of total silence: {l}"})
+    return out
+
+
+def server_sockets(ss_out: str) -> dict[str, dict]:
+    """`ss -tinH` output (one socket line, then its indented info line) to
+    {local:port: {"backoff": n, "unacked": n, "send_q": n}}."""
+    out: dict[str, dict] = {}
+    cur = None
+    for ln in ss_out.splitlines():
+        if not ln.strip():
+            continue
+        if not ln[0].isspace():
+            f = ln.split()
+            # State Recv-Q Send-Q Local Peer (with or without the state column).
+            if f and not f[0].isdigit():
+                f = f[1:]
+            if len(f) >= 4:
+                cur = f[2]
+                out[cur] = {"backoff": 0, "unacked": 0, "send_q": int(f[1]) if f[1].isdigit() else 0}
+            continue
+        if cur is None:
+            continue
+        for key in ("backoff", "unacked"):
+            m = re.search(rf"\b{key}:(\d+)", ln)
+            if m:
+                out[cur][key] = int(m.group(1))
+    return out
+
+
+def judge_unheard(first: dict[str, dict], second: dict[str, dict], d: str) -> list[dict]:
+    """O16 on two samples of device d's server sockets taken UNHEARD_RECHECK
+    apart after heal: the same connection, deep in retransmit backoff both
+    times, still holding unacknowledged data."""
+    out = []
+    for local, a in sorted(first.items()):
+        b = second.get(local)
+        if not b:
+            continue
+        if min(a["backoff"], b["backoff"]) >= UNHEARD_BACKOFF and b["unacked"] > 0:
+            out.append({"oracle": "O16-signaling-unheard", "hard": True,
+                        "what": f"{d} reports signaling connected but its server connection ({local}) has "
+                                f"had data unacknowledged for at least 25 s after heal (retransmit backoff "
+                                f"{b['backoff']}, {b['send_q']} bytes queued): the server cannot hear it"})
+    return out
+
+
+def unheard_signaling(w: World, devs: list[str]) -> list[dict]:
+    """O16 (see UNHEARD_BACKOFF): sample every connected daemon's sockets to
+    the server, twice."""
+    def sample() -> dict[str, dict[str, dict]]:
+        got = {}
+        for d in devs:
+            r = sh(["ip", "netns", "exec", w.ns(d), "ss", "-tinH", "state", "established",
+                    f"( dport = :{w.port} )"], check=False)
+            got[d] = server_sockets(r.stdout)
+        return got
+    first = sample()
+    if not any(s["backoff"] >= UNHEARD_BACKOFF for socks in first.values() for s in socks.values()):
+        return []
+    time.sleep(UNHEARD_RECHECK)
+    second = sample()
+    out = []
+    for d in devs:
+        out.extend(judge_unheard(first[d], second[d], d))
     return out
 
 
@@ -2813,6 +2936,8 @@ def cmd_hookcheck(worlds: list[World], out: Path, repeat: int = 3, first=None) -
     lock = threading.Lock()
     items = [(hook, val, i) for hook, values in sorted(RECOVERABLE_HOOKS.items()) for val in values
              for i in range(repeat)]
+    items += [(hook, val, i) for hook, values in sorted(RECOVERABLE_OP_HOOKS.items()) for val in values
+              for i in range(repeat)]
     fails: dict[str, int] = {}
 
     def job(w: World) -> None:
@@ -2821,7 +2946,11 @@ def cmd_hookcheck(worlds: list[World], out: Path, repeat: int = 3, first=None) -
                 if not items:
                     return
                 hook, val, i = items.pop(0)
-            sched = {"version": 1, "seed": 0, "hooks": {"bravo": {hook: val}},
+            # A daemon hook on the receiver; an op hook on the commands of the
+            # owner, who sends.
+            on_op = hook in RECOVERABLE_OP_HOOKS
+            sched = {"version": 1, "seed": 0, "hooks": {} if on_op else {"bravo": {hook: val}},
+                     **({"op_env": {OWNER: {hook: val}}} if on_op else {}),
                      "steps": [{"at": 1.0, "fault": "net.impair", "target": "charlie", "dur": 2.0,
                                 "args": {"delay_ms": 10, "dup": 0, "jitter_ms": 0, "loss": 0, "reorder": 0}},
                                {"at": 3.0, "op": "send", "src": OWNER, "dst": "bravo", "kib": 256},
@@ -3097,6 +3226,34 @@ def selftest_lockchurn() -> None:
     assert any(f["fault"] == "host.lockchurn" and "target" not in f for f in faults), "host.lockchurn never drawn"
 
 
+def selftest_unheard() -> None:
+    """O16 on `ss -tinH state established` output: the #761 socket (backoff 8,
+    data queued, measured on a lease) is a finding when it is still so at the
+    recheck; a healthy socket, a socket whose retransmit got through, and a
+    connection replaced by a new one are not."""
+    stuck = ("0      13758  10.91.1.1:41234  10.91.1.254:8156\n"
+             "\t cubic wscale:7,7 rto:51968 backoff:8 rtt:0.3/0.1 mss:1448 cwnd:1 unacked:12"
+             " lastsnd:2000 lastack:62000\n")
+    healthy = ("0      0      10.91.1.1:41240  10.91.1.254:8156\n"
+               "\t cubic wscale:7,7 rto:204 rtt:0.3/0.1 mss:1448 cwnd:10 lastsnd:900 lastack:900\n")
+    a, h = server_sockets(stuck), server_sockets(healthy)
+    assert a == {"10.91.1.1:41234": {"backoff": 8, "unacked": 12, "send_q": 13758}}, a
+    assert h["10.91.1.1:41240"]["backoff"] == 0, h
+    f = judge_unheard(a, a, "alpha")
+    assert [x["oracle"] for x in f] == ["O16-signaling-unheard"] and f[0]["hard"] and "alpha" in f[0]["what"], f
+    assert judge_unheard(h, h, "alpha") == []
+    acked = server_sockets(healthy.replace("41240", "41234"))
+    assert judge_unheard(a, acked, "alpha") == [], "the retransmit got through"
+    assert judge_unheard(a, h, "alpha") == [], "a new connection is not the stuck one"
+    rng = random.Random(3)
+    for _ in range(200):
+        iso, frz = random_suspend(rng)
+        assert iso["target"] == frz["target"] and iso["at"] < frz["at"] < iso["at"] + iso["dur"]
+        assert frz["at"] + frz["dur"] > iso["at"] + iso["dur"], "wakes after the network is back"
+    drew = [random_schedule(rng) for _ in range(400)]
+    assert any(s.get("op_env", {}).get(OWNER) for s in drew), "op hooks never drawn"
+
+
 def cmd_selftest() -> int:
     rng = random.Random(1)
     for _ in range(500):
@@ -3269,6 +3426,7 @@ def cmd_selftest() -> int:
     selftest_cold_and_recovery()
     selftest_disk_slow()
     selftest_lockchurn()
+    selftest_unheard()
     print("selftest ok")
     return 0
 
