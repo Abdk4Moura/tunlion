@@ -1,0 +1,74 @@
+# nfpm config for the tunlion CLI .deb and .rpm: one file, both formats.
+# packaging/linux/build-packages.sh stages the inputs in a temp dir, runs nfpm
+# from there (the src paths are relative to it) and exports the variables
+# used below. Run that script, not nfpm on this file directly.
+#
+# Ownership rule (docs/packaging-repos.md, "Package relationships"):
+#   - this package, `tunlion`, owns /usr/bin/tunlion and
+#     /usr/share/tunlion/install.json, and provides the virtual `tunlion-cli`;
+#   - anything that needs the CLI depends on `tunlion-cli`, not `tunlion`;
+#   - a future `tunlion-desktop` that bundles /usr/bin/tunlion declares
+#     Provides: tunlion-cli and Conflicts: tunlion (deb: also Replaces: tunlion)
+#     and ships its own install.json with "source":"desktop". The two then
+#     swap cleanly and are never installed together.
+name: tunlion
+arch: ${TUNLION_PKG_ARCH}
+platform: linux
+version: ${TUNLION_PKG_VERSION}
+# The version strings are already in package form (0.9.4 or
+# 0.9.4+edge.<utc timestamp>.g<sha>); nfpm must not reinterpret them.
+version_schema: none
+release: "1"
+section: net
+priority: optional
+maintainer: Tunlion <packages@tunlion.autumated.com>
+description: |-
+  Peer-to-peer file transfer, shell and port forwarding between your devices
+  The tunlion CLI sends files to any terminal or browser, shells into your
+  machines, forwards ports and mounts folders over an end-to-end encrypted,
+  crypto-addressed link. Static binary, no runtime dependencies.
+vendor: Tunlion
+homepage: https://tunlion.autumated.com
+license: MIT
+
+provides:
+  - tunlion-cli
+
+contents:
+  - src: ./tunlion
+    dst: /usr/bin/tunlion
+    file_info:
+      mode: 0755
+  - src: ./install.json
+    dst: /usr/share/tunlion/install.json
+    file_info:
+      mode: 0644
+  - src: ./tunlion.1.gz
+    dst: /usr/share/man/man1/tunlion.1.gz
+    file_info:
+      mode: 0644
+  - src: ./completions/tunlion.bash
+    dst: /usr/share/bash-completion/completions/tunlion
+    file_info:
+      mode: 0644
+  - src: ./completions/_tunlion
+    dst: /usr/share/zsh/site-functions/_tunlion
+    file_info:
+      mode: 0644
+  - src: ./completions/tunlion.fish
+    dst: /usr/share/fish/vendor_completions.d/tunlion.fish
+    file_info:
+      mode: 0644
+  - src: ./copyright
+    dst: /usr/share/doc/tunlion/copyright
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./postinstall.sh
+
+rpm:
+  group: Applications/Internet
+  compression: xz
+deb:
+  compression: xz

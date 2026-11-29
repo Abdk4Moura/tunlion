@@ -1,0 +1,17 @@
+[tunlion]
+name=Tunlion CLI (stable)
+baseurl=@BASE_URL@/rpm/stable
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+metadata_expire=1h
+gpgkey=https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
+
+[tunlion-edge]
+name=Tunlion CLI (edge, builds from main)
+baseurl=@BASE_URL@/rpm/edge
+enabled=0
+gpgcheck=1
+repo_gpgcheck=1
+metadata_expire=1h
+gpgkey=https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc

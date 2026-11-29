@@ -1,0 +1,185 @@
+# Publish the tunlion CLI to the signed apt and rpm repositories on R2.
+#
+#   stable  <- every successful cli-release run (a cli-vX.Y.Z tag), from the
+#              release's own x86_64-unknown-linux-musl asset
+#   edge    <- every successful publish-edge run (main), from its tunlion-edge
+#              artifact
+#
+# Packages are built from those EXISTING binaries (packaging/linux/
+# build-packages.sh, nfpm); nothing is compiled here. Only the musl x86_64
+# binary exists today, so only amd64 packages are published; arm64 follows
+# when a release matrix entry produces aarch64-unknown-linux-musl.
+#
+# This is its own workflow, triggered by workflow_run, rather than a job in
+# cli-release.yml or publish-edge.yml: publish-edge cancels in-progress runs,
+# and a cancel between the package upload and the signed metadata upload would
+# leave a suite half-written. Here each suite has its own concurrency group
+# that never cancels a running publish.
+#
+# The job only ADDS package files (packaging/repo/r2guard.py refuses any
+# overwrite or delete, and the bucket lock enforces it server side) and
+# rewrites metadata. Pruning is the owner-run pkg-prune workflow.
+#
+# Until the owner configures the secrets (docs/packaging-repos.md), every run
+# ends green with a notice saying publishing is not enabled.
+name: pkg-publish
+
+on:
+  workflow_run:
+    workflows: [cli-release, publish-edge]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "stable or edge"
+        type: choice
+        options: [stable, edge]
+        required: true
+      source:
+        description: "stable: the tag (cli-vX.Y.Z). edge: a successful publish-edge run id."
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+concurrency:
+  group: pkg-repo-${{ github.event.inputs.suite || (github.event.workflow_run.name == 'cli-release' && 'stable' || 'edge') }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SUITE: ${{ github.event.inputs.suite || (github.event.workflow_run.name == 'cli-release' && 'stable' || 'edge') }}
+      SOURCE: ${{ github.event.inputs.source || (github.event.workflow_run.name == 'cli-release' && github.event.workflow_run.head_branch || github.event.workflow_run.id) }}
+      EDGE_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Publishing enabled?
+        id: gate
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+          R2_PKG_ACCESS_KEY_ID: ${{ secrets.R2_PKG_ACCESS_KEY_ID }}
+          R2_PKG_SECRET_ACCESS_KEY: ${{ secrets.R2_PKG_SECRET_ACCESS_KEY }}
+          R2_PKG_ENDPOINT: ${{ secrets.R2_PKG_ENDPOINT }}
+          R2_PKG_BUCKET: ${{ secrets.R2_PKG_BUCKET }}
+        run: |
+          missing=""
+          for v in PKG_GPG_PRIVATE_KEY PKG_GPG_PASSPHRASE R2_PKG_ACCESS_KEY_ID R2_PKG_SECRET_ACCESS_KEY R2_PKG_ENDPOINT R2_PKG_BUCKET; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice title=apt/rpm publishing not enabled::Skipping the $SUITE publish of $SOURCE. Missing secrets:$missing. See docs/packaging-repos.md."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$SUITE" = stable ] && [[ "$SOURCE" == *-* ]]; then
+            echo "::notice title=prerelease not published::$SOURCE is a prerelease tag; the stable suite carries plain X.Y.Z releases only."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      # The packaging scripts always come from main, so a fix to the guard
+      # applies to every publish, including a dispatch for an old tag.
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Tools
+        if: steps.gate.outputs.enabled == 'true'
+        run: bash packaging/repo/install-tools.sh
+
+      - name: Fetch the stable release binary
+        if: steps.gate.outputs.enabled == 'true' && env.SUITE == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a stable cli tag: $SOURCE"; exit 1; }
+          mkdir -p in && cd in
+          gh release download "$SOURCE" -R "$GITHUB_REPOSITORY" \
+            -p tunlion-x86_64-unknown-linux-musl.tar.gz -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          gh attestation verify tunlion-x86_64-unknown-linux-musl.tar.gz -R "$GITHUB_REPOSITORY"
+          tar -xzf tunlion-x86_64-unknown-linux-musl.tar.gz tunlion
+          echo "VERSION=${SOURCE#cli-v}" >> "$GITHUB_ENV"
+
+      - name: Fetch the edge artifact
+        if: steps.gate.outputs.enabled == 'true' && env.SUITE == 'edge'
+        uses: actions/download-artifact@v4
+        with:
+          name: tunlion-edge
+          path: in
+          run-id: ${{ env.SOURCE }}
+          github-token: ${{ github.token }}
+
+      - name: Edge version
+        if: steps.gate.outputs.enabled == 'true' && env.SUITE == 'edge'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd in && sha256sum -c SHA256SUMS)
+          sha="$EDGE_SHA"
+          if [ -z "$sha" ]; then
+            sha="$(gh run view "$SOURCE" -R "$GITHUB_REPOSITORY" --json headSha,workflowName,conclusion \
+              --jq 'select(.workflowName == "publish-edge" and .conclusion == "success") | .headSha')"
+          fi
+          [ -n "$sha" ] || { echo "::error::$SOURCE is not a successful publish-edge run"; exit 1; }
+          git fetch --depth 1 origin "$sha"
+          echo "VERSION=$(bash packaging/linux/edge-version.sh "$sha")" >> "$GITHUB_ENV"
+
+      - name: Build packages
+        if: steps.gate.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x in/tunlion
+          in/tunlion --version
+          echo "DIGEST=$(sha256sum in/tunlion | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          SOURCE_DATE_EPOCH="$(stat -c %Y in/tunlion)" \
+            bash packaging/linux/build-packages.sh in/tunlion "$VERSION" "$SUITE" out amd64
+          ls -l out
+
+      - name: Signing key
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: bash packaging/repo/import-key.sh "$RUNNER_TEMP/signer" >> "$GITHUB_ENV"
+
+      - name: Publish (add-only)
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_PKG_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_PKG_SECRET_ACCESS_KEY }}
+          R2_PKG_ENDPOINT: ${{ secrets.R2_PKG_ENDPOINT }}
+          R2_PKG_BUCKET: ${{ secrets.R2_PKG_BUCKET }}
+          PKG_BASE_URL: ${{ vars.PKG_BASE_URL }}
+        run: bash packaging/repo/publish.sh "$SUITE" out "$DIGEST"
+
+      - name: Verify what is published
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_PKG_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_PKG_SECRET_ACCESS_KEY }}
+          R2_PKG_ENDPOINT: ${{ secrets.R2_PKG_ENDPOINT }}
+          R2_PKG_BUCKET: ${{ secrets.R2_PKG_BUCKET }}
+        run: |
+          # Verify against the public key users are told to install (the one
+          # committed in the repo), so a signing key that does not match it
+          # fails here instead of on every user's apt update.
+          key=packaging/repo/tunlion-archive-key.asc
+          if [ ! -f "$key" ]; then
+            echo "::warning::$key is not committed yet; verifying against the signing key itself. See docs/packaging-repos.md step 7."
+            gpg --batch --armor --export "$PKG_GPG_KEYID" > "$RUNNER_TEMP/repo-key.asc"
+            key="$RUNNER_TEMP/repo-key.asc"
+          fi
+          python3 packaging/repo/check-published.py remote "$SUITE" --keyring "$key"

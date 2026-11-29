@@ -285,7 +285,7 @@ if ($DryRun) {
         }
     }
     if ($Uninstall) {
-        Say "  would remove: tunlion.exe and wintun.dll from $InstallDir"
+        Say "  would remove: tunlion.exe, wintun.dll and install.json from $InstallDir"
         Say "  would remove: $InstallDir from the $Scope PATH"
         Say '  would remove: the Tunlion logon autostart entry'
         Say '  would remove: tl.cmd only if it is the Tunlion-managed launcher'
@@ -307,7 +307,7 @@ if ($Uninstall) {
 
     Remove-FromPath $Scope $InstallDir
     Remove-TlLauncher $InstallDir
-    foreach ($f in @('tunlion.exe', 'wintun.dll')) {
+    foreach ($f in @('tunlion.exe', 'wintun.dll', 'install.json')) {
         Remove-FileWithRetry (Join-Path $InstallDir $f)
     }
     Remove-StaleOld $InstallDir
@@ -462,6 +462,15 @@ try {
     # Not running any more: nothing to keep.
     Remove-StaleOld $InstallDir
     if (-not (Test-Path -LiteralPath $exe)) { Die 'install failed: tunlion.exe not found in the archive' }
+
+    # Install receipt beside tunlion.exe: tells `tunlion update` this copy came
+    # from this installer and may replace itself. Format and lookup order:
+    # cli/src/platform/install_source.rs. Best effort, never fatal.
+    try {
+        $receipt = [ordered]@{ source = 'install-sh'; channel = 'stable'; pkg = 'tunlion'; bin = $exe }
+        Set-Content -LiteralPath (Join-Path $InstallDir 'install.json') -Encoding Ascii -Force `
+            -Value ($receipt | ConvertTo-Json -Compress)
+    } catch { }
 
     # --------------------------------------------------------- short command
     # `tl` is convenient but not globally reserved. Never overwrite a command

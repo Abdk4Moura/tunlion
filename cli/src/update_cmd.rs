@@ -16,6 +16,7 @@ use crate::REPO;
 use crate::ctl;
 use crate::daemon_alive;
 use crate::platform;
+use crate::platform::{Channel, DetectedBy, Detection, InstallSource, UpdateAction};
 use crate::release_target;
 use crate::sha256_hex;
 use crate::ui;
@@ -25,6 +26,38 @@ use std::io::Read;
 use std::time::Duration;
 
 pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
+    // Who owns this file decides what `update` may do, and it is decided
+    // before any network call: a package-manager install is never written
+    // over, whatever the release API says.
+    let found = platform::Detection::detect();
+    let json = crate::exit_codes::json_mode();
+    match found.source.update_action() {
+        UpdateAction::SelfUpdate => {}
+        action => {
+            managed_install(&found, action, check_only, beta, json);
+            return Ok(());
+        }
+    }
+    // Channel coherence: an edge copy is offered edge builds only. Releases
+    // are the stable channel, so a self-updating copy pinned to edge has
+    // nothing `update` may fetch for it.
+    if found.channel == Some(Channel::Edge) {
+        let msg = "this copy follows the edge channel, and `tunlion update` only fetches \
+                   stable releases; edge builds come from the apt and rpm repositories' edge \
+                   suite";
+        if json {
+            ui::json_out(&check_json(&found, "none", None, None, None, Some(msg)));
+        } else {
+            ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(&found)));
+            ui::say(msg);
+        }
+        return Ok(());
+    }
+
+    if check_only && !json {
+        ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(&found)));
+    }
+
     let client = filament_transport::http::client_builder()?
         .timeout(Duration::from_secs(60))
         .user_agent(format!("tunlion/{}", env!("CARGO_PKG_VERSION")))
@@ -89,21 +122,18 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     let tag = latest["tag_name"].as_str().unwrap_or_default().to_string();
     let latest_ver = tag.trim_start_matches("cli-v").to_string();
     let current = env!("CARGO_PKG_VERSION");
-    if key(&latest_ver) <= key(current) {
+    let available = key(&latest_ver) > key(current);
+    if json {
+        // Only `update --check` takes --json (dispatch gating).
+        ui::json_out(&check_json(&found, "self-update", None, Some(&latest_ver), Some(available), None));
+        return Ok(());
+    }
+    if !available {
         println!("tunlion {current} is already the latest (released: {latest_ver})");
         return Ok(());
     }
     println!("update available: {current} -> {latest_ver}");
     if check_only {
-        return Ok(());
-    }
-
-    // Package-manager installs (brew, winget, scoop, cargo) must be updated
-    // via their manager, not by writing over the binary.
-    let source = platform::InstallSource::detect();
-    if source != platform::InstallSource::SelfInstalled {
-        let hint = source.upgrade_hint();
-        println!("tunlion was installed via a package manager, update with: {hint}");
         return Ok(());
     }
 
@@ -341,6 +371,14 @@ pub(crate) fn restart_advice(old: Option<&OldDaemon>, answered: bool, new_ver: &
         None => "the daemon".to_string(),
     };
     let mut out = format!("{who} is still running the previous binary. Restart it to run {new_ver}:");
+    out.push_str(&restart_commands(old));
+    Some(out)
+}
+
+/// The indented command lines that restart the daemon `old` describes (the
+/// shape [`restart_advice`] prints), each line starting with a newline.
+fn restart_commands(old: Option<&OldDaemon>) -> String {
+    let mut out = String::new();
     let supervisor = old.map(|d| d.supervisor.clone()).unwrap_or(Supervisor::None);
     match supervisor {
         Supervisor::SystemdSystem => out.push_str("\n    sudo systemctl restart tunlion"),
@@ -370,7 +408,115 @@ pub(crate) fn restart_advice(old: Option<&OldDaemon>, answered: bool, new_ver: &
             }
         }
     }
-    Some(out)
+    out
+}
+
+/// One line on how this copy was installed: `installed by apt, channel
+/// stable, from /usr/share/tunlion/install.json`.
+fn describe(found: &Detection) -> String {
+    let channel = found.channel.map(|c| c.as_str()).unwrap_or("unknown");
+    let how = match &found.by {
+        DetectedBy::Receipt(p) => format!("from {}", p.display()),
+        DetectedBy::PackageDb(tool) => format!("{tool} owns {}", exe_str(found)),
+        DetectedBy::PathPattern => format!("by its path {}", exe_str(found)),
+        DetectedBy::Default => format!("no install receipt for {}", exe_str(found)),
+    };
+    let source = match found.source {
+        InstallSource::SelfInstalled => "installed manually".to_string(),
+        s => format!("installed by {}", s.as_str()),
+    };
+    format!("{source}, channel {channel}, {how}")
+}
+
+fn exe_str(found: &Detection) -> String {
+    found
+        .exe
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "this binary".to_string())
+}
+
+/// The `update --check --json` document.
+fn check_json(
+    found: &Detection,
+    action: &str,
+    command: Option<&str>,
+    latest: Option<&str>,
+    update_available: Option<bool>,
+    note: Option<&str>,
+) -> Value {
+    let receipt = match &found.by {
+        DetectedBy::Receipt(p) => Value::from(p.display().to_string()),
+        _ => Value::Null,
+    };
+    let package_db = match &found.by {
+        DetectedBy::PackageDb(tool) => Value::from(*tool),
+        _ => Value::Null,
+    };
+    serde_json::json!({
+        "ok": true,
+        "verb": "update",
+        "current": env!("CARGO_PKG_VERSION"),
+        "exe": found.exe.as_ref().map(|p| p.display().to_string()),
+        "source": found.source.as_str(),
+        "channel": found.channel.map(|c| c.as_str()),
+        "detected_by": found.by.as_str(),
+        "receipt": receipt,
+        "package_db": package_db,
+        "action": action,
+        "command": command,
+        "latest": latest,
+        "update_available": update_available,
+        "note": note,
+    })
+}
+
+/// `update` on a copy something else owns: say who, print its command, and
+/// never touch the file. A package install's version is the package
+/// manager's to answer, so no release lookup happens here (and an edge
+/// package is never offered a stable release).
+fn managed_install(found: &Detection, action: UpdateAction, check_only: bool, beta: bool, json: bool) {
+    let source = found.source;
+    let (action_name, command) = match action {
+        UpdateAction::PackageManager(cmd) => ("package-manager", Some(cmd)),
+        UpdateAction::DesktopApp => ("desktop-app", None),
+        UpdateAction::SelfUpdate => unreachable!("self-update is not a managed install"),
+    };
+    let beta_note = beta.then(|| match source.channel_switch_hint() {
+        Some(h) => format!("--beta changes nothing here, because {} manages this copy. {h}", source.as_str()),
+        None => format!("--beta changes nothing here, because {} manages this copy", source.as_str()),
+    });
+    if json {
+        ui::json_out(&check_json(found, action_name, command, None, None, beta_note.as_deref()));
+        return;
+    }
+    ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(found)));
+    match command {
+        Some(cmd) => ui::say(&format!(
+            "{} manages this file, so `tunlion update` leaves it alone. Update with:\n    {cmd}",
+            source.as_str()
+        )),
+        None => ui::say(
+            "this copy is updated by the Tunlion desktop app, so `tunlion update` leaves it \
+             alone. Use the desktop app's own updater.",
+        ),
+    }
+    if let Some(note) = beta_note {
+        ui::say(&note);
+    }
+    if check_only {
+        return;
+    }
+    // The package upgrade replaces the file but not a daemon already running
+    // it. Say how to restart one, without starting anything.
+    let old = daemon_alive().map(OldDaemon::probe);
+    if let Some(d) = old.as_ref() {
+        ui::say(&format!(
+            "after upgrading, restart the daemon (pid {}) so it runs the new binary:{}",
+            d.pid,
+            restart_commands(Some(d))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +616,66 @@ mod tests {
         );
         assert_eq!(up_flags_from_argv(&argv(&["tunlion", "status"])), None);
         assert_eq!(up_flags_from_argv(&argv(&["up"])), None, "argv[0] is the program, never the verb");
+    }
+
+    fn detection(source: InstallSource, channel: Option<Channel>, by: DetectedBy) -> Detection {
+        Detection { exe: Some("/usr/bin/tunlion".into()), source, channel, by }
+    }
+
+    #[test]
+    fn check_json_names_the_source_channel_and_command() {
+        let d = detection(
+            InstallSource::Apt,
+            Some(Channel::Stable),
+            DetectedBy::Receipt("/usr/share/tunlion/install.json".into()),
+        );
+        let v = check_json(&d, "package-manager", Some(InstallSource::Apt.upgrade_hint()), None, None, None);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["verb"], "update");
+        assert_eq!(v["source"], "apt");
+        assert_eq!(v["channel"], "stable");
+        assert_eq!(v["detected_by"], "receipt");
+        assert_eq!(v["receipt"], "/usr/share/tunlion/install.json");
+        assert_eq!(v["action"], "package-manager");
+        assert_eq!(v["command"], "sudo apt update && sudo apt install --only-upgrade tunlion");
+        assert!(v["latest"].is_null());
+
+        let d = detection(InstallSource::Rpm, None, DetectedBy::PackageDb("rpm"));
+        let v = check_json(&d, "package-manager", Some("sudo dnf upgrade tunlion"), None, None, None);
+        assert!(v["channel"].is_null(), "no receipt, no channel claim");
+        assert_eq!(v["package_db"], "rpm");
+        assert!(v["receipt"].is_null());
+
+        let d = detection(InstallSource::InstallSh, Some(Channel::Stable), DetectedBy::Receipt("/r".into()));
+        let v = check_json(&d, "self-update", None, Some("9.9.9"), Some(true), None);
+        assert_eq!(v["source"], "install-sh");
+        assert_eq!(v["update_available"], true);
+        assert_eq!(v["latest"], "9.9.9");
+    }
+
+    #[test]
+    fn describe_says_who_installed_it_and_how_we_know() {
+        let d = detection(
+            InstallSource::Rpm,
+            Some(Channel::Edge),
+            DetectedBy::Receipt("/usr/share/tunlion/install.json".into()),
+        );
+        assert_eq!(
+            describe(&d),
+            "installed by rpm, channel edge, from /usr/share/tunlion/install.json"
+        );
+        let d = detection(InstallSource::Apt, None, DetectedBy::PackageDb("dpkg-query"));
+        assert_eq!(describe(&d), "installed by apt, channel unknown, dpkg-query owns /usr/bin/tunlion");
+        let d = detection(InstallSource::SelfInstalled, None, DetectedBy::Default);
+        assert!(describe(&d).starts_with("installed manually"), "{}", describe(&d));
+    }
+
+    #[test]
+    fn restart_commands_are_the_advice_lines() {
+        let d = daemon(Supervisor::SystemdUser, Some(&["--shell"]));
+        assert_eq!(restart_commands(Some(&d)), "\n    systemctl --user restart tunlion");
+        let a = restart_advice(Some(&d), true, "0.9.2").unwrap();
+        assert!(a.ends_with(&restart_commands(Some(&d))), "{a}");
     }
 
     #[test]

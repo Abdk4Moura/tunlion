@@ -27,6 +27,7 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Demote { .. }
             | Cmd::Dashboard { .. }
             | Cmd::Requests { action: None }
+            | Cmd::Update { check: true, .. }
     )
 }
 

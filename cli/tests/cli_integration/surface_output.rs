@@ -31,7 +31,7 @@ fn budget() -> BTreeMap<&'static str, usize> {
         ("add_for.rs", 11),
         ("mount_cmd.rs", 8),
         ("recv_cmd.rs", 8),
-        ("update_cmd.rs", 8),
+        ("update_cmd.rs", 7),
         ("send_cmd.rs", 7),
         // sync_cmd.rs: three println! sites, all `--json` envelopes on stdout
         // (per-file JSONL, the final summary, the error envelope). Human

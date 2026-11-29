@@ -1,0 +1,156 @@
+# Proof that the apt and rpm repositories work, without touching R2.
+#
+# Builds this commit's CLI (musl, the pr-build profile), then runs
+# packaging/repo/e2e.sh: the real publish scripts against a local S3 server (moto)
+# with a throwaway signing key generated in the job, `apt-get install` in
+# Debian and `dnf install` in Fedora with signature checks ON (signed-by
+# keyring; gpgcheck=1, repo_gpgcheck=1), `tunlion update` deferring to the
+# package manager, N -> N+1 upgrades on both, the edge suite, and the
+# add-only negatives (no overwrite, no delete, tamper detection).
+name: pkg-repos
+
+on:
+  pull_request:
+    paths:
+      - "packaging/linux/**"
+      - "packaging/repo/**"
+      - "cli/src/update_cmd.rs"
+      - "cli/src/platform/install_source.rs"
+      - "scripts/install.sh"
+      - ".github/workflows/pkg-repos.yml"
+      - ".github/workflows/pkg-publish.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packaging/linux/**"
+      - "packaging/repo/**"
+      - "cli/src/update_cmd.rs"
+      - "cli/src/platform/install_source.rs"
+      - "scripts/install.sh"
+      - ".github/workflows/pkg-repos.yml"
+      - ".github/workflows/pkg-publish.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkg-repos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scripts:
+    name: repo scripts (static)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck and syntax
+        run: |
+          shellcheck -S warning packaging/linux/*.sh packaging/repo/*.sh
+          sh -n packaging/linux/postinstall.sh
+          python3 -m py_compile packaging/repo/*.py
+      - name: package script under dash (what dpkg runs as /bin/sh)
+        run: |
+          set -euo pipefail
+          s=packaging/linux/postinstall.sh
+          # Fresh installs and upgrades with no daemon: silent, exit 0.
+          [ -z "$(dash "$s" configure '')" ] && [ -z "$(dash "$s" 1)" ] && [ -z "$(dash "$s" configure 1.0)" ]
+          d="$(mktemp -d)"; printf '#!/bin/sh\nwhile :; do sleep 5; done\n' > "$d/tunlion"; chmod +x "$d/tunlion"
+          "$d/tunlion" up & pid=$!
+          sleep 0.5
+          for args in "configure 1.0" "2"; do
+            # shellcheck disable=SC2086
+            out="$(dash "$s" $args)"
+            grep -q "pid.*$pid.*still on the previous binary" <<<"$out" || { echo "$out"; echo "::error::no restart advice for $args"; exit 1; }
+          done
+          kill "$pid"
+      - name: the publish path never deletes
+        run: |
+          if grep -nE "delete-object|delete-objects|s3 rm|s3 mv|s3 sync|--delete|DeleteObject" \
+               packaging/repo/publish.sh packaging/repo/r2guard.py packaging/repo/build-metadata.sh \
+               packaging/repo/sign-rpm.sh packaging/repo/import-key.sh .github/workflows/pkg-publish.yml; then
+            echo "::error::a delete call is on the publish path"; exit 1
+          fi
+          # prune.py is the only deleter, and only pkg-prune.yml runs it.
+          others="$(grep -l "packaging/repo/prune.py" .github/workflows/*.yml \
+            | grep -v -e '/pkg-prune.yml$' -e '/pkg-repos.yml$' || true)"
+          [ -z "$others" ] || { echo "::error::prune.py is referenced outside pkg-prune.yml: $others"; exit 1; }
+
+  binary:
+    name: build tunlion (musl, pr-build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/x86_64-unknown-linux-musl/pr-build/.fingerprint/
+            target/x86_64-unknown-linux-musl/pr-build/deps/
+            target/x86_64-unknown-linux-musl/pr-build/build/
+          key: pkg-repos-musl-${{ hashFiles('Cargo.lock') }}
+          restore-keys: pkg-repos-musl-
+      - name: Build
+        run: cargo build --locked --profile pr-build --manifest-path cli/Cargo.toml --target x86_64-unknown-linux-musl
+      - name: Stage
+        run: |
+          mkdir -p out
+          cp target/x86_64-unknown-linux-musl/pr-build/tunlion out/tunlion
+          strip out/tunlion
+          file out/tunlion | grep -qi static
+          out/tunlion --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-pkg-e2e
+          path: out/tunlion
+          retention-days: 3
+
+  e2e:
+    name: apt + dnf install, upgrade, negatives
+    needs: binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-pkg-e2e
+          path: in
+      - name: Tools
+        run: bash packaging/repo/install-tools.sh
+      - name: Local S3 server (moto)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          "$RUNNER_TEMP/moto/bin/pip" install -q 'moto[server]==5.1.4'
+      - name: e2e
+        shell: bash
+        env:
+          S3_SERVER: ${{ runner.temp }}/moto/bin/moto_server
+        run: |
+          set -o pipefail
+          chmod +x in/tunlion
+          bash packaging/repo/e2e.sh in/tunlion 2>&1 | tee e2e.log
+          # The pipeline status alone once hid a failed run: require the
+          # script's own completion line too.
+          grep -q "^e2e: all [0-9]* checks passed" e2e.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### pkg-repos e2e"
+            echo '```'
+            grep -E "^(PASS|FAIL|e2e:)" e2e.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
