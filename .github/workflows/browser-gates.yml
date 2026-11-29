@@ -169,6 +169,14 @@ jobs:
       - name: dashboard-ui
         run: node frontend/tests/dashboard-ui.spec.cjs
 
+      # The tray body a desktop shell shows from its icon. Built to its own
+      # directory (not into the CLI), then driven at popover size.
+      - name: tray-ui
+        run: |
+          set -e
+          (cd frontend && node node_modules/.bin/vite build --config vite.tray.config.js)
+          node frontend/tests/tray-ui.spec.cjs
+
       # pake-ux drives the real backend, so it needs the Python side present.
       # Versions match capability-ci.yml so the two jobs cannot drift apart.
       - name: Install backend deps

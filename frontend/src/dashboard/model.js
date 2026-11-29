@@ -53,7 +53,7 @@ export function rows(state) {
     else line = `${word} · ${d.name} can use ${me} for: ${list(caps.map(capWord))} · ${until ? 'ends ' + utc(until) : 'no end time'}`
     return {
       name: d.name, group, line, caps, live, until, tier: p.tier, caveats: p.caveats || [],
-      state: d.state || 'active', online: d.online, status: d.status, lastSeen: d.lastSeen,
+      state: d.state || 'active', online: d.online, status: d.status, lastSeen: d.lastSeen, route: d.route || null,
     }
   })
 }

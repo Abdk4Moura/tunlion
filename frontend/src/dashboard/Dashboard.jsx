@@ -1,10 +1,19 @@
 import React from 'react'
 import { Ctx, useT, useThemeMode, useNarrow, Mark, Btn, Tag, Section, Card, Line, Row, Seg, Check, Applied, Title, Page, FONT_SANS, FONT_MONO } from './ui.jsx'
-import { signIn, getState, act, invite, startCode, cancelCode, codeStatus } from './api.js'
+import { signIn, getState, act, invite, startCode, cancelCode, codeStatus, fragmentRoute } from './api.js'
 import { rows as toRows, exposure as toExposure, history as toHistory, utc, ago, capWord, GRANTABLE } from './model.js'
 
 const NAV = [['overview', 'Overview'], ['devices', 'Devices and people'], ['codes', 'Codes and invitations'], ['asks', 'Asks'], ['exposure', 'Exposure'], ['history', 'History']]
 const PHONE_NAV = [['overview', 'Overview'], ['devices', 'Devices'], ['asks', 'Asks']]
+
+// A screen named in the fragment (`#asks`, `#device=web-vps`): how the tray,
+// and any link, opens the window on one screen. Unknown names open Overview.
+export function routeOf(hash) {
+  const r = fragmentRoute(hash)
+  const m = /^device=(.+)$/.exec(r)
+  if (m) { try { return { screen: 'device', sel: decodeURIComponent(m[1]) } } catch (e) { return { screen: 'overview', sel: null } } }
+  return { screen: NAV.some(([k]) => k === r) ? r : 'overview', sel: null }
+}
 
 export default function Dashboard() {
   const [T, toggleTheme] = useThemeMode()
@@ -12,8 +21,9 @@ export default function Dashboard() {
   const [auth, setAuth] = React.useState({ phase: 'signing' })
   const [state, setState] = React.useState(null)
   const [closed, setClosed] = React.useState(false)
-  const [screen, setScreen] = React.useState('overview')
-  const [sel, setSel] = React.useState(null)
+  const [boot] = React.useState(() => routeOf(location.hash))
+  const [screen, setScreen] = React.useState(boot.screen)
+  const [sel, setSel] = React.useState(boot.sel)
   const [toast, setToast] = React.useState(null)
   const [busy, setBusy] = React.useState(false)
   const [done, setDone] = React.useState([])
@@ -25,6 +35,9 @@ export default function Dashboard() {
 
   React.useEffect(() => {
     signIn().then((r) => {
+      // The screen was read at load; drop it from the address bar so the
+      // next link to the same screen still moves the window.
+      if (location.hash) history.replaceState(null, '', location.pathname)
       if (r.ok) { setAuth({ phase: 'in' }); refresh() } else setAuth({ phase: 'out', error: r.error })
     })
   }, [refresh])
@@ -33,6 +46,17 @@ export default function Dashboard() {
     const id = setInterval(refresh, 4000)
     return () => clearInterval(id)
   }, [auth.phase, refresh])
+  // The tray reuses this window: a new fragment moves it to that screen.
+  React.useEffect(() => {
+    const f = () => {
+      if (!fragmentRoute(location.hash)) return
+      const r = routeOf(location.hash)
+      setScreen(r.screen); setSel(r.sel)
+      history.replaceState(null, '', location.pathname)
+    }
+    window.addEventListener('hashchange', f)
+    return () => window.removeEventListener('hashchange', f)
+  }, [])
   React.useEffect(() => {
     document.body.style.background = T.bg
     document.documentElement.style.setProperty('--tl-ring', T.ink)
@@ -163,6 +187,7 @@ function Overview({ A }) {
   const people = live.filter((r) => r.group === 'remembered').length
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const hi = ex.filter((x) => x.risk === 'high').length
+  const openCodes = (state.invitations || []).length
   const stat = (n, l, to) => (
     <button type="button" onClick={() => A.go(to)} className="tl-focus" style={{ textAlign: 'left', border: '1px solid ' + T.rule, background: T.surf, borderRadius: 10, padding: '16px 18px', cursor: 'pointer', color: T.ink, display: 'grid', gap: 4, font: 'inherit' }}>
       <span style={{ font: `600 ${narrow ? 28 : 34}px/1 ${FONT_SANS}`, letterSpacing: '-.02em' }}>{n}</span><span style={{ fontSize: 13.5, color: T.sub }}>{l} →</span>
@@ -173,7 +198,7 @@ function Overview({ A }) {
       <Title sub={`Served by ${state.me.name}${state.me.owner ? ', which holds your owner key' : ''}. Every change here is written by ${state.me.name}, the device being reached.`}>Overview</Title>
       {asks.length > 0 && <Card><Section>Waiting on you</Section>{asks.map((a) => <AskCard key={a.id} a={a} A={A} />)}</Card>}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
-        {stat(online, 'devices online', 'devices')}{stat(people, narrow ? 'people' : 'people with access', 'devices')}{stat(asks.length, narrow ? 'asks' : 'asks waiting', 'asks')}
+        {stat(online, 'devices online', 'devices')}{stat(people, narrow ? 'people' : 'people with access', 'devices')}{stat(openCodes, narrow ? 'codes open' : 'codes still open', 'codes')}
       </div>
       <Card>
         <Section>Ending soon · next 7 days</Section>

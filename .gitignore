@@ -11,6 +11,7 @@ runner/.venv/
 node_modules/
 cli/tests/node_modules
 frontend/dist/
+frontend/dist-tray/
 backend/dist/
 
 # Test build artifacts
@@ -18,6 +19,7 @@ frontend/tests/.pakekeep-bundle.js
 frontend/tests/.relay-honesty-bundle.js
 frontend/tests/.relay-honesty-bundle.css
 frontend/tests/.relay-shots/
+frontend/tests/.tray-shots/
 frontend/tests/.p1-relay-bundle.js
 frontend/tests/.p5-upgrade-bundle.js
 
