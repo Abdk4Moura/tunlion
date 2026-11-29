@@ -2009,6 +2009,19 @@ async fn recv_run(
         } };
 
         loop_budget.enter("periodic");
+        // An event that dials on a held secret waits for a store read queued
+        // now, after it arrived (held_reads.rs), and this pass runs as a tick;
+        // one handed back by that read is handled against it, below.
+        let ev = match ev {
+            Some(ev) => {
+                let ev = held.intercept(ev, from_ready);
+                if ev.is_none() && held.start_read() {
+                    queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+                }
+                ev
+            }
+            None => None,
+        };
         let ev = match ev {
             Some(ev) => conn.stage_event(ev),
             None => None,
@@ -2346,13 +2359,17 @@ async fn recv_run(
                 StoreDone::HeldRead { view, pruned, gone } => {
                     // The read the held events wait for (held_reads.rs): the
                     // prune first, as each of them did inline, then the
-                    // events, handed back in arrival order.
+                    // events, handed back in arrival order. Events that
+                    // arrived while it was in flight get a read of their own.
                     let gone = devices_scan_prune(&mut devices, &pruned, &gone);
                     if !gone.is_empty() {
                         revoked_secrets.extend(gone);
                         revocation_sweep_now = true;
                     }
                     held.read_done(Arc::new(view));
+                    if held.start_read() {
+                        queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+                    }
                 }
                 StoreDone::DevicesScanned { facts } => {
                     // The devices scan's reads, done off the loop
@@ -2666,6 +2683,10 @@ async fn recv_run(
         // the hold therefore denies. Never blocks: releases and denies are
         // ordinary handler calls in this loop's turn, not spawned tasks
         // awaiting anything (the loop must stay live; see serve_exec).
+        // A held read that never came back is queued again (held_reads.rs).
+        if held.start_read() {
+            queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+        }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
             let now = Instant::now();
@@ -4188,15 +4209,8 @@ async fn recv_run(
             }
         }
 
-        // An event that dials on a held secret waits for a store read queued
-        // now, after it arrived (held_reads.rs); one handed back by that read
-        // is handled against it.
-        let Some(ev) = held.intercept(ev, from_ready) else {
-            if held.start_read() {
-                queue_held_read(&store_lane, &host, &revocation_reads, &devices);
-            }
-            continue;
-        };
+        // The store read this event waited for (held_reads.rs), for its
+        // handler only: cleared before the next wait.
         conn.store_view = ready_view.take();
         loop_budget.enter("handler");
         match ev {
@@ -10839,6 +10853,10 @@ mod state_ping_off_loop_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/devices_scan_tests.rs"]
 mod devices_scan_tests;
+
+#[cfg(test)]
+#[path = "dispatch/tests/held_reads_tests.rs"]
+mod held_reads_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/source.rs"]
