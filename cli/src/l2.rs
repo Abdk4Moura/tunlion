@@ -820,7 +820,7 @@ async fn bring_up_to_known_in_span(
                     entered_establishing = true;
                 }
                 let Some(mine) = my_id.clone() else {
-                    eprintln!("role election deferred for {pid}: local session ID unavailable");
+                    crate::ui::debug(&format!("role election deferred for {pid}: local session ID unavailable"));
                     continue;
                 };
                 let polite = match uid.as_deref() {
@@ -923,7 +923,9 @@ async fn bring_up_to_known_in_span(
                         "tunlion: still reaching '{peer_name}'... ({}s)",
                         connect_started.elapsed().as_secs()
                     ));
-                } else if role != "doctor" {
+                } else if role != "doctor" && !silent {
+                    // A reconnect is silent at every level: the terminal is
+                    // the remote display (see terminal.rs PtyOutcome::Dropped).
                     crate::ui::say(&format!(
                         "tunlion: still reaching '{peer_name}'... ({}s)",
                         connect_started.elapsed().as_secs()
@@ -1119,15 +1121,15 @@ async fn bring_up_to_known_in_span(
                         let peer_uid_for_race = match peer_uid.clone() {
                             Some(value) => value,
                             None => {
-                                eprintln!("direct role election deferred for {pid}: no peer UID");
+                                crate::ui::debug(&format!("direct role election deferred for {pid}: no peer UID"));
                                 continue;
                             }
                         };
                         let my_uid_for_race = my_uid.clone();
                         let Some(my_id_for_race) = my_id.clone() else {
-                            eprintln!(
+                            crate::ui::debug(&format!(
                                 "direct role election deferred for {pid}: local session ID unavailable"
-                            );
+                            ));
                             continue;
                         };
                         let tx = tx.clone();

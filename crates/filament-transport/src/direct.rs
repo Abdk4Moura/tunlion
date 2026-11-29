@@ -1117,7 +1117,7 @@ fn reader_task(
                     ));
                     break;
                 }
-                eprintln!("[DEAD] spawn_reader: peer={} answerer={answerer} read hdr error: {e:?}", peer_id);
+                crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} answerer={answerer} read hdr error: {e:?}", peer_id));
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(hdr)", frames, true);
                 break;
@@ -1132,7 +1132,7 @@ fn reader_task(
             // Guard against an absurd length (a corrupt/hostile peer); cap well
             // above MAX_DIRECT_PAYLOAD + the 4-byte sid.
             if len > MAX_DIRECT_PAYLOAD + 64 {
-                eprintln!("[DEAD] spawn_reader: peer={} absurd len={}", peer_id, len);
+                crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} absurd len={}", peer_id, len));
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "absurd-length", frames, true);
                 break;
@@ -1155,7 +1155,7 @@ fn reader_task(
                     ));
                     break;
                 }
-                eprintln!("[DEAD] spawn_reader: peer={} read body error kind={} err={e:?}", peer_id, kind);
+                crate::hooks::debug(&format!("[DEAD] spawn_reader: peer={} read body error kind={} err={e:?}", peer_id, kind));
                 dead.store(true, std::sync::atomic::Ordering::Relaxed);
                 note_reader_exit(&peer_id, primary, "read-error(body)", frames, true);
                 break;
@@ -1789,7 +1789,7 @@ pub async fn race_connect_answered(
     let answerer = match answerer_for(&my_uid, &peer_uid, &my_id, &peer_id) {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("direct role election failed for peer {peer_id}: {error}");
+            crate::hooks::debug(&format!("direct role election failed for peer {peer_id}: {error}"));
             return None;
         }
     };

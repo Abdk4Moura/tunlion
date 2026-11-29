@@ -667,13 +667,113 @@ pub fn is_broken_pipe_print(msg: &str) -> bool {
 /// `debug`/`trace`) at call sites so the verbosity gate is applied.
 fn emit(line: &str) {
     let line = decorate(line);
+    // An interactive shell owns the terminal: it IS the remote display, so a
+    // line written there lands in the middle of the remote screen. Divert it.
+    if PTY_OWNED.load(Ordering::Acquire) {
+        pty_log(&line);
+        return;
+    }
     clear_live();
-    err_write(&format!("{line}\n"));
+    err_write(&terminal_line(&line, RAW.load(Ordering::Acquire)));
     if let Ok(s) = STICKY.lock() {
         if let Some(st) = s.as_ref() {
             if caps().live {
                 paint_live(st);
             }
+        }
+    }
+}
+
+// ------------------------------------------------------- raw-mode terminal --
+
+/// The terminal is in raw mode (output post-processing off): a bare `\n`
+/// moves down without returning to column 0, so every line would start where
+/// the last one ended (the "staircase"). Set by whoever enables raw mode.
+static RAW: AtomicBool = AtomicBool::new(false);
+
+/// An interactive `tunlion shell` owns the terminal. Every diagnostic is
+/// diverted to the session log instead (see `pty_session_begin`).
+static PTY_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Lines diverted while a shell owned the terminal: where they went, the open
+/// file (lazily created on the first line), and how many.
+struct PtyLog {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    lines: usize,
+}
+static PTY_LOG: std::sync::Mutex<Option<PtyLog>> = std::sync::Mutex::new(None);
+
+/// How one line is written to the terminal. Pure. Cooked: the line and `\n`
+/// (the tty adds the CR). Raw: return to column 0, clear what is there, write
+/// the line, then an explicit CR LF, so no line can start mid-row.
+pub fn terminal_line(line: &str, raw: bool) -> String {
+    if raw {
+        format!("\r\x1b[2K{line}\r\n")
+    } else {
+        format!("{line}\n")
+    }
+}
+
+/// Raw mode went on or off. Lines printed while it is on use the raw form.
+pub fn set_raw(on: bool) {
+    RAW.store(on, Ordering::Release);
+}
+
+/// The session log an interactive shell diverts its diagnostics to.
+pub fn pty_session_log_path() -> std::path::PathBuf {
+    crate::settings::config_dir().join("shell-session.log")
+}
+
+/// An interactive shell now owns the terminal (raw mode is on and the screen
+/// is the remote display). Until `pty_session_end`, nothing this process
+/// prints reaches the terminal; it goes to `pty_session_log_path()`, replaced
+/// per session so it holds this session only.
+pub fn pty_session_begin() {
+    set_raw(true);
+    if let Ok(mut g) = PTY_LOG.lock() {
+        *g = Some(PtyLog { path: pty_session_log_path(), file: None, lines: 0 });
+    }
+    PTY_OWNED.store(true, Ordering::Release);
+}
+
+/// The shell released the terminal and cooked mode is back. If anything was
+/// diverted, say where it is, once, on a clean line.
+pub fn pty_session_end() {
+    PTY_OWNED.store(false, Ordering::Release);
+    set_raw(false);
+    let log = PTY_LOG.lock().ok().and_then(|mut g| g.take());
+    if let Some(note) = log.and_then(|l| pty_log_note(l.lines, &l.path)) {
+        emit(&note);
+    }
+}
+
+/// The one line that points at the diverted diagnostics. Pure.
+pub fn pty_log_note(lines: usize, path: &std::path::Path) -> Option<String> {
+    match lines {
+        0 => None,
+        1 => Some(format!("tunlion: 1 diagnostic line from this session is in {}", path.display())),
+        n => Some(format!("tunlion: {n} diagnostic lines from this session are in {}", path.display())),
+    }
+}
+
+fn pty_log(line: &str) {
+    let Ok(mut g) = PTY_LOG.lock() else { return };
+    let Some(log) = g.as_mut() else { return };
+    if log.file.is_none() {
+        log.file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log.path)
+            .ok();
+    }
+    // A log that cannot be opened loses the line; the terminal still must not
+    // get it, that is the point of owning it.
+    if let Some(f) = log.file.as_mut() {
+        let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        if writeln!(f, "{stamp} {}", strip_ansi(line)).is_ok() {
+            log.lines += 1;
         }
     }
 }
@@ -783,7 +883,7 @@ pub fn trace(line: &str) {
 /// keypress) outranks transients, progress bars wait their turn rather than
 /// hiding the question (C23: users answered questions they couldn't see).
 pub fn status(line: &str) {
-    if !caps().live {
+    if !caps().live || PTY_OWNED.load(Ordering::Acquire) {
         return;
     }
     if let Ok(s) = STICKY.lock() {
@@ -842,7 +942,8 @@ pub fn clear_status() {
 /// bare eprint would land inside whatever transient line is on screen).
 pub fn answer_echo(c: char) {
     clear_live();
-    err_write(&format!("  {} {}\n", paint(Tone::Dim, glyph_echo()), paint(Tone::Bold, &c.to_string())));
+    let line = format!("  {} {}", paint(Tone::Dim, glyph_echo()), paint(Tone::Bold, &c.to_string()));
+    err_write(&terminal_line(&line, RAW.load(Ordering::Acquire)));
 }
 
 /// A status line that survives interleaved say()s until cleared, for open
@@ -1195,6 +1296,35 @@ pub fn qr_too_tall_note(url: &str, rows_used: usize) -> Option<String> {
     (rows_used + rows > height).then(|| {
         format!("(the QR needs {rows} rows and this window has {height}; the top would be cut off)")
     })
+}
+
+#[cfg(test)]
+mod raw_terminal_tests {
+    use super::*;
+
+    /// In raw mode a bare LF does not return the carriage, so each line would
+    /// start where the last one ended. Every raw line starts at column 0 with
+    /// the row cleared and ends with an explicit CR LF.
+    #[test]
+    fn raw_lines_start_at_column_zero_and_end_crlf() {
+        let raw = terminal_line("tunlion: ICE-CONFIG peer=x", true);
+        assert!(raw.starts_with("\r\x1b[2K"));
+        assert!(raw.ends_with("\r\n"));
+        assert_eq!(raw.matches('\n').count(), 1);
+        assert!(!raw.trim_end_matches("\r\n").contains('\n'));
+        assert_eq!(terminal_line("plain", false), "plain\n");
+    }
+
+    #[test]
+    fn the_log_note_names_the_file_only_when_something_was_diverted() {
+        let p = std::path::Path::new("/x/shell-session.log");
+        assert_eq!(pty_log_note(0, p), None);
+        assert_eq!(
+            pty_log_note(1, p).unwrap(),
+            "tunlion: 1 diagnostic line from this session is in /x/shell-session.log"
+        );
+        assert!(pty_log_note(37, p).unwrap().starts_with("tunlion: 37 diagnostic lines"));
+    }
 }
 
 #[cfg(test)]
