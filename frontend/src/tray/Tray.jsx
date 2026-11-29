@@ -20,6 +20,9 @@ const THEMES = {
 // An ask accepted from the tray is allowed for one day. Details opens
 // the window, where the other lengths are.
 const ACCEPT_FOR = '1d'
+const EXTEND_DAYS = 7
+const ENDED_TEXT = 'This invitation has ended; send a new code.'
+const ENDED_RE = /invitation has ended/
 const MAX_DEVICES = 6
 
 const Ctx = React.createContext(THEMES.dark)
@@ -148,6 +151,28 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const asks = state.requests || []
   const [busy, setBusy] = React.useState(null)
+  const [confirming, setConfirming] = React.useState(null)
+  // Extend 7 days: 7 days past the current end, sent as minutes from now
+  // through the dashboard's `extend` (`grant <device> <cap> --for`).
+  const extendTo = (r) => Math.max(r.until, state.now) + EXTEND_DAYS * 86400
+  const extend = async (r) => {
+    const to = extendTo(r)
+    const dur = `${Math.ceil((to - state.now) / 60)}m`
+    // An invitation has one end, so one call moves it; otherwise each
+    // capability that has an end gets the new one.
+    const caps = r.invited ? r.caps.slice(0, 1) : r.live.filter((c) => c.valid_until).map((c) => c.action)
+    setBusy('extend-' + r.name)
+    let res = { ok: true }
+    for (const cap of caps) {
+      res = await act('extend', { device: r.name, cap, for: dur })
+      if (!res.ok) break
+    }
+    setBusy(null)
+    setConfirming(null)
+    await S.refresh()
+    if (!res.ok) say({ bad: true, text: ENDED_RE.test(res.message || '') ? ENDED_TEXT : (res.error || res.message || 'That did not work.') })
+    else say({ ok: true, text: `Applied on ${me}. ${r.name}'s access now ends ${utc(to)}.` })
+  }
   const answer = async (a, yes) => {
     setBusy(a.id)
     const r = yes
@@ -204,12 +229,26 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
         <div data-testid="ending-soon">
           <Head>Ending soon</Head>
           {soon.map((r) => (
-            <div key={r.name} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '5px 0', minHeight: 40 }}>
-              <span style={{ flex: 1, minWidth: 0, fontSize: 13.5, display: 'grid', gap: 1, lineHeight: 1.35 }}><span>{r.name}</span><span style={{ fontSize: 12, color: T.sub }}>{r.caps.map(capWord).join(', ') || 'nothing'} on {me} · ends {shortDate(r.until)}</span></span>
-              <Btn testid="tray-extend" disabled label={`Extend ${r.name} by 7 days (not available yet)`}>Extend 7 days</Btn>
+            <div key={r.name} data-testid="tray-soon" style={{ display: 'grid', gap: 6, padding: '5px 0' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 40 }}>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13.5, display: 'grid', gap: 1, lineHeight: 1.35 }}><span>{r.name}</span><span style={{ fontSize: 12, color: T.sub }}>{r.caps.map(capWord).join(', ') || 'nothing'} on {me} · ends {shortDate(r.until)}</span></span>
+                {r.until > state.now && confirming !== r.name && (
+                  <Btn testid="tray-extend" disabled={busy === 'extend-' + r.name} label={`Extend ${r.name} by ${EXTEND_DAYS} days`} onClick={() => (r.invited ? setConfirming(r.name) : extend(r))}>Extend {EXTEND_DAYS} days</Btn>
+                )}
+              </div>
+              {r.until <= state.now && <div data-testid="tray-ended" style={{ fontSize: 12.5, color: T.sub, lineHeight: 1.4 }}>{ENDED_TEXT}</div>}
+              {confirming === r.name && (
+                <div data-testid="tray-extend-confirm" style={{ display: 'grid', gap: 7 }}>
+                  <span style={{ fontSize: 13, lineHeight: 1.4 }}>Extends all of {r.name}'s access to {utc(extendTo(r))}</span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <Btn pri testid="tray-extend-go" disabled={busy === 'extend-' + r.name} onClick={() => extend(r)}>Extend</Btn>
+                    <Btn testid="tray-extend-cancel" onClick={() => setConfirming(null)}>Cancel</Btn>
+                  </div>
+                </div>
+              )}
             </div>
           ))}
-          <div style={{ fontSize: 12, color: T.sub, paddingTop: 2, lineHeight: 1.4 }}>Extending is not available yet. Each ends by itself; to keep one, make it a new code.</div>
+          <div style={{ fontSize: 12, color: T.sub, paddingTop: 2, lineHeight: 1.4 }}>Extend adds {EXTEND_DAYS} days to the end. An invited device's access has one end for everything it allows.</div>
         </div>
       )}
 

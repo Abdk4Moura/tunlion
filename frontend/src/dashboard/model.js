@@ -51,8 +51,12 @@ export function rows(state) {
     if (d.state === 'revoked') line = `cut off by ${me} · nothing allowed here`
     else if (gone) line = `ended${until ? ' ' + utc(until) : ''} · nothing allowed here`
     else line = `${word} · ${d.name} can use ${me} for: ${list(caps.map(capWord))} · ${until ? 'ends ' + utc(until) : 'no end time'}`
+    // An invited device's access has one end, its invitation's, which
+    // covers everything it allows (`devices --json` accessUntil, or caps that
+    // come from its enrolment ceiling).
+    const invited = !!d.accessUntil || live.some((c) => /ceiling/.test(c.source || ''))
     return {
-      name: d.name, group, line, caps, live, until, tier: p.tier, caveats: p.caveats || [],
+      name: d.name, group, line, caps, live, until, invited, tier: p.tier, caveats: p.caveats || [],
       state: d.state || 'active', online: d.online, status: d.status, lastSeen: d.lastSeen, route: d.route || null,
     }
   })
