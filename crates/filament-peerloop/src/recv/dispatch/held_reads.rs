@@ -30,9 +30,186 @@
 //! back (the lane runs one job at a time, so a slow read is not a lost one):
 //! a read whose job panicked comes back as `StoreDone::ReadLost`, and only
 //! then are its requests taken into a new read.
+//!
+//! A read that panics every time must not spin the loop: after a loss the
+//! next read of that kind waits out a backoff (`LossLadder`: 100 ms,
+//! doubling, at most 30 s), reset by the next read of that kind that comes
+//! back. Its waiters keep waiting meanwhile; nothing is ever served without
+//! a read of its own.
+//!
+//! A read that never comes back at all stalls everything behind it, so the
+//! lane's running job is watched (`LaneWatch`): past `LANE_STUCK` it is
+//! reported (the log, and `read_lane` in the `cap-status` reply), never
+//! replaced or applied to anything. And a peer's events held behind a read
+//! are bounded (`PEER_HELD_MAX`, `PEER_HELD_BYTES`): past that, its held
+//! events are dropped and its link with them (`take_overflowed`), so no
+//! event of it is ever handled out of order or against another read.
+//!
+//! A held event is handled against its read only when staging hands back
+//! that very event. A link whose source is replaying swaps an arrival
+//! behind its oldest buffered event (`Conn::stage_event_swapped`): the
+//! event handed back then is another one, and is handled without the read;
+//! the held event, re-delivered later by its replay, reads the live store
+//! (a read made after it arrived, like any inline one).
 
 use super::*;
 use std::collections::VecDeque;
+
+/// The first wait after a lost read, doubled for each further loss in a row.
+pub(super) const LOSS_BASE: Duration = Duration::from_millis(100);
+/// The longest wait after lost reads.
+pub(super) const LOSS_CAP: Duration = Duration::from_secs(30);
+
+/// One kind of read's consecutive losses (its job panicked): when the next
+/// read of that kind may be queued. Pure; the loop passes the clock.
+#[derive(Default, Debug)]
+pub(super) struct LossLadder {
+    lost: u32,
+    retry_at: Option<Instant>,
+    why: Option<String>,
+}
+
+impl LossLadder {
+    /// The wait after `n` losses in a row (n >= 1).
+    pub(super) fn delay(n: u32) -> Duration {
+        let shift = n.saturating_sub(1).min(20);
+        LOSS_BASE.saturating_mul(1u32 << shift).min(LOSS_CAP)
+    }
+
+    /// A read of this kind was lost (`why`: its panic). The next waits out
+    /// the backoff. Returns the line to log when the wait grew (each step up
+    /// the ladder, the cap included, once), `None` once at the cap.
+    pub(super) fn lost(&mut self, now: Instant, kind: &str, why: &str) -> Option<String> {
+        let before = (self.lost > 0).then(|| Self::delay(self.lost));
+        self.lost = self.lost.saturating_add(1);
+        let wait = Self::delay(self.lost);
+        self.retry_at = Some(now + wait);
+        self.why = Some(why.to_string());
+        (before != Some(wait)).then(|| {
+            format!(
+                "tunlion: a {kind} store read failed ({why}); {} in a row, the next waits {} ms",
+                self.lost,
+                wait.as_millis()
+            )
+        })
+    }
+
+    /// A read of this kind came back. Returns the line to log when it ends a
+    /// run of losses.
+    pub(super) fn ok(&mut self, kind: &str) -> Option<String> {
+        let n = std::mem::take(&mut self.lost);
+        self.retry_at = None;
+        self.why = None;
+        (n > 0).then(|| format!("tunlion: a {kind} store read came back after {n} failed"))
+    }
+
+    /// May a read of this kind be queued now?
+    pub(super) fn may_start(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    pub(super) fn json(&self) -> Value {
+        json!({ "lost": self.lost, "last_error": self.why })
+    }
+}
+
+/// The ladders of the three kinds of read.
+#[derive(Default, Debug)]
+pub(super) struct ReadLosses {
+    pub(super) held: LossLadder,
+    pub(super) ctl: LossLadder,
+    pub(super) scan: LossLadder,
+}
+
+impl ReadLosses {
+    /// Does a read wait out a backoff (so the loop should tick soon)?
+    pub(super) fn backing_off(&self, now: Instant) -> bool {
+        [&self.held, &self.ctl, &self.scan].iter().any(|l| !l.may_start(now))
+    }
+}
+
+/// A read-lane job running longer than this is reported stuck.
+pub(super) const LANE_STUCK: Duration = Duration::from_secs(30);
+
+/// Watches the read lane's running job. It only reports: a stuck read is
+/// never replaced, re-queued or applied to anything (only its own result or
+/// loss ends it).
+#[derive(Default, Debug)]
+pub(super) struct LaneWatch {
+    stuck: Option<&'static str>,
+}
+
+impl LaneWatch {
+    /// The job running now (its label and how long it has run), if any, and
+    /// how many events are held. Returns the line to log on a change: newly
+    /// stuck, or no longer.
+    pub(super) fn observe(&mut self, running: Option<(&'static str, Duration)>, held: usize) -> Option<String> {
+        match (running.filter(|(_, age)| *age >= LANE_STUCK), self.stuck) {
+            (Some((label, age)), None) => {
+                self.stuck = Some(label);
+                Some(format!(
+                    "tunlion: a {label} store read has run {}s and has not come back; {held} held events, warm-link requests and the devices scan wait behind it",
+                    age.as_secs()
+                ))
+            }
+            (None, Some(label)) => {
+                self.stuck = None;
+                Some(format!("tunlion: the stuck {label} store read is over"))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_stuck(&self) -> bool {
+        self.stuck.is_some()
+    }
+}
+
+/// The read lane as `cap-status` reports it (`read_lane`): `stuck` while its
+/// running job is past `LANE_STUCK`, `failing` while a kind of read is lost
+/// in a row, else `ok`. Pure.
+pub(super) fn lane_health(
+    watch: &LaneWatch,
+    running: Option<(&'static str, Duration)>,
+    losses: &ReadLosses,
+    held: usize,
+) -> Value {
+    let failing = [&losses.held, &losses.ctl, &losses.scan].iter().any(|l| l.lost > 0);
+    let stuck = watch.is_stuck() || running.is_some_and(|(_, age)| age >= LANE_STUCK);
+    let state = if stuck {
+        "stuck"
+    } else if failing {
+        "failing"
+    } else {
+        "ok"
+    };
+    json!({
+        "state": state,
+        "job": running.map(|(label, _)| label),
+        "for_secs": running.map(|(_, age)| age.as_secs()),
+        "held": held,
+        "lost": {
+            "held": losses.held.json(),
+            "ctl": losses.ctl.json(),
+            "scan": losses.scan.json(),
+        },
+    })
+}
+
+/// A peer may have this many events held behind a read...
+pub(super) const PEER_HELD_MAX: usize = 8192;
+/// ...and this many bytes of them (chunks, control frames).
+pub(super) const PEER_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a held event weighs against its peer's byte bound.
+fn held_weight(ev: &Ev) -> usize {
+    match ev {
+        Ev::Sourced { inner, .. } => held_weight(inner),
+        Ev::Chunk(_, _, _, bytes) => bytes.len().max(1),
+        Ev::Control(_, v) | Ev::LocalControl(_, v) | Ev::Signal(v) => v.to_string().len().max(1),
+        _ => 1,
+    }
+}
 
 /// The sequence number of a read queued on the read lane. The lane runs its
 /// jobs one at a time, in order, so a lower number is a read queued, and
@@ -60,6 +237,11 @@ pub(super) struct HeldReads {
     waiting: VecDeque<Ev>,
     inflight: Option<(ReadSeq, Vec<Ev>)>,
     ready: VecDeque<(ReadSeq, Ev, Option<Arc<crate::conn::StoreView>>)>,
+    /// Per peer: how many of its events wait (in `waiting`) and their bytes.
+    backlog: HashMap<String, (usize, usize)>,
+    /// Peers whose backlog ran over, their held events dropped: the loop
+    /// drops their links (`take_overflowed`).
+    overflowed: Vec<String>,
 }
 
 /// Does `ev` itself need the store read (it dials or adopts on a held
@@ -129,6 +311,42 @@ fn mentions(ev: &Ev, pid: &str) -> bool {
 }
 
 impl HeldReads {
+    fn tally(&mut self, ev: &Ev, add: bool) {
+        let Some(pid) = signal_pid(ev) else { return };
+        let w = held_weight(ev);
+        if add {
+            let e = self.backlog.entry(pid.to_string()).or_default();
+            e.0 += 1;
+            e.1 = e.1.saturating_add(w);
+        } else if let Some(e) = self.backlog.get_mut(pid) {
+            e.0 = e.0.saturating_sub(1);
+            e.1 = e.1.saturating_sub(w);
+            if e.0 == 0 {
+                self.backlog.remove(pid);
+            }
+        }
+    }
+
+    fn retally(&mut self) {
+        self.backlog.clear();
+        let evs = std::mem::take(&mut self.waiting);
+        for e in &evs {
+            self.tally(e, true);
+        }
+        self.waiting = evs;
+    }
+
+    /// How many events wait for a read, in all.
+    pub(super) fn len(&self) -> usize {
+        self.waiting.len() + self.inflight.as_ref().map_or(0, |(_, evs)| evs.len()) + self.ready.len()
+    }
+
+    /// Peers whose held backlog ran over its bound since last asked: their
+    /// held events were dropped, and the loop drops their links.
+    pub(super) fn take_overflowed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.overflowed)
+    }
+
     fn holds_pid(&self, pid: &str) -> bool {
         self.waiting
             .iter()
@@ -166,7 +384,9 @@ impl HeldReads {
             let pid = v["id"].as_str();
             if let Some(last) = self.waiting.iter().rposition(|e| signal_pid(e) == pid) {
                 if matches!(&self.waiting[last], Ev::KnownPeer(old) if old["channel"] == v["channel"]) {
-                    self.waiting.remove(last);
+                    if let Some(old) = self.waiting.remove(last) {
+                        self.tally(&old, false);
+                    }
                 }
             }
         }
@@ -174,10 +394,32 @@ impl HeldReads {
         // server announces again on its next sync); any other event is kept.
         if self.waiting.len() >= HELD_MAX {
             if let Some(i) = self.waiting.iter().position(|e| matches!(e, Ev::KnownPeer(_))) {
-                self.waiting.remove(i);
+                if let Some(old) = self.waiting.remove(i) {
+                    self.tally(&old, false);
+                }
             }
         }
+        let pid = signal_pid(&ev).map(str::to_string);
+        self.tally(&ev, true);
         self.waiting.push_back(ev);
+        // Bounded per peer too. Every later event of a peer waits behind its
+        // first held one, so behind a read that does not come back they pile
+        // up without end. Past the bound the peer loses all its waiting
+        // events and its link (the loop drops it, `take_overflowed`): dropping
+        // only some would hand the rest over with a gap, and the dropped link
+        // makes the peer start over on a new one. A digest's re-adoption
+        // names several peers and is kept (its dials are checked when it is
+        // handled); what is in flight or ready is bounded by the read.
+        if let Some(pid) = pid {
+            let over = self.backlog.get(&pid).is_some_and(|(n, b)| *n > PEER_HELD_MAX || *b > PEER_HELD_BYTES);
+            if over {
+                self.waiting.retain(|e| signal_pid(e) != Some(pid.as_str()));
+                self.backlog.remove(&pid);
+                if !self.overflowed.contains(&pid) {
+                    self.overflowed.push(pid);
+                }
+            }
+        }
     }
 
     /// When no read is in flight and events wait: take them into a read and
@@ -190,6 +432,7 @@ impl HeldReads {
         }
         let seq = seqs.next();
         self.inflight = Some((seq, self.waiting.drain(..).collect()));
+        self.backlog.clear();
         Some(seq)
     }
 
@@ -237,6 +480,7 @@ impl HeldReads {
             for e in evs.into_iter().rev() {
                 self.waiting.push_front(e);
             }
+            self.retally();
         }
         true
     }

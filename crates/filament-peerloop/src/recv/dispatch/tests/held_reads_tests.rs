@@ -305,3 +305,263 @@ fn the_loop_ties_each_read_to_what_queued_it() {
     assert!(text[handler..handler + end].contains("match ev {"));
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
+
+// ---- a read that always panics does not spin the loop ----
+
+/// The backoff after lost reads: 100 ms, doubling, capped at 30 s; a log
+/// line for each step up (the cap once), none at the cap; reset by a read
+/// that comes back.
+#[test]
+fn lost_reads_back_off_and_log_once_per_step() {
+    let t0 = Instant::now();
+    let mut l = held_reads::LossLadder::default();
+    assert!(l.may_start(t0));
+    let mut at = t0;
+    let mut said = 0;
+    let mut waits = Vec::new();
+    for _ in 0..16 {
+        if l.lost(at, "held-event", "boom").is_some() {
+            said += 1;
+        }
+        let n = waits.len() as u32 + 1;
+        let wait = held_reads::LossLadder::delay(n);
+        waits.push(wait);
+        assert!(!l.may_start(at + wait - Duration::from_millis(1)), "loss {n} waits its whole backoff");
+        assert!(l.may_start(at + wait));
+        at += wait;
+    }
+    assert_eq!(waits[0], held_reads::LOSS_BASE);
+    assert_eq!(waits[1], Duration::from_millis(200));
+    assert_eq!(waits[2], Duration::from_millis(400));
+    assert_eq!(*waits.last().unwrap(), held_reads::LOSS_CAP);
+    assert!(waits.windows(2).all(|w| w[1] >= w[0]));
+    // 100 ms .. 25.6 s is nine steps, then the cap: ten lines, then silence.
+    assert_eq!(said, 10, "one line per step up the backoff, not one per loss");
+    assert_eq!(l.json()["lost"], 16);
+    assert_eq!(l.json()["last_error"], "boom");
+    assert!(l.ok("held-event").is_some(), "the end of a run of losses is said");
+    assert!(l.may_start(at), "a read that came back resets the backoff");
+    assert!(l.ok("held-event").is_none());
+    assert!(l.lost(at, "held-event", "boom").is_some());
+    assert!(!l.may_start(at) && l.may_start(at + held_reads::LOSS_BASE));
+}
+
+/// The loop's handling of a held read that always panics, on a 100 ms tick
+/// for a minute: reads are queued only as the backoff allows (about ten, not
+/// one per pass), and the event that waits is never handed back without a
+/// read of its own.
+#[test]
+fn a_held_read_that_always_panics_is_retried_on_a_backoff_not_a_spin() {
+    let t0 = Instant::now();
+    let mut seqs = held_reads::ReadSeqs::default();
+    let mut held = held_reads::HeldReads::default();
+    let mut losses = held_reads::ReadLosses::default();
+    assert!(held.intercept(known("a", 1), false).is_none());
+    let mut reads = 0;
+    let mut tick = Duration::ZERO;
+    while tick <= Duration::from_secs(60) {
+        let now = t0 + tick;
+        // Each pass: start_held_read's gate, then the lane loses the read.
+        if losses.held.may_start(now) {
+            if let Some(r) = held.start_read(&mut seqs) {
+                reads += 1;
+                assert!(held.read_lost(r));
+                losses.held.lost(now, "held-event", "boom");
+            }
+        }
+        assert!(held.next_ready().is_none(), "never served without a read");
+        tick += Duration::from_millis(100);
+    }
+    assert!((9..=13).contains(&reads), "{reads} reads in a minute");
+    // The store recovers: the next read is applied and the event served.
+    let now = t0 + Duration::from_secs(120);
+    assert!(losses.held.may_start(now) && !losses.backing_off(now));
+    let r = held.start_read(&mut seqs).expect("a read");
+    assert!(held.read_done(r, view_n(1)));
+    assert!(losses.held.ok("held-event").is_some());
+    assert_eq!(held.next_ready().map(|(e, v)| (n_of(&e), view_of(&v))), Some((Some(1), Some(1))));
+}
+
+/// A read job that panics on the lane comes back as `ReadLost` with its
+/// panic's message (what the backoff's log line says).
+#[tokio::test]
+async fn a_panicking_read_comes_back_lost_with_its_message() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let lane = StoreLane::start(tx);
+    lane.read(ReadLost::Held(7), || panic!("store read exploded"));
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("woken");
+    let done = lane.take_done();
+    assert!(
+        matches!(done.as_slice(), [StoreDone::ReadLost(ReadLost::Held(7), why)] if why.contains("store read exploded")),
+        "{} results",
+        done.len()
+    );
+}
+
+/// The loop's wiring: every read site is gated by its kind's backoff, a lost
+/// read climbs its ladder (and logs only what the ladder says), a read that
+/// comes back resets it, and the loop ticks fast while a read waits.
+#[test]
+fn the_loop_backs_off_after_a_lost_read() {
+    let text = super::source::production();
+    for gate in [
+        "    // After a lost read the next waits out its backoff (held_reads.rs).\n    if !losses.may_start(Instant::now()) {\n        return;\n    }\n    let Some(seq) = ctl.start_read(seqs)",
+        "    if !losses.may_start(Instant::now()) {\n        return;\n    }\n    let Some(seq) = held.start_read(seqs)",
+        "&& read_losses.scan.may_start(Instant::now())",
+        "&& !read_losses.backing_off(Instant::now())",
+        "match ladder.lost(Instant::now(), lost.kind(), &why) {",
+        "read_losses.held.ok(\"held-event\")",
+        "read_losses.ctl.ok(\"warm-link request\")",
+        "read_losses.scan.ok(\"devices scan\")",
+    ] {
+        assert!(text.contains(gate), "missing: {gate}");
+    }
+    for bare in [
+        "start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
+        "start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);",
+    ] {
+        assert!(!text.contains(bare), "a read queued without its backoff: {bare}");
+    }
+}
+
+// ---- a held event's read goes to that event only ----
+
+/// The loop handles a staged event against the held read only when staging
+/// handed back the event that read was for (conn: `stage_event_swapped`).
+#[test]
+fn the_loop_drops_the_read_when_staging_hands_back_another_event() {
+    let text = super::source::production();
+    let at = text.find("let (staged, swapped) = conn.stage_event_swapped(ev);").expect("staged with the swap reported");
+    let rest = &text[at..at + 300];
+    assert!(rest.contains("if swapped || staged.is_none() {\n                    ready_view = None;"), "{rest}");
+    let scope = text.find("let store_scope = conn.scope_store_view(ready_view.take());").expect("the scope");
+    assert!(scope > at, "the read is dropped before the handler's scope is set");
+    assert!(!text.contains("Some(ev) => conn.stage_event(ev),"), "staged without the swap reported");
+}
+
+// ---- a read that never comes back is reported, and held work is bounded ----
+
+/// A lane job past `LANE_STUCK` is said once, and again when it is over;
+/// `cap-status` reports it stuck. Nothing else is done about it.
+#[test]
+fn a_stuck_lane_read_is_reported_once_and_when_it_ends() {
+    let mut w = held_reads::LaneWatch::default();
+    let losses = held_reads::ReadLosses::default();
+    assert!(w.observe(None, 0).is_none());
+    assert!(w.observe(Some(("devices scan", Duration::from_secs(29))), 3).is_none());
+    assert_eq!(held_reads::lane_health(&w, Some(("devices scan", Duration::from_secs(29))), &losses, 3)["state"], "ok");
+    let line = w.observe(Some(("devices scan", Duration::from_secs(31))), 3).expect("said");
+    assert!(line.contains("devices scan") && line.contains("31s") && line.contains("3 held"), "{line}");
+    assert!(w.observe(Some(("devices scan", Duration::from_secs(300))), 9).is_none(), "said once");
+    let h = held_reads::lane_health(&w, Some(("devices scan", Duration::from_secs(300))), &losses, 9);
+    assert_eq!(
+        (h["state"].as_str(), h["job"].as_str(), h["for_secs"].as_u64(), h["held"].as_u64()),
+        (Some("stuck"), Some("devices scan"), Some(300), Some(9))
+    );
+    assert!(w.observe(None, 0).expect("the end is said").contains("over"));
+    assert_eq!(held_reads::lane_health(&w, None, &losses, 0)["state"], "ok");
+    let mut failing = held_reads::ReadLosses::default();
+    failing.ctl.lost(Instant::now(), "warm-link request", "boom");
+    assert_eq!(held_reads::lane_health(&w, None, &failing, 0)["state"], "failing");
+}
+
+/// The lane reports the job it is running and for how long (on the sim's
+/// paused clock, past `LANE_STUCK`), and nothing once it is done.
+async fn lane_reports_its_running_job(paused: bool) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let lane = StoreLane::start(tx);
+    assert!(lane.running_for().is_none());
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    lane.run(async move {
+        let _ = wait.await;
+        StoreDone::CertAdopted
+    });
+    for _ in 0..100 {
+        if lane.running_for().is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lane.running_for().map(|(l, _)| l), Some("job"));
+    #[cfg(feature = "sim")]
+    if paused {
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(lane.running_for().is_some_and(|(_, age)| age >= held_reads::LANE_STUCK));
+    }
+    let _ = paused;
+    let _ = go.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("woken");
+    assert!(lane.running_for().is_none());
+}
+
+#[tokio::test]
+async fn the_lane_reports_the_job_it_runs() {
+    lane_reports_its_running_job(false).await;
+}
+
+#[cfg(feature = "sim")]
+#[tokio::test(start_paused = true)]
+async fn the_lane_reports_a_job_running_past_the_stuck_bound() {
+    lane_reports_its_running_job(true).await;
+}
+
+/// Behind a read that does not come back, a peer's events pile up: past
+/// `PEER_HELD_MAX` the peer loses every waiting event (none is handed back
+/// with a gap) and is named for its link to be dropped, once; another
+/// peer's events and the read in flight are untouched.
+#[test]
+fn a_peers_held_backlog_is_bounded_by_count() {
+    let mut seqs = held_reads::ReadSeqs::default();
+    let mut held = held_reads::HeldReads::default();
+    assert!(held.intercept(known("a", 1), false).is_none());
+    assert!(held.intercept(known("b", 2), false).is_none());
+    let r = held.start_read(&mut seqs).expect("the read that will not come back");
+    assert!(held.intercept(Ev::Signal(json!({ "from": "b", "n": 0 })), false).is_none());
+    for n in 0..held_reads::PEER_HELD_MAX {
+        assert!(held.intercept(Ev::Signal(json!({ "from": "a", "n": n })), false).is_none());
+    }
+    assert!(held.take_overflowed().is_empty(), "at the bound, nothing is dropped");
+    assert!(held.intercept(Ev::Signal(json!({ "from": "a", "n": "over" })), false).is_none());
+    assert_eq!(held.take_overflowed(), vec!["a".to_string()]);
+    assert!(held.take_overflowed().is_empty(), "named once");
+    // What is left: the read in flight (a, b) and b's signal.
+    assert_eq!(held.len(), 3);
+    assert!(held.read_done(r, view_n(1)));
+    assert_eq!(held.next_ready().map(|(e, _)| n_of(&e)), Some(Some(1)));
+    assert_eq!(held.next_ready().map(|(e, _)| n_of(&e)), Some(Some(2)));
+    assert!(held.next_ready().is_none());
+    let r2 = held.start_read(&mut seqs).expect("b's signal waits for its own read");
+    assert!(held.read_done(r2, view_n(2)));
+    assert!(matches!(held.next_ready(), Some((Ev::Signal(v), _)) if v["from"] == "b"));
+    assert!(held.next_ready().is_none(), "none of a's dropped events comes back");
+}
+
+/// The same bound in bytes: chunks held behind a read that does not come
+/// back.
+#[test]
+fn a_peers_held_backlog_is_bounded_by_bytes() {
+    let mut seqs = held_reads::ReadSeqs::default();
+    let mut held = held_reads::HeldReads::default();
+    assert!(held.intercept(known("a", 1), false).is_none());
+    let _r = held.start_read(&mut seqs).expect("a read");
+    let mib = bytes::Bytes::from(vec![0u8; 1024 * 1024]);
+    for _ in 0..held_reads::PEER_HELD_BYTES / (1024 * 1024) {
+        assert!(held.intercept(Ev::Chunk("a".into(), 1, None, mib.clone()), false).is_none());
+    }
+    assert!(held.take_overflowed().is_empty());
+    assert!(held.intercept(Ev::Chunk("a".into(), 1, None, mib.clone()), false).is_none());
+    assert_eq!(held.take_overflowed(), vec!["a".to_string()]);
+    assert_eq!(held.len(), 1, "only the read in flight is left");
+}
+
+/// The loop drops the link of a peer whose held backlog ran over, saying why,
+/// and reports the lane's running job; neither re-queues nor applies a read.
+#[test]
+fn the_loop_drops_an_overflowed_peer_and_watches_the_lane() {
+    let text = super::source::production();
+    let at = text.find("for pid in held.take_overflowed() {").expect("overflow handled");
+    let body = &text[at..at + 600];
+    assert!(body.contains("conn.drop_link(&pid);") && body.contains("dropping the link to"), "{body}");
+    assert!(text.contains("lane_watch.observe(read_lane.running_for(), held.len())"));
+    assert!(text.contains("\"read_lane\": held_reads::lane_health("));
+}

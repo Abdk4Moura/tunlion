@@ -265,6 +265,22 @@ impl SourceRouting {
 
 impl Conn {
     pub fn stage_event(&mut self, ev: Ev) -> Option<(Ev, Option<net::SourceId>)> {
+        self.stage_event_swapped(ev).0
+    }
+
+    /// `stage_event`, and whether the event handed back is a DIFFERENT one
+    /// from the event staged: a replaying source swaps an arrival behind its
+    /// oldest buffered event and hands that one back instead (the arrival is
+    /// buffered and delivered later by `Ev::ReplaySource`). A caller that
+    /// tied something to the staged event (the store read a held event was
+    /// read for) must not apply it to the event handed back then.
+    pub fn stage_event_swapped(&mut self, ev: Ev) -> (Option<(Ev, Option<net::SourceId>)>, bool) {
+        let mut swapped = false;
+        let staged = self.stage_event_inner(ev, &mut swapped);
+        (staged, swapped)
+    }
+
+    fn stage_event_inner(&mut self, ev: Ev, swapped: &mut bool) -> Option<(Ev, Option<net::SourceId>)> {
         match ev {
             Ev::ReplayDeparture(pid, source, payload) => {
                 if self.sources.replay_departures.get(&pid) != Some(&(source, false)) {
@@ -376,6 +392,7 @@ impl Conn {
                         }
                         pending.bytes = bytes;
                         pending.events.push_back(*inner);
+                        *swapped = true;
                         return self.source_current(&pid, source, &older).then_some((older, Some(source)));
                     }
                     return Some((*inner, Some(source)));

@@ -6081,6 +6081,44 @@ async fn a_replay_overflow_closes_the_adopted_link_not_the_standby() {
     assert!(adopted.is_dead(), "overflow must close the adopted transport");
 }
 
+/// A held event's store read must go only to that event. When the link's
+/// source is replaying, staging swaps the arrival behind the oldest buffered
+/// event and hands THAT one back: `stage_event_swapped` says so, so the
+/// caller does not handle the older event against the read made for the
+/// arrival. The arrival itself comes back later, by its replay, unswapped.
+#[tokio::test]
+async fn a_replay_swap_says_the_event_handed_back_is_another() {
+    let (mut conn, _far, mut rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "replay-swap-view";
+    let adopted = Rec::new("adopted", &log);
+    let source = adopted.source_id().unwrap();
+    conn.links.insert(pid.into(), delegated_link(pid, adopted.clone()));
+    // Not replaying: the event handed back is the one staged.
+    let offer = |n: u64| Ev::Sourced {
+        pid: pid.into(),
+        source,
+        inner: Box::new(Ev::Control(pid.into(), json!({ "type": "file-offer", "n": n }))),
+    };
+    let (staged, swapped) = conn.stage_event_swapped(offer(0));
+    assert!(!swapped);
+    assert!(matches!(&staged, Some((Ev::Control(_, v), _)) if v["n"] == 0));
+    // Replaying with one older event buffered: the held offer E is swapped
+    // behind it, and the older event is handed back instead.
+    conn.sources.replaying_sources.insert(source, PendingSource {
+        pid: pid.into(), attempt: None, at: Instant::now(),
+        events: std::collections::VecDeque::from([Ev::Control(pid.into(), json!({ "type": "older" }))]), bytes: 1,
+    });
+    let (staged, swapped) = conn.stage_event_swapped(offer(1));
+    assert!(swapped, "the swap must be reported");
+    assert!(matches!(&staged, Some((Ev::Control(_, v), _)) if v["type"] == "older"), "{staged:?}");
+    // E comes back by its replay, as itself.
+    conn.tx.send(Ev::ReplaySource(source)).unwrap();
+    let (staged, swapped) = conn.stage_event_swapped(rx.try_recv().unwrap());
+    assert!(!swapped);
+    assert!(matches!(&staged, Some((Ev::Control(_, v), _)) if v["n"] == 1), "{staged:?}");
+}
+
 /// A registered standby source buffers until adoption, replays with its tag,
 /// and is still checked at the final gate.
 #[tokio::test]

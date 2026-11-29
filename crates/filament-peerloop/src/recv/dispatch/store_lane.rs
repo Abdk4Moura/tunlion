@@ -50,8 +50,9 @@ pub(super) enum StoreDone {
     /// The devices scan's store reads (devices_scan.rs): scan `seq`.
     DevicesScanned { seq: super::held_reads::ReadSeq, facts: super::devices_scan::ScanFacts },
     /// A read queued with `StoreLane::read` whose job panicked: it will never
-    /// come back, and what waited for it must be read again.
-    ReadLost(ReadLost),
+    /// come back, and what waited for it must be read again. With the panic's
+    /// message.
+    ReadLost(ReadLost, String),
     /// A verified `depart` lapsed the record it names (if any).
     Departed { pid: String, name: Option<String> },
     /// Owner side of a certificate renewal: decided and, when renewed,
@@ -133,22 +134,50 @@ pub(super) enum ReadLost {
     Scan(super::held_reads::ReadSeq),
 }
 
+impl ReadLost {
+    /// The kind of read, as said in the log and in `read_lane`.
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            ReadLost::Held(_) => "held-event",
+            ReadLost::Ctl(_) => "warm-link request",
+            ReadLost::Scan(_) => "devices scan",
+        }
+    }
+}
+
 pub(super) struct StoreLane {
-    pub(super) jobs: mpsc::UnboundedSender<LaneJob>,
+    pub(super) jobs: mpsc::UnboundedSender<(&'static str, LaneJob)>,
     pub(super) done: Arc<std::sync::Mutex<Vec<StoreDone>>>,
+    /// The job running now: its label and when it started. Only watched
+    /// (`LaneWatch`); nothing is ever replaced on it.
+    running: Arc<std::sync::Mutex<Option<(&'static str, Instant)>>>,
 }
 
 /// One lane job. `None` is a job that panicked: nothing to apply.
 pub(super) type LaneJob = std::pin::Pin<Box<dyn std::future::Future<Output = Option<StoreDone>> + Send>>;
 
+/// A panic's message, as far as it says one.
+pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "a panic with no message".to_string())
+}
+
 impl StoreLane {
     pub(super) fn start(wake: mpsc::UnboundedSender<Ev>) -> Self {
-        let (jobs, mut rx) = mpsc::unbounded_channel::<LaneJob>();
+        let (jobs, mut rx) = mpsc::unbounded_channel::<(&'static str, LaneJob)>();
         let done: Arc<std::sync::Mutex<Vec<StoreDone>>> = Default::default();
+        let running: Arc<std::sync::Mutex<Option<(&'static str, Instant)>>> = Default::default();
         let out = done.clone();
+        let now_running = running.clone();
         tokio::spawn(async move {
-            while let Some(job) = rx.recv().await {
-                if let Some(d) = job.await {
+            while let Some((label, job)) = rx.recv().await {
+                *now_running.lock().unwrap_or_else(|e| e.into_inner()) = Some((label, Instant::now()));
+                let d = job.await;
+                *now_running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(d) = d {
                     out.lock().unwrap_or_else(|e| e.into_inner()).push(d);
                     // Any event ends the loop's wait; this one means nothing
                     // else (see Ev::BuildWake).
@@ -156,13 +185,19 @@ impl StoreLane {
                 }
             }
         });
-        Self { jobs, done }
+        Self { jobs, done, running }
+    }
+
+    /// The job running now: its label and how long it has run.
+    pub(super) fn running_for(&self) -> Option<(&'static str, Duration)> {
+        let r = *self.running.lock().unwrap_or_else(|e| e.into_inner());
+        r.map(|(label, at)| (label, Instant::now().saturating_duration_since(at)))
     }
 
     pub(super) fn write(&self, job: impl FnOnce() -> StoreDone + Send + 'static) {
         let _ = self
             .jobs
-            .send(Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() }));
+            .send(("write", Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() })));
     }
 
     /// Queue a read that something waits for: `lost` is what comes back when
@@ -170,12 +205,16 @@ impl StoreLane {
     /// from how long it has taken.
     pub(super) fn read(&self, lost: ReadLost, job: impl FnOnce() -> StoreDone + Send + 'static) {
         let job = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-        let _ = self.jobs.send(Box::pin(async move {
-            Some(match crate::sim_rt::run_blocking(job).await {
-                Ok(Ok(done)) => done,
-                Ok(Err(_)) | Err(_) => StoreDone::ReadLost(lost),
-            })
-        }));
+        let _ = self.jobs.send((
+            lost.kind(),
+            Box::pin(async move {
+                Some(match crate::sim_rt::run_blocking(job).await {
+                    Ok(Ok(done)) => done,
+                    Ok(Err(p)) => StoreDone::ReadLost(lost, panic_message(p.as_ref())),
+                    Err(e) => StoreDone::ReadLost(lost, e.to_string()),
+                })
+            }),
+        ));
     }
 
     /// Queue an async job. It runs as its own task, so a panic in it is
@@ -183,7 +222,7 @@ impl StoreLane {
     pub(super) fn run(&self, job: impl std::future::Future<Output = StoreDone> + Send + 'static) {
         let _ = self
             .jobs
-            .send(Box::pin(async move { tokio::spawn(job).await.ok() }));
+            .send(("job", Box::pin(async move { tokio::spawn(job).await.ok() })));
     }
 
     pub(super) fn take_done(&self) -> Vec<StoreDone> {

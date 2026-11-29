@@ -1344,6 +1344,12 @@ async fn recv_run(
     // they arrived, on the read lane, and are served against it (waiting, in
     // flight since, ready).
     let mut ctl_reads: held_reads::ReadBatch<Req> = Default::default();
+    // Reads whose jobs panicked, by kind: the next of that kind waits out a
+    // backoff, so a read that always panics never spins the loop.
+    let mut read_losses = held_reads::ReadLosses::default();
+    // The read lane's running job, watched: one that does not come back is
+    // reported (log, `cap-status`), never replaced.
+    let mut lane_watch = held_reads::LaneWatch::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1839,6 +1845,16 @@ async fn recv_run(
                                 // healthy one. The host reports it; null means it has
                                 // no signaling link to describe.
                                 "signaling": host.signaling_snapshot(),
+                                // The read lane (held_reads.rs): a read that
+                                // has not come back, or keeps failing, stalls
+                                // held events, warm-link requests and the
+                                // devices scan; `status` and `doctor` say so.
+                                "read_lane": held_reads::lane_health(
+                                    &lane_watch,
+                                    read_lane.running_for(),
+                                    &read_losses,
+                                    held.len(),
+                                ),
                                 "summary": counts.summary(),
                                 // #244: the LIVE shell posture. `revoke <dev> shell`
                                 // reads this so it can say when the shell it just
@@ -1863,7 +1879,7 @@ async fn recv_run(
                             // served off a read made after it arrived
                             // (broker_fleet_rendezvous).
                             ctl_reads.push(req);
-                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
+                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host, &read_losses.ctl);
                         } else if matches!(&req.kind, ReqKind::ListPending) {
                             let mut requests = host.requests_load();
                             host.requests_expire(&mut requests);
@@ -1929,7 +1945,7 @@ async fn recv_run(
                             // arrived (the warm-link resolver reads the
                             // device store), in the "ctl-ready" phase.
                             ctl_reads.push(req);
-                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
+                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host, &read_losses.ctl);
                         }
                     }
                     #[cfg(not(unix))]
@@ -1956,7 +1972,13 @@ async fn recv_run(
                 // rides a link stream that is drained once per loop turn, and
                 // the cutting side holds that link open only for a short
                 // budget waiting for the acknowledgement.
-                if parked_opens.is_empty() && !ceremony_live && !l2::mux::warm_exec_live() {
+                // And while a read waits out its backoff after a loss, so it
+                // is queued when the backoff ends, not up to 2s later.
+                if parked_opens.is_empty()
+                    && !ceremony_live
+                    && !l2::mux::warm_exec_live()
+                    && !read_losses.backing_off(Instant::now())
+                {
                     Duration::from_secs(2)
                 } else {
                     Duration::from_millis(100)
@@ -1988,14 +2010,35 @@ async fn recv_run(
             Some(ev) => {
                 let ev = held.intercept(ev, from_ready);
                 if ev.is_none() {
-                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
+                }
+                // A peer whose held events ran over their bound lost them
+                // (held_reads.rs): its link goes too, so it starts over on a
+                // new one and nothing of it is handled with a gap.
+                for pid in held.take_overflowed() {
+                    log.critical(&format!(
+                        "tunlion: dropping the link to '{pid}': more than {} of its events (or {} MiB) waited behind a store read that has not come back",
+                        held_reads::PEER_HELD_MAX,
+                        held_reads::PEER_HELD_BYTES / (1024 * 1024)
+                    ));
+                    conn.drop_link(&pid);
                 }
                 ev
             }
             None => None,
         };
+        // A held event is handled against its read only when staging hands
+        // back that very event; when a replaying link swaps it behind an
+        // older buffered one, the one handed back reads the live store, and
+        // so does the held event when its replay delivers it (held_reads.rs).
         let ev = match ev {
-            Some(ev) => conn.stage_event(ev),
+            Some(ev) => {
+                let (staged, swapped) = conn.stage_event_swapped(ev);
+                if swapped || staged.is_none() {
+                    ready_view = None;
+                }
+                staged
+            }
             None => None,
         };
         if let Some((e, _)) = &ev {
@@ -2346,6 +2389,8 @@ async fn recv_run(
                     // (held_reads.rs, ReadBatch).
                     if !ctl_reads.read_done(seq, Arc::new(view)) {
                         log.debug(&format!("tunlion: dropped control read {seq}: not the one in flight"));
+                    } else if let Some(line) = read_losses.ctl.ok("warm-link request") {
+                        log.say(&line);
                     }
                 }
                 StoreDone::HeldRead { seq, view, pruned, gone } => {
@@ -2359,35 +2404,56 @@ async fn recv_run(
                         log.debug(&format!("tunlion: dropped held read {seq}: not the one in flight"));
                         continue;
                     }
+                    if let Some(line) = read_losses.held.ok("held-event") {
+                        log.say(&line);
+                    }
                     let gone = devices_scan_prune(&mut devices, &pruned, &gone);
                     if !gone.is_empty() {
                         revoked_secrets.extend(gone);
                         revocation_sweep_now = true;
                     }
                     held.read_done(seq, Arc::new(view));
-                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
                 }
-                StoreDone::ReadLost(lost) => {
+                StoreDone::ReadLost(lost, why) => {
                     // A read whose job panicked never comes back: what waited
-                    // for it is read again, never served on another read.
-                    log.debug(&format!("tunlion: a store read was lost ({lost:?}); reading again"));
-                    match lost {
-                        ReadLost::Held(seq) => {
-                            if held.read_lost(seq) {
-                                start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
-                            }
-                        }
-                        ReadLost::Ctl(seq) => {
-                            if ctl_reads.read_lost(seq) {
-                                start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
-                            }
-                        }
-                        ReadLost::Scan(seq) => {
-                            if let Some((forced, waiters)) = scan_in_flight.take_for(seq) {
+                    // for it is read again, never served on another read,
+                    // after a backoff that grows with each loss in a row (so
+                    // a read that always panics does not spin the loop). The
+                    // log says so once per step of the backoff.
+                    // Only the loss of the read in flight counts (a loss for
+                    // any other read is dropped, as its result would be).
+                    let mine = match lost {
+                        ReadLost::Held(seq) => held.read_lost(seq),
+                        ReadLost::Ctl(seq) => ctl_reads.read_lost(seq),
+                        ReadLost::Scan(seq) => match scan_in_flight.take_for(seq) {
+                            Some((forced, waiters)) => {
                                 revocation_waiters.extend(waiters);
                                 revocation_sweep_now |= forced;
+                                true
                             }
-                        }
+                            None => false,
+                        },
+                    };
+                    if !mine {
+                        log.debug(&format!("tunlion: dropped a lost read ({lost:?}): not the one in flight"));
+                        continue;
+                    }
+                    let ladder = match lost {
+                        ReadLost::Held(_) => &mut read_losses.held,
+                        ReadLost::Ctl(_) => &mut read_losses.ctl,
+                        ReadLost::Scan(_) => &mut read_losses.scan,
+                    };
+                    match ladder.lost(Instant::now(), lost.kind(), &why) {
+                        Some(line) => log.critical(&line),
+                        None => log.debug(&format!("tunlion: a store read was lost ({lost:?}: {why}); reading again after a backoff")),
+                    }
+                    // Queued now if its backoff allows, else by the pass
+                    // that finds it over (the read sites below each pass).
+                    match lost {
+                        ReadLost::Held(_) => start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held),
+                        ReadLost::Ctl(_) => start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host, &read_losses.ctl),
+                        ReadLost::Scan(_) => {}
                     }
                 }
                 StoreDone::DevicesScanned { seq, facts } => {
@@ -2398,6 +2464,9 @@ async fn recv_run(
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;
                     };
+                    if let Some(line) = read_losses.scan.ok("devices scan") {
+                        log.say(&line);
+                    }
                     // Forget / revoke, live. Runs FIRST so a forgotten secret is out of
                     // `devices` before anything below can re-add or dial it.
                     if let Some(sweep) = facts.sweep {
@@ -2710,7 +2779,7 @@ async fn recv_run(
         // now, each against that read and nothing else.
         loop_budget.enter("ctl-ready");
         // Requests that arrived while a read was in flight get their own.
-        start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
+        start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host, &read_losses.ctl);
         #[cfg(unix)]
         while let Some((req, view)) = ctl_reads.next_ready() {
             let _view = conn.scope_store_view(Some(view));
@@ -2721,7 +2790,12 @@ async fn recv_run(
             }
         }
         // Held events left waiting (a lost read's, say) get a read.
-        start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+        start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
+        // A read-lane job that has not come back stalls all of the above: say
+        // so (once, and again when it is over). Only said, never acted on.
+        if let Some(line) = lane_watch.observe(read_lane.running_for(), held.len()) {
+            log.critical(&line);
+        }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
             let now = Instant::now();
@@ -3661,6 +3735,7 @@ async fn recv_run(
         loop_budget.enter("devices-scan");
         if daemon
             && !scan_in_flight.is_busy()
+            && read_losses.scan.may_start(Instant::now())
             && (revocation_sweep_now || last_devices_scan.elapsed() >= Duration::from_secs(2))
         {
             last_devices_scan = Instant::now();
@@ -4394,7 +4469,7 @@ async fn recv_run(
                     // as the known-peer arm is (held_reads.rs). The digest's
                     // other work below needs no store read and runs now.
                     held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
-                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
                     // `channel_peers`; passing it here (and calling
@@ -10702,7 +10777,12 @@ fn start_ctl_read(
     seqs: &mut held_reads::ReadSeqs,
     read_lane: &StoreLane,
     host: &Arc<dyn HostServices>,
+    losses: &held_reads::LossLadder,
 ) {
+    // After a lost read the next waits out its backoff (held_reads.rs).
+    if !losses.may_start(Instant::now()) {
+        return;
+    }
     let Some(seq) = ctl.start_read(seqs) else { return };
     let host = host.clone();
     read_lane.read(ReadLost::Ctl(seq), move || StoreDone::CtlRead {
@@ -10794,7 +10874,11 @@ fn start_held_read(
     store: &Arc<dyn crate::recv::ports::RecvStore>,
     reads: &Arc<dyn crate::recv::ports::RevocationReads>,
     devices: &[(String, String)],
+    losses: &held_reads::LossLadder,
 ) {
+    if !losses.may_start(Instant::now()) {
+        return;
+    }
     let Some(seq) = held.start_read(seqs) else { return };
     let (identity, files) = (held.inflight_adopts(), held.inflight_offers());
     let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
