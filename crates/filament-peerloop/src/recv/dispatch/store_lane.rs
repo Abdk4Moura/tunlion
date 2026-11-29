@@ -49,6 +49,12 @@ pub(super) enum StoreDone {
     },
     /// The devices scan's store reads (devices_scan.rs): scan `seq`.
     DevicesScanned { seq: super::held_reads::ReadSeq, facts: super::devices_scan::ScanFacts },
+    /// The store and settings one warm-hold tick decides on: read `seq`.
+    WarmRead {
+        seq: super::held_reads::ReadSeq,
+        view: crate::conn::StoreView,
+        settings: crate::conn::WarmSettings,
+    },
     /// A read queued with `StoreLane::read` whose job panicked: it will never
     /// come back, and what waited for it must be read again. With the panic's
     /// message.
@@ -132,6 +138,7 @@ pub(super) enum ReadLost {
     Held(super::held_reads::ReadSeq),
     Ctl(super::held_reads::ReadSeq),
     Scan(super::held_reads::ReadSeq),
+    Warm(super::held_reads::ReadSeq),
 }
 
 impl ReadLost {
@@ -141,6 +148,7 @@ impl ReadLost {
             ReadLost::Held(_) => "held-event",
             ReadLost::Ctl(_) => "warm-link request",
             ReadLost::Scan(_) => "devices scan",
+            ReadLost::Warm(_) => "warm-hold",
         }
     }
 }

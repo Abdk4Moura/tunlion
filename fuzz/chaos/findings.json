@@ -660,9 +660,9 @@
    "signature": "O11-loop-budget:warm-hold",
    "status": "open",
    "pr": null,
-   "description": "warm-hold stretch over the loop budget; observed 8 times on branch commits (9a75c4b61 lan-dial debug, 248ecb623 and 1005a6855 A/B schedules), not yet on main; under investigation there",
+   "description": "warm-hold stretch over the loop budget (warm-hold/BuildWake 2251 ms under a 250 ms store read): the tick read the paired devices and the warm settings, and its dials checked bindings, inline in the loop; 3/48 on main 597de21d4 and the same on the #842 branch under the slow-store schedule (job chaos-248ecb623493-replay-1795959000-1826600); fix in progress on work/warm-hold-store-lane",
    "corpus": [],
-   "owner": "agent-ae267043fbaf851af"
+   "owner": "agent-a380bfdb1a09f048d"
   },
   {
    "signature": "O15-no-recovery-in-op:send:owner->delegate:the-receiver-is-unreachable-it-disconnected-and-did",

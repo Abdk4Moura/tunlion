@@ -113,18 +113,23 @@ impl LossLadder {
     }
 }
 
-/// The ladders of the three kinds of read.
+/// The ladders of the four kinds of read.
 #[derive(Default, Debug)]
 pub(super) struct ReadLosses {
     pub(super) held: LossLadder,
     pub(super) ctl: LossLadder,
     pub(super) scan: LossLadder,
+    pub(super) warm: LossLadder,
 }
 
 impl ReadLosses {
+    fn all(&self) -> [&LossLadder; 4] {
+        [&self.held, &self.ctl, &self.scan, &self.warm]
+    }
+
     /// Does a read wait out a backoff (so the loop should tick soon)?
     pub(super) fn backing_off(&self, now: Instant) -> bool {
-        [&self.held, &self.ctl, &self.scan].iter().any(|l| !l.may_start(now))
+        self.all().iter().any(|l| !l.may_start(now))
     }
 }
 
@@ -148,7 +153,7 @@ impl LaneWatch {
             (Some((label, age)), None) => {
                 self.stuck = Some(label);
                 Some(format!(
-                    "tunlion: a {label} store read has run {}s and has not come back; {held} held events, warm-link requests and the devices scan wait behind it",
+                    "tunlion: a {label} store read has run {}s and has not come back; {held} held events, warm-link requests, the devices scan and the warm-hold tick wait behind it",
                     age.as_secs()
                 ))
             }
@@ -174,7 +179,7 @@ pub(super) fn lane_health(
     losses: &ReadLosses,
     held: usize,
 ) -> Value {
-    let failing = [&losses.held, &losses.ctl, &losses.scan].iter().any(|l| l.lost > 0);
+    let failing = losses.all().iter().any(|l| l.lost > 0);
     let stuck = watch.is_stuck() || running.is_some_and(|(_, age)| age >= LANE_STUCK);
     let state = if stuck {
         "stuck"
@@ -192,6 +197,7 @@ pub(super) fn lane_health(
             "held": losses.held.json(),
             "ctl": losses.ctl.json(),
             "scan": losses.scan.json(),
+            "warm": losses.warm.json(),
         },
     })
 }
@@ -217,7 +223,8 @@ fn held_weight(ev: &Ev) -> usize {
 pub(super) type ReadSeq = u64;
 
 /// The loop's counter of read-lane reads (held events, warm-link control
-/// requests, devices scans share it, so their order is the lane's).
+/// requests, devices scans and warm-hold ticks share it, so their order is
+/// the lane's).
 #[derive(Default)]
 pub(super) struct ReadSeqs(ReadSeq);
 
@@ -560,8 +567,9 @@ impl<T> ReadBatch<T> {
 }
 
 /// One read at a time, for something that is not a queue of requests (the
-/// devices scan and the waiters it answers): started with a number, ended
-/// only by the result or the loss that names that number.
+/// devices scan and the waiters it answers, the warm-hold tick): started
+/// with a number, ended only by the result or the loss that names that
+/// number.
 pub(super) struct ReadSlot<T> {
     inflight: Option<(ReadSeq, T)>,
 }
@@ -575,6 +583,11 @@ impl<T> Default for ReadSlot<T> {
 impl<T> ReadSlot<T> {
     pub(super) fn is_busy(&self) -> bool {
         self.inflight.is_some()
+    }
+
+    /// The number of the read in flight, if any.
+    pub(super) fn inflight_seq(&self) -> Option<ReadSeq> {
+        self.inflight.as_ref().map(|(s, _)| *s)
     }
 
     /// Start a read (none may be in flight): its number.

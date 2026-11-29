@@ -139,6 +139,10 @@ pub(super) struct StoreReads {
     pub(super) recv_lane: StoreLane,
     pub(super) read_lane: StoreLane,
     pub(super) scan_in_flight: held_reads::ReadSlot<(bool, Vec<Req>)>,
+    /// The warm-hold tick's read in flight, and the read back and waiting
+    /// for the tick to run on it (phases/upkeep.rs, `warm_hold`).
+    pub(super) warm_in_flight: held_reads::ReadSlot<()>,
+    pub(super) warm_ready: Option<(held_reads::ReadSeq, crate::conn::StoreView, crate::conn::WarmSettings)>,
     pub(super) read_seqs: held_reads::ReadSeqs,
     pub(super) revocation_answers: held_reads::AfterReads<(Req, Value)>,
     pub(super) held: held_reads::HeldReads,
