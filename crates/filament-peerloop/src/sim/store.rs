@@ -80,6 +80,9 @@ pub struct SimStore {
     /// The last roster this device accepted, `(epoch, valid_until)`
     /// (`roster.json` in production).
     roster: Mutex<Option<(u64, u64)>>,
+    /// The announce sequence record (`overlay.announce-seq` in production).
+    /// A fresh device starts at 0, so a run replays.
+    announce_seq: Mutex<u64>,
 }
 
 impl SimStore {
@@ -89,6 +92,7 @@ impl SimStore {
             records: Mutex::new(BTreeMap::new()),
             owner_roster: Mutex::new((0, String::new(), 0)),
             roster: Mutex::new(None),
+            announce_seq: Mutex::new(0),
         }
     }
 
@@ -152,6 +156,31 @@ impl SimStore {
         if device_pub.is_some() {
             *slot = device_pub;
         }
+    }
+}
+
+/// The announce sequence record of a node's store, as a
+/// `filament_overlay::SeqStore` the production `AnnounceSeq` can own.
+pub struct SimSeqStore(pub Arc<SimStore>);
+
+impl filament_overlay::SeqStore for SimSeqStore {
+    fn load(&self) -> Option<u64> {
+        filament_overlay::SeqStore::load(&*self.0)
+    }
+    fn store(&self, value: u64) {
+        filament_overlay::SeqStore::store(&*self.0, value)
+    }
+}
+
+/// The announce sequence record on this node's disk. A store is one write of
+/// the sequence file, as `filament_overlay::FileSeqStore` does in production.
+impl filament_overlay::SeqStore for SimStore {
+    fn load(&self) -> Option<u64> {
+        Some(*self.announce_seq.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    fn store(&self, value: u64) {
+        self.disk.durable_write("announce_seq_store");
+        *self.announce_seq.lock().unwrap_or_else(|e| e.into_inner()) = value;
     }
 }
 

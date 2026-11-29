@@ -3529,6 +3529,13 @@ async fn recv_run(
                         log.debug(&format!("fleet policy from {pid}: {new_ops} new op(s)"));
                     }
                 }
+                StoreDone::LanLearned { pid, name, paired, learned } => {
+                    if !paired {
+                        log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
+                    } else if learned {
+                        log.debug(&format!("lan: learned {name}'s addresses"));
+                    }
+                }
                 StoreDone::CertRenewed { pid, device_pub, outcome } => {
                     cert_renewing.remove(&device_pub);
                     // Answer the device that asked, and only while the link
@@ -7322,13 +7329,23 @@ async fn recv_run(
                 // Local discovery hello: remember the peer's addresses and key.
                 // Only from a link whose identity is proven by its pair secret;
                 // a fleet link before its certificate, or a code link, is not.
+                // Checking the name against devices.json (a read) and storing
+                // the addresses (a write, an fsync and a rename of the LAN
+                // peer file) wait for the disk: off the loop, in arrival
+                // order (StoreLane). Nothing is answered, so nothing waits.
                 Some(tunlion_lan::record::HELLO_TYPE) => {
                     let who = conn.link(&pid).filter(|l| l.trusted).and_then(|l| l.verified_name.clone());
-                    match (conn.lan.as_ref(), who) {
-                        (Some(svc), Some(name)) if host.devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) => {
-                            if svc.learn(&name, &v) {
-                                log.debug(&format!("lan: learned {name}'s addresses"));
-                            }
+                    match (conn.lan.clone(), who) {
+                        (Some(svc), Some(name)) => {
+                            let (host, v, pid) = (host.clone(), v.clone(), pid.clone());
+                            store_lane.write(move || {
+                                let paired = host
+                                    .devices_load()
+                                    .iter()
+                                    .any(|(n, _)| n.eq_ignore_ascii_case(&name));
+                                let learned = paired && svc.learn(&name, &v);
+                                StoreDone::LanLearned { pid, name, paired, learned }
+                            });
                         }
                         _ => log.debug(&format!("lan: hello from {pid} ignored (identity not proven)")),
                     }
@@ -12042,6 +12059,9 @@ enum StoreDone {
     },
     /// A relayed `fleet-policy` was merged: how many ops were new.
     PolicyMerged { pid: String, new_ops: usize },
+    /// A local discovery hello was checked against the paired devices and,
+    /// for one, its addresses stored (`LanService::learn`).
+    LanLearned { pid: String, name: String, paired: bool, learned: bool },
     /// A verified `depart` lapsed the record it names (if any).
     Departed { pid: String, name: Option<String> },
     /// Owner side of a certificate renewal: decided and, when renewed,

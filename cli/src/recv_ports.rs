@@ -72,7 +72,7 @@ pub struct CliRecv {
 }
 
 fn fleet_service() -> FleetService {
-    FleetService::new(
+    let fleet = FleetService::new(
         crate::devices_store::store(),
         filament_peerloop::recv::store::OverlayKey::new(
             crate::platform::Paths::config_path("overlay.ed25519"),
@@ -80,7 +80,11 @@ fn fleet_service() -> FleetService {
         crate::platform::Paths::config_path("overlay.announce-seq"),
         crate::display_name(),
         crate::l3::advertised_prefixes(),
-    )
+    );
+    // Built before the receive loop starts; every hello in it then takes its
+    // sequence from memory.
+    fleet.reserve_announce_seq();
+    fleet
 }
 
 fn enrollment_service(log: Arc<dyn LogSink>) -> EnrollmentService {

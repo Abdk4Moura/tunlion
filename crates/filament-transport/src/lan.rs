@@ -1208,7 +1208,9 @@ impl LanService {
     pub fn learn(&self, name: &str, v: &Value) -> bool {
         let Some(h) = Hello::from_json(v) else { return false };
         self.store.learn(name, &h);
-        self.shared.lock().unwrap().engine.set_known(self.store.known());
+        // Read the store before taking the lock, so no file read runs under it.
+        let known = self.store.known();
+        self.shared.lock().unwrap().engine.set_known(known);
         true
     }
 

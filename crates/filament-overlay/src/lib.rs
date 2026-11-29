@@ -161,20 +161,170 @@ pub fn addr_v4_from_pubkey(pubkey: &[u8; 32]) -> std::net::Ipv4Addr {
 /// Path-taking form, so the persistence behaviour is testable without mutating
 /// the process environment (which races under parallel test execution).
 pub fn next_announce_seq_at(path: &std::path::Path) -> u64 {
-    let current = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(1)
-        });
+    next_announce_seq_in(&FileSeqStore::new(path))
+}
+
+/// Where the announce sequence lives: a file beside the identity key in
+/// production ([`FileSeqStore`]), the node's simulated disk in the sim.
+pub trait SeqStore: Send + Sync {
+    /// The stored value, `None` when there is none or it does not parse.
+    fn load(&self) -> Option<u64>;
+    /// Store `value`. Best effort: a failed write is not an error (see
+    /// [`next_announce_seq_at`]).
+    fn store(&self, value: u64);
+}
+
+/// The sequence file: one decimal number, owner-only.
+pub struct FileSeqStore {
+    path: std::path::PathBuf,
+}
+
+impl FileSeqStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl SeqStore for FileSeqStore {
+    fn load(&self) -> Option<u64> {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+    }
+    fn store(&self, value: u64) {
+        let _ = write_owner_only(&self.path, value.to_string().as_bytes());
+    }
+}
+
+/// The first value when nothing is stored: the current time in seconds, never
+/// 0 (see [`next_announce_seq_at`]).
+fn seq_floor() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+/// How many numbers [`AnnounceSeq`] reserves with one store.
+pub const SEQ_BLOCK: u64 = 1 << 20;
+
+/// The announce sequence, handed out from memory.
+///
+/// [`next_announce_seq_at`] reads and rewrites the file for every number, and
+/// a daemon takes a number for every `fleet-hello` and `l3-announce` it signs,
+/// in its event loop. On a loaded disk that open, truncate and write waited
+/// for the disk, and held the loop with it. This keeps the same guarantee with one store per [`SEQ_BLOCK`]
+/// numbers: the store holds a RESERVATION, the highest number this process
+/// may hand out, and it is written before any number up to it is returned.
+/// A restart (or a crash) starts past the reservation, so a number is never
+/// reused and only ever goes up; the numbers it skips are gaps, which
+/// [`seq_is_fresh`] allows.
+///
+/// [`AnnounceSeq::open`] makes the first store, so a daemon opens it before
+/// its loop starts. The next reservation is stored on a thread of its own
+/// when half of the current one is used, so [`AnnounceSeq::next`] does not
+/// touch the store unless that thread has not finished by the time the whole
+/// block is used up.
+pub struct AnnounceSeq {
+    store: Box<dyn SeqStore>,
+    /// (next number to hand out, reserved upper bound).
+    state: std::sync::Mutex<(u64, u64)>,
+    /// Serializes stores and holds the highest reservation stored.
+    stored: std::sync::Mutex<u64>,
+    refilling: std::sync::atomic::AtomicBool,
+}
+
+impl AnnounceSeq {
+    /// Load the stored value and reserve the first block. Blocking: one load
+    /// and one store.
+    pub fn open(store: Box<dyn SeqStore>) -> std::sync::Arc<Self> {
+        let current = store.load().unwrap_or_else(seq_floor);
+        let limit = current.saturating_add(SEQ_BLOCK);
+        store.store(limit);
+        std::sync::Arc::new(Self {
+            store,
+            state: std::sync::Mutex::new((current.saturating_add(1), limit)),
+            stored: std::sync::Mutex::new(limit),
+            refilling: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The next number. Strictly greater than every number this process
+    /// handed out before, and than every number any earlier process handed
+    /// out from the same store.
+    pub fn next(self: &std::sync::Arc<Self>) -> u64 {
+        let (seq, limit) = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = g.0;
+            g.0 = seq.saturating_add(1);
+            (seq, g.1)
+        };
+        if seq > limit {
+            // The block ran out before the refill was stored: store one now,
+            // before the number is returned.
+            self.reserve_through(seq);
+        } else if limit - seq < SEQ_BLOCK / 2
+            && !self.refilling.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let me = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("announce-seq".into())
+                .spawn(move || {
+                    me.reserve_through(limit);
+                    me.refilling.store(false, std::sync::atomic::Ordering::Release);
+                });
+            if spawned.is_err() {
+                self.refilling.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        seq
+    }
+
+    /// Store a reservation that covers `seq` and the block after it, unless
+    /// one already does.
+    fn reserve_through(&self, seq: u64) {
+        let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
+        if *stored < seq.saturating_add(SEQ_BLOCK / 2) {
+            // Another process using the same file (a one-shot command signing
+            // its own hello) may have stored a higher value meanwhile: never
+            // move the file back.
+            let on_disk = self.store.load().unwrap_or(0);
+            let limit = seq.saturating_add(SEQ_BLOCK).max(on_disk);
+            self.store.store(limit);
+            *stored = limit;
+        }
+        let limit = *stored;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = g.1.max(limit);
+    }
+}
+
+/// The process-wide [`AnnounceSeq`] for the sequence file at `path`. Every
+/// signer in the process that uses one file must share one reservation: two
+/// would each load the same stored value and hand out the same numbers.
+/// The first call for a path opens it (blocking); later calls are a lookup.
+pub fn announce_seq_for_path(path: &std::path::Path) -> std::sync::Arc<AnnounceSeq> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static OPEN: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<AnnounceSeq>>>> = OnceLock::new();
+    let mut open = OPEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    open.entry(path.to_path_buf())
+        .or_insert_with(|| AnnounceSeq::open(Box::new(FileSeqStore::new(path))))
+        .clone()
+}
+
+/// [`next_announce_seq_at`] over any [`SeqStore`]: one load and one store per
+/// call.
+pub fn next_announce_seq_in(store: &dyn SeqStore) -> u64 {
+    let current = store.load().unwrap_or_else(seq_floor);
     let next = current.saturating_add(1);
     // Best-effort persist. If this fails we still return a value the receiver
     // will accept for this session; the next restart falls back to the branch
     // above rather than to zero.
-    let _ = write_owner_only(path, next.to_string().as_bytes());
+    store.store(next);
     next
 }
 
@@ -685,6 +835,93 @@ mod tests {
         let v = super::next_announce_seq_at(&path);
         assert!(v > 1_000_000, "must not restart near zero, got {v}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store in memory that counts its writes.
+    #[derive(Clone, Default)]
+    struct MemSeq(std::sync::Arc<std::sync::Mutex<(Option<u64>, usize)>>);
+    impl super::SeqStore for MemSeq {
+        fn load(&self) -> Option<u64> {
+            self.0.lock().unwrap().0
+        }
+        fn store(&self, value: u64) {
+            let mut g = self.0.lock().unwrap();
+            g.0 = Some(value);
+            g.1 += 1;
+        }
+    }
+
+    #[test]
+    fn reserved_seq_stores_once_per_block_and_survives_restarts() {
+        let mem = MemSeq::default();
+        mem.store_value(47);
+        let seq = super::AnnounceSeq::open(Box::new(mem.clone()));
+        assert_eq!(mem.writes(), 1, "open stores the first reservation");
+        let first = seq.next();
+        assert!(first > 47, "continues past the stored value, got {first}");
+        let mut last = first;
+        for _ in 0..1000 {
+            let n = seq.next();
+            assert!(n > last, "{n} !> {last}");
+            last = n;
+        }
+        // No store per number: only the reservation open made.
+        assert_eq!(mem.writes(), 1);
+        // Every number handed out is covered by what is stored, so a restart
+        // (a fresh open over the same store) continues past all of them.
+        assert!(mem.load_value() >= last);
+        drop(seq);
+        let restarted = super::AnnounceSeq::open(Box::new(mem.clone()));
+        let after = restarted.next();
+        assert!(after > last, "a restart went back: {after} !> {last}");
+        assert!(super::seq_is_fresh(Some(last), after));
+    }
+
+    #[test]
+    fn reserved_seq_never_hands_out_past_what_is_stored() {
+        let mem = MemSeq::default();
+        mem.store_value(0);
+        let seq = super::AnnounceSeq::open(Box::new(mem.clone()));
+        let mut last = 0;
+        // Past one block and a half: the refill thread and, if it is late,
+        // the synchronous path must both keep the stored bound ahead.
+        for _ in 0..(super::SEQ_BLOCK + super::SEQ_BLOCK / 2) {
+            let n = seq.next();
+            assert!(n > last);
+            assert!(mem.load_value() >= n, "{n} handed out past the stored {}", mem.load_value());
+            last = n;
+        }
+        let restarted = super::AnnounceSeq::open(Box::new(mem.clone()));
+        assert!(restarted.next() > last);
+    }
+
+    #[test]
+    fn one_reservation_per_sequence_file() {
+        let dir = std::env::temp_dir().join(format!("fil-seq-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("announce-seq");
+        let _ = std::fs::remove_file(&path);
+        let a = super::announce_seq_for_path(&path);
+        let b = super::announce_seq_for_path(&path);
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "two signers of one file must share one reservation");
+        let (x, y) = (a.next(), b.next());
+        assert!(y > x);
+        // The file holds the reservation, so the per-call reader (and a
+        // restarted process) continues past both.
+        assert!(super::next_announce_seq_at(&path) > y);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    impl MemSeq {
+        fn store_value(&self, v: u64) {
+            self.0.lock().unwrap().0 = Some(v);
+        }
+        fn load_value(&self) -> u64 {
+            self.0.lock().unwrap().0.unwrap_or(0)
+        }
+        fn writes(&self) -> usize {
+            self.0.lock().unwrap().1
+        }
     }
     use super::*;
 

@@ -17,13 +17,20 @@ fn seq_path() -> std::path::PathBuf {
     crate::platform::Paths::config_path("overlay.announce-seq")
 }
 
-/// The next announce sequence number, persisted beside the identity key.
+/// This process's announce sequence, persisted beside the identity key.
 ///
 /// See `filament_overlay::next_announce_seq_at` for WHY it is persisted: an
 /// in-process counter restarts at zero and permanently locks this device out of
-/// peers that still hold a higher last-seen.
+/// peers that still hold a higher last-seen. The first call for the process
+/// opens the reservation (`filament_overlay::AnnounceSeq`: one load, one
+/// store); every number after that comes from memory.
+pub fn announce_seq() -> std::sync::Arc<filament_overlay::AnnounceSeq> {
+    filament_overlay::announce_seq_for_path(&seq_path())
+}
+
+/// The next announce sequence number (see [`announce_seq`]).
 pub fn next_announce_seq() -> u64 {
-    filament_overlay::next_announce_seq_at(&seq_path())
+    announce_seq().next()
 }
 
 /// Load the overlay key, generating and persisting it (PKCS8, 0600) on first

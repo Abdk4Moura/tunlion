@@ -356,6 +356,9 @@ struct SimIdentity {
     proofs: bool,
     /// Challenge nonces are derived from this counter, so a run replays.
     nonce_seq: std::sync::atomic::AtomicU64,
+    /// The production announce sequence over this node's store, opened when
+    /// the node starts (before its loop), as the CLI daemon opens its own.
+    announce_seq: Arc<filament_overlay::AnnounceSeq>,
 }
 
 impl SimIdentity {
@@ -751,7 +754,12 @@ impl RecvIdentity for SimIdentity {
 
     fn make_fleet_hello(&self, cb: &[u8], name: &str) -> Result<Value> {
         match &self.fleet {
-            Some((_, m)) => m.make_hello(cb, name),
+            // The production sequence rule over this node's disk.
+            Some((_, m)) => {
+                let seq = self.announce_seq.next();
+                self.log.debug(&format!("sim: fleet-hello announce seq {seq}"));
+                m.make_hello(seq, cb, name)
+            }
             None => anyhow::bail!("sim identity has no fleet cert"),
         }
     }
@@ -1072,6 +1080,9 @@ fn spawn_daemon(
             log: log.clone(),
             proofs: state.identity_proofs,
             nonce_seq: std::sync::atomic::AtomicU64::new(0),
+            announce_seq: filament_overlay::AnnounceSeq::open(Box::new(
+                crate::sim::store::SimSeqStore(store.clone()),
+            )),
         }),
         store,
         Box::new(NoServers),
