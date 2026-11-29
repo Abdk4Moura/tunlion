@@ -1050,6 +1050,6 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         .await
         .expect("the host ceremony finished")
         .expect("the host task did not panic");
-    assert!(host_result.is_ok());
+    assert!(host_result.is_ok(), "host ceremony: {:#}", host_result.err().unwrap());
     let _ = (host_service, host_dir);
 }

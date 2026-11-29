@@ -491,9 +491,36 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
 /// A provisional failure returns before the first post-store frame, so the peer
 /// cannot read a mutual success this side did not achieve.
 async fn persist_then_ack(link: &mut PairLink, outcome: &Outcome) -> Result<(String, bool)> {
-    let name = persist_plain(outcome)?;
+    let name = match persist_plain(outcome) {
+        Ok(name) => name,
+        Err(e) => {
+            release_after_store_failure(link).await;
+            return Err(e);
+        }
+    };
     let acked = stored_ack(link).await;
     Ok((name, acked))
+}
+
+/// How long a failed store waits for the peer to acknowledge the ceremony
+/// frames this side already wrote. Loopback and LAN acks take milliseconds;
+/// the bound only matters when the peer vanished, and it is well under the
+/// join's own budget.
+const STORE_FAILURE_FLUSH: Duration = Duration::from_secs(3);
+
+/// A store failure is terminal, but the ceremony frames this side wrote last
+/// (its name and LAN hello) can still be unacknowledged in the QUIC send
+/// buffer. Dropping the link then closes the connection and discards them, so
+/// the peer's ceremony fails with "connection lost" or succeeds depending on
+/// scheduling. Finish the stream (no post-store frame is ever sent here), wait
+/// a bounded time for the peer to acknowledge everything already written, and
+/// only then close. The peer then always sees the completed ceremony followed
+/// by a clean end of stream, which its ack read reports as unknown.
+async fn release_after_store_failure(link: &mut PairLink) {
+    if link.send.finish().is_ok() {
+        let _ = tokio::time::timeout(STORE_FAILURE_FLUSH, link.send.stopped()).await;
+    }
+    link.conn.close(quinn::VarInt::from_u32(0), b"pairing store failed");
 }
 
 fn service_options(serve: bool, pairing: Option<[u8; 16]>, listen: bool) -> Options {
