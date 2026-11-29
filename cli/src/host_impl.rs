@@ -323,7 +323,9 @@ impl HostServices for CliHost {
         crate::ensure_self_genesis_header(&self.config_dir(), user_key)
     }
     fn cap_store(&self) -> Vec<serde_json::Value> {
-        crate::capability::load_cap_store(&self.config_dir())
+        // What the gates evaluate: a device grant never outlasts the end on
+        // the device's record for the same capability.
+        crate::capability::evaluation_cap_store(&self.config_dir())
     }
     fn cap_authoritative(&self) -> bool {
         crate::capability::cap_authoritative()

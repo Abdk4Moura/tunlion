@@ -353,7 +353,7 @@ pub(crate) fn all_device_perms(now: u64) -> Vec<DevicePerms> {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let store = capability::load_cap_store(&crate::settings::config_dir());
+    let store = capability::evaluation_cap_store(&crate::settings::config_dir());
     let same_owner = same_owner_key();
     records
         .iter()

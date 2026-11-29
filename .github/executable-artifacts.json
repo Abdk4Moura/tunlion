@@ -1035,6 +1035,17 @@
       ]
     },
     {
+      "path": "proofs/two_store_end_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/two_store_end_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/link_manager_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/link_manager_model.py",

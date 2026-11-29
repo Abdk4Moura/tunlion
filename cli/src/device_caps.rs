@@ -107,6 +107,30 @@ pub(crate) fn device_caps_at_time(path: &Path, name: &str, now: u64) -> Option<V
                         .unwrap_or(true)
                 });
             }
+            // A bounded capability the record says a signed grant backs is in
+            // force only while that grant is: the earliest end applies.
+            // Narrow on purpose: it drops the capability only when the signed
+            // store HOLDS a grant for this device key and capability and every
+            // such grant has ended. No grant there at all (a store without it,
+            // a key that changed, an entry replaced by another grant) leaves
+            // the record as the only end, as before.
+            if let Some(sources) = d.get("capSources").and_then(|v| v.as_object()) {
+                let signed: Vec<String> = caps
+                    .iter()
+                    .filter(|c| sources.get(c.as_str()).and_then(|v| v.as_str()) == Some("signed"))
+                    .cloned()
+                    .collect();
+                if !signed.is_empty() {
+                    if let Some(cert) = crate::identity::DeviceCert::from_json(&d["deviceCert"]) {
+                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                        let store = crate::capability::load_cap_store(dir);
+                        caps.retain(|c| {
+                            !signed.contains(c)
+                                || !crate::capability::device_grant_ended(&store, &cert.device_pub, c, now)
+                        });
+                    }
+                }
+            }
             return Some(caps);
         }
     }

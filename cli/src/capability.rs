@@ -367,6 +367,40 @@ fn log_once(key: String, msg: &str, verbose: bool) {
 /// Returns `Unprovisioned` when no header exists for `resource` (distinct from
 /// `Denied`, where a header exists and refused), so callers can tell "provision
 /// this node" from "the grants disagree".
+/// (device key, capability, end) for every bounded capability on a device
+/// record in `config_dir`: the record half of an end.
+pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)> {
+    let devices: Vec<Value> = std::fs::read_to_string(config_dir.join("devices.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut ends = Vec::new();
+    for d in &devices {
+        let Some(key) = d["deviceCert"]["devicePub"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        else {
+            continue;
+        };
+        if let Some(map) = d["capExpires"].as_object() {
+            for (cap, t) in map {
+                if let Some(t) = t.as_u64() {
+                    ends.push((key, cap.clone(), t));
+                }
+            }
+        }
+    }
+    ends
+}
+
+/// The capability store as every gate evaluates it: the signed store with
+/// each device grant ending no later than the device record's own end for
+/// that capability. Writers keep using [`load_cap_store`].
+pub fn evaluation_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
+    clamp_to_record_ends(&load_cap_store(config_dir), &record_ends(config_dir))
+}
+
 pub fn cap_authorize(
     config_dir: &std::path::Path,
     resource: &str,
@@ -376,7 +410,7 @@ pub fn cap_authorize(
     auth_key_caps: Option<&[String]>,
 ) -> CapOutcome {
     authorize_in(
-        &load_cap_store(config_dir),
+        &evaluation_cap_store(config_dir),
         resource,
         action,
         principal_device_pub,
@@ -406,7 +440,7 @@ pub fn cap_fleet_inputs(
     auth_key_caps: Option<&[String]>,
 ) -> (Option<[u8; 32]>, bool) {
     fleet_inputs_in(
-        &load_cap_store(config_dir),
+        &evaluation_cap_store(config_dir),
         resource,
         action,
         principal_device_pub,

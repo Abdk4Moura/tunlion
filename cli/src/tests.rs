@@ -5834,3 +5834,195 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         "fleet proof verification sites changed; list each new one here with its own-key refusal"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The earliest end in force: the device record and the signed capability
+// store each carry an end for a device and capability; every gate reads the
+// earlier. The peer is certified by ANOTHER owner key so `mount` is an
+// ordinary granted capability here (not a default of my own devices).
+
+fn end_fixture(tag: &str, record: serde_json::Value) -> (std::path::PathBuf, identity::UserKey, identity::DeviceCert) {
+    let dir = td(tag);
+    let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
+    let other = identity::UserKey::from_seed(&[0x5a; 32]).unwrap();
+    let now = identity::now_secs();
+    let cert = identity::DeviceCert::certify(&other, [0x11u8; 32], now, 86400).unwrap();
+    let mut rec = record;
+    rec["name"] = json!("laptop");
+    rec["secret"] = json!("a".repeat(64));
+    rec["v"] = json!(2);
+    rec["userKey"] = json!(hex::encode(other.public_key_bytes()));
+    rec["deviceCert"] = cert.to_json();
+    std::fs::write(dir.join("devices.json"), serde_json::to_string(&json!([rec])).unwrap()).unwrap();
+    (dir, uk, cert)
+}
+
+fn signed_grant(dir: &std::path::Path, uk: &identity::UserKey, cert: &identity::DeviceCert, perms: &[&str], end: u64) {
+    let now = identity::now_secs();
+    let mut store = crate::capability::load_cap_store(dir);
+    let hdr = crate::device_caps::ensure_self_header(&mut store, uk).unwrap();
+    let op = crate::device_caps::sign_next_cap_op(
+        &store, uk, crate::capability::CapOpKind::Grant, crate::device_caps::GrantScope::Device.target(cert),
+        "self", perms.iter().map(|p| p.to_string()).collect(), end,
+    );
+    crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
+    crate::capability::save_and_list_revoked(&store, dir).unwrap();
+}
+
+/// (the record allows `mount`, the signed store as gates evaluate it does)
+fn mount_gates(dir: &std::path::Path, cert: &identity::DeviceCert, at: u64) -> (bool, bool) {
+    let record = crate::device_caps::device_caps_at_time(&dir.join("devices.json"), "laptop", at)
+        .is_some_and(|c| c.iter().any(|g| g == "mount"));
+    let eval = crate::capability::evaluation_cap_store(dir);
+    let signed = crate::capability::fleet_inputs_in(&eval, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1;
+    (record, signed)
+}
+
+#[test]
+fn the_earlier_of_the_record_and_signed_ends_is_in_force() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let signed_backed = |end: u64| json!({"caps": ["transfer", "mount"], "capExpires": {"mount": end}, "capSources": {"mount": "signed"}});
+
+    // The signed end is the earlier one.
+    let (dir, uk, cert) = end_fixture("end-min-a", signed_backed(now + 3600));
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 60);
+    assert_eq!(mount_gates(&dir, &cert, now + 30), (true, true));
+    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false), "the signed end is earlier: both gates stop there");
+
+    // The record end is the earlier one.
+    let (dir, uk, cert) = end_fixture("end-min-b", signed_backed(now + 60));
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    assert_eq!(mount_gates(&dir, &cert, now + 30), (true, true));
+    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false), "the record end is earlier: both gates stop there");
+    let raw = crate::capability::load_cap_store(&dir);
+    assert!(
+        crate::capability::fleet_inputs_in(&raw, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, now + 120).1,
+        "premise: the stored grant by itself still allows it"
+    );
+
+    // A record end with no signed backing claimed still clamps the signed
+    // store (the store half reads any record end).
+    let (dir, uk, cert) = end_fixture(
+        "end-min-c",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false));
+}
+
+/// The clamp touches only that device and capability.
+#[test]
+fn a_record_end_clamps_only_its_own_device_and_capability() {
+    let uk = identity::UserKey::from_seed(&[7u8; 32]).unwrap();
+    let now = identity::now_secs();
+    let (dev, other, user) = ([0x11; 32], [0x22; 32], uk.public_key_bytes());
+    let mut store = Vec::new();
+    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
+    for (key, perms) in [(dev, vec!["shell", "mount"]), (other, vec!["shell"])] {
+        let t = crate::capability::CapTarget::Device(key);
+        let op = crate::device_caps::sign_next_cap_op(
+            &store, &uk, crate::capability::CapOpKind::Grant, (t.kind_byte(), t.target_bytes()), "self",
+            perms.iter().map(|p| p.to_string()).collect(), now + 3600,
+        );
+        crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
+    }
+    let allowed = |s: &[serde_json::Value], d: [u8; 32], cap: &str, at: u64| {
+        crate::capability::fleet_inputs_in(s, "self", cap, Some(&d), Some(&user), None, at).1
+    };
+    let view = crate::capability::clamp_to_record_ends(&store, &[(dev, "shell".to_string(), now + 60)]);
+    assert!(allowed(&view, dev, "shell", now + 30));
+    assert!(!allowed(&view, dev, "shell", now + 61));
+    assert!(allowed(&view, dev, "mount", now + 600), "the other capability on the same entry keeps its end");
+    assert!(allowed(&view, other, "shell", now + 600), "another device is untouched");
+    let later = crate::capability::clamp_to_record_ends(&store, &[(dev, "shell".to_string(), now + 7200)]);
+    assert!(allowed(&later, dev, "shell", now + 3599));
+    assert!(!allowed(&later, dev, "shell", now + 3601), "a later record end never extends the signed one");
+}
+
+/// A record end claimed as backed by a signed grant is dropped only when the
+/// store HOLDS such a grant for that key and capability and it has ended.
+/// Every benign way the grant can be missing keeps the record's own end.
+#[test]
+fn a_signed_backed_record_end_is_dropped_only_when_its_grant_ended() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let rec = json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 3600}, "capSources": {"mount": "signed"}});
+    let has = |dir: &std::path::Path, at: u64| {
+        crate::device_caps::device_caps_at_time(&dir.join("devices.json"), "laptop", at)
+            .is_some_and(|c| c.iter().any(|g| g == "mount"))
+    };
+
+    // The grant is there and has ended: dropped (the earliest end).
+    let (dir, uk, cert) = end_fixture("end-benign-ended", rec.clone());
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 30);
+    assert!(has(&dir, now + 10));
+    assert!(!has(&dir, now + 60));
+
+    // No capability store at all: kept.
+    let (dir, _uk, _cert) = end_fixture("end-benign-nostore", rec.clone());
+    assert!(has(&dir, now), "absence is not an end");
+
+    // The entry for the device was replaced by a grant for another capability
+    // (one op per device key): kept.
+    let (dir, uk, cert) = end_fixture("end-benign-replaced", rec.clone());
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    signed_grant(&dir, &uk, &cert, &["shell"], now + 3600);
+    assert!(has(&dir, now + 120), "a grant replaced by another one is not an ended grant");
+
+    // The device's key changed (re-paired): the old key's grants do not name
+    // this record's key. Kept.
+    let (dir, uk, cert) = end_fixture("end-benign-rekey", rec.clone());
+    let other = identity::UserKey::from_seed(&[0x5a; 32]).unwrap();
+    let old = identity::DeviceCert::certify(&other, [0x99u8; 32], now, 86400).unwrap();
+    signed_grant(&dir, &uk, &old, &["mount"], now + 30);
+    assert!(has(&dir, now + 60), "an ended grant for another key does not end this one");
+    let _ = cert;
+
+    // A revoke of another capability tombstones the device key: kept.
+    let (dir, uk, cert) = end_fixture("end-benign-tomb", rec);
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    let mut store = crate::capability::load_cap_store(&dir);
+    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
+    let op = crate::device_caps::sign_next_cap_op(
+        &store, &uk, crate::capability::CapOpKind::Revoke, crate::device_caps::GrantScope::Device.target(&cert),
+        "self", vec!["shell".into()], now + 3600,
+    );
+    crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
+    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
+    assert!(has(&dir, now + 120));
+}
+
+/// The dry run reads and never writes: both stores hash the same before and
+/// after, and it reports the one device capability whose answer changes.
+#[test]
+fn gate_diff_is_read_only_and_reports_the_change() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let (dir, uk, cert) = end_fixture(
+        "end-gate-diff",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}, "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    let hash = |f: &str| {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(std::fs::read(dir.join(f)).unwrap_or_default()))
+    };
+    let before = (hash("devices.json"), hash("caps.json"));
+    let rows = crate::gate_diff::rows_at(&dir, now + 120);
+    let out = crate::gate_diff::render(&rows);
+    assert_eq!((hash("devices.json"), hash("caps.json")), before, "the dry run wrote to a store");
+    let mount: Vec<_> = rows.iter().filter(|r| r.cap == "mount").collect();
+    assert_eq!(mount.len(), 1);
+    assert_eq!(mount[0].record, (false, false), "the record end had already passed under both rules");
+    assert_eq!(mount[0].signed, (true, false), "the signed store now stops at the record end");
+    assert!(out.contains("laptop mount: record refused -> refused; signed allowed -> refused"), "{out}");
+    assert!(out.ends_with("differ\n"), "{out}");
+    // Before either end the answers agree, and the signed end it reports
+    // has moved to the record's.
+    let early = crate::gate_diff::rows_at(&dir, now + 10);
+    assert!(early.iter().all(|r| r.record.0 == r.record.1 && r.signed.0 == r.signed.1), "{early:?}");
+    let m = early.iter().find(|r| r.cap == "mount").unwrap();
+    assert_eq!(m.signed_end, (Some(now + 3600), Some(now + 60)));
+    assert!(early.iter().filter(|r| r.cap != "mount").all(|r| !r.differs()));
+}
