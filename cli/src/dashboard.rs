@@ -1034,15 +1034,47 @@ pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str
             tokio::spawn(handle(stream, gate.clone(), codes.clone()));
         }
     };
+    // Started by a program (--json, stdin not a terminal): end with it. Its
+    // end closes our stdin on every OS, even when it dies without a signal.
+    let parent_gone = stdin_closed(json && !std::io::IsTerminal::is_terminal(&std::io::stdin()));
     tokio::select! {
         _ = serve => {}
         _ = watch => {
             crate::ui::say("  the background service stopped, so the dashboard closed. Run `tunlion up`, then `tunlion dashboard` again.");
         }
         _ = tokio::signal::ctrl_c() => {}
+        _ = parent_gone => {
+            // A code still waiting must not outlive the dashboard that showed
+            // it. The listener closes when this returns (it is dropped).
+            cancel_code(&codes);
+        }
     }
     gate.lock().unwrap().drop_link_file();
     Ok(())
+}
+
+/// Resolves when stdin reaches end of file (or fails), if `watch`; never
+/// otherwise. A plain thread, not tokio's stdin: a read still blocked when the
+/// dashboard exits for another reason must not hold the runtime open.
+async fn stdin_closed(watch: bool) {
+    if !watch {
+        return std::future::pending::<()>().await;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 512];
+        let mut stdin = std::io::stdin();
+        loop {
+            match stdin.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(0) | Err(_) => break,
+                Ok(_) => {} // what a parent writes is ignored
+            }
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 #[cfg(test)]
