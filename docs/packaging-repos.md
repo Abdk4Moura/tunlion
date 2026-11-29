@@ -123,7 +123,9 @@ install tunlion=0.9.4-1`, `dnf install tunlion-0.9.4`).
 
 Signing: `InRelease` and `Release.gpg` for apt, each `.rpm` (`rpmsign`), and
 `repomd.xml.asc` for rpm. Clients verify all of them: apt via `Signed-By:`,
-dnf via `gpgcheck=1` and `repo_gpgcheck=1`.
+dnf via `gpgcheck=1` and `repo_gpgcheck=1`. The .repo file sets
+`metadata_expire=1h`, so `dnf upgrade` sees a new release within an hour
+instead of dnf's 48-hour default; `dnf upgrade --refresh` sees it at once.
 
 ## Owner setup
 

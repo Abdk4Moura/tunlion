@@ -72,6 +72,7 @@ baseurl=https://pkg.<domain>/rpm/stable
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
+metadata_expire=1h
 gpgkey=https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
 EOF
 sudo dnf install tunlion
