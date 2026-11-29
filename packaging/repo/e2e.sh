@@ -207,9 +207,14 @@ EOF
     human="$($x "$exe update --check 2>&1 || true")"
     echo "$human"
     grep -q "manages this file" <<<"$human" && fail "$exe was treated as package-managed"
+    # The classification line is printed before the release lookup, so it is
+    # there even when the GitHub API is rate limited.
     if [ "$exe" = /root/.local/bin/tunlion ]; then
-      grep -q "installed by install-sh" <<<"$human" || grep -qi "error\|could not\|failed" <<<"$human" \
+      grep -q "installed by install-sh, channel stable, from /root/.local/share/tunlion/install.json" <<<"$human" \
         || fail "$exe: no install-sh classification"
+    else
+      grep -q "installed manually, channel unknown, no install receipt" <<<"$human" \
+        || fail "$exe: not classified as self-installed"
     fi
   done
   $x "rm -f /usr/local/bin/tunlion /root/.local/bin/tunlion"
@@ -219,8 +224,11 @@ ok "install-sh and unmanaged copies take the self-update path"
 # ---------------------------------------------------------- upgrade N -> N+1
 step "upgrade stable $S1 -> $S2, with a daemon running"
 for x in dx rx; do
-  $x "mkdir -p /tmp/fake && printf '#!/bin/sh\nsleep 600\n' > /tmp/fake/tunlion && chmod +x /tmp/fake/tunlion"
+  $x "mkdir -p /tmp/fake && printf '#!/bin/sh\nwhile :; do sleep 5; done\n' > /tmp/fake/tunlion && chmod +x /tmp/fake/tunlion"
   $x "(/tmp/fake/tunlion up >/dev/null 2>&1 &) ; sleep 0.5"
+  # The stand-in must look like `tunlion up` to the package script's /proc scan.
+  $x "grep -l 'fake/tunlion' /proc/[0-9]*/cmdline 2>/dev/null | grep -q ." \
+    || fail "the stand-in daemon is not running"
 done
 publish stable "$S2"
 out="$(dx "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --only-upgrade tunlion 2>&1")"

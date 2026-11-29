@@ -48,10 +48,14 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         if json {
             ui::json_out(&check_json(&found, "none", None, None, None, Some(msg)));
         } else {
-            println!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(&found));
-            println!("{msg}");
+            ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(&found)));
+            ui::say(msg);
         }
         return Ok(());
+    }
+
+    if check_only && !json {
+        ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(&found)));
     }
 
     let client = filament_transport::http::client_builder()?
@@ -123,9 +127,6 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         // Only `update --check` takes --json (dispatch gating).
         ui::json_out(&check_json(&found, "self-update", None, Some(&latest_ver), Some(available), None));
         return Ok(());
-    }
-    if check_only {
-        println!("tunlion {current} ({})", describe(&found));
     }
     if !available {
         println!("tunlion {current} is already the latest (released: {latest_ver})");
@@ -489,23 +490,19 @@ fn managed_install(found: &Detection, action: UpdateAction, check_only: bool, be
         ui::json_out(&check_json(found, action_name, command, None, None, beta_note.as_deref()));
         return;
     }
-    println!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(found));
+    ui::say(&format!("tunlion {} ({})", env!("CARGO_PKG_VERSION"), describe(found)));
     match command {
-        Some(cmd) => {
-            println!(
-                "{} manages this file, so `tunlion update` leaves it alone. Update with:\n    {cmd}",
-                source.as_str()
-            );
-        }
-        None => {
-            println!(
-                "this copy is updated by the Tunlion desktop app, so `tunlion update` leaves it \
-                 alone. Use the desktop app's own updater."
-            );
-        }
+        Some(cmd) => ui::say(&format!(
+            "{} manages this file, so `tunlion update` leaves it alone. Update with:\n    {cmd}",
+            source.as_str()
+        )),
+        None => ui::say(
+            "this copy is updated by the Tunlion desktop app, so `tunlion update` leaves it \
+             alone. Use the desktop app's own updater.",
+        ),
     }
     if let Some(note) = beta_note {
-        println!("{note}");
+        ui::say(&note);
     }
     if check_only {
         return;
@@ -514,11 +511,11 @@ fn managed_install(found: &Detection, action: UpdateAction, check_only: bool, be
     // it. Say how to restart one, without starting anything.
     let old = daemon_alive().map(OldDaemon::probe);
     if let Some(d) = old.as_ref() {
-        println!(
+        ui::say(&format!(
             "after upgrading, restart the daemon (pid {}) so it runs the new binary:{}",
             d.pid,
             restart_commands(Some(d))
-        );
+        ));
     }
 }
 
