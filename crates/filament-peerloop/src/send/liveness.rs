@@ -199,13 +199,18 @@ impl DownClock {
     /// link has been back for [`LINK_UP_CONFIRM`] ends the episode, not a
     /// word.
     ///
-    /// The 2026-11-29 debug replay of send-warm-link-lost-during-outage on
-    /// main e769bc081: the warm link carried bravo's `state` frames to alpha
+    /// send-warm-link-lost-during-outage (debug replay of finding 83e2d5588e
+    /// on a98fed16e): the warm link carried bravo's `state` frames to alpha
     /// every 10 s while nothing alpha wrote reached bravo for 42 s (the offer,
     /// the preflight ping and alpha's own state frames all arrived together
     /// 42 s late). No outage was open, so the clock did not run; bravo took
     /// 2 MiB, the link stalled again and died 55 s in, and the episode that
-    /// only started then ran the send past 90 s.
+    /// only started then ran the send past 90 s. A packet capture of the same
+    /// schedule on main e769bc081 shows why: under 50 % loss alpha's QUIC
+    /// connection was in probe-timeout backoff (one probe at 2.8, 2.9, 3.0,
+    /// 3.2, 3.6, 4.5, 6.1, 9.5, 16.2, 29.7 s, each lost doubling the next
+    /// wait) while bravo's packets kept reaching alpha; they acknowledge
+    /// nothing new, so nothing resets the backoff.
     pub fn observe_progress(
         &mut self,
         now: std::time::Instant,
@@ -687,8 +692,8 @@ mod tests {
         assert_eq!(c.down_since(), None);
     }
 
-    /// The 2026-11-29 debug replay of send-warm-link-lost-during-outage on
-    /// main e769bc081 (times from the start of the 4 MiB send): the warm link
+    /// The debug replay of send-warm-link-lost-during-outage on a98fed16e
+    /// (times from the start of the 4 MiB send): the warm link
     /// carried bravo's `state` frames every 10 s, while the offer made at 0 s
     /// reached bravo only at 42 s. Bravo took 2 MiB by 46 s, the link stalled
     /// and died at 55 s. No outage was open while it stalled, so the episode
