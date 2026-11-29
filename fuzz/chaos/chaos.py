@@ -161,6 +161,15 @@ RECOVERABLE_HOOKS = {
     "TUNLION_TEST_ESTABLISH_DELAY_MS": ["500", "4000"],
     "TUNLION_TEST_DROP_PEER_LEFT": ["1"],
     "TUNLION_TEST_CORRUPT_ONCE": ["1"],
+    # Not a test hook: the documented knob for the signaling silence watchdog
+    # (default 15 s), as a device tuned to wake its radio less often would
+    # run it. A slower watchdog is no fault in itself; what it takes away is
+    # the watchdog hiding a transport that has no bound of its own. With 60 s
+    # the watchdog probes after 60 s of silence and gives the link up after
+    # 120 s, so a signaling write lost in an outage of a minute or more is
+    # still queued behind its retransmit timer when the network comes back
+    # (#761, O16). The kernel bound (TCP_USER_TIMEOUT) does not depend on it.
+    "TUNLION_SIGNALING_SILENCE_MS": ["60000"],
 }
 
 # The same, for the COMMANDS a device runs (a schedule's `op_env`), for faults
@@ -303,9 +312,10 @@ def random_suspend(rng: random.Random) -> list[dict]:
     """A machine that drops off the network and is then suspended while
     offline (the lid closes: Wi-Fi goes, then the machine sleeps), and wakes
     after the network is back. Drawn as one pair, since two independent draws
-    almost never line up so: a write the daemon made in its last seconds
-    offline is still unacknowledged when it stops, and the wake finds a socket
-    a minute deep in retransmit backoff (#761, O16)."""
+    almost never line up so. The original #761 finding had this shape: a
+    write the daemon made in its last seconds offline was still unacknowledged
+    when it stopped, and the wake found a socket a minute deep in retransmit
+    backoff (O16 judges that socket)."""
     d = rng.choice(DEVICES)
     at = round(rng.uniform(0, 10), 1)
     dur = round(rng.uniform(35, 85), 1)

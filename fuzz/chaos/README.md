@@ -136,7 +136,7 @@ A schedule with visits turns on alpha's debug log and adds two rules:
   engaged.
 - O14-failed-unfaulted: an op that ran with no fault active, nor one healed within 30 s before it, must succeed (hooks are recoverable by definition)
 - O15-no-recovery-in-op: an op that a fault overlapped, still running 30 s after the last fault had healed (and no other fault active), must not then fail: the world was whole for as long as O14 allows to settle
-- O16-signaling-unheard: see "Suspended while offline" below (judged on every run, visitors or not)
+- O16-signaling-unheard: see "Connected but unheard" below (judged on every run, visitors or not)
 
 A visitor that cannot engage before any other visitor did refuses the run, as
 does a missing ESTABLISH line in alpha's log (the rule would be blind).
@@ -184,23 +184,32 @@ The delegates grant each other shell at setup, so an exec goes to the owner
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "charlie", "oneshot": true}
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "alpha", "out_mib": 40, "stall_s": 15.0}
 
-## Suspended while offline (O16)
-
-`random_suspend` draws a pair: `net.isolate` of a device and, 5 to 20 s into
-it, a `proc.freeze` of the same device that lasts until a few seconds after
-the network is back (the lid closes, Wi-Fi goes, the machine sleeps, it wakes
-on a working network). Drawn separately the two almost never line up.
+## Connected but unheard (O16)
 
 O16-signaling-unheard, judged once every daemon says connected after heal:
 a daemon's socket to the server must not sit in retransmit backoff 7 or more
 (data unacknowledged for at least 25.4 s, since the timeout doubles from
 200 ms) with data still queued, sampled twice 3 s apart. That is a daemon
-that says connected while the server hears nothing it writes: #761, whose
-silence probe went out while isolated and was still queued behind a minute
-long retransmit timer when the process woke.
-`corpus/thaw-after-isolation-suspended-mid-write.json` freezes 15.5 s into
-the isolation, after the probe (15 s of silence) and before the watchdog
-(30 s) would have dropped the socket.
+that says connected while the server hears nothing it writes: #761, a
+signaling write lost in an outage and still queued behind a retransmit timer
+a minute out when the network came back. The exec after heal is no longer a
+witness of it (it rides the peers' warm links), the socket is.
+
+Two things reach it:
+
+- `TUNLION_SIGNALING_SILENCE_MS=60000` in `RECOVERABLE_HOOKS`: the
+  documented watchdog knob, slowed (probe after 60 s of silence, give up
+  after 120 s). With the default 15 s watchdog the daemon abandons the
+  socket 30 s into an outage, which hid the missing kernel bound; slower, the
+  bound (`TCP_USER_TIMEOUT`) is all there is.
+  `corpus/signaling-write-lost-in-outage-slow-watchdog.json` isolates alpha
+  for 87 s with it.
+- `random_suspend` draws a pair: `net.isolate` of a device and, 5 to 20 s into
+  it, a `proc.freeze` of the same device that lasts until a few seconds after
+  the network is back (the lid closes, Wi-Fi goes, the machine sleeps, it wakes
+  on a working network), the shape of the original #761 finding. Drawn
+  separately the two almost never line up. On today's daemon the watchdog
+  mostly gives such a socket up the moment the process wakes.
 
 ## Op hooks
 
