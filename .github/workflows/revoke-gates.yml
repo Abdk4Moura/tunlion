@@ -65,6 +65,7 @@ on:
       - 'cli/tests/ssh-ca-gates.sh'
       - 'cli/tests/pty-resume-gates.sh'
       - 'cli/tests/term-restore-gates.sh'
+      - 'cli/tests/shell-exit-gates.sh'
       - 'cli/tests/exec-gates.sh'
       - 'cli/tests/sync-gates.sh'
       - 'cli/tests/fleet-cert-gates.sh'
@@ -212,6 +213,12 @@ jobs:
             # T0 control + T1 normal exit, T2 SIGTERM, T3 link lost then SIGHUP: the
             # client switches off the mouse mode a remote program left on.
             [cli/tests/term-restore-gates.sh]=4
+            # 11 = E0 warm-open control + E1-E3 (`exit` ends at once, no cold
+            # attach, no diagnostics) + S0/S1 (a link that dies under a LIVE
+            # daemon is resumed, never taken for an exit) + R0-R4 (the
+            # client's daemon dies: resumed intact, nothing on the terminal,
+            # no staircase, the diagnostics in the session log).
+            [cli/tests/shell-exit-gates.sh]=11
             [cli/tests/mount-revoke-gates.sh]=4
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
             [cli/tests/l2-revoke-gates.sh]=4
@@ -251,6 +258,7 @@ jobs:
                 cli/tests/pty-revoke-gates.sh
                 cli/tests/pty-resume-gates.sh
                 cli/tests/term-restore-gates.sh
+                cli/tests/shell-exit-gates.sh
               )
               ;;
             core-b)

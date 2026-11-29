@@ -339,6 +339,9 @@ impl RawGuard {
         // On Windows this must follow enable_vt, otherwise a classic console
         // may not interpret the cleanup escapes. Never repeat on reconnect.
         reset_terminal_modes(LocalTerminalReset::Entry);
+        // From here the screen is the remote display: diagnostics go to the
+        // session log, never between the remote shell's bytes.
+        crate::ui::pty_session_begin();
         Ok(RawGuard { active: true, console })
     }
 }
@@ -351,6 +354,8 @@ impl Drop for RawGuard {
             let _ = crossterm::terminal::disable_raw_mode();
             self.console.restore();
             eprint!("\r\n");
+            // Cooked again: release the terminal and point at the log once.
+            crate::ui::pty_session_end();
         }
     }
 }
@@ -727,6 +732,52 @@ async fn pty_attach_once(
     }
 }
 
+/// How a warm session ended, from the client's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmEnd {
+    /// The shell exited (the daemon recorded a clean close on a live link).
+    Exited,
+    /// The bridge ended without that marker: possibly a link drop, so the
+    /// caller makes a resume-only attach. An older daemon always lands here.
+    Ended,
+}
+
+/// Map the daemon's record of a finished warm bridge. Pure. A scoped reason
+/// is the error the user sees; nothing recorded is treated as a drop.
+fn warm_end_from(end: Option<crate::ctl::WarmPtyEnd>) -> Result<WarmEnd> {
+    match end {
+        Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Err(anyhow!("{reason}")),
+        Some(crate::ctl::WarmPtyEnd::Exited) => Ok(WarmEnd::Exited),
+        None => Ok(WarmEnd::Ended),
+    }
+}
+
+/// How long a dropped session keeps retrying: a bit under the acceptor's
+/// detached-session reaper, counted from the last time the session was up.
+#[derive(Debug, Clone, Copy)]
+struct ReconnectWindow {
+    last_up: std::time::Instant,
+}
+
+impl ReconnectWindow {
+    fn new(now: std::time::Instant) -> Self {
+        ReconnectWindow { last_up: now }
+    }
+
+    /// The session was up until `now` (an attach just ended).
+    fn mark_up(&mut self, now: std::time::Instant) {
+        self.last_up = now;
+    }
+
+    fn limit() -> Duration {
+        SESSION_DETACHED_IDLE.saturating_sub(Duration::from_secs(30))
+    }
+
+    fn expired(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.last_up) > Self::limit()
+    }
+}
+
 /// Warm fast path for `tunlion shell`: if the local daemon already holds a link to
 /// `peer`, open the PTY over it (via the control socket) and bridge this process's
 /// stdio to it - raw mode + SIGWINCH forwarded as a `resize` op. Returns
@@ -745,7 +796,7 @@ async fn try_warm_pty(
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
     cooked: &Arc<AtomicBool>,
-) -> Option<Result<()>> {
+) -> Option<Result<WarmEnd>> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     // `Err(Some(reason))` means the DAEMON answered. A `refused:` reason is the
     // PEER's answer relayed back, and it is definitive: returning None here would
@@ -792,10 +843,7 @@ async fn try_warm_pty(
         let r = pump_warm_pty_stdio(sock, stdin_rx, pending, received).await;
         winch.abort();
         let r = match r {
-            Ok(()) => match crate::ctl::warm_pty_end_reason(session).await {
-                Some(reason) => Err(anyhow::anyhow!("{reason}")),
-                None => Ok(()),
-            },
+            Ok(()) => warm_end_from(crate::ctl::warm_pty_end_reason(session).await),
             Err(error) => Err(error),
         };
         Some(r)
@@ -811,8 +859,9 @@ async fn try_warm_pty(
         let result = pump_warm_pty_one_shot(sock, stdin_rx, pending).await;
         match result {
             Ok(()) => match crate::ctl::warm_pty_end_reason(session).await {
-                Some(reason) => Some(Err(anyhow::anyhow!("{reason}"))),
-                None => Some(Ok(())),
+                Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Some(Err(anyhow::anyhow!("{reason}"))),
+                // A one-shot is over whichever way its stream ended.
+                _ => Some(Ok(WarmEnd::Exited)),
             },
             Err(error) => Some(Err(error)),
         }
@@ -863,6 +912,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
             let code = crate::platform::termination_signal().await;
             reset_terminal_modes(LocalTerminalReset::Exit);
             let _ = crossterm::terminal::disable_raw_mode();
+            crate::ui::pty_session_end();
             std::process::exit(code);
         });
     }
@@ -891,30 +941,27 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // Loop state up front so the warm path can hand off INTO the resumable loop
     // instead of returning (the old behavior, which re-logged-in on a warm drop).
     let mut ever_connected = false;
-    let mut last_up = std::time::Instant::now();
+    // When the session was last known up. The reconnect window counts from
+    // HERE, so it must be stamped every time an attach (warm or cold) ends a
+    // live session, never left at the process start: a warm session that ran
+    // longer than the window used to give up after a single failed reattach.
+    let mut window = ReconnectWindow::new(std::time::Instant::now());
     let mut backoff = Duration::from_millis(300);
     let mut role: &'static str = "init";
-    // Set when a WARM session ended (a drop OR a clean shell exit - the warm bridge
-    // can't tell). The first cold attach after that is RESUME-ONLY: a warm drop
-    // reattaches the SAME live shell/TUI (seamless, no re-login); a clean warm exit
-    // finds no session and the acceptor closes it, so we exit cleanly.
-    // TODO: distinguish clean-exit from transport-drop at the warm layer.
-    //   Currently the bridge sees an opaque socket close for both cases.
+    // Set when a WARM session ended without an exit marker, i.e. possibly a
+    // drop. The first cold attach after that is RESUME-ONLY: a warm drop
+    // reattaches the SAME live shell/TUI (seamless, no re-login); a clean exit
+    // the daemon could not record (an older daemon) finds no session and the
+    // acceptor closes it, so we exit cleanly.
     //
-    //   INVESTIGATED 2026-08-30, and the `ctl::session_alive(peer)` probe this
-    //   note used to propose DOES NOT WORK. The initiating daemon's warm_ptys
-    //   entry is dropped for both outcomes -- its own comment says "Bridge ended
-    //   (shell exit / client gone / link drop): drop our entry" -- so the probe
-    //   answers "not alive" either way. It would skip the cold path for both,
-    //   which breaks the warm-drop reattach this path exists to provide, or for
-    //   neither, which changes nothing.
-    //
-    //   The fact lives on the PEER: does its acceptor still hold the session?
-    //   Asking costs a transport establishment, which is the thing being
-    //   avoided. So the real fix is a PROTOCOL addition, the acceptor sending an
-    //   explicit clean-exit marker before it closes, which the initiator records
-    //   so the next attach can tell the two apart locally. Bigger than a ctl op,
-    //   and worth knowing before someone builds a probe that cannot answer.
+    // A clean exit is told apart at the daemon, which sees what the socket
+    // cannot: the peer closed the stream while the link was still alive (the
+    // same test the cold path makes). It parks an exit marker that
+    // `warm_pty_end_reason` returns, and `try_warm_pty` answers
+    // `WarmEnd::Exited`. Before that, every `exit` over a warm link paid a cold
+    // establish to learn the shell was gone, and on a flaky network hung on it.
+    // A probe of the daemon's warm_ptys map cannot answer this (the entry is
+    // dropped for both outcomes); the bridge's own view of the link can.
     let mut warm_ended = false;
     // Bytes of this session's output already written to the terminal, across
     // every attach (warm or cold). A reattach sends it so the acceptor replays
@@ -938,15 +985,21 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
         .await
         {
             Some(Err(e)) => return Err(e),
-            Some(Ok(())) => {
-                // For one-shot exec: the warm bridge already streamed the command's
-                // output and waited for exit. Return immediately - do NOT enter the
-                // reconnect/resume loop which would cold-establish redundantly.
-                if !one_shot.is_empty() {
+            // The daemon saw the peer close the stream on a live link: the
+            // shell exited. Done, with no resume-only cold attach (which cost
+            // a full establish and printed its diagnostics after every `exit`).
+            Some(Ok(WarmEnd::Exited)) => return Ok(()),
+            Some(Ok(WarmEnd::Ended)) => {
+                // A scripted (non-tty) session does not resume. An interactive
+                // one does, with or without a command: `shell box -- htop` over
+                // a warm link that drops is the same live program to reattach.
+                // (A scripted one-shot never gets here: it answers Exited.)
+                if !interactive {
                     return Ok(());
                 }
                 warm_ended = true;
                 role = "reconnect";
+                window.mark_up(std::time::Instant::now());
             }
             None => {} // no warm link -> normal cold path below
         }
@@ -1028,7 +1081,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     return Ok(());
                 }
                 ever_connected = true;
-                last_up = std::time::Instant::now();
+                window.mark_up(std::time::Instant::now());
                 backoff = Duration::from_millis(300);
                 role = "reconnect";
                 // The local terminal is the remote PTY display. Writing even to
@@ -1125,7 +1178,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // bit under that so we don't reattach into a fresh shell. A peer
                 // on an older build with a shorter window answers the resume with
                 // "no such session", which ends cleanly.
-                if last_up.elapsed() > SESSION_DETACHED_IDLE.saturating_sub(Duration::from_secs(30)) {
+                if window.expired(std::time::Instant::now()) {
                     drop(raw.take());
                     crate::ui::say("shell session ended after the reconnect window expired");
                     return Ok(());
@@ -1145,6 +1198,42 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
 /// lport+1 with a saturating increment so the suggestion is always a valid
 /// u16 (the helper is pure so the unit test below can pin the message shape
 /// without touching the network).
+
+#[cfg(test)]
+mod reconnect_window_tests {
+    use super::{ReconnectWindow, WarmEnd, warm_end_from};
+    use crate::ctl::WarmPtyEnd;
+    use std::time::{Duration, Instant};
+
+    /// The 2026-11-28 incident: a warm shell ran for longer than the window,
+    /// the link dropped, and the client gave up after ONE 45 s attempt because
+    /// the window was measured from process start. Stamped at the drop, it
+    /// keeps retrying for the whole window.
+    #[test]
+    fn a_long_warm_session_that_drops_retries_for_the_full_window() {
+        let start = Instant::now();
+        let mut window = ReconnectWindow::new(start);
+        // The warm session lasted 20 minutes, then dropped.
+        let dropped_at = start + Duration::from_secs(20 * 60);
+        window.mark_up(dropped_at);
+        // One failed 45 s attempt later: still inside the window.
+        assert!(!window.expired(dropped_at + Duration::from_secs(45)));
+        // Just under the full window: still retrying.
+        assert!(!window.expired(dropped_at + ReconnectWindow::limit()));
+        // Past it: give up, before the acceptor reaps the session.
+        assert!(window.expired(dropped_at + ReconnectWindow::limit() + Duration::from_secs(1)));
+        // The old behavior, measured from process start, had already expired.
+        assert!(ReconnectWindow::new(start).expired(dropped_at + Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn warm_end_maps_exit_reason_and_unknown() {
+        assert_eq!(warm_end_from(Some(WarmPtyEnd::Exited)).unwrap(), WarmEnd::Exited);
+        assert_eq!(warm_end_from(None).unwrap(), WarmEnd::Ended, "unknown is a drop, resumed");
+        let err = warm_end_from(Some(WarmPtyEnd::Reason("revoked".into()))).unwrap_err();
+        assert_eq!(err.to_string(), "revoked");
+    }
+}
 
 #[cfg(test)]
 mod terminal_reset_tests {

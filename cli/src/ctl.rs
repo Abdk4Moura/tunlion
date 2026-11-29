@@ -61,6 +61,29 @@ pub use filament_peerloop::control::{Req, ReqKind};
 #[cfg(unix)]
 pub use filament_peerloop::control::send_reply;
 
+/// How a finished warm PTY bridge ended, as the daemon recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarmPtyEnd {
+    /// The peer closed the stream on a live link: the shell exited. The client
+    /// is done and must not reattach.
+    Exited,
+    /// The peer's scoped close reason (a revoke, an expiry).
+    Reason(String),
+}
+
+/// Read a `warm-pty-reason` reply. Pure. `None` is "nothing recorded", which
+/// a client treats as a possible drop and resumes (an older daemon never
+/// records an exit, so it keeps the old resume-only behavior).
+pub fn parse_warm_pty_end(v: &serde_json::Value) -> Option<WarmPtyEnd> {
+    if v["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    if v["exited"].as_bool() == Some(true) {
+        return Some(WarmPtyEnd::Exited);
+    }
+    v["reason"].as_str().map(|r| WarmPtyEnd::Reason(r.to_string()))
+}
+
 #[cfg(unix)]
 pub use imp::{
     daemon_present, daemon_responds, forward_probe, serve_at, try_approve_request,
@@ -281,7 +304,7 @@ mod imp {
     /// The scoped reason a finished warm PTY bridge recorded, if any. The
     /// daemon stores it around the bridge's socket close, so poll briefly;
     /// silence is a clean end, not an error.
-    pub async fn warm_pty_end_reason(session: &str) -> Option<String> {
+    pub async fn warm_pty_end_reason(session: &str) -> Option<super::WarmPtyEnd> {
         for attempt in 0..6 {
             if let Some(reason) = warm_pty_end_reason_once(session).await {
                 return Some(reason);
@@ -293,7 +316,7 @@ mod imp {
         None
     }
 
-    async fn warm_pty_end_reason_once(session: &str) -> Option<String> {
+    async fn warm_pty_end_reason_once(session: &str) -> Option<super::WarmPtyEnd> {
         if reuse_disabled() {
             return None;
         }
@@ -307,9 +330,7 @@ mod imp {
             .ok()?
             .ok()?;
         let v: Value = serde_json::from_str(&reply).ok()?;
-        (v["ok"].as_bool() == Some(true))
-            .then(|| v["reason"].as_str().map(str::to_string))
-            .flatten()
+        super::parse_warm_pty_end(&v)
     }
 
     /// Relay a window-size change to an already-open warm PTY (by `session`),
@@ -1225,7 +1246,7 @@ mod stub {
 
     /// No warm daemon bridge exists on this platform, so there is no recorded
     /// close reason to ask for.
-    pub async fn warm_pty_end_reason(_session: &str) -> Option<String> {
+    pub async fn warm_pty_end_reason(_session: &str) -> Option<super::WarmPtyEnd> {
         None
     }
 
@@ -1310,5 +1331,24 @@ mod stub {
     /// against. Callers treat `None` as "no daemon reply" and degrade gracefully.
     pub async fn try_deny_request(_id: u64) -> Option<Value> {
         None
+    }
+}
+
+#[cfg(test)]
+mod warm_pty_end_tests {
+    use super::{WarmPtyEnd, parse_warm_pty_end};
+    use serde_json::json;
+
+    /// The three answers a daemon gives, and the one an older daemon gives
+    /// (no `exited` field): nothing recorded, which the client resumes.
+    #[test]
+    fn warm_pty_reason_replies_parse() {
+        assert_eq!(parse_warm_pty_end(&json!({"ok": true, "exited": true})), Some(WarmPtyEnd::Exited));
+        assert_eq!(
+            parse_warm_pty_end(&json!({"ok": true, "reason": "revoked"})),
+            Some(WarmPtyEnd::Reason("revoked".into()))
+        );
+        assert_eq!(parse_warm_pty_end(&json!({"ok": true})), None);
+        assert_eq!(parse_warm_pty_end(&json!({"ok": false, "exited": true})), None);
     }
 }

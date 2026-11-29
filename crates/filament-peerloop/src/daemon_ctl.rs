@@ -474,6 +474,36 @@ pub fn record_warm_pty_end(session: &str, reason: String) {
         .insert(session.to_string(), reason);
 }
 
+/// The value parked for a bridge whose stream the PEER closed cleanly while
+/// the link was still alive: the shell exited. Empty, so it can never collide
+/// with a real reason (every scoped close carries text).
+pub const WARM_PTY_EXITED: &str = "";
+
+/// Record that the warm bridge for `session` ended because the shell exited,
+/// unless a scoped reason is already parked (a revoke must stay a revoke).
+///
+/// Only a stream that closed while the link was alive counts, the same test
+/// the cold initiator applies (`dropped = !transport.is_alive()`). A link that
+/// died closes every stream through `shutdown_all` after it is marked dead, so
+/// a drop is never recorded here and the client still reattaches. The client
+/// reads a missing marker as a drop, which is the safe side: the worst case is
+/// one resume-only attach that finds no session.
+pub fn record_warm_pty_exit(session: &str) {
+    let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    reasons
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(session.to_string())
+        .or_insert_with(|| WARM_PTY_EXITED.to_string());
+}
+
+/// Whether a finished warm bridge counts as a clean shell exit. Pure, so both
+/// directions are pinned by tests: a live link with no scoped reason is an
+/// exit; anything else (dead link, unknown) is a drop the client resumes.
+pub fn warm_pty_ended_by_exit(reason_recorded: bool, link_alive: bool) -> bool {
+    !reason_recorded && link_alive
+}
+
 pub fn take_warm_pty_end(session: &str) -> Option<String> {
     let reasons = WARM_PTY_END_REASONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     reasons
@@ -750,8 +780,13 @@ pub async fn handle_warm_pty(
                 let ended = mux.clone();
                 crate::l2::serve_verified_stream(mux, sid, sock, first, rx_pipe).await;
                 watcher.abort();
-                if let Some(reason) = ended.take_close_err(sid).await {
+                let reason = ended.take_close_err(sid).await;
+                let recorded = reason.is_some();
+                if let Some(reason) = reason {
                     record_warm_pty_end(&session, reason);
+                }
+                if warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
+                    record_warm_pty_exit(&session);
                 }
                 // Bridge ended (shell exit / client gone / link drop): drop our
                 // entry, but only if it is still ours (a reconnect may have
@@ -829,6 +864,9 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
         return;
     };
     match take_warm_pty_end(session) {
+        Some(reason) if reason == WARM_PTY_EXITED => {
+            req.reply(&json!({ "ok": true, "exited": true })).await
+        }
         Some(reason) => req.reply(&json!({ "ok": true, "reason": reason })).await,
         None => req.reply(&json!({ "ok": true })).await,
     }
@@ -1003,5 +1041,33 @@ mod liveness_tests {
         held.abort();
         let _ = held.await;
         assert_eq!(probes.outstanding(), 0);
+    }
+}
+
+#[cfg(test)]
+mod warm_pty_end_tests {
+    use super::*;
+
+    /// A stream the peer closed on a live link is the shell exiting; a stream
+    /// closed because the link died is a drop, and so is anything carrying a
+    /// scoped reason. Recording a drop as an exit would end a session the
+    /// user expects to resume, so the dead-link direction is pinned too.
+    #[test]
+    fn only_a_live_link_with_no_reason_is_an_exit() {
+        assert!(warm_pty_ended_by_exit(false, true));
+        assert!(!warm_pty_ended_by_exit(false, false), "a dead link is a drop");
+        assert!(!warm_pty_ended_by_exit(true, true), "a scoped close is not an exit");
+        assert!(!warm_pty_ended_by_exit(true, false));
+    }
+
+    #[test]
+    fn exit_marker_never_overwrites_a_scoped_reason() {
+        record_warm_pty_end("s-revoked", "revoked".into());
+        record_warm_pty_exit("s-revoked");
+        assert_eq!(take_warm_pty_end("s-revoked").as_deref(), Some("revoked"));
+
+        record_warm_pty_exit("s-exited");
+        assert_eq!(take_warm_pty_end("s-exited").as_deref(), Some(WARM_PTY_EXITED));
+        assert_eq!(take_warm_pty_end("s-exited"), None, "the query consumes it");
     }
 }
