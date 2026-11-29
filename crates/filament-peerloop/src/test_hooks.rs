@@ -207,9 +207,12 @@ mod on {
             return;
         }
         // This crate's frames with their source lines, innermost first, up
-        // to the loop itself.
+        // to the loop's own frame and its line. A task the loop spawned (its
+        // future is polled by the runtime, `poll<...recv_run...>`) runs off
+        // the loop and is not reported.
         let mut frames: Vec<String> = Vec::new();
         let mut keep_next = false;
+        let mut at_loop = false;
         for line in bt.lines() {
             let t = line.trim();
             if keep_next && t.starts_with("at ") {
@@ -219,25 +222,34 @@ mod on {
                     last.push_str(&format!(" ({short})"));
                 }
                 keep_next = false;
+                if at_loop {
+                    break;
+                }
                 continue;
             }
             keep_next = false;
+            if at_loop {
+                break;
+            }
             // A frame's first symbol is numbered (`12: sym`); the symbols
             // inlined into it are not.
             let sym = match t.split_once(": ") {
                 Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest,
                 _ => t,
             };
+            if sym.contains("recv_run") {
+                if sym.starts_with("poll<") || sym.contains("BlockingTask") {
+                    return;
+                }
+                at_loop = true;
+            }
             let ours = sym.contains("filament_peerloop::")
                 || sym.contains("tunlion_core::")
                 || sym.starts_with("tunlion::")
                 || sym.contains("<tunlion::");
-            if ours && !sym.contains("test_hooks") && !t.starts_with("at ") {
+            if (ours || at_loop) && !sym.contains("test_hooks") && !t.starts_with("at ") {
                 frames.push(sym.to_string());
                 keep_next = true;
-            }
-            if t.contains("recv_run") {
-                break;
             }
         }
         let key = format!("{what} {}", frames.join(" <- "));
