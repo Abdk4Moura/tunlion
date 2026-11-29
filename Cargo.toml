@@ -17,6 +17,19 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# Per-PR platform build (the `build (<target>)` checks on pull_request). It
+# proves every shipped target still compiles and links without paying for the
+# single-threaded fat-LTO link of the real artefact. Not release evidence: the
+# same checks build `release` on push to main, and the release workflows always
+# build `release`.
+[profile.pr-build]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+debug = 0
+strip = false
+
 # Fast CI test profile: matches release semantics (debug_assertions = false,
 # optimized dependencies) without single-threaded fat LTO across test binaries.
 [profile.ci-test]
