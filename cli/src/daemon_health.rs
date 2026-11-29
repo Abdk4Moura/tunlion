@@ -25,6 +25,42 @@ pub(crate) async fn signaling() -> Option<Value> {
     (!sig.is_null()).then_some(sig)
 }
 
+/// The daemon's `signaling` and `read_lane` objects, from one `cap-status`
+/// (either None when no daemon answered or it is too old to report it).
+pub(crate) async fn health() -> (Option<Value>, Option<Value>) {
+    let Some(reply) = crate::ctl::try_cap_status().await else { return (None, None) };
+    let field = |k: &str| reply.get(k).filter(|v| !v.is_null()).cloned();
+    (field("signaling"), field("read_lane"))
+}
+
+/// One line for a person from a `read_lane` object: None when its store reads
+/// come back (or the daemon is too old to say), else what is stuck. A read
+/// that does not come back stalls the peers' events held behind it, warm-link
+/// requests (exec, pty, a warm send) and the devices scan. Pure.
+pub(crate) fn read_lane_reason(lane: &Value) -> Option<String> {
+    match lane["state"].as_str()? {
+        "stuck" => Some(format!(
+            "a {} store read has not come back for {}s, so {} held peer events, warm-link requests and device changes wait behind it; `tunlion down` then `tunlion up` restarts it",
+            lane["job"].as_str().unwrap_or("daemon"),
+            lane["for_secs"].as_u64().unwrap_or(0),
+            lane["held"].as_u64().unwrap_or(0),
+        )),
+        "failing" => {
+            let failed = ["held", "ctl", "scan"]
+                .iter()
+                .filter_map(|k| {
+                    let l = &lane["lost"][k];
+                    let n = l["lost"].as_u64().filter(|n| *n > 0)?;
+                    Some(format!("{n} in a row ({})", l["last_error"].as_str().unwrap_or("no message")))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Some(format!("its store reads keep failing: {failed}; it retries with backoff"))
+        }
+        _ => None,
+    }
+}
+
 /// One line for a person from a `signaling` object: None when the link is
 /// healthy (or the daemon is too old to say), else what is wrong. Pure.
 pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
@@ -63,6 +99,7 @@ pub(crate) fn classify(
     suspended: bool,
     responding: bool,
     sig: Option<&Value>,
+    lane: Option<&Value>,
 ) -> Daemon {
     let Some(pid) = pid else { return Daemon::NotRunning };
     if suspended {
@@ -71,7 +108,7 @@ pub(crate) fn classify(
     if !responding {
         return Daemon::NotResponding(pid);
     }
-    match sig.and_then(degraded_reason) {
+    match sig.and_then(degraded_reason).or_else(|| lane.and_then(read_lane_reason)) {
         Some(why) => Daemon::Degraded(pid, why),
         None => Daemon::Serving(pid, sig.and_then(|s| s["for_secs"].as_u64())),
     }
@@ -85,8 +122,8 @@ pub(crate) async fn inspect() -> Daemon {
         Some(_) if !suspended => crate::ctl::daemon_responds(PROBE).await == Some(true),
         _ => false,
     };
-    let sig = if responding { signaling().await } else { None };
-    classify(pid, suspended, responding, sig.as_ref())
+    let (sig, lane) = if responding { health().await } else { (None, None) };
+    classify(pid, suspended, responding, sig.as_ref(), lane.as_ref())
 }
 
 impl Daemon {
@@ -146,20 +183,45 @@ mod tests {
     #[test]
     fn a_flapping_daemon_that_answers_is_degraded_not_serving() {
         let sig = json!({"state": "flapping", "redials": 40, "redials_window_secs": 120});
-        let d = classify(Some(5), false, true, Some(&sig));
+        let d = classify(Some(5), false, true, Some(&sig), None);
         assert!(matches!(d, Daemon::Degraded(5, _)), "{d:?}");
         assert!(!d.healthy());
         assert_eq!(d.to_json()["state"], "degraded");
     }
 
+    /// A daemon whose read lane is stuck (a store read that never came back)
+    /// or keeps failing answers here and is connected, yet held events and
+    /// warm-link requests wait behind it: degraded, with the reason.
+    #[test]
+    fn a_stuck_or_failing_read_lane_is_degraded() {
+        let ok = json!({"state": "connected", "for_secs": 30});
+        let healthy = json!({"state": "ok", "job": null, "for_secs": null, "held": 0});
+        assert!(read_lane_reason(&healthy).is_none());
+        assert!(read_lane_reason(&json!({})).is_none(), "an older daemon says nothing");
+        assert_eq!(classify(Some(5), false, true, Some(&ok), Some(&healthy)), Daemon::Serving(5, Some(30)));
+        let stuck = json!({"state": "stuck", "job": "devices scan", "for_secs": 41, "held": 7});
+        let r = read_lane_reason(&stuck).unwrap();
+        assert!(r.contains("devices scan") && r.contains("41s") && r.contains("7 held"), "{r}");
+        let d = classify(Some(5), false, true, Some(&ok), Some(&stuck));
+        assert!(matches!(d, Daemon::Degraded(5, _)), "{d:?}");
+        assert!(!d.healthy());
+        let failing = json!({"state": "failing", "held": 0, "lost": {
+            "held": {"lost": 0, "last_error": null},
+            "ctl": {"lost": 3, "last_error": "boom"},
+            "scan": {"lost": 0, "last_error": null},
+        }});
+        let r = read_lane_reason(&failing).unwrap();
+        assert!(r.contains("3 in a row (boom)"), "{r}");
+    }
+
     #[test]
     fn every_branch() {
-        assert_eq!(classify(None, false, false, None), Daemon::NotRunning);
-        assert_eq!(classify(Some(5), true, true, None), Daemon::Suspended(5));
-        assert_eq!(classify(Some(5), false, false, None), Daemon::NotResponding(5));
+        assert_eq!(classify(None, false, false, None, None), Daemon::NotRunning);
+        assert_eq!(classify(Some(5), true, true, None, None), Daemon::Suspended(5));
+        assert_eq!(classify(Some(5), false, false, None, None), Daemon::NotResponding(5));
         let ok = json!({"state": "connected", "for_secs": 30});
-        assert_eq!(classify(Some(5), false, true, Some(&ok)), Daemon::Serving(5, Some(30)));
-        assert_eq!(classify(Some(5), false, true, None), Daemon::Serving(5, None));
+        assert_eq!(classify(Some(5), false, true, Some(&ok), None), Daemon::Serving(5, Some(30)));
+        assert_eq!(classify(Some(5), false, true, None, None), Daemon::Serving(5, None));
         assert!(!Daemon::Suspended(5).healthy());
         assert!(!Daemon::NotResponding(5).healthy());
     }

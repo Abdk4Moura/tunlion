@@ -143,12 +143,17 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     let suspended = pid_alive.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
     // Answering is not serving either: a daemon whose signaling link is down
     // or flapping answers here while no peer can reach it. It reports its link.
-    let signaling = if responding == Some(true) {
-        crate::daemon_health::signaling().await
+    // Nor does a daemon whose store reads have stopped coming back (its read
+    // lane is stuck): peers' events and warm-link requests wait behind it.
+    let (signaling, read_lane) = if responding == Some(true) {
+        crate::daemon_health::health().await
     } else {
-        None
+        (None, None)
     };
-    let degraded = signaling.as_ref().and_then(crate::daemon_health::degraded_reason);
+    let degraded = signaling
+        .as_ref()
+        .and_then(crate::daemon_health::degraded_reason)
+        .or_else(|| read_lane.as_ref().and_then(crate::daemon_health::read_lane_reason));
     // The verdict comes first, before anything is printed: the human text, the
     // JSON and the exit code are three renderings of ONE answer. `--json` used
     // to say `"ok": true` with exit 0 for a daemon that was down or frozen,
@@ -203,6 +208,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // The daemon's own view of its signaling link, and the reason
                 // it is degraded (null when healthy or not running).
                 "signaling": signaling,
+                // Its store-read lane (`ok`, `stuck`, `failing`; null when
+                // not running or too old to say).
+                "read_lane": read_lane,
                 "degraded": degraded,
                 "devices": devices_load().len(),
                 // A running daemon's inbox that is missing or not a directory
