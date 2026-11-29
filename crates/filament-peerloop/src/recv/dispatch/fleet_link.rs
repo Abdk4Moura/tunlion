@@ -1,0 +1,328 @@
+//! Fleet links in the loop: the linked-sibling offer rule, the fleet arm
+//! guards (cooldown and the pair-link rule), the binding-epoch standing, the
+//! verified-hello admission, and the fleet establishment trace lines.
+
+use super::*;
+
+/// The fleet presence branch exists only when a verifier is compiled in.
+/// Without it, an unsolicited presence must never start a direct dial/adopt.
+pub fn fleet_presence_allowed(is_fleet_channel: bool) -> bool {
+    cfg!(feature = "fleet") && is_fleet_channel
+}
+
+/// What the receive dispatch does with a transport-offer from a peer whose
+/// pending (if any) is decided by `linked_fleet_offer_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkedFleetOffer {
+    /// A pending already exists for this peer: the offer feeds it. A repeat
+    /// offer is a no-op there once the race runs, so nothing is armed twice.
+    Feed,
+    /// Arm one fleet pending for this offer and feed it. Our sid is the
+    /// lower one, so we are the end the fleet adoption arm elects to dial.
+    ArmDial,
+    /// Arm one fleet pending for this offer and feed it, as the answer to
+    /// the peer's dial. Our sid is the higher one: we never dial this peer
+    /// on presence, only reply to the offer it already sent, so the two ends
+    /// still meet on the peer's single attempt and cannot glare.
+    ArmAnswer,
+    /// Not the linked-fleet case: keep buffering, as before.
+    Buffer,
+}
+
+/// A re-dial transport-offer arrived from a fleet sibling we already hold a
+/// link to (typically the WebRTC fallback), with no direct pending here. The
+/// sibling keeps re-offering on the fleet channel, and before this nothing
+/// ever armed a pending to consume it: it was buffered forever and the
+/// direct path, which alone carries the fleet-hello channel binding, never
+/// formed.
+///
+/// Arm only when every fact holds: a link exists, no pending exists, the
+/// offer names a meeting place (`ch`) that is exactly this fleet's channel,
+/// and the link is fleet-shaped (`recv::fleet::shaped_link`). A `ch`-less
+/// unicast offer and an offer for any other channel keep the old behavior.
+///
+/// A peer we saw ON THE FLEET CHANNEL counts as fleet-shaped here even when
+/// its link still carries a pair expectation. The two ends can file the same
+/// peer under different relationships: the peer still holds us as a paired
+/// device while we forgot it, so its link keeps the pair expectation, the
+/// link was never fleet-shaped, the fleet direct was never armed on either
+/// end, and the peer sat with no transport at all until the silence watchdog
+/// tore the link down. The fleet relationship is the certificate-proven one,
+/// so it wins here.
+///
+/// Arming grants NO authority: the link stays fleet-pending until the fleet
+/// hello verifies, and that verification is where a revoked or forgotten
+/// device is refused. A peer that was never seen on the fleet channel is not
+/// fleet-pending, so a pair-only peer keeps the old behaviour, and a pending
+/// still wins earlier, because a pending is fed, not armed.
+pub fn linked_fleet_offer_action(
+    has_link: bool,
+    has_pending: bool,
+    offer_ch: Option<&str>,
+    fleet_ch: Option<&str>,
+    link_is_fleet_shaped: bool,
+    peer_is_fleet_pending: bool,
+    my_id: &str,
+    pid: &str,
+) -> LinkedFleetOffer {
+    if has_pending {
+        return LinkedFleetOffer::Feed;
+    }
+    if !has_link || !(link_is_fleet_shaped || peer_is_fleet_pending) {
+        return LinkedFleetOffer::Buffer;
+    }
+    let on_fleet_channel = match (offer_ch, fleet_ch) {
+        (Some(offer), Some(fleet)) => !offer.is_empty() && offer == fleet,
+        _ => false,
+    };
+    if !on_fleet_channel {
+        return LinkedFleetOffer::Buffer;
+    }
+    if my_id < pid {
+        LinkedFleetOffer::ArmDial
+    } else {
+        LinkedFleetOffer::ArmAnswer
+    }
+}
+
+/// One fleet arm per peer per window.
+///
+/// The fleet arm sites are driven by repeated events: the server re-pushes the
+/// roster on every sync tick, and a sibling re-offers its transport every
+/// ~1.2 s. Each arm starts a direct attempt, and a retired attempt leaves a
+/// tombstone in the retirement drain, which is bounded (16). Armed without a
+/// bound, a handful of peers fill that drain in seconds and then EVERY direct
+/// attempt fails closed ("retirement drain capacity full"), which reads as
+/// "can't reach the tunlion server" on the whole fleet.
+pub fn fleet_arm_allowed(last_armed_at: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    match last_armed_at {
+        Some(at) => now.duration_since(at) >= cooldown,
+        None => true,
+    }
+}
+
+/// A fleet arm must not take over a LEGITIMATE PAIR link.
+///
+/// `expected_secret` is the secret the link is bound to (a pair secret, or the
+/// fleet rendezvous secret, which is never a store entry), `secret_is_held`
+/// says whether that secret is still in our device store, and `trusted` is the
+/// link's own standing.
+///
+/// - A link whose secret we STILL hold is a live pair relationship. Arming a
+///   fleet direct on it replaces the transport and strips its standing, which
+///   breaks the pair path for a device we still know.
+/// - A link whose secret we NO LONGER hold is stale: the peer was forgotten or
+///   revoked here, so the fleet relationship is exactly what may take it over.
+///   This is the restart case the fix is for.
+/// - A trusted link with NO secret has unknown standing (a code ceremony, an
+///   ephemeral link), so it is left alone.
+pub fn fleet_arm_skips_pair_link(
+    trusted: bool,
+    expected_secret: Option<&str>,
+    secret_is_held: bool,
+) -> bool {
+    match expected_secret {
+        Some(_) => secret_is_held,
+        None => trusted,
+    }
+}
+
+/// Does a live PAIR link to `pid` block a fleet arm? The one place every
+/// fleet arm site (the roster push, the one-shot dialer's offer, the linked
+/// sibling's offer) reads the link and the store for
+/// `fleet_arm_skips_pair_link`, so no site can arm over a pair link another
+/// site would have left alone. `devices` is the device store as the caller
+/// holds it now.
+///
+/// Residual race, not closed here: the rule reads the link as it is when the
+/// fleet event arrives. If the fleet KnownPeer for a device arrives BEFORE its
+/// pair KnownPeer, there is no pair link yet to protect, so the fleet arm
+/// proceeds and the pair establish that follows meets a fleet-pending link.
+pub fn fleet_arm_blocked_by_pair_link(conn: &Conn, pid: &str, devices: &[(String, String)]) -> bool {
+    let link = conn.link(pid);
+    let trusted = link.map(|l| l.trusted).unwrap_or(false);
+    let expected = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.as_str()));
+    let held = expected.is_some_and(|s| devices.iter().any(|(_, d)| d == s));
+    fleet_arm_skips_pair_link(trusted, expected, held)
+}
+
+/// What a binding epoch rotation does to the fleet standing.
+///
+/// The binding moved to `installed`, so what an OLDER binding proved is
+/// stale. A fleet sibling verified on an older epoch must verify again on the
+/// new one: its verdict is dropped and the hello is queued again, otherwise it
+/// stays a non-sibling forever (the reset to Delegated would never be undone).
+/// A verdict already earned on `installed` is kept: the peer can rotate first
+/// and greet us on the new binding before our own rotation is processed, and
+/// it will not greet us again (`fleet_bind::Standing`).
+pub fn fleet_standing_after_rotation(
+    standing: &mut fleet_bind::Standing,
+    verified: &mut std::collections::HashSet<String>,
+    pending: &mut std::collections::HashSet<String>,
+    pid: &str,
+    installed: fleet_bind::Epoch,
+) -> bool {
+    if standing.rotated(pid, installed) && verified.remove(pid) {
+        pending.insert(pid.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+/// The binding epoch of the link installed for `pid` now.
+pub fn link_epoch(conn: &Conn, pid: &str) -> Option<fleet_bind::Epoch> {
+    conn.link(pid).map(|l| fleet_bind::Epoch {
+        generation: l.generation,
+        source: l.source,
+    })
+}
+
+/// Record a verified fleet hello: the verdict, stamped with the binding epoch
+/// it was earned on, and the link's sibling standing. `verified_name` is
+/// resolved by the caller from the PROVEN certificate key, never from a name
+/// the peer sent. Returns whether the verdict is new for this pid.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_verified_fleet_hello(
+    conn: &mut Conn,
+    standing: &mut fleet_bind::Standing,
+    verified: &mut std::collections::HashSet<String>,
+    pid: &str,
+    verified_name: Option<String>,
+    owner_pub: [u8; 32],
+    device_pub: [u8; 32],
+    cert_expires: u64,
+) -> bool {
+    let fresh = verified.insert(pid.to_string());
+    if let Some(e) = link_epoch(conn, pid) {
+        standing.verified(pid, e);
+    }
+    if let Some(l) = conn.link_mut(pid) {
+        l.verified_name = verified_name;
+        l.admit_fleet(owner_pub, device_pub, cert_expires);
+    }
+    fresh
+}
+
+/// How often the unverified watchdog may speak: once per link, after this long.
+pub(super) const FLEET_UNVERIFIED_SAY_SECS: u64 = 20;
+/// How long one fleet direct arm per peer is allowed to stand before the next
+/// arm site may start another attempt for that peer.
+pub(super) const FLEET_ARM_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// The first 8 hex characters of a binding nonce. Nonces travel in the clear,
+/// so a prefix is safe to log; it lets two daemons' lines be matched up.
+pub(super) fn nonce_prefix(nonce: &[u8]) -> String {
+    hex::encode(nonce).chars().take(8).collect()
+}
+
+/// What a hello on this transport is bound to: the transport's own exporter,
+/// or (a DataChannel) the DTLS fingerprint pair plus a nonce.
+pub(super) fn cb_kind(t: &Arc<dyn Transport>) -> &'static str {
+    if t.channel_binding().is_some() {
+        "exporter"
+    } else {
+        "dtls"
+    }
+}
+
+/// The trace file stops growing at this size, after one final marker line.
+pub(super) const FLEET_TRACE_CAP: u64 = 4 * 1024 * 1024;
+
+pub(super) fn fleet_trace_append(sink: Option<&Path>, line: &str) {
+    use std::io::Write as _;
+    let Some(path) = sink else { return };
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len >= FLEET_TRACE_CAP {
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut record = format!("t_ms={ms} {line}\n");
+    if len + record.len() as u64 >= FLEET_TRACE_CAP {
+        record = format!("t_ms={ms} trace truncated at {FLEET_TRACE_CAP} bytes\n");
+    }
+    // One append-mode write per record, so concurrent writers cannot interleave
+    // within a line.
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(record.as_bytes());
+    }
+}
+
+/// One fleet establishment transition, with stable tokens:
+/// `fleet pid=<pid> gen=<n> src=<id> step=<step> reason=<..> cb=<..> dev=<..>`.
+/// INFO on a daemon (where the gates and an operator read it), debug for a
+/// one-shot. `dev` is a device-key prefix (16 hex), `none` when unknown.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fleet_step(
+    log: &dyn LogSink,
+    info: bool,
+    sink: Option<&Path>,
+    conn: &Conn,
+    pid: &str,
+    step: &str,
+    reason: &str,
+    cb: &str,
+    dev: &str,
+) {
+    let (generation, src) = conn
+        .link(pid)
+        .map(|l| (l.generation.to_string(), format!("{:?}", l.source)))
+        .unwrap_or_else(|| ("none".into(), "none".into()));
+    let line = format!(
+        "fleet pid={pid} gen={generation} src={src} step={step} reason={reason} cb={cb} dev={dev}"
+    );
+    if info {
+        log.say(&line);
+    } else {
+        log.debug(&line);
+    }
+    fleet_trace_append(sink, &line);
+}
+
+pub(super) fn fleet_hello_note(log: &dyn LogSink, sink: Option<&Path>, line: &str) {
+    log.debug(line);
+    fleet_trace_append(sink, line);
+}
+
+/// The inputs a fleet-hello verdict rested on, in one line: whether the
+/// transport supplied an exporter binding, whether our own l3 nonce (the only
+/// other source `in_binding` reads) was present, the DTLS fingerprint pair it
+/// was combined with, the transport source and how many source changes have
+/// cleared this pid's nonce maps, and the name and device key the hello CLAIMS
+/// (unverified until the verdict says otherwise).
+#[cfg(feature = "fleet")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fleet_hello_context(
+    pid: &str,
+    t: Option<&Arc<dyn Transport>>,
+    cb: bool,
+    ours_nonce: bool,
+    theirs_nonce: bool,
+    fps: Option<&(String, String)>,
+    source: Option<net::SourceId>,
+    resets: u32,
+    v: &Value,
+) -> String {
+    let exporter = t.is_some_and(|t| t.channel_binding().is_some());
+    let dc = t.is_some_and(|t| t.as_any().is::<net::DataChannelTransport>());
+    let cb_from = match (cb, exporter) {
+        (false, _) => "none",
+        (true, true) => "exporter",
+        (true, false) => "ours-l3-nonce",
+    };
+    let short = |s: &str| s.chars().take(23).collect::<String>();
+    let fps = fps
+        .map(|(mine, theirs)| format!("{}/{}", short(mine), short(theirs)))
+        .unwrap_or_else(|| "none".into());
+    let claimed: String = v["name"].as_str().unwrap_or("").chars().take(64).collect();
+    let claimed_dev = identity::DeviceCert::from_json(&v["cert"])
+        .map(|c| hex::encode(c.device_pub))
+        .unwrap_or_else(|| "none".into());
+    format!(
+        "pid={pid} transport={} cb={cb_from} dc={dc} ours_nonce={ours_nonce} theirs_nonce={theirs_nonce} fps={fps} source={source:?} resets={resets} claimed={claimed:?} claimed_dev={claimed_dev}",
+        t.is_some()
+    )
+}

@@ -11,6 +11,17 @@ use std::sync::OnceLock;
 /// so a scan over it cannot match its own needles, test names or messages.
 const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/binding.rs", include_str!("../binding.rs")),
+    ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
+    ("dispatch/completion.rs", include_str!("../completion.rs")),
+    ("dispatch/fleet_link.rs", include_str!("../fleet_link.rs")),
+    ("dispatch/gates.rs", include_str!("../gates.rs")),
+    ("dispatch/offers.rs", include_str!("../offers.rs")),
+    ("dispatch/outcome.rs", include_str!("../outcome.rs")),
+    ("dispatch/park.rs", include_str!("../park.rs")),
+    ("dispatch/state.rs", include_str!("../state.rs")),
+    ("dispatch/store_lane.rs", include_str!("../store_lane.rs")),
+    ("dispatch/tasks.rs", include_str!("../tasks.rs")),
 ];
 
 /// The test files.
@@ -84,5 +95,5 @@ fn every_dispatch_file_is_scanned() {
     let mut expected: Vec<&str> = listed.iter().copied().filter(|p| *p != "dispatch.rs").collect();
     expected.sort();
     assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
-    assert!(!PRODUCTION.is_empty() && TESTS.len() >= 21, "the scanned set is not the whole module");
+    assert!(PRODUCTION.len() >= 12 && TESTS.len() >= 21, "the scanned set is not the whole module");
 }
