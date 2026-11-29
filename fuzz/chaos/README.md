@@ -73,12 +73,41 @@ stopped instead of re-covering the same cases:
 The summary's `new_behaviours` is what the campaign added. A campaign that
 adds little is a sign the mutator, not the product, has run out of ground.
 
+## Retention: what a job brings back
+
+A job used to bring back every world's last run whole, transfer payloads
+included (one explore job was 520 MB, and do-vm's disk filled twice). Now,
+applied on the worker before anything is shipped:
+
+- Transfer payloads (each device's `files/` and `drop/`) are never kept.
+  `last-run-dev/w<k>/payload-manifest.json` lists each one (path, size,
+  sha256), and every send op record carries `want_sha256` and `got_sha256`:
+  the integrity rules judged the bytes when the op ran.
+- A world whose last run had a finding, or did not finish (refused, crashed),
+  keeps its full logs and state (`last-run.json` says which run). A clean one
+  keeps only `summary.json`: the run's label and each log's size and last
+  40 lines. A clean run's record in `runs/` drops the full stderr and visitor
+  daemon logs (the tails stay).
+- Logs (`*.log`, `*.stderr`, `*.txt`) are gzipped, in findings and in
+  `last-run-dev`. Read them with `zless`, or:
+
+      python3 -I fuzz/chaos/explain.py chaos-results/<job>
+      python3 -I fuzz/chaos/explain.py chaos-results/<job>/out/findings/<id>
+      python3 -I fuzz/chaos/explain.py <finding dir> --log alpha-daemon.log
+
+- `--max-out-mib` (default 64) caps the results dir: over it, full
+  `last-run-dev` worlds collapse to summaries, largest first, and the job logs
+  `RETENTION WARNING`. Findings are never trimmed. `out/retention.json`
+  records the size and what was trimmed. `run-on-lease.sh` then does not fetch
+  a tarball over `CHAOS_MAX_JOB_MIB` (default 96) whole: the essentials come
+  back, the rest stays on the worker, with the same warning.
+
 ## Findings
 
 Each finding is a directory under `chaos-results/<job>/out/findings/<id>/`
 with `schedule.json` (replay it with `replay <file>`), `verdict.json` (which
 rule fired, every operation's exit code and stderr, every fault, its window and
-whether it bit) and every daemon's log. An explore finding's `schedule.json` is
+whether it bit) and every daemon's log (gzipped, see Retention). An explore finding's `schedule.json` is
 the MINIMIZED schedule, while the logs and `verdict.json` come from the run that
 failed first; when minimization dropped a fault, that run's schedule is in
 `run-schedule.json` (`verdict.json` names it as `schedule_of_this_run`). Read

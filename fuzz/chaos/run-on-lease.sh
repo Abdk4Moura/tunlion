@@ -19,6 +19,10 @@
 #   4. run chaos.py as root (namespaces, tc, iptables); it runs every daemon as
 #      the unprivileged runner user
 #   5. bring the results back as a tarball under ./chaos-results/<sha>-<mode>/
+#      chaos.py already applied the retention rules (no transfer payloads,
+#      full logs only for runs with findings, logs gzipped, --max-out-mib);
+#      a tarball over CHAOS_MAX_JOB_MIB (default 96) is not fetched whole:
+#      the essentials come back, the rest stays on the worker, loudly.
 set -euo pipefail
 # Bash reads a script while it runs it, so editing this file during a campaign
 # breaks the running copy (it did, on 2026-11-25). Run from a private copy.
@@ -132,7 +136,7 @@ tar -C "\$job" -czf "\$job/out.tgz" out
 # The essentials (verdicts, findings with their logs, grown corpus) in a small
 # tarball fetched first: the exec channel can drop a long stream, and losing
 # the per-run records must never cost the findings.
-( cd "\$job" && tar -czf out-essential.tgz --ignore-failed-read \$(ls -d out/summary.json out/seen.json out/throughput.json out/replay-rates.json out/canary.json out/hookcheck.json out/findings out/corpus-grown 2>/dev/null) )
+( cd "\$job" && tar -czf out-essential.tgz --ignore-failed-read \$(ls -d out/summary.json out/seen.json out/throughput.json out/replay-rates.json out/canary.json out/hookcheck.json out/retention.json out/findings out/corpus-grown 2>/dev/null) )
 echo "CHAOS_RC=\$rc"
 echo "CHAOS_OUT=\$job/out.tgz"
 echo "CHAOS_OUT_ESSENTIAL=\$job/out-essential.tgz"
@@ -169,8 +173,18 @@ if [ -n "$OUT" ]; then
       && echo "== findings and summary in $DEST" \
       || echo "== could not fetch the essentials; they stay on $WORKER at $ESS"
   fi
-  tunlion exec "$WORKER" -- base64 -w0 "$OUT" | base64 -d | tar --no-same-owner -xz -C "$DEST" 2>/dev/null \
-    && echo "== full results in $DEST" \
-    || echo "== full results did not come back whole (the exec stream dropped); they stay on $WORKER at $OUT"
+  CAP_MIB=${CHAOS_MAX_JOB_MIB:-96}
+  case "$CAP_MIB" in ''|*[!0-9]*) echo "bad CHAOS_MAX_JOB_MIB: $CAP_MIB" >&2; CAP_MIB=96;; esac
+  BYTES=$(tunlion exec "$WORKER" -- stat -c %s "$OUT" 2>/dev/null | tr -dc 0-9)
+  if [ -n "$BYTES" ] && [ "$BYTES" -gt $((CAP_MIB << 20)) ]; then
+    echo "== RETENTION WARNING: $OUT is $((BYTES >> 20)) MiB, over CHAOS_MAX_JOB_MIB=$CAP_MIB; not fetched." \
+      "The essentials are in $DEST; the full tarball stays on $WORKER." | tee -a "$LOG"
+  else
+    tunlion exec "$WORKER" -- base64 -w0 "$OUT" | base64 -d | tar --no-same-owner -xz -C "$DEST" 2>/dev/null \
+      && echo "== full results in $DEST ($(du -sh "$DEST" | cut -f1))" \
+      || echo "== full results did not come back whole (the exec stream dropped); they stay on $WORKER at $OUT"
+  fi
+  grep -h 'RETENTION WARNING' "$LOG" | sort -u | sed 's/^/== /' || true
+  echo "== explain it: python3 -I fuzz/chaos/explain.py $DEST"
 fi
 exit "${RC:-3}"
