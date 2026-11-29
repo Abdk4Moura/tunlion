@@ -16,6 +16,7 @@
     "engine.io-client": "^6.6.6",
     "html2canvas": "^1.4.1",
     "postcss": "^8.5.28",
+    "preact": "10.29.8",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "socket.io-client": "^4.8.4",
