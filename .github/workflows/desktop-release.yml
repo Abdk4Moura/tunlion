@@ -18,8 +18,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing desktop-v* tag to (re)build"
-        required: true
+        description: "Existing desktop-v* tag to (re)build. Empty with dry_run: the dispatched ref"
+        required: false
+        default: ""
+      dry_run:
+        description: "Check the keys and build, but publish nothing"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -29,7 +34,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Fails before anything is built when the updater keys are incomplete. The
+  # owner runs a dry run with the pubkey variable unset before the first real
+  # tag, and it MUST fail here (desktop/OWNER-SETUP.md).
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Both halves of the updater key are set
+        env:
+          HAS_PRIVATE: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          committed=$(python3 -c 'import json; print(json.load(open("desktop/src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"])')
+          pubkey="${TAURI_UPDATER_PUBKEY:-$committed}"
+          if [ "$HAS_PRIVATE" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          if [ -z "$pubkey" ]; then
+            echo "::error::The updater public key is empty: set the TAURI_UPDATER_PUBKEY variable or commit plugins.updater.pubkey. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          echo "updater keys: private set, public set"
+
   build:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +85,7 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - name: The tag matches the app version
+        if: ${{ !inputs.dry_run || inputs.tag != '' }}
         shell: bash
         run: |
           want="${TAG#desktop-v}"
@@ -127,6 +159,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}

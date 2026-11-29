@@ -32,6 +32,23 @@ empty pubkey.
   gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD -R Abdk4Moura/tunlion   # prompts; paste the password
   ```
 
+- [ ] **2b. Prove the guard before the first real tag.** Do this after #857
+      is on main (workflow_dispatch only sees workflows on the default
+      branch), with the private key set and the public key NOT yet set (no
+      `TAURI_UPDATER_PUBKEY` variable, nothing committed). Run a dry run,
+      which builds nothing and publishes nothing:
+
+  ```sh
+  gh variable delete TAURI_UPDATER_PUBKEY -R Abdk4Moura/tunlion 2>/dev/null || true
+  gh workflow run desktop-release.yml -R Abdk4Moura/tunlion --ref main -f dry_run=true
+  gh run list -R Abdk4Moura/tunlion -w desktop-release -L 1
+  ```
+
+  It **MUST fail** in `preflight` with "The updater public key is empty". If
+  it passes, stop: the release could ship an updater that verifies nothing.
+
+  Failing dry run: ______________________ (record the run link here)
+
 - [ ] **3. Publish the public half.** It is not a secret. Either set it as a
       repo variable (desktop-release.yml reads it):
 
@@ -41,6 +58,15 @@ empty pubkey.
 
   or commit it as `plugins.updater.pubkey` in
   `desktop/src-tauri/tauri.conf.json`.
+
+  Then repeat the dry run. This time `preflight` passes and the four builds
+  run; `publish` is skipped:
+
+  ```sh
+  gh workflow run desktop-release.yml -R Abdk4Moura/tunlion --ref main -f dry_run=true
+  ```
+
+  Passing dry run: ______________________ (record the run link here)
 
 - [ ] **4. Back up the private key and its password offline.** If they are
       lost, installed apps cannot verify any later update, and every user

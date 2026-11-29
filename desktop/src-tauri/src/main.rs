@@ -200,8 +200,14 @@ const LABELS: [&str; 4] = ["tray", "main", "send", "code"];
 /// Replace whatever window is open with `v`. At most one webview exists: the
 /// old one is destroyed first, and the old dashboard child with it.
 fn show(app: &AppHandle, v: View) {
+    show_as(app, v, false)
+}
+
+/// `webview`: the tray already chose a window (the browser setting is off,
+/// or the browser handoff is not safe here), so do not route to the browser.
+fn show_as(app: &AppHandle, v: View, webview: bool) {
     if let View::Window(route) = &v {
-        if common::browser_mode() {
+        if common::browser_mode() && !webview {
             // Browser mode: the tray opens the dashboard in the browser, and
             // this process closes what it shows, so no webview stays.
             to_browser(route);
@@ -567,7 +573,7 @@ fn main() {
         }
     };
     if let View::Window(route) = &view {
-        if common::browser_mode() {
+        if common::browser_mode() && !args.iter().any(|a| a == "--webview") {
             if !common::tray_running() {
                 become_tray(Some("window"));
             }
@@ -582,11 +588,13 @@ fn main() {
         let _ = f.try_lock();
     }
     let first = view.clone();
+    let force_webview = args.iter().any(|a| a == "--webview");
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             // A second launch hands its view to this process.
             let v = parse_view(&argv.iter().skip(1).cloned().collect::<Vec<_>>()).unwrap_or(View::Window(String::new()));
-            show(app, v);
+            let webview = argv.iter().any(|a| a == "--webview");
+            show_as(app, v, webview);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -609,7 +617,7 @@ fn main() {
         .setup(move |app| {
             let h = app.handle().clone();
             watch_close(h.clone());
-            show(&h, first);
+            show_as(&h, first, force_webview);
             Ok(())
         })
         .build(tauri::generate_context!())

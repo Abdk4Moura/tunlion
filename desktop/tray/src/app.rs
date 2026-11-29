@@ -380,6 +380,10 @@ impl Core {
             let _ = std::fs::remove_file(&b);
             self.open_in_browser(route.trim());
         }
+        // Redirect files go once the browser has read them, or after 30 s.
+        if self.frame % 4 == 0 {
+            common::sweep_redirects(common::REDIRECT_TTL, false);
+        }
         if self.browser_dash.as_ref().is_some_and(|(_, t)| t.elapsed() > BROWSER_TTL) {
             self.end_browser_dash();
         }
@@ -442,17 +446,34 @@ impl Core {
     /// Open a view in the window process. That process is single-instance:
     /// a second launch hands its view to the first, so there is at most one
     /// webview.
-    /// Browser mode: start a dashboard child and hand its one-time link to
-    /// the OS opener. No webview and no window process. The link is never
-    /// logged.
+    /// Browser mode: start a dashboard child, write its one-time link into
+    /// an owner-only redirect file, and hand the FILE to the OS opener. The
+    /// link is never in an argv or a log. No webview, no window process.
     fn open_in_browser(&mut self, route: &str) {
         self.end_browser_dash();
         let route: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%".contains(*c)).take(80).collect();
         match common::start_dashboard() {
             Ok((child, line)) => {
-                let opened = common::url_with_route(&line.url, &route).is_some_and(|u| common::open_url(&u));
-                log(if opened { "opened the dashboard in the browser" } else { "the browser could not be opened" });
-                self.browser_dash = Some((child, Instant::now()));
+                // The per-OS handoff (common::handoff): the URL to xdg-open on
+                // Linux, an owner-only redirect file elsewhere.
+                let opened = match common::url_with_route(&line.url, &route) {
+                    Some(u) => common::open_in_browser(&u),
+                    None => common::Opened::Failed,
+                };
+                match opened {
+                    common::Opened::Browser(_) => {
+                        log("opened the dashboard in the browser");
+                        self.browser_dash = Some((child, Instant::now()));
+                    }
+                    common::Opened::UseWindow => {
+                        // The listener cannot check who connects here, so
+                        // the link is not handed to anything outside the app.
+                        log("the dashboard cannot check local users here; opening it in the app's window");
+                        drop(child);
+                        self.open_webview(&View::Window(route));
+                    }
+                    common::Opened::Failed => log("the browser could not be opened"),
+                }
             }
             Err(e) => {
                 log(&format!("dashboard: {e}"));
@@ -471,7 +492,13 @@ impl Core {
             let route = route.clone();
             return self.open_in_browser(&route);
         }
-        let mut args: Vec<String> = Vec::new();
+        self.open_webview(v)
+    }
+
+    /// Open `v` in the window process, in a webview whatever the browser
+    /// setting says (`--webview`).
+    fn open_webview(&mut self, v: &View) {
+        let mut args: Vec<String> = vec!["--webview".into()];
         match v {
             View::Tray { at } => {
                 args.push("--view".into());
@@ -527,6 +554,7 @@ impl Core {
     pub fn quit(&mut self) {
         self.close_ui();
         self.end_browser_dash();
+        common::sweep_redirects(common::REDIRECT_TTL, true);
         self.stop_owned();
         let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray });
         log("quit");

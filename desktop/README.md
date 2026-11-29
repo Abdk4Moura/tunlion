@@ -84,13 +84,25 @@ the child ends with the window:
 
 With this setting on, "Open tunlion" (and every screen link) opens the
 127.0.0.1 page in the default browser instead of a webview:
-- **The secret:** the tray starts the dashboard child, reads the link from
-  its stdout, and hands it straight to the OS opener (ShellExecute on
-  Windows, `open` on macOS, `xdg-open` on Linux). The browser trades the
-  secret once, as the window would. The link is never logged.
-  - On macOS and Linux the opener is a child process, so the link sits in
-    its argv for a moment. It works once and is redeemed at once.
-  - On Windows no child process is involved.
+- **How the one-time link reaches the browser** mirrors the CLI's
+  `tunlion dashboard`. The tray reads the link only from the dashboard
+  child's stdout, and never logs it. Then, per OS (pinned by a unit test):
+  - **macOS and Windows:** the link goes into a small redirect page. The page
+    is owner-only: 0600 in a 0700 dir under `~/Library/Caches` on macOS, and
+    under `%LOCALAPPDATA%` with an ACL for the user alone on Windows. Only
+    the FILE PATH is handed to the opener (`open`, or ShellExecute), so the
+    link is never in an argv. The file is deleted once the browser has read
+    it, after 30 s at most, and on Quit.
+  - **Linux:** the 127.0.0.1 URL goes straight to `xdg-open`.
+    - The link is in that short-lived argv, but the dashboard listener
+      refuses connections from any other uid, so no other user can redeem
+      it.
+    - This also works for Snap and Flatpak browsers (Ubuntu's default
+      Firefox), which cannot read a file in the runtime or cache dir.
+    - If the peer-uid check cannot work on this system (`/proc/net/tcp`
+      unreadable), the app does not hand the link out at all. It shows the
+      dashboard in its own window instead.
+  - The browser trades the secret once, as the window would.
 - **What it covers:** the dashboard window only. The popover, Send and Make
   a code stay small webviews, because they are short-lived parts of the app
   rather than pages.
