@@ -674,6 +674,7 @@ mod dashboard;
 mod api_types;
 #[cfg(test)]
 mod api_types_tests;
+mod requests_report;
 #[cfg(test)]
 pub(crate) use cli_def::EXAMPLES;
 

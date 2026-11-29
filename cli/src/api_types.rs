@@ -253,3 +253,40 @@ pub struct DashboardLine {
     pub url: String,
 }
 
+// ---------------------------------------------------------------------------
+// `tunlion requests --json`
+
+/// How many devices this one knows (active, not cut off or ended), and how
+/// many are online. `online` is null when no daemon answered, so nobody can
+/// say: never a guessed zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCounts {
+    pub online: Option<u32>,
+    pub total: u32,
+}
+
+/// A device whose access here ends within the next 7 days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndingSoon {
+    /// What it may use here now, in the CLI's capability names.
+    pub caps: Vec<String>,
+    /// When its access here ends, in Unix seconds.
+    pub ends: u64,
+    pub name: String,
+}
+
+/// The one line `tunlion requests --json` prints: the asks waiting on this
+/// device, how many devices are online, and whose access ends soon. Read from
+/// this device's own stores, so it answers with or without a daemon and on
+/// every platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestsReport {
+    pub api_version: u32,
+    /// Asks waiting on you, newest last (as `tunlion requests` lists them).
+    pub asks: Vec<Ask>,
+    pub devices: DeviceCounts,
+    /// Soonest first.
+    pub ending_soon: Vec<EndingSoon>,
+    pub ok: bool,
+    pub verb: String,
+}

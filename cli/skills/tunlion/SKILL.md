@@ -13,7 +13,7 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill promote demote dashboard`. Other commands refuse
+   set reach send receive sync doctor addr devices skill promote demote dashboard requests`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:

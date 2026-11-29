@@ -2095,6 +2095,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
         }
+        Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
         Cmd::Requests { action } => requests_cmd(action).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
         Cmd::Dashboard { no_open, port } => crate::dashboard::dashboard_cmd(no_open, port, &server, ui_caps.json || cli.json).await,
