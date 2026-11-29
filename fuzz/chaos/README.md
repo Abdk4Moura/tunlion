@@ -136,6 +136,7 @@ A schedule with visits turns on alpha's debug log and adds two rules:
   engaged.
 - O14-failed-unfaulted: an op that ran with no fault active, nor one healed within 30 s before it, must succeed (hooks are recoverable by definition)
 - O15-no-recovery-in-op: an op that a fault overlapped, still running 30 s after the last fault had healed (and no other fault active), must not then fail: the world was whole for as long as O14 allows to settle
+- O16-signaling-unheard: see "Suspended while offline" below (judged on every run, visitors or not)
 
 A visitor that cannot engage before any other visitor did refuses the run, as
 does a missing ESTABLISH line in alpha's log (the rule would be blind).
@@ -182,6 +183,34 @@ The delegates grant each other shell at setup, so an exec goes to the owner
 
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "charlie", "oneshot": true}
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "alpha", "out_mib": 40, "stall_s": 15.0}
+
+## Suspended while offline (O16)
+
+`random_suspend` draws a pair: `net.isolate` of a device and, 5 to 20 s into
+it, a `proc.freeze` of the same device that lasts until a few seconds after
+the network is back (the lid closes, Wi-Fi goes, the machine sleeps, it wakes
+on a working network). Drawn separately the two almost never line up.
+
+O16-signaling-unheard, judged once every daemon says connected after heal:
+a daemon's socket to the server must not sit in retransmit backoff 7 or more
+(data unacknowledged for at least 25.4 s, since the timeout doubles from
+200 ms) with data still queued, sampled twice 3 s apart. That is a daemon
+that says connected while the server hears nothing it writes: #761, whose
+silence probe went out while isolated and was still queued behind a minute
+long retransmit timer when the process woke.
+`corpus/thaw-after-isolation-suspended-mid-write.json` freezes 15.5 s into
+the isolation, after the probe (15 s of silence) and before the watchdog
+(30 s) would have dropped the socket.
+
+## Op hooks
+
+`RECOVERABLE_OP_HOOKS` are test hooks for the COMMANDS a device runs (a
+schedule's `op_env`), drawn for the owner, the device that sends, and
+validated by `hookcheck` like the daemon hooks.
+`TUNLION_TEST_WARM_LINK_DIES_AT_FIRST_WRITE=1` makes a send's warm link die
+between the send adopting it and its first write, once per command: #773's
+race, whose window is microseconds. A send must drop that link and recover.
+`corpus/send-warm-link-dies-at-first-write.json` is that case.
 
 ## Host load
 
