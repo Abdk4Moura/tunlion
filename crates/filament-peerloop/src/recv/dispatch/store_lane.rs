@@ -75,6 +75,17 @@ pub(super) enum StoreDone {
     /// was accepted; the loop sweeps revocations and re-drives the fleet
     /// hellos that waited for a roster listing them.
     RosterStored { epoch: u64, result: std::result::Result<bool, String> },
+    /// A relayed `fleet-grants` set was judged against this device's
+    /// certificate and, on accept, stored: the judgement, the granted
+    /// capabilities the local `fleet.owner_grants` policy ignores, and that
+    /// policy. `None`: this device has no certificate to judge it with.
+    FleetGrantsStored {
+        pid: String,
+        epoch: u64,
+        outcome: Option<
+            std::result::Result<(filament_cap::fleet_grants::GrantSetJudgement, Vec<String>, &'static str), String>,
+        >,
+    },
     /// A receive completion ran (`start_completion`). The loop answers the
     /// sender only now: the delivery-ack after the durable write, the
     /// whole-file check and the rename; a refusal or a re-fetch otherwise.
