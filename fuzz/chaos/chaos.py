@@ -21,6 +21,12 @@ Exit codes (same convention as scripts/flake-check.sh):
   4  the canary was NOT detected: the instrument is broken, every other
      result of this job is meaningless
   5  the harness itself crashed: a bug in this file, not in tunlion
+  6  a REGRESSION: a finding whose signature the ledger (findings.json) marks
+     fixed came back. Distinct from 1 on purpose: a fix was undone.
+
+Every hard finding is tagged against the ledger and the shared store when it
+is reported (NEW, KNOWN-OPEN, KNOWN-FLAKY, BY-DESIGN, REGRESSION; see
+ledger.py). A tag never excuses a finding: a known one still exits 1.
 
 Subcommands:
   hookcheck each test-hook "fault" alone must be clean (validates the list)
@@ -29,6 +35,8 @@ Subcommands:
   replay    run checked-in schedules (the PR gate)
   explore   mutate and run schedules until the time budget runs out (nightly)
   selftest  pure unit checks of the schedule machinery; no root needed
+  ledger    the known findings (findings.json) by status, and what the shared
+            store observed that the ledger does not hold yet
 
 Run as root (network namespaces, tc, iptables). Daemons and CLI commands are
 run as an unprivileged user with HOME inside the work dir, never as root: a
@@ -56,6 +64,18 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+
+
+def _load_sibling(name: str):
+    # `python3 -I` keeps this file's directory off sys.path, so load by path.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"chaos_{name}", HERE / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+LEDGER = _load_sibling("ledger")
 
 DEVICES = ["alpha", "bravo", "charlie"]          # index i -> subnet 10.<net>.(i+1).0/24
 OWNER = "alpha"
@@ -412,6 +432,26 @@ def check_visits(s: dict) -> None:
         raise ValueError(f"visitor names repeat in one schedule: {names}")
     if names and max(visitor_no(n) for n in names) >= MAX_VISITORS:
         raise ValueError(f"vis{MAX_VISITORS} is reserved for the final probe visitor")
+
+
+def schedule_problem(s) -> str | None:
+    """Why today's chaos.py would not run this schedule (None: it would).
+    selftest holds every checked-in schedule to it; explore and
+    `absorb.py --sync-repo` skip a grown schedule it refuses."""
+    try:
+        if not isinstance(s, dict) or s.get("version") != 1 or not s.get("steps"):
+            return "not a version-1 schedule with steps"
+        check_visits(s)
+        for st in s["steps"]:
+            if ("fault" in st) == ("op" in st):
+                return f"a step must be a fault or an op: {st}"
+            if "fault" in st and st["fault"] not in FAULTS:
+                return f"unknown fault {st['fault']}"
+            if "op" in st and st["op"] not in OPS + ["visit"]:
+                return f"unknown op {st['op']}"
+    except (ValueError, KeyError, TypeError) as e:
+        return str(e)
+    return None
 
 
 def window_end(s: dict) -> float:
@@ -2491,9 +2531,32 @@ def finding_key(f: dict) -> str:
     return f["oracle"] + "|" + re.sub(r"[\d.]+", "N", f["what"])[:80]
 
 
+# The ledger and the store, read once per job (main() fills them; selftest
+# and a job with no store leave them empty). Every tag given is kept for the
+# exit code and out/ledger.json.
+_ledger: dict = {"entries": {}, "observed": {}, "store": None, "job": None, "tags": []}
+
+
+def tag_findings(hard: list[dict]) -> list[dict]:
+    """Each hard finding's signature and its tag against the ledger and the
+    store (ledger.py). The tag is information; it never drops a finding."""
+    out = []
+    for sig in sorted({LEDGER.signature(f) for f in hard}):
+        tag, why = LEDGER.classify(sig, _ledger["entries"], _ledger["observed"], _ledger["job"])
+        out.append({"signature": sig, "tag": tag, "why": why})
+    return out
+
+
 def save_finding(out: Path, verdict: dict, w: World, repro: str) -> Path:
     with _out_lock:
-        return _save_finding(out, verdict, w, repro)
+        d = _save_finding(out, verdict, w, repro)
+        for t in json.loads((d / "verdict.json").read_text()).get("ledger") or []:
+            _ledger["tags"].append(dict(t, finding=d.name))
+            if t["tag"] == "REGRESSION":
+                log(f"  !!!!!!!! REGRESSION {t['signature']}: {t['why']}")
+            else:
+                log(f"  {t['tag']} {t['signature']} ({t['why']})")
+        return d
 
 
 def _save_finding(out: Path, verdict: dict, w: World, repro: str) -> Path:
@@ -2520,6 +2583,7 @@ def _save_finding(out: Path, verdict: dict, w: World, repro: str) -> Path:
     v["schedule_of_this_run"] = logs_from
     v["visitors"] = verdict.get("visitors")
     v["reproduced"] = repro
+    v["ledger"] = tag_findings(verdict["hard"])
     (d / "verdict.json").write_text(json.dumps(v, indent=2, sort_keys=True))
     logs = d / "logs"
     logs.mkdir(exist_ok=True)
@@ -2862,21 +2926,59 @@ def load_seen(path: Path = SEEN) -> set[str]:
         return set()
 
 
-def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corpus: list[Path], first=None) -> int:
+def covered(store: Path | None, repo_seen: Path = SEEN) -> tuple[set[str], int, int]:
+    """What explore treats as covered: the repo's seen.json UNION the shared
+    store's (every job any agent absorbed). Returns (union, repo, store)."""
+    repo = load_seen(repo_seen)
+    shared = load_seen(store / "seen.json") if store is not None else set()
+    return repo | shared, len(repo), len(shared)
+
+
+def store_seeds(store: Path | None, have: list[dict]) -> list[dict]:
+    """The store's grown schedules that are not already seeds and that this
+    chaos.py accepts (an old one may hold a step since refused)."""
+    if store is None or not (store / "corpus-grown").is_dir():
+        return []
+    known = {LEDGER.schedule_hash(s) for s in have}
+    out = []
+    for p in sorted((store / "corpus-grown").glob("*.json")):
+        try:
+            s = json.loads(p.read_text())
+        except ValueError:
+            continue
+        h = LEDGER.schedule_hash(s)
+        if h in known or schedule_problem(s):
+            continue
+        known.add(h)
+        out.append(s)
+    return out
+
+
+def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corpus: list[Path], first=None,
+                store: Path | None = None) -> int:
     """Every world mutates from ONE shared queue and feeds ONE shared set of
     seen behaviours, so a schedule kept by one world is mutated by all."""
     lock = threading.Lock()
     queue = [json.loads(p.read_text()) for p in corpus]
+    # The shared store's grown schedules go first, so the repo's own tail
+    # (parents are drawn from the last 16) is unchanged.
+    from_store = store_seeds(store, queue)
+    queue = from_store + queue
     # Coverage carried over from earlier campaigns (fuzz/chaos/seen.json,
     # refreshed by absorb.py): a behaviour any campaign already reached is not
     # new, so its schedules are not kept again and the queue stays on ground
     # nobody has covered. Starting from an empty set made every campaign
     # re-keep and re-mutate the same few hundred schedules.
-    seen: set[str] = load_seen()
+    seen, n_repo, n_store = covered(store)
     known_at_start = len(seen)
-    log(f"explore: {len(queue)} seed schedules, {len(seen)} behaviours already covered")
+    # Behaviours only the store had: what another agent's job covered and
+    # this repo's seen.json does not hold. A run that reaches some of them
+    # and nothing new is a schedule NOT kept because of the store.
+    store_only = seen - load_seen()
+    log(f"explore: {len(queue)} seed schedules ({len(from_store)} from the shared store), {len(seen)} behaviours "
+        f"already covered (repo {n_repo}, store {n_store}{f' at {store}' if store else ': no store'})")
     found: dict[str, Path | None] = {}
-    tally = {"runs": 0, "bites": 0}
+    tally = {"runs": 0, "bites": 0, "store_skips": 0}
     per_world = {w.k: 0 for w in worlds}
     t_end = time.monotonic() + budget_s
     grown = out / "corpus-grown"
@@ -2911,6 +3013,11 @@ def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corp
             with lock:
                 tally["bites"] += sum(1 for x in v["faults"] if x.get("bit"))
                 new = set(v["kinds"]) - seen
+                via_store = set(v["kinds"]) & store_only
+                if via_store and not new:
+                    tally["store_skips"] += 1
+                    log(f"  run {n}: reached {len(via_store)} behaviour(s) only the shared store had covered, "
+                        f"nothing new: not kept")
                 if new:
                     seen.update(new)
                     queue.append(sched)
@@ -2947,7 +3054,9 @@ def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corp
     run_worlds(worlds, job, first)
     (out / "seen.json").write_text(json.dumps(sorted(seen)))
     summary = {"runs": tally["runs"], "runs_per_world": per_world, "behaviours": len(seen),
-               "new_behaviours": len(seen) - known_at_start,
+               "new_behaviours": len(seen) - known_at_start, "covered_at_start": known_at_start,
+               "covered_repo": n_repo, "covered_store": n_store, "seeds_from_store": len(from_store),
+               "behaviours_only_in_store": len(store_only), "runs_not_kept_because_of_store": tally["store_skips"],
                "faults_bit": tally["bites"], "findings": [str(p) for p in found.values() if p], "seed": seed}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     if tally["runs"] and tally["bites"] == 0:
@@ -3258,6 +3367,204 @@ def selftest_lockchurn() -> None:
     assert any(f["fault"] == "host.lockchurn" and "target" not in f for f in faults), "host.lockchurn never drawn"
 
 
+def selftest_ledger() -> None:
+    """Signatures are stable across runs, the ledger tags a fixed finding
+    REGRESSION (exit 6), concurrent absorbs into one store lose nothing under
+    the flock, and explore reads the union of the repo's and the store's
+    coverage."""
+    import tarfile
+    import tempfile
+    sig = LEDGER.signature
+    # Signature stability: the same finding from two runs (other device of the
+    # same role, other timings, ports, pids, paths, files) signs the same...
+    same = [
+        ({"oracle": "O11-loop-budget", "what": "bravo event loop busy 1030 ms in one pass (lan-dial/BuildWake)"},
+         {"oracle": "O11-loop-budget", "what": "charlie event loop busy 2210 ms in one pass (lan-dial/Signal)"}),
+        ({"oracle": "O11-loop-budget", "what": "bravo event loop busy 1271 ms in one pass (handler/Control:file-offer)"},
+         {"oracle": "O11-loop-budget", "what": "alpha event loop busy 3001 ms in one pass (handler/Control:file-offer)"}),
+        ({"oracle": "O2-hang", "what": "send alpha->bravo still running after 90s (fault-window)"},
+         {"oracle": "O2-hang", "what": "send alpha->charlie still running after 91s (fault-window)"}),
+        ({"oracle": "O14-failed-unfaulted", "what": "send alpha->bravo failed (rc 6) with no fault active or healed "
+          "within 30s: Error: the receiver is unreachable: it disconnected and did not come back within 45s. Run"},
+         {"oracle": "O14-failed-unfaulted", "what": "send alpha->charlie failed (rc 6) with no fault active or healed "
+          "within 30s: Error: the receiver is unreachable: it disconnected and did not come back within 60s."}),
+        ({"oracle": "O14-failed-unfaulted", "what": "exec (one-shot, 40 MiB) bravo->alpha failed (rc 1) with no fault "
+          "active or healed within 30s: Error: link to 'alpha' died during exec (the warm link died)"},
+         {"oracle": "O14-failed-unfaulted", "what": "exec (one-shot, 8 MiB) charlie->alpha failed (rc 1) with no fault "
+          "active or healed within 30s: Error: link to 'ci-worker-dovm-9' died during exec (the warm link died)"}),
+        ({"oracle": "O16-signaling-unheard", "what": "alpha reports signaling connected but its server connection "
+          "(10.92.1.1:60126) has had data unacknowledged for at least 25 s after heal (retransmit backoff 8, 2919 bytes"},
+         {"oracle": "O16-signaling-unheard", "what": "bravo reports signaling connected but its server connection "
+          "(10.97.2.1:41002) has had data unacknowledged for at least 51 s after heal (retransmit backoff 9, 77 bytes"}),
+        ({"oracle": "O12-redial-departed", "what": "alpha re-established departed peer 9dJnisqS5XIc 10 times in 150s"},
+         {"oracle": "O12-redial-departed", "what": "alpha re-established departed peer -xJrfsnMsEsy 7 times in 150s"}),
+        ({"oracle": "O9-misdiagnosis", "what": "reach alpha->bravo told the user the peer was offline or not running "
+          "(rc 6), but bravo was up and connected; real cause was elsewhere: this machine's own connection is slow"},
+         {"oracle": "O9-misdiagnosis", "what": "reach alpha->charlie told the user the peer was offline or not running "
+          "(rc 7), but charlie was up and connected; real cause was elsewhere: gave up at presence (~30.0s)"}),
+        ({"oracle": "O1-first-try-after-heal", "what": "send alpha->bravo failed after heal (rc 6: send: chz-1a2b.bin "
+          "(4096 KiB) waiting for known device bravo); retry ok=False"},
+         {"oracle": "O1-first-try-after-heal", "what": "send alpha->charlie failed after heal (rc 6: d device charlie "
+          "/tmp/chz.w3.x/dev/charlie); retry ok=True"}),
+    ]
+    for a, b in same:
+        assert sig(a) == sig(b), (sig(a), sig(b))
+        for s_ in (sig(a),):
+            assert not re.search(r"\d{2,}|alpha|bravo|charlie|/tmp|:\d", s_.split(":", 1)[1] if ":" in s_ else ""), s_
+    assert sig(same[0][0]) == "O11-loop-budget:lan-dial"
+    assert sig(same[1][0]) == "O11-loop-budget:handler/Control:file-offer"
+    assert sig(same[2][0]) == "O2-hang:send:owner->delegate:fault-window"
+    # ...and different bugs do not.
+    diff = [sig(same[0][0]), sig(same[1][0]), sig(same[2][0]), sig(same[3][0]),
+            sig({"oracle": "O2-hang", "what": "send (cold) alpha->bravo still running after 90s (fault-window)"}),
+            sig({"oracle": "O2-hang", "what": "exec bravo->alpha still running after 75s (fault-window)"}),
+            sig({"oracle": "O14-failed-unfaulted", "what": "send alpha->bravo failed (rc 1) with no fault active or "
+                 "healed within 30s: Error: the warm link to the daemon is closed"}),
+            sig({"oracle": "O9-misdiagnosis", "what": "send alpha->bravo blamed bravo's storage (rc 6) while a "
+                 "net.impair fault was on the link between them: offline"})]
+    assert len(set(diff)) == len(diff), diff
+    # The signature of a real saved finding, computed twice from its verdict.
+    v = {"findings": [same[0][0], same[2][0], {"oracle": "O10-stale-link", "hard": False, "what": "x"}]}
+    for f in v["findings"][:2]:
+        f["hard"] = True
+    assert LEDGER.signatures_of_verdict(v) == LEDGER.signatures_of_verdict(json.loads(json.dumps(v))) == \
+        sorted([sig(same[0][0]), sig(same[2][0])]), "soft findings carry no signature"
+
+    # The checked-in ledger is well formed and names schedules that exist.
+    entries = LEDGER.load_ledger()
+    assert entries and LEDGER.validate_ledger(entries) == [], LEDGER.validate_ledger(entries)
+    for e in entries:
+        for c in e.get("corpus") or []:
+            assert (HERE / "corpus" / c).is_file(), (e["signature"], c)
+    assert LEDGER.validate_ledger([{"signature": "x", "status": "fixed", "description": "d"}]), "fixed needs a PR"
+
+    # Tagging: fixed -> REGRESSION (and exit 6), open -> KNOWN-OPEN, a hit
+    # another job left in the store -> KNOWN-OPEN, nothing -> NEW.
+    led = LEDGER.by_signature([
+        {"signature": sig(same[2][0]), "status": "fixed", "pr": 827, "merge_commit": "eafad4aa7", "description": "d",
+         "corpus": ["send-warm-link-heard-no-progress.json"]},
+        {"signature": sig(same[1][0]), "status": "open", "pr": 900, "owner": "agent-x", "description": "d"},
+        {"signature": sig(same[0][0]), "status": "fixed", "pr": 829, "merge_commit": "63534bca", "description": "d"},
+        {"signature": sig(same[0][0]), "status": "known-flaky", "pr": 901, "description": "d"},
+    ])
+    obs = {sig(same[3][0]): {"count": 2, "jobs": [{"job": "chaos-aaa-explore-1", "worktree": "/root/Projects/w1"}]}}
+    assert LEDGER.classify(sig(same[2][0]), led, obs)[0] == "REGRESSION"
+    assert "#827" in LEDGER.classify(sig(same[2][0]), led, obs)[1]
+    assert LEDGER.classify(sig(same[1][0]), led, obs) == ("KNOWN-OPEN", "#900/agent-x")
+    assert LEDGER.classify(sig(same[0][0]), led, obs)[0] == "KNOWN-FLAKY", "a fixed entry beside a flaky one is flaky"
+    t, why = LEDGER.classify(sig(same[3][0]), led, obs, job="chaos-bbb-replay-2")
+    assert t == "KNOWN-OPEN" and "chaos-aaa-explore-1" in why and "/root/Projects/w1" in why, why
+    assert LEDGER.classify(sig(same[3][0]), led, obs, job="chaos-aaa-explore-1")[0] == "NEW", "its own hit is not prior"
+    assert LEDGER.classify("O99-nothing", led, obs)[0] == "NEW"
+    saved = dict(_ledger)
+    try:
+        _ledger.update(entries=led, observed=obs, tags=[], job="chaos-bbb-replay-2")
+        hard = [dict(same[2][1], hard=True)]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = save_finding(Path(tmp), {"label": "r", "findings": hard, "hard": hard, "ops": [], "faults": [],
+                                          "schedule": {"version": 1, "steps": []}}, None, "1/2")
+            tags = json.loads((d / "verdict.json").read_text())["ledger"]
+            assert [x["tag"] for x in tags] == ["REGRESSION"], tags
+        assert regression_rc(1) == 6 and regression_rc(0) == 6, "a regression is its own exit code"
+        assert regression_rc(4) == 4 and regression_rc(5) == 5 and regression_rc(3) == 3, "the instrument comes first"
+        _ledger["tags"] = [{"signature": "x", "tag": "KNOWN-OPEN"}]
+        assert regression_rc(1) == 1 and regression_rc(0) == 0, "a known finding is still a finding (exit 1)"
+    finally:
+        _ledger.clear()
+        _ledger.update(saved)
+
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        store = t / "store"
+        absorb_py = HERE / "absorb.py"
+
+        def job(name: str, kinds: list[str], sched: dict | None = None, finding: dict | None = None,
+                gz: bool = False) -> Path:
+            j = t / "wt" / name.split("-")[1] / "chaos-results" / name
+            out = j / "out"
+            out.mkdir(parents=True)
+            data = json.dumps(kinds).encode()
+            if gz:
+                (out / "seen.json.gz").write_bytes(gzip.compress(data))
+            else:
+                (out / "seen.json").write_bytes(data)
+            if sched is not None:
+                (out / "corpus-grown").mkdir()
+                (out / "corpus-grown" / "q000.json").write_text(json.dumps(sched))
+            if finding is not None:
+                (out / "findings" / "abc").mkdir(parents=True)
+                (out / "findings" / "abc" / "verdict.json").write_text(json.dumps({"findings": [finding]}))
+            return j
+
+        # Concurrent absorb: 8 processes into one store at once, each with its
+        # own behaviours, schedule and finding. Nothing may be lost.
+        jobs = [job(f"chaos-{i:03d}aa-explore-{i}", [f"k{i}", "shared"],
+                    {"version": 1, "steps": [{"at": float(i), "fault": "proc.kill", "target": "bravo", "dur": 2.0}]},
+                    dict(same[2][0], hard=True), gz=bool(i % 2)) for i in range(8)]
+        # A held lock blocks an absorb (the flock is real), and it then runs.
+        with LEDGER.locked(store):
+            p0 = subprocess.Popen([sys.executable, "-I", str(absorb_py), "--store", str(store), str(jobs[0])],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(0.6)
+            assert p0.poll() is None, "absorb ran while another writer held the store lock"
+        procs = [subprocess.Popen([sys.executable, "-I", str(absorb_py), "--store", str(store), str(j)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for j in jobs[1:]]
+        for p in [p0] + procs:
+            outp, _ = p.communicate(timeout=60)
+            assert p.returncode == 0, outp
+        recs = [json.loads(ln) for ln in (store / "jobs.jsonl").read_text().splitlines()]
+        assert sorted(r["job"] for r in recs) == sorted(j.name for j in jobs), recs
+        assert set(json.loads((store / "seen.json").read_text())) == {f"k{i}" for i in range(8)} | {"shared"}
+        assert len(list((store / "corpus-grown").glob("*.json"))) == 8
+        o = json.loads((store / "findings.json").read_text())[sig(same[2][0])]
+        assert o["count"] == 8 and len(o["jobs"]) == 8, o
+        # The same job again adds nothing.
+        r = subprocess.run([sys.executable, "-I", str(absorb_py), "--store", str(store), str(jobs[3])],
+                           capture_output=True, text=True)
+        assert "already in" in r.stdout and len((store / "jobs.jsonl").read_text().splitlines()) == 8, r.stdout
+        # An old layout (only out.tgz came back) and a replay with no seen.json.
+        old = t / "old" / "chaos-results" / "chaos-0ldold-replay-9"
+        (old / "x" / "out" / "findings" / "f1").mkdir(parents=True)
+        (old / "x" / "out" / "findings" / "f1" / "verdict.json").write_text(json.dumps(
+            {"findings": [dict(same[0][0], hard=True)]}))
+        with tarfile.open(old / "out.tgz", "w:gz") as tf:
+            tf.add(old / "x" / "out", arcname="out")
+        shutil.rmtree(old / "x")
+        ab = _load_sibling("absorb")
+        recs = ab.scan([old.parent], store)
+        assert [r["signatures"] for r in recs] == [{sig(same[0][0]): 1}], recs
+
+        # Union read: explore treats the store's behaviours as covered, and
+        # seeds from the store's schedules it accepts (not a refused one).
+        repo_seen = t / "repo-seen.json"
+        repo_seen.write_text(json.dumps(["k0", "repo-only"]))
+        union, n_repo, n_store = covered(store, repo_seen)
+        assert union == {f"k{i}" for i in range(8)} | {"shared", "repo-only"} and (n_repo, n_store) == (2, 9)
+        assert covered(None, repo_seen) == ({"k0", "repo-only"}, 2, 0)
+        # A run reaching only behaviours another worktree's job covered keeps nothing.
+        assert {"k5", "shared"} - union == set()
+        bad = {"version": 1, "steps": [{"at": 1.0, "op": "send", "src": "bravo", "dst": "alpha"}]}
+        (store / "corpus-grown" / "g-bad.json").write_text(json.dumps(bad))
+        have = [json.loads(p.read_text()) for p in sorted((store / "corpus-grown").glob("g-*.json"))[:3]]
+        seeds = store_seeds(store, have)
+        assert len(seeds) == 5 and bad not in seeds, len(seeds)
+
+        # --sync-repo: the store's delta into the repo files, refused ones out.
+        here = t / "repo"
+        (here / "corpus-grown").mkdir(parents=True)
+        (here / "seen.json").write_text(json.dumps(["repo-only"]))
+        (here / "findings.json").write_text(json.dumps({"findings": []}))
+        r = ab.sync_repo(store, here)
+        assert r["grown_added"] == 8 and r["grown_rejected"] == 1, r
+        assert set(json.loads((here / "seen.json").read_text())) == union
+        assert {s_ for _, s_ in r["unledgered"]} == {sig(same[2][0]), sig(same[0][0])}, r["unledgered"]
+        assert ab.sync_repo(store, here)["grown_added"] == 0, "a second sync adds nothing"
+        # The snapshot shipped to the worker reads like the store.
+        snap = t / "snap"
+        meta = ab.snapshot(store, snap)
+        assert meta["jobs"] == 9 and covered(snap, repo_seen)[0] == union, meta
+
+
 def selftest_unheard() -> None:
     """O16 on `ss -tinH state established` output: the #761 socket (backoff 8,
     data queued, measured on a lease) is a finding when it is still so at the
@@ -3448,14 +3755,9 @@ def cmd_selftest() -> int:
     assert st_ and st_[-1][1] == ["duplicate", "5%"] and not any(t is t1 for t, _ in st_), "first heal leaves the second"
     for p in sorted((HERE / "corpus").glob("*.json")) + sorted((HERE / "corpus-grown").glob("*.json")):
         s = json.loads(p.read_text())
-        assert s.get("version") == 1 and s["steps"], p
-        check_visits(s)
-        for st in s["steps"]:
-            assert ("fault" in st) != ("op" in st), (p, st)
-            if "fault" in st:
-                assert st["fault"] in FAULTS, (p, st)
-            else:
-                assert st["op"] in OPS + ["visit"], (p, st)
+        assert schedule_problem(s) is None, (p, schedule_problem(s))
+    assert schedule_problem({"version": 1, "steps": [{"at": 1.0, "op": "send", "src": "bravo", "dst": "alpha"}]})
+    assert schedule_problem({"version": 1, "steps": [{"at": 1.0, "fault": "net.melt", "target": "bravo", "dur": 1}]})
     selftest_save_finding()
     selftest_retention()
     selftest_kinds_and_coverage()
@@ -3465,8 +3767,18 @@ def cmd_selftest() -> int:
     selftest_disk_slow()
     selftest_lockchurn()
     selftest_unheard()
+    selftest_ledger()
     print("selftest ok")
     return 0
+
+
+def regression_rc(rc: int) -> int:
+    """6 instead of 0 or 1 when a finding the ledger marks fixed came back."""
+    regs = sorted({t["signature"] for t in _ledger["tags"] if t["tag"] == "REGRESSION"})
+    if regs and rc in (0, 1):
+        log(f"REGRESSION: {len(regs)} signature(s) the ledger marks fixed came back: {regs}")
+        return 6
+    return rc
 
 
 def mem_available_mib() -> int:
@@ -3545,7 +3857,7 @@ def acquire_slots(n: int) -> list[tuple[int, object]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["canary", "replay", "explore", "hookcheck", "selftest"])
+    ap.add_argument("command", choices=["canary", "replay", "explore", "hookcheck", "selftest", "ledger"])
     ap.add_argument("files", nargs="*", type=Path)
     ap.add_argument("--bin", type=Path, default=REPO / "target" / "release" / "tunlion")
     ap.add_argument("--out", type=Path, default=Path("chaos-out"))
@@ -3558,9 +3870,23 @@ def main() -> int:
     ap.add_argument("--skip-canary", action="store_true", help="local debugging only; CI never passes this")
     ap.add_argument("--max-out-mib", type=float, default=64.0,
                     help="cap on the results dir; over it, full last-run-dev worlds collapse to summaries")
+    ap.add_argument("--store", type=Path, default=None,
+                    help="the shared chaos store to read (default: CHAOS_STORE, the snapshot run-on-lease.sh "
+                         "ships as fuzz/chaos/store, or ~/chaos-store)")
+    ap.add_argument("--status", choices=LEDGER.STATUSES, help="ledger: list only the entries with this status")
     a = ap.parse_args()
     if a.command == "selftest":
         return cmd_selftest()
+    store = LEDGER.store_dir(a.store)
+    if a.command == "ledger":
+        entries = LEDGER.load_ledger()
+        bad = LEDGER.validate_ledger(entries)
+        LEDGER.print_ledger(entries, store, a.status)
+        for b in bad:
+            print(f"LEDGER ERROR: {b}")
+        return 2 if bad else 0
+    _ledger.update(entries=LEDGER.by_signature(LEDGER.load_ledger()), observed=LEDGER.load_observed(store),
+                   store=str(store) if store else None, job=a.out.resolve().parent.name)
 
     a.out.mkdir(parents=True, exist_ok=True)
     worlds: list[World] = []
@@ -3616,9 +3942,11 @@ def main() -> int:
         elif a.command == "hookcheck":
             rc = cmd_hookcheck(worlds, a.out, a.repeat if a.repeat > 1 else 3, first)
         else:
-            rc = cmd_explore(worlds, a.out, a.budget_min * 60, a.seed, corpus, first)
+            rc = cmd_explore(worlds, a.out, a.budget_min * 60, a.seed, corpus, first, store)
         # The canary ran beside the work: a broken instrument voids it all.
-        return canary_rc[0] or rc
+        if canary_rc[0]:
+            return canary_rc[0]
+        return regression_rc(rc)
     except Refused as e:
         log(f"REFUSED: {e}")
         return canary_rc[0] or 3
@@ -3632,6 +3960,12 @@ def main() -> int:
     finally:
         sampler.done.set()
         wall = time.monotonic() - t_start
+        try:
+            (a.out / "ledger.json").write_text(json.dumps({
+                "store": _ledger["store"], "ledger_entries": sum(len(v) for v in _ledger["entries"].values()),
+                "observed_signatures": len(_ledger["observed"]), "tags": _ledger["tags"]}, indent=1))
+        except Exception:
+            pass
         try:
             (a.out / "throughput.json").write_text(json.dumps({
                 "command": a.command, "worlds": len(worlds), "slots": [w.k for w in worlds],

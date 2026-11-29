@@ -4,6 +4,26 @@ Real tunlion daemons, real kernel networking, faults on a schedule, rules
 checked after every heal. See the module docstring of `chaos.py` for the
 design; this file is only how to run it.
 
+## Before you start fuzz work
+
+Many agents fuzz at once, from many worktrees. Check what is known first:
+
+1. The ledger: `python3 -I fuzz/chaos/chaos.py ledger` (counts by status,
+   every entry, and the signatures the shared store saw that the ledger does
+   not hold yet). For one finding or one shape:
+   `python3 -I fuzz/chaos/explain.py --known <finding dir | job dir | signature>`,
+   e.g. `--known "O11 lan-dial"` or `--known chaos-results/<job>`.
+2. Open PRs: `gh pr list --search "chaos in:title,body"`, and the `owner` of
+   any open ledger entry: someone may be on it already.
+3. Run through `run-on-lease.sh` so the job reads the shared store (on do-vm,
+   `/root/chaos-store`) and is absorbed into it: your explore skips what
+   another agent already covered, and every finding comes back tagged NEW,
+   KNOWN-OPEN (with the PR or the agent), KNOWN-FLAKY, BY-DESIGN or
+   REGRESSION. Investigate NEW and REGRESSION; for KNOWN-OPEN talk to the owner.
+4. When you fix one, add or update its ledger entry (`fuzz/chaos/findings.json`)
+   in the same PR: status `fixed`, `pr`, `merge_commit` (after the merge, or
+   in a follow-up), the `corpus` schedule that reproduces it.
+
 ## Run
 
 From the owner box, against a leased test machine (never on the owner box):
@@ -47,7 +67,9 @@ Knobs, each part of the binary cache key:
     CHAOS_SYMBOLS=1         line tables and no strip (already so for `fuzz`)
 
 Exit codes: 0 clean, 1 hard finding, 3 refused (a precondition is unmet, so
-there is no result), 4 the canary was not detected (the instrument is broken).
+there is no result), 4 the canary was not detected (the instrument is broken),
+5 the harness crashed, 6 a REGRESSION (a finding the ledger marks fixed came
+back; see "Findings ledger").
 
 The baseline runs before any fault. A daemon that is RUNNING but has not
 answered its control socket 60 s after start is a hard finding
@@ -72,6 +94,35 @@ stopped instead of re-covering the same cases:
 
 The summary's `new_behaviours` is what the campaign added. A campaign that
 adds little is a sign the mutator, not the product, has run out of ground.
+
+### The shared store
+
+Absorbing by hand, per worktree, lost coverage: parallel agents all started
+from main's `seen.json`. So `run-on-lease.sh` now does it for every job it
+fetches (explore and replay), into ONE store on the owner box:
+
+    /root/chaos-store/            (CHAOS_STORE; default ~/chaos-store; off disables)
+      seen.json                   every behaviour any absorbed explore reached
+      corpus-grown/               every schedule an explore kept (by content hash)
+      findings.json               observed hits: signature -> count, first/last jobs
+      jobs.jsonl                  one line per absorbed job (worktree, sha, what it added)
+
+Every write holds an flock on `<store>/.lock`, so concurrent agents are safe;
+a job already absorbed is skipped. Before shipping, `run-on-lease.sh` copies a
+snapshot of the store into the job as `fuzz/chaos/store/`, and `explore`
+treats the UNION of the repo's and the store's `seen.json` as covered (and
+seeds from the store's grown schedules too). The log says how much came from
+each: `explore: N seed schedules (M from the shared store), K behaviours
+already covered (repo R, store S ...)`.
+
+    python3 -I fuzz/chaos/absorb.py --store chaos-results/<job>    # one job by hand
+    python3 -I fuzz/chaos/absorb.py --store --scan /root/Projects/*/chaos-results
+    python3 -I fuzz/chaos/absorb.py --sync-repo                     # store -> repo files, for a PR
+
+`--sync-repo` writes the store's delta into `seen.json` and `corpus-grown/`
+(only schedules today's `chaos.py` accepts) and lists the signatures the store
+saw that the ledger lacks. A campaign from before `seen.json` (#775) gives its
+findings but not its schedules: they were kept against its own empty coverage.
 
 ## Retention: what a job brings back
 
@@ -113,6 +164,41 @@ failed first; when minimization dropped a fault, that run's schedule is in
 `run-schedule.json` (`verdict.json` names it as `schedule_of_this_run`). Read
 the logs against that one: a fault it holds is absent from `schedule.json`. To keep a finding as a regression test, copy its
 `schedule.json` into `corpus/` with an `origin` line saying what it caught.
+
+## Findings ledger
+
+`findings.json` is the source of truth for what is known, reviewed through
+PRs. Each entry: `signature`, `status` (`open`, `fixed`, `known-flaky`,
+`by-design`), `pr` (the fix, or the issue/PR tracking an open one),
+`merge_commit` (fixed), `corpus` (the schedules that reproduce it), `owner`
+(open: the agent or worktree on it) and a one-line `description`. One
+signature may carry several entries (several PRs fixed the same shape).
+
+The SIGNATURE (`ledger.py`, `signature()`) is the oracle plus key fields read
+from the finding's text, never a timing, count, pid, peer id, port, path or
+device name: devices become roles (`owner`, `delegate`, `visitor`), an op is
+its kind and variants, O11 is its loop phase (plus the handler for
+`handler`, `ctl`, `ctl-ready`; in other phases the event is only what woke the
+pass), O14/O15 carry the error's stable first words, O2 the phase it hung in.
+Examples:
+
+    O11-loop-budget:lan-dial
+    O11-loop-budget:handler/Control:file-offer
+    O2-hang:send:owner->delegate:fault-window
+    O14-failed-unfaulted:send:owner->delegate:the-warm-link-to-the-daemon-is-closed
+    O16-signaling-unheard
+
+Every hard finding is tagged when it is reported (logged, and in its
+`verdict.json` as `ledger`, and in `out/ledger.json`):
+
+- NEW: no entry, and no other absorbed job hit it.
+- KNOWN-OPEN: an open entry (its PR or owner named), or an earlier job of any
+  agent hit it (that job and worktree named) and it is not in the ledger yet.
+- KNOWN-FLAKY, BY-DESIGN: an entry with that status.
+- REGRESSION: every entry for it is `fixed`. Logged with `!!!!!!!!`, the fixing
+  PR and the corpus schedule, and the job exits 6 instead of 1.
+
+A tag never excuses a finding: a known one still fails the job (exit 1).
 
 ## Visitors
 
