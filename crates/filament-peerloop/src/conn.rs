@@ -848,9 +848,29 @@ pub struct Conn {
     pub present: Arc<dyn Presentation>,
     /// The device store as read off the loop for the event being handled
     /// (`StoreView`), or `None`: then every store question below reads the
-    /// store. The daemon loop sets it only while it handles an event whose
-    /// reads it planned on the StoreLane, and clears it before anything else.
-    pub store_view: Option<Arc<StoreView>>,
+    /// store. Set only through [`Conn::scope_store_view`], whose guard clears
+    /// it when dropped, so a view never outlives the handler it was read for
+    /// (nothing else the loop runs, `pump_builds` say, can see it).
+    store_view: Arc<std::sync::Mutex<Option<Arc<StoreView>>>>,
+}
+
+/// The scope of a [`StoreView`] set on a [`Conn`]: dropping it clears the
+/// view. It holds the slot, not the `Conn`, so the handler keeps `&mut Conn`.
+#[must_use = "the view is cleared when this is dropped"]
+pub struct StoreViewScope {
+    slot: Arc<std::sync::Mutex<Option<Arc<StoreView>>>>,
+}
+
+/// The view in `Conn::store_view`'s slot (a field read, so a caller holding
+/// another field of the `Conn` mutably can still ask).
+fn slot_view(slot: &std::sync::Mutex<Option<Arc<StoreView>>>) -> Option<Arc<StoreView>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+impl Drop for StoreViewScope {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// The device store facts `Conn` asks while it binds and adopts links (the
@@ -919,10 +939,25 @@ impl StoreView {
 }
 
 impl Conn {
+    /// Handle what follows against `view` until the returned scope is
+    /// dropped. One scope at a time: a view is never stacked on another.
+    pub fn scope_store_view(&self, view: Option<Arc<StoreView>>) -> StoreViewScope {
+        let mut slot = self.store_view.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(slot.is_none(), "a store view set while another is in scope");
+        *slot = view;
+        drop(slot);
+        StoreViewScope { slot: self.store_view.clone() }
+    }
+
+    /// The view set for the event being handled, if any.
+    pub fn store_view(&self) -> Option<Arc<StoreView>> {
+        slot_view(&self.store_view)
+    }
+
     /// The paired devices: from the event's [`StoreView`] when one is set,
     /// else read now.
     pub fn store_devices(&self) -> Vec<(String, String)> {
-        match &self.store_view {
+        match &self.store_view() {
             Some(v) => v.devices.clone(),
             None => self.host.devices_load(),
         }
@@ -933,7 +968,7 @@ impl Conn {
     /// record there, which every caller also requires of a binding), else
     /// read now.
     pub fn store_record_revoked(&self, name: &str) -> bool {
-        match &self.store_view {
+        match &self.store_view() {
             Some(v) => v.revoked_records.contains(name),
             None => self.host.device_record_revoked(name),
         }
@@ -941,7 +976,7 @@ impl Conn {
 
     /// Does this device hold a fleet secret? From the event's view, else now.
     pub fn store_fleet_rv_present(&self) -> bool {
-        match &self.store_view {
+        match &self.store_view() {
             Some(v) => v.fleet_rv_present,
             None => self.host.fleet_rv_present(),
         }
@@ -1103,7 +1138,7 @@ impl Conn {
             log,
             host,
             present: Arc::new(NoScreen),
-            store_view: None,
+            store_view: Default::default(),
         }
     }
 

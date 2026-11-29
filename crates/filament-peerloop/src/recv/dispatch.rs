@@ -1322,12 +1322,18 @@ async fn recv_run(
     let mut unrecognized_pids: std::collections::HashSet<String> = Default::default();
     let mut revocation_waiters: Vec<Req> = Vec::new();
     // The devices scan's reads run on the StoreLane (devices_scan.rs): the
-    // handle they read through, and the scan in flight (when it was queued,
+    // handle they read through, and the scan in flight (its read number,
     // whether it was a forced sweep, and the revocation-sync waiters it will
-    // answer). One at a time; one that never came back (its job panicked)
-    // hands its waiters back after DEVICES_SCAN_STALE.
+    // answer). One at a time, and only its own result ends it; one whose job
+    // panicked comes back as `ReadLost` and hands its waiters to the next.
     let revocation_reads = ports.daemon.revocation_reads();
-    let mut scan_in_flight: Option<(Instant, bool, Vec<Req>)> = None;
+    let mut scan_in_flight: held_reads::ReadSlot<(bool, Vec<Req>)> = Default::default();
+    // Every read-lane read is numbered (held_reads.rs, ReadSeq), and a result
+    // is applied only to what queued it.
+    let mut read_seqs = held_reads::ReadSeqs::default();
+    // A scan's answers to its revocation-sync waiters, held until every held
+    // event and warm-link request read before that scan is handled.
+    let mut revocation_answers: held_reads::AfterReads<(Req, Value)> = Default::default();
     // Events that dial on a held pair secret wait for a store read made off
     // the loop after they arrived, and are handled against it
     // (held_reads.rs, Conn::store_view).
@@ -1337,9 +1343,7 @@ async fn recv_run(
     // (`warm_link_for`). They wait the same way: a store read queued after
     // they arrived, on the read lane, and are served against it (waiting, in
     // flight since, ready).
-    let mut ctl_waiting: Vec<Req> = Vec::new();
-    let mut ctl_read: Option<(Instant, Vec<Req>)> = None;
-    let mut ctl_ready: std::collections::VecDeque<(Req, Arc<crate::conn::StoreView>)> = Default::default();
+    let mut ctl_reads: held_reads::ReadBatch<Req> = Default::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1498,6 +1502,13 @@ async fn recv_run(
         test_hooks::loop_beat();
         loop_budget.finish(log.as_ref());
         loop_budget.enter("prelude");
+        // A revocation-sync answer goes only once every event and request
+        // decided on a read from before its scan has been handled: from here
+        // on, nothing is decided on the store as it was before the write.
+        let oldest_read = [held.oldest_read(), ctl_reads.oldest_read()].into_iter().flatten().min();
+        for (req, reply) in revocation_answers.release(oldest_read) {
+            req.reply(&reply).await;
+        }
         conn.pump_builds();
         sync_tasks.reap_sync_tasks(log.as_ref()).await;
         // Reap completed blocking writers every iteration: the handles are
@@ -1646,8 +1657,8 @@ async fn recv_run(
         let ceremony_live = recv_code_path && !recv_pake_done && !st.recv_cers.is_empty();
         loop_budget.idle();
         // The store read the event below is handled against, when it waited
-        // for one (held_reads.rs). Never carried past its own handler.
-        conn.store_view = None;
+        // for one (held_reads.rs), is set only in its handler's scope.
+        debug_assert!(conn.store_view().is_none(), "a store view outlived its handler");
         let ready = held.next_ready();
         let from_ready = ready.is_some();
         let mut ready_view = ready.as_ref().and_then(|(_, view)| view.clone());
@@ -1851,11 +1862,8 @@ async fn recv_run(
                             // Resolves the sibling's link against the store:
                             // served off a read made after it arrived
                             // (broker_fleet_rendezvous).
-                            ctl_waiting.push(req);
-                            if ctl_read.is_none() {
-                                ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
-                                queue_ctl_read(&read_lane, &host);
-                            }
+                            ctl_reads.push(req);
+                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
                         } else if matches!(&req.kind, ReqKind::ListPending) {
                             let mut requests = host.requests_load();
                             host.requests_expire(&mut requests);
@@ -1920,11 +1928,8 @@ async fn recv_run(
                             // Served against a store read made after it
                             // arrived (the warm-link resolver reads the
                             // device store), in the "ctl-ready" phase.
-                            ctl_waiting.push(req);
-                            if ctl_read.is_none() {
-                                ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
-                                queue_ctl_read(&read_lane, &host);
-                            }
+                            ctl_reads.push(req);
+                            start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
                         }
                     }
                     #[cfg(not(unix))]
@@ -1982,8 +1987,8 @@ async fn recv_run(
         let ev = match ev {
             Some(ev) => {
                 let ev = held.intercept(ev, from_ready);
-                if ev.is_none() && held.start_read() {
-                    queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
+                if ev.is_none() {
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
                 }
                 ev
             }
@@ -2336,31 +2341,61 @@ async fn recv_run(
                         }
                     }
                 }
-                StoreDone::CtlRead { view } => {
-                    let view = Arc::new(view);
-                    if let Some((_, reqs)) = ctl_read.take() {
-                        ctl_ready.extend(reqs.into_iter().map(|r| (r, view.clone())));
+                StoreDone::CtlRead { seq, view } => {
+                    // Served only to the requests that queued read `seq`
+                    // (held_reads.rs, ReadBatch).
+                    if !ctl_reads.read_done(seq, Arc::new(view)) {
+                        log.debug(&format!("tunlion: dropped control read {seq}: not the one in flight"));
                     }
                 }
-                StoreDone::HeldRead { view, pruned, gone } => {
+                StoreDone::HeldRead { seq, view, pruned, gone } => {
                     // The read the held events wait for (held_reads.rs): the
                     // prune first, as each of them did inline, then the
                     // events, handed back in arrival order. Events that
                     // arrived while it was in flight get a read of their own.
+                    // A result for a read that is not the one in flight is
+                    // dropped whole: nothing waiting now was read by it.
+                    if !held.inflight_is(seq) {
+                        log.debug(&format!("tunlion: dropped held read {seq}: not the one in flight"));
+                        continue;
+                    }
                     let gone = devices_scan_prune(&mut devices, &pruned, &gone);
                     if !gone.is_empty() {
                         revoked_secrets.extend(gone);
                         revocation_sweep_now = true;
                     }
-                    held.read_done(Arc::new(view));
-                    if held.start_read() {
-                        queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
+                    held.read_done(seq, Arc::new(view));
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+                }
+                StoreDone::ReadLost(lost) => {
+                    // A read whose job panicked never comes back: what waited
+                    // for it is read again, never served on another read.
+                    log.debug(&format!("tunlion: a store read was lost ({lost:?}); reading again"));
+                    match lost {
+                        ReadLost::Held(seq) => {
+                            if held.read_lost(seq) {
+                                start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
+                            }
+                        }
+                        ReadLost::Ctl(seq) => {
+                            if ctl_reads.read_lost(seq) {
+                                start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
+                            }
+                        }
+                        ReadLost::Scan(seq) => {
+                            if let Some((forced, waiters)) = scan_in_flight.take_for(seq) {
+                                revocation_waiters.extend(waiters);
+                                revocation_sweep_now |= forced;
+                            }
+                        }
                     }
                 }
-                StoreDone::DevicesScanned { facts } => {
+                StoreDone::DevicesScanned { seq, facts } => {
                     // The devices scan's reads, done off the loop
-                    // (devices_scan.rs): apply them as the inline scan did.
-                    let Some((_, forced, mut waiters)) = scan_in_flight.take() else {
+                    // (devices_scan.rs): apply them as the inline scan did,
+                    // and only for the scan that queued them.
+                    let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
+                        log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;
                     };
                     // Forget / revoke, live. Runs FIRST so a forgotten secret is out of
@@ -2560,9 +2595,11 @@ async fn recv_run(
                             if uncovered {
                                 revocation_sweep_now = true;
                             }
+                            // Answered once what was read before this scan is
+                            // decided (AfterReads, released at the loop's top).
                             for req in waiters.drain(..) {
-                                req.reply(&json!({ "ok": true, "closed": closed, "refused": refused }))
-                                    .await;
+                                revocation_answers
+                                    .defer(seq, (req, json!({ "ok": true, "closed": closed, "refused": refused })));
                             }
                         }
                     }
@@ -2672,30 +2709,19 @@ async fn recv_run(
         // Warm-link control requests whose store read is applied: served
         // now, each against that read and nothing else.
         loop_budget.enter("ctl-ready");
-        if ctl_read.as_ref().is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
-            // Its read never came back: ask again.
-            if let Some((_, reqs)) = ctl_read.take() {
-                ctl_waiting.splice(0..0, reqs);
-            }
-        }
-        if ctl_read.is_none() && !ctl_waiting.is_empty() {
-            ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
-            queue_ctl_read(&read_lane, &host);
-        }
+        // Requests that arrived while a read was in flight get their own.
+        start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);
         #[cfg(unix)]
-        while let Some((req, view)) = ctl_ready.pop_front() {
-            conn.store_view = Some(view);
+        while let Some((req, view)) = ctl_reads.next_ready() {
+            let _view = conn.scope_store_view(Some(view));
             if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
                 broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
             } else {
                 ports.daemon.warm_req(&conn, &mut l2_muxes, &tx, req).await;
             }
-            conn.store_view = None;
         }
-        // A held read that never came back is queued again (held_reads.rs).
-        if held.start_read() {
-            queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
-        }
+        // Held events left waiting (a lost read's, say) get a read.
+        start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
             let now = Instant::now();
@@ -3633,15 +3659,8 @@ async fn recv_run(
         // re-subscribe existing channels or touch live links. Daemon-only: a
         // one-shot `recv`/`send` has a fixed roster for its short lifetime.
         loop_budget.enter("devices-scan");
-        if scan_in_flight.as_ref().is_some_and(|(at, _, _)| at.elapsed() >= DEVICES_SCAN_STALE) {
-            // Its job never came back: its waiters wait for the next scan.
-            if let Some((_, forced, waiters)) = scan_in_flight.take() {
-                revocation_waiters.extend(waiters);
-                revocation_sweep_now |= forced;
-            }
-        }
         if daemon
-            && scan_in_flight.is_none()
+            && !scan_in_flight.is_busy()
             && (revocation_sweep_now || last_devices_scan.elapsed() >= Duration::from_secs(2))
         {
             last_devices_scan = Instant::now();
@@ -3682,9 +3701,10 @@ async fn recv_run(
                 broker_pubs,
                 access_pubs,
             };
-            scan_in_flight = Some((Instant::now(), forced, waiters));
+            let seq = scan_in_flight.start(&mut read_seqs, (forced, waiters));
             let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
-            read_lane.write(move || StoreDone::DevicesScanned {
+            read_lane.read(ReadLost::Scan(seq), move || StoreDone::DevicesScanned {
+                seq,
                 facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
             });
         }
@@ -4219,8 +4239,9 @@ async fn recv_run(
         }
 
         // The store read this event waited for (held_reads.rs), for its
-        // handler only: cleared before the next wait.
-        conn.store_view = ready_view.take();
+        // handler only: the scope ends right after it (or with the pass, on
+        // any way out of it), before anything else reads the store.
+        let store_scope = conn.scope_store_view(ready_view.take());
         loop_budget.enter("handler");
         match ev {
             // A sid left a channel we watch: forget it from the roster so
@@ -4306,7 +4327,7 @@ async fn recv_run(
             // A digest's re-adoption, handed back with the store read it
             // waited for (held_reads.rs); the prune was applied with it. Only
             // the loop makes one: a digest from the server never has a view.
-            Ev::Synced(v) if conn.store_view.is_some() => {
+            Ev::Synced(v) if conn.store_view().is_some() => {
                 let channel_peers = v[held_reads::DIGEST_ADOPT].as_array().cloned().unwrap_or_default();
                 for p in &channel_peers {
                     if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
@@ -4373,9 +4394,7 @@ async fn recv_run(
                     // as the known-peer arm is (held_reads.rs). The digest's
                     // other work below needs no store read and runs now.
                     held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
-                    if held.start_read() {
-                        queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
-                    }
+                    start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
                     // `channel_peers`; passing it here (and calling
@@ -4628,7 +4647,7 @@ async fn recv_run(
                 // The read is made off the loop after this event arrived, and
                 // its prune applied before the event is handed back here
                 // (held_reads.rs); `Conn` answers from the same read.
-                if conn.store_view.is_none() {
+                if conn.store_view().is_none() {
                     let gone = ports.daemon.prune_to_store(&mut devices);
                     if !gone.is_empty() {
                         revoked_secrets.extend(gone);
@@ -5413,7 +5432,7 @@ async fn recv_run(
                 // and the possession-sig challenge never fires.
                 // Against the store read this event waited for
                 // (held_reads.rs), like the adoption above.
-                let view = conn.store_view.clone();
+                let view = conn.store_view();
                 if let Some(l) = conn.link_mut(&pid) {
                     crate::identity::resolve_peer_identity_in(l, view.as_deref());
                 }
@@ -9103,7 +9122,7 @@ async fn recv_run(
                     // mode the trust floor still refuses it.
                     // The store this offer waited for (held_reads.rs): the
                     // gate below decides on it, under `with_read_snapshot`.
-                    let offer_files = conn.store_view.as_ref().and_then(|v| v.files.clone());
+                    let offer_files = conn.store_view().and_then(|v| v.files.clone());
                     let lan_sender = conn.authenticated_lan_peer(&pid);
                     let sender_name = lan_sender
                         .clone()
@@ -9133,7 +9152,7 @@ async fn recv_run(
                     // Capability layer evaluated unconditionally (shadow samples the
                     // legacy-allowed population); legacy stands in shadow, cap gates
                     // under TUNLION_CAP_AUTHORITATIVE.
-                    let authoritative = match &conn.store_view {
+                    let authoritative = match &conn.store_view() {
                         Some(v) => v.cap_authoritative,
                         None => host.cap_authoritative(),
                     };
@@ -10614,6 +10633,7 @@ async fn recv_run(
             }
             _ => {}
         }
+        drop(store_scope);
     }
 }
 
@@ -10675,10 +10695,20 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
     status
 }
 
-/// Queue the store read warm-link control requests wait for.
-fn queue_ctl_read(read_lane: &StoreLane, host: &Arc<dyn HostServices>) {
+/// Queue the store read warm-link control requests wait for, when they wait
+/// and none is in flight (held_reads.rs, ReadBatch).
+fn start_ctl_read(
+    ctl: &mut held_reads::ReadBatch<Req>,
+    seqs: &mut held_reads::ReadSeqs,
+    read_lane: &StoreLane,
+    host: &Arc<dyn HostServices>,
+) {
+    let Some(seq) = ctl.start_read(seqs) else { return };
     let host = host.clone();
-    read_lane.write(move || StoreDone::CtlRead { view: crate::conn::StoreView::read(host.as_ref()) });
+    read_lane.read(ReadLost::Ctl(seq), move || StoreDone::CtlRead {
+        seq,
+        view: crate::conn::StoreView::read(host.as_ref()),
+    });
 }
 
 /// `fleet-rendezvous` from a one-shot: broker a private meeting place over
@@ -10753,20 +10783,23 @@ async fn broker_fleet_rendezvous(
     }
 }
 
-/// Queue the store read the held events wait for (held_reads.rs): a
-/// `conn::StoreView` and the prune of the held pairs, as a copy.
-fn queue_held_read(
+/// Queue the store read the held events wait for (held_reads.rs), when they
+/// wait and none is in flight: a `conn::StoreView` and the prune of the held
+/// pairs, as a copy, numbered so it is applied only to them.
+fn start_held_read(
+    held: &mut held_reads::HeldReads,
+    seqs: &mut held_reads::ReadSeqs,
     store_lane: &StoreLane,
     host: &Arc<dyn HostServices>,
     store: &Arc<dyn crate::recv::ports::RecvStore>,
     reads: &Arc<dyn crate::recv::ports::RevocationReads>,
     devices: &[(String, String)],
-    identity: bool,
-    files: bool,
 ) {
+    let Some(seq) = held.start_read(seqs) else { return };
+    let (identity, files) = (held.inflight_adopts(), held.inflight_offers());
     let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
     let paths = if files { store.read_snapshot_paths() } else { Vec::new() };
-    store_lane.write(move || {
+    store_lane.read(ReadLost::Held(seq), move || {
         let mut view = if identity {
             crate::conn::StoreView::read_with_identity(host.as_ref())
         } else {
@@ -10776,13 +10809,9 @@ fn queue_held_read(
             view.files = Some(Arc::new(crate::recv::store::ReadSnapshot::read(&paths)));
         }
         let gone = reads.prune_to_store(&mut pruned);
-        StoreDone::HeldRead { view, pruned, gone }
+        StoreDone::HeldRead { seq, view, pruned, gone }
     });
 }
-
-/// A devices scan whose read has not come back after this long (its lane
-/// job panicked) no longer holds up the next one.
-const DEVICES_SCAN_STALE: Duration = Duration::from_secs(60);
 
 /// Apply a pruning read off the loop (`RevocationReads::prune_to_store` on a
 /// copy of the held pairs) to the pairs the loop holds now: drop every pair
