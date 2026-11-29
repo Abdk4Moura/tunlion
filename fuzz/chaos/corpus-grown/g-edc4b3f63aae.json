@@ -1,0 +1,40 @@
+{
+  "hooks": {},
+  "seed": 127274440,
+  "steps": [
+    {
+      "at": 1.0,
+      "dst": "bravo",
+      "kib": 4,
+      "op": "send",
+      "src": "alpha"
+    },
+    {
+      "at": 1.2,
+      "dur": 14.4,
+      "fault": "proc.kill",
+      "target": "bravo"
+    },
+    {
+      "at": 6.6,
+      "dst": "charlie",
+      "op": "doctor",
+      "src": "bravo"
+    },
+    {
+      "at": 23.1,
+      "dst": "alpha",
+      "op": "exec",
+      "src": "bravo"
+    },
+    {
+      "at": 35.7,
+      "dst": "bravo",
+      "hold_s": 30.0,
+      "oneshot": true,
+      "op": "exec",
+      "src": "charlie"
+    }
+  ],
+  "version": 1
+}
