@@ -3,6 +3,7 @@ pub mod pty;
 pub mod win_pty;
 pub(crate) mod recv_signals;
 mod control;
+mod install_source;
 mod locks;
 mod process;
 mod service;
@@ -27,6 +28,7 @@ pub use process::{
 pub(crate) use process::listen_for_stop_request;
 #[cfg(any(windows, test))]
 pub(crate) use process::stop_event_names;
+pub use install_source::{Channel, DetectedBy, Detection, InstallSource, UpdateAction};
 pub use service::{ANDROID_NO_INSTALL, ServiceHost};
 #[cfg(target_os = "windows")]
 pub use service::add_firewall_rule;
@@ -1271,62 +1273,8 @@ pub fn os_hostname() -> Option<String> {
 }
 
 // ------------------------------------------------------- InstallSource --
-
-/// How tunlion was installed. Used to gate `tunlion update`:
-/// package-manager installs must be updated via their manager, not
-/// by overwriting the binary directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallSource {
-    Homebrew,
-    Winget,
-    Scoop,
-    Cargo,
-    /// Installed manually (curl | sh, direct download) or untraceable.
-    SelfInstalled,
-}
-
-impl InstallSource {
-    /// Classify the running binary by its canonical path.
-    pub fn detect() -> Self {
-        let path = match std::env::current_exe() {
-            Ok(p) => match p.canonicalize() {
-                Ok(c) => c,
-                Err(_) => p,
-            },
-            Err(_) => return InstallSource::SelfInstalled,
-        };
-        Self::classify(&path)
-    }
-
-    fn classify(path: &Path) -> Self {
-        let s = path.to_string_lossy().to_lowercase();
-        // Cross-platform package manager fingerprints.
-        if s.contains("/cellar/") || s.contains("/homebrew/") || s.contains("/linuxbrew/") {
-            return InstallSource::Homebrew;
-        }
-        if s.contains("\\microsoft\\winget\\") || s.contains("/microsoft/winget/") {
-            return InstallSource::Winget;
-        }
-        if s.contains("\\scoop\\apps\\") || s.contains("/scoop/apps/") {
-            return InstallSource::Scoop;
-        }
-        if s.contains("/.cargo/bin") || s.contains("\\.cargo\\bin") {
-            return InstallSource::Cargo;
-        }
-        InstallSource::SelfInstalled
-    }
-
-    /// Upgrade command the user should run instead of `tunlion update`.
-    pub fn upgrade_hint(&self) -> &'static str {
-        match self {
-            InstallSource::Homebrew => "brew upgrade tunlion",
-            InstallSource::Winget => "winget upgrade Abdk4Moura.Tunlion",
-            InstallSource::Scoop => "scoop update tunlion",
-            InstallSource::Cargo => "cargo install --locked tunlion",
-            InstallSource::SelfInstalled => "",
-        }
-    }
-}
+// How this copy was installed (receipt, package database, path pattern) and
+// what `tunlion update` may do about it: platform/install_source.rs.
 
 /// Whether this build can publish a downloaded folder file. Browse and preview
 /// are protocol-level everywhere; download publication needs the `mount-server`

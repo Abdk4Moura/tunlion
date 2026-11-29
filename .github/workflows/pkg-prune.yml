@@ -1,0 +1,78 @@
+# Owner-run pruning of old package versions. workflow_dispatch ONLY.
+#
+# The publish job never deletes. This workflow is the only place that does,
+# and it starts as a dry run. Files still inside the bucket lock's 90-day
+# retention are refused by R2 and kept. Afterwards the suite's metadata is
+# rebuilt from what is actually left in the pool.
+name: pkg-prune
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Suite to prune"
+        type: choice
+        options: [edge, stable]
+        required: true
+      keep:
+        description: "Newest versions to keep per format and arch"
+        type: number
+        default: 10
+        required: true
+      apply:
+        description: "Actually delete (unchecked = dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkg-repo-${{ github.event.inputs.suite }}
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_PKG_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_PKG_SECRET_ACCESS_KEY }}
+      R2_PKG_ENDPOINT: ${{ secrets.R2_PKG_ENDPOINT }}
+      R2_PKG_BUCKET: ${{ secrets.R2_PKG_BUCKET }}
+      SUITE: ${{ github.event.inputs.suite }}
+    steps:
+      - name: Configured?
+        id: gate
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+        run: |
+          missing=""
+          for v in PKG_GPG_PRIVATE_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_PKG_ENDPOINT R2_PKG_BUCKET; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice title=apt/rpm publishing not enabled::Nothing to prune. Missing:$missing"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+      - name: Tools
+        if: steps.gate.outputs.enabled == 'true'
+        run: bash packaging/repo/install-tools.sh
+      - name: Prune
+        if: steps.gate.outputs.enabled == 'true'
+        run: python3 packaging/repo/prune.py "$SUITE" "${{ github.event.inputs.keep }}" ${{ github.event.inputs.apply == 'true' && '--apply' || '' }}
+      - name: Signing key
+        if: steps.gate.outputs.enabled == 'true' && github.event.inputs.apply == 'true'
+        env:
+          PKG_GPG_PRIVATE_KEY: ${{ secrets.PKG_GPG_PRIVATE_KEY }}
+          PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
+        run: bash packaging/repo/import-key.sh "$RUNNER_TEMP/signer" >> "$GITHUB_ENV"
+      - name: Rebuild metadata from the remaining pool
+        if: steps.gate.outputs.enabled == 'true' && github.event.inputs.apply == 'true'
+        run: |
+          bash packaging/repo/publish.sh "$SUITE" --reindex
+          python3 packaging/repo/check-published.py remote "$SUITE"

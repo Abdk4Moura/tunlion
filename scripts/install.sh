@@ -109,6 +109,18 @@ install -m 755 "$TMP/tunlion" "$INSTALL_DIR/tunlion"
 say "installed $INSTALL_DIR/tunlion ($("$INSTALL_DIR/tunlion" --version 2>/dev/null || echo "$TAG"))"
 install_tl_alias
 
+# Install receipt: tells `tunlion update` that this copy came from this script
+# and may replace itself (a .deb/.rpm copy defers to its package manager
+# instead). Format and lookup order: cli/src/platform/install_source.rs.
+# Best effort, never fatal.
+BIN_ABS="$(cd "$INSTALL_DIR" && pwd -P)/tunlion"
+RECEIPT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tunlion"
+BIN_JSON=$(printf '%s' "$BIN_ABS" | sed 's/\\/\\\\/g; s/"/\\"/g')
+if mkdir -p "$RECEIPT_DIR" 2>/dev/null; then
+  printf '{"source":"install-sh","channel":"stable","pkg":"tunlion","bin":"%s"}\n' "$BIN_JSON" \
+    > "$RECEIPT_DIR/install.json" 2>/dev/null || true
+fi
+
 # man page (best effort, never fatal)
 if command -v man >/dev/null 2>&1; then
   MANDIR="${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"

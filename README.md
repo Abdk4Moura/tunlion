@@ -41,6 +41,47 @@ winget expose only `tunlion`: winget can carry several portable aliases, but a
 `.cmd` cannot be a portable nested file, so `tl` comes from the Windows release
 ZIP or PowerShell installer instead.
 
+### Debian, Ubuntu, Fedora, RHEL: signed apt and rpm repositories
+
+> Available once the owner enables publishing (setup: [docs/packaging-repos.md](docs/packaging-repos.md)).
+> Until then `pkg.<domain>` below does not resolve.
+
+Debian and Ubuntu (apt; the key goes in its own keyring, no `apt-key`):
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/tunlion.asc \
+  https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
+sudo tee /etc/apt/sources.list.d/tunlion.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://pkg.<domain>/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/tunlion.asc
+EOF
+sudo apt update && sudo apt install tunlion
+```
+
+Fedora, RHEL, Rocky, Alma (dnf; package and repository signatures both checked):
+
+```sh
+sudo tee /etc/yum.repos.d/tunlion.repo >/dev/null <<'EOF'
+[tunlion]
+name=Tunlion CLI (stable)
+baseurl=https://pkg.<domain>/rpm/stable
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
+EOF
+sudo dnf install tunlion
+```
+
+Builds from main are in the `edge` suite: `Suites: edge` for apt, or
+`baseurl=https://pkg.<domain>/rpm/edge` for dnf. These packages install only
+`tunlion`, not `tl`. Upgrade with your package manager (`tunlion update` prints
+the command and leaves the file alone).
+
 Every prebuilt binary is checksummed against the release `SHA256SUMS` and carries a GitHub build-provenance attestation. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary. Or skip all of it and open **[tunlion.autumated.com](https://tunlion.autumated.com)** on both devices.
 
 ## Send a file

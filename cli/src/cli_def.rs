@@ -177,8 +177,9 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard and requests. Any other command refuses --json rather than mixing
-    /// human text into it.
+    /// devices, skill, dashboard, requests and update. Any other command refuses
+    /// --json rather than mixing human text into it (update takes it with
+    /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
     pub(crate) json: bool,
@@ -1321,6 +1322,7 @@ mod tests {
             match name {
                 "sync" => vec!["sync", ".", "laptop:dir"],
                 "skill" => vec!["skill", "show"],
+                "update" => vec!["update", "--check"],
                 other => vec![other],
             }
         }

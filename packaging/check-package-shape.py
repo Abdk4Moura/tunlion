@@ -6,6 +6,7 @@ Covers the files a release consumes:
   - the npm manifest and launcher
   - the Windows portable ZIP's managed tl.cmd and its installer fallback
   - the winget manifest's deliberate single command alias
+  - the Linux .deb/.rpm config, install receipt and package script
   - the installers' printed text (no em dash)
 
 Run: python3 packaging/check-package-shape.py
@@ -122,6 +123,51 @@ def main() -> int:
     if " ".join(readme_tl.split()) not in readme:
         errors.append("README.md: the `tl` install-scope paragraph changed; re-check the brew/npm/winget caveats")
 
+    # ------------------------------------------------ Linux .deb and .rpm
+    # The ownership rule in docs/packaging-repos.md: `tunlion` owns
+    # /usr/bin/tunlion and its receipt, provides the virtual tunlion-cli, and
+    # ships no `tl` (a system path cannot do the installers' "only if free"
+    # check, and dpkg/rpm would refuse to install over another owner's tl).
+    rel = "packaging/linux/nfpm.yaml"
+    nfpm = read(rel)
+    require(rel, nfpm, "name: tunlion\n")
+    require(rel, nfpm, "dst: /usr/bin/tunlion\n")
+    require(rel, nfpm, "dst: /usr/share/tunlion/install.json\n")
+    require(rel, nfpm, "provides:\n  - tunlion-cli\n")
+    if "/usr/bin/tl\n" in nfpm:
+        errors.append(f"{rel}: the packages must not ship /usr/bin/tl")
+    if "\nconflicts:" in nfpm or "\nreplaces:" in nfpm:
+        errors.append(f"{rel}: the CLI package declares no conflicts; tunlion-desktop carries them")
+    rel = "packaging/linux/install-receipt.json.in"
+    template = read(rel)
+    receipt_sources = {"apt", "rpm", "aur", "desktop", "install-sh", "brew", "winget", "scoop"}
+    for src in ("apt", "rpm"):
+        try:
+            r = json.loads(template.replace("@SOURCE@", src).replace("@CHANNEL@", "stable"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{rel}: not JSON after substitution: {exc}")
+            break
+        if r != {"source": src, "channel": "stable", "pkg": "tunlion"}:
+            errors.append(f"{rel}: receipt must be exactly source/channel/pkg, got {r}")
+    # The Rust side must accept every documented source.
+    rust = read("cli/src/platform/install_source.rs")
+    enum = rust[rust.find("pub enum ReceiptSource"):]
+    enum = enum[: enum.find("}")]
+    rust_sources = {
+        "".join("-" + c.lower() if c.isupper() else c for c in v.strip().rstrip(",")).lstrip("-")
+        for v in enum.splitlines()[1:]
+        if v.strip() and not v.strip().startswith("//")
+    }
+    if rust_sources != receipt_sources:
+        errors.append(f"cli/src/platform/install_source.rs: ReceiptSource is {sorted(rust_sources)}, documented {sorted(receipt_sources)}")
+    require("scripts/install.sh", read("scripts/install.sh"), '{"source":"install-sh","channel":"stable","pkg":"tunlion","bin":')
+    require("scripts/install.ps1", read("scripts/install.ps1"), "source = 'install-sh'; channel = 'stable'; pkg = 'tunlion'; bin = $exe")
+    rel = "packaging/linux/postinstall.sh"
+    for n, line in enumerate(read(rel).splitlines(), 1):
+        code = line.strip()
+        if "systemctl" in code and not code.startswith(("echo ", "#")):
+            errors.append(f"{rel}:{n}: the package script must only print restart advice, never run systemctl")
+
     # ------------------------------------------------------- installer text
     # What these print reaches every new user first (`curl ... | sh`, `irm |
     # iex`, the npm shim). No em dash in any of it: the house style for
@@ -131,6 +177,9 @@ def main() -> int:
         "scripts/install.ps1",
         "packaging/npm/bin/tunlion.js",
         "packaging/npm/scripts/postinstall.js",
+        "packaging/linux/postinstall.sh",
+        "packaging/linux/nfpm.yaml",
+        "docs/packaging-repos.md",
     ):
         for n, line in enumerate(read(rel).splitlines(), 1):
             if "\u2014" in line:
@@ -140,7 +189,7 @@ def main() -> int:
         for err in errors:
             print(f"check-package-shape: FAIL: {err}", file=sys.stderr)
         return 1
-    print("check-package-shape: PASS: brew, npm, Windows ZIP/installer and winget alias shape")
+    print("check-package-shape: PASS: brew, npm, Windows ZIP/installer, winget alias and Linux package shape")
     return 0
 
 
