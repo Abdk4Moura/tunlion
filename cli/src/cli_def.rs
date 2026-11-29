@@ -829,7 +829,9 @@ pub(crate) enum Cmd {
         /// `never`. An earlier end applies at once. A later end, or never,
         /// applies when the access is to this device; with --on it is that
         /// device's to give, so it is refused and nothing changes. On an
-        /// invited device this moves its invitation end.
+        /// invited device this moves its invitation end. Known limit: a
+        /// daemon run with blanket `up --shell` admits every device to shell
+        /// whatever end is set (#244); give shell per device instead.
         #[arg(long = "for", value_name = "DURATION", conflicts_with_all = ["tag", "user"])]
         for_: Option<String>,
     },

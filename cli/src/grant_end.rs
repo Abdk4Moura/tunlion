@@ -35,6 +35,23 @@ use crate::capability::CapOpKind;
 use crate::exit_codes::{err, ExitKind};
 use filament_peerloop::consent::format_approval_expiry;
 
+/// The refusal for a later end through `--on`, worded as the owner chose.
+pub(crate) const TARGET_DECIDES: &str = "the target decides; nothing changed";
+
+/// The refusal when an invitation's access has already run out (its end, its
+/// certificate, or a lapse), on the CLI and through the dashboard's extend.
+pub(crate) const INVITATION_ENDED: &str = "this invitation has ended; send a new code";
+
+/// What an invitation end does, said before it is written. One end covers
+/// everything the invitation allows, so the line says "all".
+pub(crate) fn invitation_preface(device: &str, c: Change, t: u64) -> String {
+    let at = format_approval_expiry(t);
+    match c {
+        Change::Earlier => format!("Ends all of {device}'s access at {at}"),
+        Change::Same | Change::Later => format!("Extends all of {device}'s access to {at}"),
+    }
+}
+
 /// What `--for` asked for: an end at a time, or no end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -311,7 +328,7 @@ fn invitation_end(device: &str, cap: &str, record: &Value, end: End, now: u64) -
         let msg = match bar {
             RequestBar::Revoked => format!("'{device}' is revoked here; a new end cannot let it back in. To restore it, run `tunlion promote {w}`"),
             RequestBar::Expired(at) => format!(
-                "'{device}''s access already ended {}; a new end cannot bring it back. Only a fresh invitation admits it again: `tunlion add --for {w}`",
+                "{INVITATION_ENDED} ('{device}''s access ended {}). A new end cannot bring it back: `tunlion add --for {w}`",
                 format_approval_expiry(at)
             ),
             RequestBar::Forgotten => format!("'{device}' is no longer paired here"),
@@ -323,14 +340,12 @@ fn invitation_end(device: &str, cap: &str, record: &Value, end: End, now: u64) -
             "'{device}' was invited, and an invitation always has an end. Pick one, for example `--for 30d`"
         );
     };
-    set_invitation_end(device, t)?;
     let current = record["principalExpires"].as_u64();
-    let all = ceiling.join(", ");
-    crate::outln!(
-        "'{device}''s invitation now ends {}: {all} on this device end together.",
-        format_approval_expiry(t)
-    );
-    match change(current, end) {
+    let c = change(current, end);
+    // Said before acting: the one end moves everything the invitation allows.
+    crate::outln!("{} ({} on this device).", invitation_preface(device, c, t), ceiling.join(", "));
+    set_invitation_end(device, t)?;
+    match c {
         Change::Earlier => crate::ui::say(&crate::ui::paint(
             crate::ui::Tone::Dim,
             "  every new open checks it, and a session still open then is closed",
@@ -385,6 +400,17 @@ mod tests {
         assert_eq!(verdict(false, Change::Earlier), Verdict::Apply, "narrowing is unilateral");
         assert_eq!(verdict(false, Change::Same), Verdict::Apply);
         assert_eq!(verdict(false, Change::Later), Verdict::Ask);
+    }
+
+    #[test]
+    fn an_invitation_end_says_it_moves_all_access_first() {
+        let t = 1_800_000_000;
+        let at = format_approval_expiry(t);
+        assert_eq!(invitation_preface("dana", Change::Later, t), format!("Extends all of dana's access to {at}"));
+        assert_eq!(invitation_preface("dana", Change::Same, t), format!("Extends all of dana's access to {at}"));
+        assert_eq!(invitation_preface("dana", Change::Earlier, t), format!("Ends all of dana's access at {at}"));
+        assert_eq!(INVITATION_ENDED, "this invitation has ended; send a new code");
+        assert_eq!(TARGET_DECIDES, "the target decides; nothing changed");
     }
 
     #[test]

@@ -83,8 +83,8 @@ pub(crate) fn grant_on(subject: &str, cap: &str, target: &str, end: Option<crate
             return Err(err(
                 ExitKind::Usage,
                 format!(
-                    "needs consent: a later end for '{subject}' on '{target}' is '{target}''s to give, not this device's. \
-                     Nothing was changed; the grant {now_ends}. An earlier end applies from here"
+                    "needs consent: a later end for '{subject}' on '{target}': {}. The grant {now_ends}; an earlier end applies from here",
+                    crate::grant_end::TARGET_DECIDES
                 ),
             ));
         }

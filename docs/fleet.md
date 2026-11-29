@@ -131,6 +131,15 @@ transfer (it comes with the pairing) and a default of your own devices
 (`mount`). If another grant, such as a user-wide one, would keep the capability
 past the new end, nothing is written and the command says which one.
 
+Before it writes an invitation end, the command says what moves: "Extends all
+of <guest>'s access to <date>" (or "Ends all of ... at" for an earlier one).
+Once an invitation has run out, or its certificate has, any new end is refused
+with "this invitation has ended; send a new code".
+
+Known limit: a daemon run with blanket `up --shell` admits every device to
+shell whatever end is set, the documented #244 posture. To bound shell, grant
+it per device and run `up` without `--shell`.
+
 ## Remove access: choose the scope
 
 | Intent | Command and boundary |

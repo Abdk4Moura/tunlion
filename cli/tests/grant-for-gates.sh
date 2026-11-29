@@ -11,7 +11,8 @@
 # the new end, then every entry point tried after it.
 #
 # Part A, one owner (alpha) and one invited guest:
-#   L0  a LATER end on the owner's own access applies: devices --json moves
+#   L0  a LATER end on the owner's own access applies: devices --json moves,
+#       and the command first says "Extends all of guest's access to ..."
 #   L1  and the guest's exec still runs after the ORIGINAL end has passed (its
 #       certificate was renewed up to the new end, not the old one)
 #   E0  an EARLIER end applies at once: devices --json says the new end
@@ -22,7 +23,8 @@
 #   E4  a new forward --stdio is refused, exit 4, carries nothing
 #   E5  a new send is refused, exit 4, nothing lands
 #   E6  the owner's devices --json says expired with no effective caps
-#   E7  a later end after the access ended is refused (exit 4) and changes
+#   E7  a later end after the access ended is refused (exit 4), saying "this
+#       invitation has ended; send a new code", and changes
 #       nothing: the guest's exec is still refused
 #
 # Part B, the owner granting ON another of its devices (bravo on charlie):
@@ -113,7 +115,7 @@ say "L0: a later end on access to this device applies"
 rcL0=$?
 LONG_END=$(inv_end "$GUEST")
 echo "## rc=$rcL0 original end $ORIG_END, now $LONG_END"; cat "$WORK/L0.out"
-if [ "$rcL0" = 0 ] && near "$LONG_END" $(( $(now) + 600 )); then
+if [ "$rcL0" = 0 ] && near "$LONG_END" $(( $(now) + 600 )) && grep -q "Extends all of $GUEST's access to" "$WORK/L0.out"; then
   ok "gateL0: grant --for 10m moved the guest's invitation end from $ORIG_END to $LONG_END"
 else
   bad "gateL0: the later end did not apply (rc=$rcL0, end '$LONG_END')"
@@ -154,7 +156,7 @@ rcE0=$?
 T_SET=$(now)
 END=$(inv_end "$GUEST")
 echo "## rc=$rcE0 new end '$END' (set at $T_SET)"; cat "$WORK/E0.out"
-if [ "$rcE0" = 0 ] && near "$END" $((T_SET + SHORT)); then
+if [ "$rcE0" = 0 ] && near "$END" $((T_SET + SHORT)) && grep -q "Ends all of $GUEST's access at" "$WORK/E0.out"; then
   ok "gateE0: grant --for ${SHORT}s set the end to $END"
 else
   fixture_die "gateE0: the earlier end was not recorded (rc=$rcE0, end '$END'), so nothing below can be timed"
@@ -258,7 +260,7 @@ AFTER=$(inv_end "$GUEST")
 OUTE7=$(guest_exec SHOULD-NOT-RUN E7x)
 rcE7x=$?
 echo "## grant rc=$rcE7 end '$AFTER' (was $END); exec rc=$rcE7x"; cat "$WORK/E7.out"
-if [ "$rcE7" = 4 ] && [ "$AFTER" = "$END" ] && [ "$rcE7x" = 4 ] && ! echo "$OUTE7" | grep -q SHOULD-NOT-RUN; then
+if [ "$rcE7" = 4 ] && grep -q "this invitation has ended; send a new code" "$WORK/E7.out" && [ "$AFTER" = "$END" ] && [ "$rcE7x" = 4 ] && ! echo "$OUTE7" | grep -q SHOULD-NOT-RUN; then
   ok "gateE7: the later end was refused (exit 4), the end is unchanged, and exec stays refused"
 else
   bad "gateE7: a later end after the access ended changed something (grant rc=$rcE7, end '$AFTER', exec rc=$rcE7x)"
@@ -315,7 +317,7 @@ say "B1: a later end through --on needs charlie's consent"
 "${O_ENV[@]}" "$BIN" grant bravo shell --on charlie --for 1h >"$WORK/B1.out" 2>&1 </dev/null
 rcB1=$?
 cat "$WORK/B1.out"
-if [ "$rcB1" = 2 ] && grep -q "needs consent" "$WORK/B1.out" && [ "$(authored_end)" = "$BEND" ]; then
+if [ "$rcB1" = 2 ] && grep -q "the target decides; nothing changed" "$WORK/B1.out" && [ "$(authored_end)" = "$BEND" ]; then
   ok "gateB1: the later end was refused as needing charlie's consent (exit 2), the authored end unchanged"
 else
   bad "gateB1: a later end through --on was not refused (rc=$rcB1, authored end '$(authored_end)', was '$BEND')"
@@ -326,7 +328,7 @@ say "B2: a plain grant --on (no end) over the bounded grant is refused the same"
 "${O_ENV[@]}" "$BIN" grant bravo shell --on charlie >"$WORK/B2.out" 2>&1 </dev/null
 rcB2=$?
 cat "$WORK/B2.out"
-if [ "$rcB2" = 2 ] && grep -q "needs consent" "$WORK/B2.out" && [ "$(authored_end)" = "$BEND" ]; then
+if [ "$rcB2" = 2 ] && grep -q "the target decides; nothing changed" "$WORK/B2.out" && [ "$(authored_end)" = "$BEND" ]; then
   ok "gateB2: no end over a bounded --on grant was refused (exit 2), the authored end unchanged"
 else
   bad "gateB2: a plain grant --on removed the end (rc=$rcB2, authored end '$(authored_end)')"
