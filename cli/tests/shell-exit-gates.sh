@@ -291,9 +291,13 @@ bad = []
 for path in sys.argv[1:]:
     data = open(path, 'rb').read()
     for m in re.finditer(rb'tunlion:', data):
-        before = data[max(0, m.start() - 8):m.start()]
+        # The capture is what the terminal received. A line starts at column
+        # 0 only after a CR: in raw mode the tty adds none, so a bare LF
+        # leaves the next line where the last one ended (the staircase).
+        # Cooked output reaches the capture as CR LF, raw output must too.
+        before = data[max(0, m.start() - 16):m.start()]
         before = re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]', b'', before)
-        if before and not before.endswith((b'\n', b'\r')):
+        if m.start() > 0 and not before.endswith((b'\r', b'\r\n')):
             bad.append((path, data[max(0, m.start() - 20):m.start() + 30]))
 for b in bad[:5]:
     print('mid-row:', b)
