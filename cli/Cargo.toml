@@ -134,7 +134,16 @@ filament-fleet = { package = "tunlion-fleet", path = "../crates/filament-fleet",
 # adoption, the petname rule), carved out in issue #465 slice 3 so the later move
 # of `Conn` itself is a `git mv`. Re-exported by `crate::conn`, so no call site
 # moved with it.
-filament-peerloop = { package = "tunlion-peerloop", path = "../crates/filament-peerloop", version = "0.2.0", default-features = false }
+#
+# The features listed here are the CLI's FLOOR, on even with
+# --no-default-features: the CLI's send/receive loop, its L3/expose commands
+# and its mount/folder client import these library modules unconditionally
+# (`send`, `recv::dispatch`, `mesh`, `l3`, `mount_proto`, `fs_at`). Without
+# them a `--no-default-features` build failed with 36 unresolved imports. The
+# CLI features of the same names still gate the CLI-side serving code; the
+# reduced profile that actually ships (Android, `mesh,mount-server`) already
+# had all of these on, so this changes no shipped build.
+filament-peerloop = { package = "tunlion-peerloop", path = "../crates/filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "mesh", "l3", "fleet", "mount-server"] }
 filament-transport = { package = "tunlion-transport", path = "../crates/filament-transport", version = "0.2.0" }
 tunlion-lan = { path = "../crates/tunlion-lan", version = "0.1.0" }
 hex = "0.4"

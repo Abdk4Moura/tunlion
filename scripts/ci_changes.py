@@ -40,7 +40,12 @@ _CODE_TREES = ("cli/", "crates/", "pake/", "backend/", "proofs/", "scripts/", ".
 
 def is_browser_only(path: str) -> bool:
     """True when `path` cannot affect the CLI build, its tests or its gates."""
-    p = path.strip().lstrip("./")
+    # Drop a leading "./" only. lstrip("./") strips a character SET, so it
+    # turned ".github/x.md" into "github/x.md", which then missed the
+    # ".github/" code tree and read as docs-only.
+    p = path.strip()
+    while p.startswith("./"):
+        p = p[2:]
     if not p:
         return False
     if p.startswith(_RUST_INSIDE_FRONTEND):

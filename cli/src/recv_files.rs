@@ -34,10 +34,9 @@ pub(crate) use filament_peerloop::recv::{
     age_words, discard_partial, expire_partials, full_hash, numbered_name, partials_json,
     resumable_partials, stdout_put, unique_path, verify_incoming,
 };
-// The confined `.part` open needs the beneath-root primitive the `mount-server`
-// feature owns; the CLI always builds with it (its `mount_proto` shim is
-// likewise unconditional).
-#[cfg(feature = "mount-server")]
+// The confined `.part` open needs the beneath-root primitive the library's
+// `mount-server` feature owns; the CLI always enables it on its
+// filament-peerloop dependency (cli/Cargo.toml), so this is unconditional.
 pub(crate) use filament_peerloop::recv::{safe_create_part, safe_resume_part};
 
 /// Transfer id -> the final name a finished file was stored under, read once

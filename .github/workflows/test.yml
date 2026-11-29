@@ -118,6 +118,11 @@ jobs:
         working-directory: cli
         # The tunlion package is a binary only, so it has no doc tests.
         run: cargo nextest run --cargo-profile ci-test --locked --no-fail-fast
+      # The CLI with every optional feature off must keep compiling: it broke
+      # once with 36 unresolved imports and nothing noticed.
+      - name: CLI builds with --no-default-features
+        working-directory: cli
+        run: cargo check --profile ci-test --locked -p tunlion --no-default-features
       # `tunlion skill` embeds cli/skills/tunlion/SKILL.md with include_str!,
       # and `cargo publish` (publish-registries.yml, cli-v* tags) verifies by
       # building the packaged crate. A file the package leaves out is a failed
