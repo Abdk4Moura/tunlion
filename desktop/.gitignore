@@ -1,0 +1,5 @@
+/target/
+/dist/
+/src-tauri/binaries/
+/src-tauri/gen/
+/src-tauri/icons/app-icon.png

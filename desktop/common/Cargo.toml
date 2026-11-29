@@ -1,0 +1,18 @@
+# Code shared by the tray process and the Tauri process: file locations, the
+# way `tunlion` is run, and the small state files the two processes exchange.
+# It uses only std and serde.
+[package]
+name = "tunlion-desktop-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

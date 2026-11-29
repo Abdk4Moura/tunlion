@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Send with tunlion
+Comment=Send this file to one of your devices
+Exec=tunlion-desktop --send %f
+Icon=tunlion-desktop
+Terminal=false
+NoDisplay=true
+MimeType=application/octet-stream;text/plain;image/png;image/jpeg;application/pdf;application/zip;video/mp4;
+Categories=Utility;

@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-windows",
+  "description": "The app's own pages (tray, send, code). The dashboard window (main) is deliberately absent: it loads the 127.0.0.1 page and gets no IPC at all.",
+  "local": true,
+  "windows": ["tray", "send", "code"],
+  "permissions": [
+    "allow-api",
+    "allow-open-window",
+    "allow-quit-app",
+    "allow-devices",
+    "allow-pick-file",
+    "allow-send-file",
+    "allow-send-status",
+    "allow-cancel-send",
+    "allow-set-busy",
+    "allow-close-me"
+  ]
+}

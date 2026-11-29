@@ -8,7 +8,7 @@ members = ["cli", "crates/*"]
 # Not part of the product graph: the browser PAKE crate has its own wasm build,
 # and spike/ is scratch. Without exclude, cargo refuses to run in those
 # directories because the root workspace would claim them.
-exclude = ["pake", "spike/pake-core", "spike/pake-demo"]
+exclude = ["pake", "spike/pake-core", "spike/pake-demo", "desktop"]
 
 # Profiles are workspace-wide: cargo ignores them in a non-root package. These
 # moved verbatim from cli/Cargo.toml so the release artefact is unchanged.

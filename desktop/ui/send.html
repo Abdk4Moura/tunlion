@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Send a file</title>
+  <link rel="stylesheet" href="desktop.css">
+</head>
+<body data-testid="send-window">
+  <h1>Send a file</h1>
+  <div class="row">
+    <div class="file mono" id="file" data-testid="send-file" style="flex:1">No file chosen</div>
+    <button id="choose" data-testid="send-choose">Choose…</button>
+  </div>
+  <p>To</p>
+  <div class="list" id="devs" data-testid="send-devices"><p style="padding:8px 10px">Loading your devices…</p></div>
+  <div class="row"><button class="pri" id="go" data-testid="send-go" disabled>Send</button><button id="cancel" data-testid="send-cancel" hidden>Cancel</button></div>
+  <div id="prog" hidden><div class="bar"><i id="fill"></i></div><p id="progtext" class="mono"></p></div>
+  <p id="msg" role="status" data-testid="send-status"></p>
+  <script src="send.js"></script>
+</body>
+</html>
