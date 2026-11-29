@@ -25,7 +25,7 @@ for d in /proc/[0-9]*; do
   [ -r "$d/cmdline" ] || continue
   set -f # the argv words must not glob (and /proc/[0-9]* above must)
   # shellcheck disable=SC2046 # splitting the NUL-separated argv is the point
-  set --$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
+  set -- $(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
   set +f
   while [ "$#" -gt 1 ]; do
     case "$1" in

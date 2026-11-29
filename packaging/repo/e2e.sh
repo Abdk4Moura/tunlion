@@ -156,7 +156,7 @@ check_update() { # EXEC-FN SOURCE CHANNEL HINT
   local x="$1" src="$2" chan="$3" hint="$4"
   local before after out json
   before="$($x "sha256sum /usr/bin/tunlion | cut -d' ' -f1")"
-  out="$($x "tunlion update 2>&1")"
+  out="$($x "tunlion update 2>&1" || true)"
   echo "$out"
   grep -qF "$hint" <<<"$out" || fail "$src: tunlion update did not print '$hint'"
   after="$($x "sha256sum /usr/bin/tunlion | cut -d' ' -f1")"
@@ -172,7 +172,7 @@ assert v["channel"] == chan, v
 assert v["detected_by"] == "receipt" and v["receipt"] == "/usr/share/tunlion/install.json", v
 assert v["action"] == "package-manager" and v["command"] == hint, v
 EOF
-  out="$($x "tunlion update --beta 2>&1")"
+  out="$($x "tunlion update --beta 2>&1" || true)"
   grep -q "changes nothing here, because $src manages this copy" <<<"$out" || fail "$src: --beta did not explain the suite switch"
   [ "$($x "sha256sum /usr/bin/tunlion | cut -d' ' -f1")" = "$before" ] || fail "$src: update --beta changed the binary"
 }
@@ -232,13 +232,13 @@ for x in dx rx; do
     || fail "the stand-in daemon is not running"
 done
 publish stable "$S2"
-out="$(dx "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --only-upgrade tunlion 2>&1")"
+out="$(dx "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --only-upgrade tunlion 2>&1" || true)"
 echo "$out"
 [ "$(dx "dpkg-query -W -f '\${Version}' tunlion")" = "$S2-1" ] || fail "apt did not upgrade to $S2"
 grep -q "still on the previous binary" <<<"$out" || fail "apt postinst printed no restart advice"
 dx "tunlion --version"
 ok "apt upgrade $S1 -> $S2, postinst printed the restart advice"
-out="$(rx "dnf -y upgrade tunlion 2>&1")"
+out="$(rx "dnf -y upgrade tunlion 2>&1" || true)"
 echo "$out"
 [ "$(rx "rpm -q --qf '%{VERSION}-%{RELEASE}' tunlion")" = "$S2-1" ] || fail "dnf did not upgrade to $S2"
 grep -q "still on the previous binary" <<<"$out" || fail "rpm %post printed no restart advice"
