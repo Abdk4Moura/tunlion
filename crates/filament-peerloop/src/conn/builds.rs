@@ -1456,7 +1456,7 @@ impl Conn {
     pub(super) fn binding_authorized(&self, name: &str, secret: &str) -> bool {
         !secret.is_empty()
             && !self.builds.revoked_bindings.contains(secret)
-            && !self.host.device_record_revoked(name)
+            && !self.store_record_revoked(name)
             && self.store_holds_binding(secret)
     }
 
@@ -1553,12 +1553,7 @@ impl Conn {
     /// The current device store is the authority for a re-pair's binding. A
     /// hint, a stale envelope, or an arbitrary new string is not enough.
     pub(super) fn store_holds_binding(&self, secret: &str) -> bool {
-        !secret.is_empty()
-            && self
-                .host
-                .devices_load()
-                .iter()
-                .any(|(_, held)| held == secret)
+        !secret.is_empty() && self.store_devices().iter().any(|(_, held)| held == secret)
     }
 
     /// Is `pid`'s link the target device `(name, secret)` for ROUTING?
@@ -1597,11 +1592,11 @@ impl Conn {
         if bound_secret.as_str() != secret {
             return false;
         }
-        let devices = self.host.devices_load();
+        let devices = self.store_devices();
         link.authenticated_device_name(
             &devices,
             &self.builds.revoked_bindings,
-            &|name: &str| self.host.device_record_revoked(name),
+            &|name: &str| self.store_record_revoked(name),
         )
         .is_some_and(|held| held.eq_ignore_ascii_case(name))
     }
@@ -1617,15 +1612,15 @@ impl Conn {
     /// even while its pair secret is still present in the store.
     pub fn authenticated_lan_peer(&self, pid: &str) -> Option<String> {
         let link = self.links.get(pid)?;
-        let devices = self.host.devices_load();
+        let devices = self.store_devices();
         let name = link
             .authenticated_device_name(
                 &devices,
                 &self.builds.revoked_bindings,
-                &|name: &str| self.host.device_record_revoked(name),
+                &|name: &str| self.store_record_revoked(name),
             )?
             .to_string();
-        if self.host.device_record_revoked(&name)
+        if self.store_record_revoked(&name)
             || !self.host.device_allows(&name, "transfer")
             || self.host.device_capability_denied(&name, "transfer")
         {

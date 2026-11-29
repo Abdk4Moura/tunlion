@@ -97,6 +97,7 @@ mod outcome;
 mod park;
 mod state;
 mod devices_scan;
+mod held_reads;
 mod store_lane;
 mod tasks;
 
@@ -1253,6 +1254,12 @@ async fn recv_run(
     let store_lane = StoreLane::start(tx.clone());
     // Receive completions run off the loop too, on their own lane.
     let recv_lane = StoreLane::start(tx.clone());
+    // Store READS the loop decides on (the devices scan, the held events'
+    // reads), on a lane of their own: one at a time and applied in order, so
+    // no applied read is older than one applied before it, and never queued
+    // behind a durable write (a read queued while a write runs sees the store
+    // as an inline read then would: without it).
+    let read_lane = StoreLane::start(tx.clone());
     // Device keys whose fleet index write is queued or running, so a repeat
     // hello from the same device does not queue a second one.
     #[cfg(feature = "fleet")]
@@ -1321,6 +1328,10 @@ async fn recv_run(
     // hands its waiters back after DEVICES_SCAN_STALE.
     let revocation_reads = ports.daemon.revocation_reads();
     let mut scan_in_flight: Option<(Instant, bool, Vec<Req>)> = None;
+    // Events that dial on a held pair secret wait for a store read made off
+    // the loop after they arrived, and are handled against it
+    // (held_reads.rs, Conn::store_view).
+    let mut held = held_reads::HeldReads::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1626,7 +1637,13 @@ async fn recv_run(
         // event wait below for why that shortens the wait).
         let ceremony_live = recv_code_path && !recv_pake_done && !st.recv_cers.is_empty();
         loop_budget.idle();
-        let ev = tokio::select! {
+        // The store read the event below is handled against, when it waited
+        // for one (held_reads.rs). Never carried past its own handler.
+        conn.store_view = None;
+        let ready = held.next_ready();
+        let from_ready = ready.is_some();
+        let mut ready_view = ready.as_ref().and_then(|(_, view)| view.clone());
+        let ev = if let Some((e, _)) = ready { Some(e) } else { tokio::select! {
             biased;
             // Warm-link reuse request from a sibling process. Handle it inline
             // (we own `conn`/`l2_muxes` here), then fall through like a tick. For
@@ -1995,9 +2012,22 @@ async fn recv_run(
                 Ok(Err(e)) => return Err(e),
                 Err(_) => None, // tick: run the settle sweep + quiet-check below
             },
-        };
+        } };
 
         loop_budget.enter("periodic");
+        // An event that dials on a held secret waits for a store read queued
+        // now, after it arrived (held_reads.rs), and this pass runs as a tick;
+        // one handed back by that read is handled against it, below.
+        let ev = match ev {
+            Some(ev) => {
+                let ev = held.intercept(ev, from_ready);
+                if ev.is_none() && held.start_read() {
+                    queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+                }
+                ev
+            }
+            None => None,
+        };
         let ev = match ev {
             Some(ev) => conn.stage_event(ev),
             None => None,
@@ -2010,7 +2040,7 @@ async fn recv_run(
         // Store writes a peer asked for, finished off the loop (StoreLane):
         // apply what they mean for the loop's state.
         loop_budget.enter("store-lane");
-        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()) {
+        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()).chain(read_lane.take_done()) {
             match done {
                 #[cfg(feature = "fleet")]
                 StoreDone::FleetIndexed { pid, generation, device_pub, shown, result } => {
@@ -2345,6 +2375,21 @@ async fn recv_run(
                         }
                     }
                 }
+                StoreDone::HeldRead { view, pruned, gone } => {
+                    // The read the held events wait for (held_reads.rs): the
+                    // prune first, as each of them did inline, then the
+                    // events, handed back in arrival order. Events that
+                    // arrived while it was in flight get a read of their own.
+                    let gone = devices_scan_prune(&mut devices, &pruned, &gone);
+                    if !gone.is_empty() {
+                        revoked_secrets.extend(gone);
+                        revocation_sweep_now = true;
+                    }
+                    held.read_done(Arc::new(view));
+                    if held.start_read() {
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+                    }
+                }
                 StoreDone::DevicesScanned { facts } => {
                     // The devices scan's reads, done off the loop
                     // (devices_scan.rs): apply them as the inline scan did.
@@ -2657,6 +2702,10 @@ async fn recv_run(
         // the hold therefore denies. Never blocks: releases and denies are
         // ordinary handler calls in this loop's turn, not spawned tasks
         // awaiting anything (the loop must stay live; see serve_exec).
+        // A held read that never came back is queued again (held_reads.rs).
+        if held.start_read() {
+            queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+        }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
             let now = Instant::now();
@@ -3645,7 +3694,7 @@ async fn recv_run(
             };
             scan_in_flight = Some((Instant::now(), forced, waiters));
             let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
-            store_lane.write(move || StoreDone::DevicesScanned {
+            read_lane.write(move || StoreDone::DevicesScanned {
                 facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
             });
         }
@@ -4179,6 +4228,9 @@ async fn recv_run(
             }
         }
 
+        // The store read this event waited for (held_reads.rs), for its
+        // handler only: cleared before the next wait.
+        conn.store_view = ready_view.take();
         loop_budget.enter("handler");
         match ev {
             // A sid left a channel we watch: forget it from the roster so
@@ -4261,6 +4313,45 @@ async fn recv_run(
             }
             // C30: server confirmed our session digest. Phase 2: reconcile
             // the roster it carries, missed peer-joined/left self-correct.
+            // A digest's re-adoption, handed back with the store read it
+            // waited for (held_reads.rs); the prune was applied with it. Only
+            // the loop makes one: a digest from the server never has a view.
+            Ev::Synced(v) if conn.store_view.is_some() => {
+                let channel_peers = v[held_reads::DIGEST_ADOPT].as_array().cloned().unwrap_or_default();
+                for p in &channel_peers {
+                    if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
+                        continue;
+                    }
+                    if let Some((name, secret)) = devices.iter().find(|(_, s)| {
+                        host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
+                    }) {
+                        let pid = p["id"].as_str().unwrap_or_default().to_string();
+                        let (name, secret) = (name.clone(), secret.clone());
+                        conn.start_direct(&pid, &name, &secret).await;
+                        // Channel-digest recovery remains intentionally outside
+                        // the room give-up suppression scope.
+                        let r = conn.maybe_adopt(p, true).await;
+                        peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.expected_secret = Some((name, secret));
+                        }
+                    } else if let Some(uk) = host.user_key() {
+                        let enroll_channel =
+                            ports.identity.enroll_channel(&uk.public_key_bytes());
+                        if p["channel"].as_str() == Some(enroll_channel.as_str()) {
+                            let r = conn.maybe_adopt(p, true).await;
+                            let pid = p["id"].as_str().unwrap_or_default();
+                            peer_step(
+                                daemon,
+                                pid,
+                                "enrollment-digest adoption",
+                                r,
+                                log.as_ref(),
+                            )?;
+                        }
+                    }
+                }
+            }
             Ev::Synced(v) => {
                 let synced = sess.on_synced(&v);
                 // The server's channel cap truncated what we sent: the session
@@ -4287,45 +4378,13 @@ async fn recv_run(
                     // Channel subscriptions are independent of room membership.
                     // Re-adopt missed known-peer pushes and reap known links that
                     // remain absent from two consecutive channel rosters.
-                    // Re-adopting dials on a held secret: check it against the
-                    // store first, as the known-peer arm does.
-                    let gone = ports.daemon.prune_to_store(&mut devices);
-                    if !gone.is_empty() {
-                        revoked_secrets.extend(gone);
-                        revocation_sweep_now = true;
-                    }
-                    for p in &channel_peers {
-                        if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
-                            continue;
-                        }
-                        if let Some((name, secret)) = devices.iter().find(|(_, s)| {
-                            host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
-                        }) {
-                            let pid = p["id"].as_str().unwrap_or_default().to_string();
-                            let (name, secret) = (name.clone(), secret.clone());
-                            conn.start_direct(&pid, &name, &secret).await;
-                            // Channel-digest recovery remains intentionally outside
-                            // the room give-up suppression scope.
-                            let r = conn.maybe_adopt(p, true).await;
-                            peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
-                            if let Some(l) = conn.link_mut(&pid) {
-                                l.expected_secret = Some((name, secret));
-                            }
-                        } else if let Some(uk) = host.user_key() {
-                            let enroll_channel =
-                                ports.identity.enroll_channel(&uk.public_key_bytes());
-                            if p["channel"].as_str() == Some(enroll_channel.as_str()) {
-                                let r = conn.maybe_adopt(p, true).await;
-                                let pid = p["id"].as_str().unwrap_or_default();
-                                peer_step(
-                                    daemon,
-                                    pid,
-                                    "enrollment-digest adoption",
-                                    r,
-                                    log.as_ref(),
-                                )?;
-                            }
-                        }
+                    // Re-adopting dials on a held secret: checked against a
+                    // store read made off the loop after this digest arrived,
+                    // as the known-peer arm is (held_reads.rs). The digest's
+                    // other work below needs no store read and runs now.
+                    held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
+                    if held.start_read() {
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
                     }
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
@@ -4576,10 +4635,15 @@ async fn recv_run(
                 // Dialing on a held secret is admitting it (a direct link is born
                 // trusted on that MAC), so match against the store as it is NOW,
                 // not as it was at start: a forgotten device must not be dialed.
-                let gone = ports.daemon.prune_to_store(&mut devices);
-                if !gone.is_empty() {
-                    revoked_secrets.extend(gone);
-                    revocation_sweep_now = true;
+                // The read is made off the loop after this event arrived, and
+                // its prune applied before the event is handed back here
+                // (held_reads.rs); `Conn` answers from the same read.
+                if conn.store_view.is_none() {
+                    let gone = ports.daemon.prune_to_store(&mut devices);
+                    if !gone.is_empty() {
+                        revoked_secrets.extend(gone);
+                        revocation_sweep_now = true;
+                    }
                 }
                 if let Some((n, sec)) = devices
                     .iter()
@@ -5333,7 +5397,7 @@ async fn recv_run(
                 // verified. Said once, when the link first gains the name.
                 if named_before.is_none() {
                     if let Some(n) = conn.link(&pid).and_then(|l| l.verified_name.clone()) {
-                        if host.devices_load().iter().any(|(d, _)| *d == n) {
+                        if conn.store_devices().iter().any(|(d, _)| *d == n) {
                             log.say(&format!("identity verified: '{n}' (auto-accepting)"));
                         }
                     }
@@ -5357,9 +5421,16 @@ async fn recv_run(
                 // Resolve identity from the stored cert first so device_pub is
                 // populated at adopt time; otherwise needs_proven is always false
                 // and the possession-sig challenge never fires.
+                // Against the store read this event waited for
+                // (held_reads.rs), like the adoption above.
+                let view = conn.store_view.clone();
                 if let Some(l) = conn.link_mut(&pid) {
-                    crate::identity::resolve_peer_identity(l);
+                    crate::identity::resolve_peer_identity_in(l, view.as_deref());
                 }
+                let cap_authoritative = match &view {
+                    Some(v) => v.cap_authoritative,
+                    None => host.cap_authoritative(),
+                };
                 let (idev_known, proven) = conn
                     .link(&pid)
                     .map(|l| {
@@ -5384,7 +5455,7 @@ async fn recv_run(
                     yes,
                     daemon,
                 ).await;
-                let needs_challenge = if host.cap_authoritative() {
+                let needs_challenge = if cap_authoritative {
                     (idev_known && !proven) || (!idev_known && consent_identity)
                 } else {
                     consent_identity && !idev_known
@@ -5403,7 +5474,7 @@ async fn recv_run(
                             &mut identity_nonces,
                         )
                         .await;
-                    if host.cap_authoritative() {
+                    if cap_authoritative {
                         log.say(&format!(
                             "  identity challenge sent to {pid}, holding until Proven or timeout"
                         ));
@@ -10602,6 +10673,27 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
     status
 }
 
+/// Queue the store read the held events wait for (held_reads.rs): a
+/// `conn::StoreView` and the prune of the held pairs, as a copy.
+fn queue_held_read(
+    store_lane: &StoreLane,
+    host: &Arc<dyn HostServices>,
+    reads: &Arc<dyn crate::recv::ports::RevocationReads>,
+    devices: &[(String, String)],
+    identity: bool,
+) {
+    let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
+    store_lane.write(move || {
+        let view = if identity {
+            crate::conn::StoreView::read_with_identity(host.as_ref())
+        } else {
+            crate::conn::StoreView::read(host.as_ref())
+        };
+        let gone = reads.prune_to_store(&mut pruned);
+        StoreDone::HeldRead { view, pruned, gone }
+    });
+}
+
 /// A devices scan whose read has not come back after this long (its lane
 /// job panicked) no longer holds up the next one.
 const DEVICES_SCAN_STALE: Duration = Duration::from_secs(60);
@@ -10791,6 +10883,10 @@ mod state_ping_off_loop_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/devices_scan_tests.rs"]
 mod devices_scan_tests;
+
+#[cfg(test)]
+#[path = "dispatch/tests/held_reads_tests.rs"]
+mod held_reads_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/source.rs"]

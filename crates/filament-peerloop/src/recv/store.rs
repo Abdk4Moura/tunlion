@@ -973,6 +973,16 @@ impl DeviceStore {
     /// Is the stored record named `name` revoked? False when there is no
     /// record. (The separate revoked-key list is checked by the caller: it is
     /// fleet state, not the device store.)
+    /// The name of every revoked record, from one read: `n` is in it exactly
+    /// when `device_record_revoked(n)`.
+    pub fn revoked_record_names(&self) -> std::collections::HashSet<String> {
+        self.devices_records()
+            .iter()
+            .filter(|d| record_is_revoked(d))
+            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
     pub fn device_record_revoked(&self, name: &str) -> bool {
         self.devices_records()
             .iter()

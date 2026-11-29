@@ -612,6 +612,17 @@ pub trait HostServices: Send + Sync + 'static {
     fn device_record_revoked(&self, _name: &str) -> bool {
         false
     }
+    /// The names of the revoked device records, what `device_record_revoked`
+    /// answers name by name, for a read made once (`conn::StoreView`). The
+    /// default asks it for each of `devices`; a host with a store answers
+    /// from one read of it.
+    fn revoked_record_names(&self, devices: &[(String, String)]) -> std::collections::HashSet<String> {
+        devices
+            .iter()
+            .filter(|(n, _)| self.device_record_revoked(n))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
     /// The capability CEILING of this device's live store record, for a LAN
     /// delegated principal. The v1 baseline is `["transfer"]`; an unknown record
     /// is empty. An inert host grants nothing, so it answers empty.

@@ -298,6 +298,10 @@ impl HostServices for CoreHost {
         self.store.device_record_revoked(name)
     }
 
+    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
+        self.store.revoked_record_names()
+    }
+
     fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
         peer_uid == Some(my_uid)
     }
