@@ -1181,11 +1181,7 @@ pub(crate) async fn send_cmd(
             }
             None => (established, None),
         };
-        let answer_owed = {
-            let out = outgoing.lock().await;
-            owed.retain(|id| out.iter().any(|o| o.id == *id && !o.done && !o.declined));
-            !owed.is_empty()
-        };
+        let answer_owed = answer_owed(&outgoing.lock().await, &mut owed);
         let link_down =
             down_clock.observe_owed(Instant::now(), transport_down, silent, answer_owed, down_window);
         if link_down {
@@ -3696,6 +3692,67 @@ impl Drop for SendSpan {
         if let Some(a) = self.0.as_mut().filter(|a| !a.finished()) {
             a.fail("send ended before a channel to the device opened");
         }
+    }
+}
+
+/// Whether the receiver owes this send an answer: an offer (first or resume)
+/// it has not answered (`offered`, pruned here of files that finished), or the
+/// delivery-ack for a file whose bytes have all left. While one is owed, a
+/// link that came back after an outage is not the receiver back
+/// (send_liveness::DownClock::observe_owed). Pure.
+fn answer_owed(out: &[Outgoing], offered: &mut std::collections::HashSet<String>) -> bool {
+    let open = |o: &Outgoing| !o.done && !o.declined;
+    offered.retain(|id| out.iter().any(|o| o.id == *id && open(o)));
+    !offered.is_empty() || out.iter().any(|o| o.sent && open(o))
+}
+
+#[cfg(test)]
+mod answer_owed_tests {
+    use super::{answer_owed, Outgoing};
+    use std::collections::HashSet;
+
+    fn file(id: &str) -> Outgoing {
+        Outgoing {
+            id: id.into(),
+            sid: 1,
+            name: format!("{id}.bin"),
+            size: 4,
+            head: None,
+            full: Some("digest".into()),
+            path: std::path::PathBuf::from(id),
+            temp: false,
+            accepted_once: true,
+            sent: false,
+            acked: false,
+            declined: false,
+            done: false,
+            stream_started: None,
+            stream_bytes: 0,
+        }
+    }
+
+    /// The 2026-11-28 replays: a re-offer the receiver never answered, then
+    /// (once that was counted) the delivery-ack for a resumed file whose bytes
+    /// all left. Each is owed; an answered, streaming file is not; a finished
+    /// or refused one drops out.
+    #[test]
+    fn an_unanswered_offer_and_an_unacked_sent_file_are_owed() {
+        let mut offered = HashSet::new();
+        let mut out = vec![file("a")];
+        assert!(!answer_owed(&out, &mut offered), "nothing offered yet");
+        offered.insert("a".to_string());
+        assert!(answer_owed(&out, &mut offered), "the re-offer is unanswered");
+        offered.remove("a");
+        assert!(!answer_owed(&out, &mut offered), "accepted and streaming");
+        out[0].sent = true;
+        assert!(answer_owed(&out, &mut offered), "all bytes left, the delivery-ack is owed");
+        out[0].done = true;
+        assert!(!answer_owed(&out, &mut offered), "delivered");
+        let mut out = vec![file("b")];
+        offered.insert("b".to_string());
+        out[0].declined = true;
+        assert!(!answer_owed(&out, &mut offered), "refused");
+        assert!(offered.is_empty(), "a finished file is pruned");
     }
 }
 

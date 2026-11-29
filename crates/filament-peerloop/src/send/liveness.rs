@@ -146,7 +146,8 @@ impl DownClock {
     }
 
     /// [`DownClock::observe`], told whether the receiver owes this send an
-    /// answer (`owed`: an offer, first or resume, it has not answered). While
+    /// answer (`owed`: an offer, first or resume, it has not answered, or the
+    /// delivery-ack for bytes that all left). While
     /// an episode is open and an answer is owed, a link that reads up, even one
     /// whose receiver talks on it, is not the receiver back: the clock keeps
     /// running until it answers. A daemon whose `state` frames trickle through
