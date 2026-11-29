@@ -144,8 +144,12 @@ tunlion send <path> --code --timeout 600 --json > send.out &
 `send` blocks until the receiver claims the code, so run it in the background.
 With `--json` it prints one line per event: the first line is
 `{"event":"code","code":"grouchy-manatee-136","receive":"tunlion receive grouchy-manatee-136",...}`.
-Give the user that code right away, then wait for the process; its last line
-is the result object and its exit code is the outcome. If nobody claims the
+Give the user that code right away, then wait for the process. While the
+bytes stream it prints progress lines, at most 4 a second and one per file
+with `bytes == total` at the end:
+`{"bytes":524288,"event":"progress","file":"report.pdf","rate_bps":1048576,"total":2097152,"verb":"send"}`
+(a `--to` send prints these too). Its last line is always the result object
+(the only line with `ok`) and its exit code is the outcome. If nobody claims the
 code within `--timeout` seconds (default 60), it exits 6. The other side runs
 `tunlion receive <code>` or opens https://tunlion.autumated.com. Exit 0 means
 every file was delivered and verified by the receiver's checksum.

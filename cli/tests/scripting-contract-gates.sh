@@ -17,6 +17,8 @@
 #   J3a  `send --json` interrupted by SIGINT: exit 130 and ONE JSON failure
 #        object on stdout, code "interrupted". It printed nothing.
 #   J3b  the same for SIGTERM: exit 143.
+#   J6   `send --json`: progress events (throttled, one final 100%) on stdout,
+#        then the result line with the same keys as before.
 #   J5   a send into a receiver whose disk is too small, with --json: exit 4,
 #        error.reason "no_space", the receiver's sentence (with both sizes) in
 #        error.message and in files[0].refusal. It said "failed (denied)".
@@ -33,7 +35,8 @@
 #        empty devices.json listed "No devices yet." with exit 0 and an
 #        empty revoked-keys.json silently dropped every revocation.
 #   K4   `send --code --json`: the code arrives on stdout as an event line
-#        first, then the result object. It was on stderr only.
+#        first, then progress events, then the result object. It was on
+#        stderr only.
 #
 # J5 mounts a small tmpfs, so it needs passwordless sudo (GitHub's ubuntu
 # runners have it). Without it the script REFUSES (exit 2) rather than report
@@ -137,6 +140,51 @@ else
   tail -5 "$WORK/j1b.err"
 fi
 
+# ===================================================================== J6 ======
+# Progress events under --json (NDJSON before the result object). The result
+# line's shape is pinned key by key, so a script that reads the last line reads
+# exactly what it read before progress existed.
+say "J6: send --json streams progress events, then the unchanged result line"
+head -c 40000000 /dev/urandom >"$WORK/progress.bin"
+t0=$(date +%s%N)
+env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" send "$WORK/progress.bin" --to boxb --json \
+  >"$WORK/j6.json" 2>"$WORK/j6.err" </dev/null
+rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+echo "## rc=$rc in ${ms}ms, $(wc -l <"$WORK/j6.json") lines on stdout"; head -3 "$WORK/j6.json"; tail -1 "$WORK/j6.json"
+if [ "$rc" = 0 ] && delivered "$WORK/progress.bin" && "$PYV" - "$WORK/j6.json" "$WORK/progress.bin" "$ms" <<'PY'
+import hashlib, json, os, sys
+raw = [l for l in open(sys.argv[1]) if l.strip()]
+docs = [json.loads(l) for l in raw]
+size = os.path.getsize(sys.argv[2]); ms = int(sys.argv[3])
+events, res = docs[:-1], docs[-1]
+assert events, "no progress event before the result"
+for e in events:
+    assert sorted(e) == ["bytes", "event", "file", "rate_bps", "total", "verb"], e
+    assert e["event"] == "progress" and e["verb"] == "send" and "ok" not in e, e
+    assert e["file"] == "progress.bin" and e["total"] == size, e
+    assert isinstance(e["rate_bps"], int) and e["rate_bps"] >= 0, e
+b = [e["bytes"] for e in events]
+assert b == sorted(b), f"bytes went backwards: {b}"
+assert b[-1] == size and b.count(size) == 1, f"one final 100% event: {b[-3:]}"
+# At most 4 a second (plus the final line, plus one for a partial window).
+assert len(events) <= ms // 250 + 2, f"{len(events)} events in {ms} ms"
+# The result line: the same keys, in the same order, as before progress.
+assert list(res) == ["bytes", "file", "files", "ok", "peer", "refusal", "sha256", "stored_name", "verb"], list(res)
+assert list(res["files"][0]) == ["bytes", "declined", "delivered", "file", "refusal", "refused", "sha256", "stored_name"], res["files"][0]
+want = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
+assert res["ok"] is True and res["verb"] == "send" and res["peer"] == "boxb", res
+assert res["bytes"] == size and res["sha256"] == want and res["files"][0]["delivered"] is True, res
+assert raw[-1].rstrip("\n") == json.dumps(res, separators=(",", ":")), "the result is one compact line"
+print(f"## {len(events)} progress events in {ms} ms, then the result line")
+PY
+then
+  ok "J6: send --json printed throttled progress events, one final 100% event, then the unchanged result line"
+else
+  bad "J6: send --json progress events (rc=$rc)"
+  tail -5 "$WORK/j6.err"
+fi
+
 # ===================================================================== J2 ======
 say "J2: reach --json with no local daemon"
 env TUNLION_CONFIG_DIR="$DA" timeout 60 "$BIN" --server "$SERVER" reach boxb --json >"$WORK/j2.json" 2>"$WORK/j2.err"
@@ -203,9 +251,12 @@ rc=$?
 echo "## rc=$rc"; cat "$WORK/j5.json"
 if "$PYV" - "$WORK/j5.json" "$rc" <<'PY'
 import json, sys
-docs = [l for l in open(sys.argv[1]) if l.strip()]
-assert len(docs) == 1, f"{len(docs)} documents"
-d = json.loads(docs[0]); rc = int(sys.argv[2])
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# Progress event lines may come first; the result object is the one with ok.
+assert all(l.get("event") == "progress" for l in lines[:-1]), lines[:-1]
+docs = [l for l in lines if "event" not in l]
+assert len(docs) == 1, f"{len(docs)} result objects"
+d = docs[0]; rc = int(sys.argv[2])
 assert rc == 4, f"exit {rc}"
 assert d["ok"] is False and d["error"]["code"] == "denied" and d["error"]["exit"] == 4, d
 assert d["error"].get("reason") == "no_space", d["error"]
@@ -377,14 +428,18 @@ if [ -n "$CODE" ] && "$PYV" - "$WORK/k4.json" "$rc" "$CODE" <<'PY'
 import json, sys
 docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 rc, code = int(sys.argv[2]), sys.argv[3]
-assert len(docs) == 2, f"{len(docs)} lines"
-ev, res = docs
+# The code event, then progress events while the bytes stream, then the result.
+assert len(docs) >= 3, f"{len(docs)} lines"
+ev, res = docs[0], docs[-1]
 assert ev["event"] == "code" and ev["code"] == code and ev["expires_in_secs"] == 600, ev
 assert "ok" not in ev, ev
+mid = docs[1:-1]
+assert mid and all(m.get("event") == "progress" and "ok" not in m for m in mid), mid
+assert mid[-1]["bytes"] == mid[-1]["total"], mid[-1]
 assert res["ok"] is True and rc == 0 and res["verb"] == "send", (rc, res)
 PY
 then
-  ok "K4: code send --json: the code event first on stdout, then the result object"
+  ok "K4: code send --json: the code event first on stdout, progress events, then the result object"
 else
   bad "K4: code send --json (rc=$rc code='$CODE')"
   tail -5 "$WORK/k4.err"; tail -5 "$WORK/k4-recv.log"
