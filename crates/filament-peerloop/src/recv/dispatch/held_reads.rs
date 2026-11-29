@@ -17,8 +17,11 @@
 //! The StoreLane applies reads in order, and the loop state the event meets
 //! (`devices`, `revoked_secrets`) already holds every read applied before.
 //!
-//! Signaling events for a peer that has an event waiting here wait behind
-//! it, so a peer's events are still handled in the order they arrived.
+//! Every later event about a peer that has an event waiting here (its
+//! signaling, and its links' events: a dial it made meanwhile, their frames)
+//! waits behind it, so a peer's events are still handled in the order they
+//! arrived. A link event is held before it is staged, and staged when it is
+//! handed back, so the source checks run against the links as they are then.
 
 use super::*;
 use std::collections::VecDeque;
@@ -43,11 +46,29 @@ pub(super) struct HeldReads {
 /// server is never handed back, so it can never be taken for one.
 pub(super) const DIGEST_ADOPT: &str = "__digest_adopt";
 
-/// The peer a signaling event is about.
+/// The peer an event is about: a signaling event's sid, or the pid a link
+/// event names (the same id: links are keyed by the peer's sid).
 fn signal_pid(ev: &Ev) -> Option<&str> {
     match ev {
         Ev::KnownPeer(v) | Ev::KnownPeerLeft(v) | Ev::PeerLeft(v) | Ev::PeerJoined(v) => v["id"].as_str(),
         Ev::Signal(v) => v["from"].as_str(),
+        Ev::ChannelReady(pid, ..)
+        | Ev::DirectReady(pid, ..)
+        | Ev::DirectUpgradeReady(pid, ..)
+        | Ev::DirectWorkersReady(pid, ..)
+        | Ev::ReplayDeparture(pid, ..)
+        | Ev::Control(pid, _)
+        | Ev::Sourced { pid, .. }
+        | Ev::LocalControl(pid, _)
+        | Ev::LocalPcState(pid, _)
+        | Ev::Chunk(pid, ..)
+        | Ev::PcState(pid, _)
+        | Ev::MaybeComplete(pid, _)
+        | Ev::Stuck(pid, _)
+        | Ev::TransferStalled(pid, _)
+        | Ev::GraceExpired(pid, _)
+        | Ev::RetryLink(pid, _)
+        | Ev::DropLink(pid) => Some(pid.as_str()),
         _ => None,
     }
 }
