@@ -790,7 +790,16 @@ async fn api(req: &Req, path: &str, codes: &Codes) -> Resp {
     }
 }
 
-pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str) -> Result<()> {
+/// The one stdout line of `dashboard --json`: what a program that started the
+/// dashboard needs to open it. The secret rides only in the URL's fragment.
+pub(crate) fn json_line(port: u16, secret: &str) -> api::DashboardLine {
+    api::DashboardLine { api_version: api::API_VERSION, port, url: format!("http://127.0.0.1:{port}/#k={secret}") }
+}
+
+/// `json`: a program started it (a desktop app). It opens no browser, prints
+/// [`json_line`] once on stdout and nothing else there, and keeps the link off
+/// stderr. The secret-for-cookie exchange is the same either way.
+pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str, json: bool) -> Result<()> {
     let _ = SERVER.set(server.to_string());
     if !crate::identity_flow::has_identity() && crate::devices_store::devices_load().is_empty() {
         return Err(crate::exit_codes::err(
@@ -805,13 +814,17 @@ pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str
     let secret = random_hex(32);
     let gate = Arc::new(Mutex::new(Gate::new(port, secret.clone())));
     let codes: Codes = Arc::new(Mutex::new(None));
-    let url = format!("http://127.0.0.1:{port}/#k={secret}");
-    let opened = !no_open && crate::platform::open_in_browser(&url);
-    crate::ui::say(&format!(
-        "  dashboard for {} {}\n  {url}\n  the link works once and only from this user on this machine. Ctrl-C stops it.",
-        crate::display_name(),
-        if opened { "opened in your browser" } else { "is ready: open this link in a browser on this machine" },
-    ));
+    if json {
+        crate::ui::json_out(&serde_json::to_value(json_line(port, &secret)).unwrap_or(Value::Null));
+    } else {
+        let url = format!("http://127.0.0.1:{port}/#k={secret}");
+        let opened = !no_open && crate::platform::open_in_browser(&url);
+        crate::ui::say(&format!(
+            "  dashboard for {} {}\n  {url}\n  the link works once and only from this user on this machine. Ctrl-C stops it.",
+            crate::display_name(),
+            if opened { "opened in your browser" } else { "is ready: open this link in a browser on this machine" },
+        ));
+    }
 
     // Close when the background service this dashboard started beside stops.
     let started_with_daemon = crate::shell_support::daemon_alive().is_some();
@@ -876,6 +889,16 @@ mod tests {
             serde_json::to_string(&code_status(&c)).unwrap(),
             r#"{"active":false,"code":null,"done":{"exit":130,"message":"Cancelled. The code no longer works.","ok":false},"kind":"person","name":"dana","ok":true,"qr":null}"#
         );
+    }
+
+    /// `dashboard --json` prints exactly this, one line: the version, the port
+    /// and the link with the secret in its fragment.
+    #[test]
+    fn the_json_line_is_one_line_with_the_link() {
+        let secret = "ab".repeat(32);
+        let line = serde_json::to_value(json_line(7420, &secret)).unwrap().to_string();
+        assert_eq!(line, format!(r#"{{"api_version":{},"port":7420,"url":"http://127.0.0.1:7420/#k={secret}"}}"#, api::API_VERSION));
+        assert!(!line.contains('\n'));
     }
 
     #[test]
