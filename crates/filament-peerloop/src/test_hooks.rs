@@ -222,13 +222,19 @@ mod on {
                 continue;
             }
             keep_next = false;
-            if let Some((_, sym)) = t.split_once(": ") {
-                if (sym.starts_with("filament_peerloop::") || sym.starts_with("tunlion_core::"))
-                    && !sym.contains("test_hooks")
-                {
-                    frames.push(sym.to_string());
-                    keep_next = true;
-                }
+            // A frame's first symbol is numbered (`12: sym`); the symbols
+            // inlined into it are not.
+            let sym = match t.split_once(": ") {
+                Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest,
+                _ => t,
+            };
+            let ours = sym.contains("filament_peerloop::")
+                || sym.contains("tunlion_core::")
+                || sym.starts_with("tunlion::")
+                || sym.contains("<tunlion::");
+            if ours && !sym.contains("test_hooks") && !t.starts_with("at ") {
+                frames.push(sym.to_string());
+                keep_next = true;
             }
             if t.contains("recv_run") {
                 break;
