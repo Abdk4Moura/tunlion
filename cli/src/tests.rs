@@ -6026,3 +6026,49 @@ fn gate_diff_is_read_only_and_reports_the_change() {
     assert_eq!(m.signed_end, (Some(now + 3600), Some(now + 60)));
     assert!(early.iter().filter(|r| r.cap != "mount").all(|r| !r.differs()));
 }
+
+/// `requests approve` only widens. An open-ended grant stays open-ended in
+/// both stores and at every gate reader; a shorter end is extended in both.
+#[test]
+fn an_approval_never_shortens_and_extends_a_shorter_end() {
+    use filament_peerloop::consent::{approval_end, ApprovalEnd};
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let day = 86400;
+
+    // Open-ended: a plain grant (record without an end, the signed 90 days).
+    let (dir, uk, cert) = end_fixture("approve-open", json!({"caps": ["transfer", "mount"]}));
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * day);
+    let before = (std::fs::read(dir.join("devices.json")).unwrap(), std::fs::read(dir.join("caps.json")).unwrap());
+    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
+    assert_eq!(held, Some(None), "the record holds it with no end");
+    assert_eq!(approval_end(held, now + day), ApprovalEnd::Unchanged(None), "approve 1d changes nothing");
+    assert_eq!(
+        (std::fs::read(dir.join("devices.json")).unwrap(), std::fs::read(dir.join("caps.json")).unwrap()),
+        before
+    );
+    assert_eq!(mount_gates(&dir, &cert, now + 30 * day), (true, true), "still open past the approval's end");
+    assert!(
+        crate::capability::cap_fleet_inputs(&dir, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None).1,
+        "the live re-check's reader still allows it"
+    );
+
+    // A shorter bounded end, then a 1d approval: both stores move out.
+    let (dir, uk, cert) = end_fixture(
+        "approve-extend",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 3600}, "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
+    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
+    assert_eq!(held, Some(Some(now + 3600)));
+    let ApprovalEnd::Write(end) = approval_end(held, now + day) else { panic!("a longer approval must write") };
+    // What the daemon's approval writes (phases/ctl.rs), in its order.
+    crate::device_caps::device_set_cap("laptop", "mount", true, Some(end)).unwrap();
+    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", end).unwrap());
+    crate::device_caps::mark_bounded_cap_source("laptop", "mount", "signed").unwrap();
+    assert_eq!(mount_gates(&dir, &cert, now + 7200), (true, true), "extended past the old end at both");
+    assert_eq!(mount_gates(&dir, &cert, now + day + 1), (false, false), "and ends at the approval's end");
+    assert_eq!(crate::device_caps::existing_cap_end("laptop", "mount", now), Some(Some(now + day)));
+    // A shorter approval after that changes nothing.
+    assert_eq!(approval_end(Some(Some(now + day)), now + 1800), ApprovalEnd::Unchanged(Some(now + day)));
+}

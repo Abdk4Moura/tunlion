@@ -73,6 +73,7 @@ on:
       - 'cli/tests/forward-refusal-gates.sh'
       - 'cli/tests/revocation-live-gates.sh'
       - 'cli/tests/invite-expiry-gates.sh'
+      - 'cli/tests/approve-widen-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
@@ -236,6 +237,10 @@ jobs:
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).
             [cli/tests/invite-expiry-gates.sh]=17
+            # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
+            # approval applies) + A3 (a longer one extends) + A4 (a shorter
+            # one changes nothing).
+            [cli/tests/approve-widen-gates.sh]=4
             # 11 = W0 positive + W1/W2 listed + W3 withdraw report + W4 unlisted
             # + W5 refused by the RUNNING daemon + W6 joined device unaffected
             # + W7 refused after restart + W8 a 0.9.1 joiner refused + W9 the
@@ -269,6 +274,7 @@ jobs:
                 cli/tests/forward-refusal-gates.sh
                 cli/tests/revocation-live-gates.sh
                 cli/tests/invite-expiry-gates.sh
+                cli/tests/approve-widen-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
               )

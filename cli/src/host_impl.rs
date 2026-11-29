@@ -452,6 +452,9 @@ impl HostServices for CliHost {
     ) -> Result<(), String> {
         crate::device_set_cap(name, capability, grant, expires).map_err(|e| e.to_string())
     }
+    fn existing_cap_end(&self, name: &str, capability: &str) -> Option<Option<u64>> {
+        crate::device_caps::existing_cap_end(name, capability, crate::identity::now_secs())
+    }
     fn issue_signed_bounded_grant(
         &self,
         device: &str,

@@ -641,6 +641,16 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             }
             let reply = crate::ctl::try_approve_request(id, &allow, expires).await;
             match reply {
+                Some(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
+                    // The device already holds it at least as long: an
+                    // approval only widens, so nothing was written.
+                    let peer = v.get("peer").and_then(|v| v.as_str()).unwrap_or("the device");
+                    let cap = v.get("capability").and_then(|v| v.as_str()).unwrap_or(&allow);
+                    ui::say(&format!(
+                        "  {}",
+                        filament_peerloop::consent::approval_unchanged_line(peer, cap, v.get("expires").and_then(|e| e.as_u64()))
+                    ));
+                }
                 Some(v) => {
                     let peer = v.get("peer").and_then(|v| v.as_str());
                     let cap = v.get("capability").and_then(|v| v.as_str());

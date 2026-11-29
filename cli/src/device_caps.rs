@@ -137,6 +137,53 @@ pub(crate) fn device_caps_at_time(path: &Path, name: &str, now: u64) -> Option<V
     None
 }
 
+/// The end of the access `name` holds for `capability` at `now`: None when
+/// it holds none (or it is denied), Some(None) when it has no end, Some(Some(t))
+/// until `t`. The record grant decides when it holds the capability (it is
+/// what the pair gate reads; its end is `capExpires`, already clamped by the
+/// signed store under the earliest-end rule); otherwise the latest live
+/// owner-signed grant naming the device key, as the gates evaluate the store.
+pub(crate) fn existing_cap_end(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
+    if device_capability_denied(name, capability) {
+        return None;
+    }
+    let path = devices_path();
+    let arr: Vec<Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let record = arr.iter().find(|d| d["name"].as_str() == Some(name))?;
+    if device_caps_at_time(&path, name, now).is_some_and(|c| c.iter().any(|g| g == capability)) {
+        let own = record["capExpires"][capability].as_u64();
+        // An invited device's access ends with its invitation whatever the
+        // record says: the earlier of the two.
+        let invitation = crate::identity_state::delegated_access_from_record(record).map(|a| a.deadline);
+        return Some(match (own, invitation) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        });
+    }
+    let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"])?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let store = crate::capability::evaluation_cap_store(dir);
+    if !crate::capability::fleet_inputs_in(&store, "self", capability, Some(&cert.device_pub), Some(&cert.user_pub), None, now).1 {
+        return None;
+    }
+    let target = hex::encode(cert.device_pub);
+    store
+        .iter()
+        .filter(|e| {
+            e.get("type").and_then(|v| v.as_str()) == Some("cap_grant")
+                && e["targetKind"].as_u64() == Some(0x01)
+                && e["target"].as_str() == Some(target.as_str())
+                && e["permissions"].as_array().is_some_and(|p| p.iter().any(|c| c.as_str() == Some(capability)))
+                && crate::capability::grant_active(e["expires"].as_u64().unwrap_or(0), now)
+        })
+        .filter_map(|e| e["expires"].as_u64())
+        .max()
+        .map(Some)
+}
+
 /// Path-explicit deny-by-default check (testable).
 #[allow(dead_code)]
 pub(crate) fn device_allows_at(path: &Path, name: &str, capability: &str) -> bool {
