@@ -202,7 +202,7 @@ mod on {
     pub fn trace_pass(phase: Option<&'static str>, event: Option<&'static str>) {
         let mut g = TRACE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = phase {
-            *g = (p, "none");
+            g.0 = p;
         }
         if let Some(e) = event {
             g.1 = e;
@@ -409,6 +409,7 @@ mod budget_on {
             }
         }
         pub fn idle(&mut self) {
+            crate::test_hooks::trace_pass(Some("idle"), Some("none"));
             if let Some(b) = self.0.as_mut() {
                 b.idle();
             }
