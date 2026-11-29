@@ -144,7 +144,8 @@ pub struct ActRequest {
     pub cap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// How long an approval lasts, such as `1d`.
+    /// How long an approval lasts, such as `1d` (approve), or when a
+    /// device's access ends (extend: a duration such as `7d`, or `never`).
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub for_: Option<String>,
     /// A request id (approve, deny).

@@ -1997,12 +1997,23 @@ pub(crate) async fn async_main() -> Result<()> {
             tag,
             user,
             on,
+            for_,
         } => {
+            let end = match for_.as_deref() {
+                Some(raw) => Some(crate::grant_end::parse_end(raw, crate::capability::now_secs())?),
+                None => None,
+            };
             if let Some(target) = on {
                 let (Some(device), Some(capability)) = (device, capability) else {
                     crate::bail_usage!("usage: tunlion grant <device> <capability> --on <device>");
                 };
-                return crate::fleet_trust_cmd::grant_on(&device, &capability, &target);
+                return crate::fleet_trust_cmd::grant_on(&device, &capability, &target, end);
+            }
+            if let Some(end) = end {
+                let (Some(device), Some(capability)) = (device, capability) else {
+                    crate::bail_usage!("usage: tunlion grant <device> <capability> --for <duration|never>");
+                };
+                return crate::grant_end::grant_end_cmd(&device, &capability, end).await;
             }
             grant_cmd(device, capability, tag, user).await
         }

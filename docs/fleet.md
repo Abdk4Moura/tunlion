@@ -108,6 +108,29 @@ Signed sets expire, by default after 15 minutes without refresh. If the owner
 stays offline, they stop authorizing new operations after expiry. The sibling
 inbox default does not depend on those sets or on the owner staying online.
 
+## Set when access ends
+
+`tunlion grant <device> <capability> --for <duration>` sets when access that
+device has ends: `30m`, `1h`, `7d` (the `requests approve --for` syntax), or
+`never` for no end time. It follows consent:
+
+- An **earlier** end applies at once. Every new open checks it, and a session
+  still open at the end is closed (exit 4, naming the expiry).
+- A **later** end, or `never`, applies when the access is to this device: the
+  device that runs the command is the one giving it.
+- With `--on <target>`, the access is to the target. The owner can shorten a
+  grant it made there, but a later end, or a plain `grant --on` over a grant
+  that has an end, is the target's to give. It is refused as needing that
+  device's consent (exit 2) and nothing changes.
+
+On an invited device the end is its invitation end, which covers everything the
+invitation allows; `never` is refused there, and so is any new end once the
+invitation has run out (`tunlion add --for` invites it again). A capability
+that has no end of its own is refused rather than reported as bounded: file
+transfer (it comes with the pairing) and a default of your own devices
+(`mount`). If another grant, such as a user-wide one, would keep the capability
+past the new end, nothing is written and the command says which one.
+
 ## Remove access: choose the scope
 
 | Intent | Command and boundary |

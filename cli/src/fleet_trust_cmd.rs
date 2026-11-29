@@ -55,15 +55,51 @@ fn operands(subject: &str, cap: &str, target: &str) -> Result<([u8; 32], [u8; 32
     Ok((subject_pub, target_pub, cap))
 }
 
-pub(crate) fn grant_on(subject: &str, cap: &str, target: &str) -> Result<()> {
+/// The end in force for an owner-authored grant: None when there is none,
+/// Some(None) when it has no end, Some(Some(t)) when it ends at t. Pure.
+pub(crate) fn authored_end(authored: &[serde_json::Value], target_pub: &[u8; 32], subject_pub: &[u8; 32], cap: &str) -> Option<Option<u64>> {
+    let (t, s) = (hex::encode(target_pub), hex::encode(subject_pub));
+    authored
+        .iter()
+        .find(|g| g["target_pub"].as_str() == Some(t.as_str()) && g["subject_pub"].as_str() == Some(s.as_str()) && g["cap"].as_str() == Some(cap))
+        .map(|g| g["expires"].as_u64().filter(|e| *e != 0))
+}
+
+/// `grant <subject> <cap> --on <target> [--for ...]`. The access is to
+/// `target`, not to this device, so "ends follows consent" applies: the owner
+/// may shorten a grant it made there, but a later end (or none, which is what
+/// a plain `grant --on` means) over a grant that has an end is the target's to
+/// give, and is refused with nothing changed.
+pub(crate) fn grant_on(subject: &str, cap: &str, target: &str, end: Option<crate::grant_end::End>) -> Result<()> {
+    use crate::grant_end::{change, verdict, End, Verdict};
     let (subject_pub, target_pub, cap) = operands(subject, cap, target)?;
-    crate::devices_store::store().fleet_grant_add(&target_pub, &subject_pub, &cap, 0)?;
+    let store = crate::devices_store::store();
+    let end = end.unwrap_or(End::Never);
+    if let Some(current) = authored_end(&store.fleet_grants_authored(), &target_pub, &subject_pub, &cap) {
+        if verdict(false, change(current, end)) == Verdict::Ask {
+            let now_ends = current
+                .map(|t| format!("still ends {}", filament_peerloop::consent::format_approval_expiry(t)))
+                .unwrap_or_default();
+            return Err(err(
+                ExitKind::Usage,
+                format!(
+                    "needs consent: a later end for '{subject}' on '{target}' is '{target}''s to give, not this device's. \
+                     Nothing was changed; the grant {now_ends}. An earlier end applies from here"
+                ),
+            ));
+        }
+    }
+    store.fleet_grant_add(&target_pub, &subject_pub, &cap, end.at().unwrap_or(0))?;
     let weight = if cap == "shell" {
         " OWNER-EQUIVALENT on that device: they can act as you there."
     } else {
         ""
     };
-    crate::outln!("granted '{cap}' to '{subject}' on '{target}'.{weight}");
+    let until = match end {
+        End::At(t) => [" until", &filament_peerloop::consent::format_approval_expiry(t)].join(" "),
+        End::Never => String::new(),
+    };
+    crate::outln!("granted '{cap}' to '{subject}' on '{target}'{until}.{weight}");
     crate::ui::say(&format!(
         "  signed with your owner key and delivered to '{target}' while this device's `tunlion up` is linked to it; a deny recorded on '{target}' still wins"
     ));
@@ -89,6 +125,29 @@ pub(crate) fn takes_effect_note(cap: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::takes_effect_note;
+
+    /// `--on` follows consent: only an earlier end (or the same one) is the
+    /// owner's to write; a later end or no end over a bounded grant is not.
+    #[test]
+    fn an_owner_grant_on_another_device_only_shortens_by_itself() {
+        use crate::grant_end::{change, verdict, End, Verdict};
+        let (t, s) = ([1u8; 32], [2u8; 32]);
+        let authored = vec![
+            serde_json::json!({"target_pub": hex::encode(t), "subject_pub": hex::encode(s), "cap": "shell", "expires": 1000}),
+            serde_json::json!({"target_pub": hex::encode(t), "subject_pub": hex::encode(s), "cap": "mount", "expires": 0}),
+        ];
+        let shell = super::authored_end(&authored, &t, &s, "shell");
+        assert_eq!(shell, Some(Some(1000)));
+        assert_eq!(super::authored_end(&authored, &t, &s, "mount"), Some(None), "0 is no end");
+        assert_eq!(super::authored_end(&authored, &s, &t, "shell"), None, "no grant the other way");
+        let v = |c: Option<Option<u64>>, e| verdict(false, change(c.unwrap(), e));
+        assert_eq!(v(shell, End::At(500)), Verdict::Apply, "earlier");
+        assert_eq!(v(shell, End::At(1000)), Verdict::Apply, "same");
+        assert_eq!(v(shell, End::At(2000)), Verdict::Ask, "later");
+        assert_eq!(v(shell, End::Never), Verdict::Ask, "never, and a plain grant --on");
+        assert_eq!(v(Some(None), End::At(10)), Verdict::Apply, "an end on an unbounded grant narrows");
+        assert_eq!(v(Some(None), End::Never), Verdict::Apply);
+    }
 
     #[test]
     fn grant_on_says_the_target_decides_without_claiming_it_applies() {

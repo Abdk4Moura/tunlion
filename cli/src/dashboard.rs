@@ -347,6 +347,16 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
             [v(&["requests", "approve"]), vec![i], v(&["--allow"]), vec![c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
         }
         "deny" => [v(&["requests", "deny"]), vec![id()?], v(&["-y"])].concat(),
+        // Set when a device's access here ends ("Extend 7 days", "Ends").
+        // `for` is a duration or `never`; the CLI applies an earlier end at
+        // once and decides whether a later one needs consent.
+        "extend" => {
+            let (d, c, dur) = (device()?, cap()?, opt(&a.for_));
+            if !(valid_duration(&dur) || dur == "never") {
+                return Err("Pick when it ends: for example 1d or 7d, or never.".to_string());
+            }
+            [v(&["grant"]), vec![d, c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
+        }
         // An invitation is named by its listed id (12 hex digits), never by a
         // free-form string, so nothing the page sends can become a flag. The
         // CLI then refuses an id that is not outstanding.
@@ -1289,6 +1299,23 @@ mod tests {
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "1d", "-y"]);
         assert!(act(json!({"id": 3, "cap": "shell", "for": "forever"}), "approve", &known).is_err());
         assert!(act(json!({"id": "3", "cap": "shell", "for": "1d"}), "approve", &known).is_err());
+        assert_eq!(
+            act(json!({"device": "laptop", "cap": "shell", "for": "7d"}), "extend", &known).unwrap(),
+            ["grant", "laptop", "shell", "--for", "7d", "-y"]
+        );
+        assert_eq!(
+            act(json!({"device": "laptop", "cap": "shell", "for": "never"}), "extend", &known).unwrap(),
+            ["grant", "laptop", "shell", "--for", "never", "-y"]
+        );
+        for bad in [
+            json!({"device": "laptop", "cap": "shell", "for": "forever"}),
+            json!({"device": "laptop", "cap": "shell", "for": "--on"}),
+            json!({"device": "laptop", "cap": "shell"}),
+            json!({"device": "nobody", "cap": "shell", "for": "1d"}),
+            json!({"device": "laptop", "cap": "--tag", "for": "1d"}),
+        ] {
+            assert!(act(bad.clone(), "extend", &known).is_err(), "{bad}");
+        }
         assert_eq!(act(json!({"device": "web-vps"}), "cut", &known).unwrap(), ["demote", "web-vps", "--to", "cut", "-y"]);
         assert_eq!(act(json!({"device": "laptop"}), "promote", &known).unwrap(), ["promote", "laptop", "-y"]);
         assert_eq!(
