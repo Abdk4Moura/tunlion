@@ -13,6 +13,10 @@
 # Part A, one owner (alpha) and one invited guest:
 #   L0  a LATER end on the owner's own access applies: devices --json moves,
 #       and the command first says "Extends all of guest's access to ..."
+#   N1  `--for never` on an invited device is refused (exit 2), end unchanged
+#   D1  a revoke stands: after `revoke dana shell`, `grant dana shell --for`
+#       is refused (exit 2) as "no shell access to extend", the deny is still
+#       recorded, and dana's exec is still refused
 #   L1  and the guest's exec still runs after the ORIGINAL end has passed (its
 #       certificate was renewed up to the new end, not the old one)
 #   E0  an EARLIER end applies at once: devices --json says the new end
@@ -30,6 +34,8 @@
 # Part B, the owner granting ON another of its devices (bravo on charlie):
 #   B0  `grant bravo shell --on charlie --for` is accepted, and bravo's exec on
 #       charlie runs before that end (positive control)
+#   O1  on charlie, a local end for bravo (whose shell comes from the owner's
+#       grant) is refused and changes neither of charlie's stores
 #   B1  a LATER end through --on is refused as needing charlie's consent
 #       (exit 2) and the authored end is unchanged
 #   B2  a plain `grant --on` (no end) over the bounded grant is refused the same
@@ -128,6 +134,40 @@ if [ "$rcL0" = 0 ] && near "$LONG_END" $(( $(now) + 600 )) && grep -q "Extends a
   ok "gateL0: grant --for 10m moved the guest's invitation end from $ORIG_END to $LONG_END"
 else
   bad "gateL0: the later end did not apply (rc=$rcL0, end '$LONG_END')"
+fi
+
+# ==================================================================== GATE N1 ==
+say "N1: an invitation always has an end"
+"${O_ENV[@]}" "$BIN" grant "$GUEST" shell --for never >"$WORK/N1.out" 2>&1 </dev/null
+rcN1=$?
+cat "$WORK/N1.out"
+if [ "$rcN1" = 2 ] && [ "$(inv_end "$GUEST")" = "$LONG_END" ]; then
+  ok "gateN1: --for never on an invited device was refused (exit 2), the end unchanged"
+else
+  bad "gateN1: --for never on an invited device was not refused (rc=$rcN1, end '$(inv_end "$GUEST")')"
+fi
+
+# ==================================================================== GATE D1 ==
+say "D1: --for never undoes a revoke"
+enroll_delegate dana --allow shell,transfer --expires 600s
+D_ENV=(env TUNLION_CONFIG_DIR="$WORK/dana")
+"${O_ENV[@]}" "$BIN" revoke dana shell --yes >"$WORK/D1-revoke.out" 2>&1 </dev/null || bad "gateD1-setup: revoke failed: $(cat "$WORK/D1-revoke.out")"
+"${O_ENV[@]}" "$BIN" grant dana shell --for 30m >"$WORK/D1.out" 2>&1 </dev/null
+rcD1=$?
+cat "$WORK/D1.out"
+DENIED=$(python3 -c "
+import json,sys
+print(any(d.get('name')=='dana' and 'shell' in (d.get('deniedCaps') or []) for d in json.load(open(sys.argv[1]))))
+" "$DA/devices.json" 2>/dev/null)
+OUTD1=$(timeout 60 "${D_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/D1x.err" </dev/null)
+rcD1x=$?
+echo "## grant rc=$rcD1 deny recorded=$DENIED exec rc=$rcD1x"
+if [ "$rcD1" = 2 ] && grep -q "dana has no shell access to extend; grant it first" "$WORK/D1.out" \
+   && [ "$DENIED" = True ] && [ "$rcD1x" = 4 ] && ! echo "$OUTD1" | grep -q SHOULD-NOT-RUN; then
+  ok "gateD1: after a revoke, --for was refused, the deny stands and dana's exec is still refused"
+else
+  cat "$WORK/D1x.err"
+  bad "gateD1: --for after a revoke changed something (grant rc=$rcD1, deny recorded=$DENIED, exec rc=$rcD1x)"
 fi
 
 # ==================================================================== GATE L1 ==
@@ -329,6 +369,20 @@ BH_EXEC=$!; FIX_PIDS+=($BH_EXEC)
     'for i in $(seq 1 300); do echo TICK-$i; sleep 1; done' </dev/null >"$WORK/bh-pty.out" 2>"$WORK/bh-pty.err"; echo $? >"$WORK/bh-pty.rc" ) &
 BH_PTY=$!; FIX_PIDS+=($BH_PTY)
 sleep 5
+
+# ==================================================================== GATE O1 ==
+say "O1: a local end on charlie cannot shorten the owner's grant there"
+h_dev=$(sha256sum "$WORK/charlie/devices.json" 2>/dev/null | cut -c1-16)
+h_cap=$(sha256sum "$WORK/charlie/caps.json" 2>/dev/null | cut -c1-16)
+as_node charlie grant bravo shell --for 30s >"$WORK/O1.out" 2>&1 </dev/null
+rcO1=$?
+cat "$WORK/O1.out"
+if [ "$rcO1" != 0 ] && [ "$(sha256sum "$WORK/charlie/devices.json" 2>/dev/null | cut -c1-16)" = "$h_dev" ] \
+   && [ "$(sha256sum "$WORK/charlie/caps.json" 2>/dev/null | cut -c1-16)" = "$h_cap" ]; then
+  ok "gateO1: charlie's local end for bravo was refused (rc=$rcO1) and changed neither store"
+else
+  bad "gateO1: a local end on charlie was not refused cleanly (rc=$rcO1)"
+fi
 
 # ==================================================================== GATE B1 ==
 say "B1: a later end through --on needs charlie's consent"

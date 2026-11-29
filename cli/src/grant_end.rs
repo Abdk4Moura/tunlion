@@ -42,6 +42,15 @@ pub(crate) const TARGET_DECIDES: &str = "the target decides; nothing changed";
 /// certificate, or a lapse), on the CLI and through the dashboard's extend.
 pub(crate) const INVITATION_ENDED: &str = "this invitation has ended; send a new code";
 
+/// What a partly written end says. Retrying is safe: every write sets the
+/// same end again.
+pub(crate) const PARTLY_APPLIED: &str = "the new end was only partly applied; run the same command again";
+
+/// `--for` changes only the end of access that exists now. Pure.
+pub(crate) fn no_access_message(device: &str, cap: &str) -> String {
+    format!("{device} has no {cap} access to extend; grant it first")
+}
+
 /// What an invitation end does, said before it is written. One end covers
 /// everything the invitation allows, so the line says "all".
 pub(crate) fn invitation_preface(device: &str, c: Change, t: u64) -> String {
@@ -153,6 +162,19 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
     }
     let signing_key = crate::identity::UserKey::load(&crate::platform::PlatformKeyStore).ok().flatten();
     let cert = crate::device_cert_for(device);
+    let config_dir = crate::settings::config_dir();
+    let mut store = crate::capability::load_cap_store(&config_dir);
+
+    // Only the END of access that exists now changes. A deny recorded here
+    // (`revoke`) is a decision this command never touches, and access that is
+    // not there is granted with `grant`, not extended into being.
+    let recorded = crate::device_caps::device_caps(device).is_some_and(|c| c.iter().any(|g| g == &cap));
+    let signed_now = cert.as_ref().is_some_and(|c| {
+        crate::capability::fleet_inputs_in(&store, "self", &cap, Some(&c.device_pub), Some(&c.user_pub), None, now).1
+    });
+    if crate::device_caps::device_capability_denied(device, &cap) || !(recorded || signed_now) {
+        return Err(err(ExitKind::Usage, no_access_message(device, &cap)));
+    }
     if let (Some(cert), Some(_)) = (&cert, end.at()) {
         // A same-owner Proven device gets the scoped defaults (mount) with no
         // grant at all, so an end on one would print and change nothing.
@@ -179,9 +201,8 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
         }
     }
 
-    // The owner-signed half first, in memory: if an earlier end cannot be
-    // made true there, nothing at all is written.
-    let config_dir = crate::settings::config_dir();
+    // The owner-signed half is computed in memory first: if an earlier end
+    // cannot be made true there, nothing at all is written.
     let mut signed_store = None;
     if let (Some(user_key), Some(cert)) = (&signing_key, &cert) {
         if cert.verify(crate::identity::now_secs()).is_err() {
@@ -189,7 +210,6 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
                 "peer identity cert for '{device}' is expired; re-pair to refresh it"
             ));
         }
-        let mut store = crate::capability::load_cap_store(&config_dir);
         let op_expires = end.at().unwrap_or_else(|| now.saturating_add(90 * 24 * 3600));
         rebound_signed_grant(&mut store, user_key, cert.device_pub, &cap, op_expires, now)?;
         if let End::At(t) = end {
@@ -207,13 +227,7 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
         }
         signed_store = Some(store);
     }
-    crate::device_caps::device_set_cap(device, &cap, true, end.at())?;
-    if let Some(store) = signed_store {
-        crate::capability::save_and_list_revoked(&store, &config_dir).map_err(|e| anyhow::anyhow!("save cap store: {e}"))?;
-        if end.at().is_some() {
-            crate::device_caps::mark_bounded_cap_source(device, &cap, "signed")?;
-        }
-    }
+    write_end(&mut FileStores { config_dir }, device, &cap, end, signed_store.as_deref())?;
     #[cfg(feature = "ssh-server")]
     if cap == "shell" {
         crate::sshd::arm_ssh_ca_for_serving().await;
@@ -225,6 +239,92 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
             "  every new open checks it, and a session still open then is closed",
         ));
     }
+    Ok(())
+}
+
+/// The writes an end makes, behind a seam so their order and a failure part
+/// way are tested.
+pub(crate) trait EndStores {
+    fn save_signed(&mut self, store: &[Value]) -> Result<()>;
+    fn set_record_end(&mut self, device: &str, cap: &str, end: Option<u64>) -> Result<()>;
+    fn mark_signed(&mut self, device: &str, cap: &str) -> Result<()>;
+}
+
+struct FileStores {
+    config_dir: std::path::PathBuf,
+}
+
+impl EndStores for FileStores {
+    fn save_signed(&mut self, store: &[Value]) -> Result<()> {
+        crate::capability::save_and_list_revoked(store, &self.config_dir)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("save cap store: {e}"))
+    }
+    fn set_record_end(&mut self, device: &str, cap: &str, end: Option<u64>) -> Result<()> {
+        crate::with_devices_mut(|arr| set_cap_end_in(arr, device, cap, end))
+    }
+    fn mark_signed(&mut self, device: &str, cap: &str) -> Result<()> {
+        crate::device_caps::mark_bounded_cap_source(device, cap, "signed")
+    }
+}
+
+/// Write a new end: the owner-signed store first, then the device record,
+/// then the record's note that a signed grant backs it. Every step sets the
+/// same end, so running the command again after a failure finishes the job.
+/// A failure before anything was written is the plain error; after the first
+/// write it says the end was only partly applied.
+pub(crate) fn write_end(
+    w: &mut dyn EndStores,
+    device: &str,
+    cap: &str,
+    end: End,
+    signed: Option<&[Value]>,
+) -> Result<()> {
+    let mut wrote = false;
+    if let Some(store) = signed {
+        w.save_signed(store)?;
+        wrote = true;
+    }
+    let rest = w.set_record_end(device, cap, end.at()).and_then(|()| {
+        if signed.is_some() && end.at().is_some() {
+            w.mark_signed(device, cap)
+        } else {
+            Ok(())
+        }
+    });
+    match rest {
+        Ok(()) => Ok(()),
+        Err(e) if wrote => Err(anyhow::anyhow!("{PARTLY_APPLIED} ({e})")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Set the end of `cap` on the record. The capability must already be on the
+/// record; nothing else is changed (the deny list in particular).
+pub(crate) fn set_cap_end_in(arr: &mut [Value], device: &str, cap: &str, end: Option<u64>) -> Result<()> {
+    let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(device)) else {
+        anyhow::bail!("no known device named '{device}'");
+    };
+    let obj = rec.as_object_mut().ok_or_else(|| anyhow::anyhow!("invalid device record"))?;
+    let has = obj
+        .get("caps")
+        .and_then(|c| c.as_array())
+        .is_some_and(|c| c.iter().any(|g| g.as_str() == Some(cap)));
+    let mut expires = obj.get("capExpires").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let mut sources = obj.get("capSources").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    if !has {
+        // Signed-only access (no record grant): nothing on the record to move.
+        expires.remove(cap);
+        sources.remove(cap);
+    } else if let Some(t) = end {
+        expires.insert(cap.to_string(), json!(t));
+        sources.insert(cap.to_string(), json!("legacy"));
+    } else {
+        expires.remove(cap);
+        sources.remove(cap);
+    }
+    obj.insert("capExpires".into(), json!(expires));
+    obj.insert("capSources".into(), json!(sources));
     Ok(())
 }
 
@@ -283,12 +383,10 @@ pub(crate) fn rebound_signed_grant(
     let grant = sign(store, CapOpKind::Grant, vec![cap.to_string()], expires);
     crate::capability::apply_cap_op(store, &header, &grant, now)?;
     for (perms, exp) in keep {
+        // Validated like every other op, then kept beside the new grant: one
+        // op has one end, so capabilities with different ends need two.
         let op = sign(store, CapOpKind::Grant, perms, exp);
-        let mut v = op.to_json();
-        v["type"] = json!("cap_grant");
-        v["max_issued_at"] = json!(op.issued_at);
-        store.push(v);
-        crate::capability::update_ratchet(store, &op.grantor, op.issued_at)?;
+        crate::capability::apply_cap_op_alongside(store, &header, &op, now)?;
     }
     Ok(())
 }
@@ -312,6 +410,9 @@ pub(crate) fn granted_after(store: &[Value], cert: &crate::identity::DeviceCert,
 /// invitation allows, so the capability named must be inside it.
 fn invitation_end(device: &str, cap: &str, record: &Value, end: End, now: u64) -> Result<()> {
     let w = crate::refusal::word(device);
+    if crate::device_caps::device_capability_denied(device, cap) {
+        return Err(err(ExitKind::Usage, no_access_message(device, cap)));
+    }
     let access = crate::identity_state::delegated_access_from_record(record);
     let ceiling = access.as_ref().map(|a| a.ceiling.clone()).unwrap_or_default();
     if !ceiling.iter().any(|c| c.eq_ignore_ascii_case(cap)) {
@@ -411,6 +512,103 @@ mod tests {
         assert_eq!(invitation_preface("dana", Change::Earlier, t), format!("Ends all of dana's access at {at}"));
         assert_eq!(INVITATION_ENDED, "this invitation has ended; send a new code");
         assert_eq!(TARGET_DECIDES, "the target decides; nothing changed");
+    }
+
+    #[test]
+    fn the_record_end_moves_and_the_deny_list_is_never_written() {
+        let mut arr = vec![json!({"name": "pal", "caps": ["transfer", "mount"], "deniedCaps": ["shell"],
+            "capExpires": {"mount": 5}, "capSources": {"mount": "signed"}})];
+        set_cap_end_in(&mut arr, "pal", "mount", Some(99)).unwrap();
+        assert_eq!(arr[0]["capExpires"]["mount"], 99);
+        set_cap_end_in(&mut arr, "pal", "mount", None).unwrap();
+        assert!(arr[0]["capExpires"].get("mount").is_none(), "never clears the end");
+        assert!(arr[0]["capSources"].get("mount").is_none());
+        // A capability the record does not hold is not added.
+        set_cap_end_in(&mut arr, "pal", "shell", Some(99)).unwrap();
+        assert_eq!(arr[0]["caps"], json!(["transfer", "mount"]));
+        assert!(arr[0]["capExpires"].get("shell").is_none());
+        assert_eq!(arr[0]["deniedCaps"], json!(["shell"]), "the deny list is left alone");
+        assert!(set_cap_end_in(&mut arr, "nobody", "mount", None).is_err());
+        assert_eq!(no_access_message("laptop", "shell"), "laptop has no shell access to extend; grant it first");
+    }
+
+    /// Records each write in order and fails the one at `fail_at`.
+    struct Fake {
+        log: Vec<&'static str>,
+        fail_at: Option<&'static str>,
+    }
+    impl EndStores for Fake {
+        fn save_signed(&mut self, _: &[Value]) -> Result<()> {
+            self.step("signed")
+        }
+        fn set_record_end(&mut self, _: &str, _: &str, _: Option<u64>) -> Result<()> {
+            self.step("record")
+        }
+        fn mark_signed(&mut self, _: &str, _: &str) -> Result<()> {
+            self.step("mark")
+        }
+    }
+    impl Fake {
+        fn step(&mut self, s: &'static str) -> Result<()> {
+            if self.fail_at == Some(s) {
+                anyhow::bail!("injected {s} failure");
+            }
+            self.log.push(s);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_signed_store_is_written_first_and_a_partial_write_says_so() {
+        let store = vec![json!({})];
+        let run = |fail_at, signed: bool, end| {
+            let mut f = Fake { log: vec![], fail_at };
+            let r = write_end(&mut f, "pal", "mount", end, signed.then_some(store.as_slice()));
+            (f.log, r.err().map(|e| e.to_string()))
+        };
+        assert_eq!(run(None, true, End::At(5)), (vec!["signed", "record", "mark"], None));
+        assert_eq!(run(None, true, End::Never), (vec!["signed", "record"], None));
+        assert_eq!(run(None, false, End::At(5)), (vec!["record"], None));
+        // Nothing written yet: the plain error, nothing about a partial end.
+        let (log, e) = run(Some("signed"), true, End::At(5));
+        assert!(log.is_empty());
+        assert!(!e.unwrap().contains(PARTLY_APPLIED));
+        let (log, e) = run(Some("record"), false, End::At(5));
+        assert!(log.is_empty());
+        assert!(!e.unwrap().contains(PARTLY_APPLIED));
+        // After the signed store: it says so, and says to run it again.
+        for at in ["record", "mark"] {
+            let (log, e) = run(Some(at), true, End::At(5));
+            assert_eq!(log[0], "signed");
+            let e = e.unwrap();
+            assert!(e.contains("the new end was only partly applied; run the same command again"), "{at}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_grant_alongside_is_checked_like_any_other() {
+        let uk = owner();
+        let now = crate::capability::now_secs();
+        let dev = [0x11; 32];
+        let mut store = store_with(&uk, dev, "shell", now + 60, now);
+        let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
+        let t = crate::capability::CapTarget::Device(dev);
+        let op = crate::device_caps::sign_next_cap_op(
+            &store, &uk, CapOpKind::Grant, (t.kind_byte(), t.target_bytes()), "self", vec!["mount".into()], now + 600,
+        );
+        // A replay at or below the key's newest version is refused.
+        let mut stale = op.clone();
+        stale.version = 1;
+        stale.sig = crate::capability::sign_cap_op(&stale, uk.keypair());
+        assert!(crate::capability::apply_cap_op_alongside(&mut store, &hdr, &stale, now).is_err());
+        // A forged signature is refused.
+        let mut forged = op.clone();
+        forged.sig = [0u8; 64];
+        assert!(crate::capability::apply_cap_op_alongside(&mut store, &hdr, &forged, now).is_err());
+        crate::capability::apply_cap_op_alongside(&mut store, &hdr, &op, now).unwrap();
+        let user = uk.public_key_bytes();
+        assert!(allowed(&store, dev, user, "shell", now + 30), "the first grant stays");
+        assert!(allowed(&store, dev, user, "mount", now + 300));
     }
 
     #[test]

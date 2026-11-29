@@ -242,14 +242,16 @@ jobs:
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).
             [cli/tests/invite-expiry-gates.sh]=17
-            # 15 = L0/L1 (a later end on this device's own access applies, and
-            # the guest works past its original end) + E0 + the C0 alive
+            # 21 = L0/L1 (a later end on this device's own access applies, and
+            # the guest works past its original end) + N1 (never is refused for
+            # an invited device) + D1 (a revoke stands) + E0 + the C0 alive
             # control + E1..E7 (an earlier end cuts held exec and forward and
             # refuses every new entry point; a later end cannot revive it) +
             # B0..B3 (through --on a later end needs the target's consent and
-            # does not extend the access) + BC0 and B4/B5 (an exec and a shell
-            # held on the target are closed after the end).
-            [cli/tests/grant-for-gates.sh]=18
+            # does not extend the access) + O1 (a local end cannot shorten an
+            # owner grant) + BC0 and B4/B5 (an exec and a shell held on the
+            # target are closed after the end).
+            [cli/tests/grant-for-gates.sh]=21
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
             # one changes nothing).
