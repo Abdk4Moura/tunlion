@@ -4,7 +4,7 @@
 #   e2e.sh TUNLION_BINARY
 #
 # Runs the REAL publish path (publish.sh, r2guard.py, build-metadata.sh)
-# against a local S3 server (MinIO) that also serves the bucket over plain
+# against a local S3 server (moto) that also serves the bucket over plain
 # http, with a throwaway signing key generated here. Then, in a Debian and a
 # Fedora container:
 #   - install tunlion from the stable suite (apt signed-by keyring; dnf
@@ -21,7 +21,7 @@
 # scripts contain no delete call, and check-published.py catches a tampered
 # index.
 #
-# Needs: docker, aws (CLI v2), nfpm, apt-ftparchive, createrepo_c, rpm, gpg,
+# Needs: docker, moto_server, aws (CLI v2), nfpm, apt-ftparchive, createrepo_c, rpm, gpg,
 # python3, curl. Leaves nothing running (trap).
 set -euo pipefail
 
@@ -31,15 +31,20 @@ repo_root="$(cd "$here/../.." && pwd)"
 W="$(mktemp -d)"
 DEB_IMAGE="${DEB_IMAGE:-debian:12}"
 RPM_IMAGE="${RPM_IMAGE:-fedora:41}"
-MINIO_IMAGE="${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}"
-PORT="${MINIO_PORT:-9000}"
+# The local S3 server: moto's standalone server (pip install 'moto[server]').
+# It serves objects over plain http without auth, like the public custom
+# domain does on R2.
+S3_SERVER="${S3_SERVER:-moto_server}"
+PORT="${S3_PORT:-9000}"
+s3_pid=""
 
 pass=0
 ok() { pass=$((pass + 1)); echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo; echo "=== $*"; }
 cleanup() {
-  docker rm -f pkg-minio pkg-deb pkg-rpm >/dev/null 2>&1 || true
+  docker rm -f pkg-deb pkg-rpm >/dev/null 2>&1 || true
+  [ -n "$s3_pid" ] && kill "$s3_pid" 2>/dev/null || true
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -65,10 +70,11 @@ ok "test key $PKG_GPG_KEYID imported through import-key.sh"
 step "local S3 server"
 export AWS_ACCESS_KEY_ID=e2e-access AWS_SECRET_ACCESS_KEY=e2e-secret-key AWS_DEFAULT_REGION=us-east-1
 export R2_PKG_ENDPOINT="http://127.0.0.1:$PORT" R2_PKG_BUCKET=tunlion-pkg
-docker run -d --name pkg-minio -p "127.0.0.1:$PORT:9000" \
-  -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
-  "$MINIO_IMAGE" server /data >/dev/null
-for _ in $(seq 60); do curl -fs "$R2_PKG_ENDPOINT/minio/health/ready" >/dev/null && break; sleep 1; done
+"$S3_SERVER" -H 127.0.0.1 -p "$PORT" > "$W/s3.log" 2>&1 &
+s3_pid=$!
+up=no
+for _ in $(seq 60); do curl -fs "$R2_PKG_ENDPOINT/" >/dev/null && { up=yes; break; }; sleep 1; done
+[ "$up" = yes ] || { cat "$W/s3.log"; fail "the local S3 server did not start"; }
 aws --endpoint-url "$R2_PKG_ENDPOINT" s3api create-bucket --bucket "$R2_PKG_BUCKET" >/dev/null
 # Anonymous read, like the public custom domain on R2.
 cat > "$W/policy.json" <<EOF
@@ -96,6 +102,9 @@ python3 "$here/check-published.py" remote stable --keyring "$W/test-key.asc"
 python3 "$here/check-published.py" remote edge --keyring "$W/test-key.asc"
 ok "published $S1 (stable) and $E1 (edge); remote metadata matches the pool"
 
+# Container stages are skipped with E2E_HOST_ONLY=1 (a quick local run of the
+# publish path and its negatives); CI always runs them.
+if [ "${E2E_HOST_ONLY:-0}" != 1 ]; then
 # --------------------------------------------------------------- containers
 docker rm -f pkg-deb pkg-rpm >/dev/null 2>&1 || true
 docker run -d --name pkg-deb --network host "$DEB_IMAGE" sleep infinity >/dev/null
@@ -262,6 +271,11 @@ fi
 rx "install -m 0644 /tmp/tunlion.asc /etc/pki/rpm-gpg/tunlion.asc && rpm --import /etc/pki/rpm-gpg/tunlion.asc"
 ok "dnf refuses repomd/packages when gpgkey is a different key"
 
+else
+  publish stable "$S2"
+  publish edge "$E2"
+fi
+
 # -------------------------------------------------- add-only negatives
 step "publish refuses to overwrite an existing package path"
 key="apt/pool/stable/t/tunlion/tunlion_${S2//+/.}-1_amd64.deb"
@@ -321,6 +335,7 @@ python3 "$here/check-published.py" remote stable --keyring "$W/test-key.asc"
 python3 "$here/check-published.py" remote edge --keyring "$W/test-key.asc"
 ok "a tampered Packages is caught; --reindex repairs it from the pool"
 
+if [ "${E2E_HOST_ONLY:-0}" != 1 ]; then
 step "the future tunlion-desktop package swaps with tunlion cleanly"
 mkdir -p "$W/desk"
 cp "$bin" "$W/desk/tunlion"
@@ -359,5 +374,6 @@ rx "rpm -qf /usr/bin/tunlion | grep -q '^tunlion-desktop'"
 rx "tunlion update 2>&1 | grep -q 'desktop app'"
 ok "tunlion-desktop (Provides tunlion-cli, Conflicts/Replaces tunlion) replaces tunlion on apt and dnf; update defers to the app"
 
+fi
 echo
 echo "e2e: all $pass checks passed"
