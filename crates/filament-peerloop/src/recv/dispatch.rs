@@ -1332,6 +1332,14 @@ async fn recv_run(
     // the loop after they arrived, and are handled against it
     // (held_reads.rs, Conn::store_view).
     let mut held = held_reads::HeldReads::default();
+    // Warm-link control requests (exec, pty, a warm send, a brokered meeting
+    // place) resolve the peer's link against the device store
+    // (`warm_link_for`). They wait the same way: a store read queued after
+    // they arrived, on the read lane, and are served against it (waiting, in
+    // flight since, ready).
+    let mut ctl_waiting: Vec<Req> = Vec::new();
+    let mut ctl_read: Option<(Instant, Vec<Req>)> = None;
+    let mut ctl_ready: std::collections::VecDeque<(Req, Arc<crate::conn::StoreView>)> = Default::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1839,68 +1847,14 @@ async fn recv_run(
                             })).await;
                         } else if matches!(&req.kind, ReqKind::ListWarm) {
                             ports.daemon.list_warm(req, &conn).await;
-                        } else if let ReqKind::FleetRendezvous { name } =
-                            req.kind.clone()
-                        {
-                            // Broker a PRIVATE meeting place for a one-shot.
-                            //
-                            // The reliability problem this solves: a one-shot
-                            // `send` joins the fleet channel, where every sibling
-                            // is, and has to work out which of them is the target
-                            // while they all answer. The daemon does not have that
-                            // problem, because it already holds a
-                            // certificate-verified link to the peer. So it mints a
-                            // single-use secret, hands it over THAT link, and both
-                            // ends meet on channel_of(secret) where exactly two
-                            // parties exist.
-                            //
-                            // The secret doubles as the proof, which is why this
-                            // reuses the most-tested path in the product rather
-                            // than adding one: `send --to` already knows how to
-                            // meet a known device on a shared secret. Its
-                            // authenticity is inherited from the link it travelled
-                            // over, which was verified by certificate.
-                            //
-                            // It must be the sibling's DAEMON link: only a link
-                            // that completed fleet-hello here accepts a
-                            // `fleet-rendezvous` at the far end. A one-shot of
-                            // that sibling, still lingering on a meeting place it
-                            // was brokered earlier, carries the same proven name,
-                            // and picking it handed the secret to a process that
-                            // never joins, so the send timed out as unreachable.
-                            let broker_link = crate::conn::warm_link_for(&conn, &name)
-                                .filter(|(pid, _)| fleet_verified.contains(pid))
-                                .or_else(|| {
-                                    conn.links.iter().find_map(|(pid, l)| {
-                                        (fleet_verified.contains(pid)
-                                            && l.verified_name.as_deref() == Some(name.as_str()))
-                                        .then(|| l.transport.clone().map(|t| (pid.clone(), t)))
-                                        .flatten()
-                                        .filter(|(_, t)| t.is_alive())
-                                    })
-                                });
-                            match broker_link {
-                                Some((pid, t)) => {
-                                    let secret = fresh_secret();
-                                    let sent = t
-                                        .send_control(&json!({
-                                            "type": "fleet-rendezvous",
-                                            "secret": secret,
-                                        }))
-                                        .await
-                                        .is_ok();
-                                    if sent {
-                                        log.debug(&format!(
-                                            "fleet-rendezvous: brokered for '{name}' over pid={pid}"
-                                        ));
-                                        req.reply(&json!({ "ok": true, "secret": secret })).await;
-                                    } else {
-                                        req.reject("could not reach that peer over the warm link").await;
-                                    }
-                                }
-                                None => {
-                                    req.reject(&format!("no verified link to '{name}'")).await;
-                                }
+                        } else if matches!(&req.kind, ReqKind::FleetRendezvous { .. }) {
+                            // Resolves the sibling's link against the store:
+                            // served off a read made after it arrived
+                            // (broker_fleet_rendezvous).
+                            ctl_waiting.push(req);
+                            if ctl_read.is_none() {
+                                ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
+                                queue_ctl_read(&read_lane, &host);
                             }
                         } else if matches!(&req.kind, ReqKind::ListPending) {
                             let mut requests = host.requests_load();
@@ -1963,7 +1917,14 @@ async fn recv_run(
                             if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } = &req.kind {
                                 conn.note_warm_use(peer);
                             }
-                            ports.daemon.warm_req(&conn, &mut l2_muxes, &tx, req).await;
+                            // Served against a store read made after it
+                            // arrived (the warm-link resolver reads the
+                            // device store), in the "ctl-ready" phase.
+                            ctl_waiting.push(req);
+                            if ctl_read.is_none() {
+                                ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
+                                queue_ctl_read(&read_lane, &host);
+                            }
                         }
                     }
                     #[cfg(not(unix))]
@@ -2362,6 +2323,12 @@ async fn recv_run(
                         }
                     }
                 }
+                StoreDone::CtlRead { view } => {
+                    let view = Arc::new(view);
+                    if let Some((_, reqs)) = ctl_read.take() {
+                        ctl_ready.extend(reqs.into_iter().map(|r| (r, view.clone())));
+                    }
+                }
                 StoreDone::HeldRead { view, pruned, gone } => {
                     // The read the held events wait for (held_reads.rs): the
                     // prune first, as each of them did inline, then the
@@ -2689,6 +2656,29 @@ async fn recv_run(
         // the hold therefore denies. Never blocks: releases and denies are
         // ordinary handler calls in this loop's turn, not spawned tasks
         // awaiting anything (the loop must stay live; see serve_exec).
+        // Warm-link control requests whose store read is applied: served
+        // now, each against that read and nothing else.
+        loop_budget.enter("ctl-ready");
+        if ctl_read.as_ref().is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
+            // Its read never came back: ask again.
+            if let Some((_, reqs)) = ctl_read.take() {
+                ctl_waiting.splice(0..0, reqs);
+            }
+        }
+        if ctl_read.is_none() && !ctl_waiting.is_empty() {
+            ctl_read = Some((Instant::now(), std::mem::take(&mut ctl_waiting)));
+            queue_ctl_read(&read_lane, &host);
+        }
+        #[cfg(unix)]
+        while let Some((req, view)) = ctl_ready.pop_front() {
+            conn.store_view = Some(view);
+            if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
+                broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
+            } else {
+                ports.daemon.warm_req(&conn, &mut l2_muxes, &tx, req).await;
+            }
+            conn.store_view = None;
+        }
         // A held read that never came back is queued again (held_reads.rs).
         if held.start_read() {
             queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
@@ -10659,6 +10649,84 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
         report(&text);
     }
     status
+}
+
+/// Queue the store read warm-link control requests wait for.
+fn queue_ctl_read(read_lane: &StoreLane, host: &Arc<dyn HostServices>) {
+    let host = host.clone();
+    read_lane.write(move || StoreDone::CtlRead { view: crate::conn::StoreView::read(host.as_ref()) });
+}
+
+/// `fleet-rendezvous` from a one-shot: broker a private meeting place over
+/// the sibling's verified daemon link, resolved against the store read the
+/// request waited for (`conn.store_view`).
+async fn broker_fleet_rendezvous(
+    conn: &Conn,
+    fleet_verified: &std::collections::HashSet<String>,
+    log: &dyn LogSink,
+    name: String,
+    req: Req,
+) {
+    // Broker a PRIVATE meeting place for a one-shot.
+    //
+    // The reliability problem this solves: a one-shot
+    // `send` joins the fleet channel, where every sibling
+    // is, and has to work out which of them is the target
+    // while they all answer. The daemon does not have that
+    // problem, because it already holds a
+    // certificate-verified link to the peer. So it mints a
+    // single-use secret, hands it over THAT link, and both
+    // ends meet on channel_of(secret) where exactly two
+    // parties exist.
+    //
+    // The secret doubles as the proof, which is why this
+    // reuses the most-tested path in the product rather
+    // than adding one: `send --to` already knows how to
+    // meet a known device on a shared secret. Its
+    // authenticity is inherited from the link it travelled
+    // over, which was verified by certificate.
+    //
+    // It must be the sibling's DAEMON link: only a link
+    // that completed fleet-hello here accepts a
+    // `fleet-rendezvous` at the far end. A one-shot of
+    // that sibling, still lingering on a meeting place it
+    // was brokered earlier, carries the same proven name,
+    // and picking it handed the secret to a process that
+    // never joins, so the send timed out as unreachable.
+    let broker_link = crate::conn::warm_link_for(&conn, &name)
+        .filter(|(pid, _)| fleet_verified.contains(pid))
+        .or_else(|| {
+            conn.links.iter().find_map(|(pid, l)| {
+                (fleet_verified.contains(pid)
+                    && l.verified_name.as_deref() == Some(name.as_str()))
+                .then(|| l.transport.clone().map(|t| (pid.clone(), t)))
+                .flatten()
+                .filter(|(_, t)| t.is_alive())
+            })
+        });
+    match broker_link {
+        Some((pid, t)) => {
+            let secret = fresh_secret();
+            let sent = t
+                .send_control(&json!({
+                    "type": "fleet-rendezvous",
+                    "secret": secret,
+                }))
+                .await
+                .is_ok();
+            if sent {
+                log.debug(&format!(
+                    "fleet-rendezvous: brokered for '{name}' over pid={pid}"
+                ));
+                req.reply(&json!({ "ok": true, "secret": secret })).await;
+            } else {
+                req.reject("could not reach that peer over the warm link").await;
+            }
+        }
+        None => {
+            req.reject(&format!("no verified link to '{name}'")).await;
+        }
+    }
 }
 
 /// Queue the store read the held events wait for (held_reads.rs): a

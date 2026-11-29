@@ -37,6 +37,8 @@ pub(super) enum StoreDone {
         offline: bool,
         plan: crate::lan_glue::DialPlan,
     },
+    /// The store read warm-link control requests wait for.
+    CtlRead { view: crate::conn::StoreView },
     /// The store read the held events wait for (held_reads.rs): the view
     /// they are handled against and the prune of the held pairs.
     HeldRead {
