@@ -2136,6 +2136,19 @@ async fn recv_run(
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
+                StoreDone::FleetGrantsStored { pid, epoch, outcome } => match outcome {
+                    None => {}
+                    Some(Ok((j, ignored, policy))) => {
+                        log.debug(&format!("fleet-grants: epoch {epoch} from {pid}: {j:?}"));
+                        if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
+                            log.debug(&format!(
+                                "fleet-grants: not applied: {} (fleet.owner_grants={policy})",
+                                ignored.join(", "),
+                            ));
+                        }
+                    }
+                    Some(Err(e)) => log.debug(&format!("fleet-grants: rejected: {e}")),
+                },
                 StoreDone::RosterStored { epoch, result } => match result {
                     Ok(true) => {
                         log.debug(&format!("roster: accepted epoch {epoch} from owner"));
@@ -7398,59 +7411,58 @@ async fn recv_run(
                 // `off` refuses the set outright; nothing in the message can
                 // change that setting.
                 Some("fleet-grants") => {
-                    if let Some(cert) = ports.identity.local_device_cert() {
-                        match ports.identity.verify_and_store_fleet_grants(
-                            &v,
-                            &cert.user_pub,
-                            &cert.device_pub,
-                            identity::now_secs(),
-                        ) {
-                            Ok(j) => {
-                                log.debug(&format!(
-                                    "fleet-grants: epoch {} from {pid}: {j:?}",
-                                    v["epoch"].as_u64().unwrap_or(0)
-                                ));
-                                // The set is kept whole (its signature covers it);
-                                // entries the local fleet.owner_grants does not
-                                // allow are ignored at every use. Say which.
-                                let policy = conn.host.fleet_owner_grant_policy();
-                                let mut ignored: Vec<String> = v["grants"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|g| g["cap"].as_str())
-                                    .filter(|c| !policy.applies(c))
-                                    .map(str::to_string)
-                                    .collect();
-                                ignored.sort();
-                                ignored.dedup();
-                                if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
-                                    log.debug(&format!(
-                                        "fleet-grants: not applied: {} (fleet.owner_grants={})",
-                                        ignored.join(", "),
-                                        policy.as_str()
-                                    ));
-                                }
-                            }
-                            Err(e) => log.debug(&format!("fleet-grants: rejected: {e}")),
-                        }
-                    }
+                    // Judged against this device's certificate and, on
+                    // accept, stored (a durable write): both off the loop, in
+                    // order with the roster writes (StoreLane). The loop only
+                    // reports the outcome (StoreDone::FleetGrantsStored).
+                    let (identity, host, v, now, pid) =
+                        (ports.identity.clone(), host.clone(), v.clone(), identity::now_secs(), pid.clone());
+                    store_lane.write(move || {
+                        let epoch = v["epoch"].as_u64().unwrap_or(0);
+                        let outcome = identity.local_device_cert().map(|cert| {
+                            identity
+                                .verify_and_store_fleet_grants(&v, &cert.user_pub, &cert.device_pub, now)
+                                .map(|j| {
+                                    // The set is kept whole (its signature
+                                    // covers it); entries the local
+                                    // fleet.owner_grants does not allow are
+                                    // ignored at every use. Say which.
+                                    let policy = host.fleet_owner_grant_policy();
+                                    let mut ignored: Vec<String> = v["grants"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|g| g["cap"].as_str())
+                                        .filter(|c| !policy.applies(c))
+                                        .map(str::to_string)
+                                        .collect();
+                                    ignored.sort();
+                                    ignored.dedup();
+                                    (j, ignored, policy.as_str())
+                                })
+                                .map_err(|e| e.to_string())
+                        });
+                        StoreDone::FleetGrantsStored { pid, epoch, outcome }
+                    });
                 }
                 Some("roster") => {
                     // A newer roster is stored (a tmp write, an fsync and a
                     // rename) before it counts: off the loop, in order
                     // (StoreLane). What it means for the loop is applied when
-                    // the write is done.
-                    if let Some(cert) = ports.identity.local_device_cert() {
-                        let (identity, v, now) =
-                            (ports.identity.clone(), v.clone(), identity::now_secs());
-                        store_lane.write(move || StoreDone::RosterStored {
-                            epoch: v["epoch"].as_u64().unwrap_or(0),
-                            result: identity
+                    // the write is done. The certificate it is checked
+                    // against is read there too.
+                    let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
+                    store_lane.write(move || StoreDone::RosterStored {
+                        epoch: v["epoch"].as_u64().unwrap_or(0),
+                        // No certificate here: nothing to check it against,
+                        // and nothing is stored (as before).
+                        result: match identity.local_device_cert() {
+                            Some(cert) => identity
                                 .verify_and_store_roster(&v, &cert.user_pub, now)
                                 .map_err(|e| e.to_string()),
-                        });
-                    }
+                            None => Ok(false),
+                        },
+                    });
                 }
                 _ if !conn.links.contains_key(&pid) => {}
                 // A peer whose pair-proof FAILED here (forgotten, or never
