@@ -1,0 +1,16 @@
+# Tests that change the mode of the shared Windows console.
+#
+# nextest runs every test in its own process, but all of those processes are
+# attached to the same console. ConsoleModeGuard clears LINE_INPUT|ECHO_INPUT
+# (0x6) on CONIN$ while a console reader runs, so one test reading the mode
+# while another holds the guard sees the other process's raw mode: CI saw
+# "left: 503, right: 497" in console_mode_is_restored_when_a_console_is_available
+# while console_surrogate_pair_is_one_line ran beside it. The in-process
+# CONSOLE_TEST_LOCK only serializes them under `cargo test`; this group does
+# the same across nextest's processes.
+[test-groups]
+windows-console = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(tunlion) & test(/^platform::stdin::windows_tests::console_(mode_is_restored_when_a_console_is_available|surrogate_pair_is_one_line)$/)'
+test-group = 'windows-console'

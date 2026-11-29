@@ -693,6 +693,9 @@ mod windows_tests {
     use windows_sys::Win32::Storage::FileSystem::WriteFile;
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
+    // Serializes the CONIN$ tests under `cargo test`. Under nextest each test
+    // is its own process on the same console, so .config/nextest.toml puts
+    // them in the `windows-console` test group: keep the two lists in sync.
     static CONSOLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn console_marker(state: &str, test: &str) {
