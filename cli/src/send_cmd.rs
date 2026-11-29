@@ -989,6 +989,10 @@ pub(crate) async fn send_cmd(
         .map(Duration::from_secs)
         .unwrap_or(SEND_ANSWER_WAIT);
     let mut answer_clock: Option<Instant> = None;
+    // Offers (first ones and resumes) the receiver has not answered yet, by id.
+    // While one is owed, a link that came back after an outage is not the
+    // receiver back (send_liveness::DownClock::observe).
+    let mut owed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The last moment the link to the receiver was seen down. An offer that
     // went unanswered while it was down was most likely never delivered, so
     // the no-answer bound says so instead of blaming the receiver's disk
@@ -1008,6 +1012,8 @@ pub(crate) async fn send_cmd(
     // The clock behind it: one episode across the warm link, the wait for the
     // daemon's repaired link and the send's own dials (send_liveness::DownClock).
     let mut down_clock = crate::send_liveness::DownClock::default();
+    // The receiver's silence on a link that does not track it (direct QUIC).
+    let mut link_heard = crate::send_liveness::LinkHeard::default();
     let mut remedy_said = false;
     let peer_label = known_target
         .as_ref()
@@ -1162,12 +1168,22 @@ pub(crate) async fn send_cmd(
                         || t.is_dead()
                         || heard == Some(u64::MAX)
                         || heard.is_some_and(|ms| ms > conn.rejoin.rejoin_window.as_millis() as u64),
-                    t.keepalive_silence_ms().map(Duration::from_millis),
+                    match (t.keepalive_silence_ms(), heard) {
+                        (Some(ms), _) => Some(Duration::from_millis(ms)),
+                        // Tracks nothing itself: what this loop heard on it.
+                        (None, None) => Some(link_heard.silence(
+                            crate::send_liveness::link_identity(&t),
+                            Instant::now(),
+                        )),
+                        (None, Some(_)) => None,
+                    },
                 )
             }
             None => (established, None),
         };
-        let link_down = down_clock.observe(Instant::now(), transport_down, silent, down_window);
+        let answer_owed = answer_owed(&outgoing.lock().await, &mut owed);
+        let link_down =
+            down_clock.observe_owed(Instant::now(), transport_down, silent, answer_owed, down_window);
         if link_down {
             link_seen_down = Some(Instant::now());
             let unfinished = outgoing.lock().await.iter().any(|o| !o.done && !o.declined);
@@ -1623,6 +1639,14 @@ pub(crate) async fn send_cmd(
         let Some(ev) = ev else { continue };
 
         let ev = match conn.stage_event(ev) { Some((ev, _)) => ev, None => continue };
+        // A frame from the receiver on the active link: it is talking.
+        if let Ev::Control(pid, _) | Ev::Chunk(pid, ..) = &ev {
+            if conn.active.as_deref() == Some(pid.as_str()) {
+                if let Some(t) = conn.transport_of(pid) {
+                    link_heard.heard(crate::send_liveness::link_identity(&t), Instant::now());
+                }
+            }
+        }
         // The ceremony authenticates one signaling peer, not its room or the
         // UID a later room member advertises. A replacement needs a fresh code.
         if use_code {
@@ -2495,6 +2519,7 @@ pub(crate) async fn send_cmd(
                             offer_failed = Some(e);
                             break;
                         }
+                        owed.insert(o.id.clone());
                         if answer_clock.is_none() {
                             answer_clock = Some(Instant::now());
                         }
@@ -2877,6 +2902,7 @@ pub(crate) async fn send_cmd(
                     }
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
+                    owed.remove(v["id"].as_str().unwrap_or_default());
                     // `--remember <name>`: hand the code's peer a FRESH long-lived
                     // pair secret over this mutually authenticated link, and keep
                     // our half under <name>. This is a separate, explicit trust
@@ -3002,6 +3028,7 @@ pub(crate) async fn send_cmd(
                     }
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
+                    owed.remove(id);
                     if let AnswerEffect::Applied { index, was_settled } = effect {
                         let o = &out[index];
                         // A refusal carries the receiver's reason: say it, in its
@@ -3055,6 +3082,7 @@ pub(crate) async fn send_cmd(
                     }
                     receiver_asking = true;
                     answer_clock = Some(Instant::now());
+                    owed.remove(v["id"].as_str().unwrap_or_default());
                 }
                 // P4 (delivery-ack): the receiver computed the whole-file sha256
                 // of every byte it received and it MATCHED our offered digest,
@@ -3075,6 +3103,7 @@ pub(crate) async fn send_cmd(
                         continue;
                     }
                     answer_clock = Some(Instant::now());
+                    owed.remove(id);
                     // Additive: a receiver that reports the name it stored the
                     // file under says so here; an older one omits it.
                     if let Some(stored) = v["stored"].as_str() {
@@ -3251,7 +3280,9 @@ pub(crate) async fn send_cmd(
                                     o.full.as_deref(),
                                     true,
                                 );
-                                let _ = t.send_control(&offer).await;
+                                if t.send_control(&offer).await.is_ok() {
+                                    owed.insert(o.id.clone());
+                                }
                             }
                         }
                     }
@@ -3661,6 +3692,67 @@ impl Drop for SendSpan {
         if let Some(a) = self.0.as_mut().filter(|a| !a.finished()) {
             a.fail("send ended before a channel to the device opened");
         }
+    }
+}
+
+/// Whether the receiver owes this send an answer: an offer (first or resume)
+/// it has not answered (`offered`, pruned here of files that finished), or the
+/// delivery-ack for a file whose bytes have all left. While one is owed, a
+/// link that came back after an outage is not the receiver back
+/// (send_liveness::DownClock::observe_owed). Pure.
+fn answer_owed(out: &[Outgoing], offered: &mut std::collections::HashSet<String>) -> bool {
+    let open = |o: &Outgoing| !o.done && !o.declined;
+    offered.retain(|id| out.iter().any(|o| o.id == *id && open(o)));
+    !offered.is_empty() || out.iter().any(|o| o.sent && open(o))
+}
+
+#[cfg(test)]
+mod answer_owed_tests {
+    use super::{answer_owed, Outgoing};
+    use std::collections::HashSet;
+
+    fn file(id: &str) -> Outgoing {
+        Outgoing {
+            id: id.into(),
+            sid: 1,
+            name: format!("{id}.bin"),
+            size: 4,
+            head: None,
+            full: Some("digest".into()),
+            path: std::path::PathBuf::from(id),
+            temp: false,
+            accepted_once: true,
+            sent: false,
+            acked: false,
+            declined: false,
+            done: false,
+            stream_started: None,
+            stream_bytes: 0,
+        }
+    }
+
+    /// The 2026-11-28 replays: a re-offer the receiver never answered, then
+    /// (once that was counted) the delivery-ack for a resumed file whose bytes
+    /// all left. Each is owed; an answered, streaming file is not; a finished
+    /// or refused one drops out.
+    #[test]
+    fn an_unanswered_offer_and_an_unacked_sent_file_are_owed() {
+        let mut offered = HashSet::new();
+        let mut out = vec![file("a")];
+        assert!(!answer_owed(&out, &mut offered), "nothing offered yet");
+        offered.insert("a".to_string());
+        assert!(answer_owed(&out, &mut offered), "the re-offer is unanswered");
+        offered.remove("a");
+        assert!(!answer_owed(&out, &mut offered), "accepted and streaming");
+        out[0].sent = true;
+        assert!(answer_owed(&out, &mut offered), "all bytes left, the delivery-ack is owed");
+        out[0].done = true;
+        assert!(!answer_owed(&out, &mut offered), "delivered");
+        let mut out = vec![file("b")];
+        offered.insert("b".to_string());
+        out[0].declined = true;
+        assert!(!answer_owed(&out, &mut offered), "refused");
+        assert!(offered.is_empty(), "a finished file is pruned");
     }
 }
 

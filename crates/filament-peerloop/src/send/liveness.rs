@@ -142,6 +142,28 @@ impl DownClock {
         silent: Option<std::time::Duration>,
         window: std::time::Duration,
     ) -> bool {
+        self.observe_owed(now, down, silent, false, window)
+    }
+
+    /// [`DownClock::observe`], told whether the receiver owes this send an
+    /// answer (`owed`: an offer, first or resume, it has not answered, or the
+    /// delivery-ack for bytes that all left). While
+    /// an episode is open and an answer is owed, a link that reads up, even one
+    /// whose receiver talks on it, is not the receiver back: the clock keeps
+    /// running until it answers. A daemon whose `state` frames trickle through
+    /// a lossy path is alive, but a send whose re-offer it never answers is
+    /// not being received (2026-11-28, send-warm-link-lost-during-outage: the
+    /// warm send rode the daemon's repaired local-network link, bravo's state
+    /// frames kept it reading heard, the re-offer went unanswered and the send
+    /// ran past 90 s).
+    pub fn observe_owed(
+        &mut self,
+        now: std::time::Instant,
+        down: bool,
+        silent: Option<std::time::Duration>,
+        owed: bool,
+        window: std::time::Duration,
+    ) -> bool {
         let silent_out = silent.filter(|s| *s >= window);
         if down || silent_out.is_some() {
             self.up_since = None;
@@ -164,7 +186,30 @@ impl DownClock {
         if !heard_since_up {
             return self.down_since.is_some();
         }
-        if up_for >= LINK_UP_CONFIRM && silent.is_none_or(|s| s < LINK_UP_HEARD) {
+        if self.down_since.is_none() {
+            return false;
+        }
+        if owed {
+            return true;
+        }
+        // An episode is open and the link reads up. A receiver that answered
+        // the link's opening exchange and then went quiet is not back: under
+        // 50 % loss a direct link carried the hello burst in its first second
+        // and nothing after it (the 2026-11-28 send-warm-link-lost-during-outage
+        // debug replay: one frame in 35 s). Counting that one burst as heard
+        // restarted the clock 10 s later, and the silence then needed a whole
+        // window to count, so the send ran past 90 s. The receiver must still
+        // be talking: silent for LINK_UP_HEARD (two missed `state` frames) is
+        // down again, on the episode's own clock, and only a word heard after
+        // the link has been up for LINK_UP_CONFIRM ends the episode.
+        if silent.is_some_and(|s| s >= LINK_UP_HEARD) {
+            return true;
+        }
+        let heard_after_confirm = match silent {
+            Some(s) => s + LINK_UP_CONFIRM <= up_for,
+            None => up_for >= LINK_UP_CONFIRM,
+        };
+        if heard_after_confirm {
             self.down_since = None;
         }
         false
@@ -187,6 +232,53 @@ impl DownClock {
         self.down_since
             .is_some_and(|s| now.saturating_duration_since(s) > window)
     }
+}
+
+/// When the receiver last said anything on the send's active link, as the send
+/// loop saw its frames arrive, for a transport that does not track it itself
+/// (direct QUIC and local-network links: `heard_ms` and `keepalive_silence_ms`
+/// are None there). Without it the down clock took such a link's silence as
+/// heard, so a direct link whose receiver never answered the offer restarted
+/// the clock 10 s after it came up and the send outlived its 90 s bound
+/// (send-warm-link-lost-during-outage). Every receiver sends a `state` frame
+/// on each open link every 10 s, so silence here is meaningful.
+///
+/// `link` identifies one transport (not the peer id, which a re-dial keeps):
+/// a new one starts with nothing heard, timed from when it was first seen, as
+/// a data channel's own stamp is.
+#[derive(Debug, Default, Clone)]
+pub struct LinkHeard {
+    link: Option<usize>,
+    seen: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl LinkHeard {
+    fn on(&mut self, link: usize, now: std::time::Instant) {
+        if self.link != Some(link) {
+            self.link = Some(link);
+            self.seen = Some(now);
+            self.last = None;
+        }
+    }
+
+    /// A frame from the receiver arrived on `link`.
+    pub fn heard(&mut self, link: usize, now: std::time::Instant) {
+        self.on(link, now);
+        self.last = Some(now);
+    }
+
+    /// How long the receiver has said nothing on `link`.
+    pub fn silence(&mut self, link: usize, now: std::time::Instant) -> std::time::Duration {
+        self.on(link, now);
+        let from = self.last.or(self.seen).unwrap_or(now);
+        now.saturating_duration_since(from)
+    }
+}
+
+/// The identity [`LinkHeard`] keys on: the transport object itself.
+pub fn link_identity<T: ?Sized>(t: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(t) as *const () as usize
 }
 
 /// The progress line for a send that is waiting on its peer, or None when
@@ -326,8 +418,10 @@ mod tests {
         c.observe(at(10), true, None, w);
         assert!(c.observe(at(50), false, Some(Duration::ZERO), w), "nothing heard since up yet");
         assert!(!c.observe(at(55), false, Some(Duration::from_secs(4)), w), "heard 1 s after up");
-        assert!(!c.observe(at(60), false, Some(Duration::from_secs(1)), w));
-        assert_eq!(c.down_since(), None, "up 10 s and heard: the clock restarts");
+        assert!(!c.observe(at(59), false, Some(Duration::from_secs(8)), w));
+        assert_eq!(c.down_since(), Some(at(10)), "only the opening exchange heard so far");
+        assert!(!c.observe(at(60), false, Some(Duration::ZERO), w), "its next state frame");
+        assert_eq!(c.down_since(), None, "up 10 s and still heard: the clock restarts");
     }
 
     /// The residual send-warm-link-lost-during-outage hang: a data channel
@@ -351,14 +445,110 @@ mod tests {
         }
         assert_eq!(c.down_since(), Some(at(20)));
         assert!(c.expired(at(66), w), "down since 20 s, window 45 s");
-        // The same link whose receiver speaks 3 s after up is back.
+        // The same link whose receiver speaks 3 s after up and keeps talking
+        // (its next state frame 10 s later) is back.
         let mut c = DownClock::default();
         c.observe(at(20), true, None, w);
         assert!(c.observe(at(45), false, Some(at(45) - opened), w));
-        for s in 48..=55 {
+        for s in 48..=57 {
             assert!(!c.observe(at(s), false, Some(at(s) - at(48)), w), "{s}s: heard at 48 s");
         }
-        assert_eq!(c.down_since(), None, "up 10 s and heard after up: the clock restarts");
+        assert_eq!(c.down_since(), Some(at(20)), "one word after up is not yet the receiver back");
+        assert!(!c.observe(at(58), false, Some(Duration::ZERO), w));
+        assert_eq!(c.down_since(), None, "up 10 s and heard after that: the clock restarts");
+    }
+
+    /// The 2026-11-28 debug replay of send-warm-link-lost-during-outage on
+    /// a0631b0a7 (finding 83e2d5588e, repetition 4/12): the warm link died, the
+    /// send's own direct link to bravo came up 62 s in, bravo's opening
+    /// exchange arrived and then nothing (bravo read one frame on that link in
+    /// 35 s). The clock restarted 10 s after the link came up and the silence
+    /// then needed a whole window, so the send was still running at 90 s.
+    /// Now the opening exchange does not end the episode, and 20 s of silence
+    /// is down again on the episode's clock: the send ends.
+    #[test]
+    fn a_receiver_heard_only_as_the_link_opened_does_not_restart_the_clock() {
+        use std::time::{Duration, Instant};
+        let w = LINK_DOWN_WINDOW;
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let mut c = DownClock::default();
+        assert!(c.observe(ms(29_000), true, None, w), "the warm link is gone");
+        // Up at 62 s, the opening exchange at 62.6 s, then silence.
+        assert!(c.observe(ms(62_000), false, Some(Duration::ZERO), w));
+        let mut now = 62_600;
+        while now < 82_600 {
+            let silent = Duration::from_millis(now - 62_600);
+            assert!(!c.observe(ms(now), false, Some(silent), w), "{now} ms: heard recently");
+            assert_eq!(c.down_since(), Some(ms(29_000)), "{now} ms: the episode stays open");
+            now += 500;
+        }
+        assert!(c.observe(ms(82_600), false, Some(LINK_UP_HEARD), w), "silent 20 s: down");
+        assert_eq!(c.down_since(), Some(ms(29_000)), "on the episode's own clock");
+        assert!(c.expired(ms(82_600), w), "down since 29 s, window 45 s: the send ends");
+    }
+
+    /// The 2026-11-28 replay of send-warm-link-lost-during-outage on the first
+    /// version of this fix (987027d8c, ci-worker-dovm-4, 3 of 24 still O2):
+    /// the warm send rode the daemon's repaired local-network link, bravo's
+    /// state frames kept arriving now and then, and the re-offer was never
+    /// answered. A receiver that talks but does not answer the offer it owes
+    /// is not back: the episode keeps its clock and the send ends. The answer
+    /// ends that, and the link is then judged as any other.
+    #[test]
+    fn a_link_back_whose_receiver_owes_an_answer_is_still_down() {
+        use std::time::{Duration, Instant};
+        let w = LINK_DOWN_WINDOW;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = DownClock::default();
+        assert!(c.observe_owed(at(10), true, None, true, w), "the warm link is gone");
+        // Up at 37 s; the receiver is heard every few seconds, the re-offer
+        // made on it is never answered.
+        for s in 37..=56 {
+            let silent = Some(Duration::from_secs(s % 4));
+            assert!(c.observe_owed(at(s), false, silent, true, w), "{s}s: the offer is owed");
+        }
+        assert_eq!(c.down_since(), Some(at(10)));
+        assert!(c.expired(at(56), w), "down since 10 s, window 45 s: the send ends");
+        // The same link whose receiver answers at 40 s is back once it has
+        // been up 10 s and is still heard.
+        let mut c = DownClock::default();
+        c.observe_owed(at(10), true, None, true, w);
+        assert!(c.observe_owed(at(37), false, Some(Duration::ZERO), true, w));
+        assert!(c.observe_owed(at(39), false, Some(Duration::from_secs(1)), true, w));
+        assert!(!c.observe_owed(at(40), false, Some(Duration::ZERO), false, w), "answered");
+        assert_eq!(c.down_since(), Some(at(10)));
+        assert!(!c.observe_owed(at(47), false, Some(Duration::ZERO), false, w));
+        assert_eq!(c.down_since(), None, "answered, up 10 s and heard: the clock restarts");
+        // Outside an episode an owed answer changes nothing (the no-answer
+        // bound covers a first offer).
+        let mut c = DownClock::default();
+        assert!(!c.observe_owed(at(5), false, Some(Duration::from_secs(1)), true, w));
+        assert_eq!(c.down_since(), None);
+    }
+
+    /// Silence on a transport that does not track it, from the frames the
+    /// send loop sees: a new transport starts with nothing heard, a frame
+    /// resets it, and a re-dial (a new transport for the same peer) starts over.
+    #[test]
+    fn link_heard_times_silence_per_transport() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LinkHeard::default();
+        assert_eq!(h.silence(1, at(10)), Duration::ZERO, "first seen now");
+        assert_eq!(h.silence(1, at(14)), Duration::from_secs(4), "nothing heard since it was seen");
+        h.heard(1, at(15));
+        assert_eq!(h.silence(1, at(18)), Duration::from_secs(3));
+        assert_eq!(h.silence(2, at(20)), Duration::ZERO, "a new transport");
+        assert_eq!(h.silence(2, at(25)), Duration::from_secs(5), "the old one's words do not count");
+        h.heard(3, at(26));
+        assert_eq!(h.silence(3, at(27)), Duration::from_secs(1));
+        let a = std::sync::Arc::new(5u8);
+        let b = std::sync::Arc::new(5u8);
+        assert_eq!(link_identity(&a), link_identity(&a.clone()));
+        assert_ne!(link_identity(&a), link_identity(&b));
     }
 
     /// A link that reads up while its receiver has said nothing for the whole
