@@ -210,7 +210,7 @@ ok "install-sh and unmanaged copies take the self-update path"
 # ---------------------------------------------------------- upgrade N -> N+1
 step "upgrade stable $S1 -> $S2, with a daemon running"
 for x in dx rx; do
-  $x "mkdir -p /tmp/fake && printf '#!/bin/sh\nexec sleep 600\n' > /tmp/fake/tunlion && chmod +x /tmp/fake/tunlion"
+  $x "mkdir -p /tmp/fake && printf '#!/bin/sh\nsleep 600\n' > /tmp/fake/tunlion && chmod +x /tmp/fake/tunlion"
   $x "(/tmp/fake/tunlion up >/dev/null 2>&1 &) ; sleep 0.5"
 done
 publish stable "$S2"
@@ -248,7 +248,7 @@ ok "edge: stable -> $E1 -> $E2 on apt and dnf, receipts say channel edge"
 # ---------------------------------------------------- signature negatives
 step "a repository signed by another key is refused"
 dx "install -m 0644 /tmp/wrong.asc /etc/apt/keyrings/tunlion.asc && rm -rf /var/lib/apt/lists/*"
-out="$(dx "apt-get update -q 2>&1; echo rc=\$?")"
+out="$(dx "apt-get update -q 2>&1 && echo rc=0 || echo rc=\$?")"
 echo "$out"
 grep -q "rc=0$" <<<"$out" && fail "apt-get update succeeded with the wrong key"
 grep -qi "NO_PUBKEY\|is not signed" <<<"$out" || fail "apt failed, but not on the signature"
