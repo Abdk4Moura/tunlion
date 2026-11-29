@@ -290,3 +290,52 @@ pub struct RequestsReport {
     pub ok: bool,
     pub verb: String,
 }
+
+// ---------------------------------------------------------------------------
+// The running daemon's version: `up.version`, and `status --json`'s `daemon`
+
+/// What identifies an executable file on disk. A rebuilt or reinstalled
+/// binary at the same path differs in at least one of these. `created` is
+/// null where the filesystem keeps no creation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExeId {
+    /// Creation time, Unix seconds.
+    pub created: Option<u64>,
+    pub len: u64,
+    /// Modification time, Unix seconds.
+    pub mtime: u64,
+}
+
+/// `up.version`, written beside `up.pid` when `tunlion up` starts and removed
+/// when it stops cleanly: which build the daemon is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRecord {
+    pub api_version: u32,
+    /// The executable it started from, canonical.
+    pub exe: String,
+    /// That file's identity when it started; null if it could not be read.
+    pub exe_id: Option<ExeId>,
+    pub pid: u32,
+    /// The git commit it was built from (short), or `dev`.
+    pub sha: String,
+    pub version: String,
+}
+
+/// `status --json`'s `daemon`: present only when the daemon that wrote
+/// `up.version` is the one running now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub api_version: u32,
+    /// The version installed at the daemon's executable path, when known.
+    pub installed_version: Option<String>,
+    pub pid: u32,
+    pub sha: String,
+    /// The file the daemon started from was replaced or deleted since: it
+    /// runs an older binary than the one installed.
+    pub stale_binary: bool,
+    /// What restarts it: `systemd`, `launchd`, `windows-logon`, or null when
+    /// it was not installed with `tunlion up --install`.
+    pub supervised: Option<String>,
+    /// The version it runs.
+    pub version: String,
+}

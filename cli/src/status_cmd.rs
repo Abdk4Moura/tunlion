@@ -169,6 +169,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // daemon answers: a frozen daemon's proxy record still names a live pid
     // and was reported `"proxy": {"running": true}`.
     let proxy = proxy_if_serving(responding, crate::proxy_state::current());
+    let daemon_version = crate::daemon_version::current();
     if json {
         let pid = pid_alive;
         // `bound` is what the daemon actually serves, read from its own record
@@ -212,6 +213,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // not running or too old to say).
                 "read_lane": read_lane,
                 "degraded": degraded,
+                // The running daemon's build (up.version): pid, version,
+                // api_version, sha, supervised, and stale_binary when the
+                // file it started from was replaced. Null when no daemon runs
+                // or its record does not name the live pid.
+                "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
                 // A running daemon's inbox that is missing or not a directory
                 // (null when fine, or when no daemon runs).
@@ -281,6 +287,13 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             "  {} not running, start with: tunlion up",
             ui::paint(ui::Tone::Dim, "·")
         )),
+    }
+    if let Some((info, sup)) = daemon_version.filter(|(i, _)| i.stale_binary) {
+        ui::say(&format!(
+            "  {} {}",
+            ui::paint(ui::Tone::Warn, "!"),
+            crate::daemon_version::stale_advice(&info, sup)
+        ));
     }
     let n = devices_load().len();
     ui::say(&format!(

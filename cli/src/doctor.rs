@@ -510,6 +510,9 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history, &sshca);
         v["daemon"] = daemon.to_json();
+        // The running daemon's build, and whether it was left on a binary
+        // that has since been replaced (status --json's `daemon`).
+        v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         // `ok` agrees with the exit code (see `preflight_result`).
@@ -575,6 +578,15 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ui::paint(tone, word),
         ui::paint(Tone::Dim, &detail),
     ));
+    // A daemon left running a binary that was replaced since it started.
+    if let Some((info, sup)) = crate::daemon_version::current().filter(|(i, _)| i.stale_binary) {
+        ui::say(&format!(
+            "  {:<13} {}  {}",
+            "binary",
+            ui::paint(Tone::Warn, "STALE"),
+            ui::paint(Tone::Dim, &crate::daemon_version::stale_advice(&info, sup)),
+        ));
+    }
     // The running daemon's inbox: deleted under it, every file sent was
     // refused with a bare "No such file or directory".
     if crate::daemon_alive().is_some() {
