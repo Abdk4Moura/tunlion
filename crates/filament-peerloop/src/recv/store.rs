@@ -862,6 +862,10 @@ impl DeviceStore {
     /// The raw records, tolerating a missing or malformed store (the read-side
     /// contract every existing caller had).
     pub fn devices_records(&self) -> Vec<Value> {
+        let delay = crate::test_hooks::store_read_delay_ms();
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         std::fs::read_to_string(self.devices_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())

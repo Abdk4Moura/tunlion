@@ -1404,6 +1404,12 @@ async fn recv_run(
     // sites below); each keeps at most one job in flight.
     let mut sweep_job: Option<tokio::task::JoinHandle<(usize, Option<String>)>> = None;
     let mut lan_state_job: Option<tokio::task::JoinHandle<()>> = None;
+    // Local discovery rounds being planned on the StoreLane: the periodic one
+    // (at most one in flight) and one per device a beacon was heard from, by
+    // when each was queued. A plan that never came back (its job panicked)
+    // stops blocking the next one after LAN_PLAN_STALE.
+    let mut lan_round_planning: Option<Instant> = None;
+    let mut lan_beacon_planning: HashMap<String, Instant> = HashMap::new();
     // Whether the delisted-sibling store problem was already said (once per
     // episode, not every sweep).
     let mut delisted_problem_said = false;
@@ -2288,6 +2294,33 @@ async fn recv_run(
                     // now (a stored file is re-acked, anything else resumes).
                     for (p, ov) in reoffers {
                         let _ = tx.send(ov.into_event(&p));
+                    }
+                }
+                StoreDone::LanDialPlanned { beacon, offline, plan } => {
+                    match &beacon {
+                        Some(name) => {
+                            lan_beacon_planning.remove(name);
+                        }
+                        None => lan_round_planning = None,
+                    }
+                    // Dial only what the loop still holds as paired (a forget
+                    // processed since the plan was read is not dialed) and
+                    // has no link to now, judged against the plan's store
+                    // read (no store read here). The dials run as their own
+                    // tasks.
+                    let mut missing = 0;
+                    for t in plan.targets {
+                        let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
+                            && !revoked_secrets.contains(&t.secret);
+                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
+                            missing += 1;
+                            conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
+                        }
+                    }
+                    if beacon.is_none() && offline && missing > 0 {
+                        if let Some(l) = conn.lan.as_ref() {
+                            l.query_soon();
+                        }
                     }
                 }
                 StoreDone::Departed { pid, name } => {
@@ -3229,20 +3262,22 @@ async fn recv_run(
             }
             let offline = signaling_down_since.is_some();
             let since = lan_started.elapsed();
-            if filament_transport::lan::may_dial(offline, since) && (offline || since < Duration::from_secs(40)) {
-                let devices = host.devices_load();
-                let own = lan_ownership(&ports, l3.as_ref(), &devices).await;
-                let mut missing = 0;
-                for (n, sec) in &devices {
-                    if !conn.has_link_to(n) {
-                        missing += 1;
-                        conn.lan_dial(n, sec, false, &[], &own);
-                    }
-                }
-                if offline && missing > 0 {
-                    if let Some(l) = conn.lan.as_ref() {
-                        l.query_soon();
-                    }
+            if filament_transport::lan::may_dial(offline, since)
+                && (offline || since < Duration::from_secs(40))
+                && lan_round_planning.is_none_or(|t| t.elapsed() >= LAN_PLAN_STALE)
+            {
+                // The paired devices, their recorded overlay addresses and
+                // their remembered LAN addresses are reads of store files: a
+                // pass that read them inline held the loop for as long as a
+                // loaded disk took (O11, lan-dial/BuildWake 1030 ms). Planned
+                // on the StoreLane; the loop dials on the pass that applies
+                // the plan (StoreDone::LanDialPlanned).
+                if let Some(svc) = conn.lan.as_ref() {
+                    lan_round_planning = Some(Instant::now());
+                    let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None);
+                    store_lane.run(async move {
+                        StoreDone::LanDialPlanned { beacon: None, offline, plan: plan.await }
+                    });
                 }
             }
         }
@@ -5152,11 +5187,35 @@ async fn recv_run(
             // pre-trusted Link, then funnel into the normal ChannelReady handler.
             Ev::Lan(e) => match e {
                 filament_transport::lan::LanEvent::Found { name, addr } => {
-                    if filament_transport::lan::may_dial(signaling_down_since.is_some(), lan_started.elapsed()) && !conn.has_link_to(&name) {
-                        let devices = host.devices_load();
-                        if let Some((n, sec)) = devices.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).cloned() {
-                            let own = lan_ownership(&ports, l3.as_ref(), &devices).await;
-                            conn.lan_dial(&n, &sec, false, &[addr], &own);
+                    // Planned off the loop like the periodic round (the
+                    // device store and the LAN peer file are disk reads, and
+                    // so is `has_link_to`, which the plan's apply asks
+                    // against its own read); one plan per device in flight.
+                    let key = name.to_ascii_lowercase();
+                    let planning = lan_beacon_planning
+                        .get(&key)
+                        .is_some_and(|t| t.elapsed() < LAN_PLAN_STALE);
+                    // A cheap first look against the loop's own device list
+                    // (no store read), so a beacon from a device already
+                    // linked queues nothing.
+                    let linked = conn.has_link_to_in(&name, &devices, &HashSet::new());
+                    if filament_transport::lan::may_dial(signaling_down_since.is_some(), lan_started.elapsed())
+                        && !linked
+                        && !planning
+                    {
+                        if let Some(svc) = conn.lan.as_ref() {
+                            lan_beacon_planning.insert(key.clone(), Instant::now());
+                            let offline = signaling_down_since.is_some();
+                            let plan = lan_dial_plan(
+                                host.clone(),
+                                ports.store.clone(),
+                                l3.clone(),
+                                svc.store.clone(),
+                                Some((name, addr)),
+                            );
+                            store_lane.run(async move {
+                                StoreDone::LanDialPlanned { beacon: Some(key), offline, plan: plan.await }
+                            });
                         }
                     }
                 }
@@ -10451,25 +10510,66 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
     status
 }
 
-/// Route ownership for the local-discovery guard: every paired device's
-/// recorded overlay addresses plus the overlay's live table.
-async fn lan_ownership(
-    ports: &RecvPorts,
-    l3: Option<&std::sync::Arc<dyn MeshTunnel>>,
-    devices: &[(String, String)],
-) -> crate::lan_glue::Ownership {
-    let stored: Vec<(String, Option<String>, Option<String>)> = devices
-        .iter()
-        .map(|(n, _)| {
-            let (v6, v4) = ports.store.devices_overlay(n);
-            (n.clone(), v6, v4)
+/// A local discovery plan that has not come back after this long (its lane
+/// job panicked) no longer holds up the next one.
+const LAN_PLAN_STALE: Duration = Duration::from_secs(60);
+
+/// Plan a local discovery round OFF the loop, for the StoreLane: the paired
+/// devices (`host.devices_load`, a read of devices.json), the circular-route
+/// guard (each device's recorded overlay addresses, devices.json again, and
+/// the overlay's live peers) and each device's remembered addresses (the LAN
+/// peer file), with the store snapshot the loop judges existing links
+/// against. `beacon` narrows the round to the device a beacon was heard from
+/// and dials its beacon address first. The loop only dials the result
+/// (`StoreDone::LanDialPlanned`); a pass that did these reads inline held the
+/// loop for as long as a loaded disk took.
+fn lan_dial_plan(
+    host: Arc<dyn HostServices>,
+    store: Arc<dyn crate::recv::ports::RecvStore>,
+    l3: Option<Arc<dyn MeshTunnel>>,
+    lan_store: filament_transport::lan::LanStore,
+    beacon: Option<(String, std::net::SocketAddr)>,
+) -> impl std::future::Future<Output = crate::lan_glue::DialPlan> + Send + 'static {
+    async move {
+        let live: Vec<(String, std::net::IpAddr)> = match l3 {
+            Some(m) => m.peers_with_transport().await.into_iter().map(|(n, ip, _)| (n, ip)).collect(),
+            None => Vec::new(),
+        };
+        crate::sim_rt::run_blocking(move || {
+            let devices = host.devices_load();
+            let stored: Vec<(String, Option<String>, Option<String>)> = devices
+                .iter()
+                .map(|(n, _)| {
+                    let (v6, v4) = store.devices_overlay(n);
+                    (n.clone(), v6, v4)
+                })
+                .collect();
+            let own = crate::lan_glue::Ownership::build(stored, live);
+            let (only, extra) = match &beacon {
+                Some((name, addr)) => (Some(name.as_str()), vec![*addr]),
+                None => (None, Vec::new()),
+            };
+            let revoked_records: std::collections::HashSet<String> = devices
+                .iter()
+                .filter(|(n, _)| host.device_record_revoked(n))
+                .map(|(n, _)| n.clone())
+                .collect();
+            let picked: Vec<(String, String)> = match only {
+                Some(name) => devices.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned().into_iter().collect(),
+                None => devices.clone(),
+            };
+            let targets = picked
+                .into_iter()
+                .map(|(name, secret)| {
+                    let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
+                    crate::lan_glue::DialTarget { name, secret, addrs }
+                })
+                .collect();
+            crate::lan_glue::DialPlan { devices, revoked_records, targets }
         })
-        .collect();
-    let live: Vec<(String, std::net::IpAddr)> = match l3 {
-        Some(m) => m.peers_with_transport().await.into_iter().map(|(n, ip, _)| (n, ip)).collect(),
-        None => Vec::new(),
-    };
-    crate::lan_glue::Ownership::build(stored, live)
+        .await
+        .unwrap_or_default()
+    }
 }
 
 /// A control message's `type`, the finer label for the loop budget's report.

@@ -182,6 +182,16 @@ mod on {
     pub fn suppress_known_peer() -> bool {
         std::env::var("TUNLION_TEST_SUPPRESS_KNOWN_PEER").as_deref() == Ok("1")
     }
+    /// Slow device store: every read of devices.json sleeps this long first
+    /// (TUNLION_TEST_STORE_READ_DELAY_MS), the cost of a read on a loaded
+    /// disk. On the daemon loop it trips the busy budget wherever a pass
+    /// reads the store inline; off the loop it only delays the job.
+    pub fn store_read_delay_ms() -> u64 {
+        std::env::var("TUNLION_TEST_STORE_READ_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -289,6 +299,10 @@ mod off {
 
     #[inline]
     pub fn stall_loop_once_ms() -> u64 {
+        0
+    }
+    #[inline]
+    pub fn store_read_delay_ms() -> u64 {
         0
     }
 }
