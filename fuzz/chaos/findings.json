@@ -287,9 +287,9 @@
    "signature": "O11-loop-budget:lan-dial",
    "status": "fixed",
    "pr": 829,
-   "description": "the lan-dial round read devices.json, lan-peers.json and the L3 mutexes inline every 15 s (finding b5c60a7f7e, 1030 ms)",
+   "description": "the lan-dial round read devices.json, lan-peers.json and the L3 mutexes inline every 15 s (finding b5c60a7f7e, 1030 ms, first seen 1/48 under send-warm-link-heard-no-progress.json)",
    "corpus": [
-    "send-warm-link-heard-no-progress.json"
+    "loop-lan-dial-slow-store.json"
    ],
    "merge_commit": "63534bcafc21c1e9e92ae089b922b2116cf0276c"
   },
