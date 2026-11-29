@@ -169,8 +169,9 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
     // (`revoke`) is a decision this command never touches, and access that is
     // not there is granted with `grant`, not extended into being.
     let recorded = crate::device_caps::device_caps(device).is_some_and(|c| c.iter().any(|g| g == &cap));
+    let effective = crate::capability::evaluation_cap_store(&config_dir);
     let signed_now = cert.as_ref().is_some_and(|c| {
-        crate::capability::fleet_inputs_in(&store, "self", &cap, Some(&c.device_pub), Some(&c.user_pub), None, now).1
+        crate::capability::fleet_inputs_in(&effective, "self", &cap, Some(&c.device_pub), Some(&c.user_pub), None, now).1
     });
     if crate::device_caps::device_capability_denied(device, &cap) || !(recorded || signed_now) {
         return Err(err(ExitKind::Usage, no_access_message(device, &cap)));
@@ -227,7 +228,9 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
         }
         signed_store = Some(store);
     }
-    write_end(&mut FileStores { config_dir }, device, &cap, end, signed_store.as_deref())?;
+    let record_end = record["capExpires"][cap.as_str()].as_u64();
+    let earlier = change(record_end, end) == Change::Earlier;
+    write_end(&mut FileStores { config_dir }, device, &cap, end, earlier, signed_store.as_deref())?;
     #[cfg(feature = "ssh-server")]
     if cap == "shell" {
         crate::sshd::arm_ssh_ca_for_serving().await;
@@ -268,35 +271,51 @@ impl EndStores for FileStores {
     }
 }
 
-/// Write a new end: the owner-signed store first, then the device record,
-/// then the record's note that a signed grant backs it. Every step sets the
-/// same end, so running the command again after a failure finishes the job.
-/// A failure before anything was written is the plain error; after the first
-/// write it says the end was only partly applied.
+/// Write a new end to the device record and the owner-signed store, then the
+/// record's note that a signed grant backs it.
+///
+/// Every gate reads the EARLIER of the two ends (the record's end clamps the
+/// signed store's, and a signed-backed record end needs the signed grant
+/// live), so the order is chosen to keep the earlier end the new one's lower
+/// bound at every step: an earlier end goes to the record first, a later one
+/// (or none) to the signed store first. A failure part way therefore never
+/// leaves more access than either the old end or the new one. Every step sets
+/// the same end, so running the command again finishes the job. A failure
+/// before anything was written is the plain error; after the first write it
+/// says the end was only partly applied.
 pub(crate) fn write_end(
     w: &mut dyn EndStores,
     device: &str,
     cap: &str,
     end: End,
+    earlier: bool,
     signed: Option<&[Value]>,
 ) -> Result<()> {
     let mut wrote = false;
-    if let Some(store) = signed {
-        w.save_signed(store)?;
-        wrote = true;
-    }
-    let rest = w.set_record_end(device, cap, end.at()).and_then(|()| {
-        if signed.is_some() && end.at().is_some() {
-            w.mark_signed(device, cap)
+    let mut step = |w: &mut dyn EndStores, record: bool| -> Result<()> {
+        let r = if record {
+            w.set_record_end(device, cap, end.at())
+        } else if let Some(store) = signed {
+            w.save_signed(store)
         } else {
-            Ok(())
+            return Ok(());
+        };
+        match r {
+            Ok(()) => {
+                wrote = true;
+                Ok(())
+            }
+            Err(e) if wrote => Err(anyhow::anyhow!("{PARTLY_APPLIED} ({e})")),
+            Err(e) => Err(e),
         }
-    });
-    match rest {
-        Ok(()) => Ok(()),
-        Err(e) if wrote => Err(anyhow::anyhow!("{PARTLY_APPLIED} ({e})")),
-        Err(e) => Err(e),
+    };
+    step(w, earlier)?;
+    step(w, !earlier)?;
+    if signed.is_some() && end.at().is_some() {
+        w.mark_signed(device, cap)
+            .map_err(|e| anyhow::anyhow!("{PARTLY_APPLIED} ({e})"))?;
     }
+    Ok(())
 }
 
 /// Set the end of `cap` on the record. The capability must already be on the
@@ -559,29 +578,35 @@ mod tests {
     }
 
     #[test]
-    fn the_signed_store_is_written_first_and_a_partial_write_says_so() {
+    fn the_earlier_end_is_written_first_and_a_partial_write_says_so() {
         let store = vec![json!({})];
-        let run = |fail_at, signed: bool, end| {
+        let run = |fail_at, signed: bool, end, earlier| {
             let mut f = Fake { log: vec![], fail_at };
-            let r = write_end(&mut f, "pal", "mount", end, signed.then_some(store.as_slice()));
+            let r = write_end(&mut f, "pal", "mount", end, earlier, signed.then_some(store.as_slice()));
             (f.log, r.err().map(|e| e.to_string()))
         };
-        assert_eq!(run(None, true, End::At(5)), (vec!["signed", "record", "mark"], None));
-        assert_eq!(run(None, true, End::Never), (vec!["signed", "record"], None));
-        assert_eq!(run(None, false, End::At(5)), (vec!["record"], None));
+        // An earlier end narrows through the record first; a later one widens
+        // the signed store first. Either way the record end, which clamps the
+        // signed one, is never ahead of what was asked.
+        assert_eq!(run(None, true, End::At(5), true), (vec!["record", "signed", "mark"], None));
+        assert_eq!(run(None, true, End::At(5), false), (vec!["signed", "record", "mark"], None));
+        assert_eq!(run(None, true, End::Never, false), (vec!["signed", "record"], None));
+        assert_eq!(run(None, false, End::At(5), true), (vec!["record"], None));
         // Nothing written yet: the plain error, nothing about a partial end.
-        let (log, e) = run(Some("signed"), true, End::At(5));
+        for (fail, earlier) in [("record", true), ("signed", false)] {
+            let (log, e) = run(Some(fail), true, End::At(5), earlier);
+            assert!(log.is_empty());
+            assert!(!e.unwrap().contains(PARTLY_APPLIED), "{fail}");
+        }
+        let (log, e) = run(Some("record"), false, End::At(5), false);
         assert!(log.is_empty());
         assert!(!e.unwrap().contains(PARTLY_APPLIED));
-        let (log, e) = run(Some("record"), false, End::At(5));
-        assert!(log.is_empty());
-        assert!(!e.unwrap().contains(PARTLY_APPLIED));
-        // After the signed store: it says so, and says to run it again.
-        for at in ["record", "mark"] {
-            let (log, e) = run(Some(at), true, End::At(5));
-            assert_eq!(log[0], "signed");
+        // After the first write: it says so, and says to run it again.
+        for (fail, earlier, first) in [("signed", true, "record"), ("record", false, "signed"), ("mark", true, "record")] {
+            let (log, e) = run(Some(fail), true, End::At(5), earlier);
+            assert_eq!(log[0], first);
             let e = e.unwrap();
-            assert!(e.contains("the new end was only partly applied; run the same command again"), "{at}: {e}");
+            assert!(e.contains("the new end was only partly applied; run the same command again"), "{fail}: {e}");
         }
     }
 
@@ -689,6 +714,24 @@ mod tests {
         assert!(!allowed(&store, dev, user, "shell", now + 61), "appended shell entry outlived the end");
         assert!(allowed(&store, dev, user, "mount", now + 500), "mount keeps its own end");
         assert!(!allowed(&store, dev, user, "mount", now + 1001));
+        // Exactly one live entry for this device carries shell, and it ends at
+        // the new end; the entries placed alongside never carry it, and
+        // nothing from before the tombstone is left to match.
+        let key = hex::encode(dev);
+        let for_dev: Vec<&Value> = store
+            .iter()
+            .filter(|e| e["type"].as_str() == Some("cap_grant") && e["target"].as_str() == Some(key.as_str()))
+            .collect();
+        let with_shell: Vec<&&Value> = for_dev
+            .iter()
+            .filter(|e| e["permissions"].as_array().unwrap().iter().any(|p| p.as_str() == Some("shell")))
+            .collect();
+        assert_eq!(with_shell.len(), 1, "{for_dev:?}");
+        assert_eq!(with_shell[0]["expires"].as_u64(), Some(now + 60));
+        let shell_version = with_shell[0]["version"].as_u64().unwrap();
+        for e in &for_dev {
+            assert!(e["version"].as_u64().unwrap() >= shell_version, "an entry older than the new grant survived: {e}");
+        }
     }
 
     #[test]

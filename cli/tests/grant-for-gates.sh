@@ -14,9 +14,10 @@
 #   L0  a LATER end on the owner's own access applies: devices --json moves,
 #       and the command first says "Extends all of guest's access to ..."
 #   N1  `--for never` on an invited device is refused (exit 2), end unchanged
-#   D1  a revoke stands: after `revoke dana shell`, `grant dana shell --for`
-#       is refused (exit 2) as "no shell access to extend", the deny is still
-#       recorded, and dana's exec is still refused
+#   D1  a revoke stands: on a pair-shaped record, after `revoke vouched shell`,
+#       `grant vouched shell --for` is refused (exit 2) as "no shell access to
+#       extend" and the recorded deny is unchanged (the deny is what blanket
+#       `up --shell` reads, #244; no daemon runs for this one)
 #   L1  and the guest's exec still runs after the ORIGINAL end has passed (its
 #       certificate was renewed up to the new end, not the old one)
 #   E0  an EARLIER end applies at once: devices --json says the new end
@@ -149,25 +150,32 @@ fi
 
 # ==================================================================== GATE D1 ==
 say "D1: --for never undoes a revoke"
-enroll_delegate dana --allow shell,transfer --expires 600s
-D_ENV=(env TUNLION_CONFIG_DIR="$WORK/dana")
-"${O_ENV[@]}" "$BIN" revoke dana shell --yes >"$WORK/D1-revoke.out" 2>&1 </dev/null || bad "gateD1-setup: revoke failed: $(cat "$WORK/D1-revoke.out")"
-"${O_ENV[@]}" "$BIN" grant dana shell --for 30m >"$WORK/D1.out" 2>&1 </dev/null
-rcD1=$?
-cat "$WORK/D1.out"
-DENIED=$(python3 -c "
+# A pair-shaped record (a secret, no certificate, no invitation ceiling), in its
+# own config dir: `revoke` refuses an invited device ("its access comes from the
+# enrollment ceiling"), so only this shape can carry a recorded deny, and it is
+# the population the blanket `up --shell` deny (#244) is about.
+DV="$WORK/vouch"
+init_owner "$DV"
+printf '[{"name":"vouched","secret":"%s"}]\n' "$(printf 'a%.0s' $(seq 1 64))" > "$DV/devices.json"
+V_ENV=(env TUNLION_CONFIG_DIR="$DV")
+"${V_ENV[@]}" "$BIN" grant vouched shell --yes >"$WORK/D1-grant.out" 2>&1 </dev/null || bad "gateD1-setup: grant failed: $(cat "$WORK/D1-grant.out")"
+"${V_ENV[@]}" "$BIN" revoke vouched shell --yes >"$WORK/D1-revoke.out" 2>&1 </dev/null || bad "gateD1-setup: revoke failed: $(cat "$WORK/D1-revoke.out")"
+vrec() { python3 -c "
 import json,sys
-print(any(d.get('name')=='dana' and 'shell' in (d.get('deniedCaps') or []) for d in json.load(open(sys.argv[1]))))
-" "$DA/devices.json" 2>/dev/null)
-OUTD1=$(timeout 60 "${D_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/D1x.err" </dev/null)
-rcD1x=$?
-echo "## grant rc=$rcD1 deny recorded=$DENIED exec rc=$rcD1x"
-if [ "$rcD1" = 2 ] && grep -q "dana has no shell access to extend; grant it first" "$WORK/D1.out" \
-   && [ "$DENIED" = True ] && [ "$rcD1x" = 4 ] && ! echo "$OUTD1" | grep -q SHOULD-NOT-RUN; then
-  ok "gateD1: after a revoke, --for was refused, the deny stands and dana's exec is still refused"
+r=[d for d in json.load(open(sys.argv[1])) if d.get('name')=='vouched'][0]
+print('shell' in (r.get('deniedCaps') or []), 'shell' in (r.get('caps') or []), 'shell' in (r.get('capExpires') or {}))
+" "$DV/devices.json" 2>/dev/null; }
+PRE=$(vrec)
+"${V_ENV[@]}" "$BIN" grant vouched shell --for 30m >"$WORK/D1.out" 2>&1 </dev/null
+rcD1=$?
+POST=$(vrec)
+cat "$WORK/D1.out"
+echo "## (denied, caps has shell, shell has an end) before: $PRE after: $POST"
+if [ "$PRE" = "True False False" ] && [ "$rcD1" = 2 ] && [ "$POST" = "$PRE" ] \
+   && grep -q "vouched has no shell access to extend; grant it first" "$WORK/D1.out"; then
+  ok "gateD1: after a revoke, --for was refused (exit 2) and the recorded deny stands unchanged"
 else
-  cat "$WORK/D1x.err"
-  bad "gateD1: --for after a revoke changed something (grant rc=$rcD1, deny recorded=$DENIED, exec rc=$rcD1x)"
+  bad "gateD1: --for after a revoke changed the record or was not refused (rc=$rcD1, before '$PRE', after '$POST')"
 fi
 
 # ==================================================================== GATE L1 ==
