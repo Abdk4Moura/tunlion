@@ -997,10 +997,11 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
             // a full establish and printed its diagnostics after every `exit`).
             Some(Ok(WarmEnd::Exited)) => return Ok(()),
             Some(Ok(WarmEnd::Ended)) => {
-                // For one-shot exec: the warm bridge already streamed the command's
-                // output and waited for exit. Return immediately - do NOT enter the
-                // reconnect/resume loop which would cold-establish redundantly.
-                if !one_shot.is_empty() {
+                // A scripted (non-tty) session does not resume. An interactive
+                // one does, with or without a command: `shell box -- htop` over
+                // a warm link that drops is the same live program to reattach.
+                // (A scripted one-shot never gets here: it answers Exited.)
+                if !interactive {
                     return Ok(());
                 }
                 warm_ended = true;
