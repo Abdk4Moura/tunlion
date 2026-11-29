@@ -1014,6 +1014,10 @@ pub(crate) async fn send_cmd(
     let mut down_clock = crate::send_liveness::DownClock::default();
     // The receiver's silence on a link that does not track it (direct QUIC).
     let mut link_heard = crate::send_liveness::LinkHeard::default();
+    // How long the receiver has made no progress on what it owes this send
+    // (send_liveness::OwedProgress): a link that carries its words but not
+    // ours counts against the down clock.
+    let mut owed_progress = crate::send_liveness::OwedProgress::default();
     let mut remedy_said = false;
     let peer_label = known_target
         .as_ref()
@@ -1181,9 +1185,20 @@ pub(crate) async fn send_cmd(
             }
             None => (established, None),
         };
-        let answer_owed = answer_owed(&outgoing.lock().await, &mut owed);
-        let link_down =
-            down_clock.observe_owed(Instant::now(), transport_down, silent, answer_owed, down_window);
+        let (answer_owed, owing) = {
+            let out = outgoing.lock().await;
+            let answer = answer_owed(&out, &mut owed);
+            (answer, answer || streaming_owed(&out))
+        };
+        let stalled = owed_progress.stalled(owing, Instant::now());
+        let link_down = down_clock.observe_progress(
+            Instant::now(),
+            transport_down,
+            silent,
+            answer_owed,
+            stalled,
+            down_window,
+        );
         if link_down {
             link_seen_down = Some(Instant::now());
             let unfinished = outgoing.lock().await.iter().any(|o| !o.done && !o.declined);
@@ -1191,10 +1206,11 @@ pub(crate) async fn send_cmd(
                 if down_clock.expired(Instant::now(), down_window) {
                     ui::clear_sticky();
                     let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
-                    bail!(crate::send_liveness::receiver_gone_message(
-                        down_window.as_secs(),
-                        use_code && known_target.is_none(),
-                    ));
+                    let by_code = use_code && known_target.is_none();
+                    if down_clock.only_stalled() {
+                        bail!(crate::send_liveness::receiver_stalled_message(down_window.as_secs(), by_code));
+                    }
+                    bail!(crate::send_liveness::receiver_gone_message(down_window.as_secs(), by_code));
                 }
             } else {
                 down_clock.clear();
@@ -2740,6 +2756,11 @@ pub(crate) async fn send_cmd(
                         let mut out = outgoing.lock().await;
                         for o in out.iter_mut() {
                             if let Some(b) = obj.get(&o.id).and_then(|x| x.as_u64()) {
+                                // The receiver's own count of what it took:
+                                // progress when it grew, on the active link.
+                                if conn.active.as_deref() == Some(pid.as_str()) {
+                                    owed_progress.reported(&o.id, b, Instant::now());
+                                }
                                 if o.done && b < o.size {
                                     o.done = false; // not actually done
                                     // DEBUG, resilience internal (state-divergence re-offer).
@@ -2903,6 +2924,7 @@ pub(crate) async fn send_cmd(
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
                     owed.remove(v["id"].as_str().unwrap_or_default());
+                    owed_progress.answered(Instant::now());
                     // `--remember <name>`: hand the code's peer a FRESH long-lived
                     // pair secret over this mutually authenticated link, and keep
                     // our half under <name>. This is a separate, explicit trust
@@ -3029,6 +3051,7 @@ pub(crate) async fn send_cmd(
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
                     owed.remove(id);
+                    owed_progress.answered(Instant::now());
                     if let AnswerEffect::Applied { index, was_settled } = effect {
                         let o = &out[index];
                         // A refusal carries the receiver's reason: say it, in its
@@ -3083,6 +3106,7 @@ pub(crate) async fn send_cmd(
                     receiver_asking = true;
                     answer_clock = Some(Instant::now());
                     owed.remove(v["id"].as_str().unwrap_or_default());
+                    owed_progress.answered(Instant::now());
                 }
                 // P4 (delivery-ack): the receiver computed the whole-file sha256
                 // of every byte it received and it MATCHED our offered digest,
@@ -3104,6 +3128,7 @@ pub(crate) async fn send_cmd(
                     }
                     answer_clock = Some(Instant::now());
                     owed.remove(id);
+                    owed_progress.answered(Instant::now());
                     // Additive: a receiver that reports the name it stored the
                     // file under says so here; an older one omits it.
                     if let Some(stored) = v["stored"].as_str() {
@@ -3693,6 +3718,12 @@ impl Drop for SendSpan {
             a.fail("send ended before a channel to the device opened");
         }
     }
+}
+
+/// Whether the receiver owes this send the taking of bytes: a file it
+/// accepted whose bytes have not all left (send_liveness::OwedProgress). Pure.
+fn streaming_owed(out: &[Outgoing]) -> bool {
+    out.iter().any(|o| o.accepted_once && !o.sent && !o.done && !o.declined)
 }
 
 /// Whether the receiver owes this send an answer: an offer (first or resume)

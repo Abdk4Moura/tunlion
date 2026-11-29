@@ -39,6 +39,24 @@ pub fn receiver_gone_message(secs: u64, by_code: bool) -> String {
     format!("the receiver is unreachable: it disconnected and did not come back within {secs}s. {way_on}")
 }
 
+/// The error when the receiver stayed connected but made no progress on what
+/// this send owed it for the whole window: its words arrived, what this send
+/// wrote did not, or it could not act on it. Not "disconnected": the link
+/// never read down.
+pub fn receiver_stalled_message(secs: u64, by_code: bool) -> String {
+    let way_on = if by_code {
+        "The code is used up: run the same `tunlion send` again for a new code. A receiver that \
+         kept a partial and receives into the same folder continues from it"
+    } else {
+        "Check the network between the two machines and run the same `tunlion send` again; it \
+         continues from any partial the receiver kept"
+    };
+    format!(
+        "the receiver is unreachable: the link to it stayed up, but for {secs}s it neither answered \
+         nor took any of what this send wrote, so the link is not carrying this send to it. {way_on}"
+    )
+}
+
 /// The error when the stall ladder runs out of attempts on the active link.
 /// Pure. `down_secs` is how long the link has been down when a channel had
 /// been up, None when none ever was.
@@ -125,6 +143,10 @@ const HEARD_AFTER_UP: std::time::Duration = std::time::Duration::from_millis(500
 pub struct DownClock {
     down_since: Option<std::time::Instant>,
     up_since: Option<std::time::Instant>,
+    /// The episode saw the link itself lost (no transport, a dead one, or a
+    /// receiver silent for the window), not only a receiver that made no
+    /// progress on a link that stayed up.
+    lost: bool,
 }
 
 impl DownClock {
@@ -164,13 +186,49 @@ impl DownClock {
         owed: bool,
         window: std::time::Duration,
     ) -> bool {
+        self.observe_progress(now, down, silent, owed, None, window)
+    }
+
+    /// [`DownClock::observe_owed`], told how long the receiver has made no
+    /// progress on what it owes this send (`stalled`: None when it owes
+    /// nothing; see [`OwedProgress`]). A receiver that is heard but has made
+    /// no progress for [`LINK_UP_HEARD`] is down, dated from its last
+    /// progress, whether or not an episode is open: its words prove the
+    /// process lives, not that what this send writes reaches it. Within an
+    /// open episode, while something is owed, only progress made after the
+    /// link has been back for [`LINK_UP_CONFIRM`] ends the episode, not a
+    /// word.
+    ///
+    /// The 2026-11-29 debug replay of send-warm-link-lost-during-outage on
+    /// main e769bc081: the warm link carried bravo's `state` frames to alpha
+    /// every 10 s while nothing alpha wrote reached bravo for 42 s (the offer,
+    /// the preflight ping and alpha's own state frames all arrived together
+    /// 42 s late). No outage was open, so the clock did not run; bravo took
+    /// 2 MiB, the link stalled again and died 55 s in, and the episode that
+    /// only started then ran the send past 90 s.
+    pub fn observe_progress(
+        &mut self,
+        now: std::time::Instant,
+        down: bool,
+        silent: Option<std::time::Duration>,
+        owed: bool,
+        stalled: Option<std::time::Duration>,
+        window: std::time::Duration,
+    ) -> bool {
         let silent_out = silent.filter(|s| *s >= window);
-        if down || silent_out.is_some() {
+        let stalled_out = stalled.filter(|s| *s >= LINK_UP_HEARD);
+        if down || silent_out.is_some() || stalled_out.is_some() {
             self.up_since = None;
+            if self.down_since.is_none() {
+                self.lost = false;
+            }
+            self.lost |= down || silent_out.is_some();
             let since = self.down_since.get_or_insert(now);
-            if let Some(last_heard) = silent_out.and_then(|s| now.checked_sub(s)) {
-                if last_heard < *since {
-                    *since = last_heard;
+            for quiet in [silent_out, stalled_out].into_iter().flatten() {
+                if let Some(last) = now.checked_sub(quiet) {
+                    if last < *since {
+                        *since = last;
+                    }
                 }
             }
             return true;
@@ -205,6 +263,17 @@ impl DownClock {
         if silent.is_some_and(|s| s >= LINK_UP_HEARD) {
             return true;
         }
+        // Something is owed: the receiver is back when it makes progress on
+        // it after the link has been back for LINK_UP_CONFIRM. A burst that
+        // stops sooner (the replay above: 2 MiB taken in 4 s, then nothing)
+        // is a flap, and a word (its own stall probe, a state frame) is not
+        // progress.
+        if let Some(st) = stalled {
+            if st + LINK_UP_CONFIRM <= up_for {
+                self.down_since = None;
+            }
+            return false;
+        }
         let heard_after_confirm = match silent {
             Some(s) => s + LINK_UP_CONFIRM <= up_for,
             None => up_for >= LINK_UP_CONFIRM,
@@ -221,10 +290,18 @@ impl DownClock {
         self.down_since
     }
 
+    /// The open episode only ever saw a receiver making no progress on a link
+    /// that stayed up: it was never lost (no transport, a dead one, or a
+    /// receiver silent for the window).
+    pub fn only_stalled(&self) -> bool {
+        self.down_since.is_some() && !self.lost
+    }
+
     /// Nothing is owed any more: forget the episode.
     pub fn clear(&mut self) {
         self.down_since = None;
         self.up_since = None;
+        self.lost = false;
     }
 
     /// Down for longer than `window`.
@@ -279,6 +356,48 @@ impl LinkHeard {
 /// The identity [`LinkHeard`] keys on: the transport object itself.
 pub fn link_identity<T: ?Sized>(t: &std::sync::Arc<T>) -> usize {
     std::sync::Arc::as_ptr(t) as *const () as usize
+}
+
+/// How long the receiver has made no progress on what it owes this send: the
+/// answer to an offer, the delivery-ack for bytes that all left, or, while a
+/// file streams, taking its bytes. Progress is the receiver's own word on it:
+/// an answer (`file-accept`, `file-decline`, `file-pending`, `delivery-ack`),
+/// or a `state` frame (every receiver sends one on each open link every
+/// 10 s, the browser too) whose byte count for one of this send's files is
+/// higher than the last one it reported. Any other word proves the receiver
+/// is alive, not that what this send writes reaches it, so it is not
+/// progress. The clock starts when the receiver starts owing something.
+#[derive(Debug, Default, Clone)]
+pub struct OwedProgress {
+    since: Option<std::time::Instant>,
+    reported: std::collections::HashMap<String, u64>,
+}
+
+impl OwedProgress {
+    /// The receiver answered something this send asked.
+    pub fn answered(&mut self, now: std::time::Instant) {
+        if self.since.is_some() {
+            self.since = Some(now);
+        }
+    }
+
+    /// A `state` frame said the receiver holds `bytes` of file `id`.
+    pub fn reported(&mut self, id: &str, bytes: u64, now: std::time::Instant) {
+        let before = self.reported.insert(id.to_string(), bytes);
+        if before.is_some_and(|b| bytes > b) || (before.is_none() && bytes > 0) {
+            self.answered(now);
+        }
+    }
+
+    /// How long nothing owed has moved, or None while nothing is (`owing`).
+    pub fn stalled(&mut self, owing: bool, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !owing {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        Some(now.saturating_duration_since(since))
+    }
 }
 
 /// The progress line for a send that is waiting on its peer, or None when
@@ -566,6 +685,140 @@ mod tests {
         assert!(c.expired(now, w));
         c.clear();
         assert_eq!(c.down_since(), None);
+    }
+
+    /// The 2026-11-29 debug replay of send-warm-link-lost-during-outage on
+    /// main e769bc081 (times from the start of the 4 MiB send): the warm link
+    /// carried bravo's `state` frames every 10 s, while the offer made at 0 s
+    /// reached bravo only at 42 s. Bravo took 2 MiB by 46 s, the link stalled
+    /// and died at 55 s. No outage was open while it stalled, so the episode
+    /// began at 55 s and its window ended past 90 s. A receiver heard but
+    /// making no progress on what it owes is down after LINK_UP_HEARD, dated
+    /// from its last progress; the 4 s burst does not end that episode, and
+    /// the death at 55 s ends the send.
+    #[test]
+    fn a_heard_link_that_carries_nothing_owed_counts_as_down() {
+        use std::time::{Duration, Instant};
+        let w = LINK_DOWN_WINDOW;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let heard = |s: u64| Some(Duration::from_secs(s % 10));
+        let mut p = OwedProgress::default();
+        let mut c = DownClock::default();
+        // The offer is out at 0 s; bravo's state frames keep arriving.
+        for s in 0..20 {
+            let st = p.stalled(true, at(s));
+            assert!(!c.observe_progress(at(s), false, heard(s), true, st, w), "{s}s");
+        }
+        let st = p.stalled(true, at(20));
+        assert_eq!(st, Some(LINK_UP_HEARD));
+        assert!(c.observe_progress(at(20), false, heard(20), true, st, w), "20 s with no answer: down");
+        assert_eq!(c.down_since(), Some(at(0)), "dated from when the answer became owed");
+        assert!(c.only_stalled());
+        for s in 21..42 {
+            let st = p.stalled(true, at(s));
+            assert!(c.observe_progress(at(s), false, heard(s), true, st, w), "{s}s");
+            assert!(!c.expired(at(s), w));
+        }
+        // The accept at 42 s, 2 MiB reported at 46 s, then nothing taken.
+        p.answered(at(42));
+        p.reported("f", 2 << 20, at(46));
+        for s in 42..55 {
+            let silent = Some(Duration::from_secs(if s < 46 { s - 42 } else { s - 46 }));
+            let st = p.stalled(true, at(s));
+            c.observe_progress(at(s), false, silent, false, st, w);
+            assert_eq!(c.down_since(), Some(at(0)), "{s}s: a 4 s burst is not the receiver back");
+        }
+        // Bravo's own stall probe at 53 s is a word, not progress.
+        let st = p.stalled(true, at(53));
+        c.observe_progress(at(53), false, Some(Duration::ZERO), false, st, w);
+        assert_eq!(c.down_since(), Some(at(0)));
+        // The link dies at 55 s: the episode is long past its window.
+        assert!(c.observe_progress(at(55), true, None, false, p.stalled(true, at(55)), w));
+        assert!(c.expired(at(55), w), "down since 0 s, window 45 s: the send ends at 55 s");
+        assert!(!c.only_stalled(), "the link itself was lost too");
+    }
+
+    /// A receiver that keeps taking bytes (each state frame higher than the
+    /// last) is never down, and one that is back after a no-progress episode
+    /// ends it once it has made progress for LINK_UP_CONFIRM. One that stays
+    /// heard and never answers ends the send with the window, and says the
+    /// link stayed up.
+    #[test]
+    fn progress_on_what_is_owed_keeps_and_restores_the_link() {
+        use std::time::{Duration, Instant};
+        let w = LINK_DOWN_WINDOW;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let heard = |s: u64| Some(Duration::from_secs(s % 10));
+        let mut p = OwedProgress::default();
+        let mut c = DownClock::default();
+        p.stalled(true, at(0));
+        p.answered(at(0));
+        for s in 0..120 {
+            if s % 10 == 0 {
+                p.reported("f", 1 + s * 1000, at(s));
+            }
+            let st = p.stalled(true, at(s));
+            assert!(!c.observe_progress(at(s), false, heard(s), false, st, w), "{s}s: streaming");
+        }
+        assert_eq!(c.down_since(), None);
+        // A stall of 20 s opens an episode at the last progress; progress
+        // from 30 s on, sustained, ends it at 40 s.
+        let mut p = OwedProgress::default();
+        let mut c = DownClock::default();
+        p.stalled(true, at(0));
+        p.answered(at(0));
+        assert!(c.observe_progress(at(20), false, heard(20), false, p.stalled(true, at(20)), w));
+        assert_eq!(c.down_since(), Some(at(0)));
+        for s in 30..=40 {
+            p.reported("f", s, at(s));
+            c.observe_progress(at(s), false, Some(Duration::ZERO), false, p.stalled(true, at(s)), w);
+            if s < 40 {
+                assert_eq!(c.down_since(), Some(at(0)), "{s}s");
+            }
+        }
+        assert_eq!(c.down_since(), None, "progress for 10 s after it came back");
+        // Heard all along, never an answer: the window ends the send, and the
+        // episode never saw the link lost.
+        let mut p = OwedProgress::default();
+        let mut c = DownClock::default();
+        for s in 0..=46 {
+            c.observe_progress(at(s), false, heard(s), true, p.stalled(true, at(s)), w);
+        }
+        assert!(c.expired(at(46), w));
+        assert!(c.only_stalled());
+        let m = receiver_stalled_message(45, false);
+        assert!(m.contains("unreachable") && m.contains("stayed up") && m.contains("45s"), "{m}");
+        assert!(!m.contains("disconnected") && !m.contains("offline"), "{m}");
+    }
+
+    /// Progress is the receiver's own word on what it owes: an answer, or a
+    /// byte count higher than the last. The clock starts when something
+    /// becomes owed and stops when nothing is.
+    #[test]
+    fn owed_progress_counts_only_what_the_receiver_took() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = OwedProgress::default();
+        assert_eq!(p.stalled(false, at(0)), None);
+        p.answered(at(1));
+        assert_eq!(p.stalled(true, at(2)), Some(Duration::ZERO), "owed from 2 s");
+        assert_eq!(p.stalled(true, at(7)), Some(Duration::from_secs(5)));
+        p.reported("f", 0, at(8));
+        assert_eq!(p.stalled(true, at(8)), Some(Duration::from_secs(6)), "nothing taken yet");
+        p.reported("f", 100, at(9));
+        assert_eq!(p.stalled(true, at(10)), Some(Duration::from_secs(1)));
+        p.reported("f", 100, at(19));
+        assert_eq!(p.stalled(true, at(19)), Some(Duration::from_secs(10)), "the same count");
+        p.reported("f", 50, at(20));
+        p.reported("f", 60, at(21));
+        assert_eq!(p.stalled(true, at(21)), Some(Duration::ZERO), "more than its last report");
+        p.answered(at(25));
+        assert_eq!(p.stalled(true, at(26)), Some(Duration::from_secs(1)));
+        assert_eq!(p.stalled(false, at(27)), None);
+        assert_eq!(p.stalled(true, at(30)), Some(Duration::ZERO), "a new owing starts now");
     }
 
     #[test]
