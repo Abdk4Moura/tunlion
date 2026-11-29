@@ -192,9 +192,10 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // Structured transfer records from both directions, newest last.
         let recent = crate::transfer_history::recent(RECENT);
         let (identity, role) = identity_fields();
-        crate::outln!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        // One line, like every other `--json` answer (ui::json_out): a script
+        // reads it with one `readline`, and `| head -1` is the whole document.
+        // It was pretty-printed over ~40 lines.
+        ui::json_out(&json!({
                 "verb": "status",
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
@@ -241,8 +242,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 "partials": crate::recv_files::partials_json(
                     &crate::recv_files::inbox_to_check(pid.is_some()),
                 ),
-            }))?
-        );
+            }));
         return match code {
             0 => Ok(()),
             code => std::process::exit(code),
