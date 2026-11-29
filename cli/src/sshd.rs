@@ -251,7 +251,7 @@ pub fn ensure_sshd_ca(
     // (Unix OpenSSH path; on Windows there is no system sshd to reload --
     // the writer still renders correct lines for manual application, and
     // the unwritable branch above is how that surfaces.)
-    let tested = crate::platform::command("sshd")
+    let tested = crate::platform::command(sshd_program())
         .args(["-t", "-f"])
         .arg(config_path)
         .stdin(std::process::Stdio::null())
@@ -281,6 +281,36 @@ pub fn ensure_sshd_ca(
         reload_sshd()?;
     }
     Ok(())
+}
+
+/// The sshd binary to validate with. sshd lives in an sbin directory, and a
+/// non-root PATH often leaves those out (Debian's default user PATH has no
+/// /usr/sbin, and so did the lease workers' exec PATH). A bare `sshd` then
+/// failed to spawn, `ensure_sshd_ca` read that as "sshd rejected the new
+/// config", rolled back and refused, on a host with a perfectly good sshd.
+fn sshd_program() -> std::path::PathBuf {
+    sshd_program_in(std::env::var_os("PATH").as_deref())
+}
+
+const SSHD_SBIN_FALLBACKS: [&str; 3] = ["/usr/sbin/sshd", "/usr/local/sbin/sshd", "/sbin/sshd"];
+
+/// PATH first (an operator's own sshd wins), then the standard sbin
+/// locations, then the bare name so a spawn error still names what was run.
+fn sshd_program_in(path: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    if let Some(path) = path {
+        for dir in std::env::split_paths(path) {
+            let candidate = dir.join("sshd");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for candidate in SSHD_SBIN_FALLBACKS {
+        if Path::new(candidate).is_file() {
+            return std::path::PathBuf::from(candidate);
+        }
+    }
+    std::path::PathBuf::from("sshd")
 }
 
 /// Pure presence check over config text: (TrustedUserCAKeys ours, principals
@@ -583,6 +613,28 @@ mod tests {
         assert!(steps.contains("systemctl restart ssh"), "{steps}");
         assert!(steps.contains("/ssh/ssh_ca.pub"), "{steps}");
         assert!(steps.contains("/ca.pub"), "{steps}");
+    }
+
+    /// The lease workers ran tests with PATH=/usr/local/bin:/usr/bin:/bin (no
+    /// sbin), and `ensure_is_idempotent_and_refuses_missing_file` failed there
+    /// with "could not run sshd: No such file or directory" while passing on
+    /// GitHub's runners, whose PATH has /usr/sbin. The product had the same
+    /// defect for any non-root daemon whose PATH lacks sbin.
+    #[cfg(unix)]
+    #[test]
+    fn sshd_is_found_when_path_has_no_sbin() {
+        let installed = SSHD_SBIN_FALLBACKS.iter().find(|c| Path::new(c).is_file());
+        let got = sshd_program_in(Some(std::ffi::OsStr::new("/nonexistent-tl-bin")));
+        match installed {
+            Some(c) => assert_eq!(got, std::path::PathBuf::from(c)),
+            None => assert_eq!(got, std::path::PathBuf::from("sshd")),
+        }
+        // An sshd on PATH wins over the fallbacks.
+        let dir = std::env::temp_dir().join(format!("tl-sshd-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sshd"), "").unwrap();
+        assert_eq!(sshd_program_in(Some(dir.as_os_str())), dir.join("sshd"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

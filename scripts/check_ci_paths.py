@@ -207,6 +207,9 @@ def self_test() -> int:
     expect(needs_rust([])[0] is True, "an empty or unknown diff must run Rust (fail open)")
     expect(is_browser_only("frontend/package.json"), "frontend deps are browser-only")
     expect(not is_browser_only("scripts/ci_changes.py"), "scripts are not browser-only")
+    expect(not is_browser_only(".github/CODEOWNERS.md"), "markdown under .github/ is not docs-only")
+    expect(not is_browser_only("./.github/x.md"), "a leading ./ is stripped, not the dot of .github")
+    expect(is_browser_only("./docs/x.md"), "a leading ./ is stripped before classifying")
 
     # Per-crate impact (scripts/ci_impact.py): skips only what provably cannot
     # be reached, runs everything on any doubt.
