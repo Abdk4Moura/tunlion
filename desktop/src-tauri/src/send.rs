@@ -31,7 +31,8 @@ pub fn start(state: &Shared, path: &str, to: &str) -> Result<(), String> {
     if to.is_empty() || to.starts_with('-') || to.len() > 128 {
         return Err("Pick a device.".into());
     }
-    let mut child = common::cli_command(&["send", path, "--to", to, "--json"])
+    // `--` ends the options, so a file named like a flag is still a file.
+    let mut child = common::cli_command(&["send", "--to", to, "--json", "--", path])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

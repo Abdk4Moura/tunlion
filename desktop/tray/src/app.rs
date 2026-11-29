@@ -16,6 +16,27 @@ use tunlion_desktop_common::{DaemonStatus, Shared};
 pub const POLL: Duration = Duration::from_secs(5);
 /// Devices change slowly; ask for them less often.
 const DEVICES_EVERY: u32 = 3;
+/// How long a browser-mode dashboard child lives. The app cannot see the
+/// tab close, so the child ends on the next open, on Quit, or after this.
+const BROWSER_TTL: Duration = Duration::from_secs(30 * 60);
+/// How often the updater runs while the app runs.
+const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Is a window process (the single-instance tunlion-desktop) running? It
+/// holds `ui.lock` in the state dir while it runs.
+fn ui_running() -> bool {
+    let p = common::state_file("ui.lock");
+    match std::fs::OpenOptions::new().write(true).open(&p) {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                false
+            }
+            Err(_) => true,
+        },
+        Err(_) => false,
+    }
+}
 
 pub fn log(line: &str) {
     use std::io::Write;
@@ -109,7 +130,16 @@ pub struct Core {
     pub autostart: Option<bool>,
     /// Asks a notification was already shown for (no-icon mode).
     notified: Vec<u64>,
+    /// "Open the dashboard in my browser".
+    pub browser: bool,
+    /// The dashboard child serving a browser tab, and when it was started.
+    /// There is at most one. It ends on the next open, after BROWSER_TTL,
+    /// or on Quit.
+    browser_dash: Option<(common::DashChild, Instant)>,
     poll_now: mpsc::Sender<()>,
+    started: Instant,
+    update_checked: Option<Instant>,
+    updater: Option<Child>,
 }
 
 impl Core {
@@ -127,7 +157,12 @@ impl Core {
             path: crate::cmdline::state(),
             autostart: None,
             notified: Vec::new(),
+            browser: common::browser_mode(),
+            browser_dash: None,
             poll_now,
+            started: Instant::now(),
+            update_checked: None,
+            updater: None,
         };
         c.autostart = crate::autostart::init();
         c.adopt_or_start();
@@ -151,12 +186,15 @@ impl Core {
     /// - otherwise the bundled `tunlion up` is started.
     fn adopt_or_start(&mut self) {
         let st = common::daemon_status();
-        let recorded: Option<u32> = common::read_json::<serde_json::Value>(&common::state_file(common::OWNED_DAEMON))
-            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
-            .map(|p| p as u32);
+        // The record holds the pid AND that process's start time: a pid the
+        // OS has since given to another daemon does not match.
+        let rec = common::read_json::<serde_json::Value>(&common::state_file(common::OWNED_DAEMON));
+        let recorded: Option<u32> = rec.as_ref().and_then(|v| v.get("pid").and_then(|p| p.as_u64())).map(|p| p as u32);
+        let rec_start = rec.as_ref().and_then(|v| v.get("start").and_then(|s| s.as_str()).map(str::to_string));
         match st {
             Some(s) if s.up() || s.running => {
-                if recorded.is_some() && recorded == s.pid {
+                let same_start = rec_start.is_some() && recorded.and_then(common::process_start_id) == rec_start;
+                if recorded.is_some() && recorded == s.pid && same_start {
                     log(&format!("adopted the daemon this app started, pid {}", s.pid.unwrap_or(0)));
                     self.owned = Some(Owned { child: None, pid: s.pid.unwrap_or(0) });
                 } else {
@@ -198,7 +236,8 @@ impl Core {
             Ok(child) => {
                 let pid = child.id();
                 log(&format!("started tunlion up, pid {pid}"));
-                let _ = common::write_json(&common::state_file(common::OWNED_DAEMON), &serde_json::json!({ "pid": pid }));
+                let start = common::process_start_id(pid);
+                let _ = common::write_json(&common::state_file(common::OWNED_DAEMON), &serde_json::json!({ "pid": pid, "start": start }));
                 self.owned = Some(Owned { child: Some(child), pid });
                 self.starting_since = Some(Instant::now());
             }
@@ -211,19 +250,23 @@ impl Core {
     /// on Quit; an attached daemon is never touched.
     fn stop_owned(&mut self) {
         let Some(mut o) = self.owned.take() else { return };
-        // Ours if it is still our unreaped child (a child's pid cannot be
-        // reused while we hold it), or, for a daemon adopted after a restart,
-        // if `status --json` still names the recorded pid.
         let child_alive = o.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        // `down` stops whatever daemon serves this config, so it runs only
+        // when `status --json`, asked right now, names OUR pid. If our `up`
+        // lost a start race, it only follows another daemon's log: then just
+        // our own child is stopped, never the other daemon.
         let named = common::daemon_status().and_then(|s| s.pid) == Some(o.pid);
-        let still_ours = child_alive || (o.child.is_none() && named);
-        if still_ours {
+        let still_ours = child_alive || named;
+        if named {
             log(&format!("stopping the daemon this app started, pid {}", o.pid));
             let down = common::run_cli(&["down", "--yes"], Duration::from_secs(20));
-            if !matches!(down, Some((0, _))) {
-                log("`tunlion down` did not answer; signalling the daemon directly");
+            if !matches!(down, Some((0, _))) && child_alive {
+                log("`tunlion down` did not answer; signalling our child directly");
                 terminate(o.pid);
             }
+        } else if child_alive {
+            log(&format!("our `up` (pid {}) is not the running daemon; stopping only it", o.pid));
+            terminate(o.pid);
         } else {
             log("the daemon is no longer the one this app started; leaving it");
         }
@@ -309,6 +352,8 @@ impl Core {
             autostart: self.autostart,
             path: &self.path,
             starting: self.starting(),
+            browser: self.browser,
+            updates: common::updates_apply_here(),
         })
     }
 
@@ -327,31 +372,105 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if self.updater.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+            self.updater = None;
+        }
+        let b = common::state_file(common::OPEN_BROWSER_REQUEST);
+        if let Ok(route) = std::fs::read_to_string(&b) {
+            let _ = std::fs::remove_file(&b);
+            self.open_in_browser(route.trim());
+        }
+        if self.browser_dash.as_ref().is_some_and(|(_, t)| t.elapsed() > BROWSER_TTL) {
+            self.end_browser_dash();
+        }
         let q = common::state_file(common::QUIT_REQUEST);
         if q.exists() {
             let _ = std::fs::remove_file(&q);
             self.quit();
             return false;
         }
-        let r = common::state_file(common::RESTART_REQUEST);
-        if r.exists() {
-            let _ = std::fs::remove_file(&r);
-            // An update replaced the binaries. Start the new tray and exit
-            // WITHOUT stopping the daemon: the new tray adopts it by pid.
-            log("restarting after an update");
-            self.close_ui();
-            let mut c = std::process::Command::new(common::tray_exe());
-            common::no_window(&mut c);
-            let _ = c.arg("--restarted").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let u = common::state_file(common::PREPARE_UPDATE);
+        if u.exists() {
+            let _ = std::fs::remove_file(&u);
+            // An update is about to be installed. Step aside completely: the
+            // window, the daemon this app started (its binary is the bundled
+            // one), and this process. The updater relaunches the app once
+            // the files are replaced; the new tray starts the daemon again.
+            log("stepping aside for an update");
+            self.quit();
             return false;
         }
+        self.maybe_check_update();
         true
+    }
+
+    /// Check for an update a minute after start, then once a day. Never on
+    /// a .deb or .rpm, which its package manager updates.
+    fn maybe_check_update(&mut self) {
+        if !common::updates_apply_here() || self.started.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        if self.update_checked.is_some_and(|t| t.elapsed() < UPDATE_EVERY) {
+            return;
+        }
+        let last = common::prefs().last_update_check;
+        if self.update_checked.is_none() && common::now_secs().saturating_sub(last) < UPDATE_EVERY.as_secs() {
+            self.update_checked = Some(Instant::now());
+            return;
+        }
+        self.update_checked = Some(Instant::now());
+        self.check_update(false);
+    }
+
+    /// Run the updater (the window process with `--check-update`, which
+    /// creates no window). `manual` reports the outcome as a notification.
+    fn check_update(&mut self, manual: bool) {
+        let mut c = std::process::Command::new(common::launcher());
+        common::no_window(&mut c);
+        c.arg("--check-update");
+        if manual {
+            c.arg("--manual");
+        }
+        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            // Kept apart from the windows: stepping aside for the update must
+            // not stop the updater itself.
+            Ok(child) => self.updater = Some(child),
+            Err(e) => log(&format!("could not run the updater: {e}")),
+        }
     }
 
     /// Open a view in the window process. That process is single-instance:
     /// a second launch hands its view to the first, so there is at most one
     /// webview.
+    /// Browser mode: start a dashboard child and hand its one-time link to
+    /// the OS opener. No webview and no window process. The link is never
+    /// logged.
+    fn open_in_browser(&mut self, route: &str) {
+        self.end_browser_dash();
+        let route: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%".contains(*c)).take(80).collect();
+        match common::start_dashboard() {
+            Ok((child, line)) => {
+                let opened = common::url_with_route(&line.url, &route).is_some_and(|u| common::open_url(&u));
+                log(if opened { "opened the dashboard in the browser" } else { "the browser could not be opened" });
+                self.browser_dash = Some((child, Instant::now()));
+            }
+            Err(e) => {
+                log(&format!("dashboard: {e}"));
+                crate::platform::notify("tunlion", &e);
+            }
+        }
+    }
+
+    fn end_browser_dash(&mut self) {
+        // DashChild's Drop ends it.
+        self.browser_dash = None;
+    }
+
     pub fn open(&mut self, v: &View) {
+        if let (View::Window(route), true) = (v, self.browser) {
+            let route = route.clone();
+            return self.open_in_browser(&route);
+        }
         let mut args: Vec<String> = Vec::new();
         match v {
             View::Tray { at } => {
@@ -381,15 +500,33 @@ impl Core {
         }
     }
 
+    /// Close the window process the polite way first: it is asked to exit,
+    /// so its dashboard child ends through Drop and a pending code is
+    /// cancelled. Only a process that has not exited after a few seconds is
+    /// killed. The request also reaches a window process this tray did not
+    /// start (one the launcher opened).
     fn close_ui(&mut self) {
+        let req = common::state_file(common::UI_CLOSE_REQUEST);
+        let _ = common::write_atomic(&req, b"close");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+            if self.ui.is_empty() && !ui_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         for mut c in self.ui.drain(..) {
+            log("the window did not close in time; ending it");
             let _ = c.kill();
             let _ = c.wait();
         }
+        let _ = std::fs::remove_file(&req);
     }
 
     pub fn quit(&mut self) {
         self.close_ui();
+        self.end_browser_dash();
         self.stop_owned();
         let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray });
         log("quit");
@@ -413,6 +550,12 @@ impl Core {
                 let _ = self.poll_now.send(());
             }
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
+            Cmd::ToggleBrowser => {
+                self.browser = !self.browser;
+                let mut p = common::prefs();
+                p.open_in_browser = Some(self.browser);
+                common::save_prefs(&p);
+            }
             Cmd::AddToPath => {
                 match crate::cmdline::add() {
                     Ok(msg) => log(&msg),
@@ -433,12 +576,9 @@ impl Core {
                 }
                 self.start_daemon();
             }
-            Cmd::SwitchService => {
-                // The supervisor stays in charge: re-install its service with
-                // this app's binary instead of stopping what it runs.
-                let r = common::run_cli(&["up", "--install"], Duration::from_secs(60));
-                log(&format!("switched the service to this app's tunlion: {:?}", r.map(|x| x.0)));
-                let _ = self.poll_now.send(());
+            Cmd::CheckUpdate => {
+                self.update_checked = Some(Instant::now());
+                self.check_update(true);
             }
             Cmd::Quit => {
                 self.quit();

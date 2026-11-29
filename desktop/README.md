@@ -40,19 +40,22 @@ by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
   attaches to it, and leaves it running on Quit. The menu then says
   "Quit app (tunlion keeps running)".
 - Otherwise the app starts the bundled `tunlion up` as you, with your normal
-  HOME, never elevated. On Quit it stops that daemon, and only if
-  `status --json` still names the pid it started. The pid is kept in
-  `owned-daemon.json`, so a tray restarted after an update still knows which
-  daemon is its own.
-- Two daemons never run. `up` holds the config dir's instance lock, so if
-  another daemon wins a start race, ours exits and the app attaches to the
-  winner.
+  HOME, never elevated.
+- On Quit it runs `tunlion down --yes` only if `status --json`, asked at
+  that moment, names the pid it started. If its own `up` turns out to be a
+  mere follower of another daemon, only that child is stopped.
+- The pid and the process's start time are kept in `owned-daemon.json`. A
+  tray restarted after an update adopts the daemon only if both still match,
+  so a reused pid is never mistaken for its own.
+- Two daemons never run. If another daemon wins a start race, our `up` only
+  follows that daemon's log; the app stops it and attaches to the winner.
 - If an attached daemon reports an older `api_version`, or `stale_binary`,
   the menu says so in one line and offers to restart it on the app's
-  tunlion. If it is `supervised` (systemd, launchd, a Windows logon entry),
-  the app never stops it behind the supervisor's back. It offers to switch the
-  service to the app's tunlion instead (`tunlion up --install` run from the
-  bundled binary).
+  tunlion.
+- A `supervised` daemon (systemd, launchd, a Windows logon entry) belongs to
+  its supervisor. The app never stops it, never installs a second service
+  beside it and never changes its flags. The menu says in one line what to
+  change: restart the service, or update the tunlion it runs.
 
 ### The window and its secret
 
@@ -65,9 +68,40 @@ secret never appears in argv, env, a log, a window title or an error message.
 | Popover, Send, Make a code | Bundled pages. The app trades the secret for the session cookie and keeps it in Rust. Page API calls come over Tauri IPC through an injected transport (`window.__TUNLION_TRANSPORT__`) and go to the dashboard child with the listener's own Host and Origin, so the dashboard's Host/Origin gate is unchanged | Granted, and only to these windows' labels (`capabilities/local.json`) |
 | Dashboard window | Loads `http://127.0.0.1:<port>/#k=<secret>` itself and trades the secret once, as a browser would | None. Navigation is pinned to that origin |
 
-Every window gets a fresh dashboard child, and the old child is killed with
-the old window. Only one webview exists at a time: opening the dashboard from
-the popover destroys the popover first.
+Every window gets a fresh dashboard child, started on the main thread, and
+the child ends with the window:
+- A window closes the polite way. Quit and updates ask it to exit (they
+  never kill it first), so Drop cancels a pending code and stops the child.
+- A child also dies with its owner:
+  - PR_SET_PDEATHSIG on Linux;
+  - a kill-on-close Job Object on Windows;
+  - its stdin is a pipe the owner holds, so `dashboard --json` exiting on
+    stdin EOF (the coming CLI change) covers every OS.
+- Only one webview exists at a time: opening the dashboard from the popover
+  destroys the popover first.
+
+### Open the dashboard in my browser
+
+With this setting on, "Open tunlion" (and every screen link) opens the
+127.0.0.1 page in the default browser instead of a webview:
+- **The secret:** the tray starts the dashboard child, reads the link from
+  its stdout, and hands it straight to the OS opener (ShellExecute on
+  Windows, `open` on macOS, `xdg-open` on Linux). The browser trades the
+  secret once, as the window would. The link is never logged.
+  - On macOS and Linux the opener is a child process, so the link sits in
+    its argv for a moment. It works once and is redeemed at once.
+  - On Windows no child process is involved.
+- **What it covers:** the dashboard window only. The popover, Send and Make
+  a code stay small webviews, because they are short-lived parts of the app
+  rather than pages.
+- **When the child ends:** the app cannot see the tab close, so the child
+  ends on the next open, on Quit, or after 30 minutes.
+- **Default:** off on Windows and macOS. On Linux it is ON.
+  - Measured on the lease: browser mode adds 16.9 MB RSS (8.9 MB PSS) for the
+    tray plus the dashboard child.
+  - The same dashboard in a WebKitGTK window adds 420 MB RSS (189 MB PSS).
+  - The browser's own tab is not counted, because most people already run
+    one.
 
 ### The menu
 
@@ -77,7 +111,9 @@ The menu is native, polled every 5 s while the app runs:
 - "Waiting on you", with Accept for a day, Decline and Details for each ask;
 - Devices and Ending soon submenus;
 - Send a file… and Make a code to share…, which open small windows;
-- Open tunlion, Start at login, and Add tunlion to the command line;
+- Open tunlion, Start at login (on from the first launch, one opt-out),
+  Open the dashboard in my browser, Check for updates (not on .deb or
+  .rpm), and Add tunlion to the command line;
 - Quit.
 
 Send runs `tunlion send PATH --to DEVICE --json`. It shows NDJSON progress
@@ -92,9 +128,25 @@ The tray icon has three states:
 Neither animation runs under reduced motion (GNOME `enable-animations`, macOS
 Reduce Motion, Windows animations off).
 
-The first time the dashboard window closes while tunlion keeps running, the
-app says: "tunlion is still running. Find it in the menu bar / notification
-area / top bar. Quit from there."
+The first time the dashboard window closes while tunlion keeps running, a
+desktop notification (not a dialog) says: "tunlion is still running. Find it
+in the menu bar / notification area / top bar. Quit from there." Only where
+no notification service exists does the same text appear in a dialog.
+Without a tray host, the window shows a one-line hint about the AppIndicator
+extension inside the window.
+
+### Updates
+
+- **When it checks:** the tray runs the updater a minute after start, then
+  once a day, and on "Check for updates".
+- **How it installs:** the update is downloaded and its minisign signature
+  checked. Then the tray steps aside: it closes the window, stops the daemon
+  it started, and exits, so no file of the app is running when the installer
+  replaces them (Windows cannot replace running files). Then the update is
+  installed and the app starts again.
+- **Tested:** CI tests the Windows path end to end (`update-windows` in
+  desktop-weight.yml).
+- **Packaged installs:** a .deb or .rpm is left to its package manager.
 
 Requests this device has sent to others have no store yet in tunlion. The
 "Asked X, waiting" line from the design and a pulse for an outgoing ask need
@@ -122,7 +174,7 @@ one before the app can show them.
 | Platform | File | Notes |
 |---|---|---|
 | Linux | `.AppImage` | Updates itself. "Add tunlion to the command line" writes a small shim in `~/.local/bin` |
-| Linux | `.deb`, `.rpm` | Puts `/usr/bin/tunlion` in place: provides `tunlion-cli` and conflicts with (replaces) the `tunlion` CLI package, so the two swap cleanly. Your package manager updates it; the app never rewrites its files |
+| Linux | `.deb`, `.rpm` (package `tunlion-desktop`) | Puts `/usr/bin/tunlion` in place: provides `tunlion-cli` and conflicts with (deb: replaces) the `tunlion` CLI package, so the two swap cleanly. Your package manager updates it; the app never rewrites its files |
 | Linux | AUR `tunlion-desktop-bin` | Tier 2, generated from each release's .deb |
 | Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
 | macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |

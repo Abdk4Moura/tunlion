@@ -25,9 +25,11 @@ pub fn init() -> Option<bool> {
     let l = launcher()?;
     let mut p = common::prefs();
     if !p.autostart_initialized && std::env::var_os("TUNLION_DESKTOP_NO_AUTOSTART").is_none() {
-        let _ = l.enable();
-        p.autostart_initialized = true;
-        common::save_prefs(&p);
+        // Marked done only once it worked; a failure is retried next launch.
+        if l.enable().is_ok() {
+            p.autostart_initialized = true;
+            common::save_prefs(&p);
+        }
     }
     l.is_enabled().ok()
 }

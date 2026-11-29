@@ -9,85 +9,52 @@
 //! - For the dashboard window, the webview opens the URL itself and trades the
 //!   secret once, as a browser would. That window gets no IPC.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 use tunlion_desktop_common as common;
-use tunlion_desktop_common::api_types::DashboardLine;
 
 pub struct Dash {
-    child: Child,
+    /// Ends the child on Drop (and with this process, see DashChild).
+    _child: common::DashChild,
     pub port: u16,
     /// The URL with the secret, until it is used once.
-    url: Option<String>,
-    cookie: Option<String>,
+    url: Mutex<Option<String>>,
+    cookie: Mutex<Option<String>>,
 }
 
 impl Drop for Dash {
     fn drop(&mut self) {
         // A code made in this window ends with it: cancel it first, so no
         // `tunlion add` outlives the page that showed its words.
-        if self.cookie.is_some() {
+        if self.cookie.lock().unwrap().is_some() {
             let _ = self.http("POST", "/api/code/cancel", Some("{}"));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
-/// What a failed start says. It never carries the child's stdout.
+/// What a failed start says. It never carries the child's stdout. Called on
+/// the main thread, which lives as long as the process (the Linux death
+/// signal follows the spawning thread).
 pub fn start() -> Result<Dash, String> {
-    let mut child = common::cli_command(&["dashboard", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not start tunlion: {e}"))?;
-    let out = child.stdout.take().ok_or("no stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(out);
-        let mut line = String::new();
-        let _ = r.read_line(&mut line);
-        let _ = tx.send(line);
-        // Keep draining so the child never blocks on a full pipe.
-        let mut sink = [0u8; 4096];
-        while matches!(r.read(&mut sink), Ok(n) if n > 0) {}
-    });
-    let line = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
-    let parsed: Option<DashboardLine> = serde_json::from_str(line.trim()).ok();
-    match parsed {
-        Some(d) if d.url.starts_with("http://127.0.0.1:") && d.url.contains("#k=") => {
-            Ok(Dash { child, port: d.port, url: Some(d.url), cookie: None })
-        }
-        _ => {
-            let code = child.try_wait().ok().flatten().and_then(|s| s.code());
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(match code {
-                // exit_codes: NoIdentity.
-                Some(_) => "tunlion is not set up on this device yet. Run `tunlion init`, or join with a code.".into(),
-                None => "tunlion did not start its local page.".into(),
-            })
-        }
-    }
+    let (child, d) = common::start_dashboard()?;
+    Ok(Dash { _child: child, port: d.port, url: Mutex::new(Some(d.url)), cookie: Mutex::new(None) })
 }
 
 impl Dash {
     /// The URL for the dashboard window, with an optional screen in front of
     /// the secret (`#asks&k=...`). It can be taken only once.
-    pub fn take_url(&mut self, route: &str) -> Option<String> {
-        let u = self.url.take()?;
-        let (base, secret) = u.split_once("#k=")?;
-        Some(if route.is_empty() { format!("{base}#k={secret}") } else { format!("{base}#{route}&k={secret}") })
+    pub fn take_url(&self, route: &str) -> Option<String> {
+        common::url_with_route(&self.url.lock().unwrap().take()?, route)
     }
 
     /// Trade the secret for the session, held here.
-    pub fn sign_in(&mut self) -> Result<(), String> {
-        if self.cookie.is_some() {
+    pub fn sign_in(&self) -> Result<(), String> {
+        if self.cookie.lock().unwrap().is_some() {
             return Ok(());
         }
-        let u = self.url.take().ok_or("the local page link was already used")?;
+        let u = self.url.lock().unwrap().take().ok_or("the local page link was already used")?;
         let secret = u.split_once("#k=").map(|x| x.1.to_string()).ok_or("bad link")?;
         let body = serde_json::json!({ "secret": secret }).to_string();
         let (status, headers, _) = self.http("POST", "/api/session", Some(&body))?;
@@ -99,7 +66,7 @@ impl Dash {
             .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
             .find_map(|(_, v)| v.split(';').next().filter(|kv| kv.starts_with("tl_dash=")).map(str::to_string))
             .ok_or("no session cookie")?;
-        self.cookie = Some(c);
+        *self.cookie.lock().unwrap() = Some(c);
         Ok(())
     }
 
@@ -115,7 +82,7 @@ impl Dash {
             "{method} {path} HTTP/1.1\r\nHost: {site}\r\nOrigin: http://{site}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
         );
-        if let Some(c) = &self.cookie {
+        if let Some(c) = self.cookie.lock().unwrap().as_ref() {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
         req.push_str("\r\n");

@@ -113,6 +113,15 @@ jobs:
           case "${{ runner.os }}" in
             Linux)
               deb=$(ls $b/deb/*.deb | head -1)
+              rpmf=$(ls $b/rpm/*.rpm | head -1)
+              # The package is tunlion-desktop, never `tunlion` (the CLI
+              # package from #853): it provides tunlion-cli and conflicts
+              # with tunlion.
+              dpkg-deb -f "$deb" Package Provides Conflicts Replaces
+              rpm -qip "$rpmf" | grep -E '^(Name|Version)'
+              rpm -qp --provides --conflicts "$rpmf"
+              [ "$(dpkg-deb -f "$deb" Package)" = tunlion-desktop ] || { echo "::error::deb package is not tunlion-desktop"; exit 1; }
+              [ "$(rpm -qp --qf '%{NAME}' "$rpmf")" = tunlion-desktop ] || { echo "::error::rpm package is not tunlion-desktop"; exit 1; }
               dpkg-deb -x "$deb" "$inst"
               echo "bin=$inst/usr/bin" >> "$GITHUB_OUTPUT"
               echo "installers=$(ls $b/deb/*.deb $b/rpm/*.rpm $b/appimage/*.AppImage | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
@@ -166,7 +175,7 @@ jobs:
               e = r.get("electron", {})
               print(f"### {r['os']} {r['machine']}")
               print("| | RSS MB | PSS MB |\n|---|---|---|")
-              for k in ("idle", "open_tray", "open_window", "closed", "daemon"):
+              for k in ("idle", "open_tray", "open_window", "closed", "open_browser", "daemon"):
                   print(f"| {k} | {r[k]['rss_mb']} | {r[k].get('pss_mb') or ''} |")
               print(f"| Electron hello | {e.get('rss_mb', e.get('error', ''))} | {e.get('pss_mb') or ''} |")
               print(f"\nInstalled: {r.get('installed_mb')} MB. Installers: {r['installers']}. Binaries: {r['binaries_mb']}")
@@ -176,3 +185,81 @@ jobs:
         with:
           name: weight-${{ runner.os }}
           path: weight-${{ runner.os }}.json
+
+  # The Windows update path end to end, with a throwaway key: install the
+  # app, start it, then let its own updater install an "update" (the same
+  # build, announced as 9.9.9 from a local manifest). Passing means the tray
+  # stepped aside, so no app file was running when NSIS replaced the files,
+  # and the app came back.
+  update-windows:
+    needs: boundary
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            cli -> ../target
+            desktop -> target
+      - name: Build the bundled tunlion
+        shell: bash
+        run: cargo build --release --locked -p tunlion --target x86_64-pc-windows-msvc
+      - name: Build the tray body
+        working-directory: frontend
+        shell: bash
+        run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
+      - name: Stage
+        shell: bash
+        run: bash desktop/scripts/stage.sh target/x86_64-pc-windows-msvc/release/tunlion.exe x86_64-pc-windows-msvc
+      - name: Build with a throwaway updater key and a local endpoint (test only)
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 signer generate --ci -p test -w "$RUNNER_TEMP/test.key" -f
+          export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/test.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test
+          conf=$(PUB="$(cat "$RUNNER_TEMP/test.key.pub")" python -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUB"],"endpoints":["http://127.0.0.1:8123/latest.json"],"dangerousInsecureTransportProtocol":True,"windows":{"installMode":"quiet"}}}}))')
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf"
+      - name: Install, start, update, check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $b = "desktop/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $setup = Get-ChildItem "$b/*-setup.exe" | Select-Object -First 1
+          $sig = Get-Content "$($setup.FullName).sig" -Raw
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $inst = Join-Path $env:LOCALAPPDATA "tunlion-desktop"
+          if (-not (Test-Path "$inst/tunlion-desktop.exe")) { $inst = Join-Path $env:LOCALAPPDATA "tunlion" }
+          Get-ChildItem $inst | Format-Table Name, Length, LastWriteTime
+          & "$inst/tunlion.exe" init --json --yes --name ci-update --recovery-file "$env:RUNNER_TEMP/recovery.txt" | Out-Null
+          $before = (Get-Item "$inst/tunlion-tray.exe").LastWriteTimeUtc
+          $env:TUNLION_DESKTOP_NO_AUTOSTART = "1"
+          Start-Process "$inst/tunlion-tray.exe"
+          Start-Sleep 20
+          $tray1 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
+          if (-not $tray1) { throw "the tray did not start" }
+          & "$inst/tunlion.exe" status --json
+          # The manifest: the same signed installer, announced as 9.9.9.
+          $dir = Join-Path $env:RUNNER_TEMP "manifest"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item $setup.FullName "$dir/setup.exe"
+          @{ version = "9.9.9"; notes = "test"; pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
+             platforms = @{ "windows-x86_64" = @{ signature = $sig.Trim(); url = "http://127.0.0.1:8123/setup.exe" } } } |
+            ConvertTo-Json -Depth 5 | Set-Content "$dir/latest.json"
+          $srv = Start-Process python -ArgumentList "-m","http.server","8123","--bind","127.0.0.1","--directory",$dir -PassThru
+          Start-Sleep 2
+          $up = Start-Process "$inst/tunlion-desktop.exe" -ArgumentList "--check-update","--manual" -PassThru
+          $up | Wait-Process -Timeout 240 -ErrorAction SilentlyContinue
+          Start-Sleep 30
+          $after = (Get-Item "$inst/tunlion-tray.exe").LastWriteTimeUtc
+          $tray2 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/tray.log") -ErrorAction SilentlyContinue
+          Stop-Process $srv -ErrorAction SilentlyContinue
+          "files replaced: $($after -gt $before) ($before -> $after)"
+          "tray before: $($tray1.Id)  after: $($tray2.Id)"
+          if (-not ($after -gt $before)) { throw "the installer did not replace the files (locked?)" }
+          if (-not $tray2) { throw "the app did not come back after the update" }

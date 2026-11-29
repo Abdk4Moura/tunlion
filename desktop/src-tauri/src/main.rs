@@ -59,7 +59,9 @@ fn clean_route(r: &str) -> String {
 }
 
 struct St {
-    dash: Mutex<Option<dash::Dash>>,
+    /// Shared, so an API call holds the lock only to clone it: a slow call
+    /// never blocks the main thread replacing the window.
+    dash: Mutex<Option<Arc<dash::Dash>>>,
     send: send::Shared,
     /// True while one view replaces another, so the moment with no window
     /// does not end the app.
@@ -83,21 +85,36 @@ const INIT: &str = r#"
 })();
 "#;
 
+/// The no-tray hint, shown inside the window (never a dialog) when the
+/// desktop has no tray host. Injected only then, with a dismiss button.
+const HINT: &str = r#"
+document.addEventListener('DOMContentLoaded', () => {
+  const b = document.createElement('div');
+  b.setAttribute('role', 'note');
+  b.setAttribute('data-testid', 'no-tray-hint');
+  b.style.cssText = 'position:sticky;top:0;z-index:9;display:flex;gap:8px;align-items:flex-start;padding:8px 12px;font:12.5px/1.4 system-ui,sans-serif;background:#efede6;color:#1d1c1a;border-bottom:1px solid #dedad0';
+  const t = document.createElement('span');
+  t.textContent = 'This desktop shows no tray icons, so tunlion lives in this window and tells you about new asks. For an icon in the top bar, turn on the AppIndicator extension.';
+  const x = document.createElement('button');
+  x.textContent = 'OK';
+  x.style.cssText = 'margin-left:auto;font:inherit;border:1px solid #dedad0;border-radius:6px;background:#fff;padding:2px 10px;cursor:pointer';
+  x.onclick = () => b.remove();
+  b.append(t, x);
+  document.body.prepend(b);
+});
+"#;
+
 #[tauri::command]
 async fn api(app: AppHandle, method: String, path: String, body: Option<Value>) -> Result<Value, String> {
     if !dash::allowed(&method, &path) {
         return Ok(json!({ "ok": false, "status": 403, "json": { "ok": false, "error": "not allowed" } }));
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<St>();
-        let mut g = st.dash.lock().unwrap();
-        if g.is_none() {
-            match dash::start() {
-                Ok(d) => *g = Some(d),
-                Err(e) => return json!({ "ok": false, "status": 503, "json": { "ok": false, "error": e } }),
-            }
-        }
-        let d = g.as_mut().unwrap();
+        // The lock is held only to clone the handle.
+        let d = app.state::<St>().dash.lock().unwrap().clone();
+        let Some(d) = d else {
+            return json!({ "ok": false, "status": 503, "json": { "ok": false, "error": "The local page is not running. Close this window and open it again." } });
+        };
         if let Err(e) = d.sign_in() {
             return json!({ "ok": false, "status": 503, "json": { "ok": false, "error": e } });
         }
@@ -183,6 +200,19 @@ const LABELS: [&str; 4] = ["tray", "main", "send", "code"];
 /// Replace whatever window is open with `v`. At most one webview exists: the
 /// old one is destroyed first, and the old dashboard child with it.
 fn show(app: &AppHandle, v: View) {
+    if let View::Window(route) = &v {
+        if common::browser_mode() {
+            // Browser mode: the tray opens the dashboard in the browser, and
+            // this process closes what it shows, so no webview stays.
+            to_browser(route);
+            for l in LABELS {
+                if let Some(w) = app.get_webview_window(l) {
+                    let _ = w.destroy();
+                }
+            }
+            return;
+        }
+    }
     let st = app.state::<St>();
     *st.switching.lock().unwrap() = true;
     for l in LABELS {
@@ -210,8 +240,12 @@ fn local<'a>(app: &'a AppHandle, label: &str, page: &str, title: &str, w: f64, h
 fn build(app: &AppHandle, v: &View) -> Result<(), String> {
     match v {
         View::Tray { at } => {
+            *app.state::<St>().dash.lock().unwrap() = Some(Arc::new(dash::start()?));
             let popover = !cfg!(target_os = "linux");
             let mut b = local(app, "tray", "tray.html", "tunlion", 340.0, 640.0).resizable(false).focused(true);
+            if no_tray_now() {
+                b = b.initialization_script(HINT);
+            }
             if popover {
                 b = b.decorations(false).always_on_top(true).skip_taskbar(true).visible(false);
             }
@@ -223,13 +257,17 @@ fn build(app: &AppHandle, v: &View) -> Result<(), String> {
             let _ = w.set_focus();
         }
         View::Window(route) => {
-            let mut d = dash::start()?;
+            let d = dash::start()?;
             let url = d.take_url(route).ok_or("no link")?;
             let port = d.port;
-            *app.state::<St>().dash.lock().unwrap() = Some(d);
+            *app.state::<St>().dash.lock().unwrap() = Some(Arc::new(d));
             let url: tauri::Url = url.parse().map_err(|_| "bad link".to_string())?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("tunlion")
+            let b = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url));
+            // WebView2 keeps visited URLs; the one-time link must not stay in
+            // its history.
+            #[cfg(windows)]
+            let b = b.incognito(true);
+            b.title("tunlion")
                 .inner_size(1100.0, 760.0)
                 .min_inner_size(720.0, 480.0)
                 // The dashboard page stays on its own origin; anything else is
@@ -246,6 +284,7 @@ fn build(app: &AppHandle, v: &View) -> Result<(), String> {
             local(app, "send", &page, "Send a file", 420.0, 520.0).resizable(false).build().map_err(|e| e.to_string())?;
         }
         View::Code => {
+            *app.state::<St>().dash.lock().unwrap() = Some(Arc::new(dash::start()?));
             local(app, "code", "code.html", "Make a code to share", 420.0, 600.0).resizable(false).build().map_err(|e| e.to_string())?;
         }
     }
@@ -275,6 +314,12 @@ fn place_popover(w: &tauri::WebviewWindow, x: i32, y: i32) {
     let _ = w.set_position(tauri::PhysicalPosition::new(px, py));
 }
 
+/// Ask the tray to open the dashboard in the browser, on `route`. The tray
+/// owns that dashboard child; this writes only the screen name, never a link.
+fn to_browser(route: &str) {
+    let _ = common::write_atomic(&common::state_file(common::OPEN_BROWSER_REQUEST), clean_route(route).as_bytes());
+}
+
 fn first_close(app: &AppHandle, label: &str) -> bool {
     if label != "main" {
         return false;
@@ -286,17 +331,57 @@ fn first_close(app: &AppHandle, label: &str) -> bool {
     }
     p.first_close_seen = true;
     common::save_prefs(&p);
+    let title = "tunlion is still running";
+    let body = format!("Find it {}. Quit from there.", common::icon_where());
     let a = app.clone();
-    app.dialog()
-        .message(format!("Find it {}. Quit from there.", common::icon_where()))
-        .title("tunlion is still running")
-        .kind(MessageDialogKind::Info)
-        .show(move |_| {
-            if let Some(w) = a.get_webview_window("main") {
-                let _ = w.destroy();
+    if notifications_available() {
+        // The design's note is a system notification, not a dialog. Hide the
+        // window at once; keep the process a moment so the notification is
+        // handed over before it exits.
+        use tauri_plugin_notification::NotificationExt;
+        if app.notification().builder().title(title).body(&body).show().is_ok() {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
             }
-        });
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let b = a.clone();
+                let _ = a.run_on_main_thread(move || {
+                    if let Some(w) = b.get_webview_window("main") {
+                        let _ = w.destroy();
+                    }
+                });
+            });
+            return true;
+        }
+    }
+    // No notification service: the same words in a dialog.
+    app.dialog().message(body).title(title).kind(MessageDialogKind::Info).show(move |_| {
+        if let Some(w) = a.get_webview_window("main") {
+            let _ = w.destroy();
+        }
+    });
     true
+}
+
+/// Is there a desktop notification service? On Linux that is a server on
+/// org.freedesktop.Notifications (asked, or D-Bus activated, through gdbus).
+/// Windows and macOS always have one.
+fn notifications_available() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    std::process::Command::new("gdbus")
+        .args([
+            "call", "--session", "--dest", "org.freedesktop.Notifications",
+            "--object-path", "/org/freedesktop/Notifications",
+            "--method", "org.freedesktop.Notifications.GetServerInformation",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Start the tray if it is not running, then turn this process into it
@@ -337,14 +422,17 @@ fn run_cli_passthrough(args: &[String]) -> ! {
     std::process::exit(c.status().ok().and_then(|s| s.code()).unwrap_or(127));
 }
 
-fn updates_apply_here() -> bool {
-    // A .deb or .rpm is updated by its package manager; the files it owns
-    // are never rewritten by the app.
-    !common::is_system_package() && (!cfg!(target_os = "linux") || common::is_appimage())
-}
-
-fn check_update() {
-    if !updates_apply_here() {
+/// The updater, run by the tray (`--check-update`, at start and daily, or
+/// from "Check for updates" with `--manual`). It creates no window.
+/// 1. Check the manifest. Nothing new: done (a manual check says so).
+/// 2. Download, and verify the minisign signature (the plugin does).
+/// 3. Ask the tray to step aside: it closes the window, stops the daemon it
+///    started, and exits, so no file of the app is running. Windows cannot
+///    replace running files.
+/// 4. Install. On Windows the NSIS installer takes over and starts the app
+///    again when done. Elsewhere this process starts the tray again.
+fn check_update(manual: bool) {
+    if !common::updates_apply_here() {
         return;
     }
     let mut p = common::prefs();
@@ -353,23 +441,87 @@ fn check_update() {
     let ctx = tauri::generate_context!();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .build(ctx)
         .expect("tauri");
     let h = app.handle().clone();
     tauri::async_runtime::spawn(async move {
+        use tauri_plugin_notification::NotificationExt;
         use tauri_plugin_updater::UpdaterExt;
-        let mut installed = false;
-        if let Ok(u) = h.updater() {
-            if let Ok(Some(update)) = u.check().await {
-                installed = update.download_and_install(|_, _| {}, || {}).await.is_ok();
+        let say = |body: &str| {
+            let _ = h.notification().builder().title("tunlion").body(body).show();
+        };
+        let update = match h.updater() {
+            Ok(u) => u.check().await,
+            Err(e) => Err(e),
+        };
+        match update {
+            Ok(Some(update)) => {
+                let bytes = match update.download(|_, _| {}, || {}).await {
+                    Ok(b) => b,
+                    Err(_) => {
+                        if manual {
+                            say("The update did not download. Try again later.");
+                        }
+                        h.exit(1);
+                        return;
+                    }
+                };
+                say(&format!("Updating tunlion to {}.", update.version));
+                // Step 3: the tray steps aside and releases its lock.
+                let _ = common::write_atomic(&common::state_file(common::PREPARE_UPDATE), b"update");
+                for _ in 0..120 {
+                    if !common::tray_running() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let _ = std::fs::remove_file(common::state_file(common::PREPARE_UPDATE));
+                let ok = update.install(bytes).is_ok();
+                // Not reached on Windows after a successful install: the
+                // installer replaces this process and relaunches the app.
+                let mut c = std::process::Command::new(common::launcher());
+                common::no_window(&mut c);
+                let _ = c.arg("--tray").spawn();
+                if !ok {
+                    say("The update could not be installed. tunlion keeps the version it had.");
+                }
+                h.exit(if ok { 0 } else { 1 });
+            }
+            Ok(None) => {
+                if manual {
+                    say(&format!("tunlion {} is up to date.", env!("CARGO_PKG_VERSION")));
+                }
+                h.exit(0);
+            }
+            Err(_) => {
+                if manual {
+                    say("Could not reach the update server.");
+                }
+                h.exit(1);
             }
         }
-        if installed {
-            let _ = common::write_atomic(&common::state_file(common::RESTART_REQUEST), b"updated");
-        }
-        h.exit(0);
     });
     app.run(|_, _| {});
+}
+
+fn no_tray_now() -> bool {
+    common::read_json::<common::Shared>(&common::state_file("state.json")).unwrap_or_default().no_tray
+}
+
+/// Close when the tray asks (UI_CLOSE_REQUEST): a normal exit, so the
+/// dashboard child ends through Drop and a pending code is cancelled.
+fn watch_close(app: AppHandle) {
+    let req = common::state_file(common::UI_CLOSE_REQUEST);
+    let _ = std::fs::remove_file(&req);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if req.exists() {
+            let _ = std::fs::remove_file(&req);
+            app.exit(0);
+            return;
+        }
+    });
 }
 
 /// WebKitGTK's DMA-BUF renderer roughly doubles the web process's memory
@@ -399,7 +551,7 @@ fn main() {
             }
             become_tray(None);
         }
-        Some("--check-update") => return check_update(),
+        Some("--check-update") => return check_update(args.iter().any(|a| a == "--manual")),
         _ => {}
     }
     let view = match parse_view(&args) {
@@ -414,11 +566,21 @@ fn main() {
             if shared.no_tray { View::Tray { at: None } } else { View::Window(String::new()) }
         }
     };
-    let hint = matches!(view, View::Tray { .. }) && {
-        let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
-        let p = common::prefs();
-        shared.no_tray && !p.no_tray_hint_seen
-    };
+    if let View::Window(route) = &view {
+        if common::browser_mode() {
+            if !common::tray_running() {
+                become_tray(Some("window"));
+            }
+            to_browser(route);
+            return;
+        }
+    }
+    // Held while this window process runs, so the tray can tell (ui.lock).
+    let _ = std::fs::create_dir_all(common::state_dir());
+    let ui_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(common::state_file("ui.lock")).ok();
+    if let Some(f) = &ui_lock {
+        let _ = f.try_lock();
+    }
     let first = view.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
@@ -427,6 +589,7 @@ fn main() {
             show(app, v);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(St { dash: Mutex::new(None), send: Arc::new(Mutex::new(None)), switching: Mutex::new(false) })
         .invoke_handler(tauri::generate_handler![
             api, open_window, quit_app, devices, pick_file, send_file, send_status, cancel_send, set_busy, close_me
@@ -445,22 +608,13 @@ fn main() {
         })
         .setup(move |app| {
             let h = app.handle().clone();
-            if hint {
-                let mut p = common::prefs();
-                p.no_tray_hint_seen = true;
-                common::save_prefs(&p);
-                h.dialog()
-                    .message("This desktop shows no tray icons. tunlion keeps running and tells you about new asks. For an icon in the top bar, turn on the AppIndicator extension (gnome-shell-extension-appindicator).")
-                    .title("tunlion")
-                    .kind(MessageDialogKind::Info)
-                    .show(|_| {});
-            }
+            watch_close(h.clone());
             show(&h, first);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("tauri");
-    app.run(|app, e| match e {
+    app.run(move |app, e| match e {
         RunEvent::ExitRequested { code: None, api, .. } => {
             if *app.state::<St>().switching.lock().unwrap() {
                 api.prevent_exit();
@@ -470,6 +624,7 @@ fn main() {
             *app.state::<St>().dash.lock().unwrap() = None;
             send::cancel(&app.state::<St>().send);
             let _ = std::fs::remove_file(common::state_file(common::BUSY));
+            let _ = &ui_lock;
         }
         _ => {}
     });

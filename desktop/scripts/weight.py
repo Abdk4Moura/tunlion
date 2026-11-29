@@ -123,6 +123,23 @@ def find_uis():
     return out
 
 
+# Process names of web content (WebKitGTK, WebView2, macOS WebKit).
+WEBVIEW_NAMES = ("WebKitWebProcess", "msedgewebview2", "com.apple.WebKit")
+
+
+def count_dashboards(cli):
+    """`tunlion dashboard` processes started from this app's tunlion."""
+    n = 0
+    for p in psutil.process_iter(["exe", "cmdline"]):
+        try:
+            cmd = p.info.get("cmdline") or []
+            if p.info.get("exe") and os.path.samefile(p.info["exe"], cli) and "dashboard" in cmd and p.status() != psutil.STATUS_ZOMBIE:
+                n += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+    return n
+
+
 def find_ui():
     u = find_uis()
     return u[0] if u else None
@@ -193,6 +210,8 @@ def main():
         "TUNLION_DESKTOP_STATE": os.path.join(work, "state"),
         "TUNLION_DESKTOP_NO_AUTOSTART": "1",
         "TUNLION_NONINTERACTIVE": "1",
+        # Browser mode must not launch a real browser on a runner.
+        "TUNLION_DESKTOP_NO_OPEN": "1",
     })
     # An identity, so the daemon and the dashboard child can start.
     init = subprocess.run([bins["tunlion"], "init", "--json", "--yes", "--name", "weight-" + SYS,
@@ -202,6 +221,11 @@ def main():
     if init.returncode != 0:
         print("weight: tunlion init failed:", init.stdout[-400:], init.stderr[-400:], file=sys.stderr)
 
+    # Measure the webview path first, whatever this platform's default for
+    # "Open the dashboard in my browser" is.
+    os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
+    with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
+        json.dump({"open_in_browser": False}, f)
     tray = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(a.settle)
     tp = psutil.Process(tray.pid)
@@ -216,18 +240,30 @@ def main():
         app, _ = split_daemon(tp)
         res[view] = weigh(app + (tree(ui) if ui else []) + webkit_xpc())
         res[view]["ui_running"] = ui is not None
+        # The window really ran: a web content process exists in the tree.
+        res[view]["webview_seen"] = any(n.split(":")[0].startswith(WEBVIEW_NAMES) for n in res[view]["procs"])
 
     res["ui_processes_while_open"] = len(find_uis())
-    for ui in find_uis():
-        for p in tree(ui):
-            try:
-                p.kill()
-            except psutil.NoSuchProcess:
-                pass
-    settle(5)
+    # The APP closes itself: the tray's polite close request, the same path
+    # Quit uses. The harness kills nothing.
+    open(os.path.join(env["TUNLION_DESKTOP_STATE"], "ui-close.request"), "w").close()
+    deadline = time.time() + 10
+    while time.time() < deadline and find_uis():
+        time.sleep(0.25)
+    settle(3)
+    res["dashboards_left_after_close"] = count_dashboards(bins["tunlion"])
     app, _ = split_daemon(tp)
     res["closed"] = weigh(app)
     res["closed"]["ui_running"] = find_ui() is not None
+
+    # Browser mode: the tray starts a dashboard child and hands its link to
+    # the OS opener (skipped here). No webview, no window process. What the
+    # app adds is the tray plus that child; the browser tab is the browser's.
+    open(os.path.join(env["TUNLION_DESKTOP_STATE"], "open-browser.request"), "w").close()
+    settle(6)
+    app, _ = split_daemon(tp)
+    res["open_browser"] = weigh(app)
+    res["open_browser"]["ui_running"] = find_ui() is not None
 
     # Quit: the tray stops the daemon it started.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
@@ -264,6 +300,19 @@ def main():
             for pat, limit in b.get("installer_mb", {}).items():
                 if n.endswith(pat):
                     over(f"installer {n} MB", mb, limit)
+        # Close releases everything: after the window closes, the tree is
+        # back to the idle number.
+        over("closed RSS MB (idle budget)", res["closed"]["rss_mb"], b.get("idle_rss_mb"))
+        over("closed RSS MB vs idle + 2", res["closed"]["rss_mb"], round(res["idle"]["rss_mb"] + 2, 1))
+        if res["open_browser"]["ui_running"]:
+            fails.append("browser mode started a window process")
+        if not res.get("init_ok"):
+            fails.append("tunlion init failed, so nothing below measured a real app")
+        for v in ("open_tray", "open_window"):
+            if not res[v]["ui_running"] or not res[v]["webview_seen"]:
+                fails.append(f"{v}: the window did not run (ui_running={res[v]['ui_running']}, webview={res[v]['webview_seen']})")
+        if res["dashboards_left_after_close"]:
+            fails.append(f"{res['dashboards_left_after_close']} dashboard child(ren) outlived the window")
         if res["closed"]["ui_running"]:
             fails.append("the window process outlived its window")
         if not res["quit_ok"] or res["daemon_left_running"]:

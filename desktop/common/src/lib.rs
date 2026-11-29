@@ -248,6 +248,176 @@ pub struct Prefs {
     pub no_tray_hint_seen: bool,
     #[serde(default)]
     pub last_update_check: u64,
+    /// "Open the dashboard in my browser". None means the platform default
+    /// (see `browser_mode`).
+    #[serde(default)]
+    pub open_in_browser: Option<bool>,
+}
+
+/// Open the dashboard window in the default browser instead of a webview?
+/// - Off by default on Windows and macOS, where the system webview is cheap
+///   and shared.
+/// - On by default on Linux. There a WebKitGTK window measured about 400 MB
+///   RSS, while browser mode adds only the dashboard child (about 14 MB RSS)
+///   to a browser the person already runs.
+pub fn browser_mode() -> bool {
+    prefs().open_in_browser.unwrap_or(cfg!(target_os = "linux"))
+}
+
+/// The window process asks the tray to open the dashboard in the browser by
+/// writing this file. Its content is the screen to open (may be empty). The
+/// tray owns the dashboard child for the browser.
+pub const OPEN_BROWSER_REQUEST: &str = "open-browser.request";
+
+/// `url` (`http://127.0.0.1:P/#k=SECRET`) with a screen in front of the
+/// secret (`#asks&k=SECRET`).
+pub fn url_with_route(url: &str, route: &str) -> Option<String> {
+    let (base, secret) = url.split_once("#k=")?;
+    Some(if route.is_empty() { format!("{base}#k={secret}") } else { format!("{base}#{route}&k={secret}") })
+}
+
+/// A running `tunlion dashboard --json`. It ends with its owner, by four
+/// mechanisms:
+/// - Drop kills it.
+/// - Its stdin is a pipe held here. With the CLI change that makes
+///   `dashboard --json` exit on stdin EOF, any death of the owner ends it,
+///   on every OS.
+/// - On Linux, PR_SET_PDEATHSIG sends it SIGTERM when the owner dies.
+/// - On Windows, a kill-on-close Job Object ends it with the owner.
+pub struct DashChild {
+    pub child: std::process::Child,
+    _stdin: Option<std::process::ChildStdin>,
+}
+
+impl Drop for DashChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Windows: put `child` in a Job Object that kills its members when the
+/// last handle to it closes, which is when this process ends.
+#[cfg(windows)]
+fn die_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            j,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        j as usize
+    });
+    unsafe {
+        AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+    }
+}
+
+/// Start `tunlion dashboard --json` and read its one line. The one-time
+/// secret arrives only on this pipe. A failure message never carries the
+/// child's output.
+///
+/// Call it from a thread that lives as long as the child should: on Linux
+/// the death signal follows the spawning THREAD.
+pub fn start_dashboard() -> Result<(DashChild, api_types::DashboardLine), String> {
+    use std::io::{BufRead, BufReader, Read as _};
+    let mut cmd = cli_command(&["dashboard", "--json"]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start tunlion: {e}"))?;
+    #[cfg(windows)]
+    die_with_us(&child);
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(out);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let _ = tx.send(line);
+        // Keep draining so the child never blocks on a full pipe.
+        let mut sink = [0u8; 4096];
+        while matches!(r.read(&mut sink), Ok(n) if n > 0) {}
+    });
+    let line = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+    match serde_json::from_str::<api_types::DashboardLine>(line.trim()) {
+        Ok(d) if d.url.starts_with("http://127.0.0.1:") && d.url.contains("#k=") => Ok((DashChild { child, _stdin: stdin }, d)),
+        _ => {
+            let exited = child.try_wait().ok().flatten().is_some();
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(if exited {
+                "tunlion is not set up on this device yet. Run `tunlion init`, or join with a code.".into()
+            } else {
+                "tunlion did not start its local page.".into()
+            })
+        }
+    }
+}
+
+/// Hand a URL to the OS opener (ShellExecute on Windows, `open` on macOS,
+/// `xdg-open` elsewhere). The URL is never logged. On macOS and Linux the
+/// opener is a short-lived child process, so the URL is in its argv for a
+/// moment; the secret in it works once and is redeemed by the page
+/// straight away. TUNLION_DESKTOP_NO_OPEN skips the opener, for the weight
+/// harness.
+pub fn open_url(url: &str) -> bool {
+    if std::env::var_os("TUNLION_DESKTOP_NO_OPEN").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(url));
+        // SW_SHOWNORMAL = 1. ShellExecuteW returns a value > 32 on success.
+        let r = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        return r as isize > 32;
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|mut c| {
+                // Reap it in the background; the browser outlives it.
+                std::thread::spawn(move || {
+                    let _ = c.wait();
+                });
+                true
+            })
+            .unwrap_or(false)
+    }
 }
 
 pub fn prefs() -> Prefs {
@@ -260,8 +430,60 @@ pub fn save_prefs(p: &Prefs) {
 
 /// The window process asks the tray to quit the whole app by creating this.
 pub const QUIT_REQUEST: &str = "quit.request";
-/// The window process asks the tray to restart itself after an update.
-pub const RESTART_REQUEST: &str = "restart.request";
+/// The tray asks the window process to close by itself (so its dashboard
+/// child and session end through Drop) by creating this.
+pub const UI_CLOSE_REQUEST: &str = "ui-close.request";
+/// The updater asks the tray to step aside before an update is installed:
+/// close the window, stop the daemon it started, release its lock and
+/// exit. On Windows the installer cannot replace files that are running.
+pub const PREPARE_UPDATE: &str = "prepare-update.request";
+
+/// Does the app update itself here? A .deb or .rpm defers to its package
+/// manager and the app never rewrites files the package owns. On Linux only
+/// an AppImage updates itself.
+pub fn updates_apply_here() -> bool {
+    !is_system_package() && (!cfg!(target_os = "linux") || is_appimage())
+}
+
+/// What identifies a process beyond its pid, which the OS reuses: its start
+/// time, as the OS reports it. None where it cannot be read.
+pub fn process_start_id(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // Field 22 of /proc/PID/stat, counted after the parenthesised name.
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &s[s.rfind(')')? + 1..];
+        return rest.split_whitespace().nth(19).map(str::to_string);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let o = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
+        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        return (!t.is_empty()).then_some(t);
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-Process -Id {pid}).StartTime.ToFileTimeUtc()")]);
+        no_window(&mut c);
+        let o = c.output().ok()?;
+        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        return (!t.is_empty() && o.status.success()).then_some(t);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The launcher that starts the tray: the AppImage file on an AppImage (its
+/// mount moves on every run), else the app's main binary.
+pub fn launcher() -> PathBuf {
+    if is_appimage() {
+        if let Some(p) = std::env::var_os("APPIMAGE") {
+            return PathBuf::from(p);
+        }
+    }
+    ui_exe()
+}
 /// Present while the window process waits on someone else (a code shown and
 /// not yet entered, or a send in flight). The tray pulses its icon then.
 pub const BUSY: &str = "busy";

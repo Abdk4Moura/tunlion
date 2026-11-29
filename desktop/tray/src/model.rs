@@ -23,9 +23,10 @@ pub enum Cmd {
     Accept { id: u64, capability: String },
     Decline(u64),
     ToggleAutostart,
+    ToggleBrowser,
     AddToPath,
     RestartOnBundled,
-    SwitchService,
+    CheckUpdate,
     Quit,
 }
 
@@ -77,6 +78,10 @@ pub struct Ctx<'a> {
     pub autostart: Option<bool>,
     pub path: &'a PathState,
     pub starting: bool,
+    /// "Open the dashboard in my browser".
+    pub browser: bool,
+    /// The app updates itself here (not a .deb or .rpm).
+    pub updates: bool,
 }
 
 fn seen(now: u64, t: Option<u64>) -> String {
@@ -133,10 +138,17 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     if let Some(why) = status.outdated() {
         m.push(Item::Label(why));
         match status.info.as_ref().and_then(|i| i.supervised.clone()) {
-            Some(sup) => m.push(Item::Action {
-                label: format!("Switch the {sup} service to this app's tunlion"),
-                cmd: Cmd::SwitchService,
-            }),
+            // A supervised daemon is the supervisor's. The app never stops
+            // it, never installs a second service beside it, and never
+            // changes its flags: it says what to change, in plain words.
+            Some(sup) => {
+                let stale = status.info.as_ref().is_some_and(|i| i.stale_binary);
+                m.push(Item::Label(if stale {
+                    format!("Restart the {sup} service to run its updated tunlion.")
+                } else {
+                    format!("Update the tunlion the {sup} service runs. The app will not start a second one.")
+                }));
+            }
             None => m.push(Item::Action { label: "Restart it on this app's tunlion".into(), cmd: Cmd::RestartOnBundled }),
         }
     }
@@ -193,6 +205,12 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     if let Some(on) = c.autostart {
         m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
     }
+    {
+        m.push(Item::Check { label: "Open the dashboard in my browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
+    }
+    if c.updates {
+        m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });
+    }
     match c.path {
         PathState::Absent => m.push(Item::Action { label: "Add tunlion to the command line".into(), cmd: Cmd::AddToPath }),
         PathState::Other { path, from } => m.push(Item::Label(match from {
@@ -231,7 +249,7 @@ mod tests {
     #[test]
     fn stopped_offers_start() {
         let snap = Snapshot::default();
-        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false });
+        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
         assert_eq!(labels(&m)[..3], ["tunlion isn't running", "-", "Start tunlion"]);
     }
 
@@ -253,7 +271,7 @@ mod tests {
             me: Some("laptop".into()),
             now: 100,
         };
-        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false });
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
         let l = labels(&m);
         assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
         assert!(l.contains(&"Waiting on you (1)".to_string()));
@@ -261,7 +279,7 @@ mod tests {
         assert!(l.contains(&"Ending soon".to_string()));
         assert!(l.contains(&"Send a file…".to_string()));
         assert_eq!(l.last().unwrap(), "Quit tunlion");
-        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false });
+        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true });
         assert_eq!(labels(&attached).last().unwrap(), "Quit app (tunlion keeps running)");
         assert!(!labels(&attached).contains(&"Add tunlion to the command line".to_string()));
     }
@@ -273,9 +291,9 @@ mod tests {
             api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: false,
             supervised: Some("systemd".into()), version: "0.9.3".into() });
         let snap = Snapshot { status: Some(s), ..Default::default() };
-        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false }));
+        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true }));
         assert_eq!(l[1], "The tunlion running now (0.9.3) is older than this app.");
-        assert_eq!(l[2], "Switch the systemd service to this app's tunlion");
+        assert_eq!(l[2], "Update the tunlion the systemd service runs. The app will not start a second one.");
         assert!(!l.iter().any(|x| x.starts_with("Restart it")));
     }
 }
