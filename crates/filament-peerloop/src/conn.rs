@@ -447,6 +447,13 @@ pub struct Link {
     /// over it (warm-hold no longer needs a pair-proof grace: it never asks to
     /// replace a live link at all).
     pub established_at: Option<Instant>,
+    /// The far end said it is a daemon (`up`): its receive loop's `caps` on
+    /// this link carried `"daemon": true`. Only such a link is a place for a
+    /// warm-reuse request (`link_manager::serves_requests`); a command process
+    /// of the same device (`shell`, `exec`, `send`) proves the same identity
+    /// on a link of its own and answers none of them. Sticky for the link:
+    /// a pid is one signaling session, so one process.
+    pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
     pub identity_device_pub: Option<[u8; 32]>,
     /// Identity cert user_pub (set when identity-expose is verified).
@@ -1002,6 +1009,19 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
     warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
 }
 
+impl Conn {
+    /// A peer's `caps` arrived on `pid`: note whether the far end said it is
+    /// the device's daemon (`"daemon": true`). Sticky: a pid is one process,
+    /// so a later `caps` without it (an older build) does not unsay it.
+    pub fn note_peer_caps(&mut self, pid: &str, caps: &Value) {
+        if caps["daemon"].as_bool() == Some(true) {
+            if let Some(l) = self.links.get_mut(pid) {
+                l.peer_daemon = true;
+            }
+        }
+    }
+}
+
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
 /// `devices_load` returned it and `record_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot
@@ -1012,6 +1032,41 @@ pub fn warm_link_for_in(
     devices: &[(String, String)],
     record_revoked: &dyn Fn(&str) -> bool,
 ) -> Option<(String, Arc<dyn Transport>)> {
+    with_link_observations(conn, devices, record_revoked, |links| {
+        match place(Work::Interactive, peer, links) {
+            Placement::Reuse { pid } => {
+                let t = conn.links.get(&pid)?.transport.clone()?;
+                Some((pid, t))
+            }
+            Placement::Establish => None,
+        }
+    })
+}
+
+/// Does any live link reach `peer` (its proven name, or an exact
+/// authenticated LAN reservation), whichever process of that device holds
+/// it? Dedup only (`Conn::has_link_to`): "a link to this device exists, do
+/// not dial another". A request is placed by [`warm_link_for_in`], which also
+/// needs the far end to be the device's daemon.
+pub fn link_reaches_in(
+    conn: &Conn,
+    peer: &str,
+    devices: &[(String, String)],
+    record_revoked: &dyn Fn(&str) -> bool,
+) -> bool {
+    with_link_observations(conn, devices, record_revoked, |links| {
+        links.iter().any(|l| crate::link_manager::eligible(l, peer))
+    })
+}
+
+/// Observe every link once, as placement sees it, and hand the observations
+/// to `f`.
+fn with_link_observations<R>(
+    conn: &Conn,
+    devices: &[(String, String)],
+    record_revoked: &dyn Fn(&str) -> bool,
+    f: impl FnOnce(&[LinkObs<'_>]) -> R,
+) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
     // asking to route a request AT that peer. `l.trusted` is a narrower thing:
     // the legacy blanket-trust flag, which a fleet link deliberately never sets
@@ -1055,15 +1110,10 @@ pub fn warm_link_for_in(
             direct: l.direct,
             idle_ms: l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms()),
             age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
+            peer_daemon: l.peer_daemon,
         })
         .collect();
-    match place(Work::Interactive, peer, &links) {
-        Placement::Reuse { pid } => {
-            let t = conn.links.get(&pid)?.transport.clone()?;
-            Some((pid, t))
-        }
-        Placement::Establish => None,
-    }
+    f(&links)
 }
 
 impl Conn {

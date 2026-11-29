@@ -407,7 +407,7 @@ mod tests {
             // Avoid ambient device-record/consent I/O: the signed grant is keyed
             // by the already-resolved device, never by the display name.
             verified_name: None, presence: Presence::Ready, direct: true,
-            direct_route: "direct-quic", established_at: None,
+            direct_route: "direct-quic", established_at: None, peer_daemon: false,
             identity_device_pub: Some(DEVICE), identity_user_pub: Some([3; 32]),
             identity_binding: cap::BindingStrength::Proven, identity_cert_expires: Some(1000),
             identity_state: cap::IdentityState::Resolved,

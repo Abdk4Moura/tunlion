@@ -2366,6 +2366,7 @@ mod tests {
                 direct: true,
                 direct_route: "direct-quic",
                 established_at: None,
+                peer_daemon: false,
                 identity_device_pub: Some(DEVICE),
                 identity_user_pub: Some(USER),
                 identity_binding: cap::BindingStrength::Proven,

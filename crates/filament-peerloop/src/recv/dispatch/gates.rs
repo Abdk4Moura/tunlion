@@ -4,10 +4,20 @@
 
 use super::*;
 
+/// The `caps` this receive loop sends on a link when it is ready: whether it
+/// offers a terminal (the browser's Shell button), and whether this process is
+/// the device's DAEMON (`up`), the one that answers what another daemon routes
+/// at a link to this device (offers, exec, pty, open, reach). A `recv` says
+/// `false`; a device's command processes (`shell`, `exec`, `send`) run no
+/// receive loop and send no `caps` at all. Pure.
+pub(super) fn caps_message(serving_shell: bool, daemon: bool) -> Value {
+    json!({ "type": "caps", "shell": serving_shell, "daemon": daemon })
+}
+
 /// The `caps` message to re-send on live links when what this machine serves
 /// changed (a grant, or the revoke of the last shell grant), else None. Pure.
-pub(super) fn caps_reannounce(was_serving_shell: bool, serving_shell: bool) -> Option<Value> {
-    (was_serving_shell != serving_shell).then(|| json!({ "type": "caps", "shell": serving_shell }))
+pub(super) fn caps_reannounce(was_serving_shell: bool, serving_shell: bool, daemon: bool) -> Option<Value> {
+    (was_serving_shell != serving_shell).then(|| caps_message(serving_shell, daemon))
 }
 
 /// Answer a dial from a device this daemon no longer recognizes (it was
