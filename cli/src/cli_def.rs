@@ -1048,8 +1048,14 @@ pub(crate) enum Cmd {
     /// one screen in your browser.
     ///
     /// It is served by this device, on 127.0.0.1 only, through a link that
-    /// works once and only for your user. Every change it makes is a local
+    /// works once. Every change it makes is a local
     /// write on this machine, the same as running the command here.
+    ///
+    /// On macOS and Windows the browser is given an owner-only page that
+    /// forwards to the link, deleted once it is used; on Linux the link is
+    /// opened directly. The link expires 30 seconds after it is opened for
+    /// you, or 10 minutes after it is printed for you to copy. Signing in
+    /// from another user's account on this machine is refused.
     ///
     /// With --json (for a program that starts it, such as a desktop app) it
     /// opens no browser and prints one line on stdout once it listens,

@@ -216,6 +216,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    # The dashboard's sign-in check: which process owns the client end of a
+    # loopback connection (GetExtendedTcpTable), and whose token it runs on.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A

@@ -346,3 +346,36 @@ pub struct DaemonInfo {
     /// The version it runs.
     pub version: String,
 }
+
+// ---------------------------------------------------------------------------
+// Opening a sign-in link in a browser
+
+/// The page a sign-in link is handed to a browser in. The link never goes on
+/// a command line: the opener writes this page to an owner-only file (0600 in
+/// a 0700 directory; an owner-only ACL on Windows), opens the FILE, and the
+/// page sends the browser on to `url` (a meta refresh, and a script that
+/// follows the page's one link, which carries `url` HTML-escaped: WebKit
+/// sometimes skips a zero-delay refresh on a file:// page). `tunlion
+/// dashboard` does this, and a
+/// desktop shell opening the dashboard in a browser does the same. Delete the
+/// file once the link is used or expires.
+pub fn redirect_page(url: &str) -> String {
+    let mut u = String::with_capacity(url.len());
+    for c in url.chars() {
+        match c {
+            '&' => u.push_str("&amp;"),
+            '<' => u.push_str("&lt;"),
+            '>' => u.push_str("&gt;"),
+            '"' => u.push_str("&quot;"),
+            '\'' => u.push_str("&#39;"),
+            c => u.push(c),
+        }
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={u}\"><title>tunlion</title></head>\
+         <body><p><a href=\"{u}\">Open the tunlion dashboard</a></p>\
+         <script>location.replace(document.links[0].href)</script></body></html>\n"
+    )
+}

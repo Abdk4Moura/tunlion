@@ -14,8 +14,31 @@
 //! - Every request must name this listener in Host (a DNS-rebinding page names
 //!   its own host) and, when the browser sends one, in Origin. Writes require
 //!   Origin.
-//! - On Linux, a connection from a different local user is refused outright,
-//!   whatever it carries.
+//! - How a browser gets the link (`open_plan`):
+//!   - macOS and Windows: the link is written into an owner-only redirect
+//!     page (0600 in a 0700 per-user directory; an owner-only ACL on
+//!     Windows) and the browser is given the page's path, so the link is on
+//!     no command line. The page is deleted when the link is used, when it
+//!     expires, or when the dashboard closes.
+//!   - Linux: the URL is opened directly. Every connection is checked for
+//!     the user it comes from (below), and confined browsers (snap, flatpak)
+//!     cannot read a page in a hidden or runtime directory. If that check
+//!     does not work on this machine (probed at start), nothing is opened
+//!     and the link is printed for the person to copy.
+//! - The link expires: 30 seconds after it is handed out when it is opened
+//!   in a browser or printed for `--json`; 10 minutes when it is printed for
+//!   a person to copy.
+//! - Another local user:
+//!   - Linux: a connection from a different user is refused outright,
+//!     whatever it carries (`/proc/net/tcp` names the peer socket's owner).
+//!   - macOS: no per-connection owner table exists, and `getpeereid` /
+//!     `LOCAL_PEERCRED` work on unix-domain sockets only. The sign-in (the
+//!     one request that trades the secret for a session) is refused unless
+//!     `lsof` finds the client end among this user's own sockets
+//!     (`platform::fs_at::loopback_peer_is_this_user`).
+//!   - Windows: the sign-in is refused unless the process owning the client
+//!     end (GetExtendedTcpTable) runs as this user (its token's user SID,
+//!     compared with ours). Same function.
 //! - It closes when the background service it started beside stops.
 //!
 //! Actions run this same binary with a fixed argument vector (no shell): every
@@ -115,11 +138,59 @@ pub(crate) struct Gate {
     secret_used: bool,
     bad_secrets: u32,
     sessions: Vec<String>,
+    /// When the link was handed out, and how long it may be redeemed after.
+    issued: std::time::Instant,
+    ttl: Duration,
+    /// The owner-only page that handed the link to a browser, deleted once
+    /// the link is used or expires.
+    link_file: Option<std::path::PathBuf>,
 }
+
+/// How long a link may wait to be opened when it is opened in a browser or
+/// handed to a program with `--json`: both use it at once.
+pub(crate) const LINK_TTL_OPENED: Duration = Duration::from_secs(30);
+/// How long a link may wait when a person copies it from the terminal
+/// (`--no-open`, or no browser could be opened).
+pub(crate) const LINK_TTL_TYPED: Duration = Duration::from_secs(10 * 60);
 
 impl Gate {
     pub(crate) fn new(port: u16, secret: String) -> Self {
-        Gate { port, secret, secret_used: false, bad_secrets: 0, sessions: Vec::new() }
+        Gate {
+            port,
+            secret,
+            secret_used: false,
+            bad_secrets: 0,
+            sessions: Vec::new(),
+            issued: std::time::Instant::now(),
+            ttl: LINK_TTL_TYPED,
+            link_file: None,
+        }
+    }
+
+    /// The link was handed out now and is good for `ttl`.
+    pub(crate) fn start_clock(&mut self, ttl: Duration) {
+        self.issued = std::time::Instant::now();
+        self.ttl = ttl;
+    }
+
+    /// The page the link was handed to the browser in; deleted with the link.
+    pub(crate) fn set_link_file(&mut self, path: std::path::PathBuf) {
+        self.link_file = Some(path);
+    }
+
+    /// Delete the link page now (the link was used, expired, or the
+    /// dashboard is closing).
+    pub(crate) fn drop_link_file(&mut self) {
+        if let Some(p) = self.link_file.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Delete the link page if the link's time is up at `now`.
+    pub(crate) fn expire_link_file(&mut self, now: std::time::Instant) {
+        if now.saturating_duration_since(self.issued) >= self.ttl {
+            self.drop_link_file();
+        }
     }
 
     fn origins(&self) -> [String; 2] {
@@ -154,17 +225,26 @@ impl Gate {
 
     /// Trade the one-time secret for a session token.
     pub(crate) fn redeem(&mut self, offered: &str, token: String) -> Result<String, Refusal> {
+        self.redeem_at(offered, token, std::time::Instant::now())
+    }
+
+    pub(crate) fn redeem_at(&mut self, offered: &str, token: String, now: std::time::Instant) -> Result<String, Refusal> {
         if self.bad_secrets >= MAX_BAD_SECRETS {
             return Err(Refusal::BadSecret("Too many wrong links. Run `tunlion dashboard` again."));
         }
         if self.secret_used {
             return Err(Refusal::BadSecret("This link was already used. Run `tunlion dashboard` again for a new one."));
         }
+        if now.saturating_duration_since(self.issued) > self.ttl {
+            self.drop_link_file();
+            return Err(Refusal::BadSecret("This link expired before it was opened. Run `tunlion dashboard` again for a new one."));
+        }
         if !ct_eq(offered.as_bytes(), self.secret.as_bytes()) {
             self.bad_secrets += 1;
             return Err(Refusal::BadSecret("That link is not this dashboard's. Run `tunlion dashboard` again."));
         }
         self.secret_used = true;
+        self.drop_link_file();
         self.sessions.push(token.clone());
         Ok(token)
     }
@@ -694,6 +774,21 @@ async fn handle(mut stream: TcpStream, gate: Arc<Mutex<Gate>>, codes: Codes) {
         write_resp(&mut stream, Resp::typed(400, &api::ErrorReply::new("bad request"))).await;
         return;
     };
+    // Where the platform cannot name the peer per connection (macOS), the
+    // sign-in is checked: it is the request that trades the link's secret
+    // for a session, and nothing else answers without one.
+    if req.method == "POST" && req.path.split('?').next() == Some("/api/session") {
+        if let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) {
+            let ours = tokio::task::spawn_blocking(move || crate::platform::fs_at::loopback_peer_is_this_user(peer, local))
+                .await
+                .ok()
+                .flatten();
+            if ours == Some(false) {
+                write_resp(&mut stream, Resp::typed(403, &api::ErrorReply::new("This dashboard belongs to another user."))).await;
+                return;
+            }
+        }
+    }
     let resp = route(req, &gate, &codes).await;
     write_resp(&mut stream, resp).await;
 }
@@ -792,6 +887,65 @@ async fn api(req: &Req, path: &str, codes: &Codes) -> Resp {
 
 /// The one stdout line of `dashboard --json`: what a program that started the
 /// dashboard needs to open it. The secret rides only in the URL's fragment.
+/// How `tunlion dashboard` hands its link to a browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenPlan {
+    /// Open the 127.0.0.1 URL itself. Linux only, where every connection is
+    /// checked for the user it comes from, so the link is no use to another
+    /// account, and where sandboxed browsers (snap, flatpak) cannot read a
+    /// page file in a hidden or runtime directory.
+    DirectUrl,
+    /// Write an owner-only redirect page and open its path (macOS, Windows).
+    LinkFile,
+    /// Open nothing; print the link for the person to copy.
+    PrintOnly,
+}
+
+/// The plan for this OS. On Linux the direct URL is used only when the
+/// per-connection user check works here (`uid_check`, probed at start); when
+/// it cannot answer (procfs hidden, a container), nothing is opened. Pure.
+pub(crate) fn open_plan(os: &str, uid_check: impl FnOnce() -> bool) -> OpenPlan {
+    match os {
+        "linux" => {
+            if uid_check() {
+                OpenPlan::DirectUrl
+            } else {
+                OpenPlan::PrintOnly
+            }
+        }
+        "macos" | "windows" => OpenPlan::LinkFile,
+        _ => OpenPlan::PrintOnly,
+    }
+}
+
+/// Whether this machine's per-connection user check answers: a loopback
+/// connection this process makes to itself must be reported as ours.
+fn peer_uid_check_works() -> bool {
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else { return false };
+    let Ok(local) = listener.local_addr() else { return false };
+    let Ok(_client) = std::net::TcpStream::connect(local) else { return false };
+    let Ok((_server, peer)) = listener.accept() else { return false };
+    crate::platform::loopback_peer_uid(peer, local) == Some(crate::platform::fs_at::current_uid())
+}
+
+/// Hand `url` (which carries the one-time secret) to a browser without
+/// putting it on any command line: write it into an owner-only redirect page
+/// in `dir` (`api_types::redirect_page`) and give `opener` the page's PATH.
+/// Returns the page, for the caller to delete when the link is used or
+/// expires; None (and no page left behind) when it could not be written or
+/// the opener failed.
+pub(crate) fn open_via_link_file(dir: &std::path::Path, url: &str, opener: &dyn Fn(&str) -> bool) -> Option<std::path::PathBuf> {
+    let name = format!("dashboard-{}.html", random_hex(8));
+    let path = crate::platform::fs_at::write_private_link(dir, &name, &api::redirect_page(url)).ok()?;
+    let opened = path.to_str().is_some_and(|arg| opener(arg));
+    if opened {
+        Some(path)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
 pub(crate) fn json_line(port: u16, secret: &str) -> api::DashboardLine {
     api::DashboardLine { api_version: api::API_VERSION, port, url: format!("http://127.0.0.1:{port}/#k={secret}") }
 }
@@ -815,14 +969,40 @@ pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str
     let gate = Arc::new(Mutex::new(Gate::new(port, secret.clone())));
     let codes: Codes = Arc::new(Mutex::new(None));
     if json {
+        // The program that started us opens it at once.
+        gate.lock().unwrap().start_clock(LINK_TTL_OPENED);
         crate::ui::json_out(&serde_json::to_value(json_line(port, &secret)).unwrap_or(Value::Null));
     } else {
         let url = format!("http://127.0.0.1:{port}/#k={secret}");
-        let opened = !no_open && crate::platform::open_in_browser(&url);
+        // A browser opened for the person uses the link at once.
+        gate.lock().unwrap().start_clock(LINK_TTL_OPENED);
+        let plan = if no_open { OpenPlan::PrintOnly } else { open_plan(std::env::consts::OS, peer_uid_check_works) };
+        let (opened, link) = match plan {
+            OpenPlan::PrintOnly => (false, None),
+            OpenPlan::DirectUrl => (crate::platform::open_in_browser(&url), None),
+            OpenPlan::LinkFile => {
+                let page = crate::platform::fs_at::link_dir()
+                    .and_then(|dir| open_via_link_file(&dir, &url, &|arg| crate::platform::open_in_browser(arg)));
+                (page.is_some(), page)
+            }
+        };
+        let ttl = if opened { LINK_TTL_OPENED } else { LINK_TTL_TYPED };
+        if let Some(path) = link {
+            gate.lock().unwrap().set_link_file(path);
+            // Gone when the link expires, if nobody used it first.
+            let g = gate.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ttl + Duration::from_millis(100)).await;
+                g.lock().unwrap().expire_link_file(std::time::Instant::now());
+            });
+        } else if !opened {
+            gate.lock().unwrap().start_clock(ttl);
+        }
         crate::ui::say(&format!(
-            "  dashboard for {} {}\n  {url}\n  the link works once and only from this user on this machine. Ctrl-C stops it.",
+            "  dashboard for {} {}\n  {url}\n  the link works once, within {}, on this machine. Ctrl-C stops it.",
             crate::display_name(),
             if opened { "opened in your browser" } else { "is ready: open this link in a browser on this machine" },
+            if opened { "30 seconds".to_string() } else { format!("{} minutes", ttl.as_secs() / 60) },
         ));
     }
 
@@ -861,6 +1041,7 @@ pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str
         }
         _ = tokio::signal::ctrl_c() => {}
     }
+    gate.lock().unwrap().drop_link_file();
     Ok(())
 }
 
@@ -958,6 +1139,114 @@ mod tests {
             Err(Refusal::BadOrigin)
         );
         assert!(g.check_site(&req("GET", "/api/state", &[h, ("sec-fetch-site", "same-origin")])).is_ok());
+    }
+
+    /// A link opened for the person is good for 30 seconds; one a person
+    /// copies, 10 minutes. Late is refused without counting as a wrong guess.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tl-dash-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// The opener (the browser's command line) gets the page's path, never
+    /// the link; the page holds the link.
+    #[test]
+    fn the_opener_never_sees_the_secret() {
+        let dir = scratch("argv").join("links");
+        let secret = "c".repeat(64);
+        let url = format!("http://127.0.0.1:7420/#k={secret}");
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let page = open_via_link_file(&dir, &url, &|arg| {
+            seen.borrow_mut().push(arg.to_string());
+            true
+        })
+        .unwrap();
+        let args = seen.into_inner();
+        assert_eq!(args.len(), 1);
+        assert!(!args[0].contains(&secret), "the opener was given the secret: {}", args[0]);
+        assert_eq!(std::path::Path::new(&args[0]), page.as_path());
+        assert!(std::fs::read_to_string(&page).unwrap().contains(&url));
+        // An opener that fails leaves no page behind.
+        assert!(open_via_link_file(&dir, &url, &|_| false).is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a failed open left a page");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn the_link_page_goes_when_the_link_is_used_or_expires() {
+        let base = scratch("page");
+        let dir = base.join("links");
+        let secret = "d".repeat(64);
+        // Used: deleted on redemption.
+        let page = open_via_link_file(&dir, "http://127.0.0.1:1/#k=x", &|_| true).unwrap();
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_OPENED);
+        g.set_link_file(page.clone());
+        assert!(page.exists());
+        g.redeem(&secret, "t".into()).unwrap();
+        assert!(!page.exists(), "the page outlived its redemption");
+        // Expired: deleted when its time is up, not before.
+        let page = open_via_link_file(&dir, "http://127.0.0.1:1/#k=y", &|_| true).unwrap();
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_OPENED);
+        g.set_link_file(page.clone());
+        let t0 = g.issued;
+        g.expire_link_file(t0 + Duration::from_secs(10));
+        assert!(page.exists(), "deleted before the link expired");
+        g.expire_link_file(t0 + LINK_TTL_OPENED);
+        assert!(!page.exists(), "the page outlived the link");
+        // A late redemption also clears it.
+        let page = open_via_link_file(&dir, "http://127.0.0.1:1/#k=z", &|_| true).unwrap();
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_OPENED);
+        g.set_link_file(page.clone());
+        let t0 = g.issued;
+        assert!(g.redeem_at(&secret, "t".into(), t0 + Duration::from_secs(31)).is_err());
+        assert!(!page.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Linux opens the URL directly only when its per-connection user check
+    /// works, and otherwise opens nothing; macOS and Windows use the page.
+    #[test]
+    fn the_open_plan_per_os() {
+        assert_eq!(open_plan("linux", || true), OpenPlan::DirectUrl);
+        assert_eq!(open_plan("linux", || false), OpenPlan::PrintOnly, "Linux must fail closed");
+        assert_eq!(open_plan("macos", || panic!("macOS does not need the probe")), OpenPlan::LinkFile);
+        assert_eq!(open_plan("windows", || panic!("Windows does not need the probe")), OpenPlan::LinkFile);
+        assert_eq!(open_plan("freebsd", || true), OpenPlan::PrintOnly);
+        assert_eq!(open_plan("android", || true), OpenPlan::PrintOnly);
+    }
+
+    /// On Linux the probe answers on an ordinary machine (and CI): a
+    /// self-connection is reported as this user's.
+    #[test]
+    fn the_uid_probe_answers_on_linux() {
+        if std::env::consts::OS == "linux" {
+            assert!(peer_uid_check_works(), "/proc/net/tcp did not name this user for a self-connection");
+        }
+    }
+
+    #[test]
+    fn the_link_expires() {
+        let secret = "a".repeat(64);
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_OPENED);
+        let t0 = g.issued;
+        assert!(matches!(g.redeem_at(&secret, "t".into(), t0 + Duration::from_secs(31)), Err(Refusal::BadSecret(m)) if m.contains("expired")));
+        assert_eq!(g.bad_secrets, 0, "a late link is not a wrong one");
+        assert_eq!(g.redeem_at(&secret, "t".into(), t0 + Duration::from_secs(29)).unwrap(), "t");
+
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_TYPED);
+        let t0 = g.issued;
+        assert!(g.redeem_at(&secret, "u".into(), t0 + Duration::from_secs(9 * 60)).is_ok());
+        let mut g = Gate::new(7420, secret.clone());
+        g.start_clock(LINK_TTL_TYPED);
+        let t0 = g.issued;
+        assert!(g.redeem_at(&secret, "u".into(), t0 + Duration::from_secs(11 * 60)).is_err());
+        assert!(LINK_TTL_OPENED <= Duration::from_secs(30));
     }
 
     #[test]

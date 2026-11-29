@@ -32,6 +32,7 @@ on:
       - "frontend/**"
       - "backend/**"
       - "cli/dashboard-dist/**"
+      - "cli/tests/fixtures/dashboard-redirect.html"
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
   pull_request:
@@ -39,6 +40,7 @@ on:
       - "frontend/**"
       - "backend/**"
       - "cli/dashboard-dist/**"
+      - "cli/tests/fixtures/dashboard-redirect.html"
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
 
@@ -168,6 +170,12 @@ jobs:
       # covered by cli/tests/dashboard-gates.sh and the lab run).
       - name: dashboard-ui
         run: node frontend/tests/dashboard-ui.spec.cjs
+
+      # macOS and Windows hand the dashboard link to the browser in an
+      # owner-only redirect page (api_types::redirect_page, pinned to this
+      # fixture): opened from file://, it must reach the link, fragment intact.
+      - name: dashboard-redirect
+        run: node frontend/tests/dashboard-redirect.spec.cjs
 
       # The tray body a desktop shell shows from its icon. Built to its own
       # directory (not into the CLI), then driven at popover size.

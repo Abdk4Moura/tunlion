@@ -11,6 +11,8 @@
 #   O  a session request from another Origin, or with no Origin, is refused.
 #   S  a wrong secret is refused; the right one gives an HttpOnly,
 #      SameSite=Strict cookie; the same secret a second time is refused.
+#   U  a connection from another local user (a second account made with
+#      sudo useradd) is refused 403 before anything is read.
 #   A  the API answers only with the session cookie, and reports this device.
 #   W  actions take only stored devices and shaped values: an unknown device,
 #      a flag in the device slot, and an unknown verb are refused 400.
@@ -94,6 +96,29 @@ else
   bad "S secret exchange ($s1/$s2/$s3)"
 fi
 CK="Cookie: tl_dash=$TOKEN"
+
+# ---------------------------------------------------------------------- U --
+# A connection from another local user is refused before anything is read
+# (/proc/net/tcp names the client socket's owner). Needs a second account:
+# CI runners allow `sudo useradd`; without it the gate says so and fails.
+say "U: a connection from another local user is refused"
+OTHER="tlgate$$"
+if sudo -n true 2>/dev/null && sudo -n useradd -M -s /usr/sbin/nologin "$OTHER" 2>/dev/null; then
+  # Its answer on stdout: the other account cannot write into $WORK.
+  uout=$(cd / && sudo -n -u "$OTHER" curl -s -w '\n%{http_code}' "$B/" 2>/dev/null)
+  u1=$(printf '%s\n' "$uout" | tail -1)
+  ubody=$(printf '%s\n' "$uout" | sed '$d')
+  u2=$(code "$B/")
+  sudo -n userdel "$OTHER" >/dev/null 2>&1
+  echo "## other user -> $u1 ($ubody), this user -> $u2"
+  if [ "$u1" = 403 ] && echo "$ubody" | grep -q "belongs to another user" && [ "$u2" = 200 ]; then
+    ok "U: a connection from another local user is refused (403); this user's is served"
+  else
+    bad "U other-user refusal ($u1/$u2)"
+  fi
+else
+  bad "U: cannot run as a second local user here (needs passwordless sudo and useradd)"
+fi
 
 # ---------------------------------------------------------------------- A --
 say "A: the API needs the session"
