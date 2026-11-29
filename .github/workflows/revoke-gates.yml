@@ -247,8 +247,9 @@ jobs:
             # control + E1..E7 (an earlier end cuts held exec and forward and
             # refuses every new entry point; a later end cannot revive it) +
             # B0..B3 (through --on a later end needs the target's consent and
-            # does not extend the access).
-            [cli/tests/grant-for-gates.sh]=15
+            # does not extend the access) + BC0 and B4/B5 (an exec and a shell
+            # held on the target are closed after the end).
+            [cli/tests/grant-for-gates.sh]=18
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
             # one changes nothing).

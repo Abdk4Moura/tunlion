@@ -30,6 +30,7 @@ The CLI package is `tunlion` **0.9.2** on crates.io (it was `filament-cli` throu
 - `docs/design*/` contains proposals and implementation records. Read each document's status before relying on it.
 - `docs/cli-resilience.md` and `docs/resilience.md` are failure ledgers; their named gates are the evidence for verified fixes.
 - Access ends (`grant --for`, invitation `--expires`) bind every per-device grant path, but a daemon run with blanket `up --shell` admits every device to shell regardless (#244). See [the fleet guide](../fleet.md#set-when-access-ends).
+- Through `grant --on`, an end on another device is re-checked on every tick by the target's exec and shell sessions, so a held one closes when the end passes. A sibling cannot open a forward today (it has no record of its sibling, and owner grants carry only transfer, shell and mount); if sibling forwards are added, their streams need the same per-tick end re-check.
 - Product-specific compute/GPU work is intentionally outside Filament core; `docs/design-product-interface.md` remains a design for the local product interface.
 
 ## Open design directions

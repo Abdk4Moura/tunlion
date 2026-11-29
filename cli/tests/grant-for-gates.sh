@@ -33,8 +33,17 @@
 #   B1  a LATER end through --on is refused as needing charlie's consent
 #       (exit 2) and the authored end is unchanged
 #   B2  a plain `grant --on` (no end) over the bounded grant is refused the same
+#   BC0 CONTROL: an exec and a shell bravo holds open on charlie are both
+#       alive just before the end
 #   B3  after the end, bravo's exec on charlie is refused: the refused later
 #       end did NOT extend the access
+#   B4  the held exec on charlie was closed after the end, nonzero
+#   B5  the held shell on charlie was closed after the end, nonzero
+#
+# No forward is held in Part B: `forward` names a device this one has a
+# record for, and bravo knows charlie only as a sibling, so it refuses before
+# connecting; an owner grant does not carry forward either (transfer, shell,
+# mount only).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -53,7 +62,7 @@ EXP=90
 # The earlier end E0 sets, counted from when it is set.
 SHORT=20
 # The --on end B0 sets.
-BEXP=40
+BEXP=60
 # Live re-check cadence (5 s) with room for a loaded runner, as in
 # invite-expiry-gates.
 BOUND=15
@@ -312,6 +321,15 @@ else
   bad "gateB0: the positive control failed (grant rc=$rcB0, end '$BEND', exec rc=$rcB0x)"
 fi
 
+say "holding an exec and a shell from bravo on charlie"
+( timeout 300 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" exec charlie -- /bin/sleep 600 \
+    </dev/null >"$WORK/bh-exec.out" 2>"$WORK/bh-exec.err"; echo $? >"$WORK/bh-exec.rc" ) &
+BH_EXEC=$!; FIX_PIDS+=($BH_EXEC)
+( timeout 300 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" shell charlie -- \
+    'for i in $(seq 1 300); do echo TICK-$i; sleep 1; done' </dev/null >"$WORK/bh-pty.out" 2>"$WORK/bh-pty.err"; echo $? >"$WORK/bh-pty.rc" ) &
+BH_PTY=$!; FIX_PIDS+=($BH_PTY)
+sleep 5
+
 # ==================================================================== GATE B1 ==
 say "B1: a later end through --on needs charlie's consent"
 "${O_ENV[@]}" "$BIN" grant bravo shell --on charlie --for 1h >"$WORK/B1.out" 2>&1 </dev/null
@@ -334,9 +352,21 @@ else
   bad "gateB2: a plain grant --on removed the end (rc=$rcB2, authored end '$(authored_end)')"
 fi
 
+# =================================================================== GATE BC0 ==
+say "BC0: the sessions held on charlie are alive just before the end"
+sleep $(( BEND - $(now) - 3 ))
+pticks=$(grep -c "TICK-" "$WORK/bh-pty.out" 2>/dev/null || true)
+if [ ! -f "$WORK/bh-exec.rc" ] && [ ! -f "$WORK/bh-pty.rc" ] && [ "${pticks:-0}" -ge 1 ]; then
+  ok "gateBC0: the held exec and shell ($pticks ticks) on charlie are alive 3s before the end"
+else
+  echo "## exec rc=$(cat "$WORK/bh-exec.rc" 2>/dev/null) pty rc=$(cat "$WORK/bh-pty.rc" 2>/dev/null) pty ticks=$pticks"
+  tail -3 "$WORK/bh-exec.err" "$WORK/bh-pty.err" 2>/dev/null
+  bad "gateBC0: a session held on charlie was gone BEFORE the end, so a cut after it proves nothing"
+fi
+
 # ==================================================================== GATE B3 ==
 say "B3: after the end, the refused later end did not extend the access"
-sleep $(( BEND - $(now) + 3 ))
+sleep $(( BEND - $(now) + BOUND ))
 fs_cli 60 as_node bravo exec charlie -- echo B3-MARK; rcB3=$(fs_rc)
 echo "## now $(now), end $BEND, exec rc=$rcB3"
 HELD_MAX=$(python3 -c "
@@ -349,6 +379,26 @@ if [ "$rcB3" = 4 ] && ! fs_out | grep -q B3-MARK && [ -n "$HELD_MAX" ] && [ "$HE
 else
   fs_out | tail -3
   bad "gateB3: the access outlived its end (exec rc=$rcB3, charlie's held end '$HELD_MAX', end $BEND)"
+fi
+
+# ==================================================================== GATE B4 ==
+say "B4: the exec held on charlie was closed after the end"
+rcB4=$(cat "$WORK/bh-exec.rc" 2>/dev/null)
+echo "## held exec rc='$rcB4'"; tail -3 "$WORK/bh-exec.err" 2>/dev/null
+if [ -n "$rcB4" ] && [ "$rcB4" != 0 ] && [ "$rcB4" != 124 ]; then
+  ok "gateB4: the exec bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB4)"
+else
+  bad "gateB4: the exec held on charlie outlived the end (rc='$rcB4')"
+fi
+
+# ==================================================================== GATE B5 ==
+say "B5: the shell held on charlie was closed after the end"
+rcB5=$(cat "$WORK/bh-pty.rc" 2>/dev/null)
+echo "## held shell rc='$rcB5'"; tail -3 "$WORK/bh-pty.err" 2>/dev/null
+if [ -n "$rcB5" ] && [ "$rcB5" != 0 ] && [ "$rcB5" != 124 ]; then
+  ok "gateB5: the shell bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB5)"
+else
+  bad "gateB5: the shell held on charlie outlived the end (rc='$rcB5')"
 fi
 
 kill -0 "$OWNER_PID" 2>/dev/null || bad "owner daemon died during the gates"
