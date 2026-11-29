@@ -225,9 +225,10 @@ ok "install-sh and unmanaged copies take the self-update path"
 step "upgrade stable $S1 -> $S2, with a daemon running"
 for x in dx rx; do
   $x "mkdir -p /tmp/fake && printf '#!/bin/sh\nwhile :; do sleep 5; done\n' > /tmp/fake/tunlion && chmod +x /tmp/fake/tunlion"
-  $x "(/tmp/fake/tunlion up >/dev/null 2>&1 &) ; sleep 0.5"
+  $x "(/tmp/fake/tunlion up >/dev/null 2>&1 & echo \$! > /tmp/fake/pid) ; sleep 0.5"
   # The stand-in must look like `tunlion up` to the package script's /proc scan.
-  $x "grep -l 'fake/tunlion' /proc/[0-9]*/cmdline 2>/dev/null | grep -q ." \
+  # By its recorded pid: a /proc grep for the name would match the grep itself.
+  $x "tr '\\000' ' ' < /proc/\$(cat /tmp/fake/pid)/cmdline | grep -q '/tmp/fake/tunlion up'" \
     || fail "the stand-in daemon is not running"
 done
 publish stable "$S2"
@@ -243,7 +244,7 @@ echo "$out"
 grep -q "still on the previous binary" <<<"$out" || fail "rpm %post printed no restart advice"
 rx "tunlion --version"
 ok "dnf upgrade $S1 -> $S2, %post printed the restart advice"
-for x in dx rx; do $x "pkill -f '/tmp/fake/tunlion up' || kill \$(grep -l 'fake/tunlion' /proc/[0-9]*/cmdline 2>/dev/null | cut -d/ -f3) 2>/dev/null || true"; done
+for x in dx rx; do $x "kill \$(cat /tmp/fake/pid) 2>/dev/null || true"; done
 
 step "edge suite: switch, install $E1, upgrade to $E2"
 sources edge | docker exec -i pkg-deb tee /etc/apt/sources.list.d/tunlion.sources >/dev/null
@@ -273,9 +274,12 @@ dx "apt-cache madison tunlion | grep -qF '$BASE'" && fail "apt still offers tunl
 ok "apt refuses the suite when the keyring holds a different key"
 dx "install -m 0644 /tmp/tunlion.asc /etc/apt/keyrings/tunlion.asc && apt-get update -q >/dev/null"
 rx "install -m 0644 /tmp/wrong.asc /etc/pki/rpm-gpg/tunlion.asc && rpm -e gpg-pubkey --allmatches >/dev/null 2>&1 || true"
-if rx "dnf -y --refresh makecache >/dev/null 2>&1 && dnf -y reinstall tunlion >/dev/null 2>&1"; then
-  fail "dnf accepted metadata or a package signed by a key it does not trust"
-fi
+# Only our repository, so a flaky distro mirror cannot make this pass.
+out="$(rx "dnf -y --refresh --disablerepo='*' --enablerepo=tunlion-edge makecache 2>&1 \
+  && dnf -y --disablerepo='*' --enablerepo=tunlion-edge reinstall tunlion 2>&1 && echo rc=0 || echo rc=\$?")"
+echo "$out"
+grep -q "rc=0$" <<<"$out" && fail "dnf accepted metadata or a package signed by a key it does not trust"
+grep -qiE "signature|gpg|pgp|public key|NOKEY" <<<"$out" || fail "dnf failed, but not on the signature"
 rx "install -m 0644 /tmp/tunlion.asc /etc/pki/rpm-gpg/tunlion.asc && rpm --import /etc/pki/rpm-gpg/tunlion.asc"
 ok "dnf refuses repomd/packages when gpgkey is a different key"
 
