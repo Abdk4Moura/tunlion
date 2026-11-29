@@ -22,13 +22,34 @@
 //! waits behind it, so a peer's events are still handled in the order they
 //! arrived. A link event is held before it is staged, and staged when it is
 //! handed back, so the source checks run against the links as they are then.
+//!
+//! Each read carries the sequence number it was queued with (`ReadSeq`), and
+//! its result is applied only to the requests that queued it: a result that
+//! names another read is dropped, and those requests keep waiting for their
+//! own. Nothing is ever re-queued on a timer while a read can still come
+//! back (the lane runs one job at a time, so a slow read is not a lost one):
+//! a read whose job panicked comes back as `StoreDone::ReadLost`, and only
+//! then are its requests taken into a new read.
 
 use super::*;
 use std::collections::VecDeque;
 
-/// A read in flight that has not come back after this long (its lane job
-/// panicked) is queued again.
-const HELD_READ_STALE: Duration = Duration::from_secs(60);
+/// The sequence number of a read queued on the read lane. The lane runs its
+/// jobs one at a time, in order, so a lower number is a read queued, and
+/// applied, before a higher one.
+pub(super) type ReadSeq = u64;
+
+/// The loop's counter of read-lane reads (held events, warm-link control
+/// requests, devices scans share it, so their order is the lane's).
+#[derive(Default)]
+pub(super) struct ReadSeqs(ReadSeq);
+
+impl ReadSeqs {
+    pub(super) fn next(&mut self) -> ReadSeq {
+        self.0 += 1;
+        self.0
+    }
+}
 
 /// Past this many waiting events, the oldest known-peer announcement is
 /// dropped for each new one.
@@ -37,8 +58,8 @@ const HELD_MAX: usize = 1024;
 #[derive(Default)]
 pub(super) struct HeldReads {
     waiting: VecDeque<Ev>,
-    inflight: Option<(Instant, Vec<Ev>)>,
-    ready: VecDeque<(Ev, Option<Arc<crate::conn::StoreView>>)>,
+    inflight: Option<(ReadSeq, Vec<Ev>)>,
+    ready: VecDeque<(ReadSeq, Ev, Option<Arc<crate::conn::StoreView>>)>,
 }
 
 /// Does `ev` itself need the store read (it dials or adopts on a held
@@ -112,7 +133,7 @@ impl HeldReads {
         self.waiting
             .iter()
             .chain(self.inflight.iter().flat_map(|(_, evs)| evs.iter()))
-            .chain(self.ready.iter().map(|(e, _)| e))
+            .chain(self.ready.iter().map(|(_, e, _)| e))
             .any(|e| mentions(e, pid))
     }
 
@@ -160,21 +181,16 @@ impl HeldReads {
     }
 
     /// When no read is in flight and events wait: take them into a read and
-    /// return true (the caller queues it). A read that never came back is
-    /// retried with its events first.
-    pub(super) fn start_read(&mut self) -> bool {
-        if self.inflight.as_ref().is_some_and(|(at, _)| at.elapsed() >= HELD_READ_STALE) {
-            if let Some((_, evs)) = self.inflight.take() {
-                for e in evs.into_iter().rev() {
-                    self.waiting.push_front(e);
-                }
-            }
-        }
+    /// return its number (the caller queues it with that number). A read in
+    /// flight is never replaced, however long it takes: only its own result
+    /// (`read_done`) or its loss (`read_lost`) ends it.
+    pub(super) fn start_read(&mut self, seqs: &mut ReadSeqs) -> Option<ReadSeq> {
         if self.inflight.is_some() || self.waiting.is_empty() {
-            return false;
+            return None;
         }
-        self.inflight = Some((Instant::now(), self.waiting.drain(..).collect()));
-        true
+        let seq = seqs.next();
+        self.inflight = Some((seq, self.waiting.drain(..).collect()));
+        Some(seq)
     }
 
     /// Does the read in flight hand back a file offer (so it must read the
@@ -191,19 +207,178 @@ impl HeldReads {
             .is_some_and(|(_, evs)| evs.iter().any(|e| matches!(e, Ev::DirectReady(..))))
     }
 
-    /// The read is applied: its events are ready, in arrival order.
-    pub(super) fn read_done(&mut self, view: Arc<crate::conn::StoreView>) {
+    /// Is read `seq` the one in flight?
+    pub(super) fn inflight_is(&self, seq: ReadSeq) -> bool {
+        self.inflight.as_ref().is_some_and(|(s, _)| *s == seq)
+    }
+
+    /// Read `seq` is applied: when it is the read in flight, its events are
+    /// ready, in arrival order, and true. A result for any other read is
+    /// dropped (false): it was not read for the events waiting now.
+    pub(super) fn read_done(&mut self, seq: ReadSeq, view: Arc<crate::conn::StoreView>) -> bool {
+        if self.inflight.as_ref().map(|(s, _)| *s) != Some(seq) {
+            return false;
+        }
+        let Some((_, evs)) = self.inflight.take() else { return false };
+        for e in evs {
+            let v = needs_read(&e).then(|| view.clone());
+            self.ready.push_back((seq, e, v));
+        }
+        true
+    }
+
+    /// Read `seq` will never come back (its job panicked): when it is the
+    /// read in flight, its events wait again, first, for a new read.
+    pub(super) fn read_lost(&mut self, seq: ReadSeq) -> bool {
+        if self.inflight.as_ref().map(|(s, _)| *s) != Some(seq) {
+            return false;
+        }
         if let Some((_, evs)) = self.inflight.take() {
-            for e in evs {
-                let v = needs_read(&e).then(|| view.clone());
-                self.ready.push_back((e, v));
+            for e in evs.into_iter().rev() {
+                self.waiting.push_front(e);
             }
         }
+        true
+    }
+
+    /// The oldest read whose events are not all handled yet (in flight, or
+    /// back and waiting to be handled).
+    pub(super) fn oldest_read(&self) -> Option<ReadSeq> {
+        self.inflight.iter().map(|(s, _)| *s).chain(self.ready.iter().map(|(s, _, _)| *s)).min()
     }
 
     /// The next event to handle, with the read it is handled against (none
     /// for an event that only waited behind one).
     pub(super) fn next_ready(&mut self) -> Option<(Ev, Option<Arc<crate::conn::StoreView>>)> {
-        self.ready.pop_front()
+        self.ready.pop_front().map(|(_, e, v)| (e, v))
+    }
+}
+
+/// Requests that wait for a store read made after they arrived and are then
+/// served against it, with none of the event ordering `HeldReads` keeps (the
+/// warm-link control requests). The same rules: one read in flight, never
+/// replaced on a timer, a result applied only to the requests that queued it.
+pub(super) struct ReadBatch<T> {
+    waiting: Vec<T>,
+    inflight: Option<(ReadSeq, Vec<T>)>,
+    ready: VecDeque<(ReadSeq, T, Arc<crate::conn::StoreView>)>,
+}
+
+impl<T> Default for ReadBatch<T> {
+    fn default() -> Self {
+        Self { waiting: Vec::new(), inflight: None, ready: VecDeque::new() }
+    }
+}
+
+impl<T> ReadBatch<T> {
+    pub(super) fn push(&mut self, t: T) {
+        self.waiting.push(t);
+    }
+
+    /// As `HeldReads::start_read`.
+    pub(super) fn start_read(&mut self, seqs: &mut ReadSeqs) -> Option<ReadSeq> {
+        if self.inflight.is_some() || self.waiting.is_empty() {
+            return None;
+        }
+        let seq = seqs.next();
+        self.inflight = Some((seq, std::mem::take(&mut self.waiting)));
+        Some(seq)
+    }
+
+    /// As `HeldReads::read_done`.
+    pub(super) fn read_done(&mut self, seq: ReadSeq, view: Arc<crate::conn::StoreView>) -> bool {
+        if self.inflight.as_ref().map(|(s, _)| *s) != Some(seq) {
+            return false;
+        }
+        let Some((_, reqs)) = self.inflight.take() else { return false };
+        self.ready.extend(reqs.into_iter().map(|r| (seq, r, view.clone())));
+        true
+    }
+
+    /// As `HeldReads::read_lost`.
+    pub(super) fn read_lost(&mut self, seq: ReadSeq) -> bool {
+        if self.inflight.as_ref().map(|(s, _)| *s) != Some(seq) {
+            return false;
+        }
+        if let Some((_, reqs)) = self.inflight.take() {
+            self.waiting.splice(0..0, reqs);
+        }
+        true
+    }
+
+    pub(super) fn oldest_read(&self) -> Option<ReadSeq> {
+        self.inflight.iter().map(|(s, _)| *s).chain(self.ready.iter().map(|(s, _, _)| *s)).min()
+    }
+
+    pub(super) fn next_ready(&mut self) -> Option<(T, Arc<crate::conn::StoreView>)> {
+        self.ready.pop_front().map(|(_, t, v)| (t, v))
+    }
+}
+
+/// One read at a time, for something that is not a queue of requests (the
+/// devices scan and the waiters it answers): started with a number, ended
+/// only by the result or the loss that names that number.
+pub(super) struct ReadSlot<T> {
+    inflight: Option<(ReadSeq, T)>,
+}
+
+impl<T> Default for ReadSlot<T> {
+    fn default() -> Self {
+        Self { inflight: None }
+    }
+}
+
+impl<T> ReadSlot<T> {
+    pub(super) fn is_busy(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    /// Start a read (none may be in flight): its number.
+    pub(super) fn start(&mut self, seqs: &mut ReadSeqs, t: T) -> ReadSeq {
+        debug_assert!(self.inflight.is_none(), "a read started over one in flight");
+        let seq = seqs.next();
+        self.inflight = Some((seq, t));
+        seq
+    }
+
+    /// Read `seq` came back (or was lost): what it was started with, when it
+    /// is the read in flight. `None` for any other read: its result is
+    /// dropped, and the read in flight still waits for its own.
+    pub(super) fn take_for(&mut self, seq: ReadSeq) -> Option<T> {
+        if self.inflight.as_ref().map(|(s, _)| *s) != Some(seq) {
+            return None;
+        }
+        self.inflight.take().map(|(_, t)| t)
+    }
+}
+
+/// Answers that wait for the requests read before them to be decided. A
+/// `revocation-sync` is answered by the devices scan read after it, and its
+/// answer means the store is applied: so it waits until every held event and
+/// warm-link request whose read was queued before that scan has been handled
+/// (each was decided on a read from before the write the answer reports).
+pub(super) struct AfterReads<T> {
+    pending: Vec<(ReadSeq, T)>,
+}
+
+impl<T> Default for AfterReads<T> {
+    fn default() -> Self {
+        Self { pending: Vec::new() }
+    }
+}
+
+impl<T> AfterReads<T> {
+    /// Hold `t` until no read before `seq` has anything left to handle.
+    pub(super) fn defer(&mut self, seq: ReadSeq, t: T) {
+        self.pending.push((seq, t));
+    }
+
+    /// The answers free to go, given the oldest read with something left to
+    /// handle (`None`: nothing is left).
+    pub(super) fn release(&mut self, oldest: Option<ReadSeq>) -> Vec<T> {
+        let free = |seq: ReadSeq| oldest.is_none_or(|o| o > seq);
+        let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|(s, _)| free(*s));
+        self.pending = keep;
+        go.into_iter().map(|(_, t)| t).collect()
     }
 }

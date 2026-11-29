@@ -2169,7 +2169,7 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
             }
-            crate::identity::resolve_peer_identity_in(existing, self.store_view.as_deref());
+            crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if expected_secret.is_some() {
                 existing.expected_secret = expected_secret;
             }
@@ -2232,7 +2232,7 @@ impl Conn {
             // Resolve now, not at the later ready event: a delegated (invited)
             // record must get its ceiling before anything can be gated on it.
             if let Some(link) = self.links.get_mut(pid) {
-                crate::identity::resolve_peer_identity_in(link, self.store_view.as_deref());
+                crate::identity::resolve_peer_identity_in(link, crate::conn::slot_view(&self.store_view).as_deref());
             }
         }
         // Replay anything the standby buffered before adoption. The tags remain,

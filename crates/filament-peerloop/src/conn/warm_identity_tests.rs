@@ -7769,3 +7769,32 @@ async fn an_ack_on_a_current_link_of_the_same_pid_completes_the_cut() {
     assert!(closed_within(&cut, Duration::from_millis(500)).await, "not closed after the ack");
     assert_eq!(again.closes.load(Ordering::Relaxed), 0, "the current link was closed");
 }
+
+/// A store view set for one event's handler is gone once its scope ends,
+/// however the handler ends (here, the loop pass cut short), so nothing the
+/// loop runs next (`pump_builds` installing a build, an adoption) answers a
+/// store question from it: each reads the store as it is then.
+#[tokio::test]
+async fn a_store_view_never_outlives_its_handler() {
+    let host = TestHost {
+        devices: vec![("now".into(), "s-now".into())],
+        revoked_records: vec!["now".into()],
+        ..Default::default()
+    };
+    let (conn, _far, _rx) = test_conn_with_host(Arc::new(host)).await;
+    let view = Arc::new(StoreView { devices: vec![("then".into(), "s-then".into())], ..Default::default() });
+    for pass in 0..2 {
+        let _scope = conn.scope_store_view((pass == 0).then(|| view.clone()));
+        if pass == 0 {
+            assert_eq!(conn.store_devices(), vec![("then".to_string(), "s-then".to_string())]);
+            assert!(!conn.store_record_revoked("now"), "the handler answers from its view");
+            continue;
+        }
+        assert!(conn.store_view().is_none(), "the previous handler's view leaked");
+        assert_eq!(conn.store_devices(), vec![("now".to_string(), "s-now".to_string())]);
+        assert!(conn.store_record_revoked("now"), "read the store as it is now");
+    }
+    let scope = conn.scope_store_view(Some(view));
+    drop(scope);
+    assert!(conn.store_view().is_none());
+}

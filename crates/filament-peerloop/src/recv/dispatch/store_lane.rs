@@ -37,18 +37,21 @@ pub(super) enum StoreDone {
         offline: bool,
         plan: crate::lan_glue::DialPlan,
     },
-    /// The store read warm-link control requests wait for.
-    CtlRead { view: crate::conn::StoreView },
-    /// The store read the held events wait for (held_reads.rs): the view
-    /// they are handled against and the prune of the held pairs.
+    /// The store read warm-link control requests wait for: read `seq`.
+    CtlRead { seq: super::held_reads::ReadSeq, view: crate::conn::StoreView },
+    /// The store read the held events wait for (held_reads.rs): read `seq`,
+    /// the view they are handled against and the prune of the held pairs.
     HeldRead {
+        seq: super::held_reads::ReadSeq,
         view: crate::conn::StoreView,
         pruned: Vec<(String, String)>,
         gone: HashSet<String>,
     },
-    /// The devices scan's store reads (devices_scan.rs), for the scan in
-    /// flight.
-    DevicesScanned { facts: super::devices_scan::ScanFacts },
+    /// The devices scan's store reads (devices_scan.rs): scan `seq`.
+    DevicesScanned { seq: super::held_reads::ReadSeq, facts: super::devices_scan::ScanFacts },
+    /// A read queued with `StoreLane::read` whose job panicked: it will never
+    /// come back, and what waited for it must be read again.
+    ReadLost(ReadLost),
     /// A verified `depart` lapsed the record it names (if any).
     Departed { pid: String, name: Option<String> },
     /// Owner side of a certificate renewal: decided and, when renewed,
@@ -122,6 +125,14 @@ pub(super) enum StoreDone {
 /// (`start_completion`): those are async jobs that hand their blocking steps
 /// to blocking threads themselves. A completion hashes a whole file, so it
 /// has its own lane and never holds up a store write.
+/// Which read was lost, and its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadLost {
+    Held(super::held_reads::ReadSeq),
+    Ctl(super::held_reads::ReadSeq),
+    Scan(super::held_reads::ReadSeq),
+}
+
 pub(super) struct StoreLane {
     pub(super) jobs: mpsc::UnboundedSender<LaneJob>,
     pub(super) done: Arc<std::sync::Mutex<Vec<StoreDone>>>,
@@ -152,6 +163,19 @@ impl StoreLane {
         let _ = self
             .jobs
             .send(Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() }));
+    }
+
+    /// Queue a read that something waits for: `lost` is what comes back when
+    /// the job panics, so a lost read is reported as one, never inferred
+    /// from how long it has taken.
+    pub(super) fn read(&self, lost: ReadLost, job: impl FnOnce() -> StoreDone + Send + 'static) {
+        let job = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let _ = self.jobs.send(Box::pin(async move {
+            Some(match crate::sim_rt::run_blocking(job).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(_)) | Err(_) => StoreDone::ReadLost(lost),
+            })
+        }));
     }
 
     /// Queue an async job. It runs as its own task, so a panic in it is
