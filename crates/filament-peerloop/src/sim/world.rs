@@ -857,16 +857,8 @@ impl RecvDaemon for SimDaemon {
         self.inner.reap_warm_bootstraps();
     }
 
-    fn revocation_snapshot(&self) -> Option<(String, String)> {
-        self.inner.revocation_snapshot()
-    }
-
-    fn prune_to_store(&self, _: &mut Vec<(String, String)>) -> HashSet<String> {
-        HashSet::new()
-    }
-
-    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
-        self.inner.key_listed(device_pub)
+    fn revocation_reads(&self) -> Arc<dyn crate::recv::ports::RevocationReads> {
+        self.inner.revocation_reads()
     }
 
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String {

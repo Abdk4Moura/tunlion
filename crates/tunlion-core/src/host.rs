@@ -899,6 +899,24 @@ impl RecvServers for CoreServers {
 
 /// Reduced daemon profile: local control requests get an explicit error, not a
 /// silent success; warm/mount/proxy/wireguard endpoints are absent.
+/// The Core daemon's revocation reads against its device store.
+struct CoreRevocationReads(DeviceStore);
+
+impl filament_peerloop::recv::ports::RevocationReads for CoreRevocationReads {
+    fn revocation_snapshot(&self) -> Option<(String, String)> {
+        // The receive sweep polls this every ~2s. Returning None (the old stub)
+        // meant a running Core engine never applied a forget or cut to held
+        // links and secrets, so a removal API would have edited files only.
+        self.0.revocation_snapshot()
+    }
+    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String> {
+        self.0.prune_held(held)
+    }
+    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
+        self.0.device_key_revoked(device_pub, now_secs())
+    }
+}
+
 pub struct CoreDaemon {
     root: PathBuf,
     store: DeviceStore,
@@ -974,17 +992,8 @@ impl RecvDaemon for CoreDaemon {
     }
     async fn complete_warm_bootstrap(&mut self, _conn: &Conn, _pid: &str, _reply: &Value) {}
     fn reap_warm_bootstraps(&mut self) {}
-    fn revocation_snapshot(&self) -> Option<(String, String)> {
-        // The receive sweep polls this every ~2s. Returning None (the old stub)
-        // meant a running Core engine never applied a forget or cut to held
-        // links and secrets, so a removal API would have edited files only.
-        self.store.revocation_snapshot()
-    }
-    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String> {
-        self.store.prune_held(held)
-    }
-    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
-        self.store.device_key_revoked(device_pub, now_secs())
+    fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
+        Arc::new(CoreRevocationReads(self.store.clone()))
     }
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String {
         filament_cap::ephemeral::enroll_channel(public_key)

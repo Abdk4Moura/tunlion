@@ -96,6 +96,7 @@ mod offers;
 mod outcome;
 mod park;
 mod state;
+mod devices_scan;
 mod store_lane;
 mod tasks;
 
@@ -1313,6 +1314,13 @@ async fn recv_run(
     // or "no grant", which named fixes that cannot apply.
     let mut unrecognized_pids: std::collections::HashSet<String> = Default::default();
     let mut revocation_waiters: Vec<Req> = Vec::new();
+    // The devices scan's reads run on the StoreLane (devices_scan.rs): the
+    // handle they read through, and the scan in flight (when it was queued,
+    // whether it was a forced sweep, and the revocation-sync waiters it will
+    // answer). One at a time; one that never came back (its job panicked)
+    // hands its waiters back after DEVICES_SCAN_STALE.
+    let revocation_reads = ports.daemon.revocation_reads();
+    let mut scan_in_flight: Option<(Instant, bool, Vec<Req>)> = None;
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1645,8 +1653,9 @@ async fn recv_run(
                             req.reply(&json!({ "ok": true, "live": live })).await;
                         } else if matches!(&req.kind, ReqKind::RevocationSync) {
                             // `devices forget` / `revoke`: apply the store NOW.
-                            // Parked, and answered by the sweep below on this
-                            // same iteration, so the reply means it is done.
+                            // Parked, and answered by the sweep whose store
+                            // read is queued after this request (the devices
+                            // scan below), so the reply means it is done.
                             revocation_sweep_now = true;
                             revocation_waiters.push(req);
                         } else if matches!(&req.kind, ReqKind::Depart) {
@@ -2322,6 +2331,277 @@ async fn recv_run(
                             l.query_soon();
                         }
                     }
+                }
+                StoreDone::DevicesScanned { facts } => {
+                    // The devices scan's reads, done off the loop
+                    // (devices_scan.rs): apply them as the inline scan did.
+                    let Some((_, forced, mut waiters)) = scan_in_flight.take() else {
+                        continue;
+                    };
+                    // Forget / revoke, live. Runs FIRST so a forgotten secret is out of
+                    // `devices` before anything below can re-add or dial it.
+                    if let Some(sweep) = facts.sweep {
+                        let snap = sweep.snap.clone();
+                        let invalidate = forced;
+                        // A link these facts do not cover (it came up, or proved a
+                        // key, after the read was queued) is judged by another sweep,
+                        // queued at once, never on missing facts.
+                        let mut uncovered = false;
+                        if snap.is_none() {
+                            // A store that cannot be read is never "everything was
+                            // forgotten"; the per-open gate fails closed on it anyway.
+                            for req in waiters.drain(..) {
+                                req.reply(&json!({ "ok": false, "error": "device store unreadable" }))
+                                    .await;
+                            }
+                        } else {
+                            revocation_snap = snap;
+                            // An explicit forget/revoke is a lifecycle invalidation;
+                            // a plain add/rename must not cancel the fleet's builds.
+                            // The per-peer invalidation runs AFTER the doomed set and
+                            // the store-dropped device secrets are known (below), so
+                            // forgetting A cannot cancel or block B.
+                            revoked_secrets.extend(devices_scan_prune(&mut devices, &sweep.pruned, &sweep.gone));
+                            // Meeting places a now-revoked sibling brokered.
+                            brokered.retain(|_, (sec, broker)| {
+                                // Not covered: added since the read; kept until the
+                                // next sweep judges it.
+                                let keep = sweep.revoked(&broker.device_pub) != Some(true);
+                                uncovered |= sweep.revoked(&broker.device_pub).is_none();
+                                if !keep {
+                                    revoked_secrets.insert(sec.clone());
+                                }
+                                keep
+                            });
+                            if !revoked_secrets.is_empty() {
+                                let gone: std::collections::HashSet<String> =
+                                    revoked_secrets.iter().map(|s| host.channel_of(s)).collect();
+                                known_channels.retain(|c| !gone.contains(c));
+                                let before = sess.channels.len();
+                                sess.channels.retain(|c| !gone.contains(c));
+                                if sess.channels.len() != before {
+                                    sess.invalidate();
+                                }
+                            }
+                            let mut doomed: Vec<(String, String)> = Vec::new();
+                            // Doomed links whose device is still KNOWN and was revoked
+                            // (the owner's signed roster delisted the sibling, or its
+                            // certificate ran out): told "device revoked". A link cut
+                            // by a forget is "not recognized" even while the record is
+                            // still visible mid-write (see `link_cut_reason`).
+                            let mut cut_as_revoked: std::collections::HashSet<String> = Default::default();
+                            let mut unrouted: Vec<String> = Vec::new();
+                            let held_pairs = &facts.paired;
+                            for (pid, l) in &conn.links {
+                                if l.identity_device_pub.is_some_and(|p| sweep.revoked(&p).is_none()) {
+                                    uncovered = true;
+                                    continue;
+                                }
+                                let facts = crate::recv::revocation::LinkFacts {
+                                    // LAN device reservations are bindings too; a LAN
+                                    // fleet reservation exposes no device secret.
+                                    secret: l.device_secret(),
+                                    device_pub: l.identity_device_pub,
+                                };
+                                // Is this peer's key on the forget block? Read once:
+                                // `forget` writes it before it drops the record.
+                                let key_forgotten = l
+                                    .identity_device_pub
+                                    .as_ref()
+                                    .is_some_and(|p| sweep.key_listed(p) == Some(true));
+                                // Fleet auto-mesh: a sibling link is closed, not merely
+                                // refused, when the owner withdrew the device (its
+                                // roster no longer lists it) or its certificate ran
+                                // out. Sibling links exist only because of that
+                                // certificate, so nothing is left to carry.
+                                let sibling_cut = crate::recv::revocation::sibling_link_must_close(
+                                    l.is_sibling_link(),
+                                    l.identity_device_pub.as_ref(),
+                                    l.identity_cert_expires,
+                                    identity::now_secs(),
+                                    &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                );
+                                let held_pair_for_device = l.device_secret().is_some_and(|secret| {
+                                    held_pairs.iter().any(|(name, held)| {
+                                        !held.is_empty()
+                                            && held == secret
+                                            && sweep.cert_for.get(name).cloned().flatten().is_some_and(|cert| {
+                                                Some(cert.device_pub) == l.identity_device_pub
+                                            })
+                                    })
+                                });
+                                let revoked_identity_cut =
+                                    crate::recv::revocation::revoked_identity_must_close(
+                                        l.identity_device_pub.as_ref(),
+                                        held_pair_for_device,
+                                        &|p: &[u8; 32]| {
+                                            sweep.revoked(p) == Some(true)
+                                                || sweep.tombstoned(p) == Some(true)
+                                        },
+                                    );
+                                let close = sibling_cut
+                                    || revoked_identity_cut
+                                    || crate::recv::revocation::link_must_close(
+                                        &facts,
+                                        &revoked_secrets,
+                                        &|p: &[u8; 32]| sweep.key_listed(p) == Some(true),
+                                    );
+                                if close {
+                                    let secret_forgotten =
+                                        facts.secret.is_some_and(|s| revoked_secrets.contains(s));
+                                    if crate::recv::revocation::link_cut_reason(
+                                        secret_forgotten,
+                                        key_forgotten,
+                                    ) == crate::recv::revocation::LinkCut::Revoked
+                                    {
+                                        cut_as_revoked.insert(pid.clone());
+                                    }
+                                    doomed.push((pid.clone(), l.shown().to_string()));
+                                } else if crate::recv::revocation::route_must_withdraw(
+                                    l.identity_device_pub.as_ref(),
+                                    &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                ) {
+                                    unrouted.push(pid.clone());
+                                }
+                            }
+                            if invalidate {
+                                conn.invalidate_peers(&doomed, &revoked_secrets);
+                            }
+                            forgotten_channels.extend(revoked_secrets.iter().map(|s| host.channel_of(s)));
+                            revoked_secrets.clear();
+                            brokered_pids.retain(|p, by| {
+                                uncovered |= sweep.revoked(&by.device_pub).is_none();
+                                (conn.links.contains_key(p) || conn.direct_pending.contains_key(p))
+                                    && sweep.revoked(&by.device_pub) != Some(true)
+                            });
+                            // Tell each doomed peer WHY before the link goes: a peer
+                            // mid-exec or mid-send otherwise sees only a dead link and
+                            // reports "link died" (exit 6) for what is a refusal. The
+                            // link leaves routing now; its transport stays open only
+                            // until the peer acks the refusal or a bounded budget runs
+                            // out, on a task, never in this loop (a write returning Ok
+                            // is not delivery: the close would discard it).
+                            for (pid, label) in &doomed {
+                                let code = if cut_as_revoked.contains(pid) {
+                                    crate::refusal::Code::CertRevoked
+                                } else {
+                                    crate::refusal::Code::Unrecognized
+                                };
+                                let refusal = crate::refusal::Refusal::new(code, None);
+                                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                                refusal.annotate(&mut f);
+                                conn.drop_link_after_refusal(pid, f);
+                                l2_muxes.remove(pid);
+                                fleet_pending.remove(pid);
+                                fleet_verified.remove(pid);
+                                fleet_standing.forget(pid);
+                                fleet_deferred_offers.retain(|(p, _, _)| p != pid);
+                                unrouted.push(pid.clone());
+                                log.say(&format!(
+                                    "closed the link to '{label}': it was forgotten or revoked here"
+                                ));
+                            }
+                            // Their served sync tasks, all at once under ONE join bound
+                            // (SYNC_JOIN_BOUND, 5 s) for the whole doomed set: that is
+                            // the longest this revocation can hold the loop. A task
+                            // parked in a write on a cut transport is released by the
+                            // closer's close at REFUSAL_ACK_BUDGET (2 s), inside it.
+                            let doomed_pids: Vec<&str> = doomed.iter().map(|(p, _)| p.as_str()).collect();
+                            sync_tasks.cancel_sync_for_pids(&doomed_pids, log.as_ref()).await;
+                            // An overlay route is the one thing a revoked device keeps
+                            // without opening anything, so it goes with the revocation
+                            // (this is the explicit forget path `remove_by_pid` is for).
+                            #[cfg(feature = "mesh")]
+                            for pid in &unrouted {
+                                l3_seen.remove(pid);
+                                if let Some(m) = l3.as_ref() {
+                                    m.remove_by_pid(pid).await;
+                                }
+                            }
+                            let _ = &unrouted;
+                            let closed = doomed.len();
+                            // Links to a device revoked IN PLACE stay up to carry the
+                            // refusal; count them so `demote --to cut` can say so.
+                            let refused = conn
+                                .links
+                                .values()
+                                .filter(|l| {
+                                    crate::recv::revocation::route_must_withdraw(
+                                        l.identity_device_pub.as_ref(),
+                                        &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                    )
+                                })
+                                .count();
+                            if uncovered {
+                                revocation_sweep_now = true;
+                            }
+                            for req in waiters.drain(..) {
+                                req.reply(&json!({ "ok": true, "closed": closed, "refused": refused }))
+                                    .await;
+                            }
+                        }
+                    }
+                    // Invitation ends are TIME, not store changes, so they are checked on
+                    // every scan rather than on a snapshot change: a link whose device's
+                    // invitation has ended loses its overlay route here (opens on it are
+                    // refused by the gate, and its open sessions are cut by the live
+                    // re-check in each serving loop).
+                    {
+                        let now = identity::now_secs();
+                        let ended: Vec<(String, String)> = conn
+                            .links
+                            .iter()
+                            .filter(|(pid, _)| !expired_unrouted.contains(*pid))
+                            .filter_map(|(pid, l)| {
+                                // A key the read did not cover is checked on the
+                                // next scan (2 s), as a link that came up after an
+                                // inline read was.
+                                let d = l.identity_device_pub?;
+                                facts
+                                    .access
+                                    .get(&d)
+                                    .filter(|a| a.expired(now))
+                                    .map(|_| (pid.clone(), l.shown().to_string()))
+                            })
+                            .collect();
+                        for (pid, label) in ended {
+                            expired_unrouted.insert(pid.clone());
+                            log.say(&format!(
+                                "access for '{label}' ended (its invitation expired): refusing it from here on"
+                            ));
+                            #[cfg(feature = "mesh")]
+                            {
+                                l3_seen.remove(&pid);
+                                if let Some(m) = l3.as_ref() {
+                                    m.remove_by_pid(&pid).await;
+                                }
+                            }
+                        }
+                        expired_unrouted.retain(|p| conn.links.contains_key(p));
+                    }
+                    let mut new_chans: Vec<String> = Vec::new();
+                    for (n, s) in facts.paired.clone() {
+                        let ch = host.channel_of(&s);
+                        if known_channels.insert(ch.clone()) {
+                            log.say(&format!("new device '{n}' paired, now reachable"));
+                            devices.push((n, s));
+                            new_chans.push(ch);
+                        }
+                    }
+                    if !new_chans.is_empty() {
+                        // Fast-path emit now; the session digest carries the durable
+                        // subscription so a dropped emit self-repairs on the next tick.
+                        for ch in &new_chans {
+                            if !sess.channels.contains(ch) {
+                                sess.channels.push(ch.clone());
+                            }
+                        }
+                        sess.emit(&sio, "subscribe", json!({ "channels": new_chans }))
+                            .await;
+                    }
+                    // A waiter always forces a sweep, so none is left here;
+                    // any that were go to the next scan rather than unanswered.
+                    revocation_waiters.extend(waiters);
                 }
                 StoreDone::Departed { pid, name } => {
                     if let Some(name) = name {
@@ -3301,7 +3581,16 @@ async fn recv_run(
         // re-subscribe existing channels or touch live links. Daemon-only: a
         // one-shot `recv`/`send` has a fixed roster for its short lifetime.
         loop_budget.enter("devices-scan");
-        if daemon && (revocation_sweep_now || last_devices_scan.elapsed() >= Duration::from_secs(2))
+        if scan_in_flight.as_ref().is_some_and(|(at, _, _)| at.elapsed() >= DEVICES_SCAN_STALE) {
+            // Its job never came back: its waiters wait for the next scan.
+            if let Some((_, forced, waiters)) = scan_in_flight.take() {
+                revocation_waiters.extend(waiters);
+                revocation_sweep_now |= forced;
+            }
+        }
+        if daemon
+            && scan_in_flight.is_none()
+            && (revocation_sweep_now || last_devices_scan.elapsed() >= Duration::from_secs(2))
         {
             last_devices_scan = Instant::now();
             // A fleet sibling whose certificate has run out loses its link on
@@ -3313,248 +3602,39 @@ async fn recv_run(
             }) {
                 revocation_sweep_now = true;
             }
-            // Forget / revoke, live. Runs FIRST so a forgotten secret is out of
-            // `devices` before anything below can re-add or dial it.
-            let snap = ports.daemon.revocation_snapshot();
-            if revocation_sweep_now || (snap.is_some() && snap != revocation_snap) {
-                let invalidate = revocation_sweep_now;
-                revocation_sweep_now = false;
-                if snap.is_none() {
-                    // A store that cannot be read is never "everything was
-                    // forgotten"; the per-open gate fails closed on it anyway.
-                    for req in revocation_waiters.drain(..) {
-                        req.reply(&json!({ "ok": false, "error": "device store unreadable" }))
-                            .await;
-                    }
-                } else {
-                    revocation_snap = snap;
-                    // An explicit forget/revoke is a lifecycle invalidation;
-                    // a plain add/rename must not cancel the fleet's builds.
-                    // The per-peer invalidation runs AFTER the doomed set and
-                    // the store-dropped device secrets are known (below), so
-                    // forgetting A cannot cancel or block B.
-                    revoked_secrets.extend(ports.daemon.prune_to_store(&mut devices));
-                    // Meeting places a now-revoked sibling brokered.
-                    brokered.retain(|_, (sec, broker)| {
-                        let keep = !ports.identity.device_cert_revoked(&broker.device_pub);
-                        if !keep {
-                            revoked_secrets.insert(sec.clone());
-                        }
-                        keep
-                    });
-                    if !revoked_secrets.is_empty() {
-                        let gone: std::collections::HashSet<String> =
-                            revoked_secrets.iter().map(|s| host.channel_of(s)).collect();
-                        known_channels.retain(|c| !gone.contains(c));
-                        let before = sess.channels.len();
-                        sess.channels.retain(|c| !gone.contains(c));
-                        if sess.channels.len() != before {
-                            sess.invalidate();
-                        }
-                    }
-                    let mut doomed: Vec<(String, String)> = Vec::new();
-                    // Doomed links whose device is still KNOWN and was revoked
-                    // (the owner's signed roster delisted the sibling, or its
-                    // certificate ran out): told "device revoked". A link cut
-                    // by a forget is "not recognized" even while the record is
-                    // still visible mid-write (see `link_cut_reason`).
-                    let mut cut_as_revoked: std::collections::HashSet<String> = Default::default();
-                    let mut unrouted: Vec<String> = Vec::new();
-                    let held_pairs = host.devices_load();
-                    for (pid, l) in &conn.links {
-                        let facts = crate::recv::revocation::LinkFacts {
-                            // LAN device reservations are bindings too; a LAN
-                            // fleet reservation exposes no device secret.
-                            secret: l.device_secret(),
-                            device_pub: l.identity_device_pub,
-                        };
-                        // Is this peer's key on the forget block? Read once:
-                        // `forget` writes it before it drops the record.
-                        let key_forgotten = l
-                            .identity_device_pub
-                            .as_ref()
-                            .is_some_and(|p| ports.daemon.key_listed(p));
-                        // Fleet auto-mesh: a sibling link is closed, not merely
-                        // refused, when the owner withdrew the device (its
-                        // roster no longer lists it) or its certificate ran
-                        // out. Sibling links exist only because of that
-                        // certificate, so nothing is left to carry.
-                        let sibling_cut = crate::recv::revocation::sibling_link_must_close(
-                            l.is_sibling_link(),
-                            l.identity_device_pub.as_ref(),
-                            l.identity_cert_expires,
-                            identity::now_secs(),
-                            &|p: &[u8; 32]| ports.identity.device_cert_revoked(p),
-                        );
-                        let held_pair_for_device = l.device_secret().is_some_and(|secret| {
-                            held_pairs.iter().any(|(name, held)| {
-                                !held.is_empty()
-                                    && held == secret
-                                    && host.device_cert_for(name).is_some_and(|cert| {
-                                        Some(cert.device_pub) == l.identity_device_pub
-                                    })
-                            })
-                        });
-                        let revoked_identity_cut =
-                            crate::recv::revocation::revoked_identity_must_close(
-                                l.identity_device_pub.as_ref(),
-                                held_pair_for_device,
-                                &|p: &[u8; 32]| {
-                                    ports.identity.device_cert_revoked(p)
-                                        || ports.identity.device_tombstoned(p)
-                                },
-                            );
-                        let close = sibling_cut
-                            || revoked_identity_cut
-                            || crate::recv::revocation::link_must_close(
-                                &facts,
-                                &revoked_secrets,
-                                &|p: &[u8; 32]| ports.daemon.key_listed(p),
-                            );
-                        if close {
-                            let secret_forgotten =
-                                facts.secret.is_some_and(|s| revoked_secrets.contains(s));
-                            if crate::recv::revocation::link_cut_reason(
-                                secret_forgotten,
-                                key_forgotten,
-                            ) == crate::recv::revocation::LinkCut::Revoked
-                            {
-                                cut_as_revoked.insert(pid.clone());
-                            }
-                            doomed.push((pid.clone(), l.shown().to_string()));
-                        } else if crate::recv::revocation::route_must_withdraw(
-                            l.identity_device_pub.as_ref(),
-                            &|p: &[u8; 32]| ports.identity.device_cert_revoked(p),
-                        ) {
-                            unrouted.push(pid.clone());
-                        }
-                    }
-                    if invalidate {
-                        conn.invalidate_peers(&doomed, &revoked_secrets);
-                    }
-                    forgotten_channels.extend(revoked_secrets.iter().map(|s| host.channel_of(s)));
-                    revoked_secrets.clear();
-                    brokered_pids.retain(|p, by| {
-                        (conn.links.contains_key(p) || conn.direct_pending.contains_key(p))
-                            && !ports.identity.device_cert_revoked(&by.device_pub)
-                    });
-                    // Tell each doomed peer WHY before the link goes: a peer
-                    // mid-exec or mid-send otherwise sees only a dead link and
-                    // reports "link died" (exit 6) for what is a refusal. The
-                    // link leaves routing now; its transport stays open only
-                    // until the peer acks the refusal or a bounded budget runs
-                    // out, on a task, never in this loop (a write returning Ok
-                    // is not delivery: the close would discard it).
-                    for (pid, label) in &doomed {
-                        let code = if cut_as_revoked.contains(pid) {
-                            crate::refusal::Code::CertRevoked
-                        } else {
-                            crate::refusal::Code::Unrecognized
-                        };
-                        let refusal = crate::refusal::Refusal::new(code, None);
-                        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                        refusal.annotate(&mut f);
-                        conn.drop_link_after_refusal(pid, f);
-                        l2_muxes.remove(pid);
-                        fleet_pending.remove(pid);
-                        fleet_verified.remove(pid);
-                        fleet_standing.forget(pid);
-                        fleet_deferred_offers.retain(|(p, _, _)| p != pid);
-                        unrouted.push(pid.clone());
-                        log.say(&format!(
-                            "closed the link to '{label}': it was forgotten or revoked here"
-                        ));
-                    }
-                    // Their served sync tasks, all at once under ONE join bound
-                    // (SYNC_JOIN_BOUND, 5 s) for the whole doomed set: that is
-                    // the longest this revocation can hold the loop. A task
-                    // parked in a write on a cut transport is released by the
-                    // closer's close at REFUSAL_ACK_BUDGET (2 s), inside it.
-                    let doomed_pids: Vec<&str> = doomed.iter().map(|(p, _)| p.as_str()).collect();
-                    sync_tasks.cancel_sync_for_pids(&doomed_pids, log.as_ref()).await;
-                    // An overlay route is the one thing a revoked device keeps
-                    // without opening anything, so it goes with the revocation
-                    // (this is the explicit forget path `remove_by_pid` is for).
-                    #[cfg(feature = "mesh")]
-                    for pid in &unrouted {
-                        l3_seen.remove(pid);
-                        if let Some(m) = l3.as_ref() {
-                            m.remove_by_pid(pid).await;
-                        }
-                    }
-                    let _ = &unrouted;
-                    let closed = doomed.len();
-                    // Links to a device revoked IN PLACE stay up to carry the
-                    // refusal; count them so `demote --to cut` can say so.
-                    let refused = conn
-                        .links
-                        .values()
-                        .filter(|l| {
-                            crate::recv::revocation::route_must_withdraw(
-                                l.identity_device_pub.as_ref(),
-                                &|p: &[u8; 32]| ports.identity.device_cert_revoked(p),
-                            )
-                        })
-                        .count();
-                    for req in revocation_waiters.drain(..) {
-                        req.reply(&json!({ "ok": true, "closed": closed, "refused": refused }))
-                            .await;
-                    }
-                }
-            }
-            // Invitation ends are TIME, not store changes, so they are checked on
-            // every scan rather than on a snapshot change: a link whose device's
-            // invitation has ended loses its overlay route here (opens on it are
-            // refused by the gate, and its open sessions are cut by the live
-            // re-check in each serving loop).
-            {
-                let now = identity::now_secs();
-                let ended: Vec<(String, String)> = conn
-                    .links
-                    .iter()
-                    .filter(|(pid, _)| !expired_unrouted.contains(*pid))
-                    .filter_map(|(pid, l)| {
-                        let d = l.identity_device_pub?;
-                        host.delegated_access_for(&d)
-                            .filter(|a| a.expired(now))
-                            .map(|_| (pid.clone(), l.shown().to_string()))
-                    })
-                    .collect();
-                for (pid, label) in ended {
-                    expired_unrouted.insert(pid.clone());
-                    log.say(&format!(
-                        "access for '{label}' ended (its invitation expired): refusing it from here on"
-                    ));
-                    #[cfg(feature = "mesh")]
-                    {
-                        l3_seen.remove(&pid);
-                        if let Some(m) = l3.as_ref() {
-                            m.remove_by_pid(&pid).await;
-                        }
-                    }
-                }
-                expired_unrouted.retain(|p| conn.links.contains_key(p));
-            }
-            let mut new_chans: Vec<String> = Vec::new();
-            for (n, s) in host.devices_load() {
-                let ch = host.channel_of(&s);
-                if known_channels.insert(ch.clone()) {
-                    log.say(&format!("new device '{n}' paired, now reachable"));
-                    devices.push((n, s));
-                    new_chans.push(ch);
-                }
-            }
-            if !new_chans.is_empty() {
-                // Fast-path emit now; the session digest carries the durable
-                // subscription so a dropped emit self-repairs on the next tick.
-                for ch in &new_chans {
-                    if !sess.channels.contains(ch) {
-                        sess.channels.push(ch.clone());
-                    }
-                }
-                sess.emit(&sio, "subscribe", json!({ "channels": new_chans }))
-                    .await;
-            }
+            // The store reads (revocation snapshot, the prune, every key's
+            // revocation, the paired devices, every invitation) run on the
+            // StoreLane; the pass that takes the result applies it
+            // (StoreDone::DevicesScanned). The waiters asked before this read
+            // is queued, so the read sees what they wrote.
+            let forced = std::mem::take(&mut revocation_sweep_now);
+            let waiters = std::mem::take(&mut revocation_waiters);
+            let link_pubs: HashSet<[u8; 32]> =
+                conn.links.values().filter_map(|l| l.identity_device_pub).collect();
+            let broker_pubs: HashSet<[u8; 32]> = brokered
+                .values()
+                .map(|(_, b)| b.device_pub)
+                .chain(brokered_pids.values().map(|b| b.device_pub))
+                .collect();
+            let access_pubs: HashSet<[u8; 32]> = conn
+                .links
+                .iter()
+                .filter(|(pid, _)| !expired_unrouted.contains(*pid))
+                .filter_map(|(_, l)| l.identity_device_pub)
+                .collect();
+            let q = devices_scan::ScanQuery {
+                prev_snap: revocation_snap.clone(),
+                forced,
+                held: devices.clone(),
+                link_pubs,
+                broker_pubs,
+                access_pubs,
+            };
+            scan_in_flight = Some((Instant::now(), forced, waiters));
+            let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
+            store_lane.write(move || StoreDone::DevicesScanned {
+                facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
+            });
         }
         // #28: discharge any deferred peer-left whose channel has gone idle/dead.
         loop_budget.enter("reap");
@@ -10510,6 +10590,37 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
     status
 }
 
+/// A devices scan whose read has not come back after this long (its lane
+/// job panicked) no longer holds up the next one.
+const DEVICES_SCAN_STALE: Duration = Duration::from_secs(60);
+
+/// Apply a pruning read off the loop (`RevocationReads::prune_to_store` on a
+/// copy of the held pairs) to the pairs the loop holds now: drop every pair
+/// whose secret the store dropped, and give each remaining secret the name
+/// the store gave it. A pair added since the copy was read (from a later read
+/// of the store, the lane being in order) is left as it is. Returns the
+/// dropped secrets.
+fn devices_scan_prune(
+    held: &mut Vec<(String, String)>,
+    pruned: &[(String, String)],
+    gone: &HashSet<String>,
+) -> HashSet<String> {
+    let mut removed = HashSet::new();
+    held.retain_mut(|(name, secret)| {
+        if gone.contains(secret.as_str()) {
+            removed.insert(secret.clone());
+            return false;
+        }
+        if let Some((now, _)) = pruned.iter().find(|(_, s)| s == secret) {
+            if name != now {
+                *name = now.clone();
+            }
+        }
+        true
+    });
+    removed
+}
+
 /// A local discovery plan that has not come back after this long (its lane
 /// job panicked) no longer holds up the next one.
 const LAN_PLAN_STALE: Duration = Duration::from_secs(60);
@@ -10664,6 +10775,10 @@ mod fleet_arm_wiring_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/state_ping_off_loop_tests.rs"]
 mod state_ping_off_loop_tests;
+
+#[cfg(test)]
+#[path = "dispatch/tests/devices_scan_tests.rs"]
+mod devices_scan_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/source.rs"]

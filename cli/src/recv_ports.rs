@@ -729,14 +729,8 @@ impl RecvDaemon for CliRecv {
     fn reap_warm_bootstraps(&mut self) {
         crate::platform::reap_warm_bootstraps(&mut self.pending_bootstrap)
     }
-    fn revocation_snapshot(&self) -> Option<(String, String)> {
-        crate::revocation_live::store_snapshot()
-    }
-    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String> {
-        crate::revocation_live::prune_to_store(held)
-    }
-    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
-        crate::revocation_live::key_listed(device_pub)
+    fn revocation_reads(&self) -> Arc<dyn filament_peerloop::recv::ports::RevocationReads> {
+        Arc::new(crate::revocation_live::LiveRevocationReads)
     }
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String {
         crate::ephemeral::enroll_channel(public_key)

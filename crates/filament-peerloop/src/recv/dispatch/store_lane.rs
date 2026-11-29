@@ -37,6 +37,9 @@ pub(super) enum StoreDone {
         offline: bool,
         plan: crate::lan_glue::DialPlan,
     },
+    /// The devices scan's store reads (devices_scan.rs), for the scan in
+    /// flight.
+    DevicesScanned { facts: super::devices_scan::ScanFacts },
     /// A verified `depart` lapsed the record it names (if any).
     Departed { pid: String, name: Option<String> },
     /// Owner side of a certificate renewal: decided and, when renewed,
