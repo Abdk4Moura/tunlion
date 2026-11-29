@@ -182,9 +182,16 @@ def check_structure():
     # rule it checks is unchanged: warm reuse must go through `place`, and the
     # stale window must live in link_manager.rs.
     conn_src = open(CONN, encoding="utf-8").read()
+    # `warm_link_for` reads the device store and resolves through
+    # `warm_link_for_in`, the same resolver against a store snapshot (a daemon
+    # loop asks it without a store read). The body that decides must be the
+    # one that calls `place`, and the wrapper must not decide on its own.
     m = re.search(r"fn warm_link_for\(.*?\n}\n", conn_src, re.S)
-    if not m or "place(" not in m.group(0):
+    m_in = re.search(r"fn warm_link_for_in\(.*?\n}\n", conn_src, re.S)
+    if not m or not m_in or "place(" not in m_in.group(0) or "warm_link_for_in(" not in m.group(0):
         raise SystemExit("S2: warm_link_for no longer goes through link_manager::place")
+    if "place(" in m.group(0) or "links" in m.group(0):
+        raise SystemExit("S2: warm_link_for decides on its own instead of through warm_link_for_in")
     dc = open(DC, encoding="utf-8").read()
     if "fn warm_link_for" in dc:
         raise SystemExit("S2: daemon_ctl.rs defines a second warm-link resolver")
