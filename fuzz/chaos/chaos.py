@@ -392,6 +392,12 @@ def check_visits(s: dict) -> None:
     would share one namespace and one config."""
     names = [st["dst"] for st in s["steps"] if st.get("op") == "visit"]
     for st in s["steps"]:
+        if st.get("op") == "send" and st.get("src") != OWNER:
+            # World.setup invites the delegates with `--allow shell`, which is
+            # their whole invitation ceiling: no transfer. A file from one is
+            # refused by design ("outside the device's invitation ceiling"),
+            # so such a step would only report the fixture as a bug.
+            raise ValueError(f"send must be from {OWNER}: the delegates' ceiling has no transfer: {st}")
         if st.get("op") == "visit":
             if st.get("src") != OWNER or visitor_no(st["dst"]) is None:
                 raise ValueError(f"visit must be from {OWNER} to vis<1..{MAX_VISITORS}>: {st}")
@@ -3260,6 +3266,12 @@ def selftest_unheard() -> None:
         iso, frz = random_suspend(rng)
         assert iso["target"] == frz["target"] and iso["at"] < frz["at"] < iso["at"] + iso["dur"]
         assert frz["at"] + frz["dur"] > iso["at"] + iso["dur"], "wakes after the network is back"
+    bad = {"steps": [{"at": 1.0, "op": "send", "src": "charlie", "dst": OWNER, "kib": 4, "via": "stdout"}]}
+    try:
+        check_visits(bad)
+        raise AssertionError("a send from a delegate (no transfer in its ceiling) was accepted")
+    except ValueError:
+        pass
     drew = [random_schedule(rng) for _ in range(400)]
     assert any(s.get("op_env", {}).get(OWNER) for s in drew), "op hooks never drawn"
 
