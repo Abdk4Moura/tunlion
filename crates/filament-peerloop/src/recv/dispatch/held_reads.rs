@@ -113,12 +113,14 @@ impl HeldReads {
     /// Queue work that needs a store read and is not an event (a digest's
     /// re-adoption, carried as a loop-made `Ev::Synced`).
     pub(super) fn push(&mut self, ev: Ev) {
-        // A peer re-announced with nothing of its own in between: the newer
-        // announcement subsumes the older.
+        // A peer re-announced on the same channel with nothing of its own in
+        // between: the newer announcement subsumes the older. (One sid is
+        // announced once per channel it is on, a pair channel and the fleet
+        // channel say; those are different events and both stay.)
         if let Ev::KnownPeer(v) = &ev {
             let pid = v["id"].as_str();
             if let Some(last) = self.waiting.iter().rposition(|e| signal_pid(e) == pid) {
-                if matches!(self.waiting[last], Ev::KnownPeer(_)) {
+                if matches!(&self.waiting[last], Ev::KnownPeer(old) if old["channel"] == v["channel"]) {
                     self.waiting.remove(last);
                 }
             }

@@ -75,6 +75,19 @@ fn a_repeated_announcement_keeps_the_newer_and_a_handed_back_event_passes() {
     assert!(held.intercept(e, true).is_some(), "an event handed back is handled");
 }
 
+/// One sid is announced once per channel it is on (a pair channel and the
+/// fleet channel): both announcements are kept, in order.
+#[test]
+fn announcements_on_different_channels_are_both_kept() {
+    let mut held = held_reads::HeldReads::default();
+    assert!(held.intercept(Ev::KnownPeer(json!({ "id": "a", "channel": "pair", "n": 1 })), false).is_none());
+    assert!(held.intercept(Ev::KnownPeer(json!({ "id": "a", "channel": "fleet", "n": 2 })), false).is_none());
+    assert!(held.start_read());
+    held.read_done(view());
+    assert_eq!(held.next_ready().map(|(e, _)| n_of(&e)), Some(Some(1)));
+    assert_eq!(held.next_ready().map(|(e, _)| n_of(&e)), Some(Some(2)));
+}
+
 /// A digest's re-adoption is about every peer it would dial: their later
 /// events wait behind it.
 #[test]
