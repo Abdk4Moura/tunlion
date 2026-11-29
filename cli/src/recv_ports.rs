@@ -430,6 +430,9 @@ impl RecvStore for CliRecv {
     fn devices_path(&self) -> PathBuf {
         crate::devices_store::devices_path()
     }
+    fn read_snapshot_paths(&self) -> Vec<PathBuf> {
+        crate::devices_store::store().read_snapshot_paths()
+    }
     fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
         crate::device_view::devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
     }

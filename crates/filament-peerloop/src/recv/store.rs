@@ -602,6 +602,63 @@ pub struct CoreLease {
 /// keystore. `None` means "this instance has no owner key", which makes the two
 /// owner-capability reads fail closed (empty / zero), exactly as the CLI did
 /// when `my_owner_pub()` was `None`.
+/// Store files read once, off the daemon loop, for one synchronous decision
+/// on it (`with_read_snapshot`): each file's text, or its read error (absent
+/// is `NotFound`). A file it does not hold is read from disk as always.
+#[derive(Debug, Default)]
+pub struct ReadSnapshot {
+    files: std::collections::HashMap<PathBuf, std::result::Result<String, io::ErrorKind>>,
+}
+
+impl ReadSnapshot {
+    /// Read `paths` now. Blocking: a file read each.
+    pub fn read(paths: &[PathBuf]) -> Self {
+        let files = paths
+            .iter()
+            .map(|p| (p.clone(), std::fs::read_to_string(p).map_err(|e| e.kind())))
+            .collect();
+        ReadSnapshot { files }
+    }
+}
+
+thread_local! {
+    static READ_SNAPSHOT: std::cell::RefCell<Option<std::sync::Arc<ReadSnapshot>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every store read on this thread that `snap` covers answered
+/// from it instead of the disk. `f` is synchronous, so nothing else can run
+/// on this thread while the snapshot is in force (it is restored on return,
+/// also on a panic): only the decision it was read for sees it.
+pub fn with_read_snapshot<R>(snap: &std::sync::Arc<ReadSnapshot>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::sync::Arc<ReadSnapshot>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            READ_SNAPSHOT.with(|s| *s.borrow_mut() = prev);
+        }
+    }
+    let prev = READ_SNAPSHOT.with(|s| s.borrow_mut().replace(snap.clone()));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// A store file's text from the snapshot in force on this thread, if it
+/// covers `path`.
+fn snapshot_read(path: &Path) -> Option<io::Result<String>> {
+    READ_SNAPSHOT.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|snap| snap.files.get(path).cloned())
+            .map(|r| r.map_err(io::Error::from))
+    })
+}
+
+/// Read a store file: from the snapshot in force on this thread, else the disk.
+pub(crate) fn read_store_text(path: &Path) -> io::Result<String> {
+    snapshot_read(path).unwrap_or_else(|| std::fs::read_to_string(path))
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceStore {
     root: PathBuf,
@@ -861,15 +918,37 @@ impl DeviceStore {
         channel_of(secret)
     }
 
+    /// The files a `ReadSnapshot` for a decision on the loop covers: the
+    /// device records, the key revocations, the roster, this device's
+    /// certificate, the config, the fleet secret and the capability store.
+    pub fn read_snapshot_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.devices_path(),
+            self.key_revocations_path(),
+            self.root.join("roster.json"),
+            self.local_device_cert_path(),
+            self.config_path(),
+            self.root.join("fleet.rv"),
+            self.cap_store_path(),
+        ]
+    }
+
     /// The raw records, tolerating a missing or malformed store (the read-side
     /// contract every existing caller had).
     pub fn devices_records(&self) -> Vec<Value> {
         crate::test_hooks::trace_store_read("devices_records");
-        let delay = crate::test_hooks::store_read_delay_ms();
-        if delay > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-        }
-        std::fs::read_to_string(self.devices_path())
+        let path = self.devices_path();
+        let raw = match snapshot_read(&path) {
+            Some(raw) => raw,
+            None => {
+                let delay = crate::test_hooks::store_read_delay_ms();
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                std::fs::read_to_string(&path)
+            }
+        };
+        raw
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default()
@@ -1006,6 +1085,13 @@ impl DeviceStore {
     fn load_key_revocations(&self) -> std::result::Result<Vec<Value>, ()> {
         crate::test_hooks::trace_store_read("load_key_revocations");
         let path = self.key_revocations_path();
+        if let Some(read) = snapshot_read(&path) {
+            return match read {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(_) => Err(()),
+                Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).map_err(|_| ()),
+            };
+        }
         match std::fs::metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(()),
@@ -1037,13 +1123,18 @@ impl DeviceStore {
             return true;
         }
         let p = self.devices_path();
-        match std::fs::metadata(&p) {
+        let read = match snapshot_read(&p) {
+            Some(read) => read,
+            None => match std::fs::metadata(&p) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                Err(_) => return true,
+                Ok(_) => std::fs::read_to_string(&p),
+            },
+        };
+        let raw = match read {
+            Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
             Err(_) => return true,
-            Ok(_) => {}
-        }
-        let Ok(raw) = std::fs::read_to_string(&p) else {
-            return true;
         };
         let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) else {
             return true;
@@ -1337,7 +1428,7 @@ impl DeviceStore {
     /// `device_pub`? A missing, unreadable or foreign-owner roster lists no one.
     pub fn owner_roster_lists(&self, device_pub: &[u8; 32], owner: &[u8; 32]) -> bool {
         crate::test_hooks::trace_store_read("owner_roster_lists");
-        let Ok(raw) = std::fs::read_to_string(self.root.join("roster.json")) else {
+        let Ok(raw) = read_store_text(&self.root.join("roster.json")) else {
             return false;
         };
         let Ok(r) = serde_json::from_str::<Value>(&raw) else {
@@ -1466,7 +1557,7 @@ impl DeviceStore {
     /// Do we hold a roster signed by `owner` at all?
     fn owner_roster_held(&self, owner: &[u8; 32]) -> bool {
         crate::test_hooks::trace_store_read("owner_roster_held");
-        std::fs::read_to_string(self.root.join("roster.json"))
+        read_store_text(&self.root.join("roster.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .is_some_and(|r| r["owner_pub"].as_str() == Some(hex::encode(owner).as_str()))
@@ -1701,7 +1792,7 @@ impl DeviceStore {
         crate::test_hooks::trace_store_read("local_device_cert");
         if let (Some(local_device_pub), Ok(raw)) = (
             local_device_pub,
-            std::fs::read_to_string(self.local_device_cert_path()),
+            read_store_text(&self.local_device_cert_path()),
         ) {
             if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                 if let Some(cert) = DeviceCert::from_json(&value["cert"]) {
@@ -1728,7 +1819,7 @@ impl DeviceStore {
     /// saying "your access expired" truthfully, never for authorizing anything.
     pub fn own_cert_ignoring_expiry(&self, local_device_pub: &[u8; 32]) -> Option<DeviceCert> {
         crate::test_hooks::trace_store_read("own_cert_ignoring_expiry");
-        let raw = std::fs::read_to_string(self.local_device_cert_path()).ok()?;
+        let raw = read_store_text(&self.local_device_cert_path()).ok()?;
         let value: Value = serde_json::from_str(&raw).ok()?;
         let cert = DeviceCert::from_json(&value["cert"])?;
         (cert.device_pub == *local_device_pub).then_some(cert)
@@ -1815,7 +1906,7 @@ impl DeviceStore {
     /// same rule the CLI's `config_get` used.
     pub fn config_value(&self, key: &str) -> Option<String> {
         crate::test_hooks::trace_store_read("config_value");
-        std::fs::read_to_string(self.config_path())
+        read_store_text(&self.config_path())
             .ok()?
             .lines()
             .find_map(|line| {
@@ -1900,7 +1991,7 @@ impl DeviceStore {
     /// The fleet rendezvous secret at this instance's `fleet.rv`, if any.
     pub fn fleet_rv(&self) -> Option<String> {
         crate::test_hooks::trace_store_read("fleet_rv");
-        let raw = std::fs::read_to_string(self.root.join("fleet.rv")).ok()?;
+        let raw = read_store_text(&self.root.join("fleet.rv")).ok()?;
         let s = raw.trim().to_string();
         (hex::decode(&s).map(|b| b.len()).ok() == Some(32)).then_some(s)
     }
@@ -1950,7 +2041,7 @@ impl DeviceStore {
     /// The local certificate record's `{name, cert}` object, if it parses.
     pub fn local_device_cert_record(&self) -> Option<Value> {
         crate::test_hooks::trace_store_read("local_device_cert_record");
-        std::fs::read_to_string(self.local_device_cert_path())
+        read_store_text(&self.local_device_cert_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     }
@@ -1996,7 +2087,7 @@ impl DeviceStore {
 
     fn load_cap_store(&self) -> Vec<Value> {
         crate::test_hooks::trace_store_read("load_cap_store");
-        std::fs::read_to_string(self.cap_store_path())
+        read_store_text(&self.cap_store_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v.as_array().cloned())
@@ -2090,6 +2181,9 @@ mod port_impl {
     impl RecvStore for DeviceStore {
         fn devices_path(&self) -> PathBuf {
             DeviceStore::devices_path(self)
+        }
+        fn read_snapshot_paths(&self) -> Vec<PathBuf> {
+            DeviceStore::read_snapshot_paths(self)
         }
 
         fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {

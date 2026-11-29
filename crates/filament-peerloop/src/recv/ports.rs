@@ -262,6 +262,11 @@ pub trait RecvIdentity: Send + Sync {
 #[async_trait]
 pub trait RecvStore: Send + Sync {
     fn devices_path(&self) -> PathBuf;
+    /// The store files a `ReadSnapshot` covers for a decision the daemon loop
+    /// makes on a read done off the loop. A store without files has none.
+    fn read_snapshot_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
     /// The overlay addresses (v6, v4) the store recorded for `name`: what the
     /// local-discovery circular-route guard treats as carried by its link.
     fn devices_overlay(&self, _name: &str) -> (Option<String>, Option<String>) {

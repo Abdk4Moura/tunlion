@@ -49,6 +49,17 @@ fn needs_read(ev: &Ev) -> bool {
     match ev {
         Ev::KnownPeer(_) | Ev::DirectReady(..) => true,
         Ev::Synced(v) => v.get(DIGEST_ADOPT).is_some(),
+        _ => is_file_offer(ev),
+    }
+}
+
+/// A file offer from a link (before staging, so still `Sourced`): its
+/// transfer gate decides on the store (held_reads.rs, `ReadSnapshot`).
+fn is_file_offer(ev: &Ev) -> bool {
+    match ev {
+        Ev::Sourced { inner, .. } => {
+            matches!(inner.as_ref(), Ev::Control(_, v) if v["type"].as_str() == Some("file-offer"))
+        }
         _ => false,
     }
 }
@@ -114,7 +125,7 @@ impl HeldReads {
             return Some(ev);
         }
         // A digest from the server is never held for its own sake.
-        let needs = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..));
+        let needs = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..)) || is_file_offer(&ev);
         let behind = signal_pid(&ev).is_some_and(|p| self.holds_pid(p));
         if !(needs || behind) {
             return Some(ev);
@@ -164,6 +175,12 @@ impl HeldReads {
         }
         self.inflight = Some((Instant::now(), self.waiting.drain(..).collect()));
         true
+    }
+
+    /// Does the read in flight hand back a file offer (so it must read the
+    /// store files too)?
+    pub(super) fn inflight_offers(&self) -> bool {
+        self.inflight.as_ref().is_some_and(|(_, evs)| evs.iter().any(is_file_offer))
     }
 
     /// Does the read in flight hand back an event that adopts a link (so it
