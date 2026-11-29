@@ -19,6 +19,8 @@ mod daemon_identity_tests;
 mod devices_status_tests;
 #[path = "cli_integration/home_env_guard.rs"]
 mod home_env_guard;
+#[path = "cli_integration/id_json_tests.rs"]
+mod id_json_tests;
 #[path = "cli_integration/init_inbox_cli.rs"]
 mod init_inbox_cli;
 #[path = "cli_integration/l3_state_cli.rs"]
