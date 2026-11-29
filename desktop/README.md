@@ -1,0 +1,175 @@
+# tunlion desktop
+
+A tray icon and one window for tunlion. It runs on Linux, Windows and macOS,
+and it is built to stay light: idle, it is a tray icon and a native menu with
+no webview at all.
+
+## How it is put together
+
+There are two small processes, plus the `tunlion` CLI that ships inside the
+app.
+
+| Process | What it is | When it runs |
+|---|---|---|
+| `tunlion-tray` | The tray icon, the native menu, daemon start and stop, polling | Always, from login. It links no webview, and on Linux no GUI toolkit either: ksni speaks StatusNotifierItem over D-Bus |
+| `tunlion-desktop` | Tauri v2: one webview at a time | Only while a window is open (popover, dashboard, Send, Make a code). It exits when the window closes |
+| `tunlion` | The CLI, bundled as a sidecar and built from the same commit | `tunlion up` is the daemon. `tunlion dashboard --json` is the local page, started when a window opens and killed when it closes |
+
+Why two processes:
+- Tauri's own tray lives in the Tauri process. On Linux that process
+  initialises GTK and links WebKitGTK even with no window open.
+- Measured on the lease, the Tauri process with one window open is 134 MB RSS
+  before its WebKit helpers.
+- The split tray is 4.9 MB RSS (3.0 MB PSS) idle, and links neither, so
+  "idle" really means no webview anywhere.
+- To the person it is still one app, with one installer, one login item and
+  one menu.
+
+The app talks to tunlion only through the CLI and its local API:
+- it runs `status --json`, `requests --json`, `devices --json`, `id --json`,
+  `up`, `down`, `send --json` and `dashboard --json`;
+- it speaks HTTP to the dashboard page on 127.0.0.1.
+
+It links no tunlion crate. The one shared source file is
+`cli/src/api_types.rs`, the API's wire types, which `desktop/common` includes
+by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
+
+### The daemon
+
+- If `tunlion status --json` says a daemon is running and responding, the app
+  attaches to it, and leaves it running on Quit. The menu then says
+  "Quit app (tunlion keeps running)".
+- Otherwise the app starts the bundled `tunlion up` as you, with your normal
+  HOME, never elevated. On Quit it stops that daemon, and only if
+  `status --json` still names the pid it started. The pid is kept in
+  `owned-daemon.json`, so a tray restarted after an update still knows which
+  daemon is its own.
+- Two daemons never run. `up` holds the config dir's instance lock, so if
+  another daemon wins a start race, ours exits and the app attaches to the
+  winner.
+- If an attached daemon reports an older `api_version`, or `stale_binary`,
+  the menu says so in one line and offers to restart it on the app's
+  tunlion. If it is `supervised` (systemd, launchd, a Windows logon entry),
+  the app never stops it behind the supervisor's back. It offers to switch the
+  service to the app's tunlion instead (`tunlion up --install` run from the
+  bundled binary).
+
+### The window and its secret
+
+`tunlion dashboard --json` prints one line with a one-time secret in the URL
+fragment. The app reads that line only from the child's stdout pipe. The
+secret never appears in argv, env, a log, a window title or an error message.
+
+| Window | How it uses the secret | IPC |
+|---|---|---|
+| Popover, Send, Make a code | Bundled pages. The app trades the secret for the session cookie and keeps it in Rust. Page API calls come over Tauri IPC through an injected transport (`window.__TUNLION_TRANSPORT__`) and go to the dashboard child with the listener's own Host and Origin, so the dashboard's Host/Origin gate is unchanged | Granted, and only to these windows' labels (`capabilities/local.json`) |
+| Dashboard window | Loads `http://127.0.0.1:<port>/#k=<secret>` itself and trades the secret once, as a browser would | None. Navigation is pinned to that origin |
+
+Every window gets a fresh dashboard child, and the old child is killed with
+the old window. Only one webview exists at a time: opening the dashboard from
+the popover destroys the popover first.
+
+### The menu
+
+The menu is native, polled every 5 s while the app runs:
+
+- `tunlion on <name> · N of M online`;
+- "Waiting on you", with Accept for a day, Decline and Details for each ask;
+- Devices and Ending soon submenus;
+- Send a file… and Make a code to share…, which open small windows;
+- Open tunlion, Start at login, and Add tunlion to the command line;
+- Quit.
+
+Send runs `tunlion send PATH --to DEVICE --json`. It shows NDJSON progress
+events while the CLI prints them, and takes the last line as the result.
+
+The tray icon has three states:
+- plain;
+- pulse while waiting on someone else (a code shown, a send in flight);
+- knock (a dot, and a tap when a new ask arrives) while something waits on
+  you.
+
+Neither animation runs under reduced motion (GNOME `enable-animations`, macOS
+Reduce Motion, Windows animations off).
+
+The first time the dashboard window closes while tunlion keeps running, the
+app says: "tunlion is still running. Find it in the menu bar / notification
+area / top bar. Quit from there."
+
+Requests this device has sent to others have no store yet in tunlion. The
+"Asked X, waiting" line from the design and a pulse for an outgoing ask need
+one before the app can show them.
+
+### Per platform
+
+- **Windows**: notification-area icon. A left click opens the flyout and a
+  right click opens the menu. "Send with tunlion" is on every file's
+  right-click menu (the installer registers it), because Windows does not let
+  files drop on tray icons.
+- **macOS**: menu-bar item with no Dock icon. The icon is a template image.
+  Drop-on-icon is not built yet (see Known gaps).
+- **Linux**: an indicator menu with text items and submenus only. Send and
+  Make a code open a small window.
+  - **No tray host:** where no StatusNotifierWatcher is on the session bus
+    (vanilla GNOME without the AppIndicator extension), the app opens its
+    window at launch and shows a one-line hint about the extension once. It
+    keeps working through notifications and the window.
+  - **Wayland:** a window cannot place itself under Wayland, so the popover is
+    a small normal window there.
+
+## Install
+
+| Platform | File | Notes |
+|---|---|---|
+| Linux | `.AppImage` | Updates itself. "Add tunlion to the command line" writes a small shim in `~/.local/bin` |
+| Linux | `.deb`, `.rpm` | Puts `/usr/bin/tunlion` in place: provides `tunlion-cli` and conflicts with (replaces) the `tunlion` CLI package, so the two swap cleanly. Your package manager updates it; the app never rewrites its files |
+| Linux | AUR `tunlion-desktop-bin` | Tier 2, generated from each release's .deb |
+| Windows | `tunlion_<ver>_x64-setup.exe` | Per user. The installer offers "Add tunlion to the command line" (`/PATH` when silent). Unsigned for now: SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway |
+| macOS | `.dmg` | Ad-hoc signed, not notarized. The first time, open it, then go to System Settings > Privacy & Security and click **Open Anyway**. On older macOS, right-click the app and choose Open. "Add tunlion to the command line" symlinks `~/.local/bin/tunlion` |
+
+- **One tunlion on PATH:** if a `tunlion` from install.sh (or anything else)
+  is already on PATH, the menu names it, and the app never writes over it.
+  Every desktop install writes an install receipt, `install.json` with
+  `"source":"desktop"` (#853's format), next to its tunlion.
+- **Why no Flatpak or Snap:** tunlion needs the host itself:
+  - a real shell and PTY on the host for `tunlion shell`;
+  - the host's sshd and its CA for `tunlion ssh`;
+  - a TUN device for L3;
+  - free access to the filesystem for sends, receives, sync and mounts.
+
+  A sandbox would break those or need every hole punched open.
+
+## Build
+
+Heavy builds never run on the production VPS. Use a lease or CI.
+
+```sh
+cargo build --release --locked -p tunlion                     # repo root: the bundled CLI
+(cd frontend && npm ci && npx vite build -c vite.tray.config.js)
+bash desktop/scripts/stage.sh target/release/tunlion          # pages + sidecars
+(cd desktop/src-tauri && npx @tauri-apps/cli@2 build)
+python3 desktop/scripts/check-deps.py
+```
+
+For development, `TUNLION_DESKTOP_CLI=/path/to/tunlion` points the app at
+another CLI, and `TUNLION_DESKTOP_STATE=dir` moves its state.
+
+The CI workflows:
+- `desktop-weight.yml` builds all three OSes on each PR. It measures installer
+  size, installed size and RSS (idle and open), and fails when a number goes
+  over `weight-budget.json`.
+- `desktop-release.yml` runs on `desktop-v*` tags: it builds, signs the update
+  artifacts, publishes the release, and refreshes `latest.json` on the
+  `desktop-updater` release.
+
+See `OWNER-SETUP.md` for the one-time secrets and `SIGNING.md` for code
+signing.
+
+## Known gaps
+
+- **macOS drop-on-icon:** dropping a file on the menu-bar icon is not built.
+  tray-icon exposes no drag destination, so it needs a small Objective-C
+  shim. The Finder service "Send with tunlion…" is not built either.
+- **"Extend 7 days" and "Let it end":** the Ending soon submenu opens the
+  device's screen, because the CLI has no extend verb the tray can call.
+- **Requests this device sent** have no store, as noted above.
