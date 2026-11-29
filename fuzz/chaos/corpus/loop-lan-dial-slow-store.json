@@ -4,7 +4,7 @@
   "origin": "lan-dial store reads on the loop under a slow store (#829, finding b5c60a7f7e): bravo's device store reads each take 250 ms (TUNLION_TEST_STORE_READ_DELAY_MS), with bravo impaired as in send-warm-link-heard-no-progress for 40 s, the window in which the lan-dial round runs every 15 s. A loop pass that reads the store inline trips O11 by construction. Before #829 the lan-dial round did (40/48 runs with a lan-dial O11, job chaos-b5622392bff6-replay-1795933922-1689439); after it, 0/48 (job chaos-510e2fbd3144-replay-1795933905-1689287). It was an A/B schedule then because devices-scan and several handlers also read the store inline; #832 to #836 moved those off the loop, so it is corpus now.",
   "hooks": {
     "bravo": {
-      "TUNLION_TEST_STORE_READ_DELAY_MS": "280"
+      "TUNLION_TEST_STORE_READ_DELAY_MS": "250"
     }
   },
   "steps": [
@@ -20,6 +20,12 @@
         "loss": 50,
         "reorder": 25
       }
+    },
+    {
+      "at": 1.0,
+      "dur": 90.0,
+      "fault": "sig.blackhole",
+      "target": "bravo"
     }
   ]
 }
