@@ -153,6 +153,11 @@ third of sends; `corpus/send-stdout.json` is the T3 case.
 
     {"at": 1.0, "op": "send", "via": "stdout", "src": "alpha", "dst": "bravo", "kib": 5120}
 
+Every send is from the owner. The delegates join with `--allow shell`, which
+is their whole invitation ceiling (no transfer), so a file from one is refused
+by design ("this capability is outside the device's invitation ceiling"); a
+schedule with such a step is refused as a bad schedule instead of reported.
+
 ## Cold sends
 
 `"cold": true` on a send makes it build its own link (`TUNLION_NO_WARM_REUSE=1`)
