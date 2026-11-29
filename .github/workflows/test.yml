@@ -788,7 +788,7 @@ jobs:
       - if: ${{ needs.changes.outputs.rust != 'false' }}
         run: rustup target add ${{ matrix.target }}
       # Pull requests build the light `pr-build` profile (no LTO, 256 codegen
-      # units, opt-level 1): enough to prove the target compiles and links.
+      # units, opt-level 0): enough to prove the target compiles and links.
       # Push to main and manual dispatch build the full `release` profile (fat
       # LTO, codegen-units 1), the exact artefact the release workflows ship.
       # The only consumer of this job's output is the dispatch-only "Publish
@@ -861,7 +861,7 @@ jobs:
   # check and not on the release path; it changes no artefact.
   warm-pr-build:
     needs: changes
-    if: ${{ github.event_name == 'push' && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.rust != 'false' }}
     name: warm pr-build cache (${{ matrix.target }})
     continue-on-error: true
     runs-on: ${{ matrix.os }}

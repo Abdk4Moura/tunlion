@@ -24,7 +24,7 @@ strip = true
 # build `release`.
 [profile.pr-build]
 inherits = "release"
-opt-level = 1
+opt-level = 0
 lto = false
 codegen-units = 256
 debug = 0
