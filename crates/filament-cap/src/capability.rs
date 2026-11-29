@@ -2239,7 +2239,6 @@ pub fn superseded_by_tombstone(store: &[Value], op: &CapOp) -> bool {
     })
 }
 
-/// Apply a verified capability op to the store.
 /// The store as a gate reads it when device records also carry ends:
 /// `ends` is (device key, capability, end) from the records. Every grant that
 /// names that device key and carries that capability ends no later than the
@@ -2319,6 +2318,7 @@ pub fn device_grant_ended(store: &[Value], device_pub: &[u8; 32], cap: &str, now
     held
 }
 
+/// Apply a verified capability op to the store.
 pub fn apply_cap_op(
     store: &mut Vec<Value>,
     header: &CapHeader,

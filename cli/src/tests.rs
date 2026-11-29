@@ -6072,3 +6072,82 @@ fn an_approval_never_shortens_and_extends_a_shorter_end() {
     // A shorter approval after that changes nothing.
     assert_eq!(approval_end(Some(Some(now + day)), now + 1800), ApprovalEnd::Unchanged(Some(now + day)));
 }
+
+/// A record end counts only while the record lists the capability and does
+/// not deny it. An end left behind by an older grant (the capability no
+/// longer listed), or under a deny, clamps nothing; a plain grant clears the
+/// end it replaces, so it clamps nothing either.
+#[test]
+fn a_stale_record_end_does_not_clamp_a_signed_grant() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let signed_at = |dir: &std::path::Path, cert: &identity::DeviceCert, at: u64| {
+        let eval = crate::capability::evaluation_cap_store(dir);
+        crate::capability::fleet_inputs_in(&eval, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1
+    };
+
+    // The record no longer lists mount; its old end is still there.
+    let (dir, uk, cert) = end_fixture(
+        "stale-unlisted",
+        json!({"caps": ["transfer"], "capExpires": {"mount": now + 60}, "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
+    assert!(signed_at(&dir, &cert, now + 3600), "an end on a capability the record does not list must not clamp");
+
+    // Denied on the record: the deny decides at the record, the end clamps nothing.
+    let (dir, uk, cert) = end_fixture(
+        "stale-denied",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}, "deniedCaps": ["mount"]}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
+    assert!(crate::capability::record_ends(&dir).is_empty());
+
+    // Bounded for a day, then granted with no end through `grant` (record
+    // and signed): the old end is cleared and nothing is clamped after it.
+    let (dir, uk, cert) = end_fixture(
+        "stale-regrant",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 86400}, "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 86400);
+    crate::device_caps::device_set_cap("laptop", "mount", true, None).unwrap();
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
+    assert!(crate::capability::record_ends(&dir).is_empty(), "the plain grant cleared the old end");
+    assert_eq!(mount_gates(&dir, &cert, now + 2 * 86400), (true, true), "open-ended after the old end, at both");
+}
+
+/// Two records with the same device key: both ends count, so the earlier
+/// one is in force. Intentional.
+#[test]
+fn two_records_with_one_device_key_both_count() {
+    let key = hex::encode([0x11u8; 32]);
+    let rec = |end: u64| json!({"caps": ["mount"], "capExpires": {"mount": end}, "deviceCert": {"devicePub": key}});
+    let mut ends = crate::capability::record_ends_in(&[rec(100), rec(50)]);
+    ends.sort_by_key(|e| e.2);
+    assert_eq!(ends.iter().map(|e| e.2).collect::<Vec<_>>(), vec![50, 100]);
+}
+
+/// The end an approval compares against is the one the gates enforce: a
+/// signed-backed record capability with no end of its own ends with its
+/// signed grant, so a longer approval extends it and says so.
+#[test]
+fn an_approval_compares_against_the_signed_end_of_a_signed_backed_record() {
+    use filament_peerloop::consent::{approval_end, ApprovalEnd};
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let day = 86400;
+    let (dir, uk, cert) = end_fixture(
+        "approve-signed-backed",
+        json!({"caps": ["transfer", "mount"], "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 2 * day);
+    assert_eq!(mount_gates(&dir, &cert, now + 3 * day), (false, false), "premise: access stops at the signed 2d");
+    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
+    assert_eq!(held, Some(Some(now + 2 * day)), "not 'no end': the signed end is the one in force");
+    let ApprovalEnd::Write(end) = approval_end(held, now + 7 * day) else { panic!("approving 7d must extend") };
+    assert_eq!(end, now + 7 * day);
+    crate::device_caps::device_set_cap("laptop", "mount", true, Some(end)).unwrap();
+    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", end).unwrap());
+    crate::device_caps::mark_bounded_cap_source("laptop", "mount", "signed").unwrap();
+    assert_eq!(mount_gates(&dir, &cert, now + 3 * day), (true, true), "extended to 7d at both");
+    assert_eq!(crate::device_caps::existing_cap_end("laptop", "mount", now), Some(Some(now + 7 * day)));
+}

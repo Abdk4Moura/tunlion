@@ -358,24 +358,49 @@ fn log_once(key: String, msg: &str, verbose: bool) {
     }
 }
 
-/// Bridging authorization: loads the cap store, finds the header for `resource`,
-/// and returns the REAL cap outcome. It never abstains and never reads the mode, so
-/// its return value is always the truth about the capability decision. The mode
-/// (shadow vs authoritative), the counters, and the logging all live in
-/// `cap_gate_effective`, the single policy site.
+/// (device key, capability, end) for every bounded capability a device
+/// record grants now: the record half of an end. An end counts only while
+/// the record lists the capability and does not deny it, so an end left
+/// behind by an older grant, or on a capability since revoked, clamps
+/// nothing. Several records with the same device key all count (the earliest
+/// end wins), on purpose.
 ///
-/// Returns `Unprovisioned` when no header exists for `resource` (distinct from
-/// `Denied`, where a header exists and refused), so callers can tell "provision
-/// this node" from "the grants disagree".
-/// (device key, capability, end) for every bounded capability on a device
-/// record in `config_dir`: the record half of an end.
+/// Cached on devices.json's size and modification time, like
+/// [`load_cap_store`], so a gate that reads the store on every open does not
+/// parse the device list each time.
 pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)> {
-    let devices: Vec<Value> = std::fs::read_to_string(config_dir.join("devices.json"))
+    type Ends = Vec<([u8; 32], String, u64)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, u128, u64, Ends)>>> =
+        std::sync::OnceLock::new();
+    let p = config_dir.join("devices.json");
+    let meta = std::fs::metadata(&p).ok();
+    let key = meta.as_ref().and_then(|m| {
+        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some((t, m.len()))
+    });
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((t, len)) = key {
+        if let Some((cp, ct, cl, ends)) = cache.lock().unwrap().as_ref() {
+            if cp == &p && *ct == t && *cl == len {
+                return ends.clone();
+            }
+        }
+    }
+    let devices: Vec<Value> = std::fs::read_to_string(&p)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
+    let ends = record_ends_in(&devices);
+    if let Some((t, len)) = key {
+        *cache.lock().unwrap() = Some((p, t, len, ends.clone()));
+    }
+    ends
+}
+
+/// [`record_ends`] over records already read. Pure.
+pub fn record_ends_in(devices: &[Value]) -> Vec<([u8; 32], String, u64)> {
     let mut ends = Vec::new();
-    for d in &devices {
+    for d in devices {
         let Some(key) = d["deviceCert"]["devicePub"]
             .as_str()
             .and_then(|h| hex::decode(h).ok())
@@ -383,10 +408,19 @@ pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)>
         else {
             continue;
         };
+        let listed = |cap: &str| match d.get("caps").and_then(|c| c.as_array()) {
+            Some(list) => list.iter().any(|c| c.as_str() == Some(cap)),
+            None => cap == "transfer",
+        };
+        let denied = |cap: &str| {
+            d["deniedCaps"].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(cap)))
+        };
         if let Some(map) = d["capExpires"].as_object() {
             for (cap, t) in map {
                 if let Some(t) = t.as_u64() {
-                    ends.push((key, cap.clone(), t));
+                    if listed(cap) && !denied(cap) {
+                        ends.push((key, cap.clone(), t));
+                    }
                 }
             }
         }
@@ -401,6 +435,15 @@ pub fn evaluation_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
     clamp_to_record_ends(&load_cap_store(config_dir), &record_ends(config_dir))
 }
 
+/// Bridging authorization: loads the cap store, finds the header for `resource`,
+/// and returns the REAL cap outcome. It never abstains and never reads the mode, so
+/// its return value is always the truth about the capability decision. The mode
+/// (shadow vs authoritative), the counters, and the logging all live in
+/// `cap_gate_effective`, the single policy site.
+///
+/// Returns `Unprovisioned` when no header exists for `resource` (distinct from
+/// `Denied`, where a header exists and refused), so callers can tell "provision
+/// this node" from "the grants disagree".
 pub fn cap_authorize(
     config_dir: &std::path::Path,
     resource: &str,
