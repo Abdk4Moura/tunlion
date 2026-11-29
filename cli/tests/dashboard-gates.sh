@@ -24,6 +24,9 @@
 #      it, and the dashboard sees the pairing finish.
 #   C2 a claimer that holds its own identity leaves the owner holding its
 #      certificate, not an uncertified record.
+#   J  `dashboard --json` prints exactly one JSON line on stdout (api_version,
+#      port, url with the secret), nothing else, and the secret on no other
+#      stream; that secret opens a session.
 #   X  the dashboard closes when the background service it started beside
 #      stops.
 set -uo pipefail
@@ -195,6 +198,35 @@ if [ "$mj" = 0 ] && [ "$cdone" = True ] && [ "$mcert" != absent ] && [ "$mcert" 
   ok "C2: the owner holds mira's certificate after a dashboard code"
 else
   bad "C2 claimer certificate"; tail -n 8 "$WORK/m-join.log"; cat "$WORK/body"
+fi
+
+# ---------------------------------------------------------------------- J --
+say "J: dashboard --json prints one JSON line on stdout, and the secret nowhere else"
+JPORT=$((DPORT + 1))
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" dashboard --json --port "$JPORT" >"$WORK/dj.out" 2>"$WORK/dj.err" &
+DJ=$!; FIX_PIDS+=($DJ)
+for _ in $(seq 1 40); do [ -s "$WORK/dj.out" ] && break; sleep 0.25; done
+JS=$(python3 - "$WORK/dj.out" "$JPORT" <<'PY'
+import json, re, sys
+lines = open(sys.argv[1]).read().splitlines()
+d = json.loads(lines[0]) if len(lines) == 1 else {}
+port = int(sys.argv[2])
+m = re.fullmatch(r"http://127\.0\.0\.1:%d/#k=([0-9a-f]{64})" % port, d.get("url", ""))
+ok = sorted(d) == ["api_version", "port", "url"] and isinstance(d["api_version"], int) and d["port"] == port and m
+print(m.group(1) if ok else "")
+PY
+)
+j1=000
+[ -n "$JS" ] && j1=$(code -X POST -H "Origin: http://127.0.0.1:$JPORT" -H 'Content-Type: application/json' --data "{\"secret\":\"$JS\"}" "http://127.0.0.1:$JPORT/api/session")
+kill "$DJ" 2>/dev/null; wait "$DJ" 2>/dev/null
+jl=$(wc -l <"$WORK/dj.out" | tr -d ' ')
+leak=no
+[ -n "$JS" ] && grep -q "$JS" "$WORK/dj.err" && leak=yes
+echo "## stdout lines after stop: $jl, line: $(head -c 60 "$WORK/dj.out")..., session -> $j1, secret on stderr: $leak"
+if [ -n "$JS" ] && [ "$jl" = 1 ] && [ "$j1" = 200 ] && [ "$leak" = no ]; then
+  ok "J: --json printed one line (api_version, port, url) and nothing else on stdout; its secret opened a session; stderr never carried it"
+else
+  bad "J dashboard --json (secret '${JS:0:6}', lines $jl, session $j1, leak $leak)"; cat "$WORK/dj.out" "$WORK/dj.err"
 fi
 
 # ---------------------------------------------------------------------- X --

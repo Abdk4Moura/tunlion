@@ -25,6 +25,7 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Skill { .. }
             | Cmd::Promote { .. }
             | Cmd::Demote { .. }
+            | Cmd::Dashboard { .. }
     )
 }
 

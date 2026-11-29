@@ -177,7 +177,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices and skill. Any other command refuses --json rather than mixing
+    /// devices, skill and dashboard. Any other command refuses --json rather than mixing
     /// human text into it.
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
@@ -1043,6 +1043,12 @@ pub(crate) enum Cmd {
     /// It is served by this device, on 127.0.0.1 only, through a link that
     /// works once and only for your user. Every change it makes is a local
     /// write on this machine, the same as running the command here.
+    ///
+    /// With --json (for a program that starts it, such as a desktop app) it
+    /// opens no browser and prints one line on stdout once it listens,
+    /// {"api_version":N,"port":P,"url":"http://127.0.0.1:P/#k=<secret>"}, and
+    /// nothing else on stdout. The secret is only in that line's URL fragment
+    /// and works once. Then it serves until stopped.
     Dashboard {
         /// Print the link instead of opening a browser.
         #[arg(long)]
