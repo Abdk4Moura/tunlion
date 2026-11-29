@@ -2289,3 +2289,28 @@ mod invitation_store_tests {
         assert!(!store.cap_store_path().exists());
     }
 }
+
+/// A decision made under a `ReadSnapshot` reads the store as it was when the
+/// snapshot was read, and only inside `with_read_snapshot`: before and after
+/// it, the disk answers.
+#[test]
+fn a_read_snapshot_answers_only_inside_its_scope() {
+    let dir = std::env::temp_dir().join(format!("fil-store-snap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = DeviceStore::open(&dir);
+    let add = |name: &str, c: &str| {
+        store
+            .devices_upsert_atomic(name, Some(&c.repeat(64)), None, None, None, None, None, false)
+            .unwrap();
+    };
+    add("alpha", "a");
+    let snap = std::sync::Arc::new(ReadSnapshot::read(&store.read_snapshot_paths()));
+    add("bravo", "b");
+    let names = || store.devices_load().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names(), vec!["alpha", "bravo"]);
+    assert_eq!(with_read_snapshot(&snap, names), vec!["alpha"], "the snapshot answers inside its scope");
+    assert_eq!(names(), vec!["alpha", "bravo"], "and only there");
+    // A file absent when the snapshot was read stays absent inside it.
+    assert!(with_read_snapshot(&snap, || store.fleet_rv()).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

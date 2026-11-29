@@ -1983,7 +1983,7 @@ async fn recv_run(
             Some(ev) => {
                 let ev = held.intercept(ev, from_ready);
                 if ev.is_none() && held.start_read() {
-                    queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+                    queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
                 }
                 ev
             }
@@ -2354,7 +2354,7 @@ async fn recv_run(
                     }
                     held.read_done(Arc::new(view));
                     if held.start_read() {
-                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+                        queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
                     }
                 }
                 StoreDone::DevicesScanned { facts } => {
@@ -2694,7 +2694,7 @@ async fn recv_run(
         }
         // A held read that never came back is queued again (held_reads.rs).
         if held.start_read() {
-            queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+            queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
         }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
@@ -4374,7 +4374,7 @@ async fn recv_run(
                     // other work below needs no store read and runs now.
                     held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
                     if held.start_read() {
-                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
+                        queue_held_read(&read_lane, &host, &ports.store, &revocation_reads, &devices, held.inflight_adopts(), held.inflight_offers());
                     }
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
@@ -9101,6 +9101,9 @@ async fn recv_run(
                     // legacy trust flag. Nothing is set on the link and no
                     // owner/worker capability is implied; under authoritative
                     // mode the trust floor still refuses it.
+                    // The store this offer waited for (held_reads.rs): the
+                    // gate below decides on it, under `with_read_snapshot`.
+                    let offer_files = conn.store_view.as_ref().and_then(|v| v.files.clone());
                     let lan_sender = conn.authenticated_lan_peer(&pid);
                     let sender_name = lan_sender
                         .clone()
@@ -9130,12 +9133,10 @@ async fn recv_run(
                     // Capability layer evaluated unconditionally (shadow samples the
                     // legacy-allowed population); legacy stands in shadow, cap gates
                     // under TUNLION_CAP_AUTHORITATIVE.
-                    let authoritative = host.cap_authoritative();
-                    // Fleet auto-mesh: a sibling (certificate-admitted, never
-                    // paired) lands a file only with an explicit grant, read
-                    // before peer_authz resolves anything (see below).
-                    let sibling =
-                        crate::shell_gate::sibling_facts(&conn, &pid, cap::CAP_TRANSFER);
+                    let authoritative = match &conn.store_view {
+                        Some(v) => v.cap_authoritative,
+                        None => host.cap_authoritative(),
+                    };
                     // Fleet transfer scope, enforced by construction and VERIFIED
                     // here (not hardcoded `true`, which asserted a bound nothing
                     // checked). The offered name is basename-only (see ~14095:
@@ -9152,17 +9153,28 @@ async fn recv_run(
                     let landing = dir.join(&name);
                     let landing_in_bounds =
                         filament_transfer::path_bounds::path_within(&dir, &landing);
-                    let (ok, xfer_deny_reason, xfer_gate) = file_offer_transfer_gate(
-                        &mut conn,
-                        &pid,
-                        &sibling,
-                        legacy_ok,
-                        link_trusted,
-                        authoritative,
-                        landing_in_bounds,
-                        &sender_name,
-                        log.as_ref(),
-                    );
+                    // Fleet auto-mesh: a sibling (certificate-admitted, never
+                    // paired) lands a file only with an explicit grant, read
+                    // before peer_authz resolves anything (see below).
+                    let gate = |conn: &mut Conn| {
+                        let sibling =
+                            crate::shell_gate::sibling_facts(conn, &pid, cap::CAP_TRANSFER);
+                        file_offer_transfer_gate(
+                            conn,
+                            &pid,
+                            &sibling,
+                            legacy_ok,
+                            link_trusted,
+                            authoritative,
+                            landing_in_bounds,
+                            &sender_name,
+                            log.as_ref(),
+                        )
+                    };
+                    let (ok, xfer_deny_reason, xfer_gate) = match &offer_files {
+                        Some(files) => crate::recv::store::with_read_snapshot(files, || gate(&mut *conn)),
+                        None => gate(&mut *conn),
+                    };
                     // Under authoritative, a capability Deny hard-declines
                     // immediately: no prompt, skip the accept path entirely.
                     if let Some(reason) = cap::transfer_gate_decision(&xfer_gate, authoritative) {
@@ -10746,17 +10758,23 @@ async fn broker_fleet_rendezvous(
 fn queue_held_read(
     store_lane: &StoreLane,
     host: &Arc<dyn HostServices>,
+    store: &Arc<dyn crate::recv::ports::RecvStore>,
     reads: &Arc<dyn crate::recv::ports::RevocationReads>,
     devices: &[(String, String)],
     identity: bool,
+    files: bool,
 ) {
     let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
+    let paths = if files { store.read_snapshot_paths() } else { Vec::new() };
     store_lane.write(move || {
-        let view = if identity {
+        let mut view = if identity {
             crate::conn::StoreView::read_with_identity(host.as_ref())
         } else {
             crate::conn::StoreView::read(host.as_ref())
         };
+        if files {
+            view.files = Some(Arc::new(crate::recv::store::ReadSnapshot::read(&paths)));
+        }
         let gone = reads.prune_to_store(&mut pruned);
         StoreDone::HeldRead { view, pruned, gone }
     });

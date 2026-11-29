@@ -247,7 +247,7 @@ pub fn verify_and_store_roster(
 /// The last stored accepted roster on this spoke, if any.
 pub fn stored_roster(store: &DeviceStore) -> Option<Value> {
     crate::test_hooks::trace_store_read("stored_roster");
-    std::fs::read_to_string(roster_path(store))
+    crate::recv::store::read_store_text(&roster_path(store))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
 }

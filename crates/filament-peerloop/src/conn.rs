@@ -869,6 +869,10 @@ pub struct StoreView {
     /// What identity resolution reads, per paired device name, when the read
     /// was made for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
+    /// The store files themselves, when the read was made for an event whose
+    /// handler decides through host reads too (a file offer's transfer gate):
+    /// that decision runs under `recv::store::with_read_snapshot`.
+    pub files: Option<Arc<crate::recv::store::ReadSnapshot>>,
 }
 
 /// A paired device's stored identity, as `identity::resolve_peer_identity`
@@ -892,6 +896,7 @@ impl StoreView {
             fleet_rv_present: host.fleet_rv_present(),
             cap_authoritative: host.cap_authoritative(),
             identity: None,
+            files: None,
         }
     }
 
