@@ -1,0 +1,812 @@
+//! What the store lanes finished (StoreLane): applied on the pass that
+//! takes them.
+
+use super::*;
+
+impl RecvLoop<'_> {
+    /// What the store lanes finished, applied in order (budget phase
+    /// `store-lane`).
+    pub(in crate::recv::dispatch) async fn store_lane(&mut self) -> Result<()> {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            ref mut st,
+            ref mut sio,
+            ref mut sess,
+            ref tx,
+            ref mut devices,
+            ref sync_tasks,
+            ref writer_tasks,
+            ref mut loop_budget,
+            ref mut l2_muxes,
+            ref mut sender_exhausted,
+            run: RunArgs {
+                ref mut dir,
+                #[cfg(feature = "fleet")]
+                ref fleet_trace,
+                ..
+            },
+            claim: CodeClaim {
+                code_claimed,
+                ref mut session_parts,
+                ref mut identity_nonces,
+                ..
+            },
+            fleet: FleetLinks {
+                ref mut fleet_pending,
+                ref mut fleet_verified,
+                #[cfg(feature = "fleet")]
+                ref mut fleet_indexing,
+                ref mut cert_renewing,
+                ref mut exposing,
+                ref mut fleet_deferred_offers,
+                ref mut fleet_unlisted_hellos,
+                ref mut fleet_standing,
+                ref mut brokered,
+                ref mut brokered_pids,
+                ref mut known_channels,
+                ..
+            },
+            revoke: Revocation {
+                ref mut revocation_snap,
+                ref mut revocation_sweep_now,
+                ref mut expired_unrouted,
+                ref mut revoked_secrets,
+                ref mut forgotten_channels,
+                ref mut revocation_waiters,
+                ref revocation_reads,
+                ..
+            },
+            reads: StoreReads {
+                ref store_lane,
+                ref recv_lane,
+                ref read_lane,
+                ref mut scan_in_flight,
+                ref mut read_seqs,
+                ref mut revocation_answers,
+                ref mut held,
+                ref mut ctl_reads,
+                ref mut read_losses,
+                ..
+            },
+            mesh: MeshState {
+                #[cfg(feature = "mesh")]
+                ref l3,
+                #[cfg(feature = "mesh")]
+                ref mut l3_seen,
+                ..
+            },
+            ticks: Ticks {
+                ref mut lan_round_planning,
+                ref mut lan_beacon_planning,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        let st = &mut **st;
+        // Store writes a peer asked for, finished off the loop (StoreLane):
+        // apply what they mean for the loop's state.
+        loop_budget.enter("store-lane");
+        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()).chain(read_lane.take_done()) {
+            match done {
+                #[cfg(feature = "fleet")]
+                StoreDone::FleetIndexed { pid, generation, device_pub, shown, result } => {
+                    fleet_indexing.remove(&device_pub);
+                    let line = match result {
+                        Ok(stored) => {
+                            // Bind the link to the record just created, as the
+                            // hello's handler did when the write ran inline:
+                            // without it the FIRST contact leaves verified_name
+                            // unset until a later reconnect re-runs the lookup.
+                            // Only the same link (generation), still proven by
+                            // the same device key, and not bound meanwhile: a
+                            // link that changed since is not the one the
+                            // certificate named.
+                            if let Some(l) = conn.link_mut(&pid).filter(|l| {
+                                l.generation == generation
+                                    && l.identity_device_pub == Some(device_pub)
+                                    && l.verified_name.is_none()
+                            }) {
+                                l.verified_name = Some(stored.clone());
+                            }
+                            log.debug(&format!("fleet peer indexed as '{stored}'"));
+                            format!("outcome=indexed why=indexed-new-record name={stored:?}")
+                        }
+                        Err(e) => {
+                            log.debug(&format!("fleet peer not indexed: {e}"));
+                            format!("outcome=not-indexed why=index-write-failed name={shown:?} err={e:?}")
+                        }
+                    };
+                    fleet_hello_note(
+                        log.as_ref(),
+                        fleet_trace.as_deref(),
+                        &format!("fhello-index pid={pid} {line} dev={}", hex::encode(device_pub)),
+                    );
+                }
+                StoreDone::PolicyMerged { pid, new_ops } => {
+                    if new_ops > 0 {
+                        log.debug(&format!("fleet policy from {pid}: {new_ops} new op(s)"));
+                    }
+                }
+                StoreDone::LanLearned { pid, name, paired, learned } => {
+                    if !paired {
+                        log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
+                    } else if learned {
+                        log.debug(&format!("lan: learned {name}'s addresses"));
+                    }
+                }
+                StoreDone::CertRenewed { pid, device_pub, outcome } => {
+                    cert_renewing.remove(&device_pub);
+                    // Answer the device that asked, and only while the link
+                    // still carries the key the certificate was signed for.
+                    let asked = conn
+                        .link(&pid)
+                        .is_some_and(|l| l.identity_device_pub == Some(device_pub));
+                    match (outcome, asked) {
+                        (_, false) => log.debug(
+                            "  cert renewal not answered: the requester's link is gone or changed",
+                        ),
+                        (CertRenewal::Unsigned, true) => {}
+                        (CertRenewal::Refused, true) => {
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&json!({"type": "identity-cert-renew-error"}))
+                                    .await;
+                            }
+                        }
+                        (CertRenewal::Renewed { cert, deadline }, true) => {
+                            if let Some(l) = conn.link_mut(&pid) {
+                                l.identity_cert_expires = Some(deadline);
+                            }
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&json!({
+                                        "type": "identity-cert-renew-ack",
+                                        "cert": cert.to_json(),
+                                    }))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                StoreDone::CertAdopted => {}
+                StoreDone::IdentityExposed { pid, nonce, cert, petname, record } => {
+                    exposing.remove(&pid);
+                    // The proof answered the challenge held for this link
+                    // when it was checked. A challenge re-issued since (a
+                    // replaced transport, an expired hold) gets its own
+                    // answer; a link that went has nothing to prove.
+                    let held = nonce.is_some()
+                        && identity_nonces.get(&pid).map(|(n, _, _)| *n) == nonce;
+                    if !held || conn.link(&pid).is_none() {
+                        log.debug(&format!(
+                            "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
+                        ));
+                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else if crate::recv::identity::admitted_as_another_device(&conn, &pid, &cert) {
+                        log.say(&format!(
+                            "l2: identity-expose dropped for {pid}: the certificate names a different device than the sibling admitted on this link"
+                        ));
+                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else {
+                        crate::recv::identity::apply_identity_proof(
+                            &mut *conn,
+                            &pid,
+                            &cert,
+                            &record,
+                            &petname,
+                            log.as_ref(),
+                        );
+                        identity_nonces.remove(&pid);
+                        // Release held ChannelReady: Proven settled before timeout.
+                        if let Some((held_t, _deadline)) =
+                            st.pending_proven.lock().unwrap().remove(&pid)
+                        {
+                            let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
+                        }
+                    }
+                }
+                StoreDone::Swept { pid, sid, sender, placed } => {
+                    let reoffers = st
+                        .completing
+                        .remove(&(pid.clone(), sid))
+                        .map(|c| c.reoffers)
+                        .unwrap_or_default();
+                    if placed? {
+                        st.completed += 1;
+                        if let Some(name) = sender {
+                            conn.note_warm_use(&name);
+                        }
+                    }
+                    for (p, ov) in reoffers {
+                        let _ = tx.send(ov.into_event(&p));
+                    }
+                }
+                StoreDone::FleetGrantsStored { pid, epoch, outcome } => match outcome {
+                    None => {}
+                    Some(Ok((j, ignored, policy))) => {
+                        log.debug(&format!("fleet-grants: epoch {epoch} from {pid}: {j:?}"));
+                        if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
+                            log.debug(&format!(
+                                "fleet-grants: not applied: {} (fleet.owner_grants={policy})",
+                                ignored.join(", "),
+                            ));
+                        }
+                    }
+                    Some(Err(e)) => log.debug(&format!("fleet-grants: rejected: {e}")),
+                },
+                StoreDone::RosterStored { epoch, result } => match result {
+                    Ok(true) => {
+                        log.debug(&format!("roster: accepted epoch {epoch} from owner"));
+                        // The roster is the owner's revocation channel for
+                        // siblings: sweep NOW, so a sibling the owner removed
+                        // loses its link at once rather than on the next store
+                        // change.
+                        *revocation_sweep_now = true;
+                        for (hp, hv) in std::mem::take(fleet_unlisted_hellos) {
+                            if conn.links.contains_key(&hp) {
+                                let _ = tx.send(hv.into_event(&hp));
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => log.debug(&format!("roster: rejected: {e}")),
+                },
+                StoreDone::RecvCompleted { pid, sid, ack_sid, id, sender, outcome } => {
+                    let reoffers = st
+                        .completing
+                        .remove(&(pid.clone(), sid))
+                        .map(|c| c.reoffers)
+                        .unwrap_or_default();
+                    match outcome {
+                        Completion::Failed(e) => return Err(e),
+                        Completion::Refused { fid, token, msg } => {
+                            st.verify_fails.remove(&id);
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&protocol::refuse_msg(&fid, token, &msg))
+                                    .await;
+                            }
+                        }
+                        Completion::GaveUp { name } => {
+                            log.critical(&log.paint(
+                                Tone::Err,
+                                &format!(
+                                    "  {name}: whole-file checksum still wrong after {MAX_VERIFY_FAILS} re-fetches, refusing to accept a corrupt file (partial kept)"
+                                ),
+                            ));
+                            st.verify_fails.remove(&id);
+                        }
+                        Completion::Refetch { inc, req_offset, restart_from_zero } => {
+                            let mut inc = *inc;
+                            let fails = st.verify_fails.entry(id.clone()).or_insert(0);
+                            *fails += 1;
+                            if restart_from_zero {
+                                log.debug(&log.paint(
+                                    Tone::Warn,
+                                    &format!(
+                                        "  {}: received all bytes but whole-file checksum FAILED (corrupt), re-fetching from 0 (attempt {})",
+                                        inc.name, *fails
+                                    ),
+                                ));
+                            } else {
+                                log.debug(&log.paint(
+                                    Tone::Warn,
+                                    &format!(
+                                        "  {}: TRUNCATED ({}/{}), checksum can't match yet; re-requesting the rest (attempt {})",
+                                        inc.name,
+                                        crate::present::human(req_offset),
+                                        crate::present::human(inc.size),
+                                        *fails
+                                    ),
+                                ));
+                            }
+                            writer_tasks.join_sid(&pid, sid, log.as_ref()).await;
+                            inc.completion.reset(&inc.end_seen);
+                            st.by_sid.insert((pid.clone(), sid), inc);
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&protocol::accept_msg(&id, req_offset))
+                                    .await;
+                            }
+                        }
+                        Completion::Unverified => {
+                            st.completed += 1;
+                            conn.note_completed_transfer(&pid, sender.as_deref());
+                        }
+                        Completion::NotPlaced => {
+                            st.verify_fails.remove(&id);
+                        }
+                        Completion::Verified { name: nm } => {
+                            st.verify_fails.remove(&id);
+                            st.completed += 1;
+                            conn.note_completed_transfer(&pid, sender.as_deref());
+                            // BUG-ACKLOSS reproducer: tear the link DOWN at the
+                            // instant the ack is due, so the sender never sees it and
+                            // its transport observes ApplicationClosed(0,""). In
+                            // `=once` mode this fires only the FIRST time, so a daemon
+                            // receiver recovers (delivers) on the re-dial.
+                            //
+                            // RESTORED 2026-08-30. This arm was wired in 12a8db82 and
+                            // was gone by the next commit, with no commit deleting it;
+                            // the else-if chain survived MINUS its first arm, which is
+                            // what a botched conflict resolution looks like. For ~620
+                            // commits `cli/tests/ack-loss-repro.sh` set
+                            // TUNLION_TEST_PREMATURE_CLOSE=1 and NOTHING READ IT, so
+                            // its "premature" round ran an ordinary transfer and the
+                            // promptness verdict measured the happy path.
+                            // `hooks_that_nothing_calls` now fails if any hook loses
+                            // its last call site again.
+                            if test_hooks::premature_close_after_ack()
+                                && !(test_hooks::premature_close_once()
+                                    && test_hooks::premature_already_fired())
+                            {
+                                if test_hooks::premature_close_once() {
+                                    test_hooks::premature_mark_fired();
+                                }
+                                log.say(&log.paint(
+                                    Tone::Warn,
+                                    &format!(
+                                        "    [test] {nm} PREMATURE-CLOSE at ack (reproducing ack-loss / corpse)"
+                                    ),
+                                ));
+                                // Drop first: its close releases a sync task parked in a write.
+                                conn.drop_link(&pid);
+                                sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
+                            } else if test_hooks::suppress_delivery_ack() {
+                                log.say(&log.paint(
+                                    Tone::Warn,
+                                    &format!("    [test] {nm} verified but SUPPRESSING delivery-ack"),
+                                ));
+                            } else if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&crate::recv::files::delivery_ack(
+                                        &id,
+                                        ack_sid,
+                                        &ports.env.delivery,
+                                    ))
+                                    .await;
+                                // OFF THE LOOP. The ack is already queued and
+                                // goes out on its own; the flush only waits
+                                // for the peer to acknowledge it, and a
+                                // sender that reads the ack and exits never
+                                // does. Unbounded inline, that parked the
+                                // whole loop (gate 11c, G-k); bounded inline
+                                // it still held the loop for up to
+                                // ACK_FLUSH_BUDGET on every file whose sender
+                                // left, which the loop budget (#731) reported
+                                // as `handler/Control:file-end` 2007 ms. Nothing
+                                // after this point depends on the flush, so it
+                                // runs on its own task with the same bound.
+                                let flush_t = t.clone();
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(ACK_FLUSH_BUDGET, flush_t.flush()).await;
+                                });
+                                log.say(&log.paint(
+                                    Tone::Dim,
+                                    &format!("    {nm} verified (whole-file sha256 matched), acked"),
+                                ));
+                            }
+                        }
+                    }
+                    // Re-offers of this transfer that waited for it: decide them
+                    // now (a stored file is re-acked, anything else resumes).
+                    for (p, ov) in reoffers {
+                        let _ = tx.send(ov.into_event(&p));
+                    }
+                }
+                StoreDone::LanDialPlanned { beacon, offline, plan } => {
+                    match &beacon {
+                        Some(name) => {
+                            lan_beacon_planning.remove(name);
+                        }
+                        None => *lan_round_planning = None,
+                    }
+                    // Dial only what the loop still holds as paired (a forget
+                    // processed since the plan was read is not dialed) and
+                    // has no link to now, judged against the plan's store
+                    // read (no store read here). The dials run as their own
+                    // tasks.
+                    let mut missing = 0;
+                    for t in plan.targets {
+                        let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
+                            && !revoked_secrets.contains(&t.secret);
+                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
+                            missing += 1;
+                            conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
+                        }
+                    }
+                    if beacon.is_none() && offline && missing > 0 {
+                        if let Some(l) = conn.lan.as_ref() {
+                            l.query_soon();
+                        }
+                    }
+                }
+                StoreDone::CtlRead { seq, view } => {
+                    // Served only to the requests that queued read `seq`
+                    // (held_reads.rs, ReadBatch).
+                    if !ctl_reads.read_done(seq, Arc::new(view)) {
+                        log.debug(&format!("tunlion: dropped control read {seq}: not the one in flight"));
+                    } else if let Some(line) = read_losses.ctl.ok("warm-link request") {
+                        log.say(&line);
+                    }
+                }
+                StoreDone::HeldRead { seq, view, pruned, gone } => {
+                    // The read the held events wait for (held_reads.rs): the
+                    // prune first, as each of them did inline, then the
+                    // events, handed back in arrival order. Events that
+                    // arrived while it was in flight get a read of their own.
+                    // A result for a read that is not the one in flight is
+                    // dropped whole: nothing waiting now was read by it.
+                    if !held.inflight_is(seq) {
+                        log.debug(&format!("tunlion: dropped held read {seq}: not the one in flight"));
+                        continue;
+                    }
+                    if let Some(line) = read_losses.held.ok("held-event") {
+                        log.say(&line);
+                    }
+                    let gone = devices_scan_prune(&mut *devices, &pruned, &gone);
+                    if !gone.is_empty() {
+                        revoked_secrets.extend(gone);
+                        *revocation_sweep_now = true;
+                    }
+                    held.read_done(seq, Arc::new(view));
+                    start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
+                }
+                StoreDone::ReadLost(lost, why) => {
+                    // A read whose job panicked never comes back: what waited
+                    // for it is read again, never served on another read,
+                    // after a backoff that grows with each loss in a row (so
+                    // a read that always panics does not spin the loop). The
+                    // log says so once per step of the backoff.
+                    // Only the loss of the read in flight counts (a loss for
+                    // any other read is dropped, as its result would be).
+                    let mine = match lost {
+                        ReadLost::Held(seq) => held.read_lost(seq),
+                        ReadLost::Ctl(seq) => ctl_reads.read_lost(seq),
+                        ReadLost::Scan(seq) => match scan_in_flight.take_for(seq) {
+                            Some((forced, waiters)) => {
+                                revocation_waiters.extend(waiters);
+                                *revocation_sweep_now |= forced;
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+                    if !mine {
+                        log.debug(&format!("tunlion: dropped a lost read ({lost:?}): not the one in flight"));
+                        continue;
+                    }
+                    let ladder = match lost {
+                        ReadLost::Held(_) => &mut read_losses.held,
+                        ReadLost::Ctl(_) => &mut read_losses.ctl,
+                        ReadLost::Scan(_) => &mut read_losses.scan,
+                    };
+                    match ladder.lost(Instant::now(), lost.kind(), &why) {
+                        Some(line) => log.critical(&line),
+                        None => log.debug(&format!("tunlion: a store read was lost ({lost:?}: {why}); reading again after a backoff")),
+                    }
+                    // Queued now if its backoff allows, else by the pass
+                    // that finds it over (the read sites below each pass).
+                    match lost {
+                        ReadLost::Held(_) => start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held),
+                        ReadLost::Ctl(_) => start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl),
+                        ReadLost::Scan(_) => {}
+                    }
+                }
+                StoreDone::DevicesScanned { seq, facts } => {
+                    // The devices scan's reads, done off the loop
+                    // (devices_scan.rs): apply them as the inline scan did,
+                    // and only for the scan that queued them.
+                    let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
+                        log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
+                        continue;
+                    };
+                    if let Some(line) = read_losses.scan.ok("devices scan") {
+                        log.say(&line);
+                    }
+                    // Forget / revoke, live. Runs FIRST so a forgotten secret is out of
+                    // `devices` before anything below can re-add or dial it.
+                    if let Some(sweep) = facts.sweep {
+                        let snap = sweep.snap.clone();
+                        let invalidate = forced;
+                        // A link these facts do not cover (it came up, or proved a
+                        // key, after the read was queued) is judged by another sweep,
+                        // queued at once, never on missing facts.
+                        let mut uncovered = false;
+                        if snap.is_none() {
+                            // A store that cannot be read is never "everything was
+                            // forgotten"; the per-open gate fails closed on it anyway.
+                            for req in waiters.drain(..) {
+                                req.reply(&json!({ "ok": false, "error": "device store unreadable" }))
+                                    .await;
+                            }
+                        } else {
+                            *revocation_snap = snap;
+                            // An explicit forget/revoke is a lifecycle invalidation;
+                            // a plain add/rename must not cancel the fleet's builds.
+                            // The per-peer invalidation runs AFTER the doomed set and
+                            // the store-dropped device secrets are known (below), so
+                            // forgetting A cannot cancel or block B.
+                            revoked_secrets.extend(devices_scan_prune(&mut *devices, &sweep.pruned, &sweep.gone));
+                            // Meeting places a now-revoked sibling brokered.
+                            brokered.retain(|_, (sec, broker)| {
+                                // Not covered: added since the read; kept until the
+                                // next sweep judges it.
+                                let keep = sweep.revoked(&broker.device_pub) != Some(true);
+                                uncovered |= sweep.revoked(&broker.device_pub).is_none();
+                                if !keep {
+                                    revoked_secrets.insert(sec.clone());
+                                }
+                                keep
+                            });
+                            if !revoked_secrets.is_empty() {
+                                let gone: std::collections::HashSet<String> =
+                                    revoked_secrets.iter().map(|s| host.channel_of(s)).collect();
+                                known_channels.retain(|c| !gone.contains(c));
+                                let before = sess.channels.len();
+                                sess.channels.retain(|c| !gone.contains(c));
+                                if sess.channels.len() != before {
+                                    sess.invalidate();
+                                }
+                            }
+                            let mut doomed: Vec<(String, String)> = Vec::new();
+                            // Doomed links whose device is still KNOWN and was revoked
+                            // (the owner's signed roster delisted the sibling, or its
+                            // certificate ran out): told "device revoked". A link cut
+                            // by a forget is "not recognized" even while the record is
+                            // still visible mid-write (see `link_cut_reason`).
+                            let mut cut_as_revoked: std::collections::HashSet<String> = Default::default();
+                            let mut unrouted: Vec<String> = Vec::new();
+                            let held_pairs = &facts.paired;
+                            for (pid, l) in &conn.links {
+                                if l.identity_device_pub.is_some_and(|p| sweep.revoked(&p).is_none()) {
+                                    uncovered = true;
+                                    continue;
+                                }
+                                let facts = crate::recv::revocation::LinkFacts {
+                                    // LAN device reservations are bindings too; a LAN
+                                    // fleet reservation exposes no device secret.
+                                    secret: l.device_secret(),
+                                    device_pub: l.identity_device_pub,
+                                };
+                                // Is this peer's key on the forget block? Read once:
+                                // `forget` writes it before it drops the record.
+                                let key_forgotten = l
+                                    .identity_device_pub
+                                    .as_ref()
+                                    .is_some_and(|p| sweep.key_listed(p) == Some(true));
+                                // Fleet auto-mesh: a sibling link is closed, not merely
+                                // refused, when the owner withdrew the device (its
+                                // roster no longer lists it) or its certificate ran
+                                // out. Sibling links exist only because of that
+                                // certificate, so nothing is left to carry.
+                                let sibling_cut = crate::recv::revocation::sibling_link_must_close(
+                                    l.is_sibling_link(),
+                                    l.identity_device_pub.as_ref(),
+                                    l.identity_cert_expires,
+                                    identity::now_secs(),
+                                    &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                );
+                                let held_pair_for_device = l.device_secret().is_some_and(|secret| {
+                                    held_pairs.iter().any(|(name, held)| {
+                                        !held.is_empty()
+                                            && held == secret
+                                            && sweep.cert_for.get(name).cloned().flatten().is_some_and(|cert| {
+                                                Some(cert.device_pub) == l.identity_device_pub
+                                            })
+                                    })
+                                });
+                                let revoked_identity_cut =
+                                    crate::recv::revocation::revoked_identity_must_close(
+                                        l.identity_device_pub.as_ref(),
+                                        held_pair_for_device,
+                                        &|p: &[u8; 32]| {
+                                            sweep.revoked(p) == Some(true)
+                                                || sweep.tombstoned(p) == Some(true)
+                                        },
+                                    );
+                                let close = sibling_cut
+                                    || revoked_identity_cut
+                                    || crate::recv::revocation::link_must_close(
+                                        &facts,
+                                        &revoked_secrets,
+                                        &|p: &[u8; 32]| sweep.key_listed(p) == Some(true),
+                                    );
+                                if close {
+                                    let secret_forgotten =
+                                        facts.secret.is_some_and(|s| revoked_secrets.contains(s));
+                                    if crate::recv::revocation::link_cut_reason(
+                                        secret_forgotten,
+                                        key_forgotten,
+                                    ) == crate::recv::revocation::LinkCut::Revoked
+                                    {
+                                        cut_as_revoked.insert(pid.clone());
+                                    }
+                                    doomed.push((pid.clone(), l.shown().to_string()));
+                                } else if crate::recv::revocation::route_must_withdraw(
+                                    l.identity_device_pub.as_ref(),
+                                    &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                ) {
+                                    unrouted.push(pid.clone());
+                                }
+                            }
+                            if invalidate {
+                                conn.invalidate_peers(&doomed, &revoked_secrets);
+                            }
+                            forgotten_channels.extend(revoked_secrets.iter().map(|s| host.channel_of(s)));
+                            revoked_secrets.clear();
+                            brokered_pids.retain(|p, by| {
+                                uncovered |= sweep.revoked(&by.device_pub).is_none();
+                                (conn.links.contains_key(p) || conn.direct_pending.contains_key(p))
+                                    && sweep.revoked(&by.device_pub) != Some(true)
+                            });
+                            // Tell each doomed peer WHY before the link goes: a peer
+                            // mid-exec or mid-send otherwise sees only a dead link and
+                            // reports "link died" (exit 6) for what is a refusal. The
+                            // link leaves routing now; its transport stays open only
+                            // until the peer acks the refusal or a bounded budget runs
+                            // out, on a task, never in this loop (a write returning Ok
+                            // is not delivery: the close would discard it).
+                            for (pid, label) in &doomed {
+                                let code = if cut_as_revoked.contains(pid) {
+                                    crate::refusal::Code::CertRevoked
+                                } else {
+                                    crate::refusal::Code::Unrecognized
+                                };
+                                let refusal = crate::refusal::Refusal::new(code, None);
+                                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                                refusal.annotate(&mut f);
+                                conn.drop_link_after_refusal(pid, f);
+                                l2_muxes.remove(pid);
+                                fleet_pending.remove(pid);
+                                fleet_verified.remove(pid);
+                                fleet_standing.forget(pid);
+                                fleet_deferred_offers.retain(|(p, _, _)| p != pid);
+                                unrouted.push(pid.clone());
+                                log.say(&format!(
+                                    "closed the link to '{label}': it was forgotten or revoked here"
+                                ));
+                            }
+                            // Their served sync tasks, all at once under ONE join bound
+                            // (SYNC_JOIN_BOUND, 5 s) for the whole doomed set: that is
+                            // the longest this revocation can hold the loop. A task
+                            // parked in a write on a cut transport is released by the
+                            // closer's close at REFUSAL_ACK_BUDGET (2 s), inside it.
+                            let doomed_pids: Vec<&str> = doomed.iter().map(|(p, _)| p.as_str()).collect();
+                            sync_tasks.cancel_sync_for_pids(&doomed_pids, log.as_ref()).await;
+                            // An overlay route is the one thing a revoked device keeps
+                            // without opening anything, so it goes with the revocation
+                            // (this is the explicit forget path `remove_by_pid` is for).
+                            #[cfg(feature = "mesh")]
+                            for pid in &unrouted {
+                                l3_seen.remove(pid);
+                                if let Some(m) = l3.as_ref() {
+                                    m.remove_by_pid(pid).await;
+                                }
+                            }
+                            let _ = &unrouted;
+                            let closed = doomed.len();
+                            // Links to a device revoked IN PLACE stay up to carry the
+                            // refusal; count them so `demote --to cut` can say so.
+                            let refused = conn
+                                .links
+                                .values()
+                                .filter(|l| {
+                                    crate::recv::revocation::route_must_withdraw(
+                                        l.identity_device_pub.as_ref(),
+                                        &|p: &[u8; 32]| sweep.revoked(p) == Some(true),
+                                    )
+                                })
+                                .count();
+                            if uncovered {
+                                *revocation_sweep_now = true;
+                            }
+                            // Answered once what was read before this scan is
+                            // decided (AfterReads, released at the loop's top).
+                            for req in waiters.drain(..) {
+                                revocation_answers
+                                    .defer(seq, (req, json!({ "ok": true, "closed": closed, "refused": refused })));
+                            }
+                        }
+                    }
+                    // Invitation ends are TIME, not store changes, so they are checked on
+                    // every scan rather than on a snapshot change: a link whose device's
+                    // invitation has ended loses its overlay route here (opens on it are
+                    // refused by the gate, and its open sessions are cut by the live
+                    // re-check in each serving loop).
+                    {
+                        let now = identity::now_secs();
+                        let ended: Vec<(String, String)> = conn
+                            .links
+                            .iter()
+                            .filter(|(pid, _)| !expired_unrouted.contains(*pid))
+                            .filter_map(|(pid, l)| {
+                                // A key the read did not cover is checked on the
+                                // next scan (2 s), as a link that came up after an
+                                // inline read was.
+                                let d = l.identity_device_pub?;
+                                facts
+                                    .access
+                                    .get(&d)
+                                    .filter(|a| a.expired(now))
+                                    .map(|_| (pid.clone(), l.shown().to_string()))
+                            })
+                            .collect();
+                        for (pid, label) in ended {
+                            expired_unrouted.insert(pid.clone());
+                            log.say(&format!(
+                                "access for '{label}' ended (its invitation expired): refusing it from here on"
+                            ));
+                            #[cfg(feature = "mesh")]
+                            {
+                                l3_seen.remove(&pid);
+                                if let Some(m) = l3.as_ref() {
+                                    m.remove_by_pid(&pid).await;
+                                }
+                            }
+                        }
+                        expired_unrouted.retain(|p| conn.links.contains_key(p));
+                    }
+                    let mut new_chans: Vec<String> = Vec::new();
+                    for (n, s) in facts.paired.clone() {
+                        let ch = host.channel_of(&s);
+                        if known_channels.insert(ch.clone()) {
+                            log.say(&format!("new device '{n}' paired, now reachable"));
+                            devices.push((n, s));
+                            new_chans.push(ch);
+                        }
+                    }
+                    if !new_chans.is_empty() {
+                        // Fast-path emit now; the session digest carries the durable
+                        // subscription so a dropped emit self-repairs on the next tick.
+                        for ch in &new_chans {
+                            if !sess.channels.contains(ch) {
+                                sess.channels.push(ch.clone());
+                            }
+                        }
+                        sess.emit(&sio, "subscribe", json!({ "channels": new_chans }))
+                            .await;
+                    }
+                    // A waiter always forces a sweep, so none is left here;
+                    // any that were go to the next scan rather than unanswered.
+                    revocation_waiters.extend(waiters);
+                }
+                StoreDone::Departed { pid, name } => {
+                    if let Some(name) = name {
+                        log.say(&format!(
+                            "{} {name} departed; slot freed immediately",
+                            log.paint(Tone::Dim, "·")
+                        ));
+                        if let Some(t) = conn.transport_of(&pid) {
+                            let _ = t
+                                .send_control(&json!({"type": "depart-ack", "name": name}))
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The sender's reconnect ladder ran out while a completion of its
+        // bytes was running. Now that none is, fail as the exhaustion would
+        // have if nothing was stored.
+        if *sender_exhausted && st.completing.is_empty() {
+            *sender_exhausted = false;
+            if st.completed == 0 {
+                bail!(crate::recv::transfer_truth::sender_gone_message(
+                    &format!(
+                        "the sender is unreachable: the connection to it failed {MAX_ATTEMPTS} times"
+                    ),
+                    &crate::recv::transfer_truth::kept_partials(&session_parts),
+                    &dir,
+                    code_claimed,
+                ));
+            }
+        }
+        Ok(())
+    }
+}

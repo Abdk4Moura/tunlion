@@ -21,6 +21,20 @@ const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch/offers.rs", include_str!("../offers.rs")),
     ("dispatch/outcome.rs", include_str!("../outcome.rs")),
     ("dispatch/park.rs", include_str!("../park.rs")),
+    ("dispatch/phases.rs", include_str!("../phases.rs")),
+    // The phases in the order a pass runs them, so a scan that reads one
+    // site before another reads them in the order the loop reaches them.
+    ("dispatch/phases/prelude.rs", include_str!("../phases/prelude.rs")),
+    ("dispatch/phases/ctl.rs", include_str!("../phases/ctl.rs")),
+    ("dispatch/phases/store_done.rs", include_str!("../phases/store_done.rs")),
+    ("dispatch/phases/parked.rs", include_str!("../phases/parked.rs")),
+    ("dispatch/phases/session.rs", include_str!("../phases/session.rs")),
+    ("dispatch/phases/signaling.rs", include_str!("../phases/signaling.rs")),
+    ("dispatch/phases/upkeep.rs", include_str!("../phases/upkeep.rs")),
+    ("dispatch/phases/completion.rs", include_str!("../phases/completion.rs")),
+    ("dispatch/phases/exit.rs", include_str!("../phases/exit.rs")),
+    ("dispatch/phases/fleet_gates.rs", include_str!("../phases/fleet_gates.rs")),
+    ("dispatch/phases/handle.rs", include_str!("../phases/handle.rs")),
     ("dispatch/recv_loop.rs", include_str!("../recv_loop.rs")),
     ("dispatch/state.rs", include_str!("../state.rs")),
     ("dispatch/store_lane.rs", include_str!("../store_lane.rs")),
@@ -100,5 +114,5 @@ fn every_dispatch_file_is_scanned() {
     let mut expected: Vec<&str> = listed.iter().copied().filter(|p| *p != "dispatch.rs").collect();
     expected.sort();
     assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
-    assert!(PRODUCTION.len() >= 15 && TESTS.len() >= 23, "the scanned set is not the whole module");
+    assert!(PRODUCTION.len() >= 27 && TESTS.len() >= 23, "the scanned set is not the whole module");
 }

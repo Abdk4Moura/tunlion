@@ -419,7 +419,7 @@ fn the_loop_backs_off_after_a_lost_read() {
     for bare in [
         "start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
         "start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);",
-        // The same calls as the pass spells them, through its bindings.
+        // The same calls as the phases spell them, through their bindings.
         "start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
         "start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host);",
     ] {
@@ -454,6 +454,11 @@ fn the_loop_drops_the_read_when_staging_hands_back_another_event() {
     assert!(rest.contains("if swapped || staged.is_none() {\n                    ready_view = None;"), "{rest}");
     let scope = text.find("let store_scope = conn.scope_store_view(ready_view.take());").expect("the scope");
     assert!(scope > at, "the read is dropped before the handler's scope is set");
+    // And in the pass itself: the event is staged before its handler runs.
+    let pass = text.find("pub(super) async fn pass(&mut self)").expect("the pass");
+    let staged = pass + text[pass..].find("self.admit_event(ev, from_ready, ready_view);").expect("staged in the pass");
+    let handled = pass + text[pass..].find("self.handle(ev, event_source, ready_view)").expect("handled in the pass");
+    assert!(staged < handled, "the pass handles the event before staging it");
     assert!(!text.contains("Some(ev) => conn.stage_event(ev),"), "staged without the swap reported");
 }
 
