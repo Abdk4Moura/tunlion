@@ -133,6 +133,13 @@ impl WarmSendTransport {
             bail!("the warm link to the daemon is closed");
         }
         let mut w = self.writer.lock().await;
+        if crate::test_hooks::warm_link_dies_at_first_write() {
+            // The daemon's link died just before this write: its control
+            // connection closes and the transport reads dead (see the hook).
+            w.take();
+            self.mark_dead("the warm link died");
+            bail!("the warm link to the daemon is closed");
+        }
         let Some(w) = w.as_mut() else {
             // Mark it, so the send loop sees a dead link and moves on to the
             // repaired one instead of only this write failing.

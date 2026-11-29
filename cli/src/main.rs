@@ -504,6 +504,20 @@ mod test_hooks {
             )
             .is_ok()
     }
+    /// Chaos fault: a send's warm link (the daemon's link it rides) dies
+    /// between the send adopting it and the send's first write on it, the
+    /// race #773 fixed (a LAN link reset in the same second a warm send
+    /// adopted it). `TUNLION_TEST_WARM_LINK_DIES_AT_FIRST_WRITE=1` makes the
+    /// first write of this process's first warm link find the link dead, once:
+    /// the daemon's control connection is closed and the write fails as a
+    /// dead link's does. The window is a few microseconds in the wild, so a
+    /// network fault cannot aim at it. Recovery is by design: the send drops
+    /// the link and asks the daemon for its repaired one, or dials its own.
+    pub fn warm_link_dies_at_first_write() -> bool {
+        static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        std::env::var("TUNLION_TEST_WARM_LINK_DIES_AT_FIRST_WRITE").as_deref() == Ok("1")
+            && !FIRED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Production twins of the test hooks: each returns the no-hook value so the real
@@ -529,6 +543,7 @@ mod test_hooks {
     #[inline] pub fn premature_already_fired() -> bool { false }
     #[inline] pub fn premature_mark_fired() {}
     #[inline] pub fn fail_adopt() -> bool { false }
+    #[inline] pub fn warm_link_dies_at_first_write() -> bool { false }
 }
 
 
