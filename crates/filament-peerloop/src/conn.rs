@@ -2123,8 +2123,11 @@ impl Conn {
                 online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 online.truncate(cap);
             }
-            let current: std::collections::HashSet<String> =
-                online.into_iter().map(|(n, _)| n).collect();
+            let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
+            // By name, so the log (and the sim's trace) never follows a
+            // hasher's order.
+            current.sort();
+            current.dedup();
             for name in &current {
                 if !self.warm_hold.auto.contains(name) {
                     self.warm_hold.auto.insert(name.clone());
