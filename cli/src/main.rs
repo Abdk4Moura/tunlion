@@ -671,6 +671,9 @@ pub(crate) use cli_def::{Cli, Cmd, DevicesAction, IdAction};
 mod demo;
 mod skill;
 mod dashboard;
+mod api_types;
+#[cfg(test)]
+mod api_types_tests;
 #[cfg(test)]
 pub(crate) use cli_def::EXAMPLES;
 
