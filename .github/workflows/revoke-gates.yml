@@ -193,7 +193,9 @@ jobs:
             # dies, and the PTY wait-line timing/erase) joined the 22 that
             # included Q1/Q2, R, and L's target-user environment. 29: S
             # (`tunlion status` run through exec sees the serving daemon).
-            [cli/tests/exec-gates.sh]=29
+            # 30: X (the child's own uid's XDG_RUNTIME_DIR/session bus, or
+            # neither when that uid has no session).
+            [cli/tests/exec-gates.sh]=30
             [cli/tests/sync-gates.sh]=18
             # 26 gate slots: 23 (FORGET-REFUSED, from #385, is the 23rd) plus one
             # `exercised` verdict per impostor variant (I1-I3). This was 24 while gateRECON existed, but RECON read

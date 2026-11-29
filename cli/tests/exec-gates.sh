@@ -170,6 +170,36 @@ else
   bad "gateS: status through exec did NOT see boxB's daemon pid=$BPID (rc=$rcS)"
 fi
 
+# ==================================================================== GATE X ==
+# SESSION ENV: like an ssh login under pam_systemd, a served child of a uid
+# with a live session (/run/user/<uid> its own, mode 0700; a `bus` socket its
+# own) gets XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS for it, and a uid
+# without one gets neither (never the daemon's own values). The expectation
+# is computed from this host, so both shapes are asserted wherever it runs.
+say X
+XUID=$(id -u); XRUN="/run/user/$XUID"; WANT_XDG=""; WANT_BUS=""
+if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ] && [ -d "$XRUN" ] && [ ! -L "$XRUN" ] \
+   && [ "$(stat -c '%u %a' "$XRUN")" = "$XUID 700" ]; then
+  WANT_XDG="$XRUN"
+  if [ -S "$XRUN/bus" ] && [ ! -L "$XRUN/bus" ] && [ "$(stat -c '%u' "$XRUN/bus")" = "$XUID" ]; then
+    WANT_BUS="unix:path=$XRUN/bus"
+  fi
+fi
+if [ "$PLATFORM" = "unix" ]; then
+  OUTX=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- \
+    "$SH_BIN" "$SH_C" 'printf "%s|%s" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS"' 2>"$WORK/X.err" </dev/null)
+  rcX=$?
+  echo "## (session env) rc=$rcX out='$OUTX' want='$WANT_XDG|$WANT_BUS'"
+  if [ "$rcX" = "0" ] && [ "$OUTX" = "$WANT_XDG|$WANT_BUS" ]; then
+    ok "gateX: exec child got exactly its own uid's session env ('$OUTX')"
+  else
+    echo "-- X.err --"; cat "$WORK/X.err"
+    bad "gateX: exec child session env wrong (rc=$rcX out='$OUTX' want='$WANT_XDG|$WANT_BUS')"
+  fi
+else
+  echo "SKIP gateX: session runtime env is unix only (Windows is unit-tested)"
+fi
+
 # ===================================================================== GATE C ==
 # QUOTES: single and double quotes inside one argument survive byte-exact.
 say C
