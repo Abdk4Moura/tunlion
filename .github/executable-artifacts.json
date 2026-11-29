@@ -585,6 +585,7 @@
         "cli/tests/reenrol-advice-gates.sh",
         "cli/tests/revocation-live-gates.sh",
         "cli/tests/roster-gates.sh",
+        "cli/tests/shell-exit-gates.sh",
         "cli/tests/shell-posture-gates.sh",
         "cli/tests/sibling-shell-refusal-gates.sh",
         "cli/tests/term-restore-gates.sh",
@@ -706,6 +707,17 @@
       "path": "cli/tests/term-restore-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/term-restore-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/shell-exit-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/shell-exit-gates.sh",
       "matrix": [
         {
           "platform": "linux",
