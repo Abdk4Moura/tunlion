@@ -1174,9 +1174,13 @@ impl LanService {
                         routes_cache = routes(&ifs);
                         hints = neighbors();
                         socks.join(&ifs);
+                        // Read the peer file BEFORE taking the lock: the
+                        // daemon loop takes the same lock (`query_soon`), and
+                        // must not wait for this disk read through it.
+                        let known = store_tick.known();
                         let mut g = shared.lock().unwrap();
                         g.ifaces = ifs;
-                        g.engine.set_known(store_tick.known());
+                        g.engine.set_known(known);
                     }
                     let actions = {
                         let mut g = shared.lock().unwrap();

@@ -1,1 +1,0 @@
-{"version":1,"seed":1,"origin":"draft","hooks":{"bravo":{"TUNLION_TEST_CORRUPT_ONCE":"1"}},"steps":[{"at":0.3,"dur":38.0,"fault":"disk.slow","target":"bravo"},{"at":1.0,"dur":60.0,"fault":"net.impair","target":"bravo","args":{"delay_ms":0,"dup":0,"jitter_ms":300,"loss":50,"reorder":25}},{"at":8.0,"op":"send","src":"alpha","dst":"bravo","kib":4096}]}
