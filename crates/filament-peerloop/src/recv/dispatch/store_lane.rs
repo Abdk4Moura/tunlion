@@ -27,6 +27,16 @@ pub(super) enum StoreDone {
     /// A local discovery hello was checked against the paired devices and,
     /// for one, its addresses stored (`LanService::learn`).
     LanLearned { pid: String, name: String, paired: bool, learned: bool },
+    /// A local discovery round was planned (`lan_dial_plan`): the paired
+    /// devices, read from devices.json, with the addresses to dial each at,
+    /// read from the LAN peer file. The loop dials those it still has no link
+    /// to. `beacon` names the device a beacon was heard from (that round
+    /// plans only it); `None` is the periodic round.
+    LanDialPlanned {
+        beacon: Option<String>,
+        offline: bool,
+        targets: Vec<crate::lan_glue::DialTarget>,
+    },
     /// A verified `depart` lapsed the record it names (if any).
     Departed { pid: String, name: Option<String> },
     /// Owner side of a certificate renewal: decided and, when renewed,

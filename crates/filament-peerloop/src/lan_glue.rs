@@ -115,21 +115,49 @@ impl Conn {
     /// Dial `name` over local discovery: its remembered addresses plus
     /// `extra` (from a beacon), minus anything carried by our own link to it.
     /// Returns how many addresses were dialed.
+    ///
+    /// Reads the remembered-address file: a loop that must not wait for the
+    /// disk plans with [`dial_addrs`] off the loop and dials with
+    /// [`Conn::lan_dial_to`].
     pub fn lan_dial(&self, name: &str, secret: &str, fleet: bool, extra: &[SocketAddr], owner: &dyn RouteOwner) -> usize {
         let Some(svc) = self.lan.as_ref() else { return 0 };
-        let mut addrs: Vec<SocketAddr> = extra.to_vec();
-        for a in svc.store.dial_order(name) {
-            if !addrs.contains(&a) {
-                addrs.push(a);
-            }
-        }
-        let addrs = not_circular(name, addrs, owner);
+        let addrs = dial_addrs(&svc.store, name, extra, owner);
+        self.lan_dial_to(name, secret, fleet, addrs)
+    }
+
+    /// Dial `name` at addresses already planned (see [`dial_addrs`]). No
+    /// disk access: the dial itself runs as its own task. Returns how many
+    /// addresses were dialed.
+    pub fn lan_dial_to(&self, name: &str, secret: &str, fleet: bool, addrs: Vec<SocketAddr>) -> usize {
+        let Some(svc) = self.lan.as_ref() else { return 0 };
         let n = addrs.len();
         if n > 0 {
             svc.dial(LanKey { name: name.to_string(), secret: secret.to_string(), fleet }, addrs);
         }
         n
     }
+}
+
+/// The addresses to dial `name` at: `extra` (from a beacon), then its
+/// remembered ones, minus anything carried by our own link to it. Reads
+/// `lan-peers.json`, so a daemon loop calls it off the loop.
+pub fn dial_addrs(store: &lan::LanStore, name: &str, extra: &[SocketAddr], owner: &dyn RouteOwner) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = extra.to_vec();
+    for a in store.dial_order(name) {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+        }
+    }
+    not_circular(name, addrs, owner)
+}
+
+/// One paired device a local-discovery round may dial, with the addresses
+/// planned for it off the loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialTarget {
+    pub name: String,
+    pub secret: String,
+    pub addrs: Vec<SocketAddr>,
 }
 
 /// Handle `Ev::Lan(Linked)` the same way in every loop: seed, then announce
@@ -187,5 +215,19 @@ mod tests {
             "laptop's own overlay addresses, v4-mapped included, are not dialed for laptop"
         );
         assert_eq!(not_circular("desktop", cands.clone(), &own), vec![cands[0], cands[1], cands[3], cands[4]]);
+    }
+
+    /// The off-loop plan keeps the beacon address first and applies the
+    /// same circular-route guard the inline dial did.
+    #[test]
+    fn dial_addrs_puts_the_beacon_first_and_drops_circular_routes() {
+        let dir = std::env::temp_dir().join(format!("lan-glue-dial-addrs-{}", std::process::id()));
+        let store = lan::LanStore::new(&dir);
+        let own = Ownership::build(vec![("laptop".to_string(), Some("fdf1:1af7:c30d::a".to_string()), None)], vec![]);
+        let beacon: SocketAddr = "192.168.1.4:47821".parse().unwrap();
+        let circular: SocketAddr = "[fdf1:1af7:c30d::a]:47821".parse().unwrap();
+        assert_eq!(dial_addrs(&store, "laptop", &[beacon, circular], &own), vec![beacon]);
+        assert_eq!(dial_addrs(&store, "laptop", &[], &own), Vec::<SocketAddr>::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
