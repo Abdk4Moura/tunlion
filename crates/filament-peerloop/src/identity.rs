@@ -30,6 +30,14 @@ use filament_cap::capability::{BindingStrength, IdentityState, PrincipalKind};
 /// otherwise invalid. For a DELEGATED peer "fail closed" cannot be a bare
 /// `return`: see `pin_delegated_denied`.
 pub fn resolve_peer_identity(link: &mut Link) {
+    resolve_peer_identity_in(link, None)
+}
+
+/// [`resolve_peer_identity`] against a device store read made off the loop
+/// (`conn::StoreView`, when it read identity facts): the stored certificate,
+/// ceiling and principal for the link's name come from that read, and from
+/// the host only for a name it does not hold. Same rules, same order.
+pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::StoreView>) {
     // Precedence rule: a Proven binding must NOT be downgraded to Inferred.
     // The identity-expose handler (possession-sig) sets Proven, and this
     // function (symmetric-secret proof + name->cert lookup) sets Inferred.
@@ -44,19 +52,28 @@ pub fn resolve_peer_identity(link: &mut Link) {
     };
     let host = link.host.clone();
     let now = host.now_secs();
-    let Some(cert) = host.device_cert_for(&name) else {
-        pin_delegated_denied(link, &name, &*host);
+    let facts = view.and_then(|v| v.identity.as_ref()).and_then(|m| m.get(&name));
+    let ceiling = || match facts {
+        Some(f) => f.ceiling.clone(),
+        None => host.principal_ceiling_for(&name),
+    };
+    let stored = match facts {
+        Some(f) => f.cert.clone(),
+        None => host.device_cert_for(&name),
+    };
+    let Some(cert) = stored else {
+        pin_delegated_denied(link, ceiling());
         return;
     };
     if cert.verify(now).is_err() {
-        pin_delegated_denied(link, &name, &*host);
+        pin_delegated_denied(link, ceiling());
         // An INVITED device whose certificate ran out has ended, and the gate
         // must be able to say so. Leaving the link with no identity made every
         // refusal read "outside the device's invitation ceiling" (the pinned
         // empty ceiling), which sent the user to widen a ceiling that was fine.
         // The key is the record's own, so this names who the link is without
         // trusting anything the peer said; binding stays unproven.
-        if host.principal_ceiling_for(&name).is_some() {
+        if ceiling().is_some() {
             link.identity_device_pub = Some(cert.device_pub);
             link.identity_user_pub = Some(cert.user_pub);
             link.identity_cert_expires = Some(cert.expires);
@@ -68,7 +85,10 @@ pub fn resolve_peer_identity(link: &mut Link) {
     link.identity_user_pub = Some(cert.user_pub);
     link.identity_binding = BindingStrength::Inferred;
     link.identity_state = IdentityState::Resolved;
-    let principal = host.persisted_principal_for_cert(&cert);
+    let principal = match facts.and_then(|f| f.principal.clone()) {
+        Some(p) => p,
+        None => host.persisted_principal_for_cert(&cert),
+    };
     let deadline = host.principal_deadline(
         cert.expires,
         principal.not_after,
@@ -249,8 +269,8 @@ mod proof_principal_tests {
 /// was still valid. Measured: a transfer-only guest whose cert had expired
 /// opened a TCP connection to an arbitrary port on the owner's loopback, which
 /// it could not do three minutes earlier.
-fn pin_delegated_denied(link: &mut Link, name: &str, host: &dyn HostServices) {
-    if let Some(caps) = host.principal_ceiling_for(name) {
+fn pin_delegated_denied(link: &mut Link, ceiling: Option<Vec<String>>) {
+    if let Some(caps) = ceiling {
         link.principal_kind =
             principal_after_liveness(PrincipalKind::Delegated { caps }, false);
     }

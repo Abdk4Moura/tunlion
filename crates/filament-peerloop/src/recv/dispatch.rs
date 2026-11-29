@@ -2022,7 +2022,7 @@ async fn recv_run(
             Some(ev) => {
                 let ev = held.intercept(ev, from_ready);
                 if ev.is_none() && held.start_read() {
-                    queue_held_read(&read_lane, &host, &revocation_reads, &devices);
+                    queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
                 }
                 ev
             }
@@ -2374,7 +2374,7 @@ async fn recv_run(
                     }
                     held.read_done(Arc::new(view));
                     if held.start_read() {
-                        queue_held_read(&read_lane, &host, &revocation_reads, &devices);
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
                     }
                 }
                 StoreDone::DevicesScanned { facts } => {
@@ -2691,7 +2691,7 @@ async fn recv_run(
         // awaiting anything (the loop must stay live; see serve_exec).
         // A held read that never came back is queued again (held_reads.rs).
         if held.start_read() {
-            queue_held_read(&read_lane, &host, &revocation_reads, &devices);
+            queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
         }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
@@ -4371,7 +4371,7 @@ async fn recv_run(
                     // other work below needs no store read and runs now.
                     held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
                     if held.start_read() {
-                        queue_held_read(&read_lane, &host, &revocation_reads, &devices);
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices, held.inflight_adopts());
                     }
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
@@ -5384,7 +5384,7 @@ async fn recv_run(
                 // verified. Said once, when the link first gains the name.
                 if named_before.is_none() {
                     if let Some(n) = conn.link(&pid).and_then(|l| l.verified_name.clone()) {
-                        if host.devices_load().iter().any(|(d, _)| *d == n) {
+                        if conn.store_devices().iter().any(|(d, _)| *d == n) {
                             log.say(&format!("identity verified: '{n}' (auto-accepting)"));
                         }
                     }
@@ -5408,9 +5408,16 @@ async fn recv_run(
                 // Resolve identity from the stored cert first so device_pub is
                 // populated at adopt time; otherwise needs_proven is always false
                 // and the possession-sig challenge never fires.
+                // Against the store read this event waited for
+                // (held_reads.rs), like the adoption above.
+                let view = conn.store_view.clone();
                 if let Some(l) = conn.link_mut(&pid) {
-                    crate::identity::resolve_peer_identity(l);
+                    crate::identity::resolve_peer_identity_in(l, view.as_deref());
                 }
+                let cap_authoritative = match &view {
+                    Some(v) => v.cap_authoritative,
+                    None => host.cap_authoritative(),
+                };
                 let (idev_known, proven) = conn
                     .link(&pid)
                     .map(|l| {
@@ -5435,7 +5442,7 @@ async fn recv_run(
                     yes,
                     daemon,
                 ).await;
-                let needs_challenge = if host.cap_authoritative() {
+                let needs_challenge = if cap_authoritative {
                     (idev_known && !proven) || (!idev_known && consent_identity)
                 } else {
                     consent_identity && !idev_known
@@ -5454,7 +5461,7 @@ async fn recv_run(
                             &mut identity_nonces,
                         )
                         .await;
-                    if host.cap_authoritative() {
+                    if cap_authoritative {
                         log.say(&format!(
                             "  identity challenge sent to {pid}, holding until Proven or timeout"
                         ));
@@ -10661,10 +10668,15 @@ fn queue_held_read(
     host: &Arc<dyn HostServices>,
     reads: &Arc<dyn crate::recv::ports::RevocationReads>,
     devices: &[(String, String)],
+    identity: bool,
 ) {
     let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
     store_lane.write(move || {
-        let view = crate::conn::StoreView::read(host.as_ref());
+        let view = if identity {
+            crate::conn::StoreView::read_with_identity(host.as_ref())
+        } else {
+            crate::conn::StoreView::read(host.as_ref())
+        };
         let gone = reads.prune_to_store(&mut pruned);
         StoreDone::HeldRead { view, pruned, gone }
     });

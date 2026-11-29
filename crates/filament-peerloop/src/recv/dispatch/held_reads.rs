@@ -101,7 +101,7 @@ impl HeldReads {
         if from_ready {
             return Some(ev);
         }
-        let needs_read = matches!(ev, Ev::KnownPeer(_));
+        let needs_read = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..));
         let behind = signal_pid(&ev).is_some_and(|p| self.holds_pid(p));
         if !(needs_read || behind) {
             return Some(ev);
@@ -151,6 +151,14 @@ impl HeldReads {
         }
         self.inflight = Some((Instant::now(), self.waiting.drain(..).collect()));
         true
+    }
+
+    /// Does the read in flight hand back an event that adopts a link (so it
+    /// must read identity facts too)?
+    pub(super) fn inflight_adopts(&self) -> bool {
+        self.inflight
+            .as_ref()
+            .is_some_and(|(_, evs)| evs.iter().any(|e| matches!(e, Ev::DirectReady(..))))
     }
 
     /// The read is applied: its events are ready, in arrival order.

@@ -864,6 +864,21 @@ pub struct StoreView {
     pub devices: Vec<(String, String)>,
     pub revoked_records: HashSet<String>,
     pub fleet_rv_present: bool,
+    /// Whether the capability engine is authoritative (a config read).
+    pub cap_authoritative: bool,
+    /// What identity resolution reads, per paired device name, when the read
+    /// was made for an event that adopts a link (`read_with_identity`).
+    pub identity: Option<HashMap<String, IdentityFacts>>,
+}
+
+/// A paired device's stored identity, as `identity::resolve_peer_identity`
+/// reads it: its certificate, its delegated ceiling, and the principal record
+/// behind that certificate.
+#[derive(Debug, Clone)]
+pub struct IdentityFacts {
+    pub cert: Option<filament_id::DeviceCert>,
+    pub ceiling: Option<Vec<String>>,
+    pub principal: Option<crate::host::PersistedPrincipal>,
 }
 
 impl StoreView {
@@ -871,7 +886,30 @@ impl StoreView {
     pub fn read(host: &dyn HostServices) -> Self {
         let devices = host.devices_load();
         let revoked_records = host.revoked_record_names(&devices);
-        StoreView { devices, revoked_records, fleet_rv_present: host.fleet_rv_present() }
+        StoreView {
+            devices,
+            revoked_records,
+            fleet_rv_present: host.fleet_rv_present(),
+            cap_authoritative: host.cap_authoritative(),
+            identity: None,
+        }
+    }
+
+    /// [`StoreView::read`] plus each paired device's identity facts, for an
+    /// event that adopts a link. Blocking.
+    pub fn read_with_identity(host: &dyn HostServices) -> Self {
+        let mut view = Self::read(host);
+        let identity = view
+            .devices
+            .iter()
+            .map(|(name, _)| {
+                let cert = host.device_cert_for(name);
+                let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
+                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal })
+            })
+            .collect();
+        view.identity = Some(identity);
+        view
     }
 }
 
