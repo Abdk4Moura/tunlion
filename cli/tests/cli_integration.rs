@@ -39,6 +39,8 @@ mod surface_platform;
 mod surface_spawn;
 #[path = "cli_integration/timeout_tests.rs"]
 mod timeout_tests;
+#[path = "cli_integration/up_already_running_tests.rs"]
+mod up_already_running_tests;
 #[path = "cli_integration/warm_one_shot_tests.rs"]
 mod warm_one_shot_tests;
 #[path = "cli_integration/warm_pty_tests.rs"]

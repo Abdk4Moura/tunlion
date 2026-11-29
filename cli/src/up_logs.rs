@@ -509,12 +509,10 @@ pub(crate) async fn up_cmd(
             }
             return Ok(());
         }
-        // #192: `up` twice should not dead-end. The daemon is already serving;
-        // follow its log. Ctrl-c detaches and leaves it running.
-        ui::say(&format!(
-            "  daemon already running (pid {pid}); following its log (ctrl-c to detach)"
-        ));
-        return logs_cmd(true, 20).await;
+        // #192: `up` twice must not dead-end. It used to follow the running
+        // daemon's log forever, which a script read as a hang; now it says
+        // what runs, how to look at it, and exits with its own code.
+        already_running_exit(pid);
     }
     if detach {
         // --detach: spawn the daemon in the background, redirect its console to
@@ -546,10 +544,7 @@ pub(crate) async fn up_cmd(
             }
             match holder {
                 crate::daemon_stop::Holder::Serving(p) | crate::daemon_stop::Holder::Starting(p) => {
-                    ui::say(&format!(
-                        "  daemon already running (pid {p}); following its log (ctrl-c to detach)"
-                    ));
-                    return logs_cmd(true, 20).await;
+                    already_running_exit(p);
                 }
                 // A suspended holder, or one nobody can name, is not a daemon
                 // to follow: say so rather than tail a log nothing writes.
@@ -1721,6 +1716,31 @@ mod patient_connect_tests {
         assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30, 30]);
         assert_eq!(signaling_backoff(u32::MAX), Duration::from_secs(30), "never overflows");
     }
+}
+
+/// The lines a foreground `up` prints when a daemon already serves this
+/// config directory: what runs, and the commands that show, stop or follow
+/// it. Pure, so the wording is tested.
+pub(crate) fn already_running_lines(pid: u32) -> (String, String, Vec<String>) {
+    (
+        format!("a daemon is already running (pid {pid})"),
+        "it serves this config directory already, so this `up` started nothing.".to_string(),
+        vec![
+            "see it:  tunlion status".to_string(),
+            "stop it:  tunlion down --yes".to_string(),
+            "follow its log:  tunlion logs -f".to_string(),
+        ],
+    )
+}
+
+/// A foreground `up` found a daemon already serving: say so and exit
+/// `DAEMON_ALREADY_RUNNING` (16). It used to follow that daemon's log until
+/// ctrl-c, so a script that ran `up` twice hung. `up --detach` over a daemon
+/// with the same settings still exits 0 ("nothing to do").
+fn already_running_exit(pid: u32) -> ! {
+    let (head, detail, steps) = already_running_lines(pid);
+    ui::problem(&head, &detail, &steps);
+    std::process::exit(crate::exit_codes::DAEMON_ALREADY_RUNNING)
 }
 
 /// Exit status of an `up` that lost the single-instance election while its

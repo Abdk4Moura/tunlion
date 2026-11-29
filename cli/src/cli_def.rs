@@ -94,6 +94,8 @@ EXIT CODES
        (a service manager restarts it; otherwise run `tunlion up` again)
   15   up: a daemon is running but does not respond (it may be stalled;
        `tunlion down` stops it)
+  16   up: a daemon is already running for this config directory; nothing
+       was started (`tunlion status`, `tunlion down --yes`, `tunlion logs -f`)
   130  interrupted (SIGINT); 143 terminated (SIGTERM)
   exec passes the remote command's own exit status through; 127 when the
   command is not on the remote PATH, 126 when it cannot be executed there,
@@ -197,6 +199,12 @@ pub(crate) struct Cli {
 pub(crate) enum Cmd {
     // ── Start ───────────────────────────────────────────────────────
     /// Create your Tunlion identity and configure this first device.
+    ///
+    /// Without a terminal (a script, CI, or TUNLION_NONINTERACTIVE=1) it asks
+    /// nothing, so it needs `--yes`, `--name <device>` and `--recovery-file
+    /// <path>` (or `--recovery-fd <fd>`), and names every one that is missing
+    /// in a single usage error (exit 2):
+    ///   tunlion init --name ci-box --recovery-file ./recovery.txt --yes
     Init {
         /// Name this device (default: hostname).
         #[arg(long)]
@@ -473,7 +481,9 @@ pub(crate) enum Cmd {
         /// flag given here is carried into the detached daemon. Exactly one
         /// daemon runs per config directory: when one is already running with
         /// these settings (or another `up --detach` starts it at the same
-        /// moment) this says so and exits 0.
+        /// moment) this says so and exits 0. A plain `up` (no --detach) over a
+        /// running daemon says so and exits 16 instead of following its log;
+        /// `tunlion logs -f` follows it.
         #[arg(long)]
         detach: bool,
         /// With --install: install a machine-wide service instead of a per-user
@@ -564,6 +574,10 @@ pub(crate) enum Cmd {
     },
     // ── Advanced ────────────────────────────────────────────────────
     /// Stop the daemon
+    ///
+    /// It asks first. Without a terminal (a script, CI, or
+    /// TUNLION_NONINTERACTIVE=1) there is nobody to ask, so pass `--yes`:
+    ///   tunlion down --yes
     Down,
     /// Show the daemon's output: the journal when it runs as a systemd
     /// service, else {config}/daemon.log (written by `up --detach`), else the

@@ -21,7 +21,7 @@ the exit codes that command can return.
 3. In a noninteractive tool session, prompts do not appear; commands that need
    confirmation (`down`, `reset`, `revoke`, `devices forget`, `demote`,
    `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
-   action. `reset` wipes this machine's identity: never run it unless the user
+   action. A noninteractive `init` needs `--name`, `--recovery-file <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
    explicitly asked. `tunlion demo` is a tour for people at a terminal; do not
    run it.
 4. Device names come from `tunlion devices --json` (the list is under
@@ -48,6 +48,7 @@ the exit codes that command can return.
 | 11 | | `status`: no daemon running | start one with `tunlion up --detach` if the task needs it |
 | 12 | `local_resource` | disk, quota, open files or memory ran out here | stop and report |
 | 13 | `tls_certificate` | the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA) | stop; tell the user to set `SSL_CERT_FILE` to their CA bundle |
+| 16 | | `up` (no `--detach`): a daemon already runs here; nothing was started | it is up: carry on (`tunlion status --json` shows it) |
 | 126 / 127 | | `exec`: remote command not executable / not on PATH | fix the command name or path |
 | 130 / 143 | | interrupted / terminated | report; do not retry automatically |
 | 141 | | output closed early (`| head`) | expected for piped reads |

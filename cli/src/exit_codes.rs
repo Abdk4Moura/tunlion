@@ -62,6 +62,14 @@ pub(crate) const DAEMON_LOOP_STALLED: i32 = 14;
 /// used to be reported as that conflict. Nothing was started or applied.
 pub(crate) const DAEMON_NOT_RESPONDING: i32 = 15;
 
+/// A foreground `up` found a daemon already serving this config directory
+/// (answering, with the settings asked for): nothing was started. It used to
+/// follow that daemon's log until ctrl-c, which a script saw as a hang.
+/// `up --detach` over such a daemon is still 0, "nothing to do"; a daemon
+/// with other settings is [`DAEMON_CONFLICT`] (10), one that does not answer
+/// [`DAEMON_NOT_RESPONDING`] (15).
+pub(crate) const DAEMON_ALREADY_RUNNING: i32 = 16;
+
 /// What kind of failure a command ended in. `code()` is the process exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExitKind {
@@ -418,7 +426,7 @@ const REACH_CODES: &[i32] = &[0, 1, 2, 3, 5, 6, 7, 9, 13, 130, 143];
 const STATUS_CODES: &[i32] = &[0, 1, 2, 6, 9, 11, 130, 143];
 const DEVICES_CODES: &[i32] = &[0, 1, 2, 3, 9, 12];
 const DOCTOR_CODES: &[i32] = &[0, 1, 2, 3, 6, 7, 9, 13, 130, 143];
-const UP_CODES: &[i32] = &[0, 1, 2, 4, 7, 9, 10, 12, 13, 14, 15, 130, 143];
+const UP_CODES: &[i32] = &[0, 1, 2, 4, 7, 9, 10, 12, 13, 14, 15, 16, 130, 143];
 const LOGS_CODES: &[i32] = &[0, 1, 2, 130, 143];
 const DOWN_CODES: &[i32] = &[0, 1, 2, 6];
 const PAIRING_CODES: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 130, 143];
@@ -479,6 +487,7 @@ fn code_meaning(verb: &str, code: i32) -> &'static str {
         (_, 12) => "a resource on this machine ran out (disk full, quota, open files, memory)",
         (_, 14) => "the daemon exited because its event loop stalled past the limit (restart it, or let a service manager do so)",
         (_, 15) => "a daemon is running but does not respond (it may be stalled; `tunlion down` stops it)",
+        (_, 16) => "a daemon is already running for this config directory; nothing was started (`tunlion status`, `tunlion down --yes`, `tunlion logs -f`)",
         (_, 13) => "the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA: set SSL_CERT_FILE)",
         (_, EXEC_CANNOT_RUN) => "the remote command was found but cannot be executed there",
         (_, EXEC_NOT_FOUND) => "the remote command is not on the remote daemon's PATH",
@@ -1152,5 +1161,17 @@ mod tests {
             "DAEMON_NOT_RESPONDING must not reuse another code"
         );
         assert!(verb_exit_codes("up").contains(&DAEMON_NOT_RESPONDING));
+        assert!(
+            footer.lines().any(|l| l.trim_start().starts_with(&format!("{DAEMON_ALREADY_RUNNING} "))),
+            "DAEMON_ALREADY_RUNNING (exit {DAEMON_ALREADY_RUNNING}) is missing from the EXIT CODES help section"
+        );
+        assert!(
+            !kinds.contains(&DAEMON_ALREADY_RUNNING)
+                && ![DAEMON_CONFLICT, STATUS_NOT_RUNNING, DAEMON_LOOP_STALLED, DAEMON_NOT_RESPONDING]
+                    .contains(&DAEMON_ALREADY_RUNNING),
+            "DAEMON_ALREADY_RUNNING must not reuse another code"
+        );
+        assert!(verb_exit_codes("up").contains(&DAEMON_ALREADY_RUNNING));
+        assert!(code_meaning("up", DAEMON_ALREADY_RUNNING).contains("already running"));
     }
 }
