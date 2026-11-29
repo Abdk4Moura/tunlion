@@ -658,11 +658,12 @@
   },
   {
    "signature": "O11-loop-budget:warm-hold",
-   "status": "open",
-   "pr": null,
-   "description": "warm-hold stretch over the loop budget (warm-hold/BuildWake 2251 ms under a 250 ms store read): the tick read the paired devices and the warm settings, and its dials checked bindings, inline in the loop; 3/48 on main 597de21d4 and the same on the #842 branch under the slow-store schedule (job chaos-248ecb623493-replay-1795959000-1826600); fix in progress on work/warm-hold-store-lane",
-   "corpus": [],
-   "owner": "agent-a380bfdb1a09f048d"
+   "status": "fixed",
+   "pr": 845,
+   "description": "the warm-hold tick read the paired devices and the warm settings, and the dial it started checked bindings against the store, inline in the loop (warm-hold/BuildWake 2251 ms under a 250 ms store read); slow-store A/B on ci-worker-dovm-9: main ded3143cb 2/48 warm-hold (job chaos-3e0e358d7e01-replay-1795968125-1873666), fix 0/48 (job chaos-775b7d47075d-replay-1795968694-1876494); first seen 3/48 on 597de21d4 (job chaos-248ecb623493-replay-1795959000-1826600)",
+   "corpus": [
+    "loop-warm-hold-slow-store.json"
+   ]
   },
   {
    "signature": "O15-no-recovery-in-op:send:owner->delegate:the-receiver-is-unreachable-it-disconnected-and-did",
