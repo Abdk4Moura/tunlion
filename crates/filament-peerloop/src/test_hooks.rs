@@ -197,6 +197,18 @@ mod on {
     /// `STORE-READ-ON-LOOP <what> <frames>` to stderr, once per distinct
     /// stack. Diagnostic only: it finds which pass reads the store inline.
     /// Capturing a stack costs time, so an A/B run never sets it.
+    /// The loop pass the tracer names: the budget's phase and event.
+    static TRACE_PASS: std::sync::Mutex<(&str, &str)> = std::sync::Mutex::new(("", ""));
+    pub fn trace_pass(phase: Option<&'static str>, event: Option<&'static str>) {
+        let mut g = TRACE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = phase {
+            *g = (p, "none");
+        }
+        if let Some(e) = event {
+            g.1 = e;
+        }
+    }
+
     pub fn trace_store_read(what: &str) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("TUNLION_TEST_STORE_READ_TRACE").as_deref() == Ok("1")) {
@@ -252,7 +264,8 @@ mod on {
                 keep_next = true;
             }
         }
-        let key = format!("{what} {}", frames.join(" <- "));
+        let (phase, event) = *TRACE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{what} @{phase}/{event} {}", frames.join(" <- "));
         static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
         let mut g = SEEN.lock().unwrap();
         if g.get_or_insert_with(Default::default).insert(key.clone()) {
@@ -374,6 +387,8 @@ mod off {
     }
     #[inline]
     pub fn trace_store_read(_what: &str) {}
+    #[inline]
+    pub fn trace_pass(_phase: Option<&'static str>, _event: Option<&'static str>) {}
 }
 
 #[cfg(any(feature = "test-hooks", feature = "sim"))]
@@ -388,6 +403,7 @@ mod budget_on {
             Self(daemon.then(crate::recv::loop_budget::IterationBudget::from_env))
         }
         pub fn enter(&mut self, phase: &'static str) {
+            crate::test_hooks::trace_pass(Some(phase), None);
             if let Some(b) = self.0.as_mut() {
                 b.enter(phase);
             }
@@ -398,6 +414,7 @@ mod budget_on {
             }
         }
         pub fn event(&mut self, event: &'static str) {
+            crate::test_hooks::trace_pass(None, Some(event));
             if let Some(b) = self.0.as_mut() {
                 b.event(event);
             }
