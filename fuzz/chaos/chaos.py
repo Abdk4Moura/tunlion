@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -971,6 +972,12 @@ class World:
             shutil.copytree(self.snapshot / d, c / "cfg", symlinks=True)
             for f in c.glob("daemon.*.log"):
                 f.unlink()
+            # The previous run's side logs and send payloads: what is left in
+            # a world's dir is then this run's alone (last-run-dev). Every
+            # daemon was killed above, so none is still reading a payload.
+            for pat in ("stdout-*.log", "bulk-exec-*.stderr", "files/chz-*.bin", "files/bulk-*.bin"):
+                for f in c.glob(pat):
+                    f.unlink(missing_ok=True)
             shutil.rmtree(c / "drop", ignore_errors=True)
             (c / "drop").mkdir()
         subprocess.run(["chown", "-R", f"{self.uid}:{self.gid}", str(self.work / "dev")], check=True)
@@ -1446,6 +1453,7 @@ def send_to_stdout(w: World, st: dict, res: dict, deadline: float) -> None:
     err = (b"send: " + slog.read_bytes()[-10000:] + b"\nreceive: " + rerr[-10000:]).decode(errors="replace")
     res.update(rc=rc, elapsed=round(time.monotonic() - t0, 2), ok=ok, lie=lie, via="stdout",
                send_rc=send_rc, recv_rc=recv_rc, got_bytes=len(got), want_bytes=len(data),
+               want_sha256=hashlib.sha256(data).hexdigest(), got_sha256=hashlib.sha256(got).hexdigest(),
                sender_stopped_waiting_for_claim=stopped_waiting)
     res["stderr_tail"] = err.strip()[-400:]
     res["stderr_full"] = err.strip()[-20000:]
@@ -1525,6 +1533,7 @@ def exec_bulk(w: World, st: dict, res: dict, idle_deadline: float, extra: dict |
                 break
         th.join(30)
         intact = prog["n"] == size and got.digest() == want.digest()
+        res.update(want_sha256=want.hexdigest(), got_sha256=got.hexdigest())
         err = elog.read_bytes()[-20000:].decode(errors="replace").strip()
         res.update(rc=rc, elapsed=round(time.monotonic() - t0, 2), ok=(rc == 0 and intact), lie=(rc == 0 and not intact),
                    got_bytes=prog["n"], want_bytes=size, out_mib=st["out_mib"], stall_s=stall)
@@ -1591,6 +1600,11 @@ def run_op(w: World, st: dict, phase: str) -> dict:
                 time.sleep(0.5)
         intact = got is not None and hashlib.sha256(got).digest() == hashlib.sha256(data).digest()
         res.update(rc=rc, elapsed=round(el, 2), ok=(rc == 0 and intact))
+        # The payload is never kept (retention): its digest is, so an O7
+        # verdict says which bytes were wanted and which arrived.
+        res.update(file=name, want_bytes=len(data), want_sha256=hashlib.sha256(data).hexdigest(),
+                   got_bytes=None if got is None else len(got),
+                   got_sha256=None if got is None else hashlib.sha256(got).hexdigest())
         if st.get("cold"):
             res["cold"] = True
         # rc 0 with the file absent or different is the worst UX outcome there is.
@@ -1956,6 +1970,8 @@ def run_schedule(w: World, sched: dict, label: str) -> dict:
         # O12 reads the owner's ESTABLISH lines, which are debug level.
         hooks.setdefault(OWNER, {}).setdefault("TUNLION_LOG", "debug")
     w.visitor_logs = {}
+    # Unfinished (None) until the verdict: a run that raised keeps full logs.
+    w.last_run = {"label": label, "hard": None}
     w.reset_for_run(hooks)
     w.op_env = copy.deepcopy(sched.get("op_env", {}))
     verdict: dict = {"label": label, "schedule": sched, "findings": [], "ops": [], "faults": []}
@@ -1985,6 +2001,7 @@ def run_schedule(w: World, sched: dict, label: str) -> dict:
         verdict["evidence_logs"] = {f"{d}-daemon.log": t for d, t in logs.items()}
         for d, dump in dumps.items():
             verdict["evidence_logs"][f"{d}-threads.txt"] = dump
+        w.last_run = {"label": label, "hard": [f["oracle"] for f in verdict["hard"]]}
         record_run(w, verdict)
         return verdict
     verdict["unreported_signaling"] = sorted(d for d, v in seen.items() if v[0] == "unreported")
@@ -2153,6 +2170,7 @@ def run_schedule(w: World, sched: dict, label: str) -> dict:
         bl = w.work / "backend.log"
         if bl.exists():
             verdict["evidence_logs"]["backend.log"] = bl.read_text(errors="replace")[-400000:]
+    w.last_run = {"label": label, "hard": [f["oracle"] for f in verdict["hard"]]}
     record_run(w, verdict)
     return verdict
 
@@ -2200,6 +2218,8 @@ def record_run(w: "World", verdict: dict) -> None:
                                        "unreported_signaling", "storm", "wall_s", "visitors")}
     rec["world"] = w.k
     rec["kinds_count"] = len(verdict.get("kinds", []))
+    if not verdict.get("hard"):
+        rec["ops"] = [slim_op(o) for o in rec.get("ops") or []]
     safe = re.sub(r"[^\w.-]", "_", re.sub(r"\.json$", "", verdict["label"]))[:60]
     (runs / f"{n:04d}-w{w.k}-{safe}.json").write_text(json.dumps(rec, indent=1, sort_keys=True))
 
@@ -2353,13 +2373,191 @@ def _save_finding(out: Path, verdict: dict, w: World, repro: str) -> Path:
     logs = d / "logs"
     logs.mkdir(exist_ok=True)
     # The failing run's own logs, captured when it was judged (confirm and
-    # minimize runs since then have replaced the files on disk).
+    # minimize runs since then have replaced the files on disk). Gzipped
+    # (retention): read them with zless, or fuzz/chaos/explain.py.
     for name, text in (verdict.get("evidence_logs") or {}).items():
-        (logs / name).write_text(text)
+        write_gz(logs / name, text)
     for i, o in enumerate(verdict.get("ops", [])):
         if not o.get("ok") and o.get("stderr_full"):
-            (logs / f"op{i:02d}-{o['op']}-{o['src']}-{o['dst']}.stderr").write_text(o["stderr_full"])
+            write_gz(logs / f"op{i:02d}-{o['op']}-{o['src']}-{o['dst']}.stderr", o["stderr_full"])
     return d
+
+
+# -------------------------------------------------------------- retention --
+#
+# What a job brings back. (2026-11-29: one explore job was 520 MB, almost all
+# of it the transfer payloads of every world's last run, kept even when the
+# run passed; do-vm's disk filled twice.) The rules:
+#   - transfer payloads (each device's files/ and drop/) are NEVER kept: a
+#     manifest (path, size, sha256) replaces them. Every integrity oracle
+#     judged the bytes when its op ran, and the op record carries
+#     want_sha256 / got_sha256.
+#   - a world whose last run had a finding, or did not finish (refused,
+#     crashed), keeps its full logs and state; a clean one keeps only
+#     summary.json (the run's label, each log's size and its last lines).
+#   - logs are gzipped where they are written (findings) or copied
+#     (last-run-dev); readers take either form (read_log, explain.py).
+#   - out/ over --max-out-mib collapses full worlds to summaries, largest
+#     first, and says so loudly; findings are never trimmed.
+LOG_SUFFIXES = (".log", ".stderr", ".txt")
+PAYLOAD_DIRS = ("files", "drop")
+TAIL_LINES = 40
+
+
+def write_gz(path: Path, data: str | bytes) -> Path:
+    """Write `path`.gz (deterministic: no name, mtime 0); drop a plain `path`."""
+    if isinstance(data, str):
+        data = data.encode()
+    gz = path.with_name(path.name + ".gz")
+    with open(gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as f:
+        f.write(data)
+    path.unlink(missing_ok=True)
+    return gz
+
+
+def read_log(path: Path) -> str:
+    """A log written plain or gzipped: `path` itself, `path`.gz, or a .gz path."""
+    if path.name.endswith(".gz"):
+        return gzip.decompress(path.read_bytes()).decode(errors="replace")
+    if path.exists():
+        return path.read_text(errors="replace")
+    return gzip.decompress(path.with_name(path.name + ".gz").read_bytes()).decode(errors="replace")
+
+
+def slim_op(o: dict) -> dict:
+    """A clean run's op record: the tails stay, the full stderr and a
+    visitor's daemon log (up to 200 kB each) go."""
+    o = {k: v for k, v in o.items() if k not in ("stderr_full", "daemon_log")}
+    if isinstance(o.get("act"), dict):
+        o["act"] = {k: v for k, v in o["act"].items() if k != "stderr_full"}
+    return o
+
+
+def du_bytes(p: Path) -> int:
+    if p.is_file():
+        return p.stat().st_size
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file() and not f.is_symlink())
+
+
+def _sha256_file(f: Path) -> str:
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _is_payload(rel: Path) -> bool:
+    """<device>/files/... or <device>/drop/..."""
+    return len(rel.parts) >= 2 and rel.parts[1] in PAYLOAD_DIRS
+
+
+def payload_manifest(dev: Path) -> list[dict]:
+    """Every file under <device>/files and <device>/drop: path, size, sha256."""
+    rows = []
+    devices = sorted(x for x in dev.iterdir() if x.is_dir()) if dev.is_dir() else []
+    for d in devices:
+        for sub in PAYLOAD_DIRS:
+            for f in sorted((d / sub).rglob("*")):
+                if f.is_file() and not f.is_symlink():
+                    rows.append({"path": str(f.relative_to(dev)), "size": f.stat().st_size,
+                                 "sha256": _sha256_file(f)})
+    return rows
+
+
+def _log_summary(root: Path) -> dict:
+    """Each log under root (plain or gzipped, payload dirs aside): its size
+    and last lines."""
+    out = {}
+    for f in sorted(root.rglob("*")):
+        rel = f.relative_to(root)
+        name = f.name[:-3] if f.name.endswith(".gz") else f.name
+        if f.is_file() and name.endswith(LOG_SUFFIXES) and not _is_payload(rel) \
+                and not any(x in ("home", "snapshot") for x in rel.parts[:2]):
+            text = read_log(f)
+            out[str(rel)] = {"bytes": len(text.encode()), "tail": text.splitlines()[-TAIL_LINES:]}
+    return out
+
+
+def save_last_run(dev: Path, dest: Path, last_run: dict | None, backend_log: Path | None = None) -> str:
+    """Copy one world's dev dir to `dest` under the retention rules.
+    Returns "full" or "summary"."""
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "payload-manifest.json").write_text(json.dumps(payload_manifest(dev), indent=1))
+    full = not last_run or last_run.get("hard") is None or bool(last_run.get("hard"))
+    if not full:
+        (dest / "summary.json").write_text(json.dumps(
+            {"last_run": last_run, "kept": "summary (clean run)", "logs": _log_summary(dev)}, indent=1))
+        return "summary"
+    for top, dirs, files in os.walk(dev):
+        rel = Path(top).relative_to(dev)
+        dirs[:] = [x for x in dirs if not x.startswith("oneshot-") and not _is_payload(rel / x)
+                   and not (len(rel.parts) <= 1 and x in ("home", "snapshot"))]
+        for name in files:
+            src = Path(top) / name
+            if name.endswith(".sock") or name.startswith("diskload-") or src.is_symlink() or not src.is_file():
+                continue
+            to = dest / rel / name
+            to.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if name.endswith(LOG_SUFFIXES):
+                    write_gz(to, src.read_bytes())
+                else:
+                    shutil.copyfile(src, to)
+            except OSError:
+                pass
+    if backend_log is not None and backend_log.is_file():
+        write_gz(dest / "backend.log", backend_log.read_bytes()[-4000000:])
+    (dest / "last-run.json").write_text(json.dumps({"last_run": last_run, "kept": "full"}, indent=1))
+    return "full"
+
+
+def collapse_to_summary(wdir: Path) -> None:
+    """Turn a full last-run-dev world into a summary-only one."""
+    try:
+        last_run = json.loads((wdir / "last-run.json").read_text()).get("last_run")
+    except (OSError, ValueError):
+        last_run = None
+    summary = {"last_run": last_run, "kept": "summary (trimmed: the job was over its size cap)",
+               "logs": _log_summary(wdir)}
+    for x in wdir.iterdir():
+        if x.name == "payload-manifest.json":
+            continue
+        if x.is_dir() and not x.is_symlink():
+            shutil.rmtree(x)
+        else:
+            x.unlink()
+    (wdir / "summary.json").write_text(json.dumps(summary, indent=1))
+
+
+def enforce_cap(out: Path, cap_mib: float) -> dict:
+    """Keep out/ under cap_mib by collapsing full last-run-dev worlds (largest
+    first). Findings, run records and coverage are never trimmed. Writes and
+    returns out/retention.json."""
+    cap = int(cap_mib * (1 << 20))
+    size0 = du_bytes(out)
+    trimmed = []
+    if size0 > cap:
+        lrd = out / "last-run-dev"
+        full = [x for x in lrd.iterdir() if (x / "last-run.json").exists()] if lrd.is_dir() else []
+        for wdir in sorted(full, key=du_bytes, reverse=True):
+            if du_bytes(out) <= cap:
+                break
+            collapse_to_summary(wdir)
+            trimmed.append(f"last-run-dev/{wdir.name}")
+    size = du_bytes(out)
+    rec = {"cap_mib": cap_mib, "size_mib_before_trim": round(size0 / (1 << 20), 2),
+           "size_mib": round(size / (1 << 20), 2), "over_cap": size0 > cap, "trimmed": trimmed,
+           "still_over_cap": size > cap}
+    if size0 > cap:
+        log(f"RETENTION WARNING: out/ was {rec['size_mib_before_trim']} MiB, over the {cap_mib:g} MiB cap; "
+            f"collapsed to summaries: {trimmed or 'nothing left to trim'}; now {rec['size_mib']} MiB")
+        if size > cap:
+            biggest = sorted(((du_bytes(x), x.name) for x in out.iterdir()), reverse=True)[:3]
+            log(f"RETENTION WARNING: still over the cap after trimming (findings are never trimmed); "
+                f"largest: {[(n, round(b / (1 << 20), 1)) for b, n in biggest]}")
+    (out / "retention.json").write_text(json.dumps(rec, indent=1))
+    return rec
 
 
 def confirm(w: World, sched: dict, first: dict, tries: int = 2) -> str:
@@ -2426,7 +2624,7 @@ def run_worlds(worlds: list[World], job, first=None) -> None:
         if not isinstance(e, Refused):
             log(f"world {k} crashed:\n{tb}")
         else:
-            log(f"world {k} refused (its daemon logs: last-run-dev/w{k})")
+            log(f"world {k} refused (its daemon logs, gzipped: last-run-dev/w{k})")
         raise e
 
 
@@ -2761,10 +2959,73 @@ def selftest_save_finding() -> None:
         v = json.loads((d / "verdict.json").read_text())
         assert v["schedule_of_this_run"] == "run-schedule.json" and v["fault_windows"][0]["fault"] == "sig.reset"
         # Nothing dropped (or no minimize ran): one schedule, no stale second file.
-        d = _save_finding(Path(tmp), dict(base, schedule=full), None, "3/3")
+        d = _save_finding(Path(tmp), dict(base, schedule=full, evidence_logs={"alpha-daemon.log": "boom\n"},
+                                          ops=[{"op": "send", "src": "alpha", "dst": "bravo", "ok": False,
+                                                "stderr_full": "refused"}]), None, "3/3")
+        assert read_log(d / "logs" / "alpha-daemon.log") == "boom\n"
+        assert not (d / "logs" / "alpha-daemon.log").exists(), "evidence logs are gzipped"
+        assert read_log(d / "logs" / "op00-send-alpha-bravo.stderr.gz") == "refused"
         assert json.loads((d / "schedule.json").read_text()) == full
         assert not (d / "run-schedule.json").exists(), "a stale run-schedule.json would mislead"
         assert json.loads((d / "verdict.json").read_text())["schedule_of_this_run"] == "schedule.json"
+
+
+def selftest_retention() -> None:
+    """Payloads become a manifest; a clean world keeps a summary, a world
+    with a finding its full (gzipped) logs; the cap collapses and warns."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        dev = t / "dev"
+        payload = os.urandom(1 << 20)
+        for sub in ("files", "drop/inbox", "cfg", "home/.config", "run"):
+            (dev / "alpha" / sub).mkdir(parents=True)
+        (dev / "alpha" / "files" / "chz-1.bin").write_bytes(payload)
+        (dev / "alpha" / "drop" / "inbox" / "chz-1.bin").write_bytes(payload)
+        (dev / "alpha" / "daemon.1.log").write_text("".join(f"line {i}\n" for i in range(500)))
+        (dev / "alpha" / "stdout-send-1.log").write_text("code gigantic-element-123\n")
+        (dev / "alpha" / "cfg" / "state.json").write_text("{}")
+        (dev / "alpha" / "home" / ".config" / "big").write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        want = [{"path": "alpha/files/chz-1.bin", "size": len(payload), "sha256": digest},
+                {"path": "alpha/drop/inbox/chz-1.bin", "size": len(payload), "sha256": digest}]
+        assert payload_manifest(dev) == want, payload_manifest(dev)
+
+        clean = t / "out" / "last-run-dev" / "w0"
+        assert save_last_run(dev, clean, {"label": "x", "hard": []}) == "summary"
+        assert sorted(x.name for x in clean.iterdir()) == ["payload-manifest.json", "summary.json"]
+        sm = json.loads((clean / "summary.json").read_text())
+        assert sm["logs"]["alpha/daemon.1.log"]["tail"][-1] == "line 499" and len(sm["logs"]) == 2, sm["logs"].keys()
+        assert json.loads((clean / "payload-manifest.json").read_text()) == want
+
+        for i, last in enumerate(({"label": "y", "hard": ["O1-no-recovery"]}, {"label": "z", "hard": None}, None)):
+            full = t / "out" / "last-run-dev" / f"w{i + 1}"
+            (t / "backend.log").write_text("backend up\n")
+            assert save_last_run(dev, full, last, t / "backend.log") == "full", last
+            names = {str(x.relative_to(full)) for x in full.rglob("*") if x.is_file()}
+            assert names == {"payload-manifest.json", "last-run.json", "backend.log.gz", "alpha/daemon.1.log.gz",
+                             "alpha/stdout-send-1.log.gz", "alpha/cfg/state.json"}, names
+            assert read_log(full / "alpha" / "daemon.1.log").splitlines()[-1] == "line 499"
+            assert read_log(full / "backend.log.gz") == "backend up\n"
+        assert du_bytes(t / "out") < 64 << 10, du_bytes(t / "out")
+
+        rec = enforce_cap(t / "out", 64.0)
+        assert not rec["over_cap"] and not rec["trimmed"], rec
+        (t / "out" / "findings" / "abc").mkdir(parents=True)
+        (t / "out" / "findings" / "abc" / "pad.bin").write_bytes(payload)
+        rec = enforce_cap(t / "out", 0.5)
+        assert rec["over_cap"] and rec["still_over_cap"] and len(rec["trimmed"]) == 3, rec
+        assert (t / "out" / "findings" / "abc" / "pad.bin").exists(), "findings are never trimmed"
+        for i in (1, 2, 3):
+            w = t / "out" / "last-run-dev" / f"w{i}"
+            assert sorted(x.name for x in w.iterdir()) == ["payload-manifest.json", "summary.json"]
+            assert json.loads((w / "summary.json").read_text())["logs"]["alpha/daemon.1.log.gz"]["tail"]
+        assert json.loads((t / "out" / "retention.json").read_text())["trimmed"] == rec["trimmed"]
+
+    o = {"op": "send", "ok": True, "stderr_tail": "t", "stderr_full": "x" * 20000, "daemon_log": "y",
+         "act": {"ok": True, "stderr_full": "z"}}
+    assert slim_op(o) == {"op": "send", "ok": True, "stderr_tail": "t", "act": {"ok": True}}
+    assert "stderr_full" in o, "slim_op copies"
 
 
 def selftest_exec_variants() -> None:
@@ -2999,6 +3260,7 @@ def cmd_selftest() -> int:
             else:
                 assert st["op"] in OPS + ["visit"], (p, st)
     selftest_save_finding()
+    selftest_retention()
     selftest_kinds_and_coverage()
     selftest_exec_variants()
     selftest_exec_bulk()
@@ -3096,6 +3358,8 @@ def main() -> int:
     ap.add_argument("--worlds", type=int, default=0,
                     help="independent worlds run at once (0: by machine size, see default_worlds)")
     ap.add_argument("--skip-canary", action="store_true", help="local debugging only; CI never passes this")
+    ap.add_argument("--max-out-mib", type=float, default=64.0,
+                    help="cap on the results dir; over it, full last-run-dev worlds collapse to summaries")
     a = ap.parse_args()
     if a.command == "selftest":
         return cmd_selftest()
@@ -3180,11 +3444,17 @@ def main() -> int:
             pass
         for w in worlds:
             try:
-                shutil.copytree(w.work / "dev", a.out / "last-run-dev" / f"w{w.k}", dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns("*.sock", "home", "snapshot"))
-            except Exception:
-                pass
+                w.stop_host_loads()
+                kept = save_last_run(w.work / "dev", a.out / "last-run-dev" / f"w{w.k}",
+                                     getattr(w, "last_run", None), w.work / "backend.log")
+                log(f"world {w.k}: last run kept as {kept}")
+            except Exception as e:
+                log(f"world {w.k}: could not save its last run: {e}")
             w.teardown()
+        try:
+            enforce_cap(a.out, a.max_out_mib)
+        except Exception as e:
+            log(f"RETENTION WARNING: could not measure or cap the results dir: {e}")
 
 
 if __name__ == "__main__":
