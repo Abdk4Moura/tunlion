@@ -419,8 +419,26 @@ fn the_loop_backs_off_after_a_lost_read() {
     for bare in [
         "start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
         "start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);",
+        // The same calls as the pass spells them, through its bindings.
+        "start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
+        "start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host);",
     ] {
         assert!(!text.contains(bare), "a read queued without its backoff: {bare}");
+    }
+    // Each read is queued with its loss ladder, at every site, however the
+    // site spells its other arguments.
+    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 4)] {
+        let mut sites = 0;
+        for (at, _) in text.match_indices(call) {
+            if text[..at].ends_with("fn ") {
+                continue;
+            }
+            let args = &text[at + call.len()..];
+            let args = &args[..args.find(')').expect("call end")];
+            assert!(args.trim_end().ends_with(ladder), "a read queued without its backoff: {call}{args})");
+            sites += 1;
+        }
+        assert_eq!(sites, n, "the {call} sites changed; re-check this rule");
     }
 }
 

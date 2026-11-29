@@ -5338,7 +5338,7 @@ fn a_relay_peer_that_went_silent_is_not_present() {
 /// over a live link.
 #[test]
 fn a_roster_announcement_does_not_refresh_last_seen() {
-    let src = include_str!("../../crates/filament-peerloop/src/recv/dispatch.rs");
+    let src = include_str!("../../crates/filament-peerloop/src/recv/dispatch/recv_loop.rs");
     let at = src
         .find("known device '{n}' appeared, connecting\"")
         .expect("the known-device announcement branch exists");
@@ -5748,10 +5748,10 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         // Fleet dialer used by exec and l2.
         ("cli/src/l2.rs", hello, 1, Some("own_device")),
         // Daemon fleet-hello arm (current, then retired candidates).
-        ("crates/filament-peerloop/src/recv/dispatch.rs", hello, 2, Some("is_own_device(")),
+        ("crates/filament-peerloop/src/recv/dispatch/recv_loop.rs", hello, 2, Some("is_own_device(")),
         // Daemon l3-announce arm (its ChannelReady replay verifies the same
         // parsed value; covered by the peerloop source-order test).
-        ("crates/filament-peerloop/src/recv/dispatch.rs", announce, 1, Some("is_own_device(")),
+        ("crates/filament-peerloop/src/recv/dispatch/recv_loop.rs", announce, 1, Some("is_own_device(")),
         // One-shot FleetSession hello verdict.
         ("crates/filament-fleet/src/session.rs", hello, 1, Some("own_device")),
         // Inside verify_hello itself: the hello's own announce.
