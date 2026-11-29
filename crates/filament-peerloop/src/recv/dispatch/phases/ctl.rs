@@ -1,0 +1,420 @@
+//! Control-socket requests from sibling processes: the request the wait
+//! woke for, and the ones whose store read came back.
+
+use super::*;
+
+impl RecvLoop<'_> {
+    /// A request on the control socket, handled as the wait returned it.
+    pub(in crate::recv::dispatch) async fn ctl_request(&mut self, req: Option<Req>) {
+        let RecvLoop {
+            #[cfg(unix)]
+            ref log,
+            #[cfg(unix)]
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            #[cfg(unix)]
+            ref mut sio,
+            #[cfg(unix)]
+            ref mut sess,
+            ref tx,
+            ref mut loop_budget,
+            #[cfg(unix)]
+            ref mut l2_enabled,
+            #[cfg(not(unix))]
+            ref mut l2_muxes,
+            run: RunArgs {
+                #[cfg(unix)]
+                server,
+                #[cfg(unix)]
+                ref mut dir,
+                #[cfg(unix)]
+                relay,
+                #[cfg(unix)]
+                ref mut shell_policy,
+                #[cfg(unix)]
+                ref mut shell_user,
+                #[cfg(unix)]
+                no_proxy_fallback,
+                #[cfg(unix)]
+                ref my_uid,
+                ..
+            },
+            revoke: Revocation {
+                #[cfg(unix)]
+                ref mut revocation_sweep_now,
+                #[cfg(unix)]
+                ref mut revocation_waiters,
+                ..
+            },
+            reads: StoreReads {
+                #[cfg(unix)]
+                ref read_lane,
+                #[cfg(unix)]
+                ref mut read_seqs,
+                #[cfg(unix)]
+                ref mut held,
+                #[cfg(unix)]
+                ref mut ctl_reads,
+                #[cfg(unix)]
+                ref mut read_losses,
+                #[cfg(unix)]
+                ref mut lane_watch,
+                ..
+            },
+            mesh: MeshState {
+                #[cfg(unix)]
+                ref l3,
+                #[cfg(unix)]
+                ref mut l3_status_json,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        if let Some(req) = req {
+            loop_budget.enter("ctl");
+            #[cfg(unix)]
+            loop_budget.event(req.kind.kind());
+            // Bootstrap defers its reply (awaits the peer's ack via this
+            // loop), so it can't go through the inline handle_warm_req; it
+            // stashes the socket in pending_bootstrap instead.
+            #[cfg(unix)]
+            {
+                // `tunlion set` live-reconfigure: re-read the changed key
+                // into this loop's live state, then report whether it took
+                // without a restart. Handled here (we own dir/policy/sess).
+                if let ReqKind::Reconfigure { key } = &req.kind {
+                    let key = key.clone();
+                    let live = ports.servers.apply_reconfigure(
+                        &key, &mut *dir, &mut *shell_policy, &mut *shell_user,
+                        *l2_enabled, &mut *sess, &sio, &my_uid,
+                    ).await;
+                    req.reply(&json!({ "ok": true, "live": live })).await;
+                } else if matches!(&req.kind, ReqKind::RevocationSync) {
+                    // `devices forget` / `revoke`: apply the store NOW.
+                    // Parked, and answered by the sweep whose store
+                    // read is queued after this request (the devices
+                    // scan below), so the reply means it is done.
+                    *revocation_sweep_now = true;
+                    revocation_waiters.push(req);
+                } else if matches!(&req.kind, ReqKind::Depart) {
+                    // `down` on an ephemeral device: tell the owner it
+                    // is leaving over the links held here, so the owner
+                    // removes it now instead of at the end of its
+                    // offline budget. Bounded per link.
+                    let mut told = 0usize;
+                    if let Some(frame) = ports.identity.ephemeral_depart_frame() {
+                        for l in conn.links.values() {
+                            let Some(t) = l.transport.as_ref().filter(|t| t.is_alive()) else {
+                                continue;
+                            };
+                            let sent = tokio::time::timeout(Duration::from_secs(2), async {
+                                let ok = t.send_control(&frame).await.is_ok();
+                                let _ = t.flush().await;
+                                ok
+                            })
+                            .await
+                            .unwrap_or(false);
+                            told += usize::from(sent);
+                        }
+                    }
+                    req.reply(&json!({ "ok": true, "told": told })).await;
+                } else if matches!(&req.kind, ReqKind::Wake) {
+                    // Nothing to do here: receiving this event IS the point.
+                    // The loop now runs its top-level arm gate this same
+                    // iteration, so a just-minted invitation's enrollment
+                    // channel is subscribed before the joiner can arrive.
+                    req.reply(&json!({ "ok": true })).await;
+                } else if matches!(&req.kind, ReqKind::L3State) {
+                    // `addr`/`devices --json`/`expose`: report the LIVE
+                    // endpoint, never a derived address that cannot bind.
+                    req.reply(&json!({ "ok": true, "l3": l3_status_json.clone() })).await;
+                } else if matches!(&req.kind, ReqKind::ReloadExpose) {
+                    // `tunlion expose`/`unexpose`: reconcile overlay
+                    // listeners from expose.json. live:true only if L3 is up.
+                    let (live, count): (bool, usize) = if l3.is_some() {
+                        (true, ports.servers.reload_expose().await)
+                    } else {
+                        (false, 0)
+                    };
+                    req.reply(&json!({ "ok": true, "live": live, "count": count })).await;
+                } else if matches!(&req.kind, ReqKind::Reload) {
+                    // `tunlion update` reload: only safe when a supervisor
+                    // will bring us back (systemd sets INVOCATION_ID). Reply
+                    // FIRST (the shutdown closes the ctl socket), then take the
+                    // SAME graceful path SIGTERM does - which cleanly closes the
+                    // QUIC links so peers re-establish and L3 recovers - by
+                    // raising SIGTERM on ourselves. systemd's Restart=always
+                    // then starts the new binary with fresh ambient caps: no
+                    // manual restart, no sudo. Unsupervised, we decline (exiting
+                    // would just leave the node down).
+                    let supervised = ports.env.supervised;
+                    req.reply(&json!({ "ok": true, "reloading": supervised })).await;
+                    if supervised {
+                        log.say("tunlion: reloading onto the updated binary (graceful restart)");
+                        ports.daemon.request_reload();
+                    }
+                } else if matches!(&req.kind, ReqKind::Dial { .. }) {
+                    // Overlay dial (proxy `.mesh` fallback): resolve the peer
+                    // to its VERIFIED overlay address ourselves, dial it over
+                    // L3, and bridge the ctl socket to it. Spawned so the
+                    // long-lived splice never blocks the event loop.
+                    #[cfg(feature = "mesh")]
+                    if let ReqKind::Dial { peer, port } = &req.kind {
+                        let (peer, port) = (peer.clone(), *port);
+                        match l3.as_ref() {
+                            Some(m) => {
+                                let m = m.clone();
+                                tokio::spawn(async move {
+                                    let Some(addr) = m.addr_of(&peer).await else {
+                                        req.reject("unknown overlay peer").await;
+                                        return;
+                                    };
+                                    // BOUNDED. A port the peer did not expose can
+                                    // black-hole the SYN, and an unbounded dial held
+                                    // the proxy's client with no reply at all.
+                                    let t0 = filament_transport::clock::Instant::now();
+                                    match tokio::time::timeout(OVERLAY_DIAL_BOUND, m.dial(addr, port)).await {
+                                        Ok(Ok(mut stream)) => {
+                                            // An exposed port's overlay listener completes
+                                            // the handshake before `expose` dials what is
+                                            // behind it, so a connect is not an answer.
+                                            // Settle first: the peer closing at once means
+                                            // nothing listens there (SOCKS 0x05), and the
+                                            // proxy must not say "granted" and then hold.
+                                            let window = overlay_settle_window(t0.elapsed());
+                                            let mut first = vec![0u8; 16 * 1024];
+                                            let got = match tokio::time::timeout(window, tokio::io::AsyncReadExt::read(&mut stream, &mut first)).await {
+                                                Ok(Ok(0)) | Ok(Err(_)) => {
+                                                    req.reject(OVERLAY_TARGET_CLOSED).await;
+                                                    return;
+                                                }
+                                                Ok(Ok(n)) => n,
+                                                Err(_) => 0,
+                                            };
+                                            let mut sock = req.accept().await;
+                                            if got > 0 && tokio::io::AsyncWriteExt::write_all(&mut sock, &first[..got]).await.is_err() {
+                                                return;
+                                            }
+                                            let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                                        }
+                                        Ok(Err(e)) => req.reject(&format!("overlay dial failed: {e}")).await,
+                                        Err(_) => req.reject(OVERLAY_DIAL_TIMED_OUT).await,
+                                    }
+                                });
+                            }
+                            None => req.reject("L3 overlay is not up").await,
+                        }
+                    }
+                    #[cfg(not(feature = "mesh"))]
+                    req.reject("L3 overlay not supported on this build").await;
+                } else if matches!(&req.kind, ReqKind::Bootstrap { .. }) {
+                    ports.daemon.warm_bootstrap(&conn, &tx, req).await;
+                } else if matches!(&req.kind, ReqKind::Mount { .. }) {
+                    ports.daemon.mount(req, &server, relay).await;
+                } else if matches!(&req.kind, ReqKind::Unmount { .. }) {
+                    ports.daemon.unmount(req).await;
+                } else if matches!(&req.kind, ReqKind::ListMounts) {
+                    ports.daemon.list_mounts(req).await;
+                } else if matches!(&req.kind, ReqKind::MountHealth { .. }) {
+                    ports.daemon.mount_health(req).await;
+                } else if matches!(&req.kind, ReqKind::CapStatus) {
+                    let counts = host.cap_shadow_counts();
+                    let action_counts = host.cap_action_counts();
+                    req.reply(&json!({
+                        "ok": true,
+                        "counts": {
+                            "la_authorized": counts.la_authorized,
+                            "la_denied": counts.la_denied,
+                            "la_narrowed": counts.la_narrowed,
+                            "la_no_header": counts.la_no_header,
+                            "ld_authorized": counts.ld_authorized,
+                            "ld_denied": counts.ld_denied,
+                            "ld_no_header": counts.ld_no_header,
+                            "ceiling_denied": counts.ceiling_denied,
+                            "ceiling_admitted": counts.ceiling_admitted,
+                        },
+                        "by_action": action_counts,
+                        "flip_ready": counts.flip_ready(),
+                        // The signaling link as the serving loop sees it, so
+                        // `status` and `doctor` can tell a daemon that answers
+                        // here but is off the server (or keeps dropping) from a
+                        // healthy one. The host reports it; null means it has
+                        // no signaling link to describe.
+                        "signaling": host.signaling_snapshot(),
+                        // The read lane (held_reads.rs): a read that
+                        // has not come back, or keeps failing, stalls
+                        // held events, warm-link requests and the
+                        // devices scan; `status` and `doctor` say so.
+                        "read_lane": held_reads::lane_health(
+                            &lane_watch,
+                            read_lane.running_for(),
+                            &read_losses,
+                            held.len(),
+                        ),
+                        "summary": counts.summary(),
+                        // #244: the LIVE shell posture. `revoke <dev> shell`
+                        // reads this so it can say when the shell it just
+                        // revoked is still being handed out by the policy.
+                        "shell_policy": shell_policy.label(),
+                        "shell_auto": shell_policy.auto_names(),
+                        // Every other daemon flag, so `up` over this
+                        // daemon can tell whether the flags it was
+                        // given are already in effect.
+                        "launch": host.launch_report(
+                            server,
+                            &dir,
+                            relay,
+                            shell_user.as_deref(),
+                            no_proxy_fallback,
+                        ),
+                    })).await;
+                } else if matches!(&req.kind, ReqKind::ListWarm) {
+                    ports.daemon.list_warm(req, &conn).await;
+                } else if matches!(&req.kind, ReqKind::FleetRendezvous { .. }) {
+                    // Resolves the sibling's link against the store:
+                    // served off a read made after it arrived
+                    // (broker_fleet_rendezvous).
+                    ctl_reads.push(req);
+                    start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
+                } else if matches!(&req.kind, ReqKind::ListPending) {
+                    let mut requests = host.requests_load();
+                    host.requests_expire(&mut requests);
+                    req.reply(&json!({
+                        "ok": true,
+                        "requests": requests,
+                    })).await;
+                } else if let ReqKind::ApproveRequest { id, allow, expires } = &req.kind {
+                    let id = *id;
+                    let allow = allow.clone();
+                    let expires = *expires;
+                    let mut requests = host.requests_load();
+                    host.requests_expire(&mut requests);
+                    if let Some(r) = requests.iter_mut().find(|r| r.id == id && r.status == "pending") {
+                        let peer = r.peer.clone();
+                        let cap = r.capability.clone();
+                        if let Some(bar) = host.request_bar(&peer) {
+                            // The gate refuses this device whatever is
+                            // granted; never record an approval for it.
+                            r.status = REQUEST_WITHDRAWN.to_string();
+                            host.requests_save(&requests);
+                            req.reject(&crate::consent::request_bar_refusal(id, &peer, bar)).await;
+                        } else if cap != allow {
+                            req.reject(&format!("request {id} is for '{cap}', not '{allow}'")).await;
+                        } else if !cap::grant_active(expires, cap::now_secs()) {
+                            req.reject("grant expiry must be in the future").await;
+                        } else if let Err(e) = host.device_set_cap(&peer, &cap, true, Some(expires)) {
+                            req.reject(&format!("grant failed: {e}")).await;
+                        } else if let Err(e) = host.issue_signed_bounded_grant(&peer, &cap, expires).and_then(|signed| {
+                            if signed { ports.store.mark_bounded_cap_source(&peer, &cap, "signed").map_err(|e| e.to_string()) } else { Ok(()) }
+                        }) {
+                            req.reject(&format!("signed grant failed: {e}")).await;
+                        } else {
+                            r.status = "approved".to_string();
+                            r.granted_at = Some(cap::now_secs());
+                            host.requests_save(&requests);
+                            req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
+                        }
+                    } else {
+                        req.reject(&format!("request {id} not found or not pending")).await;
+                    }
+                } else if let ReqKind::DenyRequest { id } = &req.kind {
+                    let id = *id;
+                    let mut requests = host.requests_load();
+                    host.requests_expire(&mut requests);
+                    if let Some(r) = requests.iter_mut().find(|r| r.id == id && r.status == "pending") {
+                        r.status = "denied".to_string();
+                        host.requests_save(&requests);
+                        req.reply(&json!({ "ok": true, "id": id })).await;
+                    } else {
+                        req.reject(&format!("request {id} not found or not pending")).await;
+                    }
+                } else {
+                    // Auto-warm: feed LRU for pty and exec sessions
+                    // (bounded, no leak). An exec is exactly the kind of
+                    // short, repeated use that should keep one link warm
+                    // for the next one; the warm-hold machine owns the
+                    // per-peer cap and the dial policy, not each CLI.
+                    if let ReqKind::Pty { peer, .. } | ReqKind::Exec { peer, .. } | ReqKind::SendLink { peer, .. } = &req.kind {
+                        conn.note_warm_use(peer);
+                    }
+                    // Served against a store read made after it
+                    // arrived (the warm-link resolver reads the
+                    // device store), in the "ctl-ready" phase.
+                    ctl_reads.push(req);
+                    start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
+                }
+            }
+            #[cfg(not(unix))]
+            ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+        }
+    }
+
+    /// Warm-link requests whose store read came back (budget phase `ctl-ready`).
+    pub(in crate::recv::dispatch) async fn ctl_ready(&mut self) {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            #[cfg(unix)]
+            ref mut conn,
+            #[cfg(unix)]
+            ref tx,
+            ref mut devices,
+            ref mut loop_budget,
+            #[cfg(unix)]
+            ref mut l2_muxes,
+            fleet: FleetLinks {
+                #[cfg(unix)]
+                ref mut fleet_verified,
+                ..
+            },
+            revoke: Revocation {
+                ref revocation_reads,
+                ..
+            },
+            reads: StoreReads {
+                ref read_lane,
+                ref mut read_seqs,
+                ref mut held,
+                ref mut ctl_reads,
+                ref mut read_losses,
+                ref mut lane_watch,
+                ..
+            },
+            ..
+        } = *self;
+        #[cfg(unix)]
+        let conn = &mut **conn;
+        // Settle sweep: re-drive parked shell-class opens whose link proved
+        // since parking (same link AND same device key, else the proof is
+        // for someone else), deny those past their settle bound. Zero cost
+        // when nothing is parked. Re-drive calls the same handler the live
+        // path uses, which re-gathers everything fresh -- a revoke during
+        // the hold therefore denies. Never blocks: releases and denies are
+        // ordinary handler calls in this loop's turn, not spawned tasks
+        // awaiting anything (the loop must stay live; see serve_exec).
+        // Warm-link control requests whose store read is applied: served
+        // now, each against that read and nothing else.
+        loop_budget.enter("ctl-ready");
+        // Requests that arrived while a read was in flight get their own.
+        start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl);
+        #[cfg(unix)]
+        while let Some((req, view)) = ctl_reads.next_ready() {
+            let _view = conn.scope_store_view(Some(view));
+            if let ReqKind::FleetRendezvous { name } = req.kind.clone() {
+                broker_fleet_rendezvous(&conn, &fleet_verified, log.as_ref(), name, req).await;
+            } else {
+                ports.daemon.warm_req(&conn, &mut *l2_muxes, &tx, req).await;
+            }
+        }
+        // Held events left waiting (a lost read's, say) get a read.
+        start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held);
+        // A read-lane job that has not come back stalls all of the above: say
+        // so (once, and again when it is over). Only said, never acted on.
+        if let Some(line) = lane_watch.observe(read_lane.running_for(), held.len()) {
+            log.critical(&line);
+        }
+    }
+}

@@ -24,7 +24,28 @@ const OURS: &str = concat!("bind", "_ours");
 const NONCE_ARM: &str = concat!("Some(\"l3", "-nonce\") =>");
 const ACCEPT: &str = concat!("accept_peer", "_nonce(");
 const STORE_THEIRS: &str = concat!("bind_theirs", ".insert(");
+const NONCE_CALL: &str = concat!("self.on_l3", "_nonce(pid, v)");
+const NONCE_FN: &str = concat!("fn on_l3", "_nonce(");
 const HELLO_ARM: &str = concat!("Some(fleet::", "HELLO) =>");
+const HELLO_CALL: &str = concat!("self.on_fleet", "_hello(pid, v, event_source)");
+const HELLO_FN: &str = concat!("fn on_fleet", "_hello(");
+
+/// The text of the arm's method, from its `fn` to its closing brace.
+fn method(fn_needle: &str) -> (usize, &'static str) {
+    let at = src().find(fn_needle).expect("the arm's method");
+    assert_eq!(src().matches(fn_needle).count(), 1, "one method {fn_needle}");
+    let body = &src()[at..];
+    (at, &body[..body.find("\n    }\n").expect("method end")])
+}
+
+/// The dispatch arm `arm` calls `call`, and nothing else does.
+fn routes(arm: &str, call: &str) {
+    let at = src().find(arm).expect("the dispatch arm");
+    assert_eq!(src().matches(arm).count(), 1, "one dispatch arm {arm}");
+    let next = src()[at..].find(call).expect("the arm calls its method");
+    assert!(next < 120, "the arm {arm} does not call {call} first");
+    assert_eq!(src().matches(call).count(), 1, "{call} is called once");
+}
 const OWN_GUARD: &str = concat!("is_own", "_device(");
 // Admission in the hello arm goes through `admit_verified_fleet_hello`,
 // which is the only caller of `admit_fleet` in this module.
@@ -104,9 +125,10 @@ fn every_sign_cb_comes_from_signing_binding_over_the_peer_nonce_map() {
 /// as the peer's, and logs the stable reason.
 #[test]
 fn a_reflected_challenge_is_refused_before_it_is_stored() {
-    let arm = src().find(NONCE_ARM).expect("l3-nonce arm");
-    let guard = arm + src()[arm..].find(ACCEPT).expect("reflection guard in the l3-nonce arm");
-    let store = arm + src()[arm..].find(STORE_THEIRS).expect("peer nonce stored");
+    routes(NONCE_ARM, NONCE_CALL);
+    let (arm, body) = method(NONCE_FN);
+    let guard = arm + body.find(ACCEPT).expect("reflection guard in the l3-nonce arm");
+    let store = arm + body.find(STORE_THEIRS).expect("peer nonce stored");
     assert!(guard < store, "the reflection guard must run before the nonce is stored");
     let logged = &src()[guard..store];
     assert!(logged.contains("REFLECTED_CHALLENGE"), "the refusal is logged with its stable reason");
@@ -116,9 +138,10 @@ fn a_reflected_challenge_is_refused_before_it_is_stored() {
 /// admission.
 #[test]
 fn our_own_key_is_refused_before_admission() {
-    let arm = src().find(HELLO_ARM).expect("fleet-hello arm");
-    let guard = arm + src()[arm..].find(OWN_GUARD).expect("own-key guard in the fleet-hello arm");
-    let admit = arm + src()[arm..].find(ADMIT).expect("admission in the fleet-hello arm");
+    routes(HELLO_ARM, HELLO_CALL);
+    let (arm, body) = method(HELLO_FN);
+    let guard = arm + body.find(OWN_GUARD).expect("own-key guard in the fleet-hello arm");
+    let admit = arm + body.find(ADMIT).expect("admission in the fleet-hello arm");
     assert!(guard < admit, "the own-key guard must precede admission");
     // And nothing in this module admits a link any other way: the one
     // `admit_fleet` call is inside the admission function.

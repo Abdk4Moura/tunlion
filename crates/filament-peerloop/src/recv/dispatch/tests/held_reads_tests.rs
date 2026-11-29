@@ -300,9 +300,14 @@ fn the_loop_ties_each_read_to_what_queued_it() {
         assert!(text.contains(queued), "not queued as a numbered read: {queued}");
     }
     assert!(!text.contains("conn.store_view ="), "a store view set outside its scope");
-    let handler = text.find("let store_scope = conn.scope_store_view(").expect("the handler's scope");
+    let handler = text.find("let store_scope = self.conn.scope_store_view(").expect("the handler's scope");
     let end = text[handler..].find("drop(store_scope);").expect("dropped after the handler");
-    assert!(text[handler..handler + end].contains("match ev {"));
+    assert!(text[handler..handler + end].contains("let step = match ev {"));
+    // The arms run inside the scope: the match is the handler, its arms call
+    // their methods, and the scope is dropped before the pass goes on.
+    assert!(text[handler..handler + end].contains("self.on_control(pid, v, event_source)"));
+    assert!(text[handler + end..].starts_with("drop(store_scope);\n        Ok(step)\n"));
+    assert_eq!(text.matches("scope_store_view(").count(), 2, "a store view is set only by the handler and by each served warm-link request");
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
 
@@ -419,8 +424,26 @@ fn the_loop_backs_off_after_a_lost_read() {
     for bare in [
         "start_held_read(&mut held, &mut read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
         "start_ctl_read(&mut ctl_reads, &mut read_seqs, &read_lane, &host);",
+        // The same calls as the phases spell them, through their bindings.
+        "start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices);",
+        "start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host);",
     ] {
         assert!(!text.contains(bare), "a read queued without its backoff: {bare}");
+    }
+    // Each read is queued with its loss ladder, at every site, however the
+    // site spells its other arguments.
+    for (call, ladder, n) in [("start_held_read(", "&read_losses.held", 5), ("start_ctl_read(", "&read_losses.ctl", 4)] {
+        let mut sites = 0;
+        for (at, _) in text.match_indices(call) {
+            if text[..at].ends_with("fn ") {
+                continue;
+            }
+            let args = &text[at + call.len()..];
+            let args = &args[..args.find(')').expect("call end")];
+            assert!(args.trim_end().ends_with(ladder), "a read queued without its backoff: {call}{args})");
+            sites += 1;
+        }
+        assert_eq!(sites, n, "the {call} sites changed; re-check this rule");
     }
 }
 
@@ -434,8 +457,13 @@ fn the_loop_drops_the_read_when_staging_hands_back_another_event() {
     let at = text.find("let (staged, swapped) = conn.stage_event_swapped(ev);").expect("staged with the swap reported");
     let rest = &text[at..at + 300];
     assert!(rest.contains("if swapped || staged.is_none() {\n                    ready_view = None;"), "{rest}");
-    let scope = text.find("let store_scope = conn.scope_store_view(ready_view.take());").expect("the scope");
+    let scope = text.find("let store_scope = self.conn.scope_store_view(ready_view.take());").expect("the scope");
     assert!(scope > at, "the read is dropped before the handler's scope is set");
+    // And in the pass itself: the event is staged before its handler runs.
+    let pass = text.find("pub(super) async fn pass(&mut self)").expect("the pass");
+    let staged = pass + text[pass..].find("self.admit_event(ev, from_ready, ready_view);").expect("staged in the pass");
+    let handled = pass + text[pass..].find("self.handle(ev, event_source, ready_view)").expect("handled in the pass");
+    assert!(staged < handled, "the pass handles the event before staging it");
     assert!(!text.contains("Some(ev) => conn.stage_event(ev),"), "staged without the swap reported");
 }
 

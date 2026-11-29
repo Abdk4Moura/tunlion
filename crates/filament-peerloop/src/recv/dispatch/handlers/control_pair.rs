@@ -1,0 +1,340 @@
+//! Pairing control messages: keep, proof and intro.
+
+use super::*;
+
+impl RecvLoop<'_> {
+    /// `Some("pair-keep")`.
+    pub(in crate::recv::dispatch) async fn on_pair_keep(
+        &mut self,
+        pid: String,
+        v: Value,
+    ) {
+        let RecvLoop {
+            ref log,
+            ref mut ports,
+            ref mut conn,
+            run: RunArgs {
+                ref remember,
+                ..
+            },
+            claim: CodeClaim {
+                recv_code_path,
+                ref mut recv_pake_done,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        let sec = v["secret"].as_str().unwrap_or_default().to_string();
+        if sec.len() == 64 {
+            // A secret is remembered ONLY from the peer whose code
+            // ceremony confirmed on this receive: `--remember` means
+            // "remember the device I typed the code from", so the
+            // SPAKE2-bound peer is the only one it can name. Any other
+            // link (a room peer, a second candidate, a link whose DTLS
+            // the signaling server chose) is refused. And the secret
+            // always lands in a NEW record: a peer can never re-key
+            // an existing device by naming it.
+            let ceremony_peer = recv_code_path
+                && *recv_pake_done
+                && conn.holds_code_authority(&pid).await;
+            let kept = match (&remember, ceremony_peer) {
+                (Some(name), true) => match ports.store.devices_store_remembered(name, &sec) {
+                    Ok(stored) => {
+                        ports
+                            .env
+                            .remember_stored
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        log.say(&format!(
+                            "remembered this device as '{stored}', future sends auto-accept after proof"
+                        ));
+                        true
+                    }
+                    Err(e) => {
+                        log.say(
+                            &log.paint(Tone::Warn, &format!("  not remembered: {e}")),
+                        );
+                        false
+                    }
+                },
+                (Some(_), false) => {
+                    log.critical(&log.paint(
+                        Tone::Warn,
+                        "ignored a remember offer from a peer that is not this code's sender",
+                    ));
+                    false
+                }
+                (None, _) => {
+                    log.say(
+                        "(sender offered to be remembered; re-run with --remember <name> to keep it)",
+                    );
+                    false
+                }
+            };
+            // C27: answer either way, a declined sender discards
+            // its half instead of waving at a dead meeting point.
+            if let Some(t) = conn.transport_of(&pid) {
+                t.send_control(&json!({ "type": "pair-keep-ack", "ok": kept }))
+                    .await
+                    .ok();
+            }
+        }
+    }
+
+    /// `Some("pair-proof")`.
+    pub(in crate::recv::dispatch) async fn on_pair_proof(
+        &mut self,
+        pid: String,
+        v: Value,
+    ) -> Result<Step> {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            ref mut st,
+            ref mut devices,
+            claim: CodeClaim {
+                ref mut identity_nonces,
+                ..
+            },
+            revoke: Revocation {
+                ref mut revocation_sweep_now,
+                ref mut revoked_secrets,
+                ref mut unrecognized_pids,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        let st = &mut **st;
+        // The proof is matched against the store as it is NOW: a
+        // secret `devices forget` removed must stop proving at once,
+        // not at the next daemon start.
+        let gone = ports.daemon.prune_to_store(&mut *devices);
+        if !gone.is_empty() {
+            revoked_secrets.extend(gone);
+            *revocation_sweep_now = true;
+        }
+        let mac = v["mac"].as_str().unwrap_or_default();
+        let peer_uid = conn
+            .link(&pid)
+            .and_then(|l| l.uid.clone())
+            .unwrap_or_default();
+        let fps = match conn.link(&pid) {
+            Some(l) => match &l.peer {
+                Some(p) => p.fingerprints().await,
+                None => None,
+            },
+            None => None,
+        };
+        let Some((my_fp, their_fp)) = fps else {
+            log.debug("pair-proof received before fingerprints known, ignoring");
+            return Ok(Step::NextPass);
+        };
+        // #9: pair secrets are symmetric, our own install holds
+        // every secret we do, so a same-host process could prove
+        // "pop2" and tunnel callers into the WRONG machine. Refuse.
+        let hit = if host.is_self_uid(&conn.my_uid, Some(peer_uid.as_str())) {
+            log.debug("pair-proof from our own install, refusing (self-connect)");
+            None
+        } else {
+            devices.iter().find(|(_, s)| {
+                proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp)
+                    == mac
+            })
+        };
+        let ok = if let Some((n, secret)) = hit {
+            if let Some(l) = conn.link_mut(&pid) {
+                l.trusted = true;
+                l.verified_name = Some(n.clone());
+                l.expected_secret = Some((n.clone(), secret.clone()));
+                crate::identity::resolve_peer_identity(l);
+            }
+            // #39: identity just RESOLVED on the WebRTC/relay path — verified_name
+            // is set above and resolve_peer_identity populated device_pub. This is
+            // the resolution point for NON-direct links (ChannelReady fired before
+            // this); the direct path resolves at DirectReady adoption instead. Issue
+            // the possession challenge here so the link reaches Proven (fleet
+            // auto-trust is Proven-gated), authoritative only. The helper is
+            // idempotent — if DirectReady already challenged this pid the call is a
+            // no-op and does not clobber the in-flight nonce. The transport exists by
+            // construction (this handler was reached by a control message on it).
+            if host.cap_authoritative() {
+                let needs_proven = conn
+                    .link(&pid)
+                    .map(|l| {
+                        l.identity_device_pub.is_some()
+                            && l.identity_binding != cap::BindingStrength::Proven
+                    })
+                    .unwrap_or(false);
+                if needs_proven {
+                    if let Some(t) = conn.transport_of(&pid) {
+                        ports
+                            .identity
+                            .issue_proven_challenge_and_hold(
+                                &conn,
+                                &pid,
+                                &t,
+                                &st.pending_proven,
+                                &mut *identity_nonces,
+                            )
+                            .await;
+                        log.debug(&format!(
+                            "  identity challenge sent to {pid} at pair-proof (universal expose, WebRTC/relay path)"
+                        ));
+                        let hold_pending = st.pending_proven.clone();
+                        let hold_pid = pid.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(PROVEN_CHALLENGE_DEADLINE).await;
+                            hold_pending.lock().unwrap().remove(&hold_pid);
+                        });
+                    }
+                }
+            }
+            log.say(&format!("identity verified: '{n}' (auto-accepting)"));
+            unrecognized_pids.remove(&pid);
+            true
+        } else {
+            // Remembered for the open guard above; links gone since
+            // are dropped from the set here so it cannot grow.
+            unrecognized_pids.retain(|p| conn.links.contains_key(p));
+            unrecognized_pids.insert(pid.clone());
+            // CRITICAL, a security verdict the user must see (-q too).
+            log.critical(&log.paint(
+                Tone::Warn,
+                "pair-proof FAILED verification, treating peer as untrusted",
+            ));
+            false
+        };
+        // C27: tell the prover the verdict, a rejected prover
+        // learns we never met and stops claiming acquaintance.
+        if let Some(t) = conn.transport_of(&pid) {
+            t.send_control(&json!({ "type": "pair-proof-ack", "ok": ok }))
+                .await
+                .ok();
+        }
+        Ok(Step::Proceed)
+    }
+
+    /// `Some("pair-intro")`.
+    pub(in crate::recv::dispatch) async fn on_pair_intro(
+        &mut self,
+        pid: String,
+        v: Value,
+    ) {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            ref mut sio,
+            ref mut sess,
+            ref mut devices,
+            claim: CodeClaim {
+                #[cfg(feature = "mesh")]
+                ref mut identity_nonces,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        // No authorization happens before the trusted/same-owner/
+        // not-introduced checks and the store write below. A raw
+        // payload name must never clear a revocation.
+        // C19/C20: only a fingerprint-verified known device may
+        // vouch new trust into this store. "Verified" means the
+        // link resolved to one of OUR records by its pair secret
+        // (`verified_name`), and that record was paired directly:
+        // a device that was itself introduced cannot introduce in
+        // turn, so a vouch is always one hop from a device the
+        // owner paired. The vouched secret always becomes a NEW
+        // record (suffixed on a name clash, refused if any record
+        // already holds that secret): a hub can never re-key an
+        // existing device and inherit its grants by naming it.
+        let trusted = conn.link(&pid).map(|l| l.trusted).unwrap_or(false);
+        let iname = v["name"].as_str().unwrap_or_default().to_string();
+        let isec = v["secret"].as_str().unwrap_or_default().to_string();
+        let hub = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+        let hub_record = conn.link(&pid).and_then(|l| l.verified_name.clone());
+        // And only from a device of THIS device's own owner: from
+        // someone else's device (or a plain pairing) an
+        // introduction would add a device nobody here agreed to.
+        let same_owner_hub = hub_record.as_deref().is_some_and(|h| {
+            let records: Vec<Value> = std::fs::read_to_string(ports.store.devices_path())
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            crate::consent::intro_hub_is_same_owner(&records, h, ports.identity.owner_pub_for_resources())
+        });
+        let may_vouch = trusted
+            && same_owner_hub
+            && hub_record
+                .as_deref()
+                .is_some_and(|h| !ports.store.device_was_introduced(h));
+        let stored = if may_vouch && isec.len() == 64 && !iname.is_empty() {
+            match ports
+                .store
+                .devices_store_new(&iname, &isec, hub_record.as_deref())
+            {
+                Ok(stored) => Some(stored),
+                Err(e) => {
+                    log.say(&log.paint(
+                        Tone::Warn,
+                        &format!("  ignored pair-intro from {hub}: {e}"),
+                    ));
+                    None
+                }
+            }
+        } else {
+            if !may_vouch {
+                let why = if trusted && !same_owner_hub {
+                    format!("  ignored an introduction from {hub}: it is not one of this device's owner's devices; pair with a code instead")
+                } else {
+                    format!("  ignored pair-intro from unverified peer {hub}")
+                };
+                log.say(&log.paint(Tone::Warn, &why));
+            }
+            None
+        };
+        if let Some(iname) = stored {
+            // The vouch passed every authority check and the store
+            // write succeeded: re-authorize exactly this introduced
+            // identity. Other revoked secrets stay revoked.
+            conn.authorize_binding(&isec);
+            devices.push((iname.clone(), isec.clone()));
+            sess.channels.push(host.channel_of(&isec)); // C30
+            sess.touch();
+            sio.emit("subscribe", json!({ "channels": [host.channel_of(&isec)] }))
+                .await
+                .ok();
+            log.say(&format!(
+                "  {} introduced to '{}' by {}, now a known device",
+                log.paint(Tone::Ok, log.glyph_ok()),
+                iname,
+                hub
+            ));
+            // For identity layer, after introduction, generate nonce challenge to learn peer's identity (0x02 path)
+            // Challenge carries ONLY {nonce, receiver_device_pub} per correction A
+            // Receiver_device_pub is our own overlay key (always exists, not cert-or-zeros)
+            #[cfg(feature = "mesh")]
+            if let Ok(own_dpub) = host.overlay_pubkey() {
+                if let Some(t) = conn.transport_of(&pid) {
+                    use ring::rand::{SecureRandom, SystemRandom};
+                    let rng = SystemRandom::new();
+                    let mut nonce = [0u8; 32];
+                    let _ = rng.fill(&mut nonce);
+                    // Store pending nonce for this peer, single-use, session-scoped, distinct per concurrent session
+                    identity_nonces
+                        .insert(iname.clone(), (nonce, Instant::now(), own_dpub));
+                    let challenge = json!({
+                        "type": "identity-nonce-challenge",
+                        "nonce": hex::encode(nonce),
+                        "receiver_device_pub": hex::encode(own_dpub)
+                    });
+                    let _ = t.send_control(&challenge).await;
+                }
+            }
+        }
+    }
+}
