@@ -300,9 +300,14 @@ fn the_loop_ties_each_read_to_what_queued_it() {
         assert!(text.contains(queued), "not queued as a numbered read: {queued}");
     }
     assert!(!text.contains("conn.store_view ="), "a store view set outside its scope");
-    let handler = text.find("let store_scope = conn.scope_store_view(").expect("the handler's scope");
+    let handler = text.find("let store_scope = self.conn.scope_store_view(").expect("the handler's scope");
     let end = text[handler..].find("drop(store_scope);").expect("dropped after the handler");
-    assert!(text[handler..handler + end].contains("match ev {"));
+    assert!(text[handler..handler + end].contains("let step = match ev {"));
+    // The arms run inside the scope: the match is the handler, its arms call
+    // their methods, and the scope is dropped before the pass goes on.
+    assert!(text[handler..handler + end].contains("self.on_control(pid, v, event_source)"));
+    assert!(text[handler + end..].starts_with("drop(store_scope);\n        Ok(step)\n"));
+    assert_eq!(text.matches("scope_store_view(").count(), 2, "a store view is set only by the handler and by each served warm-link request");
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
 
@@ -452,7 +457,7 @@ fn the_loop_drops_the_read_when_staging_hands_back_another_event() {
     let at = text.find("let (staged, swapped) = conn.stage_event_swapped(ev);").expect("staged with the swap reported");
     let rest = &text[at..at + 300];
     assert!(rest.contains("if swapped || staged.is_none() {\n                    ready_view = None;"), "{rest}");
-    let scope = text.find("let store_scope = conn.scope_store_view(ready_view.take());").expect("the scope");
+    let scope = text.find("let store_scope = self.conn.scope_store_view(ready_view.take());").expect("the scope");
     assert!(scope > at, "the read is dropped before the handler's scope is set");
     // And in the pass itself: the event is staged before its handler runs.
     let pass = text.find("pub(super) async fn pass(&mut self)").expect("the pass");

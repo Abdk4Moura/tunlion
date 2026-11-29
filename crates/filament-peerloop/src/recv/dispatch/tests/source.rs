@@ -35,6 +35,20 @@ const PRODUCTION: &[(&str, &str)] = &[
     ("dispatch/phases/exit.rs", include_str!("../phases/exit.rs")),
     ("dispatch/phases/fleet_gates.rs", include_str!("../phases/fleet_gates.rs")),
     ("dispatch/phases/handle.rs", include_str!("../phases/handle.rs")),
+    // The handler's arms, in the order of its match.
+    ("dispatch/handlers.rs", include_str!("../handlers.rs")),
+    ("dispatch/handlers/signaling.rs", include_str!("../handlers/signaling.rs")),
+    ("dispatch/handlers/links.rs", include_str!("../handlers/links.rs")),
+    ("dispatch/handlers/channel_ready.rs", include_str!("../handlers/channel_ready.rs")),
+    ("dispatch/handlers/control.rs", include_str!("../handlers/control.rs")),
+    ("dispatch/handlers/control_links.rs", include_str!("../handlers/control_links.rs")),
+    ("dispatch/handlers/control_fleet.rs", include_str!("../handlers/control_fleet.rs")),
+    ("dispatch/handlers/control_identity.rs", include_str!("../handlers/control_identity.rs")),
+    ("dispatch/handlers/control_shell.rs", include_str!("../handlers/control_shell.rs")),
+    ("dispatch/handlers/control_pair.rs", include_str!("../handlers/control_pair.rs")),
+    ("dispatch/handlers/control_files.rs", include_str!("../handlers/control_files.rs")),
+    ("dispatch/handlers/transfer.rs", include_str!("../handlers/transfer.rs")),
+    ("dispatch/handlers/stdin.rs", include_str!("../handlers/stdin.rs")),
     ("dispatch/recv_loop.rs", include_str!("../recv_loop.rs")),
     ("dispatch/state.rs", include_str!("../state.rs")),
     ("dispatch/store_lane.rs", include_str!("../store_lane.rs")),
@@ -114,5 +128,5 @@ fn every_dispatch_file_is_scanned() {
     let mut expected: Vec<&str> = listed.iter().copied().filter(|p| *p != "dispatch.rs").collect();
     expected.sort();
     assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
-    assert!(PRODUCTION.len() >= 27 && TESTS.len() >= 23, "the scanned set is not the whole module");
+    assert!(PRODUCTION.len() >= 40 && TESTS.len() >= 23, "the scanned set is not the whole module");
 }
