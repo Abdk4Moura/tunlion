@@ -44,6 +44,7 @@ fn roster_path(store: &DeviceStore) -> std::path::PathBuf {
 }
 
 fn load_owner_state(store: &DeviceStore) -> OwnerState {
+    crate::test_hooks::trace_store_read("load_owner_state");
     std::fs::read_to_string(roster_state_path(store))
         .ok()
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
@@ -245,6 +246,7 @@ pub fn verify_and_store_roster(
 
 /// The last stored accepted roster on this spoke, if any.
 pub fn stored_roster(store: &DeviceStore) -> Option<Value> {
+    crate::test_hooks::trace_store_read("stored_roster");
     std::fs::read_to_string(roster_path(store))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

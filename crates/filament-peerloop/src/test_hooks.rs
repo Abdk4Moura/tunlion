@@ -192,6 +192,55 @@ mod on {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     }
+    /// Store-read tracer (TUNLION_TEST_STORE_READ_TRACE=1): a store read
+    /// whose call stack runs through the receive loop (`recv_run`) prints
+    /// `STORE-READ-ON-LOOP <what> <frames>` to stderr, once per distinct
+    /// stack. Diagnostic only: it finds which pass reads the store inline.
+    /// Capturing a stack costs time, so an A/B run never sets it.
+    pub fn trace_store_read(what: &str) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TUNLION_TEST_STORE_READ_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        if !bt.contains("recv_run") {
+            return;
+        }
+        // This crate's frames with their source lines, innermost first, up
+        // to the loop itself.
+        let mut frames: Vec<String> = Vec::new();
+        let mut keep_next = false;
+        for line in bt.lines() {
+            let t = line.trim();
+            if keep_next && t.starts_with("at ") {
+                if let Some(last) = frames.last_mut() {
+                    let at = t.trim_start_matches("at ");
+                    let short = at.rsplit("/src/").next().unwrap_or(at);
+                    last.push_str(&format!(" ({short})"));
+                }
+                keep_next = false;
+                continue;
+            }
+            keep_next = false;
+            if let Some((_, sym)) = t.split_once(": ") {
+                if (sym.starts_with("filament_peerloop::") || sym.starts_with("tunlion_core::"))
+                    && !sym.contains("test_hooks")
+                {
+                    frames.push(sym.to_string());
+                    keep_next = true;
+                }
+            }
+            if t.contains("recv_run") {
+                break;
+            }
+        }
+        let key = format!("{what} {}", frames.join(" <- "));
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+        let mut g = SEEN.lock().unwrap();
+        if g.get_or_insert_with(Default::default).insert(key.clone()) {
+            eprintln!("STORE-READ-ON-LOOP {key}");
+        }
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -305,6 +354,8 @@ mod off {
     pub fn store_read_delay_ms() -> u64 {
         0
     }
+    #[inline]
+    pub fn trace_store_read(_what: &str) {}
 }
 
 #[cfg(any(feature = "test-hooks", feature = "sim"))]
