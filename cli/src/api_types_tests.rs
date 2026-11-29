@@ -119,3 +119,19 @@ fn dashboard_line() {
         &format!(r#"{{"api_version":1,"port":7420,"url":"http://127.0.0.1:7420/#k={}"}}"#, "ab".repeat(32)),
     );
 }
+
+#[test]
+fn requests_report() {
+    pin(
+        &RequestsReport {
+            api_version: API_VERSION,
+            asks: vec![Ask { ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into() }],
+            devices: DeviceCounts { online: Some(1), total: 3 },
+            ending_soon: vec![EndingSoon { caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
+            ok: true,
+            verb: "requests".into(),
+        },
+        r#"{"api_version":1,"asks":[{"ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
+    );
+    pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
+}

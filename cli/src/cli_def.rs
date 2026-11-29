@@ -177,7 +177,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill and dashboard. Any other command refuses --json rather than mixing
+    /// devices, skill, dashboard and requests. Any other command refuses --json rather than mixing
     /// human text into it.
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
@@ -1009,6 +1009,12 @@ pub(crate) enum Cmd {
         args: Vec<String>,
     },
     /// List, approve, or deny pending consent requests from peers.
+    ///
+    /// `tunlion requests --json` prints one line for a program to read: the
+    /// asks waiting on you, devices online and total (online is null when no
+    /// daemon answers), and whose access here ends within 7 days. It reads
+    /// this device's stores directly, so it needs no daemon, and writes
+    /// nothing.
     Requests {
         #[command(subcommand)]
         action: Option<RequestsAction>,
