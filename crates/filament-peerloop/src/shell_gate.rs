@@ -1130,6 +1130,7 @@ pub(crate) mod pair_fixture {
                 direct: true,
                 direct_route: "direct-quic",
                 established_at: None,
+                peer_daemon: false,
                 identity_device_pub: Some([0x42; 32]),
                 identity_user_pub: Some([0x33; 32]),
                 identity_binding: BindingStrength::Proven,

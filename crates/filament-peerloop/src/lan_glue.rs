@@ -97,14 +97,16 @@ impl Conn {
     /// its own authenticated reservation instead: a live `ROUTE_LAN` transport whose reservation name
     /// is this device. This is identity for DEDUP only and grants no capability.
     pub fn has_link_to(&self, name: &str) -> bool {
-        crate::conn::warm_link_for(self, name).is_some() || self.has_lan_link_to(name)
+        let devices = self.store_devices();
+        crate::conn::link_reaches_in(self, name, &devices, &|n: &str| self.store_record_revoked(n))
+            || self.has_lan_link_to(name)
     }
 
     /// [`Conn::has_link_to`] against a device store snapshot (see
     /// [`crate::conn::warm_link_for_in`]): no store read, for a loop applying
     /// a plan read off the loop.
     pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_records: &std::collections::HashSet<String>) -> bool {
-        crate::conn::warm_link_for_in(self, name, devices, &|n: &str| revoked_records.contains(n)).is_some()
+        crate::conn::link_reaches_in(self, name, devices, &|n: &str| revoked_records.contains(n))
             || self.has_lan_link_to(name)
     }
 

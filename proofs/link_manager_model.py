@@ -16,7 +16,11 @@ Placement
   P6  prefers a direct link whenever an eligible one exists;
   P7  among eligible links of the same kind, takes the longest-lived and breaks
       a full tie by the smallest pid (a one-shot exec link must not displace the
-      older daemon link; iteration order must not decide).
+      older daemon link; iteration order must not decide);
+  P8  never places work on a link whose far end has not said it is the
+      device's daemon (a `shell`/`exec` client of that device proves the same
+      identity on a link of its own and answers no request), whatever its
+      route or age; such a link still REACHES the device for dedup.
 
 Upgrade verify (run over every tick sequence up to a bound)
   U1  never upgrades on the first look at a standby;
@@ -26,7 +30,9 @@ Upgrade verify (run over every tick sequence up to a bound)
 
 Structure guards (the model must describe the code that runs)
   S1  the stale window constant matches the Rust source;
-  S2  the warm-reuse resolver goes through `place`, so the rule exists once.
+  S2  the warm-reuse resolver goes through `place`, so the rule exists once;
+  S3  `place` filters on `serves_requests`, which requires `peer_daemon`, and
+      the resolver fills `peer_daemon` from the link.
 
 Run this file directly; it exits non-zero on any violation.
 """
@@ -63,8 +69,12 @@ def eligible(link, peer):
     )
 
 
+def serves(link, peer):
+    return eligible(link, peer) and link["daemon"]
+
+
 def place(peer, links):
-    eligible_links = [l for l in links if eligible(l, peer)]
+    eligible_links = [l for l in links if serves(l, peer)]
     if not eligible_links:
         return ("establish", None)
     # Mirror `max_by`: direct first, then longest-lived (age), then the pid
@@ -78,7 +88,7 @@ def place(peer, links):
 
 
 def link_space():
-    for name, known, has_t, alive, direct, idle, age in product(
+    for name, known, has_t, alive, direct, idle, age, daemon in product(
         ["laptop", "LAPTOP", "server", None],
         [True, False],
         [True, False],
@@ -86,9 +96,10 @@ def link_space():
         [True, False],
         [0, STALE - 1, STALE, 10 * STALE],
         [0, 25, 10 * STALE],
+        [True, False],
     ):
         yield dict(name=name, identity_known=known, has_transport=has_t,
-                   alive=alive, direct=direct, idle=idle, age=age)
+                   alive=alive, direct=direct, idle=idle, age=age, daemon=daemon)
 
 
 def check_placement():
@@ -104,35 +115,48 @@ def check_placement():
             assert chosen["identity_known"], ("P2", links)
             assert chosen["has_transport"] and chosen["alive"], ("P3", links)
             assert chosen["direct"] or chosen["idle"] < STALE, ("P4", links)
-            if any(eligible(l, "laptop") and l["direct"] for l in links):
+            assert chosen["daemon"], ("P8", links)
+            if any(serves(l, "laptop") and l["direct"] for l in links):
                 assert chosen["direct"], ("P6", links)
             # P7: the winner is the longest-lived link of its kind, and a full
             # tie resolves to the smallest pid (not the last one seen).
-            top = max((int(l["direct"]), l["age"]) for l in links if eligible(l, "laptop"))
+            top = max((int(l["direct"]), l["age"]) for l in links if serves(l, "laptop"))
             assert (int(chosen["direct"]), chosen["age"]) == top, ("P7 age", links)
-            same = [l for l in links if eligible(l, "laptop")
+            same = [l for l in links if serves(l, "laptop")
                     and (int(l["direct"]), l["age"]) == top]
             assert chosen["pid"] == min(l["pid"] for l in same), ("P7 tie", links)
         else:
-            assert not any(eligible(l, "laptop") for l in links), ("P5", links)
+            assert not any(serves(l, "laptop") for l in links), ("P5", links)
     # P4, the positive half: a long-quiet direct link stays usable.
     d = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
-             direct=True, idle=100 * STALE, age=100 * STALE, pid="d")
+             direct=True, idle=100 * STALE, age=100 * STALE, daemon=True, pid="d")
     assert place("laptop", [d]) == ("reuse", "d"), "P4 direct"
     # P7, the shape the PR512 soak caught: a fresh one-shot exec link must not
     # displace the daemon's long-lived link, in either iteration order.
     daemon = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
-                  direct=True, idle=0, age=156_000, pid="daemon")
+                  direct=True, idle=0, age=156_000, daemon=True, pid="daemon")
     exec_link = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
-                     direct=True, idle=0, age=24, pid="exec")
+                     direct=True, idle=0, age=24, daemon=True, pid="exec")
     for links in ([exec_link, daemon], [daemon, exec_link]):
         assert place("laptop", links) == ("reuse", "daemon"), "P7 stable link"
     # P7, deterministic tie: equal kind and age -> smallest pid, either order.
     tie_a = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
-                 direct=False, idle=0, age=5_000, pid="a")
+                 direct=False, idle=0, age=5_000, daemon=True, pid="a")
     tie_b = dict(tie_a, pid="b")
     for links in ([tie_b, tie_a], [tie_a, tie_b]):
         assert place("laptop", links) == ("reuse", "a"), "P7 tie order"
+    # P8, the 2026-11-29 shape: the device's daemon on a relayed link, a
+    # `shell` client of the same device on an older DIRECT one. Direct and age
+    # both favour the client; the request still goes to the daemon, and with
+    # the daemon's link gone it dials cold rather than ride the client.
+    relayed_daemon = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
+                          direct=False, idle=0, age=25, daemon=True, pid="daemon")
+    shell = dict(name="laptop", identity_known=True, has_transport=True, alive=True,
+                 direct=True, idle=0, age=10 * STALE, daemon=False, pid="shell")
+    for links in ([shell, relayed_daemon], [relayed_daemon, shell]):
+        assert place("laptop", links) == ("reuse", "daemon"), "P8 daemon link"
+    assert place("laptop", [shell]) == ("establish", None), "P8 no client"
+    assert eligible(shell, "laptop"), "P8 a client link still reaches the device"
     return checked
 
 
@@ -197,6 +221,15 @@ def check_structure():
         raise SystemExit("S2: daemon_ctl.rs defines a second warm-link resolver")
     if "WARM_RELAY_STALE_MS" in dc or "WARM_RELAY_STALE_MS" in conn_src:
         raise SystemExit("S2: a warm-link caller has its own stale window again; the rule must live in link_manager.rs")
+    lm = open(LM, encoding="utf-8").read()
+    serves_fn = re.search(r"pub fn serves_requests\(.*?\n}\n", lm, re.S)
+    place_fn = re.search(r"pub fn place\(.*?\n}\n", lm, re.S)
+    if not serves_fn or "l.peer_daemon" not in serves_fn.group(0) or "eligible(l, peer)" not in serves_fn.group(0):
+        raise SystemExit("S3: serves_requests no longer requires eligible + peer_daemon")
+    if not place_fn or ".filter(|l| serves_requests(l, peer))" not in place_fn.group(0):
+        raise SystemExit("S3: place no longer filters on serves_requests")
+    if "peer_daemon: l.peer_daemon" not in conn_src:
+        raise SystemExit("S3: the resolver does not observe Link::peer_daemon")
 
 
 def main():
@@ -204,9 +237,9 @@ def main():
     p = check_placement()
     v = check_verify()
     print(f"link manager model: stale window {STALE} ms from source")
-    print(f"  placement: {p} two-link configurations, P1-P7 hold")
+    print(f"  placement: {p} two-link configurations, P1-P8 hold")
     print(f"  upgrade verify: {v} tick sequences, U1-U3 hold")
-    print("  structure: S1, S2 hold")
+    print("  structure: S1, S2, S3 hold")
     return 0
 
 

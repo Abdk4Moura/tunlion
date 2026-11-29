@@ -1337,6 +1337,8 @@ impl Conn {
                 direct: false,
                 direct_route: "direct-quic",
                 established_at: Some(Instant::now()),
+                // Same pid, same far-end process: what it said it is stays true.
+                peer_daemon: self.links.get(&built.peer_id).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,

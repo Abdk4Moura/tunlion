@@ -1531,7 +1531,7 @@ async fn recv_run(
         // went out only at ChannelReady, so a browser that was connected when
         // the owner ran `grant` showed no Shell button until it reconnected.
         // Spawned: a send must never block this loop on a dead peer.
-        if let Some(caps) = caps_reannounce(was_l2, l2_enabled) {
+        if let Some(caps) = caps_reannounce(was_l2, l2_enabled, daemon) {
             for l in conn.links.values() {
                 if let Some(t) = l.transport.clone() {
                     let caps = caps.clone();
@@ -5695,9 +5695,10 @@ async fn recv_run(
                 // terminal (l2_enabled = `up --shell` / TUNLION_L2). The browser
                 // shows its per-device shell button ONLY when this is true; the
                 // actual pty-open is still gated server-side by the cap/policy.
-                let _ = t
-                    .send_control(&json!({ "type": "caps", "shell": l2_enabled }))
-                    .await;
+                // And whether this is the device's daemon: a peer daemon places
+                // warm-reuse requests only on a link that says so, never on one
+                // to a `shell`/`exec` client of this device (`caps_message`).
+                let _ = t.send_control(&caps_message(l2_enabled, daemon)).await;
                 // Local discovery: every time a paired device links, by any
                 // route, tell it every address we have, so it can find us later
                 // with no server (spec section 8). Only to a proven identity.
@@ -7750,6 +7751,11 @@ async fn recv_run(
                 // healthy link was dropped as a zombie and replaced by a cold one.
                 // Same defect as the `l2-close` guard in handle_forward_open, one
                 // arm away; the mux only acts on an ack for a sid it opened.
+                // The peer's receive loop says what its end of this link is:
+                // remember whether it is the device's daemon, so warm reuse
+                // places requests only on its daemon's link (link_manager::
+                // serves_requests). Routing only: it grants nothing.
+                Some("caps") => conn.note_peer_caps(&pid, &v),
                 // `reach` liveness: answer a peer's ping on this link, and wake
                 // our own waiting probe when its pong comes back. Not gated on
                 // L2: it opens nothing and only proves this end is here.

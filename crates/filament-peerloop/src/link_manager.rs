@@ -84,6 +84,13 @@ pub struct LinkObs<'a> {
     /// `None` means the lifetime is unknown; it ranks as the youngest, so an
     /// unknown-age link never outranks one we know has lived longer.
     pub age_ms: Option<u64>,
+    /// The process at the far end said it is a DAEMON (`up`), in the `caps`
+    /// its receive loop sends when the link is ready (`Link::peer_daemon`).
+    /// A device runs more than one process that proves its identity: its
+    /// daemon, and every `tunlion shell`/`exec`/`send` command it runs, each
+    /// on a link of its own. Only the daemon answers the requests a warm
+    /// reuse carries (a file offer, an exec, a pty, an open, a reach ping).
+    pub peer_daemon: bool,
 }
 
 /// Where a request goes.
@@ -114,22 +121,40 @@ pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
         && (l.direct || l.idle_ms < WARM_RELAY_STALE_MS)
 }
 
+/// May a REQUEST for `peer` be placed on this link? [`eligible`], and the far
+/// end is the device's daemon. Pure.
+///
+/// A link that proved the right identity can still end at a command process
+/// of that device rather than at its daemon: on 2026-11-29 a `tunlion shell
+/// dovm` running on pop-os held three direct links to dovm, all proven as
+/// 'pop-os', while pop-os's daemon held a WebRTC one. dovm's warm `send` to
+/// pop-os was placed on a shell client's link (direct beats relay), the
+/// client never answered the offer, and the send failed after 60 s; dovm's
+/// warm `exec` was placed there too, missed its preflight pong, and dropped
+/// the link as a zombie, cutting the user's shell. A link whose peer never
+/// said it is a daemon is not a place for a request; a cold dial reaches the
+/// daemon instead.
+pub fn serves_requests(l: &LinkObs<'_>, peer: &str) -> bool {
+    eligible(l, peer) && l.peer_daemon
+}
+
 /// Place `work` for `peer` on the given links. Pure.
 ///
-/// Every eligible link qualifies; a direct one is preferred over a relayed one
-/// (P6). Among links of the same kind the LONGEST-LIVED one wins. That is the
-/// durability rule: a one-shot `exec` client opens a fresh link to the same
-/// device and proves the same identity, so without a lifetime preference it can
-/// be selected (HashMap order is `last-equal`) and then close under the work it
-/// was given. Nothing in `Link` says whether it was dialled by a daemon or by a
-/// one-shot command, so age is the available signal; see `LinkObs::age_ms`.
+/// Only a link to the device's daemon qualifies ([`serves_requests`]); among
+/// those a direct one is preferred over a relayed one (P6). Among links of the
+/// same kind the LONGEST-LIVED one wins: two daemon links to one device (a
+/// re-dial beside the held one) are told apart by age, and the stable one
+/// keeps the work. A command process of the device (a one-shot `exec`, a
+/// `shell`) proves the same identity, so age alone once had to keep its link
+/// from being chosen; it lost to a client that was older, or direct beside a
+/// relayed daemon link. `LinkObs::peer_daemon` excludes it outright now.
 ///
 /// Ties are broken by the lexicographically smallest pid, not by iteration
 /// order, so the same link set always yields the same placement.
 pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     let decision = links
         .iter()
-        .filter(|l| eligible(l, peer))
+        .filter(|l| serves_requests(l, peer))
         .max_by(|a, b| {
             a.direct
                 .cmp(&b.direct)
@@ -148,10 +173,10 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
                 if let Some(chosen) = links.iter().find(|l| l.pid == pid) {
                     crate::sim::assertions::record_always(
                         "lm_p1_p4_eligible",
-                        eligible(chosen, peer),
+                        serves_requests(chosen, peer),
                         || format!("link_manager chose ineligible link pid={pid} for peer={peer}"),
                     );
-                    let any_direct = links.iter().any(|l| eligible(l, peer) && l.direct);
+                    let any_direct = links.iter().any(|l| serves_requests(l, peer) && l.direct);
                     crate::sim::assertions::record_always(
                         "lm_p6_prefer_direct",
                         !any_direct || chosen.direct,
@@ -160,7 +185,7 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
                 }
             }
             Placement::Establish => {
-                let any_eligible = links.iter().any(|l| eligible(l, peer));
+                let any_eligible = links.iter().any(|l| serves_requests(l, peer));
                 crate::sim::assertions::record_always(
                     "lm_p5_reuse_available",
                     !any_eligible,
@@ -368,7 +393,40 @@ mod tests {
             direct: false,
             idle_ms: 0,
             age_ms: Some(0),
+            peer_daemon: true,
         }
+    }
+
+    #[test]
+    fn a_request_is_never_placed_on_a_command_client_of_the_device() {
+        // The 2026-11-29 shape: the device's daemon holds a WebRTC link, a
+        // `tunlion shell` it runs holds a younger DIRECT one, both proven as
+        // the same device. The request goes to the daemon's link, in either
+        // order, though direct and age would both have picked the client.
+        let mut daemon = obs("daemon", Some("pop-os"));
+        daemon.age_ms = Some(140_000);
+        let mut shell = obs("shell", Some("pop-os"));
+        shell.direct = true;
+        shell.age_ms = Some(18_000);
+        shell.peer_daemon = false;
+        for links in [[daemon.clone(), shell.clone()], [shell.clone(), daemon.clone()]] {
+            assert_eq!(
+                place(Work::Interactive, "pop-os", &links),
+                Placement::Reuse { pid: "daemon".into() }
+            );
+        }
+        // An older client link does not win on age either.
+        shell.age_ms = Some(900_000);
+        assert_eq!(
+            place(Work::Interactive, "pop-os", &[shell.clone(), daemon]),
+            Placement::Reuse { pid: "daemon".into() }
+        );
+        // With only the client's link, the request dials the daemon cold.
+        for w in [Work::Interactive, Work::Bulk { bytes: 23 << 20 }, Work::Mesh] {
+            assert_eq!(place(w, "pop-os", &[shell.clone()]), Placement::Establish);
+        }
+        // The client's link still reaches the device (dedup), it just serves nothing.
+        assert!(eligible(&shell, "pop-os") && !serves_requests(&shell, "pop-os"));
     }
 
     #[test]
