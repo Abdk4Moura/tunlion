@@ -355,6 +355,9 @@ impl HostServices for CliHost {
     fn device_record_revoked(&self, name: &str) -> bool {
         crate::device_view::device_record_revoked(name)
     }
+    fn revoked_record_names(&self, _devices: &[(String, String)]) -> std::collections::HashSet<String> {
+        crate::devices_store::store().revoked_record_names()
+    }
     fn device_ceiling(&self, name: &str) -> Vec<String> {
         crate::device_caps::device_caps(name).unwrap_or_default()
     }

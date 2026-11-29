@@ -97,6 +97,7 @@ mod outcome;
 mod park;
 mod state;
 mod devices_scan;
+mod held_reads;
 mod store_lane;
 mod tasks;
 
@@ -1321,6 +1322,10 @@ async fn recv_run(
     // hands its waiters back after DEVICES_SCAN_STALE.
     let revocation_reads = ports.daemon.revocation_reads();
     let mut scan_in_flight: Option<(Instant, bool, Vec<Req>)> = None;
+    // Events that dial on a held pair secret wait for a store read made off
+    // the loop after they arrived, and are handled against it
+    // (held_reads.rs, Conn::store_view).
+    let mut held = held_reads::HeldReads::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1626,7 +1631,13 @@ async fn recv_run(
         // event wait below for why that shortens the wait).
         let ceremony_live = recv_code_path && !recv_pake_done && !st.recv_cers.is_empty();
         loop_budget.idle();
-        let ev = tokio::select! {
+        // The store read the event below is handled against, when it waited
+        // for one (held_reads.rs). Never carried past its own handler.
+        conn.store_view = None;
+        let ready = held.next_ready();
+        let from_ready = ready.is_some();
+        let mut ready_view = ready.as_ref().map(|(_, view)| view.clone());
+        let ev = if let Some((e, _)) = ready { Some(e) } else { tokio::select! {
             biased;
             // Warm-link reuse request from a sibling process. Handle it inline
             // (we own `conn`/`l2_muxes` here), then fall through like a tick. For
@@ -1995,7 +2006,7 @@ async fn recv_run(
                 Ok(Err(e)) => return Err(e),
                 Err(_) => None, // tick: run the settle sweep + quiet-check below
             },
-        };
+        } };
 
         loop_budget.enter("periodic");
         let ev = match ev {
@@ -2331,6 +2342,17 @@ async fn recv_run(
                             l.query_soon();
                         }
                     }
+                }
+                StoreDone::HeldRead { view, pruned, gone } => {
+                    // The read the held events wait for (held_reads.rs): the
+                    // prune first, as each of them did inline, then the
+                    // events, handed back in arrival order.
+                    let gone = devices_scan_prune(&mut devices, &pruned, &gone);
+                    if !gone.is_empty() {
+                        revoked_secrets.extend(gone);
+                        revocation_sweep_now = true;
+                    }
+                    held.read_done(Arc::new(view));
                 }
                 StoreDone::DevicesScanned { facts } => {
                     // The devices scan's reads, done off the loop
@@ -4166,6 +4188,16 @@ async fn recv_run(
             }
         }
 
+        // An event that dials on a held secret waits for a store read queued
+        // now, after it arrived (held_reads.rs); one handed back by that read
+        // is handled against it.
+        let Some(ev) = held.intercept(ev, from_ready) else {
+            if held.start_read() {
+                queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+            }
+            continue;
+        };
+        conn.store_view = ready_view.take();
         loop_budget.enter("handler");
         match ev {
             // A sid left a channel we watch: forget it from the roster so
@@ -4248,6 +4280,45 @@ async fn recv_run(
             }
             // C30: server confirmed our session digest. Phase 2: reconcile
             // the roster it carries, missed peer-joined/left self-correct.
+            // A digest's re-adoption, handed back with the store read it
+            // waited for (held_reads.rs); the prune was applied with it. Only
+            // the loop makes one: a digest from the server never has a view.
+            Ev::Synced(v) if conn.store_view.is_some() => {
+                let channel_peers = v[held_reads::DIGEST_ADOPT].as_array().cloned().unwrap_or_default();
+                for p in &channel_peers {
+                    if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
+                        continue;
+                    }
+                    if let Some((name, secret)) = devices.iter().find(|(_, s)| {
+                        host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
+                    }) {
+                        let pid = p["id"].as_str().unwrap_or_default().to_string();
+                        let (name, secret) = (name.clone(), secret.clone());
+                        conn.start_direct(&pid, &name, &secret).await;
+                        // Channel-digest recovery remains intentionally outside
+                        // the room give-up suppression scope.
+                        let r = conn.maybe_adopt(p, true).await;
+                        peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.expected_secret = Some((name, secret));
+                        }
+                    } else if let Some(uk) = host.user_key() {
+                        let enroll_channel =
+                            ports.identity.enroll_channel(&uk.public_key_bytes());
+                        if p["channel"].as_str() == Some(enroll_channel.as_str()) {
+                            let r = conn.maybe_adopt(p, true).await;
+                            let pid = p["id"].as_str().unwrap_or_default();
+                            peer_step(
+                                daemon,
+                                pid,
+                                "enrollment-digest adoption",
+                                r,
+                                log.as_ref(),
+                            )?;
+                        }
+                    }
+                }
+            }
             Ev::Synced(v) => {
                 let synced = sess.on_synced(&v);
                 // The server's channel cap truncated what we sent: the session
@@ -4274,45 +4345,13 @@ async fn recv_run(
                     // Channel subscriptions are independent of room membership.
                     // Re-adopt missed known-peer pushes and reap known links that
                     // remain absent from two consecutive channel rosters.
-                    // Re-adopting dials on a held secret: check it against the
-                    // store first, as the known-peer arm does.
-                    let gone = ports.daemon.prune_to_store(&mut devices);
-                    if !gone.is_empty() {
-                        revoked_secrets.extend(gone);
-                        revocation_sweep_now = true;
-                    }
-                    for p in &channel_peers {
-                        if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
-                            continue;
-                        }
-                        if let Some((name, secret)) = devices.iter().find(|(_, s)| {
-                            host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
-                        }) {
-                            let pid = p["id"].as_str().unwrap_or_default().to_string();
-                            let (name, secret) = (name.clone(), secret.clone());
-                            conn.start_direct(&pid, &name, &secret).await;
-                            // Channel-digest recovery remains intentionally outside
-                            // the room give-up suppression scope.
-                            let r = conn.maybe_adopt(p, true).await;
-                            peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
-                            if let Some(l) = conn.link_mut(&pid) {
-                                l.expected_secret = Some((name, secret));
-                            }
-                        } else if let Some(uk) = host.user_key() {
-                            let enroll_channel =
-                                ports.identity.enroll_channel(&uk.public_key_bytes());
-                            if p["channel"].as_str() == Some(enroll_channel.as_str()) {
-                                let r = conn.maybe_adopt(p, true).await;
-                                let pid = p["id"].as_str().unwrap_or_default();
-                                peer_step(
-                                    daemon,
-                                    pid,
-                                    "enrollment-digest adoption",
-                                    r,
-                                    log.as_ref(),
-                                )?;
-                            }
-                        }
+                    // Re-adopting dials on a held secret: checked against a
+                    // store read made off the loop after this digest arrived,
+                    // as the known-peer arm is (held_reads.rs). The digest's
+                    // other work below needs no store read and runs now.
+                    held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
+                    if held.start_read() {
+                        queue_held_read(&store_lane, &host, &revocation_reads, &devices);
                     }
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
@@ -4563,10 +4602,15 @@ async fn recv_run(
                 // Dialing on a held secret is admitting it (a direct link is born
                 // trusted on that MAC), so match against the store as it is NOW,
                 // not as it was at start: a forgotten device must not be dialed.
-                let gone = ports.daemon.prune_to_store(&mut devices);
-                if !gone.is_empty() {
-                    revoked_secrets.extend(gone);
-                    revocation_sweep_now = true;
+                // The read is made off the loop after this event arrived, and
+                // its prune applied before the event is handed back here
+                // (held_reads.rs); `Conn` answers from the same read.
+                if conn.store_view.is_none() {
+                    let gone = ports.daemon.prune_to_store(&mut devices);
+                    if !gone.is_empty() {
+                        revoked_secrets.extend(gone);
+                        revocation_sweep_now = true;
+                    }
                 }
                 if let Some((n, sec)) = devices
                     .iter()
@@ -10588,6 +10632,22 @@ fn l3_start_begin(mode: L3Mode, report: &mut dyn FnMut(&str)) -> L3Status {
         report(&text);
     }
     status
+}
+
+/// Queue the store read the held events wait for (held_reads.rs): a
+/// `conn::StoreView` and the prune of the held pairs, as a copy.
+fn queue_held_read(
+    store_lane: &StoreLane,
+    host: &Arc<dyn HostServices>,
+    reads: &Arc<dyn crate::recv::ports::RevocationReads>,
+    devices: &[(String, String)],
+) {
+    let (host, reads, mut pruned) = (host.clone(), reads.clone(), devices.to_vec());
+    store_lane.write(move || {
+        let view = crate::conn::StoreView::read(host.as_ref());
+        let gone = reads.prune_to_store(&mut pruned);
+        StoreDone::HeldRead { view, pruned, gone }
+    });
 }
 
 /// A devices scan whose read has not come back after this long (its lane

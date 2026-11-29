@@ -37,6 +37,13 @@ pub(super) enum StoreDone {
         offline: bool,
         plan: crate::lan_glue::DialPlan,
     },
+    /// The store read the held events wait for (held_reads.rs): the view
+    /// they are handled against and the prune of the held pairs.
+    HeldRead {
+        view: crate::conn::StoreView,
+        pruned: Vec<(String, String)>,
+        gone: HashSet<String>,
+    },
     /// The devices scan's store reads (devices_scan.rs), for the scan in
     /// flight.
     DevicesScanned { facts: super::devices_scan::ScanFacts },

@@ -926,7 +926,7 @@ impl Conn {
                         return false;
                     }
                 }
-                let devices = self.host.devices_load();
+                let devices = self.store_devices();
                 let remembered = devices
                     .iter()
                     .any(|(held_name, _)| held_name.eq_ignore_ascii_case(name));
@@ -1992,11 +1992,11 @@ impl Conn {
         let fleet = match pend.as_ref() {
             Some(p) => {
                 let stale_device_binding = p.auth.domain == DirectAuthDomain::Device
-                    && self.host.fleet_rv_present()
+                    && self.store_fleet_rv_present()
                     && !p.auth.device_binding.as_ref().is_some_and(|(name, secret)| {
                         !secret.is_empty()
-                            && !self.host.device_record_revoked(name)
-                            && self.host.devices_load().iter().any(|(n, held)| {
+                            && !self.store_record_revoked(name)
+                            && self.store_devices().iter().any(|(n, held)| {
                                 n.eq_ignore_ascii_case(name) && held == secret
                             })
                     });
@@ -2009,11 +2009,11 @@ impl Conn {
                     .and_then(|v| v["name"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 let paired = !claimed.is_empty()
-                    && !self.host.device_record_revoked(&claimed)
-                    && self.host.devices_load()
+                    && !self.store_record_revoked(&claimed)
+                    && self.store_devices()
                         .iter()
                         .any(|(n, secret)| !secret.is_empty() && n.eq_ignore_ascii_case(&claimed));
-                self.host.fleet_rv_present() && !paired
+                self.store_fleet_rv_present() && !paired
             }
         };
         // A code-path promotion is authenticated by the one-time ceremony
@@ -2058,12 +2058,12 @@ impl Conn {
         // A fleet reservation, or a binding the store no longer holds, stays
         // untrusted with no ceiling.
         let lan_pair_name: Option<String> = if lan && !fleet && !ephemeral {
-            let devices = self.host.devices_load();
+            let devices = self.store_devices();
             authenticated_lan_device_name(
                 lan_binding.as_ref(),
                 &devices,
                 &self.builds.revoked_bindings,
-                &|n: &str| self.host.device_record_revoked(n),
+                &|n: &str| self.store_record_revoked(n),
             )
             .map(str::to_string)
         } else {

@@ -846,6 +846,63 @@ pub struct Conn {
     /// `cli::ui`, so a screen-less consumer gets the same loop with `NoScreen`.
     /// See `filament_peerloop::present`.
     pub present: Arc<dyn Presentation>,
+    /// The device store as read off the loop for the event being handled
+    /// (`StoreView`), or `None`: then every store question below reads the
+    /// store. The daemon loop sets it only while it handles an event whose
+    /// reads it planned on the StoreLane, and clears it before anything else.
+    pub store_view: Option<Arc<StoreView>>,
+}
+
+/// The device store facts `Conn` asks while it binds and adopts links (the
+/// paired devices, which of them have a revoked record, whether this device
+/// holds a fleet secret), read in one go off the loop. A daemon loop that
+/// must not wait for the disk reads one on the StoreLane after the event that
+/// needs it arrived, and handles the event against it (`Conn::store_view`):
+/// the decision is the one an inline read at that moment would have made.
+#[derive(Debug, Clone, Default)]
+pub struct StoreView {
+    pub devices: Vec<(String, String)>,
+    pub revoked_records: HashSet<String>,
+    pub fleet_rv_present: bool,
+}
+
+impl StoreView {
+    /// Read the view. Blocking: a store read per fact.
+    pub fn read(host: &dyn HostServices) -> Self {
+        let devices = host.devices_load();
+        let revoked_records = host.revoked_record_names(&devices);
+        StoreView { devices, revoked_records, fleet_rv_present: host.fleet_rv_present() }
+    }
+}
+
+impl Conn {
+    /// The paired devices: from the event's [`StoreView`] when one is set,
+    /// else read now.
+    pub fn store_devices(&self) -> Vec<(String, String)> {
+        match &self.store_view {
+            Some(v) => v.devices.clone(),
+            None => self.host.devices_load(),
+        }
+    }
+
+    /// Is the record named `name` revoked? From the event's [`StoreView`]
+    /// when one is set (a name it does not hold as paired has no revoked
+    /// record there, which every caller also requires of a binding), else
+    /// read now.
+    pub fn store_record_revoked(&self, name: &str) -> bool {
+        match &self.store_view {
+            Some(v) => v.revoked_records.contains(name),
+            None => self.host.device_record_revoked(name),
+        }
+    }
+
+    /// Does this device hold a fleet secret? From the event's view, else now.
+    pub fn store_fleet_rv_present(&self) -> bool {
+        match &self.store_view {
+            Some(v) => v.fleet_rv_present,
+            None => self.host.fleet_rv_present(),
+        }
+    }
 }
 
 /// Resolve `peer` (matched case-insensitively on the PROVEN `verified_name`, or
@@ -863,8 +920,8 @@ pub struct Conn {
 /// untrusted and un-Proven).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
-    let devices = conn.host.devices_load();
-    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.host.device_record_revoked(name))
+    let devices = conn.store_devices();
+    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.store_record_revoked(name))
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
@@ -1003,6 +1060,7 @@ impl Conn {
             log,
             host,
             present: Arc::new(NoScreen),
+            store_view: None,
         }
     }
 
