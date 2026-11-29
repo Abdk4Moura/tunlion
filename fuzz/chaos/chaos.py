@@ -2473,7 +2473,7 @@ def _log_summary(root: Path) -> dict:
         rel = f.relative_to(root)
         name = f.name[:-3] if f.name.endswith(".gz") else f.name
         if f.is_file() and name.endswith(LOG_SUFFIXES) and not _is_payload(rel) \
-                and not any(x in ("home", "snapshot") for x in rel.parts[:2]):
+                and not any(x in ("home", "snapshot", "cfg") for x in rel.parts[:2]):
             text = read_log(f)
             out[str(rel)] = {"bytes": len(text.encode()), "tail": text.splitlines()[-TAIL_LINES:]}
     return out
@@ -2500,7 +2500,8 @@ def save_last_run(dev: Path, dest: Path, last_run: dict | None, backend_log: Pat
             to = dest / rel / name
             to.parent.mkdir(parents=True, exist_ok=True)
             try:
-                if name.endswith(LOG_SUFFIXES):
+                # A device's state (cfg/) is copied as it is; its logs are gzipped.
+                if name.endswith(LOG_SUFFIXES) and "cfg" not in rel.parts:
                     write_gz(to, src.read_bytes())
                 else:
                     shutil.copyfile(src, to)
@@ -2985,6 +2986,7 @@ def selftest_retention() -> None:
         (dev / "alpha" / "daemon.1.log").write_text("".join(f"line {i}\n" for i in range(500)))
         (dev / "alpha" / "stdout-send-1.log").write_text("code gigantic-element-123\n")
         (dev / "alpha" / "cfg" / "state.json").write_text("{}")
+        (dev / "alpha" / "cfg" / "rec.txt").write_text("recovery")
         (dev / "alpha" / "home" / ".config" / "big").write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
         want = [{"path": "alpha/files/chz-1.bin", "size": len(payload), "sha256": digest},
@@ -3004,7 +3006,7 @@ def selftest_retention() -> None:
             assert save_last_run(dev, full, last, t / "backend.log") == "full", last
             names = {str(x.relative_to(full)) for x in full.rglob("*") if x.is_file()}
             assert names == {"payload-manifest.json", "last-run.json", "backend.log.gz", "alpha/daemon.1.log.gz",
-                             "alpha/stdout-send-1.log.gz", "alpha/cfg/state.json"}, names
+                             "alpha/stdout-send-1.log.gz", "alpha/cfg/state.json", "alpha/cfg/rec.txt"}, names
             assert read_log(full / "alpha" / "daemon.1.log").splitlines()[-1] == "line 499"
             assert read_log(full / "backend.log.gz") == "backend up\n"
         assert du_bytes(t / "out") < 64 << 10, du_bytes(t / "out")
