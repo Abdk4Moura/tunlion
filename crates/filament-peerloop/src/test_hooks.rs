@@ -192,6 +192,86 @@ mod on {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     }
+    /// Store-read tracer (TUNLION_TEST_STORE_READ_TRACE=1): a store read
+    /// whose call stack runs through the receive loop (`recv_run`) prints
+    /// `STORE-READ-ON-LOOP <what> <frames>` to stderr, once per distinct
+    /// stack. Diagnostic only: it finds which pass reads the store inline.
+    /// Capturing a stack costs time, so an A/B run never sets it.
+    /// The loop pass the tracer names: the budget's phase and event.
+    static TRACE_PASS: std::sync::Mutex<(&str, &str)> = std::sync::Mutex::new(("", ""));
+    pub fn trace_pass(phase: Option<&'static str>, event: Option<&'static str>) {
+        let mut g = TRACE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = phase {
+            g.0 = p;
+        }
+        if let Some(e) = event {
+            g.1 = e;
+        }
+    }
+
+    pub fn trace_store_read(what: &str) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TUNLION_TEST_STORE_READ_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        if !bt.contains("recv_run") {
+            return;
+        }
+        // This crate's frames with their source lines, innermost first, up
+        // to the loop's own frame and its line. A task the loop spawned (its
+        // future is polled by the runtime, `poll<...recv_run...>`) runs off
+        // the loop and is not reported.
+        let mut frames: Vec<String> = Vec::new();
+        let mut keep_next = false;
+        let mut at_loop = false;
+        for line in bt.lines() {
+            let t = line.trim();
+            if keep_next && t.starts_with("at ") {
+                if let Some(last) = frames.last_mut() {
+                    let at = t.trim_start_matches("at ");
+                    let short = at.rsplit("/src/").next().unwrap_or(at);
+                    last.push_str(&format!(" ({short})"));
+                }
+                keep_next = false;
+                if at_loop {
+                    break;
+                }
+                continue;
+            }
+            keep_next = false;
+            if at_loop {
+                break;
+            }
+            // A frame's first symbol is numbered (`12: sym`); the symbols
+            // inlined into it are not.
+            let sym = match t.split_once(": ") {
+                Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest,
+                _ => t,
+            };
+            if sym.contains("recv_run") {
+                if sym.starts_with("poll<") || sym.contains("BlockingTask") {
+                    return;
+                }
+                at_loop = true;
+            }
+            let ours = sym.contains("filament_peerloop::")
+                || sym.contains("tunlion_core::")
+                || sym.starts_with("tunlion::")
+                || sym.contains("<tunlion::");
+            if (ours || at_loop) && !sym.contains("test_hooks") && !t.starts_with("at ") {
+                frames.push(sym.to_string());
+                keep_next = true;
+            }
+        }
+        let (phase, event) = *TRACE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{what} @{phase}/{event} {}", frames.join(" <- "));
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+        let mut g = SEEN.lock().unwrap();
+        if g.get_or_insert_with(Default::default).insert(key.clone()) {
+            eprintln!("STORE-READ-ON-LOOP {key}");
+        }
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -305,6 +385,10 @@ mod off {
     pub fn store_read_delay_ms() -> u64 {
         0
     }
+    #[inline]
+    pub fn trace_store_read(_what: &str) {}
+    #[inline]
+    pub fn trace_pass(_phase: Option<&'static str>, _event: Option<&'static str>) {}
 }
 
 #[cfg(any(feature = "test-hooks", feature = "sim"))]
@@ -319,16 +403,19 @@ mod budget_on {
             Self(daemon.then(crate::recv::loop_budget::IterationBudget::from_env))
         }
         pub fn enter(&mut self, phase: &'static str) {
+            crate::test_hooks::trace_pass(Some(phase), None);
             if let Some(b) = self.0.as_mut() {
                 b.enter(phase);
             }
         }
         pub fn idle(&mut self) {
+            crate::test_hooks::trace_pass(Some("idle"), Some("none"));
             if let Some(b) = self.0.as_mut() {
                 b.idle();
             }
         }
         pub fn event(&mut self, event: &'static str) {
+            crate::test_hooks::trace_pass(None, Some(event));
             if let Some(b) = self.0.as_mut() {
                 b.event(event);
             }

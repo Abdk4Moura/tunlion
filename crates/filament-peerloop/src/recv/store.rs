@@ -470,6 +470,7 @@ enum JsonArrayBackup {
 }
 
 fn read_json_array_checked(path: &Path, label: &str) -> Result<Vec<Value>> {
+    crate::test_hooks::trace_store_read("read_json_array_checked");
     match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|e| CorruptStore::new(path.to_path_buf(), e.to_string()).into()),
@@ -649,6 +650,7 @@ impl DeviceStore {
     /// sweep must do nothing rather than treat it as "everything was removed".
     /// Missing files are empty content, not an error.
     pub fn revocation_snapshot(&self) -> Option<(String, String)> {
+        crate::test_hooks::trace_store_read("revocation_snapshot");
         let read_or_empty = |path: &Path| -> Option<String> {
             match std::fs::read_to_string(path) {
                 Ok(content) => Some(content),
@@ -862,6 +864,7 @@ impl DeviceStore {
     /// The raw records, tolerating a missing or malformed store (the read-side
     /// contract every existing caller had).
     pub fn devices_records(&self) -> Vec<Value> {
+        crate::test_hooks::trace_store_read("devices_records");
         let delay = crate::test_hooks::store_read_delay_ms();
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
@@ -991,6 +994,7 @@ impl DeviceStore {
     }
 
     fn load_key_revocations(&self) -> std::result::Result<Vec<Value>, ()> {
+        crate::test_hooks::trace_store_read("load_key_revocations");
         let path = self.key_revocations_path();
         match std::fs::metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1018,6 +1022,7 @@ impl DeviceStore {
     /// unparseable store is treated as revoked, never as "nothing". The
     /// separate key list is consulted first.
     pub fn device_cert_revoked(&self, device_pub: &[u8; 32]) -> bool {
+        crate::test_hooks::trace_store_read("device_cert_revoked");
         if self.device_key_revoked(device_pub, now_secs()) {
             return true;
         }
@@ -1053,6 +1058,7 @@ impl DeviceStore {
     /// transfer gate costs a `stat`, not a read; a file written within
     /// [`DELISTED_CACHE_SETTLE`] of the read is always re-read.
     fn delisted_entries(&self) -> Option<DelistedRead> {
+        crate::test_hooks::trace_store_read("delisted_entries");
         let p = self.root.join(DELISTED_SIBLINGS_FILE);
         let meta = match std::fs::metadata(&p) {
             Ok(m) => m,
@@ -1320,6 +1326,7 @@ impl DeviceStore {
     /// Does the stored roster (signed by `owner`, verified at receipt) list
     /// `device_pub`? A missing, unreadable or foreign-owner roster lists no one.
     pub fn owner_roster_lists(&self, device_pub: &[u8; 32], owner: &[u8; 32]) -> bool {
+        crate::test_hooks::trace_store_read("owner_roster_lists");
         let Ok(raw) = std::fs::read_to_string(self.root.join("roster.json")) else {
             return false;
         };
@@ -1448,6 +1455,7 @@ impl DeviceStore {
 
     /// Do we hold a roster signed by `owner` at all?
     fn owner_roster_held(&self, owner: &[u8; 32]) -> bool {
+        crate::test_hooks::trace_store_read("owner_roster_held");
         std::fs::read_to_string(self.root.join("roster.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1680,6 +1688,7 @@ impl DeviceStore {
         local_device_pub: Option<&[u8; 32]>,
         display_name: &str,
     ) -> Option<DeviceCert> {
+        crate::test_hooks::trace_store_read("local_device_cert");
         if let (Some(local_device_pub), Ok(raw)) = (
             local_device_pub,
             std::fs::read_to_string(self.local_device_cert_path()),
@@ -1708,6 +1717,7 @@ impl DeviceStore {
     /// This device's own certificate as stored, WITHOUT the expiry check: for
     /// saying "your access expired" truthfully, never for authorizing anything.
     pub fn own_cert_ignoring_expiry(&self, local_device_pub: &[u8; 32]) -> Option<DeviceCert> {
+        crate::test_hooks::trace_store_read("own_cert_ignoring_expiry");
         let raw = std::fs::read_to_string(self.local_device_cert_path()).ok()?;
         let value: Value = serde_json::from_str(&raw).ok()?;
         let cert = DeviceCert::from_json(&value["cert"])?;
@@ -1794,6 +1804,7 @@ impl DeviceStore {
     /// A config value, trimmed. A bare key (empty value) reads as absent, the
     /// same rule the CLI's `config_get` used.
     pub fn config_value(&self, key: &str) -> Option<String> {
+        crate::test_hooks::trace_store_read("config_value");
         std::fs::read_to_string(self.config_path())
             .ok()?
             .lines()
@@ -1878,6 +1889,7 @@ impl DeviceStore {
 
     /// The fleet rendezvous secret at this instance's `fleet.rv`, if any.
     pub fn fleet_rv(&self) -> Option<String> {
+        crate::test_hooks::trace_store_read("fleet_rv");
         let raw = std::fs::read_to_string(self.root.join("fleet.rv")).ok()?;
         let s = raw.trim().to_string();
         (hex::decode(&s).map(|b| b.len()).ok() == Some(32)).then_some(s)
@@ -1927,6 +1939,7 @@ impl DeviceStore {
 
     /// The local certificate record's `{name, cert}` object, if it parses.
     pub fn local_device_cert_record(&self) -> Option<Value> {
+        crate::test_hooks::trace_store_read("local_device_cert_record");
         std::fs::read_to_string(self.local_device_cert_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1959,6 +1972,7 @@ impl DeviceStore {
     }
 
     pub fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert> {
+        crate::test_hooks::trace_store_read("load_provisional_identity");
         let raw = std::fs::read_to_string(self.provisional_path(name)).ok()?;
         let v: Value = serde_json::from_str(&raw).ok()?;
         DeviceCert::from_json(&v["deviceCert"])
@@ -1971,6 +1985,7 @@ impl DeviceStore {
     // ---------------------------------------------------------- capabilities --
 
     fn load_cap_store(&self) -> Vec<Value> {
+        crate::test_hooks::trace_store_read("load_cap_store");
         std::fs::read_to_string(self.cap_store_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

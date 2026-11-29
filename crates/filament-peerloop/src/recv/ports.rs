@@ -385,6 +385,33 @@ pub trait RecvServers: Send + Sync {
     async fn reload_expose(&mut self) -> usize;
 }
 
+/// The store reads behind forget and revoke: the store as raw text (the
+/// daemon sweeps when it differs from the last one it acted on; `None` when
+/// it cannot be read cleanly), the held pairs pruned to what the store still
+/// holds, and the key revocation list. Every one reads a file, so the daemon
+/// loop holds this handle and asks it from StoreLane jobs, never inline.
+pub trait RevocationReads: Send + Sync {
+    fn revocation_snapshot(&self) -> Option<(String, String)>;
+    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String>;
+    fn key_listed(&self, device_pub: &[u8; 32]) -> bool;
+}
+
+/// Reads for a daemon with no store: nothing is revoked, nothing is pruned,
+/// and the snapshot is unreadable (so no sweep ever runs on it).
+pub struct NoRevocationReads;
+
+impl RevocationReads for NoRevocationReads {
+    fn revocation_snapshot(&self) -> Option<(String, String)> {
+        None
+    }
+    fn prune_to_store(&self, _: &mut Vec<(String, String)>) -> HashSet<String> {
+        HashSet::new()
+    }
+    fn key_listed(&self, _: &[u8; 32]) -> bool {
+        false
+    }
+}
+
 /// The long-lived daemon's control plane. State (mounts, warm PTYs, probes,
 /// bootstraps) lives in the implementation.
 #[async_trait]
@@ -414,9 +441,18 @@ pub trait RecvDaemon: Send + Sync {
     fn peer_present(&self, alive: bool, direct: bool, heard_ms: Option<u64>, idle_ms: u64) -> bool;
     async fn complete_warm_bootstrap(&mut self, conn: &Conn, pid: &str, reply: &Value);
     fn reap_warm_bootstraps(&mut self);
-    fn revocation_snapshot(&self) -> Option<(String, String)>;
-    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String>;
-    fn key_listed(&self, device_pub: &[u8; 32]) -> bool;
+    /// The store reads a revocation decision rests on, as a handle a
+    /// StoreLane job can hold (the daemon loop reads them off the loop).
+    fn revocation_reads(&self) -> Arc<dyn RevocationReads>;
+    fn revocation_snapshot(&self) -> Option<(String, String)> {
+        self.revocation_reads().revocation_snapshot()
+    }
+    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String> {
+        self.revocation_reads().prune_to_store(held)
+    }
+    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
+        self.revocation_reads().key_listed(device_pub)
+    }
     fn enroll_channel(&self, public_key: &[u8; 32]) -> String;
     fn is_armed(&self) -> bool;
     fn verify_and_store_roster(
@@ -856,14 +892,8 @@ pub mod test_support {
         }
         async fn complete_warm_bootstrap(&mut self, _: &Conn, _: &str, _: &Value) {}
         fn reap_warm_bootstraps(&mut self) {}
-        fn revocation_snapshot(&self) -> Option<(String, String)> {
-            None
-        }
-        fn prune_to_store(&self, _: &mut Vec<(String, String)>) -> HashSet<String> {
-            HashSet::new()
-        }
-        fn key_listed(&self, _: &[u8; 32]) -> bool {
-            false
+        fn revocation_reads(&self) -> Arc<dyn super::RevocationReads> {
+            Arc::new(super::NoRevocationReads)
         }
         fn enroll_channel(&self, _: &[u8; 32]) -> String {
             String::new()

@@ -93,6 +93,22 @@ pub(crate) fn prune_to_store(held: &mut Vec<(String, String)>) -> HashSet<String
     prune_held(held, &crate::devices_load())
 }
 
+/// The daemon's revocation reads against the store on disk (see
+/// `filament_peerloop::recv::ports::RevocationReads`).
+pub(crate) struct LiveRevocationReads;
+
+impl filament_peerloop::recv::ports::RevocationReads for LiveRevocationReads {
+    fn revocation_snapshot(&self) -> Option<(String, String)> {
+        store_snapshot()
+    }
+    fn prune_to_store(&self, held: &mut Vec<(String, String)>) -> HashSet<String> {
+        prune_to_store(held)
+    }
+    fn key_listed(&self, device_pub: &[u8; 32]) -> bool {
+        key_listed(device_pub)
+    }
+}
+
 /// What the sweep needs to know about one link. Built from `conn::Link`.
 pub(crate) struct LinkFacts<'a> {
     /// The secret this link was dialed or proved with (pair or brokered).
