@@ -291,7 +291,8 @@
    "corpus": [
     "loop-lan-dial-slow-store.json"
    ],
-   "merge_commit": "63534bcafc21c1e9e92ae089b922b2116cf0276c"
+   "merge_commit": "63534bcafc21c1e9e92ae089b922b2116cf0276c",
+   "catch_check": "catch check (revert the periodic round to inline reads, replay): O11 lan-dial 19/24 on the revert, all tagged REGRESSION, 0/24 on main ded3143cb (#844)"
   },
   {
    "signature": "O11-loop-budget:handler/Lan",
