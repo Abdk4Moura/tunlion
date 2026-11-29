@@ -1254,6 +1254,12 @@ async fn recv_run(
     let store_lane = StoreLane::start(tx.clone());
     // Receive completions run off the loop too, on their own lane.
     let recv_lane = StoreLane::start(tx.clone());
+    // Store READS the loop decides on (the devices scan, the held events'
+    // reads), on a lane of their own: one at a time and applied in order, so
+    // no applied read is older than one applied before it, and never queued
+    // behind a durable write (a read queued while a write runs sees the store
+    // as an inline read then would: without it).
+    let read_lane = StoreLane::start(tx.clone());
     // Device keys whose fleet index write is queued or running, so a repeat
     // hello from the same device does not queue a second one.
     #[cfg(feature = "fleet")]
@@ -2016,7 +2022,7 @@ async fn recv_run(
             Some(ev) => {
                 let ev = held.intercept(ev, from_ready);
                 if ev.is_none() && held.start_read() {
-                    queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+                    queue_held_read(&read_lane, &host, &revocation_reads, &devices);
                 }
                 ev
             }
@@ -2034,7 +2040,7 @@ async fn recv_run(
         // Store writes a peer asked for, finished off the loop (StoreLane):
         // apply what they mean for the loop's state.
         loop_budget.enter("store-lane");
-        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()) {
+        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()).chain(read_lane.take_done()) {
             match done {
                 #[cfg(feature = "fleet")]
                 StoreDone::FleetIndexed { pid, generation, device_pub, shown, result } => {
@@ -2368,7 +2374,7 @@ async fn recv_run(
                     }
                     held.read_done(Arc::new(view));
                     if held.start_read() {
-                        queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices);
                     }
                 }
                 StoreDone::DevicesScanned { facts } => {
@@ -2685,7 +2691,7 @@ async fn recv_run(
         // awaiting anything (the loop must stay live; see serve_exec).
         // A held read that never came back is queued again (held_reads.rs).
         if held.start_read() {
-            queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+            queue_held_read(&read_lane, &host, &revocation_reads, &devices);
         }
         loop_budget.enter("parked-opens");
         if !parked_opens.is_empty() {
@@ -3675,7 +3681,7 @@ async fn recv_run(
             };
             scan_in_flight = Some((Instant::now(), forced, waiters));
             let (host, identity, reads) = (host.clone(), ports.identity.clone(), revocation_reads.clone());
-            store_lane.write(move || StoreDone::DevicesScanned {
+            read_lane.write(move || StoreDone::DevicesScanned {
                 facts: devices_scan::read(q, host.as_ref(), identity.as_ref(), reads.as_ref()),
             });
         }
@@ -4365,7 +4371,7 @@ async fn recv_run(
                     // other work below needs no store read and runs now.
                     held.push(Ev::Synced(json!({ held_reads::DIGEST_ADOPT: channel_peers.clone() })));
                     if held.start_read() {
-                        queue_held_read(&store_lane, &host, &revocation_reads, &devices);
+                        queue_held_read(&read_lane, &host, &revocation_reads, &devices);
                     }
                     // The channel surface speaks only about channel-owned
                     // links. A room-sourced link is legitimately absent from
