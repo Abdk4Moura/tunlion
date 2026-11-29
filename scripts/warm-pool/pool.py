@@ -22,6 +22,17 @@ releasing -> released. A lease is admitted to the pool only after its warm-up
 build, so a replacement never serves a cold job: the handover is a rebuild on
 the new box that runs while the old box still serves.
 
+Prewarm: when main moves, every idle ready runner whose target dirs were not
+yet built at main's tip checks it out and builds every fast-lane test set
+(runner.sh prewarm: the job's planner, commands and profile, nothing run, no
+status posted), in parallel across runners, one per runner. A real job
+preempts it at once (runner.sh SIGTERMs the prewarm's process group; cargo
+keeps the units it finished). Main's tip comes from the branch poll above; only
+when that poll has not succeeded for 60 s does the prewarm read main itself,
+at most once per 60 s. Prewarms never request leases and never touch the
+provisioning failure count or the breaker; a runner that dies during one is
+found by the health probe like any idle runner.
+
 Safety:
 - HARD CAP: never more than --max-leases leases alive at once (every state but
   released counts, including ones being requested or released), and never
@@ -124,6 +135,8 @@ class Pool:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.inflight: dict[str, list[threading.Thread]] = {}
+        self.heads_at = 0.0      # when the branch poll last succeeded
+        self.main_probe_at = 0.0  # the prewarm's own fallback read of main
         self.s = self.load()
 
     # ---- state -----------------------------------------------------------
@@ -203,6 +216,7 @@ class Pool:
             t0 = time.time()
             heads = self.poll_heads()
             if heads is not None:
+                self.heads_at = time.time()
                 with self.lock:
                     old = self.s["heads"]
                     main = heads.get("main", "")
@@ -244,11 +258,15 @@ class Pool:
     def pick(self, job, free):
         if job.get("prefer") in free:
             return job["prefer"]
+        leases = self.s["leases"]
         for name in free:
-            if self.s["leases"][name].get("last_branch") == job["branch"]:
+            if leases[name].get("last_branch") == job["branch"] and not leases[name].get("prewarm"):
                 return name
-        # Otherwise the least recently used runner.
-        return min(free, key=lambda n: self.s["leases"][n].get("last_used", 0))
+        # Otherwise a runner already built at main's tip and not prewarming,
+        # then the least recently used.
+        main = self.s["heads"].get("main")
+        return min(free, key=lambda n: (bool(leases[n].get("prewarm")), leases[n].get("warm_head") != main,
+                                        leases[n].get("last_used", 0)))
 
     def dispatch(self):
         with self.lock:
@@ -316,6 +334,8 @@ class Pool:
             lease["fails"] = 0
             lease["last_branch"] = job["branch"]
             lease["last_head"] = job["sha"]
+            if (result.get("plan") or {}).get("scope") == "all":
+                lease["warm_head"] = job["sha"]   # every set was built at this commit
             self.save()
         v = result.get("verdict")
         state = {"pass": "success", "fail": "failure"}.get(v, "error")
@@ -333,6 +353,111 @@ class Pool:
             f.write(json.dumps(rec) + "\n")
         self.event("verdict", id=job["id"], branch=job["branch"], verdict=v, seconds=rec["seen_to_verdict_s"],
                    worker=worker)
+
+    # ---- prewarm -----------------------------------------------------------
+    def main_head(self):
+        """main's tip: the branch poll's, or (only when that poll has not
+        succeeded for 60 s) one ls-remote of main, at most once per 60 s."""
+        with self.lock:
+            main = self.s["heads"].get("main")
+        now = time.time()
+        if now - self.heads_at <= 60 and main:
+            return main
+        if now - self.main_probe_at < 60:
+            return main
+        self.main_probe_at = now
+        rc, out, err = run(["git", "ls-remote", f"https://github.com/{REPO}.git", "refs/heads/main"], timeout=20)
+        sha = out.split("\t", 1)[0].strip() if rc == 0 else ""
+        return sha if SHA_RE.match(sha) else main
+
+    def wants_prewarm(self, l, main):
+        if l["state"] != "ready" or l.get("job") or l.get("prewarm") or not l.get("worker"):
+            return False
+        if l.get("warm_head") == main:
+            return False
+        tries = (l.get("prewarm_tries") or {}).get(main, 0)
+        # One prewarm per runner per main tip; a second only when the first
+        # was cut short and the runner is still on main (a main job preempted
+        # it), never in a loop.
+        return tries == 0 or (tries < 2 and l.get("last_head") == main)
+
+    def prewarm_tick(self):
+        if not self.a.prewarm:
+            return
+        with self.lock:
+            if self.s["mode"] == "drain":
+                return
+        main = self.main_head()
+        if not main:
+            return
+        with self.lock:
+            if self.s["mode"] == "drain":
+                return
+            start = []
+            for name, l in self.s["leases"].items():
+                if not self.wants_prewarm(l, main):
+                    continue
+                n = (l.get("prewarm_tries") or {}).get(main, 0) + 1
+                l["prewarm_tries"] = {main: n}
+                spec = {"id": f"prewarm-{main[:12]}-{name.rsplit('-', 1)[-1]}-{n}", "head": main,
+                        "started": time.time()}
+                l["prewarm"] = spec
+                start.append((name, l["worker"], spec))
+            if start:
+                self.save()
+        for name, worker, spec in start:
+            self.event("prewarm_started", lease=name, worker=worker, id=spec["id"], head=spec["head"])
+            threading.Thread(target=self.run_prewarm, args=(name, spec), daemon=True).start()
+
+    def run_prewarm(self, name, spec):
+        with self.lock:
+            worker = self.s["leases"][name]["worker"]
+        rc, out, err = run(["tunlion", "exec", worker, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh", "prewarm",
+                            spec["id"], spec["head"]], timeout=self.a.job_timeout_s)
+        res = parse_result(out)
+        tries = 0
+        while res is None and tries < 2 and not self.stop.is_set():
+            with self.lock:
+                if self.s["leases"][name]["state"] not in ("ready", "busy", "retiring"):
+                    break
+            # The exec link dropped; the prewarm runs detached on the runner.
+            tries += 1
+            time.sleep(5 * tries)
+            rc, more, err = run(["tunlion", "exec", worker, *WENV, "--", "bash", REMOTE_BIN + "/runner.sh",
+                                 "wait", spec["id"]], timeout=self.a.job_timeout_s)
+            out += more
+            res = parse_result(more)
+        (self.dir / "logs" / f"{spec['id']}.log").write_text(out + ("\n--- stderr ---\n" + err if err.strip() else ""))
+        self.finish_prewarm(name, spec, res, rc, err)
+
+    def finish_prewarm(self, name, spec, res, rc=0, err=""):
+        took = round(time.time() - spec["started"], 1)
+        v = (res or {}).get("verdict")
+        with self.lock:
+            l = self.s["leases"][name]
+            if (l.get("prewarm") or {}).get("id") == spec["id"]:
+                l.pop("prewarm", None)
+            if v in ("pass", "fail"):
+                # Built (a set that fails to build at main fails the same way
+                # in a job: it is as warm as main allows).
+                l["warm_head"] = spec["head"]
+            self.save()
+        worker = l.get("worker")
+        timings = (res or {}).get("timings") or {}
+        if v in ("pass", "fail"):
+            self.event("prewarm_done", lease=name, worker=worker, id=spec["id"], head=spec["head"], verdict=v,
+                       seconds=took, summary=res.get("summary"),
+                       build_s={k: t for k, t in timings.items() if k.startswith("build") and not k.endswith("_end")})
+        elif v == "preempted":
+            self.event("prewarm_preempted", lease=name, worker=worker, id=spec["id"], seconds=took,
+                       summary=res.get("summary"))
+        elif v == "busy":
+            self.event("prewarm_busy", lease=name, worker=worker, id=spec["id"])
+        else:
+            # Not a lease failure: no breaker, no fail count. A dead runner is
+            # the health probe's to find.
+            self.event("prewarm_failed", lease=name, worker=worker, id=spec["id"], seconds=took, rc=rc,
+                       summary=(res or {}).get("summary") or err.strip()[-200:])
 
     # ---- leases ------------------------------------------------------------
     def lease_tick(self):
@@ -524,6 +649,7 @@ class Pool:
             l["warm_result"] = {"verdict": res.get("verdict"), "timings": res.get("timings")}
             l["last_branch"] = "main"
             l["last_head"] = main
+            l["warm_head"] = main
             self.s["failures"] = 0
             self.save()
         self.event("lease_ready", lease=label, worker=w, warm_s=l["warm_s"], warm_verdict=res.get("verdict"),
@@ -647,6 +773,11 @@ class Pool:
                     v["job"] = None
                 if v["state"] == "busy":
                     v["state"] = "ready"
+            prewarms = [(k, v["prewarm"]) for k, v in self.s["leases"].items()
+                        if v.get("prewarm") and v["state"] in ("ready", "retiring") and v.get("worker")]
+            for k, v in self.s["leases"].items():
+                if v.get("prewarm") and (k, v["prewarm"]) not in prewarms:
+                    v.pop("prewarm")
             interrupted = [k for k, v in self.s["leases"].items() if v["state"] in ("requested", "booting", "warming")]
             releasing = [k for k, v in self.s["leases"].items() if v["state"] == "releasing"]
             self.save()
@@ -668,6 +799,10 @@ class Pool:
                 self.release(k, "interrupted")
         for k in releasing:
             threading.Thread(target=self._release, args=(k,), daemon=True).start()
+        for k, spec in prewarms:
+            # Still running detached on the runner: the same id reattaches.
+            self.event("prewarm_reattach", lease=k, id=spec["id"])
+            threading.Thread(target=self.run_prewarm, args=(k, spec), daemon=True).start()
         # Serving runners get this version's runner tooling, so an update to
         # the manager reaches them without a new lease.
         for k, v in list(self.s["leases"].items()):
@@ -684,6 +819,7 @@ class Pool:
                 self.control_tick()
                 self.lease_tick()
                 self.dispatch()
+                self.prewarm_tick()
                 if time.time() - last_health > 60:
                     last_health = time.time()
                     threading.Thread(target=self.health_tick, daemon=True).start()
@@ -721,7 +857,9 @@ def cmd_status(a):
             continue
         left = round((v.get("expires", now) - now) / 60)
         print(f"  {k:22} {v['state']:9} {v.get('worker', '-'):18} {left:4}min left  job={v.get('job') or '-'}"
-              f"  last={v.get('last_branch', '-')}  warm_s={v.get('warm_s', '-')}")
+              f"  last={v.get('last_branch', '-')}  warm_s={v.get('warm_s', '-')}"
+              f"  warm_head={(v.get('warm_head') or '-')[:10]}"
+              + (f"  prewarm={v['prewarm']['id']}" if v.get("prewarm") else ""))
     print(f"queue: {len(s['queue'])}")
     for j in s["queue"]:
         print(f"  {j['id']} {j['branch']} waiting {round(now - j['enqueued_at'])}s")
@@ -757,6 +895,8 @@ def main():
     ap.add_argument("--breaker", type=int, default=4, help="consecutive provisioning failures that stop leasing")
     ap.add_argument("--poll-s", type=float, default=1.5)
     ap.add_argument("--job-timeout-s", type=int, default=1800)
+    ap.add_argument("--prewarm", type=int, choices=(0, 1), default=int(os.environ.get("WARM_POOL_PREWARM", "1")),
+                    help="1: build main's new tip on idle runners when main moves")
     ap.add_argument("--lease-ref", default=os.environ.get("WARM_POOL_LEASE_REF", "ci/tunlion-worker-cache-20261020"))
     ap.add_argument("--host-name", default="dovm")
     ap.add_argument("--exclude", default=r"^(dependabot/|ci/devloop-results|gh-pages$)")

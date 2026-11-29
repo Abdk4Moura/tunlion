@@ -13,6 +13,9 @@ as its build is done and run while the next set builds, because running from
 the binaries-metadata never takes cargo's lock. Every set runs to the end
 (--no-fail-fast) and one failure never hides another.
 
+With --build-only (a prewarm, runner.sh prewarm) the sets are built exactly as
+a job builds them and nothing is run: the verdict is the builds' verdict.
+
 Writes OUT/exec.json: {"verdict": pass|fail, "failed": [...], "timings": {...},
 "counts": {...}} and per-set build-NAME.log / test-NAME.log.
 """
@@ -36,6 +39,7 @@ def main() -> int:
     ap.add_argument("--src", required=True)
     ap.add_argument("--target-base", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--build-only", action="store_true", help="build the test sets, run nothing")
     ap.add_argument("--test-threads", default=os.environ.get("WARM_POOL_TEST_THREADS", "num-cpus"))
     a = ap.parse_args()
     plan = json.load(open(a.plan))
@@ -76,6 +80,8 @@ def main() -> int:
             if r.returncode != 0:
                 with lock:
                     failed.append(f"{name}(build)")
+                continue
+            if a.build_only:
                 continue
             log = open(out / f"test-{name}.log", "w")
             p = subprocess.Popen(["cargo", "nextest", "run", "--binaries-metadata", str(bins),

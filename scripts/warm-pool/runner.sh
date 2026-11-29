@@ -9,7 +9,9 @@
 #   runner.sh job ID HEAD BASE [--all]
 #                                   run the fast lane for commit HEAD; BASE is
 #                                   the commit the change is measured from
-#   runner.sh wait ID               reattach to a job after a dropped link
+#   runner.sh prewarm ID HEAD       build (not run) every fast-lane test set at
+#                                   commit HEAD, so the next job starts warm
+#   runner.sh wait ID               reattach to a job or prewarm after a dropped link
 #   runner.sh state                 print this runner's warm state (JSON)
 #
 # Warmth is the whole design: ONE git checkout (`src`) moved commit to commit
@@ -18,6 +20,14 @@
 # one crate and its dependents, not the workspace. Never extract an archive
 # over `src` or reset mtimes: cargo would rebuild everything, or worse, keep a
 # stale build when an old mtime looks older than the last compile.
+#
+# Prewarm: when main moves, the pool has each idle runner check out the new
+# main and build the test sets a job would build (same planner, same commands,
+# same profile), with no tests run and no status posted. A real job PREEMPTS a
+# prewarm: it sends SIGTERM to the prewarm's process group and takes the job
+# lock as soon as those processes are gone (SIGKILL after PREWARM_KILL_S).
+# Cargo keeps every unit it finished, so a preempted prewarm still leaves the
+# target dir warmer than it found it; the job waits for no build step.
 #
 # Every job prints one final line `FASTLANE_RESULT {json}`; the pool reads the
 # verdict from it. The job itself runs detached (setsid) with its own log, so a
@@ -32,6 +42,8 @@ POOL="$ROOT/warm-pool"
 SRC="$POOL/src"
 BIN="$POOL/bin"
 JOBS="$POOL/jobs"
+PREWARM_PID="$POOL/prewarm.pid"   # "PID PGID ID" of the running prewarm
+PREWARM_KILL_S=${WARM_POOL_PREWARM_KILL_S:-10}
 REPO_URL=${WARM_POOL_REPO_URL:-https://github.com/Abdk4Moura/tunlion.git}
 NEXTEST_VERSION=${WARM_POOL_NEXTEST:-0.9}
 
@@ -171,6 +183,106 @@ PY
   write_result
 }
 
+# Stop a running prewarm (only ours: the pid file can outlive it). Prints the
+# prewarm's id when it signalled one.
+stop_prewarm() {
+  local sig=${1:-TERM} pid="" pg="" id=""
+  [ -f "$PREWARM_PID" ] || return 0
+  read -r pid pg id < "$PREWARM_PID" 2>/dev/null || true
+  case "$pid$pg" in ''|*[!0-9]*) return 0 ;; esac
+  if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- ' __prewarm '; then
+    kill "-$sig" -- "-$pg" 2>/dev/null && echo "$id"
+  fi
+  return 0
+}
+
+# A job's entry point (runs detached): take the job lock, preempting a
+# prewarm that holds it, then run the job.
+locked_job() {
+  exec 9>"$POOL/job.lock"
+  local t0 pre="" got sig=TERM
+  t0=$(now)
+  until flock -n 9; do
+    got=$(stop_prewarm "$sig")
+    [ -n "$got" ] && pre=$got
+    if [ "$sig" = TERM ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)" \
+        "$(since "$t0")" "$PREWARM_KILL_S"; then
+      sig=KILL
+    fi
+    sleep 0.1
+  done
+  if [ -n "$pre" ]; then
+    echo "== preempted prewarm $pre in $(since "$t0")s"
+    # A checkout or fetch killed mid-way can leave git's lock files behind.
+    rm -f "$SRC"/.git/*.lock
+  fi
+  job_body "$@"
+}
+
+# The body of a prewarm; runs detached, writes $dir/result.json last.
+prewarm_body() {
+  local id=$1 head=$2 dir="$JOBS/$1" t_start t0 phase=start verdict summary="" timings="{}"
+  t_start=$(now)
+  pw_result() {
+    python3 - "$dir/result.json" "$id" "$head" "$1" "$2" "$timings" "$(since "$t_start")" "$(hostname)" <<'PY'
+import json, os, sys
+path, id_, head, verdict, summary, timings, total, host = sys.argv[1:9]
+r = {"id": id_, "head": head, "kind": "prewarm", "verdict": verdict, "summary": summary[:300],
+     "timings": json.loads(timings or "{}"), "total_s": float(total), "host": host}
+tmp = path + ".tmp"
+json.dump(r, open(tmp, "w"))
+os.replace(tmp, path)
+PY
+  }
+  add_t() { timings=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d[sys.argv[2]]=float(sys.argv[3]); print(json.dumps(d))" "$timings" "$1" "$2"); }
+  # A job preempting us: record it, then go (the job waits for this exit).
+  trap 'pw_result preempted "preempted by a job during $phase"; rm -f "$PREWARM_PID"; exit 0' TERM
+
+  phase=fetch; t0=$(now)
+  if ! git -C "$SRC" cat-file -e "$head^{commit}" 2>/dev/null; then
+    fetch "$head" || { pw_result error "could not fetch $head"; return 0; }
+  fi
+  add_t fetch "$(since "$t0")"
+  phase=checkout; t0=$(now)
+  git -C "$SRC" checkout -q -f --detach "$head" || { pw_result error "checkout of $head failed"; return 0; }
+  git -C "$SRC" clean -ffdxq
+  add_t checkout "$(since "$t0")"
+  phase=plan; t0=$(now)
+  ( cd "$SRC" && cargo metadata --no-deps --format-version 1 --locked > "$dir/metadata.json" 2>"$dir/metadata.err" ) || : > "$dir/metadata.json"
+  : > "$dir/paths.txt"
+  python3 -I "$BIN/fast_lane_plan.py" --metadata "$dir/metadata.json" --paths "$dir/paths.txt" --src "$SRC" --all \
+    > "$dir/plan.json" || { pw_result error "the fast-lane planner failed"; return 0; }
+  add_t plan "$(since "$t0")"
+  phase=build; t0=$(now)
+  # The executor in the background + wait, so the TERM trap runs at once.
+  python3 -I "$BIN/fast_lane_exec.py" --build-only --plan "$dir/plan.json" --src "$SRC" \
+    --target-base "$CARGO_TARGET_DIR" --out "$dir" > /dev/null 2> "$dir/exec.err" &
+  wait $!
+  add_t build "$(since "$t0")"
+  phase=done
+  if [ ! -f "$dir/exec.json" ]; then
+    pw_result error "the fast-lane executor failed"; return 0
+  fi
+  timings=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(json.load(open(sys.argv[2]))["timings"]); print(json.dumps(d))' "$timings" "$dir/exec.json")
+  verdict=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$dir/exec.json")
+  summary=$(python3 -c 'import json,sys; e=json.load(open(sys.argv[1])); print("built" if not e["failed"] else "build failed: " + " ".join(e["failed"]))' "$dir/exec.json")
+  pw_result "$verdict" "$summary"
+}
+
+# A prewarm's entry point (runs detached): it never waits for the job lock.
+locked_prewarm() {
+  exec 9>"$POOL/job.lock"
+  if ! flock -n 9; then
+    printf '{"id":"%s","head":"%s","kind":"prewarm","verdict":"busy","summary":"a job holds the runner"}' "$1" "$2" \
+      > "$JOBS/$1/result.json"
+    return 0
+  fi
+  local pg; pg=$(ps -o pgid= -p $$ | tr -d ' ')
+  echo "$$ $pg $1" > "$PREWARM_PID"
+  prewarm_body "$@"
+  rm -f "$PREWARM_PID"
+}
+
 print_result() {
   local dir="$JOBS/$1"
   [ -f "$dir/result.json" ] || return 1
@@ -195,9 +307,21 @@ cmd_job() {
   if [ -d "$dir" ]; then follow "$id"; return 0; fi   # already started: reattach
   mkdir -p "$dir"
   # One job at a time on this runner. The pool already guarantees it; the lock
-  # makes a second caller wait instead of sharing the target dir.
-  setsid nohup bash -c 'exec 9>"$1/job.lock"; flock 9; shift; "$@"' _ "$POOL" bash "$0" __body "$id" "$head" "$base" "$all" \
-    > "$dir/log" 2>&1 < /dev/null &
+  # makes a second caller wait instead of sharing the target dir, and a
+  # prewarm holding it is preempted (locked_job).
+  setsid nohup bash "$0" __job "$id" "$head" "$base" "$all" > "$dir/log" 2>&1 < /dev/null &
+  echo $! > "$dir/pid"
+  follow "$id"
+}
+
+cmd_prewarm() {
+  local id=${1:?id} head=${2:?head sha}
+  case "$id$head" in *[!A-Za-z0-9._-]*) echo "bad prewarm arguments" >&2; return 2;; esac
+  [ -d "$SRC/.git" ] || { echo "FASTLANE_RESULT {\"id\":\"$id\",\"verdict\":\"error\",\"summary\":\"runner not set up\"}"; return 0; }
+  local dir="$JOBS/$id"
+  if [ -d "$dir" ]; then follow "$id"; return 0; fi   # already started: reattach
+  mkdir -p "$dir"
+  setsid nohup bash "$0" __prewarm "$id" "$head" > "$dir/log" 2>&1 < /dev/null &
   echo $! > "$dir/pid"
   follow "$id"
 }
@@ -213,8 +337,10 @@ cmd_state() {
 case "${1:-}" in
   setup) shift; cmd_setup "$@" ;;
   job) shift; cmd_job "$@" ;;
+  prewarm) shift; cmd_prewarm "$@" ;;
   wait) shift; follow "${1:?id}" ;;
   state) shift; cmd_state ;;
-  __body) shift; job_body "$@" ;;
-  *) echo "usage: runner.sh setup | job ID HEAD BASE [--all] | wait ID | state" >&2; exit 2 ;;
+  __job) shift; locked_job "$@" ;;
+  __prewarm) shift; locked_prewarm "$@" ;;
+  *) echo "usage: runner.sh setup | job ID HEAD BASE [--all] | prewarm ID HEAD | wait ID | state" >&2; exit 2 ;;
 esac
