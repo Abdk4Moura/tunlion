@@ -179,9 +179,15 @@ The delegates grant each other shell at setup, so an exec goes to the owner
   and byte-exact with rc 0 (O7 judges a 0 with other bytes). The hang rule for
   a stream is no progress for the op's deadline, with a 600 s cap.
   `corpus/exec-bulk-output-slow-reader.json` is the #760 case.
+- `"hold_s": N`: the command sleeps N seconds before it answers, so its own
+  link to `dst` stays up the whole time, proven as `src` beside `src`'s daemon
+  link (a `tunlion shell` left open). Its deadline is the exec bound plus N.
+  `corpus/send-beside-held-client-link.json` is the 2026-11-29 dovm -> pop-os
+  case: the owner's warm send rode the client's link, not the daemon's.
 
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "charlie", "oneshot": true}
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "alpha", "out_mib": 40, "stall_s": 15.0}
+    {"at": 1.0, "op": "exec", "src": "bravo", "dst": "alpha", "oneshot": true, "hold_s": 100.0}
 
 ## Host load
 

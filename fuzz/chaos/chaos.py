@@ -252,6 +252,11 @@ def random_op(rng: random.Random) -> dict:
             # Bulk output to a slow reader: the stream must arrive whole.
             op["out_mib"] = rng.choice([8, 40])
             op["stall_s"] = rng.choice([0.0, 15.0])
+        elif rng.random() < 0.15:
+            # A command that stays connected: its own link to dst proves the
+            # same identity as src's daemon and sits beside the daemon's
+            # link for the whole hold (a `shell` left open).
+            op["hold_s"] = rng.choice([30.0, 90.0])
         return op
     if kind == "send":
         op = {"op": "send", "at": at, "src": OWNER, "dst": rng.choice(DELEGATES),
@@ -1552,9 +1557,10 @@ def run_op(w: World, st: dict, phase: str) -> dict:
     if kind == "visit":
         return run_visit(w, st, phase)
     src, dst = st["src"], st["dst"]
+    # A held exec (`hold_s`) runs that long by design; its bound starts after.
+    deadline = st.get("deadline", OP_DEADLINE[kind] + float(st.get("hold_s") or 0))
     res = {"op": kind, "src": src, "dst": dst, "phase": phase, "at": st.get("at"),
-           "deadline": st.get("deadline", OP_DEADLINE[kind])}
-    deadline = st.get("deadline", OP_DEADLINE[kind])
+           "deadline": deadline}
     if kind == "exec":
         extra, tmp = None, None
         if st.get("oneshot"):
@@ -1571,6 +1577,10 @@ def run_op(w: World, st: dict, phase: str) -> dict:
                 return res
             token = f"CHZ{random.randrange(1 << 40):x}"
             cmd = st.get("cmd") or ["/bin/echo", token]
+            if st.get("hold_s"):
+                # Stay connected for hold_s, then prove the command ran.
+                cmd = ["/bin/sh", "-c", f"sleep {float(st['hold_s'])}; echo {token}"]
+                res["hold_s"] = float(st["hold_s"])
             rc, out, err, el = w.cli(src, ["exec", dst, "--", *cmd], deadline, extra)
         finally:
             if tmp is not None:
@@ -1633,6 +1643,8 @@ def op_label(r: dict) -> str:
         tags.append("cold")
     if r.get("out_mib"):
         tags.append(f"{r['out_mib']} MiB")
+    if r.get("hold_s"):
+        tags.append(f"held {r['hold_s']:g}s")
     return r["op"] + (f" ({', '.join(tags)})" if tags else "")
 
 
@@ -3038,10 +3050,14 @@ def selftest_exec_variants() -> None:
     assert any(o.get("oneshot") for o in ex), "one-shot never drawn"
     assert any(o["dst"] in DELEGATES for o in ex) and any(o["dst"] == OWNER for o in ex), "exec targets"
     assert all(o["src"] in DELEGATES and o["dst"] != o["src"] for o in ex), ex[:3]
+    held = [o for o in ex if o.get("hold_s")]
+    assert held and any(o.get("oneshot") for o in held), "held exec never drawn"
+    assert not any(o.get("hold_s") and o.get("out_mib") for o in ex), "a held exec is not a bulk one"
     r = {"op": "exec", "src": "bravo", "dst": "charlie", "phase": "x", "rc": 6, "ok": False, "lie": False,
          "oneshot": True, "t_start": 50.0, "t_end": 60.0, "stderr_tail": "connect timeout: couldn't reach 'charlie'"}
     unf = judge_unfaulted(r, [])
     assert unf and unf[0]["oracle"] == "O14-failed-unfaulted" and unf[0]["what"].startswith("exec (one-shot) bravo"), unf
+    assert op_label(dict(r, hold_s=90.0)) == "exec (one-shot, held 90s)"
 
 
 def selftest_exec_bulk() -> None:
