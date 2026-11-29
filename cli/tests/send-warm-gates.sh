@@ -124,9 +124,10 @@ if [ "$rc" = 0 ] && landed s1.bin "$WORK/s1.bin" \
    && grep -q "$WARM" "$WORK/s1.err" && ! grep -q "$SERVER_LOOK" "$WORK/s1.err" \
    && "$PYV" - "$WORK/s1.json" "$(sha "$WORK/s1.bin")" <<'PY'
 import json, sys
-docs = [l for l in open(sys.argv[1]) if l.strip()]
-assert len(docs) == 1, f"{len(docs)} documents"
-d = json.loads(docs[0])
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# Progress event lines come first; the result object is the last line.
+assert lines and all(l.get("event") == "progress" for l in lines[:-1]), lines[:-1]
+d = lines[-1]
 assert d["ok"] is True and d["verb"] == "send", d
 assert sys.argv[2] in json.dumps(d), ("the verified sha256 is not in the result", d)
 PY
@@ -225,7 +226,7 @@ if [ "$rc" = 0 ] && landed s4.bin "$WORK/s4.bin" \
    && grep -q "warm link ended" "$WORK/s4.err" \
    && "$PYV" - "$WORK/s4.json" "$(sha "$WORK/s4.bin")" <<'PY'
 import json, sys
-d = json.loads([l for l in open(sys.argv[1]) if l.strip()][0])
+d = json.loads([l for l in open(sys.argv[1]) if l.strip()][-1])
 assert d["ok"] is True, d
 assert sys.argv[2] in json.dumps(d), d
 PY

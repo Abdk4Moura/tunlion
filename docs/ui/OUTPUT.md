@@ -417,12 +417,29 @@ Rules that go with them:
   is the name the receiver stored it under, from an additive field on its
   delivery-ack; null from an older receiver. A send whose files were all
   declined exits 4; some delivered and some declined exits 8.
-- **`send --json` with a code is two lines on stdout**: first an event,
+- **`send --json` prints progress event lines before the result object**,
+  one JSON object per line (NDJSON) while the bytes stream:
+  `{"bytes":524288,"event":"progress","file":"report.pdf","rate_bps":1048576,"total":2097152,"verb":"send"}`.
+  `file` is the name offered to the receiver, `total` its size, `bytes` how
+  many have left this side so far, `rate_bps` the current rate in bytes per
+  second (smoothed, an estimate). They are throttled to at most 4 a second
+  across the whole send, and each file ends with one line where `bytes`
+  equals `total`, never throttled away (an empty file gets just that line).
+  `bytes` is what was sent, not what the receiver verified: only the result
+  object's `delivered` says a file landed. A file resumed after a dropped
+  link counts from its resume offset, and a send that is refused or fails
+  before any bytes move prints no progress lines. No event line has an `ok`
+  key, and the result object is always the LAST line, with the same shape as
+  before these events existed, so a script that reads the last line (or the
+  one line with `ok`) is unchanged. An interrupt still ends with the
+  interrupted result object.
+- **`send --json` with a code starts with a code event**,
   `{"event":"code","verb":"send","code":"<words-NNNN>","expires_in_secs":600,"receive":"tunlion receive <code>"}`,
-  printed the moment the code exists, then the result object when the send
-  ends. A script reads the first line to hand the code on and the last line
-  for the outcome; only the last has `ok`. A send to a device (`--to`) prints
-  the result object alone. A code send waits as long as it advertises: the
+  printed the moment the code exists, then the progress events once the
+  receiver claims it, then the result object when the send ends. A script
+  reads the first line to hand the code on and the last line for the
+  outcome; only the last has `ok`. A send to a device (`--to`) has no code
+  event. A code send waits as long as it advertises: the
   code's lifetime (10 min), or `--timeout` when given, and "expires in" says
   that bound. It gave up after 60 s while saying 10 min.
 - **An interrupted `send --json`** prints the same result object as every

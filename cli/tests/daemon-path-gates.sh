@@ -179,9 +179,12 @@ if ! saw_ghost "$WORK/p1.err"; then
   grep -E "ADOPT|found" "$WORK/p1.err" | head
 elif [ "$rc" = 4 ] && [ "$took" -le 10 ] && "$PYV" - "$WORK/p1.json" <<'PY'
 import json, sys
-docs = [l for l in open(sys.argv[1]) if l.strip()]
-assert len(docs) == 1, f"{len(docs)} documents"
-d = json.loads(docs[0])
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# Progress event lines may come first; the result object is the one with ok.
+assert all(l.get("event") == "progress" for l in lines[:-1]), lines[:-1]
+docs = [l for l in lines if "event" not in l]
+assert len(docs) == 1, f"{len(docs)} result objects"
+d = docs[0]
 assert d["ok"] is False and d["error"]["code"] == "denied" and d["error"]["exit"] == 4, d
 assert d["error"].get("reason") == "no_space", d["error"]
 assert d["files"][0]["refusal"]["reason"] == "no_space", d["files"][0]
@@ -366,9 +369,12 @@ rc=$?; took=$(since "$t0")
 echo "## rc=$rc in ${took}s"; cat "$WORK/f2.json"
 if [ "$rc" = 4 ] && [ "$took" -le 15 ] && "$PYV" - "$WORK/f2.json" <<'PY'
 import json, sys
-docs = [l for l in open(sys.argv[1]) if l.strip()]
-assert len(docs) == 1, f"{len(docs)} documents"
-d = json.loads(docs[0])
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+# Progress event lines may come first; the result object is the one with ok.
+assert all(l.get("event") == "progress" for l in lines[:-1]), lines[:-1]
+docs = [l for l in lines if "event" not in l]
+assert len(docs) == 1, f"{len(docs)} result objects"
+d = docs[0]
 assert d["ok"] is False and d["error"]["code"] == "denied" and d["error"]["exit"] == 4, d
 assert "not recognized" in d["error"]["message"], d["error"]
 PY

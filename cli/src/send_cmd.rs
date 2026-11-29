@@ -475,7 +475,10 @@ pub(crate) async fn send_cmd(
     // library streamer. The CLI's CliLog/CliScreen delegate to `ui`, so output
     // is unchanged.
     let send_log = crate::host_impl::cli_log();
-    let send_present = crate::host_impl::cli_screen();
+    // Under --json each transfer bar also prints NDJSON progress lines on
+    // stdout, ahead of the result object (send_progress).
+    let send_present =
+        crate::send_progress::send_screen(crate::host_impl::cli_screen(), exit_codes::json_mode());
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
     // Local discovery (docs/protocol/local-discovery.md): a send to a paired
     // device dials its remembered addresses at once, beside signaling, and

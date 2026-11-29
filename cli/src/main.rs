@@ -137,6 +137,8 @@ mod send_cmd;
 mod send_warm;
 /// `tunlion send`'s source checks: refuse what cannot be read before offering.
 mod send_source;
+/// `tunlion send --json`: progress event lines ahead of the result object.
+mod send_progress;
 /// `tunlion send --json`: the result object.
 mod send_report;
 /// What a one-shot `tunlion receive` stored or refused, its exit, and `--json`.

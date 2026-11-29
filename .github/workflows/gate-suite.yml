@@ -360,7 +360,8 @@ jobs:
             [cli/tests/signaling-freeze-gates.sh]=5
             [cli/tests/config-scope-gates.sh]=4
             [cli/tests/identity-relink-gates.sh]=3
-            [cli/tests/scripting-contract-gates.sh]=11
+            # 12: J6 (send --json progress events before the result line) joined.
+            [cli/tests/scripting-contract-gates.sh]=12
             [cli/tests/net-blockers-gates.sh]=14
             [cli/tests/daemon-path-gates.sh]=8
             # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from

@@ -649,6 +649,27 @@ mod tests {
         assert!(v.get("error").is_none());
     }
 
+    /// The whole result line, byte for byte. `send --json` now prints progress
+    /// event lines before it (send_progress), and a script that reads the last
+    /// line must still get exactly this. Changing it is a contract change.
+    #[test]
+    fn golden_result_line_is_unchanged_by_progress_events() {
+        let sha = "ab".repeat(32);
+        let v = result_object(&[one("a.txt", 12)], Some("laptop"), &Ok(()));
+        assert_eq!(
+            v.to_string(),
+            format!(
+                concat!(
+                    r#"{{"bytes":12,"file":"a.txt","files":[{{"bytes":12,"declined":false,"delivered":true,"#,
+                    r#""file":"a.txt","refusal":null,"refused":false,"sha256":"{sha}","stored_name":null}}],"#,
+                    r#""ok":true,"peer":"laptop","refusal":null,"sha256":"{sha}","stored_name":null,"verb":"send"}}"#
+                ),
+                sha = sha
+            )
+        );
+        assert!(v.get("event").is_none(), "the result object is not an event");
+    }
+
     #[test]
     fn several_files_sum_bytes_and_list_each() {
         let v = result_object(&[one("a", 1), one("b", 2)], None, &Ok(()));
