@@ -948,27 +948,20 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     let mut window = ReconnectWindow::new(std::time::Instant::now());
     let mut backoff = Duration::from_millis(300);
     let mut role: &'static str = "init";
-    // Set when a WARM session ended (a drop OR a clean shell exit - the warm bridge
-    // can't tell). The first cold attach after that is RESUME-ONLY: a warm drop
-    // reattaches the SAME live shell/TUI (seamless, no re-login); a clean warm exit
-    // finds no session and the acceptor closes it, so we exit cleanly.
-    // TODO: distinguish clean-exit from transport-drop at the warm layer.
-    //   Currently the bridge sees an opaque socket close for both cases.
+    // Set when a WARM session ended without an exit marker, i.e. possibly a
+    // drop. The first cold attach after that is RESUME-ONLY: a warm drop
+    // reattaches the SAME live shell/TUI (seamless, no re-login); a clean exit
+    // the daemon could not record (an older daemon) finds no session and the
+    // acceptor closes it, so we exit cleanly.
     //
-    //   INVESTIGATED 2026-08-30, and the `ctl::session_alive(peer)` probe this
-    //   note used to propose DOES NOT WORK. The initiating daemon's warm_ptys
-    //   entry is dropped for both outcomes -- its own comment says "Bridge ended
-    //   (shell exit / client gone / link drop): drop our entry" -- so the probe
-    //   answers "not alive" either way. It would skip the cold path for both,
-    //   which breaks the warm-drop reattach this path exists to provide, or for
-    //   neither, which changes nothing.
-    //
-    //   The fact lives on the PEER: does its acceptor still hold the session?
-    //   Asking costs a transport establishment, which is the thing being
-    //   avoided. So the real fix is a PROTOCOL addition, the acceptor sending an
-    //   explicit clean-exit marker before it closes, which the initiator records
-    //   so the next attach can tell the two apart locally. Bigger than a ctl op,
-    //   and worth knowing before someone builds a probe that cannot answer.
+    // A clean exit is told apart at the daemon, which sees what the socket
+    // cannot: the peer closed the stream while the link was still alive (the
+    // same test the cold path makes). It parks an exit marker that
+    // `warm_pty_end_reason` returns, and `try_warm_pty` answers
+    // `WarmEnd::Exited`. Before that, every `exit` over a warm link paid a cold
+    // establish to learn the shell was gone, and on a flaky network hung on it.
+    // A probe of the daemon's warm_ptys map cannot answer this (the entry is
+    // dropped for both outcomes); the bridge's own view of the link can.
     let mut warm_ended = false;
     // Bytes of this session's output already written to the terminal, across
     // every attach (warm or cold). A reattach sends it so the acceptor replays

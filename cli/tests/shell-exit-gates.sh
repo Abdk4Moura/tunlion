@@ -135,6 +135,11 @@ cat > "$WORK/joins.sh" <<SH
 grep -c '"ev":"join".*"room":"l2-' "$WORK/backend.log" 2>/dev/null || true
 SH
 l2_joins() { sh "$WORK/joins.sh"; }
+# A plan for a login shell: wait for it to answer a computed echo, then the
+# steps in $1 (a JSON list).
+login_plan() {
+  python3 -c 'import json,sys; print(json.dumps([["run", "sleep 4"], ["send", "echo READY-$((6*7))\r"], ["wait", "READY-42", 30]] + json.loads(sys.argv[1])))' "$1"
+}
 jq_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$@"; }
 
 # The warm link must exist before the gates mean anything.
@@ -151,12 +156,14 @@ say "E0-E3 exit over the warm link"
 before=$(l2_joins)
 # The driver snapshots the join count once the prompt is up, so the open and
 # the exit are counted apart.
+# A plain `tunlion shell alpha`, no command: the owner's case. READY-42 is
+# computed by the remote shell, so the typed line's echo cannot satisfy it.
 python3 "$WORK/drive.py" "$WORK/e.tty" "$WORK/e.json" \
-  "[[\"wait\",\"READY-E\",40],[\"run\",\"sh $WORK/joins.sh > $WORK/e.open\"],[\"send\",\"exit\\r\"],[\"exit\",15]]" \
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- 'PS1="READY-E\$ " exec sh -i'
+  "$(login_plan '[["run","sh '"$WORK"'/joins.sh > '"$WORK"'/e.open"],["send","exit\r"],["exit",15]]')" \
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha
 after=$(l2_joins)
 opened=$(cat "$WORK/e.open" 2>/dev/null || echo "$before")
-if [ "$(jq_get "$WORK/e.json" 'd["steps"][0]["ok"]')" != "True" ]; then
+if [ "$(jq_get "$WORK/e.json" 'any(x.get("ok") for x in d["steps"] if x.get("wait") == "READY-42")')" != "True" ]; then
   tail -c 800 "$WORK/e.tty" | tr -d '\r'
   fixture_die "E0: the remote prompt never appeared; nothing below means anything"
 fi
@@ -206,9 +213,11 @@ sys.exit(0 if t and t==list(range(1,len(t)+1)) and len(t)>=int(sys.argv[2]) else
 # would end a session the user expects back.
 say "S0-S1 the daemon's link dies, the daemon lives"
 before=$(l2_joins)
+# The ticker typed into a login shell (the `shell alpha` case again); R
+# below covers `shell alpha -- <command>`.
 python3 "$WORK/drive.py" "$WORK/s.tty" "$WORK/s.json" \
-  "[[\"wait\",\"tick-3\",40],[\"run\",\"kill -STOP $BRAVO_UP_PID; sleep 30; kill -CONT $BRAVO_UP_PID\"],[\"wait\",\"tick-45\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- "$TICKER"
+  "$(login_plan "$(python3 -c 'import json,sys; print(json.dumps([["send", sys.argv[1] + "\r"], ["wait", "tick-3", 40], ["run", "kill -STOP %s; sleep 30; kill -CONT %s" % (sys.argv[2], sys.argv[2])], ["wait", "tick-45", 60], ["send", "\u0003"], ["send", "exit\r"], ["exit", 20]]))' "$TICKER" "$BRAVO_UP_PID")")" \
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha
 after=$(l2_joins)
 if [ "$((after - before))" -ge 1 ]; then
   ok "S0: the dead link forced a reattach ($((after - before)) cold)"
@@ -257,15 +266,18 @@ else
 fi
 # Everything the client wrote between the first and last tick is the remote
 # display. Nothing of the client's own may be in it.
-if python3 - "$WORK/r.tty" <<'PY'
+if python3 - "$WORK/r.tty" "$WORK/s.tty" <<'PY'
 import sys
-data = open(sys.argv[1], 'rb').read()
-first, last = data.find(b'tick-1'), data.rfind(b'tick-')
-mid = data[first:last]
-leak = [w for w in (b'tunlion', b'ICE-CONFIG', b'TURN over', b'still reaching', b'[DEAD]', b'rotating') if w in mid]
-if leak:
-    print('leaked:', leak)
-    sys.exit(1)
+bad = 0
+for path in sys.argv[1:]:
+    data = open(path, 'rb').read()
+    first, last = data.find(b'tick-1\r'), data.rfind(b'tick-')
+    mid = data[first:last] if first >= 0 else b''
+    leak = [w for w in (b'tunlion', b'ICE-CONFIG', b'TURN over', b'still reaching', b'[DEAD]', b'rotating') if w in mid]
+    if leak:
+        print(path, 'leaked:', leak)
+        bad = 1
+sys.exit(bad)
 PY
 then
   ok "R2: nothing of the reconnect was written into the session"
@@ -273,7 +285,7 @@ else
   bad "R2: the reconnect wrote into the remote display"
 fi
 # Column 0: every `tunlion` line in the whole capture is at the start of a row.
-if python3 - "$WORK/r.tty" "$WORK/e.tty" <<'PY'
+if python3 - "$WORK/r.tty" "$WORK/s.tty" "$WORK/e.tty" <<'PY'
 import re, sys
 bad = []
 for path in sys.argv[1:]:

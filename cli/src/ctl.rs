@@ -1333,3 +1333,22 @@ mod stub {
         None
     }
 }
+
+#[cfg(test)]
+mod warm_pty_end_tests {
+    use super::{WarmPtyEnd, parse_warm_pty_end};
+    use serde_json::json;
+
+    /// The three answers a daemon gives, and the one an older daemon gives
+    /// (no `exited` field): nothing recorded, which the client resumes.
+    #[test]
+    fn warm_pty_reason_replies_parse() {
+        assert_eq!(parse_warm_pty_end(&json!({"ok": true, "exited": true})), Some(WarmPtyEnd::Exited));
+        assert_eq!(
+            parse_warm_pty_end(&json!({"ok": true, "reason": "revoked"})),
+            Some(WarmPtyEnd::Reason("revoked".into()))
+        );
+        assert_eq!(parse_warm_pty_end(&json!({"ok": true})), None);
+        assert_eq!(parse_warm_pty_end(&json!({"ok": false, "exited": true})), None);
+    }
+}
