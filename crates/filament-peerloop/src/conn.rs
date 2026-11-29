@@ -863,6 +863,20 @@ pub struct Conn {
 /// untrusted and un-Proven).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transport>)> {
+    let devices = conn.host.devices_load();
+    warm_link_for_in(conn, peer, &devices, &|name: &str| conn.host.device_record_revoked(name))
+}
+
+/// [`warm_link_for`] against a snapshot of the device store: `devices` as
+/// `devices_load` returned it and `record_revoked` answering from the same
+/// read. Touches no store file, so a daemon loop that planned the snapshot
+/// off the loop can ask it inline.
+pub fn warm_link_for_in(
+    conn: &Conn,
+    peer: &str,
+    devices: &[(String, String)],
+    record_revoked: &dyn Fn(&str) -> bool,
+) -> Option<(String, Arc<dyn Transport>)> {
     // Eligibility is "do I know WHO this link reaches", because the caller is
     // asking to route a request AT that peer. `l.trusted` is a narrower thing:
     // the legacy blanket-trust flag, which a fleet link deliberately never sets
@@ -879,7 +893,6 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
     // `Link::authenticated_device_name`); the link itself stays untrusted and
     // carries no capability. One observation per link, so the name and its pid
     // can never be paired from different iterations.
-    let devices = conn.host.devices_load();
     let observed: Vec<(&str, &Link, Option<String>)> = conn
         .links
         .iter()
@@ -887,12 +900,8 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
             (
                 pid.as_str(),
                 l,
-                l.authenticated_device_name(
-                    &devices,
-                    &conn.builds.revoked_bindings,
-                    &|name: &str| conn.host.device_record_revoked(name),
-                )
-                .map(str::to_string),
+                l.authenticated_device_name(devices, &conn.builds.revoked_bindings, record_revoked)
+                    .map(str::to_string),
             )
         })
         .collect();

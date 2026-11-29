@@ -2296,7 +2296,7 @@ async fn recv_run(
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::LanDialPlanned { beacon, offline, targets } => {
+                StoreDone::LanDialPlanned { beacon, offline, plan } => {
                     match &beacon {
                         Some(name) => {
                             lan_beacon_planning.remove(name);
@@ -2305,12 +2305,14 @@ async fn recv_run(
                     }
                     // Dial only what the loop still holds as paired (a forget
                     // processed since the plan was read is not dialed) and
-                    // has no link to now. The dials run as their own tasks.
+                    // has no link to now, judged against the plan's store
+                    // read (no store read here). The dials run as their own
+                    // tasks.
                     let mut missing = 0;
-                    for t in targets {
+                    for t in plan.targets {
                         let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
                             && !revoked_secrets.contains(&t.secret);
-                        if held && !conn.has_link_to(&t.name) {
+                        if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
                             missing += 1;
                             conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
                         }
@@ -3274,7 +3276,7 @@ async fn recv_run(
                     lan_round_planning = Some(Instant::now());
                     let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None);
                     store_lane.run(async move {
-                        StoreDone::LanDialPlanned { beacon: None, offline, targets: plan.await }
+                        StoreDone::LanDialPlanned { beacon: None, offline, plan: plan.await }
                     });
                 }
             }
@@ -5186,14 +5188,19 @@ async fn recv_run(
             Ev::Lan(e) => match e {
                 filament_transport::lan::LanEvent::Found { name, addr } => {
                     // Planned off the loop like the periodic round (the
-                    // device store and the LAN peer file are disk reads);
-                    // one plan per device in flight.
+                    // device store and the LAN peer file are disk reads, and
+                    // so is `has_link_to`, which the plan's apply asks
+                    // against its own read); one plan per device in flight.
                     let key = name.to_ascii_lowercase();
                     let planning = lan_beacon_planning
                         .get(&key)
                         .is_some_and(|t| t.elapsed() < LAN_PLAN_STALE);
+                    // A cheap first look against the loop's own device list
+                    // (no store read), so a beacon from a device already
+                    // linked queues nothing.
+                    let linked = conn.has_link_to_in(&name, &devices, &HashSet::new());
                     if filament_transport::lan::may_dial(signaling_down_since.is_some(), lan_started.elapsed())
-                        && !conn.has_link_to(&name)
+                        && !linked
                         && !planning
                     {
                         if let Some(svc) = conn.lan.as_ref() {
@@ -5207,7 +5214,7 @@ async fn recv_run(
                                 Some((name, addr)),
                             );
                             store_lane.run(async move {
-                                StoreDone::LanDialPlanned { beacon: Some(key), offline, targets: plan.await }
+                                StoreDone::LanDialPlanned { beacon: Some(key), offline, plan: plan.await }
                             });
                         }
                     }
@@ -10511,8 +10518,9 @@ const LAN_PLAN_STALE: Duration = Duration::from_secs(60);
 /// devices (`host.devices_load`, a read of devices.json), the circular-route
 /// guard (each device's recorded overlay addresses, devices.json again, and
 /// the overlay's live peers) and each device's remembered addresses (the LAN
-/// peer file). `beacon` narrows the round to the device a beacon was heard
-/// from and dials its beacon address first. The loop only dials the result
+/// peer file), with the store snapshot the loop judges existing links
+/// against. `beacon` narrows the round to the device a beacon was heard from
+/// and dials its beacon address first. The loop only dials the result
 /// (`StoreDone::LanDialPlanned`); a pass that did these reads inline held the
 /// loop for as long as a loaded disk took.
 fn lan_dial_plan(
@@ -10521,7 +10529,7 @@ fn lan_dial_plan(
     l3: Option<Arc<dyn MeshTunnel>>,
     lan_store: filament_transport::lan::LanStore,
     beacon: Option<(String, std::net::SocketAddr)>,
-) -> impl std::future::Future<Output = Vec<crate::lan_glue::DialTarget>> + Send + 'static {
+) -> impl std::future::Future<Output = crate::lan_glue::DialPlan> + Send + 'static {
     async move {
         let live: Vec<(String, std::net::IpAddr)> = match l3 {
             Some(m) => m.peers_with_transport().await.into_iter().map(|(n, ip, _)| (n, ip)).collect(),
@@ -10541,17 +10549,23 @@ fn lan_dial_plan(
                 Some((name, addr)) => (Some(name.as_str()), vec![*addr]),
                 None => (None, Vec::new()),
             };
+            let revoked_records: std::collections::HashSet<String> = devices
+                .iter()
+                .filter(|(n, _)| host.device_record_revoked(n))
+                .map(|(n, _)| n.clone())
+                .collect();
             let picked: Vec<(String, String)> = match only {
-                Some(name) => devices.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).into_iter().collect(),
-                None => devices,
+                Some(name) => devices.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned().into_iter().collect(),
+                None => devices.clone(),
             };
-            picked
+            let targets = picked
                 .into_iter()
                 .map(|(name, secret)| {
                     let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
                     crate::lan_glue::DialTarget { name, secret, addrs }
                 })
-                .collect()
+                .collect();
+            crate::lan_glue::DialPlan { devices, revoked_records, targets }
         })
         .await
         .unwrap_or_default()

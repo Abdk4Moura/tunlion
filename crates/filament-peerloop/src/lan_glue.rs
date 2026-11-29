@@ -97,19 +97,30 @@ impl Conn {
     /// its own authenticated reservation instead: a live `ROUTE_LAN` transport whose reservation name
     /// is this device. This is identity for DEDUP only and grants no capability.
     pub fn has_link_to(&self, name: &str) -> bool {
-        crate::conn::warm_link_for(self, name).is_some()
-            || self.links.values().any(|link| {
-                link.direct
-                    && link.direct_route == lan::ROUTE_LAN
-                    && link
-                        .lan_binding
-                        .as_ref()
-                        .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
-                    && link
-                        .transport
-                        .as_ref()
-                        .is_some_and(|t| t.is_alive() && !t.is_dead())
-            })
+        crate::conn::warm_link_for(self, name).is_some() || self.has_lan_link_to(name)
+    }
+
+    /// [`Conn::has_link_to`] against a device store snapshot (see
+    /// [`crate::conn::warm_link_for_in`]): no store read, for a loop applying
+    /// a plan read off the loop.
+    pub fn has_link_to_in(&self, name: &str, devices: &[(String, String)], revoked_records: &std::collections::HashSet<String>) -> bool {
+        crate::conn::warm_link_for_in(self, name, devices, &|n: &str| revoked_records.contains(n)).is_some()
+            || self.has_lan_link_to(name)
+    }
+
+    fn has_lan_link_to(&self, name: &str) -> bool {
+        self.links.values().any(|link| {
+            link.direct
+                && link.direct_route == lan::ROUTE_LAN
+                && link
+                    .lan_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.name.eq_ignore_ascii_case(name))
+                && link
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.is_alive() && !t.is_dead())
+        })
     }
 
     /// Dial `name` over local discovery: its remembered addresses plus
@@ -149,6 +160,17 @@ pub fn dial_addrs(store: &lan::LanStore, name: &str, extra: &[SocketAddr], owner
         }
     }
     not_circular(name, addrs, owner)
+}
+
+/// A local discovery round planned off the loop: the device store as read
+/// then (the paired devices, and which of them have a revoked record), so
+/// the loop can tell which devices it already has a link to without a store
+/// read ([`Conn::has_link_to_in`]), and the devices to dial.
+#[derive(Debug, Clone, Default)]
+pub struct DialPlan {
+    pub devices: Vec<(String, String)>,
+    pub revoked_records: std::collections::HashSet<String>,
+    pub targets: Vec<DialTarget>,
 }
 
 /// One paired device a local-discovery round may dial, with the addresses
