@@ -18,7 +18,11 @@
 #   E2  `exit` makes no cold attach (the old resume-only attach after every
 #       warm exit cost a full establish and printed its diagnostics)
 #   E3  `exit` writes no diagnostic text to the terminal
-#   R0  control: the drop really forced a cold reattach
+#   S0  control: freezing the client's daemon past the link idle timeout
+#       killed its warm link and forced a reattach
+#   S1  that link death, decided by a LIVE daemon, is resumed and never
+#       recorded as a clean exit (the costly misclassification)
+#   R0  control: killing the client's daemon forced a cold reattach
 #   R1  a warm link killed mid-session is resumed: the SAME remote program
 #       keeps printing, every tick once and in order
 #   R2  nothing of the reconnect reached the terminal while the shell owned it
@@ -180,11 +184,54 @@ else
   ok "E3: exit printed no connection diagnostics"
 fi
 
+TICKER='i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo tick-$i; sleep 1; done'
+ticks_of() {  # $1 = capture: the tick numbers in order
+  python3 - "$1" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read().decode('utf-8', 'replace')
+print(' '.join(re.findall(r'tick-(\d+)', data)))
+PY
+}
+contiguous() {  # $1 = tick list, $2 = at least this many
+  python3 -c "
+import sys
+t=[int(x) for x in sys.argv[1].split()]
+sys.exit(0 if t and t==list(range(1,len(t)+1)) and len(t)>=int(sys.argv[2]) else 1)" "$1" "$2"
+}
+
+# =============================================================== S0-S1 ======
+# The direction that costs most: the daemon is ALIVE and decides how the
+# bridge ended. Its link dies (the daemon is frozen past the 21 s idle
+# timeout), so the bridge closes on a dead link. Recorded as an exit, that
+# would end a session the user expects back.
+say "S0-S1 the daemon's link dies, the daemon lives"
+before=$(l2_joins)
+python3 "$WORK/drive.py" "$WORK/s.tty" "$WORK/s.json" \
+  "[[\"wait\",\"tick-3\",40],[\"run\",\"kill -STOP $BRAVO_UP_PID; sleep 30; kill -CONT $BRAVO_UP_PID\"],[\"wait\",\"tick-45\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- "$TICKER"
+after=$(l2_joins)
+if [ "$((after - before))" -ge 1 ]; then
+  ok "S0: the dead link forced a reattach ($((after - before)) cold)"
+else
+  bad "S0: no reattach happened, the dead link was not exercised"
+fi
+ticks=$(ticks_of "$WORK/s.tty")
+if contiguous "$ticks" 45; then
+  ok "S1: a link that died under a live daemon was resumed, ticks 1..$(echo "$ticks" | wc -w) once each"
+else
+  bad "S1: the session was not resumed (recorded as an exit?): $(echo "$ticks" | tr ' ' '\n' | tail -10 | tr '\n' ' ')"
+fi
+
 # =============================================================== R0-R4 ======
-say "R0-R4 the warm link dies mid-session"
+say "R0-R4 the client's daemon dies mid-session"
+# The thawed daemon re-links to alpha; R must open over that warm link again.
+for _ in $(seq 1 40); do
+  [ "$(grep -c "✓ alpha" "$WORK/up-bravo.log")" -ge 2 ] && break
+  sleep 1
+done
+sleep 5
 rm -f "$DB/shell-session.log"
 before=$(l2_joins)
-TICKER='i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo tick-$i; sleep 1; done'
 python3 "$WORK/drive.py" "$WORK/r.tty" "$WORK/r.json" \
   "[[\"wait\",\"tick-3\",40],[\"run\",\"kill -KILL $BRAVO_UP_PID\"],[\"wait\",\"tick-30\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- "$TICKER"
