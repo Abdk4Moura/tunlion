@@ -1,0 +1,21 @@
+{
+  "_comment": "Weight gate for desktop-weight.yml. RSS is app + webview + dashboard child; the daemon is reported apart and not budgeted here. Linux was measured on a 4-core lease under Xvfb with no GPU (2026-11-29): idle 4.9 MB, open 388-409 MB RSS (183-196 MB PSS), installed 31.9 MB, deb/rpm 14.4 MB, AppImage 94.5 MB. Windows and macOS budgets are the owner's targets (idle 15, open 100). Their size limits are provisional until the first CI run measures them, then tighten each to about 10% over.",
+  "linux": {
+    "idle_rss_mb": 15,
+    "open_rss_mb": 450,
+    "installed_mb": 36,
+    "installer_mb": { ".deb": 16, ".rpm": 16, ".AppImage": 100 }
+  },
+  "windows": {
+    "idle_rss_mb": 15,
+    "open_rss_mb": 100,
+    "installed_mb": 45,
+    "installer_mb": { "-setup.exe": 30 }
+  },
+  "darwin": {
+    "idle_rss_mb": 15,
+    "open_rss_mb": 100,
+    "installed_mb": 50,
+    "installer_mb": { ".dmg": 40 }
+  }
+}

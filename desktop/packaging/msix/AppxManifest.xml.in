@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- tunlion desktop as an MSIX, for the Microsoft Store route. This is a
+     PROTOTYPE (SIGNING.md):
+     - the Store re-signs an MSIX, so this package is built unsigned;
+     - @IDENTITY@ and @PUBLISHER@ come from the Partner Center app
+       reservation;
+     - nothing is ever submitted from CI. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 desktop rescap">
+  <Identity Name="@IDENTITY@" Publisher="@PUBLISHER@" Version="@VERSION@.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>tunlion</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_NAME@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="tunlion" Executable="tunlion-desktop.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="tunlion" Description="Your devices, files and shells, from the tray"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Start at login. An MSIX cannot use the Run key; a StartupTask is
+             its equivalent. The tray starts and shows no window. -->
+        <desktop:Extension Category="windows.startupTask" Executable="tunlion-tray.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="tunlionTray" Enabled="true" DisplayName="tunlion" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+    <!-- "Add tunlion to the command line" as an MSIX does it: an execution
+         alias for the bundled CLI, never a second copy. -->
+    <Application Id="tunlioncli" Executable="tunlion.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="tunlion (command line)" Description="The tunlion CLI" AppListEntry="none"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="tunlion.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="tunlion.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
