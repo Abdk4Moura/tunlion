@@ -619,8 +619,8 @@ mod tests {
     /// sbin), and `ensure_is_idempotent_and_refuses_missing_file` failed there
     /// with "could not run sshd: No such file or directory" while passing on
     /// GitHub's runners, whose PATH has /usr/sbin. The product had the same
-    /// defect for any non-root daemon whose PATH lacks sbin.
-    #[cfg(unix)]
+    /// defect for any non-root daemon whose PATH lacks sbin. Portable: where
+    /// no sbin fallback exists the bare name comes back.
     #[test]
     fn sshd_is_found_when_path_has_no_sbin() {
         let installed = SSHD_SBIN_FALLBACKS.iter().find(|c| Path::new(c).is_file());
