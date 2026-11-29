@@ -143,10 +143,17 @@ impl WarmHold {
     }
 
     /// Get all peers that should be connected
+    ///
+    /// In a fixed order (configured, then auto-warm, each by name, then
+    /// recent in LRU order), never a set's iteration order: the tick dials at
+    /// most one peer, so which one must not depend on a hasher's seed.
     pub fn peers_to_connect(&self) -> Vec<String> {
         let mut peers: Vec<String> = self.configured.iter().cloned().collect();
+        peers.sort();
+        let mut auto: Vec<&String> = self.auto.iter().collect();
+        auto.sort();
         // Add auto-warm peers (all online paired peers)
-        for p in &self.auto {
+        for p in auto {
             if !peers.contains(p) {
                 peers.push(p.clone());
             }

@@ -753,6 +753,31 @@ fn warm_max(host: &dyn HostServices) -> usize {
         .min(MAX_LINKS - 2)
 }
 
+/// The settings one warm-hold tick decides on (`warm-peers`, `warm-max`,
+/// `auto-warm`), read in one go. Each is a read of the config file, so a
+/// daemon loop that must not wait for the disk reads them off the loop with
+/// the tick's [`StoreView`] and hands both to [`Conn::warm_hold_tick_with`].
+#[derive(Debug, Clone, Default)]
+pub struct WarmSettings {
+    /// `warm-peers`, as stored (comma-separated), when set.
+    pub warm_peers: Option<String>,
+    /// `warm-max`, already bounded.
+    pub warm_max: usize,
+    /// `auto-warm`.
+    pub auto_warm: bool,
+}
+
+impl WarmSettings {
+    /// Read the settings. Blocking: a config read per setting.
+    pub fn read(host: &dyn HostServices) -> Self {
+        WarmSettings {
+            warm_peers: host.settings_get_str("warm-peers"),
+            warm_max: warm_max(host),
+            auto_warm: host.settings_get_bool("auto-warm"),
+        }
+    }
+}
+
 pub use crate::link_manager::{WarmDecision, WarmLinkView, WarmRosterView, warm_decide};
 
 
@@ -2026,7 +2051,13 @@ impl Conn {
     /// Load configured warm-peers from settings. Called at daemon startup and
     /// at the top of each warm_hold_tick to stay in sync with runtime changes.
     pub fn load_warm_peers_config(&mut self) {
-        if let Some(setting) = self.host.settings_get_str("warm-peers") {
+        let setting = self.host.settings_get_str("warm-peers");
+        self.apply_warm_peers(setting.as_deref());
+    }
+
+    /// Take `warm-peers` as read (`None`: unset, the configured tier stays).
+    fn apply_warm_peers(&mut self, setting: Option<&str>) {
+        if let Some(setting) = setting {
             self.warm_hold.configured.clear();
             for p in setting.split(',') {
                 let p = p.trim().to_string();
@@ -2055,10 +2086,22 @@ impl Conn {
     /// `x`, display `user@x`), a healthy direct link was never recognised, a
     /// fresh establish replaced it every tick, and the peer, still holding its
     /// end, ignored the new offers: a ~95s re-dial cycle that never settled.
+    ///
+    /// This reads its settings and the device store inline. The daemon loop
+    /// never calls it: it reads both off the loop and calls
+    /// [`Conn::warm_hold_tick_with`] under the read's [`StoreView`].
     pub async fn warm_hold_tick(&mut self, auto_warm: bool) -> Vec<String> {
+        let settings = WarmSettings::read(&*self.host);
+        self.warm_hold_tick_with(&settings, auto_warm).await
+    }
+
+    /// [`Conn::warm_hold_tick`] on settings already read. Every store fact
+    /// it, and the dials it starts, decides on comes from the [`StoreView`]
+    /// in scope (`Conn::scope_store_view`) when one is set, else is read now.
+    pub async fn warm_hold_tick_with(&mut self, settings: &WarmSettings, auto_warm: bool) -> Vec<String> {
         // Reload configured peers from settings to stay in sync
-        self.load_warm_peers_config();
-        let devices = self.host.devices_load();
+        self.apply_warm_peers(settings.warm_peers.as_deref());
+        let devices = self.store_devices();
         if auto_warm {
             let mut online: Vec<(String, Option<Instant>)> = devices
                 .iter()
@@ -2075,13 +2118,16 @@ impl Conn {
                 .collect();
             // Change 4 size guard: over warm-max, keep the most recently USED peers
             // warm (never-used peers rank last; name tie-break keeps it deterministic).
-            let cap = warm_max(&*self.host);
+            let cap = settings.warm_max;
             if online.len() > cap {
                 online.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 online.truncate(cap);
             }
-            let current: std::collections::HashSet<String> =
-                online.into_iter().map(|(n, _)| n).collect();
+            let mut current: Vec<String> = online.into_iter().map(|(n, _)| n).collect();
+            // By name, so the log (and the sim's trace) never follows a
+            // hasher's order.
+            current.sort();
+            current.dedup();
             for name in &current {
                 if !self.warm_hold.auto.contains(name) {
                     self.warm_hold.auto.insert(name.clone());

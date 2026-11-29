@@ -39,6 +39,8 @@ impl RecvLoop<'_> {
                 ref mut revocation_answers,
                 ref mut held,
                 ref mut ctl_reads,
+                ref warm_in_flight,
+                ref warm_ready,
                 ..
             },
             ticks: Ticks {
@@ -58,7 +60,15 @@ impl RecvLoop<'_> {
         // A revocation-sync answer goes only once every event and request
         // decided on a read from before its scan has been handled: from here
         // on, nothing is decided on the store as it was before the write.
-        let oldest_read = [held.oldest_read(), ctl_reads.oldest_read()].into_iter().flatten().min();
+        let oldest_read = [
+            held.oldest_read(),
+            ctl_reads.oldest_read(),
+            warm_in_flight.inflight_seq(),
+            warm_ready.as_ref().map(|(seq, ..)| *seq),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         for (req, reply) in revocation_answers.release(oldest_read) {
             req.reply(&reply).await;
         }

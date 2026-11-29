@@ -64,6 +64,8 @@ impl RecvLoop<'_> {
                 ref recv_lane,
                 ref read_lane,
                 ref mut scan_in_flight,
+                ref mut warm_in_flight,
+                ref mut warm_ready,
                 ref mut read_seqs,
                 ref mut revocation_answers,
                 ref mut held,
@@ -425,6 +427,19 @@ impl RecvLoop<'_> {
                         }
                     }
                 }
+                StoreDone::WarmRead { seq, view, settings } => {
+                    // The warm-hold tick's read: the tick runs on it in the
+                    // warm-hold phase of this pass (phases/upkeep.rs), and
+                    // only for the read in flight.
+                    if warm_in_flight.take_for(seq).is_none() {
+                        log.debug(&format!("tunlion: dropped warm-hold read {seq}: not the one in flight"));
+                        continue;
+                    }
+                    if let Some(line) = read_losses.warm.ok("warm-hold") {
+                        log.say(&line);
+                    }
+                    *warm_ready = Some((seq, view, settings));
+                }
                 StoreDone::CtlRead { seq, view } => {
                     // Served only to the requests that queued read `seq`
                     // (held_reads.rs, ReadBatch).
@@ -475,6 +490,7 @@ impl RecvLoop<'_> {
                             }
                             None => false,
                         },
+                        ReadLost::Warm(seq) => warm_in_flight.take_for(seq).is_some(),
                     };
                     if !mine {
                         log.debug(&format!("tunlion: dropped a lost read ({lost:?}): not the one in flight"));
@@ -484,6 +500,7 @@ impl RecvLoop<'_> {
                         ReadLost::Held(_) => &mut read_losses.held,
                         ReadLost::Ctl(_) => &mut read_losses.ctl,
                         ReadLost::Scan(_) => &mut read_losses.scan,
+                        ReadLost::Warm(_) => &mut read_losses.warm,
                     };
                     match ladder.lost(Instant::now(), lost.kind(), &why) {
                         Some(line) => log.critical(&line),
@@ -494,7 +511,9 @@ impl RecvLoop<'_> {
                     match lost {
                         ReadLost::Held(_) => start_held_read(&mut *held, &mut *read_seqs, &read_lane, &host, &ports.store, &revocation_reads, &devices, &read_losses.held),
                         ReadLost::Ctl(_) => start_ctl_read(&mut *ctl_reads, &mut *read_seqs, &read_lane, &host, &read_losses.ctl),
-                        ReadLost::Scan(_) => {}
+                        // The next tick's read is queued by the warm-hold
+                        // phase once the backoff allows.
+                        ReadLost::Scan(_) | ReadLost::Warm(_) => {}
                     }
                 }
                 StoreDone::DevicesScanned { seq, facts } => {

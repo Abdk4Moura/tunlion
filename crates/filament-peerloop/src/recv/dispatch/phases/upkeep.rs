@@ -482,6 +482,14 @@ impl RecvLoop<'_> {
                 ref l3,
                 ..
             },
+            reads: StoreReads {
+                ref read_lane,
+                ref mut warm_in_flight,
+                ref mut warm_ready,
+                ref mut read_seqs,
+                ref read_losses,
+                ..
+            },
             ticks: Ticks {
                 ref mut last_warm_hold_tick,
                 ..
@@ -493,12 +501,35 @@ impl RecvLoop<'_> {
         // This keeps recently-used and explicitly configured peers connected
         // so `tunlion reach`/`ssh` is instant. Runs every 10s, daemon-only.
         loop_budget.enter("warm-hold");
-        if daemon && last_warm_hold_tick.elapsed() >= Duration::from_secs(10) {
-            *last_warm_hold_tick = Instant::now();
+        if !daemon {
+            return;
+        }
+        // The tick decides on the paired devices and the warm settings, and
+        // the dials it starts check bindings against the store: file reads
+        // that held the loop for as long as a loaded disk took (O11,
+        // warm-hold/BuildWake 2251 ms under a 250 ms store read). They are
+        // read on the read lane; the tick runs on the pass that applies the
+        // read (StoreDone::WarmRead), against that read and nothing else.
+        if let Some((_, view, settings)) = warm_ready.take() {
             // Warm-all is the DEFAULT (auto-warm setting, opt-out). L3 forces it on:
             // the overlay routes over these links, opting out must not break L3.
-            let auto_warm = l3.is_some() || host.settings_get_bool("auto-warm");
-            let _ = conn.warm_hold_tick(auto_warm).await;
+            let auto_warm = l3.is_some() || settings.auto_warm;
+            let warm_scope = conn.scope_store_view(Some(Arc::new(view)));
+            let _ = conn.warm_hold_tick_with(&settings, auto_warm).await;
+            drop(warm_scope);
+        }
+        if last_warm_hold_tick.elapsed() >= Duration::from_secs(10)
+            && !warm_in_flight.is_busy()
+            && read_losses.warm.may_start(Instant::now())
+        {
+            *last_warm_hold_tick = Instant::now();
+            let seq = warm_in_flight.start(&mut *read_seqs, ());
+            let host = host.clone();
+            read_lane.read(ReadLost::Warm(seq), move || StoreDone::WarmRead {
+                seq,
+                view: crate::conn::StoreView::read(host.as_ref()),
+                settings: crate::conn::WarmSettings::read(host.as_ref()),
+            });
         }
     }
 

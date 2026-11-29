@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "seed": 1,
+  "origin": "the #829 slow-store schedule: send-warm-link-heard-no-progress with every devices.json read on bravo sleeping 250 ms (TUNLION_TEST_STORE_READ_DELAY_MS) and the impairment for 40 s, so any pass that reads the store inline trips the loop budget. It found O11-loop-budget:warm-hold (warm-hold/BuildWake 2251 ms): 3/48 on main 597de21d4 (job chaos-248ecb623493-replay-1795959000-1826600); 2/48 on main ded3143cb (job chaos-3e0e358d7e01-replay-1795968125-1873666), 0/48 with the fix on the same lease (job chaos-775b7d47075d-replay-1795968694-1876494)",
+  "hooks": {
+    "bravo": {
+      "TUNLION_TEST_CORRUPT_ONCE": "1",
+      "TUNLION_TEST_STORE_READ_DELAY_MS": "250"
+    }
+  },
+  "steps": [
+    {
+      "at": 1.0,
+      "dur": 40.0,
+      "fault": "net.impair",
+      "target": "bravo",
+      "args": {
+        "delay_ms": 0,
+        "dup": 0,
+        "jitter_ms": 300,
+        "loss": 50,
+        "reorder": 25
+      }
+    },
+    {
+      "at": 8.0,
+      "op": "send",
+      "src": "alpha",
+      "dst": "bravo",
+      "kib": 4096
+    }
+  ]
+}

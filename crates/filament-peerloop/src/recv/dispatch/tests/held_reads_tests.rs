@@ -296,7 +296,12 @@ fn the_loop_ties_each_read_to_what_queued_it() {
     for timer in ["HELD_READ_STALE", "DEVICES_SCAN_STALE", "at.elapsed() >= Duration::from_secs(60)"] {
         assert!(!text.contains(timer), "a read in flight is replaced on a timer ({timer})");
     }
-    for queued in ["read_lane.read(ReadLost::Scan(seq)", "read_lane.read(ReadLost::Ctl(seq)", "store_lane.read(ReadLost::Held(seq)"] {
+    for queued in [
+        "read_lane.read(ReadLost::Scan(seq)",
+        "read_lane.read(ReadLost::Ctl(seq)",
+        "store_lane.read(ReadLost::Held(seq)",
+        "read_lane.read(ReadLost::Warm(seq)",
+    ] {
         assert!(text.contains(queued), "not queued as a numbered read: {queued}");
     }
     assert!(!text.contains("conn.store_view ="), "a store view set outside its scope");
@@ -307,7 +312,11 @@ fn the_loop_ties_each_read_to_what_queued_it() {
     // their methods, and the scope is dropped before the pass goes on.
     assert!(text[handler..handler + end].contains("self.on_control(pid, v, event_source)"));
     assert!(text[handler + end..].starts_with("drop(store_scope);\n        Ok(step)\n"));
-    assert_eq!(text.matches("scope_store_view(").count(), 2, "a store view is set only by the handler and by each served warm-link request");
+    assert_eq!(
+        text.matches("scope_store_view(").count(),
+        3,
+        "a store view is set only by the handler, by each served warm-link request and by the warm-hold tick"
+    );
     assert!(text.contains("revocation_answers.release(oldest_read)"), "revocation answers wait for earlier reads");
 }
 
@@ -418,6 +427,9 @@ fn the_loop_backs_off_after_a_lost_read() {
         "read_losses.held.ok(\"held-event\")",
         "read_losses.ctl.ok(\"warm-link request\")",
         "read_losses.scan.ok(\"devices scan\")",
+        "&& read_losses.warm.may_start(Instant::now())",
+        "read_losses.warm.ok(\"warm-hold\")",
+        "ReadLost::Warm(_) => &mut read_losses.warm,",
     ] {
         assert!(text.contains(gate), "missing: {gate}");
     }
@@ -491,6 +503,64 @@ fn a_stuck_lane_read_is_reported_once_and_when_it_ends() {
     let mut failing = held_reads::ReadLosses::default();
     failing.ctl.lost(Instant::now(), "warm-link request", "boom");
     assert_eq!(held_reads::lane_health(&w, None, &failing, 0)["state"], "failing");
+    let mut warm = held_reads::ReadLosses::default();
+    warm.warm.lost(Instant::now(), "warm-hold", "boom");
+    let h = held_reads::lane_health(&w, None, &warm, 0);
+    assert_eq!((h["state"].as_str(), h["lost"]["warm"]["lost"].as_u64()), (Some("failing"), Some(1)));
+    assert!(warm.backing_off(Instant::now()), "a lost warm-hold read backs off and ticks the loop fast");
+}
+
+// ---- the warm-hold tick reads the store off the loop ----
+
+/// The warm-hold tick read the paired devices and the warm settings, and its
+/// dials checked bindings against the store, inline in the loop (O11,
+/// warm-hold/BuildWake 2251 ms under a 250 ms store read). Now: one read at
+/// a time on the read lane, numbered; the tick runs on the read it queued
+/// (and on nothing else), inside a store-view scope dropped right after it;
+/// and the inline tick (`Conn::warm_hold_tick`) is never called by the loop.
+#[test]
+fn the_warm_hold_tick_runs_on_a_read_made_off_the_loop() {
+    let text = super::source::production();
+    assert!(!text.contains("warm_hold_tick("), "the loop calls the warm-hold tick that reads the store inline");
+    let at = text.find("loop_budget.enter(\"warm-hold\");").expect("the warm-hold phase");
+    let end = at + text[at..].find("\n    }\n").expect("the phase ends");
+    let phase = &text[at..end];
+    for banned in ["settings_get_bool(", "settings_get_str(", "devices_load(", "StoreView::read(host.as_ref())\n"] {
+        let inline = phase.find(banned).filter(|i| !phase[..*i].contains("read_lane.read(ReadLost::Warm(seq)"));
+        assert!(inline.is_none(), "the warm-hold phase reads the store inline: {banned}");
+    }
+    let scope = phase.find("let warm_scope = conn.scope_store_view(Some(Arc::new(view)));").expect("the tick's scope");
+    let tick = phase.find("conn.warm_hold_tick_with(&settings, auto_warm).await;").expect("the tick");
+    let dropped = phase.find("drop(warm_scope);").expect("the scope dropped");
+    assert!(scope < tick && tick < dropped, "the tick runs inside its read's scope");
+    assert!(phase[..scope].contains("if let Some((_, view, settings)) = warm_ready.take() {"), "the tick runs only on a read that came back");
+    let queued = phase.find("read_lane.read(ReadLost::Warm(seq)").expect("queued on the read lane");
+    let gate = &phase[dropped..queued];
+    assert!(gate.contains("&& !warm_in_flight.is_busy()"), "a second warm-hold read is queued over one in flight");
+    assert!(gate.contains("let seq = warm_in_flight.start(&mut *read_seqs, ());"), "the read is not numbered");
+    // Applied only to the read in flight; a loss frees the slot for the next.
+    assert!(text.contains("if warm_in_flight.take_for(seq).is_none() {"), "a warm-hold result applied to another read");
+    assert!(text.contains("ReadLost::Warm(seq) => warm_in_flight.take_for(seq).is_some(),"));
+    // A revocation-sync answer waits for a tick read before its scan.
+    let oldest = text.find("let oldest_read = [").expect("the oldest read");
+    let oldest = &text[oldest..oldest + 300];
+    assert!(oldest.contains("warm_in_flight.inflight_seq()") && oldest.contains("warm_ready.as_ref()"), "{oldest}");
+}
+
+/// A warm-hold read slot: one at a time, its number reported while in
+/// flight, and only its own result or loss frees it.
+#[test]
+fn a_warm_hold_read_is_one_at_a_time_and_tied_to_its_number() {
+    let mut seqs = held_reads::ReadSeqs::default();
+    let mut warm = held_reads::ReadSlot::<()>::default();
+    assert_eq!(warm.inflight_seq(), None);
+    let w1 = warm.start(&mut seqs, ());
+    assert_eq!(warm.inflight_seq(), Some(w1));
+    assert_eq!(warm.take_for(w1 + 1), None, "another read's result is dropped");
+    assert!(warm.is_busy());
+    assert_eq!(warm.take_for(w1), Some(()));
+    assert_eq!(warm.inflight_seq(), None);
+    assert!(warm.start(&mut seqs, ()) > w1);
 }
 
 /// The lane reports the job it is running and for how long (on the sim's

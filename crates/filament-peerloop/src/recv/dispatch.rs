@@ -1334,6 +1334,11 @@ async fn recv_run(
     // panicked comes back as `ReadLost` and hands its waiters to the next.
     let revocation_reads = ports.daemon.revocation_reads();
     let scan_in_flight: held_reads::ReadSlot<(bool, Vec<Req>)> = Default::default();
+    // The warm-hold tick decides which peers to dial on the paired devices
+    // and the warm settings: read on the read lane too, one tick's read at a
+    // time, and the tick runs on the pass that applies it.
+    let warm_in_flight: held_reads::ReadSlot<()> = Default::default();
+    let warm_ready = None;
     // Every read-lane read is numbered (held_reads.rs, ReadSeq), and a result
     // is applied only to what queued it.
     let read_seqs = held_reads::ReadSeqs::default();
@@ -1620,6 +1625,8 @@ async fn recv_run(
             recv_lane,
             read_lane,
             scan_in_flight,
+            warm_in_flight,
+            warm_ready,
             read_seqs,
             revocation_answers,
             held,
