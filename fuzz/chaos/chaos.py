@@ -2971,10 +2971,14 @@ def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corp
     # re-keep and re-mutate the same few hundred schedules.
     seen, n_repo, n_store = covered(store)
     known_at_start = len(seen)
+    # Behaviours only the store had: what another agent's job covered and
+    # this repo's seen.json does not hold. A run that reaches some of them
+    # and nothing new is a schedule NOT kept because of the store.
+    store_only = seen - load_seen()
     log(f"explore: {len(queue)} seed schedules ({len(from_store)} from the shared store), {len(seen)} behaviours "
         f"already covered (repo {n_repo}, store {n_store}{f' at {store}' if store else ': no store'})")
     found: dict[str, Path | None] = {}
-    tally = {"runs": 0, "bites": 0}
+    tally = {"runs": 0, "bites": 0, "store_skips": 0}
     per_world = {w.k: 0 for w in worlds}
     t_end = time.monotonic() + budget_s
     grown = out / "corpus-grown"
@@ -3009,6 +3013,11 @@ def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corp
             with lock:
                 tally["bites"] += sum(1 for x in v["faults"] if x.get("bit"))
                 new = set(v["kinds"]) - seen
+                via_store = set(v["kinds"]) & store_only
+                if via_store and not new:
+                    tally["store_skips"] += 1
+                    log(f"  run {n}: reached {len(via_store)} behaviour(s) only the shared store had covered, "
+                        f"nothing new: not kept")
                 if new:
                     seen.update(new)
                     queue.append(sched)
@@ -3047,6 +3056,7 @@ def cmd_explore(worlds: list[World], out: Path, budget_s: float, seed: int, corp
     summary = {"runs": tally["runs"], "runs_per_world": per_world, "behaviours": len(seen),
                "new_behaviours": len(seen) - known_at_start, "covered_at_start": known_at_start,
                "covered_repo": n_repo, "covered_store": n_store, "seeds_from_store": len(from_store),
+               "behaviours_only_in_store": len(store_only), "runs_not_kept_because_of_store": tally["store_skips"],
                "faults_bit": tally["bites"], "findings": [str(p) for p in found.values() if p], "seed": seed}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     if tally["runs"] and tally["bites"] == 0:
