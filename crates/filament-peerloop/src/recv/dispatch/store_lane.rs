@@ -1,0 +1,135 @@
+//! The store lane: peer-triggered durable writes and receive completions
+//! queued off the loop, applied on a later loop pass (`Ev::BuildWake`).
+
+use super::*;
+
+/// One fleet-hello binding record (`fhello-bind`) or verdict (`fhello-verdict`).
+/// Always at debug; also appended, with a wall-clock millisecond stamp, to the
+/// file named by `TUNLION_FLEET_HELLO_TRACE` when set, so a gate can print the
+/// owner's decisions on failure without raising the whole daemon's verbosity.
+/// Best effort: a write that fails is dropped, never surfaced as an error.
+/// A durable store write a peer's message asked for, finished off the loop,
+/// with what the loop still has to do about it.
+pub(super) enum StoreDone {
+    /// A fleet sibling with no record was indexed (`devices_upsert_atomic`).
+    /// The loop binds the link to the stored name if the link is still the
+    /// one whose certificate named it.
+    #[cfg(feature = "fleet")]
+    FleetIndexed {
+        pid: String,
+        generation: u32,
+        device_pub: [u8; 32],
+        shown: String,
+        result: std::result::Result<String, String>,
+    },
+    /// A relayed `fleet-policy` was merged: how many ops were new.
+    PolicyMerged { pid: String, new_ops: usize },
+    /// A local discovery hello was checked against the paired devices and,
+    /// for one, its addresses stored (`LanService::learn`).
+    LanLearned { pid: String, name: String, paired: bool, learned: bool },
+    /// A verified `depart` lapsed the record it names (if any).
+    Departed { pid: String, name: Option<String> },
+    /// Owner side of a certificate renewal: decided and, when renewed,
+    /// stored. The loop answers the requester only now, after the write.
+    CertRenewed {
+        pid: String,
+        device_pub: [u8; 32],
+        outcome: CertRenewal,
+    },
+    /// Requesting side: a renewal ack was judged and, if accepted, written
+    /// as this device's certificate record.
+    CertAdopted,
+    /// A verified `identity-expose` was recorded (provisional identity
+    /// record, first-identity pin). The loop marks the link proven only now,
+    /// after the write, and only while the challenge it answered (`nonce`)
+    /// is still the one held for the link.
+    IdentityExposed {
+        pid: String,
+        nonce: Option<[u8; 32]>,
+        cert: identity::DeviceCert,
+        petname: String,
+        record: ExposeRecord,
+    },
+    /// The completion sweep finalized a stream whose sender left before
+    /// `file-end` (`finalize_incoming`): whether it was stored.
+    Swept {
+        pid: String,
+        sid: u32,
+        sender: Option<String>,
+        placed: Result<bool>,
+    },
+    /// A pushed roster was judged and, if newer, stored. `Ok(true)` means it
+    /// was accepted; the loop sweeps revocations and re-drives the fleet
+    /// hellos that waited for a roster listing them.
+    RosterStored { epoch: u64, result: std::result::Result<bool, String> },
+    /// A receive completion ran (`start_completion`). The loop answers the
+    /// sender only now: the delivery-ack after the durable write, the
+    /// whole-file check and the rename; a refusal or a re-fetch otherwise.
+    RecvCompleted {
+        pid: String,
+        sid: u32,
+        ack_sid: u32,
+        id: String,
+        sender: Option<String>,
+        outcome: Completion,
+    },
+}
+
+/// Peer-triggered store writes, run OFF the event loop.
+///
+/// Each of these writes is a locked read-modify-write of devices.json with an
+/// fsync. Run inline in a handler, it held the daemon loop for as long as the
+/// disk took (the class #768 fixed for the periodic writes). The writes run in
+/// arrival order, one after another, on one writer task that hands each to a
+/// blocking thread; the result lands in `done` and the loop is woken to act
+/// on it. The write itself is unchanged, fsync included; only the loop no
+/// longer waits for it.
+///
+/// The same lane, a second instance, runs receive completions
+/// (`start_completion`): those are async jobs that hand their blocking steps
+/// to blocking threads themselves. A completion hashes a whole file, so it
+/// has its own lane and never holds up a store write.
+pub(super) struct StoreLane {
+    pub(super) jobs: mpsc::UnboundedSender<LaneJob>,
+    pub(super) done: Arc<std::sync::Mutex<Vec<StoreDone>>>,
+}
+
+/// One lane job. `None` is a job that panicked: nothing to apply.
+pub(super) type LaneJob = std::pin::Pin<Box<dyn std::future::Future<Output = Option<StoreDone>> + Send>>;
+
+impl StoreLane {
+    pub(super) fn start(wake: mpsc::UnboundedSender<Ev>) -> Self {
+        let (jobs, mut rx) = mpsc::unbounded_channel::<LaneJob>();
+        let done: Arc<std::sync::Mutex<Vec<StoreDone>>> = Default::default();
+        let out = done.clone();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if let Some(d) = job.await {
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                    // Any event ends the loop's wait; this one means nothing
+                    // else (see Ev::BuildWake).
+                    let _ = wake.send(Ev::BuildWake);
+                }
+            }
+        });
+        Self { jobs, done }
+    }
+
+    pub(super) fn write(&self, job: impl FnOnce() -> StoreDone + Send + 'static) {
+        let _ = self
+            .jobs
+            .send(Box::pin(async move { crate::sim_rt::run_blocking(job).await.ok() }));
+    }
+
+    /// Queue an async job. It runs as its own task, so a panic in it is
+    /// contained (the job yields nothing) and the lane goes on.
+    pub(super) fn run(&self, job: impl std::future::Future<Output = StoreDone> + Send + 'static) {
+        let _ = self
+            .jobs
+            .send(Box::pin(async move { tokio::spawn(job).await.ok() }));
+    }
+
+    pub(super) fn take_done(&self) -> Vec<StoreDone> {
+        std::mem::take(&mut *self.done.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}

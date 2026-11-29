@@ -1,0 +1,99 @@
+//! The source text of `recv::dispatch`, for the tests that hold its call
+//! sites and its test inventory to a rule. The module spans `dispatch.rs`
+//! and the files under `dispatch/`, so a scan of one file alone would miss a
+//! site or a test that moved; these read every file, and
+//! `every_dispatch_file_is_scanned` fails when a module is added without
+//! being listed here.
+
+use std::sync::OnceLock;
+
+/// The production files: the loop and its submodules. No test file is in it,
+/// so a scan over it cannot match its own needles, test names or messages.
+const PRODUCTION: &[(&str, &str)] = &[
+    ("dispatch.rs", include_str!("../../dispatch.rs")),
+    ("dispatch/binding.rs", include_str!("../binding.rs")),
+    ("dispatch/code_stream.rs", include_str!("../code_stream.rs")),
+    ("dispatch/completion.rs", include_str!("../completion.rs")),
+    ("dispatch/fleet_link.rs", include_str!("../fleet_link.rs")),
+    ("dispatch/gates.rs", include_str!("../gates.rs")),
+    ("dispatch/offers.rs", include_str!("../offers.rs")),
+    ("dispatch/outcome.rs", include_str!("../outcome.rs")),
+    ("dispatch/park.rs", include_str!("../park.rs")),
+    ("dispatch/state.rs", include_str!("../state.rs")),
+    ("dispatch/store_lane.rs", include_str!("../store_lane.rs")),
+    ("dispatch/tasks.rs", include_str!("../tasks.rs")),
+];
+
+/// The test files.
+const TESTS: &[(&str, &str)] = &[
+    ("dispatch/tests/caps_reannounce_tests.rs", include_str!("caps_reannounce_tests.rs")),
+    ("dispatch/tests/code_stream_tests.rs", include_str!("code_stream_tests.rs")),
+    ("dispatch/tests/expiry_redrive_tests.rs", include_str!("expiry_redrive_tests.rs")),
+    ("dispatch/tests/fleet_arm_wiring_tests.rs", include_str!("fleet_arm_wiring_tests.rs")),
+    ("dispatch/tests/front_question_tests.rs", include_str!("front_question_tests.rs")),
+    ("dispatch/tests/inventory.rs", include_str!("inventory.rs")),
+    ("dispatch/tests/l3_start_state_tests.rs", include_str!("l3_start_state_tests.rs")),
+    ("dispatch/tests/lifecycle_tests.rs", include_str!("lifecycle_tests.rs")),
+    ("dispatch/tests/linked_fleet_offer_tests.rs", include_str!("linked_fleet_offer_tests.rs")),
+    ("dispatch/tests/offer_consent_tests.rs", include_str!("offer_consent_tests.rs")),
+    ("dispatch/tests/pair_grant_tests.rs", include_str!("pair_grant_tests.rs")),
+    ("dispatch/tests/pake_expired_tests.rs", include_str!("pake_expired_tests.rs")),
+    ("dispatch/tests/peer_step_tests.rs", include_str!("peer_step_tests.rs")),
+    ("dispatch/tests/quiet_exit_tests.rs", include_str!("quiet_exit_tests.rs")),
+    ("dispatch/tests/receive_expected_sha256_tests.rs", include_str!("receive_expected_sha256_tests.rs")),
+    ("dispatch/tests/receive_timeout_tests.rs", include_str!("receive_timeout_tests.rs")),
+    ("dispatch/tests/resume_own_stream_tests.rs", include_str!("resume_own_stream_tests.rs")),
+    ("dispatch/tests/settle_tests.rs", include_str!("settle_tests.rs")),
+    ("dispatch/tests/signing_call_sites.rs", include_str!("signing_call_sites.rs")),
+    ("dispatch/tests/source.rs", include_str!("source.rs")),
+    ("dispatch/tests/state_ping_off_loop_tests.rs", include_str!("state_ping_off_loop_tests.rs")),
+];
+
+/// Every production file, concatenated.
+pub(super) fn production() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| PRODUCTION.iter().map(|(_, text)| *text).collect())
+}
+
+/// Every file of the module, production and tests, concatenated.
+pub(super) fn everything() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| PRODUCTION.iter().chain(TESTS).map(|(_, text)| *text).collect())
+}
+
+/// The lists above are the whole module: every `mod name;` declared in a
+/// listed file is a listed file, and every listed file but `dispatch.rs` is
+/// declared. A module added and left out would be a blind spot for every
+/// scan. Read from the text, not the directory, so the crate names no path
+/// outside its sources.
+#[test]
+fn every_dispatch_file_is_scanned() {
+    let listed: Vec<&str> = PRODUCTION.iter().chain(TESTS).map(|(path, _)| *path).collect();
+    let mut declared = Vec::new();
+    for (path, text) in PRODUCTION.iter().chain(TESTS) {
+        let children = path.strip_suffix(".rs").expect("a .rs file");
+        let parent = path.rsplit_once('/').map(|(dir, _)| dir);
+        let mut explicit: Option<&str> = None;
+        for line in text.lines().map(str::trim) {
+            if let Some(file) = line.strip_prefix("#[path = \"").and_then(|r| r.strip_suffix("\"]")) {
+                explicit = Some(file);
+            } else if let Some(name) = line.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+                let file = match (explicit.take(), parent) {
+                    (Some(file), Some(dir)) => format!("{dir}/{file}"),
+                    (Some(file), None) => file.to_string(),
+                    (None, _) => format!("{children}/{name}.rs"),
+                };
+                assert!(listed.contains(&file.as_str()), "{path} declares `mod {name}` ({file}), which no scan reads");
+                declared.push(file);
+            } else if !line.starts_with("#[") {
+                explicit = None;
+            }
+        }
+    }
+    declared.sort();
+    declared.dedup();
+    let mut expected: Vec<&str> = listed.iter().copied().filter(|p| *p != "dispatch.rs").collect();
+    expected.sort();
+    assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
+    assert!(PRODUCTION.len() >= 12 && TESTS.len() >= 21, "the scanned set is not the whole module");
+}
