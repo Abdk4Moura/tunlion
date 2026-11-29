@@ -9,7 +9,7 @@
 //!
 //! A replaced binary (`tunlion update`, a package upgrade, a rebuild) leaves
 //! the daemon running the old code. The record holds the executable's identity
-//! (creation time, size, mtime) from when the daemon started; a different file
+//! (device, inode, creation time, size, mtime) from when the daemon started; a different file
 //! at that path now, or (Linux) `/proc/<pid>/exe` reading "(deleted)", means
 //! the daemon is stale. Nothing restarts it: the person is told how.
 
@@ -38,10 +38,24 @@ fn sha_of(info: &str) -> String {
 pub(crate) fn exe_id(path: &Path) -> Option<api::ExeId> {
     let m = std::fs::metadata(path).ok()?;
     let secs = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    // Portable on purpose (no platform branch): a file renamed over the path
-    // by an installer or `update` is a new file, with its own creation time
-    // where the filesystem keeps one, and a new mtime and size otherwise.
-    Some(api::ExeId { created: secs(m.created()), len: m.len(), mtime: secs(m.modified()).unwrap_or(0) })
+    // A file renamed over the path by an installer or `update` is a new file:
+    // a new inode on unix (platform::fs_at::file_dev_ino), and its own
+    // creation time where the filesystem keeps one, mtime and size otherwise.
+    let (dev, ino) = crate::platform::fs_at::file_dev_ino(path).unzip();
+    Some(api::ExeId { created: secs(m.created()), dev, ino, len: m.len(), mtime: secs(m.modified()).unwrap_or(0) })
+}
+
+/// Whether two identities name the same file. Each field counts only when
+/// both sides have it: a record written by an older build carries no
+/// dev/inode, and that alone must not read as a replaced binary.
+pub(crate) fn same_file(a: &api::ExeId, b: &api::ExeId) -> bool {
+    fn agree<T: PartialEq>(x: &Option<T>, y: &Option<T>) -> bool {
+        match (x, y) {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        }
+    }
+    a.len == b.len && a.mtime == b.mtime && agree(&a.created, &b.created) && agree(&a.dev, &b.dev) && agree(&a.ino, &b.ino)
 }
 
 /// The record for this process, as `up` starts.
@@ -95,7 +109,7 @@ pub(crate) fn is_stale(rec: &api::DaemonRecord, on_disk: Option<&api::ExeId>, de
         // Unknown at start: nothing to compare against.
         (None, _) => false,
         (Some(_), None) => true,
-        (Some(then), Some(now)) => then != now,
+        (Some(then), Some(now)) => !same_file(then, now),
     }
 }
 
@@ -227,7 +241,7 @@ mod tests {
 
     #[test]
     fn golden_for_the_running_daemon() {
-        let id = api::ExeId { created: Some(2), len: 3, mtime: 4 };
+        let id = api::ExeId { created: Some(2), dev: Some(5), ino: Some(6), len: 3, mtime: 4 };
         let i = info(Some(rec(42, Some(id.clone()))), Some(42), Some(&id), false, Some("systemd".into()), None).unwrap();
         assert_eq!(
             serde_json::to_string(&i).unwrap(),
@@ -239,7 +253,7 @@ mod tests {
     /// process) says nothing: every field is absent, not guessed.
     #[test]
     fn a_stale_pid_reports_nothing() {
-        let id = api::ExeId { created: Some(2), len: 3, mtime: 4 };
+        let id = api::ExeId { created: Some(2), dev: Some(5), ino: Some(6), len: 3, mtime: 4 };
         assert!(info(Some(rec(42, Some(id.clone()))), None, Some(&id), false, None, None).is_none());
         assert!(info(Some(rec(42, Some(id.clone()))), Some(43), Some(&id), false, None, None).is_none());
         assert!(info(None, Some(42), Some(&id), false, None, None).is_none());
@@ -281,6 +295,45 @@ mod tests {
         assert!(s.contains("tunlion down --yes") && s.contains("tunlion up --detach"), "{s}");
         let s = stale_advice(&i, crate::update_cmd::Supervisor::SystemdUser);
         assert!(s.contains("systemctl --user restart tunlion"), "{s}");
+    }
+
+    /// A record from an older build has no dev/inode: comparing it with a
+    /// reading that has them must not call the daemon stale.
+    #[test]
+    fn a_record_without_an_inode_is_not_stale_by_that_alone() {
+        let old = api::ExeId { created: Some(2), dev: None, ino: None, len: 3, mtime: 4 };
+        let now = api::ExeId { created: Some(2), dev: Some(5), ino: Some(6), len: 3, mtime: 4 };
+        assert!(!is_stale(&rec(42, Some(old)), Some(&now), false));
+        // An older record also reads back from JSON with no dev/ino at all.
+        let r: api::ExeId = serde_json::from_str(r#"{"created":2,"len":3,"mtime":4}"#).unwrap();
+        assert_eq!((r.dev, r.ino), (None, None));
+        // The same size and times on another inode is another file.
+        let moved = api::ExeId { ino: Some(7), ..now.clone() };
+        assert!(is_stale(&rec(42, Some(now)), Some(&moved), false));
+    }
+
+    /// A same-size binary renamed over the path with the old mtime: size and
+    /// times cannot tell it apart, the inode can (where the platform has one).
+    #[test]
+    fn a_same_size_replacement_is_caught_by_its_inode() {
+        let dir = std::env::temp_dir().join(format!("tl-daemon-inode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("tunlion");
+        std::fs::write(&exe, b"build one").unwrap();
+        let then = exe_id(&exe).unwrap();
+        let new = dir.join("tunlion.new");
+        std::fs::write(&new, b"build two").unwrap();
+        let mtime = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&new).unwrap().set_modified(mtime).unwrap();
+        std::fs::rename(&new, &exe).unwrap();
+        let now = exe_id(&exe).unwrap();
+        assert_eq!((then.len, then.mtime), (now.len, now.mtime));
+        if crate::platform::fs_at::file_dev_ino(&exe).is_some() {
+            assert_ne!(then.ino, now.ino);
+            assert!(is_stale(&rec(42, Some(then)), Some(&now), false));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

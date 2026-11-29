@@ -301,6 +301,13 @@ pub struct RequestsReport {
 pub struct ExeId {
     /// Creation time, Unix seconds.
     pub created: Option<u64>,
+    /// Device and inode of the file, where the platform has them (unix).
+    /// Absent in a record written by an older build; then they are not
+    /// compared.
+    #[serde(default)]
+    pub dev: Option<u64>,
+    #[serde(default)]
+    pub ino: Option<u64>,
     pub len: u64,
     /// Modification time, Unix seconds.
     pub mtime: u64,
