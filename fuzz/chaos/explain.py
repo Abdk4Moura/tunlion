@@ -4,6 +4,13 @@
     python3 -I fuzz/chaos/explain.py chaos-results/<job>             # the job
     python3 -I fuzz/chaos/explain.py chaos-results/<job>/out/findings/<id>
     python3 -I fuzz/chaos/explain.py <finding> --log alpha-daemon.log  # one whole log
+    python3 -I fuzz/chaos/explain.py --known <finding dir | job dir | signature>
+
+--known: is it a known finding? Each signature (ledger.py) with its tag, its
+ledger entries (status, PR, merge commit, the corpus schedule that reproduces
+it) and what the shared store observed (how often, which jobs and worktrees).
+A signature argument may be partial: words are matched against every
+signature in the ledger and the store (`--known "O11 lan-dial"`).
 
 For a finding: which rules fired, every failed op with its stderr tail and
 payload digests, every fault and whether it bit, and the last lines of each
@@ -12,8 +19,11 @@ For a job: its summary, retention record, findings, and each world's last run.
 """
 import argparse
 import gzip
+import importlib.util
 import json
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
 
 TAIL = 25
 
@@ -73,12 +83,77 @@ def job(j: Path, tail: int) -> None:
               f"{len(man)} payload file(s) in the manifest ({sum(r['size'] for r in man)} B)")
 
 
+def _ledger_mod():
+    spec = importlib.util.spec_from_file_location("ledger", HERE / "ledger.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def known(arg: str, store_arg: str | None) -> int:
+    """Look a finding up in the ledger and the store before investigating it.
+    Exit 0 when every signature is known and not fixed (open, flaky, by
+    design, or observed by another job), 1 when one is NEW, 6 when one is
+    marked FIXED (seen again, that is a regression)."""
+    L = _ledger_mod()
+    entries = L.load_ledger()
+    led = L.by_signature(entries)
+    store = L.store_dir(store_arg)
+    obs = L.load_observed(store)
+    p = Path(arg)
+    sigs: list[str] = []
+    if (p / "verdict.json").is_file():
+        sigs = L.signatures_of_verdict(json.loads((p / "verdict.json").read_text()))
+    elif p.is_dir():
+        out = p / "out" if (p / "out").is_dir() else p
+        for v in sorted((out / "findings").glob("*/verdict.json")):
+            sigs += [s for s in L.signatures_of_verdict(json.loads(v.read_text())) if s not in sigs]
+        if not sigs:
+            print(f"{p}: no hard findings")
+            return 0
+    elif arg in led or arg in obs:
+        sigs = [arg]
+    else:
+        words = arg.replace(":", " ").split()
+        sigs = sorted(s for s in set(led) | set(obs) if all(w in s for w in words))
+        if not sigs:
+            print(f"{arg!r}: no ledger entry and nothing observed in the store "
+                  f"({store or 'no store'}) matches: NEW as far as anyone recorded")
+            return 1
+    print(f"ledger {L.LEDGER} ({len(entries)} entries); store {store or 'none'} ({len(obs)} signatures observed)")
+    worst = 0
+    for s in sigs:
+        tag, why = L.classify(s, led, obs)
+        worst = max(worst, {"REGRESSION": 6, "NEW": 1}.get(tag, 0))
+        if tag == "REGRESSION":
+            tag, why = "FIXED", "if this finding is yours, it is a REGRESSION: " + why
+        print(f"{tag:<11} {s}\n            {why}")
+        for e in led.get(s) or []:
+            mc = f" merge {e['merge_commit'][:12]}" if e.get("merge_commit") else ""
+            print(f"  ledger: {e['status']} #{e.get('pr')}{mc}" + (f" owner {e['owner']}" if e.get("owner") else "")
+                  + f" corpus {','.join(e.get('corpus') or []) or '-'}")
+            print(f"          {e['description']}")
+        o = obs.get(s)
+        if o:
+            print(f"  store: hit {o.get('count')} time(s), first {o.get('first_seen')}, last {o.get('last_seen')}")
+            for j in (o.get("jobs") or [])[:3] + (o.get("jobs") or [])[3:][-3:]:
+                print(f"    {j.get('job')} ({j.get('mode')}, {j.get('worktree')}): {j.get('finding')}")
+    return worst
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("path", type=Path)
+    ap.add_argument("path", nargs="?", type=Path)
+    ap.add_argument("--known", metavar="FINDING_OR_SIGNATURE",
+                    help="look it up in the ledger and the shared store (see above)")
+    ap.add_argument("--store", help="the shared store (default CHAOS_STORE, fuzz/chaos/store or ~/chaos-store)")
     ap.add_argument("--tail", type=int, default=TAIL)
     ap.add_argument("--log", help="print this log of a finding (or a path under the job) whole")
     a = ap.parse_args()
+    if a.known:
+        raise SystemExit(known(a.known, a.store))
+    if a.path is None:
+        ap.error("a job or finding dir, or --known")
     if a.log:
         base = a.path / "logs" if (a.path / "logs").is_dir() else a.path
         print(read_log(base / a.log), end="")

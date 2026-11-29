@@ -1,0 +1,675 @@
+{
+ "version": 1,
+ "about": "Known chaos findings, by signature (fuzz/chaos/ledger.py signature()). Statuses: open, fixed, known-flaky, by-design. One signature may have several entries. Edit via PR; `chaos.py ledger` lists it, `explain.py --known` looks one up.",
+ "findings": [
+  {
+   "signature": "O9-misdiagnosis:send:owner->delegate:blamed-peer",
+   "status": "fixed",
+   "pr": 727,
+   "description": "send blamed the peer (online? `tunlion up`?) with UDP blocked between the pair while the peer was up and seen on the server",
+   "corpus": [
+    "misdiagnosis-udp-partition.json"
+   ],
+   "merge_commit": "dfaac4dd2005b0c032c8da6e7b1a2672b0d5122b"
+  },
+  {
+   "signature": "O9-misdiagnosis:send:owner->delegate:blamed-peer",
+   "status": "fixed",
+   "pr": 732,
+   "description": "an offline sender (net.isolate on it) said the receiver was offline and advised forgetting and re-pairing it",
+   "corpus": [],
+   "merge_commit": "c90733a81dbc015fdc5c393c163b9ae2ad304c0b"
+  },
+  {
+   "signature": "O9-misdiagnosis:reach:owner->delegate:blamed-peer",
+   "status": "fixed",
+   "pr": 736,
+   "description": "reach/doctor gave up at the presence phase and blamed the peer while this machine's own link was slow",
+   "corpus": [],
+   "merge_commit": "b5ec380064cb0b4033e356d9f294dc86b29ac57a"
+  },
+  {
+   "signature": "O9-misdiagnosis:reach:owner->delegate:blamed-peer",
+   "status": "fixed",
+   "pr": 744,
+   "description": "reach on a silently isolated machine blamed the peer: its server socket still looked connected",
+   "corpus": [
+    "reach-from-isolated-machine.json"
+   ],
+   "merge_commit": "302bacb07d90bc3e766e556428f9c16acf42e6fa"
+  },
+  {
+   "signature": "O9-misdiagnosis:reach:owner->delegate:blamed-peer",
+   "status": "fixed",
+   "pr": 763,
+   "description": "reach read back a concurrent send's diag span as its own and blamed the peer",
+   "corpus": [
+    "reach-beside-send-isolated.json"
+   ],
+   "merge_commit": "9632c72332fc2d92daa9511c05f948e1c9e10069"
+  },
+  {
+   "signature": "O9-misdiagnosis:exec:delegate->owner:blamed-peer",
+   "status": "fixed",
+   "pr": 749,
+   "description": "exec from a degraded machine said the owner was offline / not running up while it was up",
+   "corpus": [
+    "exec-from-degraded-machine.json",
+    "exec-from-degraded-machine-oneshot.json"
+   ],
+   "merge_commit": "6fe15346401795808a59f6999eb59301d7793abd",
+   "catch_check": "catch check (revert the fix, replay): one-shot schedule 5/12 O9 on the revert, 0/12 on main (#789)"
+  },
+  {
+   "signature": "O9-misdiagnosis:exec[one-shot]:delegate->owner:blamed-peer",
+   "status": "fixed",
+   "pr": 749,
+   "description": "one-shot variant of the #749 misdiagnosis (no local daemon, the exec's own signaling phase is the slow one)",
+   "corpus": [
+    "exec-from-degraded-machine-oneshot.json"
+   ],
+   "merge_commit": "6fe15346401795808a59f6999eb59301d7793abd"
+  },
+  {
+   "signature": "O9-misdiagnosis:send:owner->delegate:blamed-storage",
+   "status": "fixed",
+   "pr": 752,
+   "description": "a 4 KiB send on a 20% loss / 400 ms link failed after 60 s blaming the receiver's disk while its link was down",
+   "corpus": [
+    "send-slow-lossy-link.json"
+   ],
+   "merge_commit": "13207b0c9b53808e67cbf6561994389817e235d5"
+  },
+  {
+   "signature": "O3-stalled-loop",
+   "status": "fixed",
+   "pr": 729,
+   "description": "the daemon loop awaited network-bound work (PcState / ICE) under loss and stalled 48 to 120 s (stall exit 14)",
+   "corpus": [
+    "loop-stall-under-loss-debug.json"
+   ],
+   "merge_commit": "de7381cb3ed96eaa6d8ad4d9e16996b4b58cc059"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:file-end",
+   "status": "fixed",
+   "pr": 733,
+   "description": "the file-end handler awaited the delivery-ack flush (2 s bound) inline in the loop",
+   "corpus": [],
+   "merge_commit": "e777ada49a41265e59078d1b4867e584acacfd42"
+  },
+  {
+   "signature": "O11-loop-budget:handler/KnownPeer",
+   "status": "fixed",
+   "pr": 738,
+   "description": "start_direct awaited candidate gathering (cold /api/whoami, STUN) inline in the KnownPeer handler",
+   "corpus": [
+    "loop-inline-gather-known-peer.json"
+   ],
+   "merge_commit": "5166927aab78b4e9f9d1d2e94a5a35c80a801711"
+  },
+  {
+   "signature": "O11-loop-budget:handler/PcState",
+   "status": "fixed",
+   "pr": 738,
+   "description": "the disconnected PcState handler waited out the inline budget for an ICE restart",
+   "corpus": [
+    "loop-pcstate-after-thaw.json",
+    "loop-pcstate-ice-restart.json"
+   ],
+   "merge_commit": "5166927aab78b4e9f9d1d2e94a5a35c80a801711"
+  },
+  {
+   "signature": "O11-loop-budget:l3-tick",
+   "status": "fixed",
+   "pr": 768,
+   "description": "periodic fsync'd state writes inline in the daemon loop (l3-tick stretch) under a loaded disk",
+   "corpus": [
+    "loop-link-health-after-thaw-disk.json",
+    "loop-reap-partition-sigreset-disk.json"
+   ],
+   "merge_commit": "de61fd533a3a0678a6b2ff24f390a4eb1f5da203",
+   "catch_check": "catch check (revert the fix, replay): O11 12/12 on the revert with disk.slow, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O11-loop-budget:expose-reload",
+   "status": "fixed",
+   "pr": 768,
+   "description": "periodic fsync'd state writes inline in the daemon loop (expose-reload stretch) under a loaded disk",
+   "corpus": [
+    "loop-link-health-after-thaw-disk.json",
+    "loop-reap-partition-sigreset-disk.json"
+   ],
+   "merge_commit": "de61fd533a3a0678a6b2ff24f390a4eb1f5da203",
+   "catch_check": "catch check (revert the fix, replay): O11 12/12 on the revert with disk.slow, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O11-loop-budget:sweep",
+   "status": "fixed",
+   "pr": 768,
+   "description": "periodic fsync'd state writes inline in the daemon loop (sweep stretch) under a loaded disk",
+   "corpus": [
+    "loop-link-health-after-thaw-disk.json",
+    "loop-reap-partition-sigreset-disk.json"
+   ],
+   "merge_commit": "de61fd533a3a0678a6b2ff24f390a4eb1f5da203",
+   "catch_check": "catch check (revert the fix, replay): O11 12/12 on the revert with disk.slow, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O11-loop-budget:reap",
+   "status": "fixed",
+   "pr": 768,
+   "description": "periodic fsync'd state writes inline in the daemon loop (reap stretch) under a loaded disk",
+   "corpus": [
+    "loop-link-health-after-thaw-disk.json",
+    "loop-reap-partition-sigreset-disk.json"
+   ],
+   "merge_commit": "de61fd533a3a0678a6b2ff24f390a4eb1f5da203",
+   "catch_check": "catch check (revert the fix, replay): O11 12/12 on the revert with disk.slow, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O11-loop-budget:lan-dial",
+   "status": "fixed",
+   "pr": 768,
+   "description": "periodic fsync'd state writes inline in the daemon loop (lan-dial stretch) under a loaded disk",
+   "corpus": [
+    "loop-link-health-after-thaw-disk.json",
+    "loop-reap-partition-sigreset-disk.json"
+   ],
+   "merge_commit": "de61fd533a3a0678a6b2ff24f390a4eb1f5da203",
+   "catch_check": "catch check (revert the fix, replay): O11 12/12 on the revert with disk.slow, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:fleet-hello",
+   "status": "fixed",
+   "pr": 796,
+   "description": "a first verified fleet-hello indexed the sibling with a locked, fsync'd devices.json write inline in the loop (found by the DST SlowDisk seam)",
+   "corpus": [],
+   "merge_commit": "54871330c90bdda6defe381338fd9604ac00e83b"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:identity-cert-renew-request",
+   "status": "fixed",
+   "pr": 797,
+   "description": "owner-side certificate renewal upserted the renewed certificate inline in the loop",
+   "corpus": [],
+   "merge_commit": "2ef5ae97ac5815073a2d0185329611297761dfc1"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:identity-cert-renew-ack",
+   "status": "fixed",
+   "pr": 797,
+   "description": "requester-side certificate renewal wrote the local certificate record inline in the loop",
+   "corpus": [],
+   "merge_commit": "2ef5ae97ac5815073a2d0185329611297761dfc1"
+  },
+  {
+   "signature": "O11-loop-budget:handler/MaybeComplete",
+   "status": "fixed",
+   "pr": 802,
+   "description": "receive completion (fsync, whole-file hash, rename, record) ran inline in the loop; disk.slow showed 1290 to 2015 ms",
+   "corpus": [
+    "loop-pcstate-after-thaw-disk.json"
+   ],
+   "merge_commit": "1947c5a935f63e1f5819f2b796ab2b692c069417"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:file-end",
+   "status": "fixed",
+   "pr": 802,
+   "description": "receive completion in the file-end handler ran inline in the loop (1238 ms under disk.slow)",
+   "corpus": [
+    "loop-pcstate-after-thaw-disk.json"
+   ],
+   "merge_commit": "1947c5a935f63e1f5819f2b796ab2b692c069417"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:identity-expose",
+   "status": "fixed",
+   "pr": 808,
+   "description": "identity-expose wrote the provisional identity record (tmp, fsync, rename) inline in the loop",
+   "corpus": [],
+   "merge_commit": "944b315dcdb1f94b3b0ce5ab7bed71eb0a823b0c"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:file-park",
+   "status": "fixed",
+   "pr": 808,
+   "description": "parking a stream fsynced it inline in the loop",
+   "corpus": [],
+   "merge_commit": "944b315dcdb1f94b3b0ce5ab7bed71eb0a823b0c"
+  },
+  {
+   "signature": "O11-loop-budget:completion-sweep",
+   "status": "fixed",
+   "pr": 808,
+   "description": "the completed-stream sweep finalized a departed sender's file inline in the loop",
+   "corpus": [],
+   "merge_commit": "944b315dcdb1f94b3b0ce5ab7bed71eb0a823b0c"
+  },
+  {
+   "signature": "O11-loop-budget:roster-push",
+   "status": "fixed",
+   "pr": 809,
+   "description": "the owner's roster-push stretch minted and fsynced roster / grant state and awaited the pushes inline (up to 1.5 s)",
+   "corpus": [],
+   "merge_commit": "a71de0b7bdc02a6b536ca0d97619a75f25e2b783"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:roster",
+   "status": "fixed",
+   "pr": 809,
+   "description": "a member judged and stored a pushed roster inline in the loop",
+   "corpus": [],
+   "merge_commit": "a71de0b7bdc02a6b536ca0d97619a75f25e2b783"
+  },
+  {
+   "signature": "O11-loop-budget:handler/ChannelReady",
+   "status": "fixed",
+   "pr": 820,
+   "description": "the fleet-hello and l3-announce took their sequence number by rewriting overlay.announce-seq inline in ChannelReady",
+   "corpus": [
+    "loop-channelready-announce-seq-disk.json"
+   ],
+   "merge_commit": "b771d0f0ed432e3662e998fe854aab1eaf047c72"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:lan-hello",
+   "status": "fixed",
+   "pr": 820,
+   "description": "the LAN hello rewrote and fsynced the LAN peer file inline in the loop",
+   "corpus": [
+    "loop-channelready-announce-seq-disk.json"
+   ],
+   "merge_commit": "b771d0f0ed432e3662e998fe854aab1eaf047c72"
+  },
+  {
+   "signature": "O11-loop-budget:lan-dial",
+   "status": "fixed",
+   "pr": 829,
+   "description": "the lan-dial round read devices.json, lan-peers.json and the L3 mutexes inline every 15 s (finding b5c60a7f7e, 1030 ms)",
+   "corpus": [
+    "send-warm-link-heard-no-progress.json"
+   ],
+   "merge_commit": "63534bcafc21c1e9e92ae089b922b2116cf0276c"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Lan",
+   "status": "fixed",
+   "pr": 829,
+   "description": "the LAN beacon handler made the same store reads as the lan-dial round inline",
+   "corpus": [],
+   "merge_commit": "63534bcafc21c1e9e92ae089b922b2116cf0276c"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:fleet-grants",
+   "status": "fixed",
+   "pr": 831,
+   "description": "the member judged and stored the owner-signed fleet grant set inline in the loop",
+   "corpus": [],
+   "merge_commit": "7a9b44c37711ee6cb75ca38e1c234ad028917761"
+  },
+  {
+   "signature": "O11-loop-budget:devices-scan",
+   "status": "fixed",
+   "pr": 832,
+   "description": "the devices-scan stretch (every 2 s) read the revocation snapshot, per-link invitations and prune facts inline (slow-store A/B)",
+   "corpus": [],
+   "merge_commit": "6863b8231c6b84162291f6cf9e93d58f70da401f"
+  },
+  {
+   "signature": "O11-loop-budget:handler/KnownPeer",
+   "status": "fixed",
+   "pr": 833,
+   "description": "KnownPeer pruned held pairs and checked bindings against the store inline (slow-store A/B)",
+   "corpus": [],
+   "merge_commit": "e99fb98ead4adbc778ec608134c762693f71ffe8"
+  },
+  {
+   "signature": "O11-loop-budget:handler/DirectReady",
+   "status": "fixed",
+   "pr": 833,
+   "description": "DirectReady adopted a direct link against devices_load, cert and principal reads inline (slow-store A/B)",
+   "corpus": [],
+   "merge_commit": "e99fb98ead4adbc778ec608134c762693f71ffe8"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Synced",
+   "status": "fixed",
+   "pr": 833,
+   "description": "the channel digest's re-adoption (Synced) made the same prune and dials inline",
+   "corpus": [],
+   "merge_commit": "e99fb98ead4adbc778ec608134c762693f71ffe8"
+  },
+  {
+   "signature": "O11-loop-budget:ctl/Exec",
+   "status": "fixed",
+   "pr": 834,
+   "description": "warm-link control requests (exec, pty, warm send, open, fleet-rendezvous) resolved the link with store reads inline in the ctl branch",
+   "corpus": [],
+   "merge_commit": "2d1bf00e375b62b89f0ea7f9d9fbe5b55dc6f944"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Control:file-offer",
+   "status": "fixed",
+   "pr": 835,
+   "description": "the file-offer handler decided the transfer gate on inline store reads (slow-store A/B)",
+   "corpus": [],
+   "merge_commit": "c816ca7d19b0310baeb3832d5c8ced31347f801b"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Signal",
+   "status": "fixed",
+   "pr": 836,
+   "description": "off-loop store reads were not tied to the request that queued them; slow-store A/B showed handler/Signal 1/48 on main, 0/48 after",
+   "corpus": [],
+   "merge_commit": "8f22a21a8b1009bc314f94f91fd4aaf532e9aef4"
+  },
+  {
+   "signature": "O11-loop-budget:handler/Signal",
+   "status": "fixed",
+   "pr": 839,
+   "description": "follow-up hardening of #836: read-lane backoff, stuck-lane report in status/doctor, held backlog bound (no separate chaos finding)",
+   "corpus": [],
+   "merge_commit": "cef079dcc7bdf17903c8a115daab90a90e9df0fa"
+  },
+  {
+   "signature": "O12-redial-departed",
+   "status": "fixed",
+   "pr": 735,
+   "description": "the owner re-dialled every departed visitor sid forever and filled its link table",
+   "corpus": [
+    "transient-visitors-sequential.json"
+   ],
+   "merge_commit": "6031d266a1d886492f63dfb2e6757d897433aa62"
+  },
+  {
+   "signature": "O13-enrollment-starved:refused-after-engaged",
+   "status": "fixed",
+   "pr": 735,
+   "description": "with ~12 zombie links in its 16-slot table the owner timed out new enrollments",
+   "corpus": [
+    "transient-visitors-sequential.json"
+   ],
+   "merge_commit": "6031d266a1d886492f63dfb2e6757d897433aa62"
+  },
+  {
+   "signature": "O13-enrollment-starved:probe-refused",
+   "status": "fixed",
+   "pr": 735,
+   "description": "the final probe visitor could not enroll after the others left (link table starved)",
+   "corpus": [
+    "transient-visitors-sequential.json"
+   ],
+   "merge_commit": "6031d266a1d886492f63dfb2e6757d897433aa62"
+  },
+  {
+   "signature": "O12-redial-departed",
+   "status": "fixed",
+   "pr": 740,
+   "description": "warm-hold re-dialled departed visitor sids from a roster entry that never went away (4/4 on main after #735)",
+   "corpus": [
+    "transient-visitors-sequential.json"
+   ],
+   "merge_commit": "43ec7a966ea4dccd20b7dc873d8ceafaa22cbc71"
+  },
+  {
+   "signature": "O7-false-success:send[stdout]:owner->delegate",
+   "status": "fixed",
+   "pr": 746,
+   "description": "a path promote re-offered the transfer and opened a second stdout sink while both ends said verified (gate T3/T3b)",
+   "corpus": [
+    "send-stdout.json",
+    "send-stdout-promote.json"
+   ],
+   "merge_commit": "2912d65b3e2e907cdd24c0f1385d43c013549bdf"
+  },
+  {
+   "signature": "O14-failed-unfaulted:send:owner->delegate:permission-denied-os-error-n",
+   "status": "fixed",
+   "pr": 751,
+   "description": "receive -o - reopened /dev/stdout and touched the directory: every code receive to stdout failed with Permission denied",
+   "corpus": [],
+   "merge_commit": "810df191b41ae9978fe8475f789c759fba829d0e"
+  },
+  {
+   "signature": "O2-hang:send:owner->delegate:fault-window",
+   "status": "fixed",
+   "pr": 748,
+   "description": "a send started during a server outage met the receiver on the LAN, lost that link and never re-dialled the server once it was back",
+   "corpus": [
+    "send-started-during-server-outage.json"
+   ],
+   "merge_commit": "956f6705fa921b1168d5271d669c4870e02a8b4a",
+   "catch_check": "catch check (revert the fix, replay): #748's own schedule no longer replayed after #754 (0/12); cold sends added in #791"
+  },
+  {
+   "signature": "O15-no-recovery-in-op:send[cold]:owner->delegate:the-receiver-is-unreachable-it-disconnected-and-did",
+   "status": "fixed",
+   "pr": 794,
+   "description": "a cold send's LAN link cut while the server was down: the relinked receiver under a new pid was kept as a responder while the dead pid was rebuilt",
+   "corpus": [
+    "send-lan-link-lost-during-server-outage.json"
+   ],
+   "merge_commit": "ef5f7d978477f0a88704bf2f097e8a4c629385ad",
+   "catch_check": "catch check (revert the fix, replay): 12/12 O15 on main before the fix (#791)"
+  },
+  {
+   "signature": "O2-hang:send:owner->delegate:fault-window",
+   "status": "fixed",
+   "pr": 752,
+   "description": "a send on a 20% loss / 400 ms link rode a WebRTC data channel at a few hundred B/s and cycled reconnects past 90 s (finding 83e2d5588e)",
+   "corpus": [
+    "send-slow-lossy-link.json"
+   ],
+   "merge_commit": "13207b0c9b53808e67cbf6561994389817e235d5",
+   "catch_check": "catch check (revert the fix, replay): cold variant 8/12 O2 on the revert, 4/12 on main (#791)"
+  },
+  {
+   "signature": "O2-hang:send:owner->delegate:fault-window",
+   "status": "fixed",
+   "pr": 759,
+   "description": "a lost warm link was bounded only by the 120 s rejoin window, not one down clock",
+   "corpus": [
+    "send-warm-link-lost-receiver-online.json",
+    "send-warm-link-lost-during-outage.json"
+   ],
+   "merge_commit": "9a0e4b22ada845b16f3ace50725c8fec200013a7"
+  },
+  {
+   "signature": "O2-hang:send:owner->delegate:fault-window",
+   "status": "fixed",
+   "pr": 822,
+   "description": "a link back after an outage was taken as the receiver back before it answered; the offer never came back",
+   "corpus": [
+    "send-warm-link-lost-during-outage.json"
+   ],
+   "merge_commit": "8b5782f7afa2b9c9e08cecda58bbf3660b330f70"
+  },
+  {
+   "signature": "O2-hang:send:owner->delegate:fault-window",
+   "status": "fixed",
+   "pr": 827,
+   "description": "a warm link heard (state frames) but carrying none of the transfer for ~40 s did not count as down",
+   "corpus": [
+    "send-warm-link-heard-no-progress.json"
+   ],
+   "merge_commit": "eafad4aa7471dc4e554857948812a3db41128b6e"
+  },
+  {
+   "signature": "O14-failed-unfaulted:send:owner->delegate:the-warm-link-to-the-daemon-is-closed",
+   "status": "fixed",
+   "pr": 773,
+   "description": "a warm link that died between adoption and the offer's first write ended the send instead of being dropped",
+   "corpus": [
+    "send-warm-link-dies-at-first-write.json"
+   ],
+   "merge_commit": "09029895bb1666ceaabf3817b46805f339a83d46",
+   "catch_check": "catch check (revert the fix, replay): O14 12/12 on the revert, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O1-first-try-after-heal:send:owner->delegate:rc1",
+   "status": "fixed",
+   "pr": 773,
+   "description": "after-heal form of #773: the first send after heal failed with 'the warm link to the daemon is closed'",
+   "corpus": [
+    "send-warm-link-dies-at-first-write.json"
+   ],
+   "merge_commit": "09029895bb1666ceaabf3817b46805f339a83d46"
+  },
+  {
+   "signature": "O14-failed-unfaulted:send:owner->delegate:the-receiver-is-unreachable-it-disconnected-and-did",
+   "status": "fixed",
+   "pr": 841,
+   "description": "warm reuse placed a send on a link to a `tunlion shell`/exec client of the device, not its daemon; the offer was never answered",
+   "corpus": [
+    "send-beside-held-client-link.json"
+   ],
+   "merge_commit": "597de21d4f649f8d6840de0c76dbcb0235361da0"
+  },
+  {
+   "signature": "O14-failed-unfaulted:exec[one-shot]:delegate->delegate:couldn-t-reach-q-in-ns",
+   "status": "fixed",
+   "pr": 757,
+   "description": "a one-shot fleet dialer (no local daemon) to a sibling was not answered reliably (Revoke Gates sibling shell)",
+   "corpus": [
+    "exec-oneshot-fleet-sibling.json"
+   ],
+   "merge_commit": "8def1784ae0e4d1ee14c642a2a5f08a627efdb38",
+   "catch_check": "catch check (revert the fix, replay): 9/12 O14 on the revert, 0/12 on main (#789)"
+  },
+  {
+   "signature": "O14-failed-unfaulted:exec[one-shot]:delegate->owner:no-answer-from-q-over-the-link",
+   "status": "fixed",
+   "pr": 757,
+   "description": "the #757 one-shot dial answered with 'no answer over the link'",
+   "corpus": [
+    "exec-oneshot-fleet-sibling.json"
+   ],
+   "merge_commit": "8def1784ae0e4d1ee14c642a2a5f08a627efdb38"
+  },
+  {
+   "signature": "O14-failed-unfaulted:exec[bulk]:delegate->owner:link-to-q-died-during-exec-the-warm",
+   "status": "fixed",
+   "pr": 760,
+   "description": "exec output had no flow control: a slow reader overflowed the stream and the CLI said the warm link died",
+   "corpus": [
+    "exec-bulk-output-slow-reader.json"
+   ],
+   "merge_commit": "ed62fea0c730d102cd064cbcabbc90e985abe406",
+   "catch_check": "catch check (revert the fix, replay): 12/12 O14 on the revert, 0/12 on main (#790)"
+  },
+  {
+   "signature": "O14-failed-unfaulted:exec[bulk]:delegate->delegate:link-to-q-died-during-exec-the-warm",
+   "status": "fixed",
+   "pr": 760,
+   "description": "exec output had no flow control: a slow reader overflowed the stream and the CLI said the warm link died",
+   "corpus": [
+    "exec-bulk-output-slow-reader.json"
+   ],
+   "merge_commit": "ed62fea0c730d102cd064cbcabbc90e985abe406",
+   "catch_check": "catch check (revert the fix, replay): 12/12 O14 on the revert, 0/12 on main (#790)"
+  },
+  {
+   "signature": "O14-failed-unfaulted:exec[bulk,one-shot]:delegate->owner:link-to-q-died-during-exec-the-warm",
+   "status": "fixed",
+   "pr": 760,
+   "description": "exec output had no flow control: a slow reader overflowed the stream and the CLI said the warm link died",
+   "corpus": [
+    "exec-bulk-output-slow-reader.json"
+   ],
+   "merge_commit": "ed62fea0c730d102cd064cbcabbc90e985abe406",
+   "catch_check": "catch check (revert the fix, replay): 12/12 O14 on the revert, 0/12 on main (#790)"
+  },
+  {
+   "signature": "O16-signaling-unheard",
+   "status": "fixed",
+   "pr": 761,
+   "description": "no kernel bound on unacknowledged signaling writes: a resumed daemon said connected while its socket sat in retransmit backoff",
+   "corpus": [
+    "signaling-write-lost-in-outage-slow-watchdog.json"
+   ],
+   "merge_commit": "5b4211895858d79ea751b7a540b91b1de47c4d77",
+   "catch_check": "catch check (revert the fix, replay): O16 12/12 on the revert, 0/12 on main (#840)"
+  },
+  {
+   "signature": "O1-first-try-after-heal:exec:delegate->owner:rc6",
+   "status": "fixed",
+   "pr": 761,
+   "description": "after heal, exec to a daemon resumed after the network healed timed out twice (its answers queued behind a lost signaling write)",
+   "corpus": [
+    "thaw-after-isolation-exec.json",
+    "thaw-after-isolation-exec-late-freeze.json"
+   ],
+   "merge_commit": "5b4211895858d79ea751b7a540b91b1de47c4d77"
+  },
+  {
+   "signature": "O3-unresponsive",
+   "status": "fixed",
+   "pr": 762,
+   "description": "a daemon misread /proc/locks under lock churn and never served its control socket",
+   "corpus": [
+    "daemon-restart-under-lock-churn.json"
+   ],
+   "merge_commit": "baf5be515af385c89472a2439ef5556d29a71fcf",
+   "catch_check": "catch check (revert the fix, replay): 1/12 on the revert, 0/12 on main (#793)"
+  },
+  {
+   "signature": "O3b-unresponsive-during-network-fault",
+   "status": "fixed",
+   "pr": 762,
+   "description": "status said the daemon was not responding (the #762 daemon that never served its socket)",
+   "corpus": [
+    "daemon-restart-under-lock-churn.json"
+   ],
+   "merge_commit": "baf5be515af385c89472a2439ef5556d29a71fcf"
+  },
+  {
+   "signature": "O3-unresponsive-at-start",
+   "status": "fixed",
+   "pr": 762,
+   "description": "until 2026-11-26 every case refused at baseline: the daemon misread /proc/locks and did not serve its socket",
+   "corpus": [],
+   "merge_commit": "baf5be515af385c89472a2439ef5556d29a71fcf"
+  },
+  {
+   "signature": "O2-hang:send[cold]:owner->delegate:fault-window",
+   "status": "known-flaky",
+   "pr": 791,
+   "description": "a cold send on a 20% loss / 400 ms link still running at 90 s in 4/12 on main: debug replays show it progressing through 7-31 s stalls, reconnects and resumes, not stuck (reported in #791, not fixed)",
+   "corpus": [
+    "send-slow-lossy-link.json"
+   ]
+  },
+  {
+   "signature": "O14-failed-unfaulted:send:delegate->owner:this-capability-is-outside-the-device-s-invitation",
+   "status": "by-design",
+   "pr": 840,
+   "description": "a delegate joined with `--allow shell` has no transfer in its invitation ceiling, so its send is declined by design; chaos now refuses such a schedule (#840)",
+   "corpus": []
+  },
+  {
+   "signature": "O14-failed-unfaulted:send:delegate->delegate:this-capability-is-outside-the-device-s-invitation",
+   "status": "by-design",
+   "pr": 840,
+   "description": "a delegate joined with `--allow shell` has no transfer in its invitation ceiling, so its send is declined by design; chaos now refuses such a schedule (#840)",
+   "corpus": []
+  },
+  {
+   "signature": "O11-loop-budget:warm-hold",
+   "status": "open",
+   "pr": null,
+   "description": "warm-hold stretch over the loop budget; observed 8 times on branch commits (9a75c4b61 lan-dial debug, 248ecb623 and 1005a6855 A/B schedules), not yet on main; under investigation there",
+   "corpus": [],
+   "owner": "agent-ae267043fbaf851af"
+  },
+  {
+   "signature": "O15-no-recovery-in-op:send:owner->delegate:the-receiver-is-unreachable-it-disconnected-and-did",
+   "status": "open",
+   "pr": null,
+   "description": "a warm send that a fault overlapped failed 30 s after heal with the receiver unreachable; observed on the A/B branch commits 248ecb623 and 1005a6855; under investigation there",
+   "corpus": [],
+   "owner": "agent-ae267043fbaf851af"
+  }
+ ]
+}

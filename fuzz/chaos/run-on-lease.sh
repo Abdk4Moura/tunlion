@@ -23,6 +23,13 @@
 #      full logs only for runs with findings, logs gzipped, --max-out-mib);
 #      a tarball over CHAOS_MAX_JOB_MIB (default 96) is not fetched whole:
 #      the essentials come back, the rest stays on the worker, loudly.
+#   6. absorb the job into the SHARED STORE (CHAOS_STORE, default ~/chaos-store:
+#      /root/chaos-store on do-vm) under its flock: coverage, grown schedules
+#      and every finding's signature, so the next job of ANY agent starts from
+#      it. A snapshot of the store is shipped with the source (as
+#      fuzz/chaos/store/), so explore skips behaviour another worktree's job
+#      already covered and findings are tagged NEW / KNOWN-OPEN / REGRESSION.
+#      CHAOS_STORE=off disables both.
 set -euo pipefail
 # Bash reads a script while it runs it, so editing this file during a campaign
 # breaks the running copy (it did, on 2026-11-25). Run from a private copy.
@@ -73,6 +80,17 @@ fi
 JOB="chaos-$SHA-$MODE-$(date +%s)-$$"   # pid: two runs started in the same second must not share a job dir
 TAR=$(mktemp -d)/"$JOB.tar"
 git -C "$ROOT" archive --format=tar HEAD -o "$TAR"
+STORE=${CHAOS_STORE:-$HOME/chaos-store}
+if [ "$STORE" != off ] && { [ -e "$STORE/seen.json" ] || [ -e "$STORE/findings.json" ]; }; then
+  SNAP=$(mktemp -d)
+  if META=$(python3 -I "$ROOT/fuzz/chaos/absorb.py" --store "$STORE" --snapshot "$SNAP/fuzz/chaos/store") \
+      && tar -rf "$TAR" -C "$SNAP" fuzz/chaos/store; then
+    echo "== shipping a snapshot of the shared store $STORE: $META"
+  else
+    echo "== WARNING: could not snapshot the shared store $STORE; explore covers only the repo's seen.json" >&2
+  fi
+  rm -rf "$SNAP"
+fi
 echo "== ship $SHA ($(du -h "$TAR" | cut -f1)) to $WORKER"
 tunlion send "$TAR" --to "$WORKER" --timeout 240 --json >/dev/null
 rm -f "$TAR"; rmdir "$(dirname "$TAR")" 2>/dev/null || true   # 43 MB per run; they filled /tmp
@@ -136,7 +154,7 @@ tar -C "\$job" -czf "\$job/out.tgz" out
 # The essentials (verdicts, findings with their logs, grown corpus) in a small
 # tarball fetched first: the exec channel can drop a long stream, and losing
 # the per-run records must never cost the findings.
-( cd "\$job" && tar -czf out-essential.tgz --ignore-failed-read \$(ls -d out/summary.json out/seen.json out/throughput.json out/replay-rates.json out/canary.json out/hookcheck.json out/retention.json out/findings out/corpus-grown 2>/dev/null) )
+( cd "\$job" && tar -czf out-essential.tgz --ignore-failed-read \$(ls -d out/summary.json out/seen.json out/throughput.json out/replay-rates.json out/canary.json out/hookcheck.json out/retention.json out/ledger.json out/findings out/corpus-grown 2>/dev/null) )
 echo "CHAOS_RC=\$rc"
 echo "CHAOS_OUT=\$job/out.tgz"
 echo "CHAOS_OUT_ESSENTIAL=\$job/out-essential.tgz"
@@ -185,6 +203,12 @@ if [ -n "$OUT" ]; then
       || echo "== full results did not come back whole (the exec stream dropped); they stay on $WORKER at $OUT"
   fi
   grep -h 'RETENTION WARNING' "$LOG" | sort -u | sed 's/^/== /' || true
+  if [ "$STORE" != off ] && [ -d "$DEST" ]; then
+    python3 -I "$ROOT/fuzz/chaos/absorb.py" --store "$STORE" --worktree "$ROOT" "$DEST" 2>&1 | sed 's/^/== store: /' \
+      || echo "== WARNING: could not absorb $DEST into the shared store $STORE"
+  fi
+  grep -h 'REGRESSION' "$LOG" | sort -u | sed 's/^/== /' || true
   echo "== explain it: python3 -I fuzz/chaos/explain.py $DEST"
+  echo "== known?     python3 -I fuzz/chaos/explain.py --known $DEST"
 fi
 exit "${RC:-3}"
