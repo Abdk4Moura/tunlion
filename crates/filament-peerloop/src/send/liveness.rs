@@ -142,6 +142,27 @@ impl DownClock {
         silent: Option<std::time::Duration>,
         window: std::time::Duration,
     ) -> bool {
+        self.observe_owed(now, down, silent, false, window)
+    }
+
+    /// [`DownClock::observe`], told whether the receiver owes this send an
+    /// answer (`owed`: an offer, first or resume, it has not answered). While
+    /// an episode is open and an answer is owed, a link that reads up, even one
+    /// whose receiver talks on it, is not the receiver back: the clock keeps
+    /// running until it answers. A daemon whose `state` frames trickle through
+    /// a lossy path is alive, but a send whose re-offer it never answers is
+    /// not being received (2026-11-28, send-warm-link-lost-during-outage: the
+    /// warm send rode the daemon's repaired local-network link, bravo's state
+    /// frames kept it reading heard, the re-offer went unanswered and the send
+    /// ran past 90 s).
+    pub fn observe_owed(
+        &mut self,
+        now: std::time::Instant,
+        down: bool,
+        silent: Option<std::time::Duration>,
+        owed: bool,
+        window: std::time::Duration,
+    ) -> bool {
         let silent_out = silent.filter(|s| *s >= window);
         if down || silent_out.is_some() {
             self.up_since = None;
@@ -166,6 +187,9 @@ impl DownClock {
         }
         if self.down_since.is_none() {
             return false;
+        }
+        if owed {
+            return true;
         }
         // An episode is open and the link reads up. A receiver that answered
         // the link's opening exchange and then went quiet is not back: under
@@ -461,6 +485,46 @@ mod tests {
         assert!(c.observe(ms(82_600), false, Some(LINK_UP_HEARD), w), "silent 20 s: down");
         assert_eq!(c.down_since(), Some(ms(29_000)), "on the episode's own clock");
         assert!(c.expired(ms(82_600), w), "down since 29 s, window 45 s: the send ends");
+    }
+
+    /// The 2026-11-28 replay of send-warm-link-lost-during-outage on the first
+    /// version of this fix (987027d8c, ci-worker-dovm-4, 3 of 24 still O2):
+    /// the warm send rode the daemon's repaired local-network link, bravo's
+    /// state frames kept arriving now and then, and the re-offer was never
+    /// answered. A receiver that talks but does not answer the offer it owes
+    /// is not back: the episode keeps its clock and the send ends. The answer
+    /// ends that, and the link is then judged as any other.
+    #[test]
+    fn a_link_back_whose_receiver_owes_an_answer_is_still_down() {
+        use std::time::{Duration, Instant};
+        let w = LINK_DOWN_WINDOW;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = DownClock::default();
+        assert!(c.observe_owed(at(10), true, None, true, w), "the warm link is gone");
+        // Up at 37 s; the receiver is heard every few seconds, the re-offer
+        // made on it is never answered.
+        for s in 37..=56 {
+            let silent = Some(Duration::from_secs(s % 4));
+            assert!(c.observe_owed(at(s), false, silent, true, w), "{s}s: the offer is owed");
+        }
+        assert_eq!(c.down_since(), Some(at(10)));
+        assert!(c.expired(at(56), w), "down since 10 s, window 45 s: the send ends");
+        // The same link whose receiver answers at 40 s is back once it has
+        // been up 10 s and is still heard.
+        let mut c = DownClock::default();
+        c.observe_owed(at(10), true, None, true, w);
+        assert!(c.observe_owed(at(37), false, Some(Duration::ZERO), true, w));
+        assert!(c.observe_owed(at(39), false, Some(Duration::from_secs(1)), true, w));
+        assert!(!c.observe_owed(at(40), false, Some(Duration::ZERO), false, w), "answered");
+        assert_eq!(c.down_since(), Some(at(10)));
+        assert!(!c.observe_owed(at(47), false, Some(Duration::ZERO), false, w));
+        assert_eq!(c.down_since(), None, "answered, up 10 s and heard: the clock restarts");
+        // Outside an episode an owed answer changes nothing (the no-answer
+        // bound covers a first offer).
+        let mut c = DownClock::default();
+        assert!(!c.observe_owed(at(5), false, Some(Duration::from_secs(1)), true, w));
+        assert_eq!(c.down_since(), None);
     }
 
     /// Silence on a transport that does not track it, from the frames the

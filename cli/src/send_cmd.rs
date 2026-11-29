@@ -989,6 +989,10 @@ pub(crate) async fn send_cmd(
         .map(Duration::from_secs)
         .unwrap_or(SEND_ANSWER_WAIT);
     let mut answer_clock: Option<Instant> = None;
+    // Offers (first ones and resumes) the receiver has not answered yet, by id.
+    // While one is owed, a link that came back after an outage is not the
+    // receiver back (send_liveness::DownClock::observe).
+    let mut owed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The last moment the link to the receiver was seen down. An offer that
     // went unanswered while it was down was most likely never delivered, so
     // the no-answer bound says so instead of blaming the receiver's disk
@@ -1177,7 +1181,13 @@ pub(crate) async fn send_cmd(
             }
             None => (established, None),
         };
-        let link_down = down_clock.observe(Instant::now(), transport_down, silent, down_window);
+        let answer_owed = {
+            let out = outgoing.lock().await;
+            owed.retain(|id| out.iter().any(|o| o.id == *id && !o.done && !o.declined));
+            !owed.is_empty()
+        };
+        let link_down =
+            down_clock.observe_owed(Instant::now(), transport_down, silent, answer_owed, down_window);
         if link_down {
             link_seen_down = Some(Instant::now());
             let unfinished = outgoing.lock().await.iter().any(|o| !o.done && !o.declined);
@@ -2513,6 +2523,7 @@ pub(crate) async fn send_cmd(
                             offer_failed = Some(e);
                             break;
                         }
+                        owed.insert(o.id.clone());
                         if answer_clock.is_none() {
                             answer_clock = Some(Instant::now());
                         }
@@ -2895,6 +2906,7 @@ pub(crate) async fn send_cmd(
                     }
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
+                    owed.remove(v["id"].as_str().unwrap_or_default());
                     // `--remember <name>`: hand the code's peer a FRESH long-lived
                     // pair secret over this mutually authenticated link, and keep
                     // our half under <name>. This is a separate, explicit trust
@@ -3020,6 +3032,7 @@ pub(crate) async fn send_cmd(
                     }
                     answer_clock = Some(Instant::now());
                     receiver_asking = false;
+                    owed.remove(id);
                     if let AnswerEffect::Applied { index, was_settled } = effect {
                         let o = &out[index];
                         // A refusal carries the receiver's reason: say it, in its
@@ -3073,6 +3086,7 @@ pub(crate) async fn send_cmd(
                     }
                     receiver_asking = true;
                     answer_clock = Some(Instant::now());
+                    owed.remove(v["id"].as_str().unwrap_or_default());
                 }
                 // P4 (delivery-ack): the receiver computed the whole-file sha256
                 // of every byte it received and it MATCHED our offered digest,
@@ -3093,6 +3107,7 @@ pub(crate) async fn send_cmd(
                         continue;
                     }
                     answer_clock = Some(Instant::now());
+                    owed.remove(id);
                     // Additive: a receiver that reports the name it stored the
                     // file under says so here; an older one omits it.
                     if let Some(stored) = v["stored"].as_str() {
@@ -3269,7 +3284,9 @@ pub(crate) async fn send_cmd(
                                     o.full.as_deref(),
                                     true,
                                 );
-                                let _ = t.send_control(&offer).await;
+                                if t.send_control(&offer).await.is_ok() {
+                                    owed.insert(o.id.clone());
+                                }
                             }
                         }
                     }
