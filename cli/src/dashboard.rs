@@ -24,7 +24,8 @@
 //! request cannot smuggle a flag in.
 
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
+use crate::api_types as api;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -223,18 +224,19 @@ fn known_device(name: &str) -> bool {
 
 /// The argument vector for an action, or why it is refused. Pure, so the
 /// whitelist is tested without running anything.
-pub(crate) fn action_argv(verb: &str, a: &Value, is_known: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
-    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let verb = a.verb.as_str();
+    let opt = |v: &Option<String>| v.clone().unwrap_or_default();
     let device = || -> Result<String, String> {
-        let d = s("device");
+        let d = opt(&a.device);
         if is_known(&d) { Ok(d) } else { Err(format!("No device named '{d}' here.")) }
     };
     let cap = || -> Result<String, String> {
-        let c = s("cap");
+        let c = opt(&a.cap);
         if valid_cap(&c) { Ok(c) } else { Err("That is not a capability name.".to_string()) }
     };
     let id = || -> Result<String, String> {
-        a.get("id").and_then(Value::as_u64).map(|n| n.to_string()).ok_or_else(|| "A request id is a number.".to_string())
+        a.id.map(|n| n.to_string()).ok_or_else(|| "A request id is a number.".to_string())
     };
     let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     Ok(match verb {
@@ -245,7 +247,7 @@ pub(crate) fn action_argv(verb: &str, a: &Value, is_known: &dyn Fn(&str) -> bool
         // The ladder: one step, or `to` a named rung.
         "promote" | "demote" => {
             let d = device()?;
-            let to = s("to");
+            let to = opt(&a.to);
             let mut argv = [vec![verb.to_string()], vec![d]].concat();
             if !to.is_empty() {
                 let Some(r) = crate::ladder::Rung::parse(&to) else {
@@ -258,7 +260,7 @@ pub(crate) fn action_argv(verb: &str, a: &Value, is_known: &dyn Fn(&str) -> bool
         }
         "forget" => [v(&["devices", "forget"]), vec![device()?], v(&["-y"])].concat(),
         "approve" => {
-            let (i, c, dur) = (id()?, cap()?, s("for"));
+            let (i, c, dur) = (id()?, cap()?, opt(&a.for_));
             if !valid_duration(&dur) {
                 return Err("Pick how long: for example 1h, 1d or 7d.".to_string());
             }
@@ -269,7 +271,7 @@ pub(crate) fn action_argv(verb: &str, a: &Value, is_known: &dyn Fn(&str) -> bool
         // free-form string, so nothing the page sends can become a flag. The
         // CLI then refuses an id that is not outstanding.
         "withdraw" => {
-            let inv = s("invite");
+            let inv = opt(&a.invite);
             if inv.len() != 12 || !inv.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
                 return Err("That is not an invitation id.".to_string());
             }
@@ -280,25 +282,20 @@ pub(crate) fn action_argv(verb: &str, a: &Value, is_known: &dyn Fn(&str) -> bool
 }
 
 /// `add --out` for an invitation. Returns the argv and the file it writes.
-pub(crate) fn invite_argv(a: &Value, out: &std::path::Path) -> Result<Vec<String>, String> {
-    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let kind = s("kind");
+pub(crate) fn invite_argv(a: &api::InviteRequest, out: &std::path::Path) -> Result<Vec<String>, String> {
+    let kind = a.kind.clone();
     if !matches!(kind.as_str(), "person" | "device" | "runner") {
         return Err("Pick who it is for: a person, one of your devices, or a machine.".to_string());
     }
-    let name = s("name");
+    let name = a.name.clone();
     if !valid_new_name(&name) {
         return Err("Give it a short name: letters, digits, dot, dash.".to_string());
     }
-    let expires = s("expires");
+    let expires = a.expires.clone();
     if !valid_duration(&expires) {
         return Err("Pick when it ends: for example 1d or 7d.".to_string());
     }
-    let caps: Vec<String> = a
-        .get("allow")
-        .and_then(Value::as_array)
-        .map(|xs| xs.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    let caps: Vec<String> = a.allow.clone();
     if caps.iter().any(|c| !valid_cap(c)) {
         return Err("One of the capabilities is not a capability name.".to_string());
     }
@@ -393,38 +390,40 @@ fn clean_text_keep_all(s: &str) -> String {
     out
 }
 
-async fn state_json() -> Value {
+async fn state_json() -> api::State<Value, Value, Value, Value> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
     let perms: Vec<Value> = crate::device_perms::all_device_perms(now).iter().map(crate::device_perms::to_json).collect();
     let pending = crate::ctl::try_list_pending().await;
-    let requests: Vec<Value> = pending
+    let requests: Vec<api::Ask> = pending
         .as_ref()
         .map(|v| {
             crate::request_entries(v, false)
                 .into_iter()
-                .map(|r| json!({ "id": r.id, "peer": r.peer, "capability": r.capability, "ago": r.ago }))
+                .map(|r| api::Ask { ago: r.ago, capability: r.capability, id: r.id, peer: r.peer })
                 .collect()
         })
         .unwrap_or_default();
-    json!({
-        "ok": true,
-        "now": now,
-        "me": {
-            "name": crate::display_name(),
-            "owner": crate::load_owner_key().is_some(),
-            "identity": crate::identity_flow::has_identity(),
+    api::State {
+        api_version: api::API_VERSION,
+        daemon: api::DaemonState { answering: pending.is_some(), running: crate::shell_support::daemon_alive().is_some() },
+        devices,
+        history: daemon_log_tail(300),
+        invitations: crate::armed::outstanding().iter().map(|o| o.to_json()).collect(),
+        ladder: crate::ladder::dashboard_ladder(),
+        me: api::Me {
+            identity: crate::identity_flow::has_identity(),
+            name: crate::display_name(),
+            owner: crate::load_owner_key().is_some(),
         },
-        "daemon": { "running": crate::shell_support::daemon_alive().is_some(), "answering": pending.is_some() },
-        "devices": devices,
-        "perms": perms,
-        "ladder": crate::ladder::dashboard_ladder(),
-        "invitations": crate::armed::outstanding().iter().map(|o| o.to_json()).collect::<Vec<_>>(),
-        "requests": requests,
-        "history": daemon_log_tail(300),
-    })
+        now,
+        ok: true,
+        perms,
+        requests,
+    }
 }
+
 
 // ---------------------------------------------------------------------------
 // A spoken pairing code: `add --word <words>` run as a child that waits for the
@@ -443,53 +442,48 @@ pub(crate) type Codes = Arc<Mutex<Option<CodeJob>>>;
 
 /// argv for a pairing code (`person` pairs only; `device` enrols into your
 /// devices and needs the owner key, as `add --for device` does).
-pub(crate) fn code_argv(a: &Value, words: &str) -> Result<Vec<String>, String> {
-    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let kind = s("kind");
+pub(crate) fn code_argv(a: &api::CodeRequest, words: &str) -> Result<Vec<String>, String> {
+    let kind = a.kind.clone();
     if !matches!(kind.as_str(), "person" | "device") {
         return Err("Pick who it is for: a person or one of your devices.".to_string());
     }
-    let name = s("name");
+    let name = a.name.clone();
     if !valid_new_name(&name) {
         return Err("Give it a short name: letters, digits, dot, dash.".to_string());
     }
     Ok(vec!["add".into(), "--for".into(), kind, "--name".into(), name, "--word".into(), words.to_string()])
 }
 
-fn qr_cells(text: &str) -> Value {
-    match qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M) {
-        Ok(c) => {
-            let w = c.width();
-            let cells: String = (0..w * w).map(|i| if c[(i % w, i / w)] == qrcode::Color::Dark { '1' } else { '0' }).collect();
-            json!({ "width": w, "cells": cells })
-        }
-        Err(_) => Value::Null,
-    }
+fn qr_cells(text: &str) -> Option<api::Qr> {
+    let c = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let w = c.width();
+    let cells: String = (0..w * w).map(|i| if c[(i % w, i / w)] == qrcode::Color::Dark { '1' } else { '0' }).collect();
+    Some(api::Qr { cells, width: w })
 }
 
-async fn start_code(codes: &Codes, a: &Value) -> Resp {
+async fn start_code(codes: &Codes, a: &api::CodeRequest) -> Resp {
     {
         let g = codes.lock().unwrap();
         if let Some(j) = g.as_ref() {
             if j.done.is_none() {
-                return Resp::json(400, json!({"ok": false, "error": format!("A code for {} is still open. Cancel it first.", j.name)}));
+                return Resp::typed(400, &api::ErrorReply::new(format!("A code for {} is still open. Cancel it first.", j.name)));
             }
         }
     }
     let words = filament_pair::words::mint_words();
     let argv = match code_argv(a, &words) {
         Ok(v) => v,
-        Err(msg) => return Resp::json(400, json!({"ok": false, "error": msg})),
+        Err(msg) => return Resp::typed(400, &api::ErrorReply::new(msg)),
     };
     let mut cmd = match self_command() {
         Ok(c) => c,
-        Err(e) => return Resp::json(200, json!({"ok": false, "message": format!("cannot find this program on disk: {e}")})),
+        Err(e) => return Resp::typed(200, &api::MessageReply::failed(format!("cannot find this program on disk: {e}"))),
     };
     let log = crate::settings::config_dir().join(format!("dashboard-code-{}.log", random_hex(6)));
     let Ok(out) = std::fs::File::create(&log) else {
-        return Resp::json(200, json!({"ok": false, "message": "could not write in the config dir"}));
+        return Resp::typed(200, &api::MessageReply::failed("could not write in the config dir"));
     };
-    let err = match out.try_clone() { Ok(f) => f, Err(_) => return Resp::json(200, json!({"ok": false})) };
+    let err = match out.try_clone() { Ok(f) => f, Err(_) => return Resp::typed(200, &api::MessageReply::failed("could not write in the config dir")) };
     let child = cmd
         .args(&argv)
         .stdin(std::process::Stdio::null())
@@ -499,7 +493,7 @@ async fn start_code(codes: &Codes, a: &Value) -> Resp {
         .spawn();
     let mut child = match child {
         Ok(c) => c,
-        Err(e) => return Resp::json(200, json!({"ok": false, "message": format!("could not start the command: {e}")})),
+        Err(e) => return Resp::typed(200, &api::MessageReply::failed(format!("could not start the command: {e}"))),
     };
     let name = argv[4].clone();
     let kind = argv[2].clone();
@@ -551,23 +545,26 @@ async fn start_code(codes: &Codes, a: &Value) -> Resp {
         }
     });
     match code {
-        Some(c) => Resp::json(200, json!({"ok": true, "code": c, "name": name, "qr": qr_cells(&c)})),
-        None => Resp::json(200, json!({"ok": false, "message": "no code was shown"})),
+        Some(c) => {
+            let qr = qr_cells(&c);
+            Resp::typed(200, &api::CodeStarted { code: c, name, ok: true, qr })
+        }
+        None => Resp::typed(200, &api::MessageReply::failed("no code was shown")),
     }
 }
 
-fn code_status(codes: &Codes) -> Value {
+fn code_status(codes: &Codes) -> api::CodeStatus {
     match codes.lock().unwrap().as_ref() {
-        None => json!({"ok": true, "active": false}),
-        Some(j) => json!({
-            "ok": true,
-            "active": j.done.is_none(),
-            "name": j.name,
-            "kind": j.kind,
-            "code": j.code,
-            "qr": j.code.as_deref().map(qr_cells),
-            "done": j.done.as_ref().map(|(rc, said)| json!({"ok": *rc == 0, "exit": rc, "message": said})),
-        }),
+        None => api::CodeStatus::Idle { active: false, ok: true },
+        Some(j) => api::CodeStatus::Job {
+            active: j.done.is_none(),
+            code: j.code.clone(),
+            done: j.done.as_ref().map(|(rc, said)| api::CodeDone { exit: *rc, message: said.clone(), ok: *rc == 0 }),
+            kind: j.kind.clone(),
+            name: j.name.clone(),
+            ok: true,
+            qr: j.code.as_deref().and_then(qr_cells),
+        },
     }
 }
 
@@ -599,9 +596,17 @@ impl Resp {
         let reason = match status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", _ => "Error" };
         Resp { status, reason, ctype: "application/json", body: v.to_string().into_bytes(), extra: Vec::new() }
     }
+    /// A reply body typed in api_types.rs.
+    fn typed<T: serde::Serialize>(status: u16, v: &T) -> Self {
+        let mut r = Resp::json(status, Value::Null);
+        r.body = serde_json::to_vec(v).unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
+        r
+    }
     fn refuse(r: Refusal) -> Self {
         let (status, reason) = r.status();
-        Resp { status, reason, ctype: "application/json", body: json!({"ok": false, "error": r.message()}).to_string().into_bytes(), extra: Vec::new() }
+        let mut out = Resp::typed(status, &api::ErrorReply::new(r.message()));
+        out.reason = reason;
+        out
     }
     fn asset(ctype: &'static str, body: &[u8]) -> Self {
         Resp { status: 200, reason: "OK", ctype, body: body.to_vec(), extra: Vec::new() }
@@ -680,13 +685,13 @@ async fn handle(mut stream: TcpStream, gate: Arc<Mutex<Gate>>, codes: Codes) {
         let me = crate::platform::fs_at::current_uid();
         if let Some(uid) = crate::platform::loopback_peer_uid(peer, local) {
             if uid != me {
-                write_resp(&mut stream, Resp::json(403, json!({"ok": false, "error": "This dashboard belongs to another user."}))).await;
+                write_resp(&mut stream, Resp::typed(403, &api::ErrorReply::new("This dashboard belongs to another user."))).await;
                 return;
             }
         }
     }
     let Some(req) = read_request(&mut stream).await else {
-        write_resp(&mut stream, Resp::json(400, json!({"ok": false, "error": "bad request"}))).await;
+        write_resp(&mut stream, Resp::typed(400, &api::ErrorReply::new("bad request"))).await;
         return;
     };
     let resp = route(req, &gate, &codes).await;
@@ -703,13 +708,10 @@ async fn route(req: Req, gate: &Arc<Mutex<Gate>>, codes: &Codes) -> Resp {
         ("GET", "/dashboard.js") => Resp::asset("text/javascript; charset=utf-8", DASHBOARD_JS),
         ("GET", "/dashboard.css") => Resp::asset("text/css; charset=utf-8", DASHBOARD_CSS),
         ("POST", "/api/session") => {
-            let offered = serde_json::from_slice::<Value>(&req.body)
-                .ok()
-                .and_then(|v| v.get("secret").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
+            let offered = serde_json::from_slice::<api::SessionRequest>(&req.body).map(|s| s.secret).unwrap_or_default();
             match gate.lock().unwrap().redeem(&offered, random_hex(32)) {
                 Ok(token) => {
-                    let mut r = Resp::json(200, json!({"ok": true}));
+                    let mut r = Resp::typed(200, &api::OkReply { ok: true });
                     r.extra.push(("Set-Cookie".into(), format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/")));
                     r
                 }
@@ -722,33 +724,53 @@ async fn route(req: Req, gate: &Arc<Mutex<Gate>>, codes: &Codes) -> Resp {
             }
             api(&req, p, codes).await
         }
-        _ => Resp::json(404, json!({"ok": false, "error": "not found"})),
+        _ => Resp::typed(404, &api::ErrorReply::new("not found")),
+    }
+}
+
+/// A request body read as its API type. A body that does not fit (a string
+/// where a number belongs, say) is refused with the reason, before anything
+/// runs. An empty or non-JSON body reads as the type's empty value, as before.
+fn body_as<T: serde::de::DeserializeOwned + Default>(req: &Req) -> Result<T, Resp> {
+    match serde_json::from_slice::<Value>(&req.body) {
+        Err(_) => Ok(T::default()),
+        Ok(v) => serde_json::from_value(v)
+            .map_err(|e| Resp::typed(400, &api::ErrorReply::new(format!("That request is not shaped right: {e}.")))),
     }
 }
 
 async fn api(req: &Req, path: &str, codes: &Codes) -> Resp {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     match (req.method.as_str(), path) {
-        ("GET", "/api/state") => Resp::json(200, state_json().await),
+        ("GET", "/api/state") => Resp::typed(200, &state_json().await),
         ("POST", "/api/act") => {
-            let verb = body.get("verb").and_then(Value::as_str).unwrap_or("");
-            match action_argv(verb, &body, &known_device) {
+            let body: api::ActRequest = match body_as(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            match action_argv(&body, &known_device) {
                 Ok(argv) => {
                     let (code, said) = run_self(&argv).await;
-                    Resp::json(200, json!({"ok": code == 0, "exit": code, "message": said}))
+                    Resp::typed(200, &api::CommandReply::new(code, said))
                 }
-                Err(msg) => Resp::json(400, json!({"ok": false, "error": msg})),
+                Err(msg) => Resp::typed(400, &api::ErrorReply::new(msg)),
             }
         }
-        ("POST", "/api/code") => start_code(codes, &body).await,
-        ("GET", "/api/code") => Resp::json(200, code_status(codes)),
+        ("POST", "/api/code") => match body_as::<api::CodeRequest>(req) {
+            Ok(b) => start_code(codes, &b).await,
+            Err(r) => r,
+        },
+        ("GET", "/api/code") => Resp::typed(200, &code_status(codes)),
         ("POST", "/api/code/cancel") => {
             cancel_code(codes);
-            Resp::json(200, code_status(codes))
+            Resp::typed(200, &code_status(codes))
         }
         ("POST", "/api/invite") => {
             // A fresh owner-only path in the config dir: `add --out` refuses
             // to overwrite, and the file is removed once read.
+            let body: api::InviteRequest = match body_as(req) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
             let out = crate::settings::config_dir().join(format!("dashboard-invite-{}.txt", random_hex(8)));
             match invite_argv(&body, &out) {
                 Ok(argv) => {
@@ -756,14 +778,15 @@ async fn api(req: &Req, path: &str, codes: &Codes) -> Resp {
                     let text = std::fs::read_to_string(&out).ok();
                     let _ = std::fs::remove_file(&out);
                     match (code, text) {
-                        (0, Some(text)) => Resp::json(200, json!({"ok": true, "invitation": text, "message": said})),
-                        _ => Resp::json(200, json!({"ok": false, "exit": code, "message": said})),
+                        (0, Some(text)) => Resp::typed(200, &api::InviteReply { invitation: text, message: said, ok: true }),
+                        // A zero exit that wrote no file is still a failure.
+                        _ => Resp::typed(200, &api::CommandReply { exit: code, message: said, ok: false }),
                     }
                 }
-                Err(msg) => Resp::json(400, json!({"ok": false, "error": msg})),
+                Err(msg) => Resp::typed(400, &api::ErrorReply::new(msg)),
             }
         }
-        _ => Resp::json(404, json!({"ok": false, "error": "not found"})),
+        _ => Resp::typed(404, &api::ErrorReply::new("not found")),
     }
 }
 
@@ -831,6 +854,51 @@ pub(crate) async fn dashboard_cmd(no_open: bool, port: Option<u16>, server: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// The bytes the page reads did not change when the replies became types:
+    /// these are what `json!` produced before (its maps sort their keys).
+    #[test]
+    fn replies_keep_their_bytes() {
+        let r = Resp::refuse(Refusal::NoSession);
+        assert_eq!((r.status, r.reason), (401, "Unauthorized"));
+        assert_eq!(
+            String::from_utf8(r.body).unwrap(),
+            r#"{"error":"Not signed in. Run `tunlion dashboard` again to open a new link.","ok":false}"#
+        );
+        let r = Resp::typed(200, &api::CommandReply::new(0, "done"));
+        assert_eq!(String::from_utf8(r.body).unwrap(), r#"{"exit":0,"message":"done","ok":true}"#);
+        let c: Codes = Arc::new(Mutex::new(None));
+        assert_eq!(serde_json::to_string(&code_status(&c)).unwrap(), r#"{"active":false,"ok":true}"#);
+        *c.lock().unwrap() = Some(CodeJob { name: "dana".into(), kind: "person".into(), ..Default::default() });
+        cancel_code(&c);
+        assert_eq!(
+            serde_json::to_string(&code_status(&c)).unwrap(),
+            r#"{"active":false,"code":null,"done":{"exit":130,"message":"Cancelled. The code no longer works.","ok":false},"kind":"person","name":"dana","ok":true,"qr":null}"#
+        );
+    }
+
+    #[test]
+    fn a_body_that_does_not_fit_is_refused_before_anything_runs() {
+        let mut r = req("POST", "/api/act", &[]);
+        r.body = br#"{"verb":"deny","id":"3"}"#.to_vec();
+        let Err(resp) = body_as::<api::ActRequest>(&r) else { panic!("a string id was accepted") };
+        assert_eq!(resp.status, 400);
+        r.body = b"not json".to_vec();
+        assert_eq!(body_as::<api::ActRequest>(&r).ok().unwrap(), api::ActRequest::default());
+    }
+
+    fn from<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// An /api/act body as the page sends it: the verb inside, read through the
+    /// API type. A body that does not fit the type is refused like a bad value.
+    fn act(mut v: Value, verb: &str, known: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+        v["verb"] = json!(verb);
+        let a: api::ActRequest = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        action_argv(&a, known)
+    }
 
     fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> Req {
         Req {
@@ -898,52 +966,52 @@ mod tests {
     #[test]
     fn actions_take_only_known_devices_and_shaped_values() {
         let known = |n: &str| n == "laptop" || n == "web-vps";
-        let a = action_argv("grant", &json!({"device": "laptop", "cap": "shell"}), &known).unwrap();
+        let a = act(json!({"device": "laptop", "cap": "shell"}), "grant", &known).unwrap();
         assert_eq!(a, ["grant", "laptop", "shell", "-y"]);
-        assert!(action_argv("grant", &json!({"device": "--all", "cap": "shell"}), &known).is_err());
-        assert!(action_argv("grant", &json!({"device": "nobody", "cap": "shell"}), &known).is_err());
-        assert!(action_argv("grant", &json!({"device": "laptop", "cap": "--yes"}), &known).is_err());
-        assert!(action_argv("grant", &json!({"device": "laptop", "cap": "shell; rm -rf /"}), &known).is_err());
-        assert!(action_argv("reset", &json!({}), &known).is_err());
-        let a = action_argv("approve", &json!({"id": 3, "cap": "shell", "for": "1d"}), &known).unwrap();
+        assert!(act(json!({"device": "--all", "cap": "shell"}), "grant", &known).is_err());
+        assert!(act(json!({"device": "nobody", "cap": "shell"}), "grant", &known).is_err());
+        assert!(act(json!({"device": "laptop", "cap": "--yes"}), "grant", &known).is_err());
+        assert!(act(json!({"device": "laptop", "cap": "shell; rm -rf /"}), "grant", &known).is_err());
+        assert!(act(json!({}), "reset", &known).is_err());
+        let a = act(json!({"id": 3, "cap": "shell", "for": "1d"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "1d", "-y"]);
-        assert!(action_argv("approve", &json!({"id": 3, "cap": "shell", "for": "forever"}), &known).is_err());
-        assert!(action_argv("approve", &json!({"id": "3", "cap": "shell", "for": "1d"}), &known).is_err());
-        assert_eq!(action_argv("cut", &json!({"device": "web-vps"}), &known).unwrap(), ["demote", "web-vps", "--to", "cut", "-y"]);
-        assert_eq!(action_argv("promote", &json!({"device": "laptop"}), &known).unwrap(), ["promote", "laptop", "-y"]);
+        assert!(act(json!({"id": 3, "cap": "shell", "for": "forever"}), "approve", &known).is_err());
+        assert!(act(json!({"id": "3", "cap": "shell", "for": "1d"}), "approve", &known).is_err());
+        assert_eq!(act(json!({"device": "web-vps"}), "cut", &known).unwrap(), ["demote", "web-vps", "--to", "cut", "-y"]);
+        assert_eq!(act(json!({"device": "laptop"}), "promote", &known).unwrap(), ["promote", "laptop", "-y"]);
         assert_eq!(
-            action_argv("demote", &json!({"device": "laptop", "to": "cut"}), &known).unwrap(),
+            act(json!({"device": "laptop", "to": "cut"}), "demote", &known).unwrap(),
             ["demote", "laptop", "--to", "cut", "-y"]
         );
-        assert!(action_argv("promote", &json!({"device": "laptop", "to": "--json"}), &known).is_err());
-        assert!(action_argv("promote", &json!({"device": "nobody"}), &known).is_err());
+        assert!(act(json!({"device": "laptop", "to": "--json"}), "promote", &known).is_err());
+        assert!(act(json!({"device": "nobody"}), "promote", &known).is_err());
         assert_eq!(
-            action_argv("withdraw", &json!({"invite": "0123456789ab"}), &known).unwrap(),
+            act(json!({"invite": "0123456789ab"}), "withdraw", &known).unwrap(),
             ["add", "--withdraw", "0123456789ab", "-y"]
         );
-        assert!(action_argv("withdraw", &json!({"invite": "--yes"}), &known).is_err());
-        assert!(action_argv("withdraw", &json!({"invite": "ci"}), &known).is_err());
-        assert!(action_argv("withdraw", &json!({"invite": "0123456789AB"}), &known).is_err());
-        assert!(action_argv("withdraw", &json!({}), &known).is_err());
+        assert!(act(json!({"invite": "--yes"}), "withdraw", &known).is_err());
+        assert!(act(json!({"invite": "ci"}), "withdraw", &known).is_err());
+        assert!(act(json!({"invite": "0123456789AB"}), "withdraw", &known).is_err());
+        assert!(act(json!({}), "withdraw", &known).is_err());
     }
 
     #[test]
     fn invitations_are_shaped() {
         let out = std::path::Path::new("/tmp/x.txt");
-        let a = invite_argv(&json!({"kind": "person", "name": "dana", "expires": "3d", "allow": ["transfer", "shell"]}), out).unwrap();
+        let a = invite_argv(&from(json!({"kind": "person", "name": "dana", "expires": "3d", "allow": ["transfer", "shell"]})), out).unwrap();
         assert_eq!(a, ["add", "--for", "person", "--name", "dana", "--allow", "transfer,shell", "--expires", "3d", "--out", "/tmp/x.txt", "-y"]);
-        assert!(invite_argv(&json!({"kind": "admin", "name": "dana", "expires": "3d"}), out).is_err());
-        assert!(invite_argv(&json!({"kind": "person", "name": "-x", "expires": "3d"}), out).is_err());
-        assert!(invite_argv(&json!({"kind": "person", "name": "dana", "expires": "0d"}), out).is_err());
-        assert!(invite_argv(&json!({"kind": "person", "name": "dana", "expires": "3d", "allow": ["a,b"]}), out).is_err());
+        assert!(invite_argv(&from(json!({"kind": "admin", "name": "dana", "expires": "3d"})), out).is_err());
+        assert!(invite_argv(&from(json!({"kind": "person", "name": "-x", "expires": "3d"})), out).is_err());
+        assert!(invite_argv(&from(json!({"kind": "person", "name": "dana", "expires": "0d"})), out).is_err());
+        assert!(invite_argv(&from(json!({"kind": "person", "name": "dana", "expires": "3d", "allow": ["a,b"]})), out).is_err());
     }
 
     #[test]
     fn codes_are_shaped() {
-        let a = code_argv(&json!({"kind": "person", "name": "dana"}), "brave-otter").unwrap();
+        let a = code_argv(&from(json!({"kind": "person", "name": "dana"})), "brave-otter").unwrap();
         assert_eq!(a, ["add", "--for", "person", "--name", "dana", "--word", "brave-otter"]);
-        assert!(code_argv(&json!({"kind": "runner", "name": "dana"}), "w").is_err());
-        assert!(code_argv(&json!({"kind": "device", "name": "--yes"}), "w").is_err());
+        assert!(code_argv(&from(json!({"kind": "runner", "name": "dana"})), "w").is_err());
+        assert!(code_argv(&from(json!({"kind": "device", "name": "--yes"})), "w").is_err());
     }
 
     #[test]
