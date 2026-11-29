@@ -38,8 +38,11 @@ fn a_peers_later_events_wait_behind_its_arrival() {
     assert!(held.intercept(Ev::KnownPeerLeft(json!({ "id": "a" })), false).is_none());
     assert!(held.start_read());
     held.read_done(view());
-    assert_eq!(held.next_ready().map(|(e, _)| n_of(&e)), Some(Some(1)));
-    assert!(matches!(held.next_ready(), Some((Ev::KnownPeerLeft(_), _))));
+    let (first, view) = held.next_ready().expect("the arrival");
+    assert_eq!(n_of(&first), Some(1));
+    assert!(view.is_some(), "the arrival is handled against the read");
+    // The departure only waited: it reads the store as it always did.
+    assert!(matches!(held.next_ready(), Some((Ev::KnownPeerLeft(_), None))));
     assert!(held.next_ready().is_none());
 }
 

@@ -38,7 +38,19 @@ const HELD_MAX: usize = 1024;
 pub(super) struct HeldReads {
     waiting: VecDeque<Ev>,
     inflight: Option<(Instant, Vec<Ev>)>,
-    ready: VecDeque<(Ev, Arc<crate::conn::StoreView>)>,
+    ready: VecDeque<(Ev, Option<Arc<crate::conn::StoreView>>)>,
+}
+
+/// Does `ev` itself need the store read (it dials or adopts on a held
+/// secret)? Only such an event is handled against the read; an event that
+/// only waited behind one reads the store as it always did, so a handler
+/// that writes the store and reads it back sees its own write.
+fn needs_read(ev: &Ev) -> bool {
+    match ev {
+        Ev::KnownPeer(_) | Ev::DirectReady(..) => true,
+        Ev::Synced(v) => v.get(DIGEST_ADOPT).is_some(),
+        _ => false,
+    }
 }
 
 /// The key of a loop-made `Ev::Synced` carrying a digest's re-adoption (the
@@ -101,9 +113,10 @@ impl HeldReads {
         if from_ready {
             return Some(ev);
         }
-        let needs_read = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..));
+        // A digest from the server is never held for its own sake.
+        let needs = matches!(ev, Ev::KnownPeer(_) | Ev::DirectReady(..));
         let behind = signal_pid(&ev).is_some_and(|p| self.holds_pid(p));
-        if !(needs_read || behind) {
+        if !(needs || behind) {
             return Some(ev);
         }
         self.push(ev);
@@ -165,13 +178,15 @@ impl HeldReads {
     pub(super) fn read_done(&mut self, view: Arc<crate::conn::StoreView>) {
         if let Some((_, evs)) = self.inflight.take() {
             for e in evs {
-                self.ready.push_back((e, view.clone()));
+                let v = needs_read(&e).then(|| view.clone());
+                self.ready.push_back((e, v));
             }
         }
     }
 
-    /// The next event to handle, with the read it is handled against.
-    pub(super) fn next_ready(&mut self) -> Option<(Ev, Arc<crate::conn::StoreView>)> {
+    /// The next event to handle, with the read it is handled against (none
+    /// for an event that only waited behind one).
+    pub(super) fn next_ready(&mut self) -> Option<(Ev, Option<Arc<crate::conn::StoreView>>)> {
         self.ready.pop_front()
     }
 }

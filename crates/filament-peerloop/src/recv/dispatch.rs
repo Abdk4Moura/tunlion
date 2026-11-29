@@ -1642,7 +1642,7 @@ async fn recv_run(
         conn.store_view = None;
         let ready = held.next_ready();
         let from_ready = ready.is_some();
-        let mut ready_view = ready.as_ref().map(|(_, view)| view.clone());
+        let mut ready_view = ready.as_ref().and_then(|(_, view)| view.clone());
         let ev = if let Some((e, _)) = ready { Some(e) } else { tokio::select! {
             biased;
             // Warm-link reuse request from a sibling process. Handle it inline
