@@ -58,6 +58,9 @@ out, report, plan = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 argv = sys.argv[4:]
 pid, fd = pty.fork()
 if pid == 0:
+    # A real terminal has a size; a 0x0 pty is not what a user runs on.
+    import fcntl, struct, termios
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     os.execvp(argv[0], argv)
 buf = bytearray()
 t0 = time.monotonic()
@@ -146,7 +149,7 @@ before=$(l2_joins)
 # the exit are counted apart.
 python3 "$WORK/drive.py" "$WORK/e.tty" "$WORK/e.json" \
   "[[\"wait\",\"READY-E\",40],[\"run\",\"sh $WORK/joins.sh > $WORK/e.open\"],[\"send\",\"exit\\r\"],[\"exit\",15]]" \
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- sh -c 'PS1="READY-E\$ " exec sh -i'
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- 'PS1="READY-E\$ " exec sh -i'
 after=$(l2_joins)
 opened=$(cat "$WORK/e.open" 2>/dev/null || echo "$before")
 if [ "$(jq_get "$WORK/e.json" 'd["steps"][0]["ok"]')" != "True" ]; then
@@ -184,7 +187,7 @@ before=$(l2_joins)
 TICKER='i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo tick-$i; sleep 1; done'
 python3 "$WORK/drive.py" "$WORK/r.tty" "$WORK/r.json" \
   "[[\"wait\",\"tick-3\",40],[\"run\",\"kill -KILL $BRAVO_UP_PID\"],[\"wait\",\"tick-30\",60],[\"send\",\"\\u0003\"],[\"exit\",20]]" \
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- sh -c "$TICKER"
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha -- "$TICKER"
 after=$(l2_joins)
 if [ "$((after - before))" -ge 1 ]; then
   ok "R0: the drop forced a cold reattach ($((after - before)))"
