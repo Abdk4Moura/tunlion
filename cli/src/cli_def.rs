@@ -437,6 +437,12 @@ pub(crate) enum Cmd {
     /// lapses you. A joined device's end-of-life verb.
     #[command(hide = true)]
     Depart,
+    /// Read-only checks for an operator; not a stable interface.
+    #[command(hide = true)]
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
+    },
     // ── Devices ─────────────────────────────────────────────────────
     /// List known devices (trusted for --to and auto-accept)
     #[command(next_help_heading = "Devices")]
@@ -1152,6 +1158,19 @@ pub(crate) enum IdAction {
         /// Read recovery words from an already-open file descriptor.
         #[arg(long, value_name = "FD", conflicts_with = "words_file")]
         words_fd: Option<i32>,
+    },
+}
+
+/// `tunlion debug ...`: read-only operator checks.
+#[derive(Subcommand)]
+pub(crate) enum DebugAction {
+    /// For every device and capability, what the gates allow now under the
+    /// earliest-end rule and under the rule before it, and each side's end.
+    /// Reads devices.json and caps.json; writes nothing.
+    GateDiff {
+        /// One JSON line instead of the text report
+        #[arg(long)]
+        json: bool,
     },
 }
 

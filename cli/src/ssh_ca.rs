@@ -51,7 +51,7 @@ impl filament_peerloop::ssh_ca::SshCaHost for CliSshCaHost {
             .and_then(|d| d["capExpires"][capability].as_u64())
     }
     fn cap_store(&self) -> Vec<serde_json::Value> {
-        crate::capability::load_cap_store(&crate::settings::config_dir())
+        crate::capability::evaluation_cap_store(&crate::settings::config_dir())
     }
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn grant_expiry_secs(
                 .and_then(|d| d["capExpires"][capability].as_u64())
         }
         fn cap_store(&self) -> Vec<serde_json::Value> {
-            crate::capability::load_cap_store(self.0)
+            crate::capability::evaluation_cap_store(self.0)
         }
     }
     grant_expiry_secs_in(&DirHost(config_dir), device_name, user_pub, device_pub, now_secs)

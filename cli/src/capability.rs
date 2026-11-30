@@ -58,40 +58,43 @@ use std::sync::{Mutex, OnceLock};
 
 /// Cache cap store reads per config_dir. Writes by this process invalidate it
 /// explicitly via `save_cap_store`; writes by another process are detected only
-/// by the mtime+length comparison below, the cross-process invalidation channel.
+/// by the file-key comparison below, the cross-process invalidation channel.
 /// If this needs strengthening, prefer explicit notification over a stronger
 /// fingerprint: `tunlion revoke` should notify a running daemon via ctl. Reopen
 /// this when config sync, restore, or management tools become supported writers.
 /// Hot path: load_cap_store is called on every gated open; without this cache
 /// each open re-reads + re-parses caps.json.
-// This is a size-and-timestamp cache key, not a content hash. A same-size rewrite
-// that also collides on mtime can still require hashing if that case matters.
-type CachedStore = (std::path::PathBuf, u128, u64, Vec<Value>); // (path, mtime_nanos, len, parsed)
+// The key is (device, inode, size, mtime in nanoseconds). Every writer of
+// caps.json and devices.json writes a temp file and renames it over the old
+// one (secret_write::SecretFile), so each write is a new inode: a same-size
+// rewrite inside one clock tick is still a different key.
+type CachedStore = (std::path::PathBuf, FileKey, Vec<Value>); // (path, key, parsed)
 static CAP_CACHE: OnceLock<Mutex<Option<CachedStore>>> = OnceLock::new();
 
 fn cache_init() -> &'static Mutex<Option<CachedStore>> {
     CAP_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// What a read cache compares to tell a file changed: (device, inode, size,
+/// mtime ns). Device and inode are 0 where the platform does not expose them.
+pub type FileKey = (u64, u64, u64, u128);
+
+pub fn file_key(p: &std::path::Path) -> Option<FileKey> {
+    let m = std::fs::metadata(p).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let (dev, ino) = crate::platform::fs_at::file_dev_ino(p).unwrap_or((0, 0));
+    Some((dev, ino, m.len(), mtime))
+}
+
 /// Load the capability store from `caps.json` in the tunlion config dir.
-/// Cached: subsequent calls with unchanged mtime and file length return the cached store.
+/// Cached: subsequent calls with an unchanged [`file_key`] return the cached store.
 pub fn load_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
     let p = config_dir.join("caps.json");
-
-    // Check mtime and length for cache invalidation. Windows can retain the same
-    // timestamp across rapid writes, while a revoke changes the JSON length.
-    let metadata = std::fs::metadata(&p).ok();
-    let mtime = metadata
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    let len = metadata.as_ref().map(|m| m.len());
-
-    if let (Some(mtime_val), Some(len_val)) = (mtime, len) {
+    let key = file_key(&p);
+    if let Some(k) = key {
         let cache = cache_init().lock().unwrap();
-        if let Some((cached_path, cached_mtime, cached_len, cached_store)) = cache.as_ref() {
-            if cached_path == &p && *cached_mtime == mtime_val && *cached_len == len_val {
+        if let Some((cached_path, cached_key, cached_store)) = cache.as_ref() {
+            if cached_path == &p && *cached_key == k {
                 return cached_store.clone();
             }
         }
@@ -104,10 +107,9 @@ pub fn load_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
 
-    // Cache store with the size-and-timestamp key.
-    if let (Some(mtime_val), Some(len_val)) = (mtime, len) {
+    if let Some(k) = key {
         let mut cache = cache_init().lock().unwrap();
-        *cache = Some((p, mtime_val, len_val, store.clone()));
+        *cache = Some((p, k, store.clone()));
     }
 
     store
@@ -358,6 +360,78 @@ fn log_once(key: String, msg: &str, verbose: bool) {
     }
 }
 
+/// (device key, capability, end) for every bounded capability a device
+/// record grants now: the record half of an end. An end counts only while
+/// the record lists the capability and does not deny it, so an end left
+/// behind by an older grant, or on a capability since revoked, clamps
+/// nothing. Several records with the same device key all count (the earliest
+/// end wins), on purpose.
+///
+/// Cached on devices.json's [`file_key`], like [`load_cap_store`], so a gate
+/// that reads the store on every open does not parse the device list each time.
+pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)> {
+    type Ends = Vec<([u8; 32], String, u64)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, FileKey, Ends)>>> =
+        std::sync::OnceLock::new();
+    let p = config_dir.join("devices.json");
+    let key = file_key(&p);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(k) = key {
+        if let Some((cp, ck, ends)) = cache.lock().unwrap().as_ref() {
+            if cp == &p && *ck == k {
+                return ends.clone();
+            }
+        }
+    }
+    let devices: Vec<Value> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let ends = record_ends_in(&devices);
+    if let Some(k) = key {
+        *cache.lock().unwrap() = Some((p, k, ends.clone()));
+    }
+    ends
+}
+
+/// [`record_ends`] over records already read. Pure.
+pub fn record_ends_in(devices: &[Value]) -> Vec<([u8; 32], String, u64)> {
+    let mut ends = Vec::new();
+    for d in devices {
+        let Some(key) = d["deviceCert"]["devicePub"]
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        else {
+            continue;
+        };
+        let listed = |cap: &str| match d.get("caps").and_then(|c| c.as_array()) {
+            Some(list) => list.iter().any(|c| c.as_str() == Some(cap)),
+            None => cap == "transfer",
+        };
+        let denied = |cap: &str| {
+            d["deniedCaps"].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(cap)))
+        };
+        if let Some(map) = d["capExpires"].as_object() {
+            for (cap, t) in map {
+                if let Some(t) = t.as_u64() {
+                    if listed(cap) && !denied(cap) {
+                        ends.push((key, cap.clone(), t));
+                    }
+                }
+            }
+        }
+    }
+    ends
+}
+
+/// The capability store as every gate evaluates it: the signed store with
+/// each device grant ending no later than the device record's own end for
+/// that capability. Writers keep using [`load_cap_store`].
+pub fn evaluation_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
+    clamp_to_record_ends(&load_cap_store(config_dir), &record_ends(config_dir))
+}
+
 /// Bridging authorization: loads the cap store, finds the header for `resource`,
 /// and returns the REAL cap outcome. It never abstains and never reads the mode, so
 /// its return value is always the truth about the capability decision. The mode
@@ -376,7 +450,7 @@ pub fn cap_authorize(
     auth_key_caps: Option<&[String]>,
 ) -> CapOutcome {
     authorize_in(
-        &load_cap_store(config_dir),
+        &evaluation_cap_store(config_dir),
         resource,
         action,
         principal_device_pub,
@@ -406,7 +480,7 @@ pub fn cap_fleet_inputs(
     auth_key_caps: Option<&[String]>,
 ) -> (Option<[u8; 32]>, bool) {
     fleet_inputs_in(
-        &load_cap_store(config_dir),
+        &evaluation_cap_store(config_dir),
         resource,
         action,
         principal_device_pub,

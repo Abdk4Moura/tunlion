@@ -107,10 +107,94 @@ pub(crate) fn device_caps_at_time(path: &Path, name: &str, now: u64) -> Option<V
                         .unwrap_or(true)
                 });
             }
+            // A bounded capability the record says a signed grant backs is in
+            // force only while that grant is: the earliest end applies.
+            // Narrow on purpose: it drops the capability only when the signed
+            // store HOLDS a grant for this device key and capability and every
+            // such grant has ended. No grant there at all (a store without it,
+            // a key that changed, an entry replaced by another grant) leaves
+            // the record as the only end, as before.
+            if let Some(sources) = d.get("capSources").and_then(|v| v.as_object()) {
+                let signed: Vec<String> = caps
+                    .iter()
+                    .filter(|c| sources.get(c.as_str()).and_then(|v| v.as_str()) == Some("signed"))
+                    .cloned()
+                    .collect();
+                if !signed.is_empty() {
+                    if let Some(cert) = crate::identity::DeviceCert::from_json(&d["deviceCert"]) {
+                        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                        let store = crate::capability::load_cap_store(dir);
+                        caps.retain(|c| {
+                            !signed.contains(c)
+                                || !crate::capability::device_grant_ended(&store, &cert.device_pub, c, now)
+                        });
+                    }
+                }
+            }
             return Some(caps);
         }
     }
     None
+}
+
+/// The end of the access `name` holds for `capability` at `now`: None when
+/// it holds none (or it is denied), Some(None) when it has no end, Some(Some(t))
+/// until `t`. The record grant decides when it holds the capability (it is
+/// what the pair gate reads; its end is `capExpires`, already clamped by the
+/// signed store under the earliest-end rule); otherwise the latest live
+/// owner-signed grant naming the device key, as the gates evaluate the store.
+pub(crate) fn existing_cap_end(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
+    if device_capability_denied(name, capability) {
+        return None;
+    }
+    let path = devices_path();
+    let arr: Vec<Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let record = arr.iter().find(|d| d["name"].as_str() == Some(name))?;
+    if device_caps_at_time(&path, name, now).is_some_and(|c| c.iter().any(|g| g == capability)) {
+        // The end the gates hold it to: the record's own end, the earlier of
+        // that and the signed grants' when the record says they back it, and
+        // the invitation's for an invited device.
+        let earliest = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut end = record["capExpires"][capability].as_u64();
+        if record["capSources"][capability].as_str() == Some("signed") {
+            if let Some(cert) = crate::identity::DeviceCert::from_json(&record["deviceCert"]) {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let store = crate::capability::load_cap_store(dir);
+                end = earliest(end, latest_live_device_end(&store, &cert.device_pub, capability, now));
+            }
+        }
+        let invitation = crate::identity_state::delegated_access_from_record(record).map(|a| a.deadline);
+        return Some(earliest(end, invitation));
+    }
+    let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"])?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let store = crate::capability::evaluation_cap_store(dir);
+    if !crate::capability::fleet_inputs_in(&store, "self", capability, Some(&cert.device_pub), Some(&cert.user_pub), None, now).1 {
+        return None;
+    }
+    latest_live_device_end(&store, &cert.device_pub, capability, now).map(Some)
+}
+
+/// The latest end among live grants naming this device key that carry `cap`.
+fn latest_live_device_end(store: &[Value], device_pub: &[u8; 32], cap: &str, now: u64) -> Option<u64> {
+    let target = hex::encode(device_pub);
+    store
+        .iter()
+        .filter(|e| {
+            e.get("type").and_then(|v| v.as_str()) == Some("cap_grant")
+                && e["targetKind"].as_u64() == Some(0x01)
+                && e["target"].as_str() == Some(target.as_str())
+                && e["permissions"].as_array().is_some_and(|p| p.iter().any(|c| c.as_str() == Some(cap)))
+                && crate::capability::grant_active(e["expires"].as_u64().unwrap_or(0), now)
+        })
+        .filter_map(|e| e["expires"].as_u64())
+        .max()
 }
 
 /// Path-explicit deny-by-default check (testable).

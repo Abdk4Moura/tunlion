@@ -1496,6 +1496,9 @@ pub(crate) async fn async_main() -> Result<()> {
             }
         }
         Cmd::Depart => depart_cmd(&server, relay).await,
+        Cmd::Debug { action } => match action {
+            crate::cli_def::DebugAction::GateDiff { json } => crate::gate_diff::gate_diff_cmd(json || cli.json),
+        },
         Cmd::Devices { action, json, caps } => {
             crate::exit_codes::set_json_mode(json || ui_caps.json, Some("devices"));
             if let Some(selector) = caps {

@@ -304,6 +304,15 @@ impl RecvLoop<'_> {
                             req.reject(&format!("request {id} is for '{cap}', not '{allow}'")).await;
                         } else if !cap::grant_active(expires, cap::now_secs()) {
                             req.reject("grant expiry must be in the future").await;
+                        } else if let crate::consent::ApprovalEnd::Unchanged(held) =
+                            crate::consent::approval_end(host.existing_cap_end(&peer, &cap), expires)
+                        {
+                            // An approval only widens: what the device holds
+                            // already lasts at least as long. Nothing is written.
+                            r.status = "approved".to_string();
+                            r.granted_at = Some(cap::now_secs());
+                            host.requests_save(&requests);
+                            req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
                         } else if let Err(e) = host.device_set_cap(&peer, &cap, true, Some(expires)) {
                             req.reject(&format!("grant failed: {e}")).await;
                         } else if let Err(e) = host.issue_signed_bounded_grant(&peer, &cap, expires).and_then(|signed| {

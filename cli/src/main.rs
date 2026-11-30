@@ -178,6 +178,7 @@ pub(crate) use mount_cmd::mount_fuse_cmd;
 /// Fleet helpers and mesh housekeeping.
 mod fleet_support;
 mod fleet_trust_cmd;
+mod gate_diff;
 /// Forget and revoke, in effect in the running daemon.
 mod revocation_live;
 /// Used invitations, kept on disk apart from any device record.

@@ -101,6 +101,36 @@ pub fn word_powershell(s: &str) -> String {
     }
 }
 
+/// What an approval writes, given the access the device already has for the
+/// capability. An approval only widens: the end in force afterwards is the
+/// LATER of the existing end and the approval's, and no end beats any end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalEnd {
+    /// Write the approval's end (nothing, or something shorter, was there).
+    Write(u64),
+    /// Nothing changes: the device already has the capability with no end
+    /// (`None`) or until a time at or after the approval's (`Some`).
+    Unchanged(Option<u64>),
+}
+
+/// `existing`: None when the device does not hold the capability now;
+/// Some(None) when it holds it with no end; Some(Some(t)) until `t`. Pure.
+pub fn approval_end(existing: Option<Option<u64>>, approval: u64) -> ApprovalEnd {
+    match existing {
+        Some(None) => ApprovalEnd::Unchanged(None),
+        Some(Some(t)) if t >= approval => ApprovalEnd::Unchanged(Some(t)),
+        _ => ApprovalEnd::Write(approval),
+    }
+}
+
+/// The line an approval that changed nothing prints. Pure.
+pub fn approval_unchanged_line(peer: &str, cap: &str, end: Option<u64>) -> String {
+    match end {
+        None => format!("{peer} already has {cap} with no end; nothing changed"),
+        Some(t) => format!("{peer} already has {cap} until {}; nothing changed", format_approval_expiry(t)),
+    }
+}
+
 /// The absolute time an invitation or grant ends, as the CLI prints it. Pure.
 /// `expires.to_string()` on an out-of-range timestamp, exactly as before.
 pub fn format_approval_expiry(expires: u64) -> String {
@@ -175,6 +205,18 @@ mod tests {
         );
         let f = request_bar_refusal(2, "guest2", RequestBar::Forgotten);
         assert!(f.contains("no longer paired") && f.contains("tunlion add"), "{f}");
+    }
+
+    /// An approval never shortens: the later end wins, and no end beats all.
+    #[test]
+    fn an_approval_only_widens() {
+        assert_eq!(approval_end(None, 100), ApprovalEnd::Write(100), "nothing held: the approval applies");
+        assert_eq!(approval_end(Some(None), 100), ApprovalEnd::Unchanged(None), "open-ended stays open-ended");
+        assert_eq!(approval_end(Some(Some(500)), 100), ApprovalEnd::Unchanged(Some(500)), "a longer end stays");
+        assert_eq!(approval_end(Some(Some(100)), 100), ApprovalEnd::Unchanged(Some(100)));
+        assert_eq!(approval_end(Some(Some(50)), 100), ApprovalEnd::Write(100), "a shorter end is extended");
+        assert_eq!(approval_unchanged_line("laptop", "shell", None), "laptop already has shell with no end; nothing changed");
+        assert!(approval_unchanged_line("laptop", "shell", Some(0)).ends_with("until 1970-01-01 00:00 UTC; nothing changed"));
     }
 
     /// A petname with a space or a quote becomes one shell word with every

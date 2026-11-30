@@ -2239,6 +2239,85 @@ pub fn superseded_by_tombstone(store: &[Value], op: &CapOp) -> bool {
     })
 }
 
+/// The store as a gate reads it when device records also carry ends:
+/// `ends` is (device key, capability, end) from the records. Every grant that
+/// names that device key and carries that capability ends no later than the
+/// record's end, so when the record and the signed store disagree, the
+/// earlier end is the one in force.
+///
+/// For evaluation only, never saved: an entry is split per capability, so
+/// its signature no longer covers it (the evaluator does not re-verify
+/// stored entries; the store is trusted local state).
+pub fn clamp_to_record_ends(store: &[Value], ends: &[([u8; 32], String, u64)]) -> Vec<Value> {
+    if ends.is_empty() {
+        return store.to_vec();
+    }
+    let mut out = Vec::with_capacity(store.len());
+    for e in store {
+        let is_device_grant = e.get("type").and_then(|v| v.as_str()) == Some("cap_grant")
+            && e["targetKind"].as_u64() == Some(0x01);
+        let target = e["target"].as_str().and_then(|h| hex::decode(h).ok());
+        let (Some(target), true) = (target, is_device_grant) else {
+            out.push(e.clone());
+            continue;
+        };
+        let expires = e["expires"].as_u64().unwrap_or(0);
+        let perms: Vec<String> = e["permissions"]
+            .as_array()
+            .map(|p| p.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let end_for = |perm: &str| {
+            ends.iter()
+                .filter(|(d, c, _)| d.as_slice() == target.as_slice() && c == perm)
+                .map(|(_, _, t)| *t)
+                .min()
+        };
+        let mut rest = Vec::new();
+        for perm in perms {
+            match end_for(&perm) {
+                Some(t) if t < expires => {
+                    let mut one = e.clone();
+                    one["permissions"] = Value::from(vec![Value::from(perm)]);
+                    one["expires"] = Value::from(t);
+                    one["clamped"] = Value::from(true);
+                    out.push(one);
+                }
+                _ => rest.push(Value::from(perm)),
+            }
+        }
+        if !rest.is_empty() {
+            let mut kept = e.clone();
+            kept["permissions"] = Value::from(rest);
+            out.push(kept);
+        }
+    }
+    out
+}
+
+/// Does the store hold a grant naming this device key that carries `cap`, and
+/// has every such grant ended at `now`? False when it holds none: absence is
+/// not an end.
+pub fn device_grant_ended(store: &[Value], device_pub: &[u8; 32], cap: &str, now: u64) -> bool {
+    let target = hex::encode(device_pub);
+    let mut held = false;
+    for e in store {
+        if e.get("type").and_then(|v| v.as_str()) != Some("cap_grant")
+            || e["targetKind"].as_u64() != Some(0x01)
+            || e["target"].as_str() != Some(target.as_str())
+            || !e["permissions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|c| c.as_str() == Some(cap)))
+        {
+            continue;
+        }
+        held = true;
+        if grant_active(e["expires"].as_u64().unwrap_or(0), now) {
+            return false;
+        }
+    }
+    held
+}
+
 /// Apply a verified capability op to the store.
 pub fn apply_cap_op(
     store: &mut Vec<Value>,

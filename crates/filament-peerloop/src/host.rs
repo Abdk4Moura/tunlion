@@ -727,6 +727,15 @@ pub trait HostServices: Send + Sync + 'static {
     ) -> Result<(), String> {
         Err("this host has no device store to record a grant in".to_string())
     }
+    /// The end of the access `name` holds for `capability` right now, as the
+    /// gates read it: None when it holds none, Some(None) when it has no end,
+    /// Some(Some(t)) until `t`. An approval reads it so it never shortens.
+    ///
+    /// HOST-BOUND: it reads the device record and the capability store. An
+    /// inert host holds no access, so it answers None.
+    fn existing_cap_end(&self, _name: &str, _capability: &str) -> Option<Option<u64>> {
+        None
+    }
     /// Issue the owner-signed bounded grant for `device`, returning whether one
     /// was written. An uncertified device or a host with no owner key writes
     /// nothing and returns `Ok(false)` in the CLI, which is why the result is
