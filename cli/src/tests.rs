@@ -6151,3 +6151,70 @@ fn an_approval_compares_against_the_signed_end_of_a_signed_backed_record() {
     assert_eq!(mount_gates(&dir, &cert, now + 3 * day), (true, true), "extended to 7d at both");
     assert_eq!(crate::device_caps::existing_cap_end("laptop", "mount", now), Some(Some(now + 7 * day)));
 }
+
+/// Re-enrolling a device that lists a capability again drops the end an
+/// older grant left on it, so access past that old end is allowed at both
+/// gates; an end the new enrolment carries (its invitation's) is kept.
+#[test]
+fn a_re_enrolment_clears_a_leftover_end_and_keeps_its_own() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let day = 86400;
+    let (dir, uk, cert) = end_fixture(
+        "reenrol-open",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + day}, "capSources": {"mount": "signed"}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * day);
+    assert_eq!(mount_gates(&dir, &cert, now + 2 * day), (false, false), "premise: the old end binds");
+    let path = dir.join("devices.json");
+    let mut arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let caps = vec!["transfer".to_string(), "mount".to_string()];
+    filament_peerloop::recv::store::upsert_peer_record(&mut arr, "laptop", None, Some(&cert), Some(&caps), None, None, None);
+    crate::platform::SecretFile::write_str(&path, &serde_json::to_string(&arr).unwrap()).unwrap();
+    assert!(arr[0]["capExpires"].get("mount").is_none() && arr[0]["capSources"].get("mount").is_none());
+    assert_eq!(mount_gates(&dir, &cert, now + 2 * day), (true, true), "past the old end, allowed at both");
+
+    // The enrolment carries its own end (an invitation): that end is kept.
+    let (dir, _uk, cert) = end_fixture(
+        "reenrol-bounded",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + day}}),
+    );
+    let path = dir.join("devices.json");
+    let mut arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    filament_peerloop::recv::store::upsert_peer_record(
+        &mut arr, "laptop", None, Some(&cert), Some(&caps), None, None, Some((&caps, now + 3 * day, 0, 0)),
+    );
+    assert_eq!(arr[0]["principalExpires"].as_u64(), Some(now + 3 * day), "the incoming bound is kept");
+    let access = crate::identity_state::delegated_access_from_record(&arr[0]).unwrap();
+    assert!(access.deadline <= now + 3 * day, "and it bounds the access");
+}
+
+/// Both read caches see a same-size rewrite inside one clock tick: every
+/// writer replaces the file (a new inode), and the key includes the inode.
+#[test]
+fn a_same_size_rewrite_is_seen_by_both_caches() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let (dir, uk, cert) = end_fixture(
+        "cache-key",
+        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 1000}}),
+    );
+    signed_grant(&dir, &uk, &cert, &["mount"], now + 5000);
+    let devices = dir.join("devices.json");
+    let caps = dir.join("caps.json");
+    assert_eq!(crate::capability::record_ends(&dir)[0].2, now + 1000);
+    // Same length, new end; through the product writer.
+    let raw = std::fs::read_to_string(&devices).unwrap();
+    let swapped = raw.replace(&(now + 1000).to_string(), &(now + 2000).to_string());
+    assert_eq!(raw.len(), swapped.len());
+    crate::platform::SecretFile::write_str(&devices, &swapped).unwrap();
+    assert_eq!(crate::capability::record_ends(&dir)[0].2, now + 2000, "the record cache missed a same-size rewrite");
+
+    let first = crate::capability::load_cap_store(&dir);
+    let raw = std::fs::read_to_string(&caps).unwrap();
+    let swapped = raw.replace(&(now + 5000).to_string(), &(now + 6000).to_string());
+    assert_eq!(raw.len(), swapped.len());
+    crate::platform::SecretFile::write_str(&caps, &swapped).unwrap();
+    let second = crate::capability::load_cap_store(&dir);
+    assert_ne!(first, second, "the cap store cache missed a same-size rewrite");
+}

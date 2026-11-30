@@ -58,40 +58,43 @@ use std::sync::{Mutex, OnceLock};
 
 /// Cache cap store reads per config_dir. Writes by this process invalidate it
 /// explicitly via `save_cap_store`; writes by another process are detected only
-/// by the mtime+length comparison below, the cross-process invalidation channel.
+/// by the file-key comparison below, the cross-process invalidation channel.
 /// If this needs strengthening, prefer explicit notification over a stronger
 /// fingerprint: `tunlion revoke` should notify a running daemon via ctl. Reopen
 /// this when config sync, restore, or management tools become supported writers.
 /// Hot path: load_cap_store is called on every gated open; without this cache
 /// each open re-reads + re-parses caps.json.
-// This is a size-and-timestamp cache key, not a content hash. A same-size rewrite
-// that also collides on mtime can still require hashing if that case matters.
-type CachedStore = (std::path::PathBuf, u128, u64, Vec<Value>); // (path, mtime_nanos, len, parsed)
+// The key is (device, inode, size, mtime in nanoseconds). Every writer of
+// caps.json and devices.json writes a temp file and renames it over the old
+// one (secret_write::SecretFile), so each write is a new inode: a same-size
+// rewrite inside one clock tick is still a different key.
+type CachedStore = (std::path::PathBuf, FileKey, Vec<Value>); // (path, key, parsed)
 static CAP_CACHE: OnceLock<Mutex<Option<CachedStore>>> = OnceLock::new();
 
 fn cache_init() -> &'static Mutex<Option<CachedStore>> {
     CAP_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// What a read cache compares to tell a file changed: (device, inode, size,
+/// mtime ns). Device and inode are 0 where the platform does not expose them.
+pub type FileKey = (u64, u64, u64, u128);
+
+pub fn file_key(p: &std::path::Path) -> Option<FileKey> {
+    let m = std::fs::metadata(p).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let (dev, ino) = crate::platform::fs_at::file_dev_ino(p).unwrap_or((0, 0));
+    Some((dev, ino, m.len(), mtime))
+}
+
 /// Load the capability store from `caps.json` in the tunlion config dir.
-/// Cached: subsequent calls with unchanged mtime and file length return the cached store.
+/// Cached: subsequent calls with an unchanged [`file_key`] return the cached store.
 pub fn load_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
     let p = config_dir.join("caps.json");
-
-    // Check mtime and length for cache invalidation. Windows can retain the same
-    // timestamp across rapid writes, while a revoke changes the JSON length.
-    let metadata = std::fs::metadata(&p).ok();
-    let mtime = metadata
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    let len = metadata.as_ref().map(|m| m.len());
-
-    if let (Some(mtime_val), Some(len_val)) = (mtime, len) {
+    let key = file_key(&p);
+    if let Some(k) = key {
         let cache = cache_init().lock().unwrap();
-        if let Some((cached_path, cached_mtime, cached_len, cached_store)) = cache.as_ref() {
-            if cached_path == &p && *cached_mtime == mtime_val && *cached_len == len_val {
+        if let Some((cached_path, cached_key, cached_store)) = cache.as_ref() {
+            if cached_path == &p && *cached_key == k {
                 return cached_store.clone();
             }
         }
@@ -104,10 +107,9 @@ pub fn load_cap_store(config_dir: &std::path::Path) -> Vec<Value> {
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
 
-    // Cache store with the size-and-timestamp key.
-    if let (Some(mtime_val), Some(len_val)) = (mtime, len) {
+    if let Some(k) = key {
         let mut cache = cache_init().lock().unwrap();
-        *cache = Some((p, mtime_val, len_val, store.clone()));
+        *cache = Some((p, k, store.clone()));
     }
 
     store
@@ -365,23 +367,18 @@ fn log_once(key: String, msg: &str, verbose: bool) {
 /// nothing. Several records with the same device key all count (the earliest
 /// end wins), on purpose.
 ///
-/// Cached on devices.json's size and modification time, like
-/// [`load_cap_store`], so a gate that reads the store on every open does not
-/// parse the device list each time.
+/// Cached on devices.json's [`file_key`], like [`load_cap_store`], so a gate
+/// that reads the store on every open does not parse the device list each time.
 pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)> {
     type Ends = Vec<([u8; 32], String, u64)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, u128, u64, Ends)>>> =
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, FileKey, Ends)>>> =
         std::sync::OnceLock::new();
     let p = config_dir.join("devices.json");
-    let meta = std::fs::metadata(&p).ok();
-    let key = meta.as_ref().and_then(|m| {
-        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-        Some((t, m.len()))
-    });
+    let key = file_key(&p);
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some((t, len)) = key {
-        if let Some((cp, ct, cl, ends)) = cache.lock().unwrap().as_ref() {
-            if cp == &p && *ct == t && *cl == len {
+    if let Some(k) = key {
+        if let Some((cp, ck, ends)) = cache.lock().unwrap().as_ref() {
+            if cp == &p && *ck == k {
                 return ends.clone();
             }
         }
@@ -391,8 +388,8 @@ pub fn record_ends(config_dir: &std::path::Path) -> Vec<([u8; 32], String, u64)>
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let ends = record_ends_in(&devices);
-    if let Some((t, len)) = key {
-        *cache.lock().unwrap() = Some((p, t, len, ends.clone()));
+    if let Some(k) = key {
+        *cache.lock().unwrap() = Some((p, k, ends.clone()));
     }
     ends
 }

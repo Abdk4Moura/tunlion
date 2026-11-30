@@ -287,6 +287,19 @@ pub fn upsert_peer_record(
         if let Some(caps) = caps {
             existing["caps"] = json!(caps);
             existing["v"] = json!(2);
+            // A capability listed again starts without the end an older
+            // grant left on it: this write carries no per-capability end, so
+            // a leftover one would cut the new listing short. An end this
+            // write does carry (an invitation's, below) still applies.
+            if let Some(obj) = existing.as_object_mut() {
+                for key in ["capExpires", "capSources"] {
+                    if let Some(map) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+                        for c in caps {
+                            map.remove(c);
+                        }
+                    }
+                }
+            }
         }
         if let Some(sc) = scope {
             existing["identityScope"] = json!(sc);
