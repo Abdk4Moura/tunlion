@@ -410,29 +410,27 @@ fn owner_only_acl(p: &Path) -> std::io::Result<()> {
     if ok { Ok(()) } else { Err(std::io::Error::other("icacls refused")) }
 }
 
-/// The page the browser opens: it moves on to the dashboard at once. The
-/// link is only in this file, never in a command line.
-pub fn redirect_html(url: &str) -> String {
-    // The URL is http://127.0.0.1:PORT/#[route&]k=HEX; the route is reduced
-    // to [A-Za-z0-9=_.%-]. Escape anyway: nothing can break out of the
-    // attribute or the string.
-    let attr: String = url.chars().filter(|c| !matches!(c, '"' | '<' | '>' | '\'' | '\\')).collect();
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
-         <title>tunlion</title><meta http-equiv=\"refresh\" content=\"0;url={attr}\"></head>\
-         <body><script>location.replace(\"{attr}\")</script></body></html>\n"
-    )
-}
-
-/// Write the redirect file: 0600 in a 0700 directory (owner-only ACL on
-/// Windows). Its name carries no secret.
+/// Write the redirect file with the CLI's page (api_types::redirect_page),
+/// the way the CLI's `fs_at::write_private_link` does: 0600 in a 0700
+/// directory (owner-only ACL on Windows). Its name carries no secret.
 pub fn write_redirect(url: &str) -> std::io::Result<PathBuf> {
     let dir = redirect_dir();
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        // As the CLI does: the directory must be a real directory of this
+        // user (never a symlink, never someone else's), tightened to 0700.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = std::fs::symlink_metadata(&dir)?;
+        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory of this user", dir.display()),
+            ));
+        }
+        if m.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     #[cfg(windows)]
     owner_only_acl(&dir)?;
@@ -454,7 +452,7 @@ pub fn write_redirect(url: &str) -> std::io::Result<PathBuf> {
         return Err(e);
     }
     use std::io::Write as _;
-    f.write_all(redirect_html(url).as_bytes())?;
+    f.write_all(api_types::redirect_page(url).as_bytes())?;
     Ok(path)
 }
 
@@ -771,7 +769,8 @@ mod tests {
         // The browser reads it (that is the redemption the app can see):
         // deleted on the next sweep.
         let body = std::fs::read_to_string(&p).unwrap();
-        assert!(body.contains(&url), "the page carries the link");
+        assert_eq!(body, api_types::redirect_page(&url), "the CLI's page, as is");
+        assert!(body.contains(&url.replace('&', "&amp;")), "the page carries the link");
         assert_eq!(sweep_redirects(Duration::from_secs(3600), false), 1);
         assert!(!p.exists());
         // Never read: deleted once past the TTL.
@@ -795,7 +794,7 @@ mod tests {
 
     #[test]
     fn the_redirect_page_cannot_be_broken_out_of() {
-        let h = redirect_html("http://127.0.0.1:1/#k=0\"><script>x</script>");
+        let h = api_types::redirect_page("http://127.0.0.1:1/#k=0\"><script>x</script>");
         assert!(!h.contains("<script>x"));
         assert_eq!(h.matches("<script>").count(), 1);
     }
