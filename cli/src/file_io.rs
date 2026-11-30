@@ -50,6 +50,9 @@ pub(crate) fn write_pidfile() -> Result<()> {
     crate::platform::SecretFile::write_str(&pidfile_exe(), &format!("{}\n", exe.display()))
         .map_err(named(pidfile_exe()))?;
     crate::platform::SecretFile::write_str(&pidfile(), &format!("{pid}\n")).map_err(named(pidfile()))?;
+    // Which build this is (`up.version`), for `status` to report and to tell
+    // a daemon left on a replaced binary. Best-effort.
+    crate::daemon_version::write();
     Ok(())
 }
 
@@ -57,6 +60,7 @@ pub(crate) fn write_pidfile() -> Result<()> {
 pub(crate) fn remove_pidfile() {
     let _ = std::fs::remove_file(pidfile());
     let _ = std::fs::remove_file(pidfile_exe());
+    crate::daemon_version::remove();
     let _ = std::fs::remove_file(ready_marker());
 }
 

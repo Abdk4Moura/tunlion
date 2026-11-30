@@ -172,6 +172,7 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     // that left these behind was not a clean slate (the hostile-env test
     // found up.ready, up.exe and proxy.token surviving `reset -y`).
     ("up.exe", "daemon executable record"),
+    ("up.version", "daemon build record"),
     ("up.ready", "daemon readiness marker"),
     ("up.lock", "daemon single-instance lock"),
     // The inbox the last daemon served (written by `up`; status and doctor
@@ -547,6 +548,7 @@ mod reset_tests {
             "overlay.announce-seq",
             "up.pid",
             "up.exe",
+            "up.version",
             "up.ready",
             "up.lock",
             "up.inbox",
