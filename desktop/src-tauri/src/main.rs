@@ -534,8 +534,18 @@ fn watch_close(app: AppHandle) {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if req.exists() {
             let _ = std::fs::remove_file(&req);
-            app.exit(0);
-            return;
+            common::log_to("ui.log", "close requested");
+            // Exit from the event loop's own thread.
+            let a = app.clone();
+            let _ = app.run_on_main_thread(move || a.exit(0));
+            // If the loop does not get there (seen on the first Windows CI
+            // runs), end the dashboard child here and leave anyway.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            common::log_to("ui.log", "event loop did not exit in 5 s; leaving directly");
+            if let Some(st) = app.try_state::<St>() {
+                *st.dash.lock().unwrap() = None;
+            }
+            std::process::exit(0);
         }
     });
 }
@@ -643,6 +653,7 @@ fn main() {
             }
         }
         RunEvent::Exit => {
+            common::log_to("ui.log", "exit");
             *app.state::<St>().dash.lock().unwrap() = None;
             send::cancel(&app.state::<St>().send);
             let _ = std::fs::remove_file(common::state_file(common::BUSY));

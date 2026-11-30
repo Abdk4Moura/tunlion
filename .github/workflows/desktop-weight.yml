@@ -224,13 +224,23 @@ jobs:
           export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/test.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test
           conf=$(PUB="$(cat "$RUNNER_TEMP/test.key.pub")" python -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUB"],"endpoints":["http://127.0.0.1:8123/latest.json"],"dangerousInsecureTransportProtocol":True,"windows":{"installMode":"quiet"}}}}))')
           npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf"
+          # The installed version, kept aside before the update build.
+          mkdir -p "$RUNNER_TEMP/v1"
+          cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/v1/"
+          # The update: the same code built as 9.9.9. The updater refuses an
+          # installer signed for a version other than the one announced.
+          conf2=$(CONF="$conf" python -c 'import json,os; c=json.loads(os.environ["CONF"]); c["version"]="9.9.9"; print(json.dumps(c))')
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf2"
+          mkdir -p "$RUNNER_TEMP/v2"
+          cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe.sig "$RUNNER_TEMP/v2/"
+          ls -la "$RUNNER_TEMP/v1" "$RUNNER_TEMP/v2"
       - name: Install, start, update, check
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $b = "desktop/target/x86_64-pc-windows-msvc/release/bundle/nsis"
-          $setup = Get-ChildItem "$b/*-setup.exe" | Select-Object -First 1
-          $sig = Get-Content "$($setup.FullName).sig" -Raw
+          $setup = Get-ChildItem "$env:RUNNER_TEMP/v1/*-setup.exe" | Select-Object -First 1
+          $upd = Get-ChildItem "$env:RUNNER_TEMP/v2/*-setup.exe" | Select-Object -First 1
+          $sig = Get-Content "$($upd.FullName).sig" -Raw
           Start-Process $setup.FullName -ArgumentList "/S" -Wait
           $inst = Join-Path $env:LOCALAPPDATA "tunlion-desktop"
           if (-not (Test-Path "$inst/tunlion-desktop.exe")) { $inst = Join-Path $env:LOCALAPPDATA "tunlion" }
@@ -243,10 +253,10 @@ jobs:
           $tray1 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
           if (-not $tray1) { throw "the tray did not start" }
           & "$inst/tunlion.exe" status --json
-          # The manifest: the same signed installer, announced as 9.9.9.
+          # The manifest: the 9.9.9 installer, signed for 9.9.9.
           $dir = Join-Path $env:RUNNER_TEMP "manifest"
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item $setup.FullName "$dir/setup.exe"
+          Copy-Item $upd.FullName "$dir/setup.exe"
           @{ version = "9.9.9"; notes = "test"; pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
              platforms = @{ "windows-x86_64" = @{ signature = $sig.Trim(); url = "http://127.0.0.1:8123/setup.exe" } } } |
             ConvertTo-Json -Depth 5 | Set-Content "$dir/latest.json"

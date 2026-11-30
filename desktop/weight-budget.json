@@ -1,20 +1,20 @@
 {
-  "_comment": "Weight gate for desktop-weight.yml. RSS is app + webview + dashboard child; the daemon is reported apart and not budgeted here. Linux was measured on a 4-core lease under Xvfb with no GPU (2026-11-29): idle 4.9 MB, open 388-409 MB RSS (183-196 MB PSS), installed 31.9 MB, deb/rpm 14.4 MB, AppImage 94.5 MB. Windows and macOS budgets are the owner's targets (idle 15, open 100). Their size limits are provisional until the first CI run measures them, then tighten each to about 10% over.",
+  "_comment": "Weight gate for desktop-weight.yml (reviewer's decision, 2026-11-30). The gates judge PRIVATE memory: PSS on Linux, USS on Windows and macOS. RSS is reported but not gated, because it counts every shared page once per process. Memory is app + webview + dashboard child; the daemon is reported apart and is not budgeted. The values are the owner's targets (idle 15, open 100 on Windows and macOS) and the Linux open ceiling of 450, unchanged. Size limits: Linux was measured (installed 32.7 MB, deb/rpm 14.8 MB, AppImage 93 MB); Windows was measured on the first CI run (installer 9.9 MB, installed 36.6 MB); macOS is provisional until its first run.",
   "linux": {
-    "idle_rss_mb": 15,
-    "open_rss_mb": 450,
+    "idle_private_mb": 15,
+    "open_private_mb": 450,
     "installed_mb": 36,
     "installer_mb": { ".deb": 16, ".rpm": 16, ".AppImage": 100 }
   },
   "windows": {
-    "idle_rss_mb": 15,
-    "open_rss_mb": 100,
+    "idle_private_mb": 15,
+    "open_private_mb": 100,
     "installed_mb": 45,
     "installer_mb": { "-setup.exe": 30 }
   },
   "darwin": {
-    "idle_rss_mb": 15,
-    "open_rss_mb": 100,
+    "idle_private_mb": 15,
+    "open_private_mb": 100,
     "installed_mb": 50,
     "installer_mb": { ".dmg": 40 }
   }

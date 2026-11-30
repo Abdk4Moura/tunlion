@@ -59,11 +59,35 @@ def webkit_xpc():
     return out
 
 
+def mac_footprint(pid):
+    """macOS: the process's physical footprint (what Activity Monitor calls
+    Memory: its private, dirty and compressed pages), from vmmap. psutil
+    cannot read USS there without root. Bytes, or None."""
+    try:
+        out = subprocess.run(["vmmap", "--summary", str(pid)], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in out.splitlines():
+        if line.strip().startswith("Physical footprint:"):
+            v = line.split(":", 1)[1].strip()
+            unit = v[-1].upper()
+            try:
+                n = float(v[:-1]) if unit in "KMG" else float(v)
+            except ValueError:
+                return None
+            return int(n * {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}.get(unit, 1))
+    return None
+
+
 def weigh(procs):
-    """RSS (counts shared pages in every process), PSS on Linux (shares
-    them fairly), and USS (pages private to the process, on every OS)."""
-    uss = 0
-    rss = pss = 0
+    """Per process tree:
+    - RSS: counts shared pages once in every process; reported, not gated.
+    - Private memory, which the gates judge:
+      - Linux: PSS (shared pages split fairly);
+      - Windows: USS (the private working set);
+      - macOS: the physical footprint (psutil needs root for USS there).
+    """
+    rss = pss = priv = 0
     names = []
     seen = set()
     for p in procs:
@@ -71,16 +95,24 @@ def weigh(procs):
             continue
         seen.add(p.pid)
         try:
-            rss += p.memory_info().rss
+            r = p.memory_info().rss
+            name = p.name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        rss += r
+        names.append(f"{name}:{r // 1024}K")
+        if SYS == "darwin":
+            priv += mac_footprint(p.pid) or 0
+            continue
+        try:
             full = p.memory_full_info()
-            uss += getattr(full, "uss", 0)
+            priv += getattr(full, "uss", 0)
             if SYS == "linux":
                 pss += full.pss
-            names.append(f"{p.name()}:{p.memory_info().rss // 1024}K")
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     return {"rss_mb": round(rss / MB, 1), "pss_mb": round(pss / MB, 1) if SYS == "linux" else None,
-            "uss_mb": round(uss / MB, 1), "procs": names}
+            "uss_mb": round(priv / MB, 1), "procs": names}
 
 
 def is_cli(p):
@@ -155,17 +187,18 @@ def settle(seconds):
     time.sleep(seconds)
 
 
-def electron_baseline(work):
-    """A minimal Electron window: one BrowserWindow with a line of HTML."""
-    d = os.path.join(work, "electron-hello")
+def electron_app(work):
+    """Install Electron once and write a tiny app that loads the URL in
+    $ELECTRON_URL (a data: hello-world, or the real dashboard page)."""
+    d = os.path.join(work, "electron-app")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "package.json"), "w") as f:
-        json.dump({"name": "hello", "version": "1.0.0", "main": "main.js"}, f)
+        json.dump({"name": "baseline", "version": "1.0.0", "main": "main.js"}, f)
     with open(os.path.join(d, "main.js"), "w") as f:
         f.write(
             "const { app, BrowserWindow } = require('electron')\n"
-            "app.whenReady().then(() => { const w = new BrowserWindow({ width: 400, height: 300 });"
-            " w.loadURL('data:text/html,<h1>hello</h1>') })\n"
+            "app.whenReady().then(() => { const w = new BrowserWindow({ width: 1100, height: 760 });"
+            " w.loadURL(process.env.ELECTRON_URL) })\n"
         )
     npm = shutil.which("npm") or shutil.which("npm.cmd")
     subprocess.run([npm, "install", "--no-audit", "--no-fund", "electron@33.4.11"], cwd=d, check=True,
@@ -175,19 +208,42 @@ def electron_baseline(work):
         "darwin": "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
         "windows": "node_modules/electron/dist/electron.exe",
     }[SYS]
-    args = [os.path.join(d, exe), "."]
-    if SYS == "linux":
-        args += ["--no-sandbox"]
-    p = subprocess.Popen(args, cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return d, os.path.join(d, exe)
+
+
+def electron_measure(d, exe, url, extra=()):
+    """Weigh Electron showing `url`. `extra` processes (the dashboard child
+    serving the page) are counted with it, as the app's own row counts its
+    dashboard child. The URL goes in the environment, not argv."""
+    args = [exe, "."] + (["--no-sandbox"] if SYS == "linux" else [])
+    env = dict(os.environ, ELECTRON_URL=url)
+    p = subprocess.Popen(args, cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(12)
-    w = weigh(tree(psutil.Process(p.pid)))
-    p.terminate()
+    w = weigh(tree(psutil.Process(p.pid)) + list(extra))
+    for c in tree(psutil.Process(p.pid))[::-1]:
+        try:
+            c.kill()
+        except psutil.Error:
+            pass
     try:
         p.wait(10)
     except subprocess.TimeoutExpired:
-        p.kill()
+        pass
     w["dist_mb"] = round(dir_size(os.path.join(d, "node_modules", "electron", "dist")) / MB, 1)
     return w
+
+
+def electron_on_dashboard(d, exe, cli, env):
+    """Electron showing the SAME dashboard page the app's window shows:
+    a fresh `tunlion dashboard --json`, its one-time link read from stdout."""
+    child = subprocess.Popen([cli, "dashboard", "--json"], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        line = json.loads(child.stdout.readline())
+        return electron_measure(d, exe, line["url"], extra=[psutil.Process(child.pid)])
+    finally:
+        child.kill()
+        child.wait()
 
 
 def main():
@@ -274,6 +330,13 @@ def main():
     res["open_browser"] = weigh(app)
     res["open_browser"]["ui_running"] = find_ui() is not None
 
+    if a.electron:
+        try:
+            ed, eexe = electron_app(work)
+            res["electron_dashboard"] = electron_on_dashboard(ed, eexe, bins["tunlion"], env)
+        except Exception as e:
+            res["electron_dashboard"] = {"error": str(e)}
+
     # Quit: the tray stops the daemon it started.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
     open(os.path.join(env["TUNLION_DESKTOP_STATE"], "quit.request"), "w").close()
@@ -286,10 +349,19 @@ def main():
     res["daemon_left_running"] = any(p.is_running() for p in daemon)
 
     if a.electron:
+        # The baselines must never hide the app's own numbers.
         try:
-            res["electron"] = electron_baseline(work)
-        except Exception as e:  # the baseline must never hide our own numbers
+            ed, eexe = electron_app(work)
+            res["electron"] = electron_measure(ed, eexe, "data:text/html,<h1>hello</h1>")
+        except Exception as e:
             res["electron"] = {"error": str(e)}
+
+    # The app's own logs (never a link or a secret), for when a gate fails.
+    res["logs"] = {}
+    for name in ("tray.log", "ui.log", "updater.log"):
+        lp = os.path.join(env["TUNLION_DESKTOP_STATE"], name)
+        if os.path.isfile(lp):
+            res["logs"][name] = open(lp, encoding="utf-8", errors="replace").read().splitlines()[-30:]
 
     with open(a.out, "w") as f:
         json.dump(res, f, indent=2)
@@ -301,9 +373,14 @@ def main():
         def over(name, got, limit):
             if got is not None and limit is not None and got > limit:
                 fails.append(f"{name}: {got} > {limit}")
-        over("idle RSS MB", res["idle"]["rss_mb"], b.get("idle_rss_mb"))
-        over("open (tray) RSS MB", res["open_tray"]["rss_mb"], b.get("open_rss_mb"))
-        over("open (window) RSS MB", res["open_window"]["rss_mb"], b.get("open_rss_mb"))
+        # The gates judge PRIVATE memory: PSS on Linux, USS on Windows and
+        # macOS. RSS counts every shared page once per process (a
+        # multi-process webview many times over), so it is reported, not
+        # gated.
+        key = "pss_mb" if SYS == "linux" else "uss_mb"
+        over(f"idle private MB ({key})", res["idle"][key], b.get("idle_private_mb"))
+        over(f"open (tray) private MB ({key})", res["open_tray"][key], b.get("open_private_mb"))
+        over(f"open (window) private MB ({key})", res["open_window"][key], b.get("open_private_mb"))
         over("installed MB", res.get("installed_mb"), b.get("installed_mb"))
         for n, mb in res["installers"].items():
             for pat, limit in b.get("installer_mb", {}).items():
@@ -311,8 +388,8 @@ def main():
                     over(f"installer {n} MB", mb, limit)
         # Close releases everything: after the window closes, the tree is
         # back to the idle number.
-        over("closed RSS MB (idle budget)", res["closed"]["rss_mb"], b.get("idle_rss_mb"))
-        over("closed RSS MB vs idle + 2", res["closed"]["rss_mb"], round(res["idle"]["rss_mb"] + 2, 1))
+        over(f"closed private MB ({key}, idle budget)", res["closed"][key], b.get("idle_private_mb"))
+        over(f"closed private MB ({key}) vs idle + 2", res["closed"][key], round(res["idle"][key] + 2, 1))
         if res["open_browser"]["ui_running"]:
             fails.append("browser mode started a window process")
         if not res.get("init_ok"):

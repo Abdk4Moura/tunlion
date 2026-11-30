@@ -258,13 +258,16 @@ pub struct Prefs {
 }
 
 /// Open the dashboard window in the default browser instead of a webview?
-/// - Off by default on Windows and macOS, where the system webview is cheap
-///   and shared.
-/// - On by default on Linux. There a WebKitGTK window measured about 400 MB
-///   RSS, while browser mode adds only the dashboard child (about 14 MB RSS)
-///   to a browser the person already runs.
+/// On by default on Linux and Windows (the reviewer's decision, from the
+/// first measurements): a WebKitGTK window costs about 195 MB PSS, and a
+/// WebView2 window about 300 MB working set, while browser mode adds only
+/// the dashboard child to a browser the person already runs. macOS stays off
+/// until WKWebView's private memory is measured. The window is always one
+/// checkbox away.
+pub const BROWSER_MODE_DEFAULT: bool = cfg!(any(target_os = "linux", windows));
+
 pub fn browser_mode() -> bool {
-    prefs().open_in_browser.unwrap_or(cfg!(target_os = "linux"))
+    prefs().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT)
 }
 
 /// The window process asks the tray to open the dashboard in the browser by
@@ -799,6 +802,14 @@ mod tests {
         assert_eq!(sweep_redirects(Duration::from_secs(3600), true), 1);
         assert!(!r.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_mode_defaults_are_pinned_per_os() {
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(BROWSER_MODE_DEFAULT);
+        #[cfg(target_os = "macos")]
+        assert!(!BROWSER_MODE_DEFAULT);
     }
 
     #[test]

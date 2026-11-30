@@ -1,8 +1,15 @@
 # tunlion desktop
 
-A tray icon and one window for tunlion. It runs on Linux, Windows and macOS,
-and it is built to stay light: idle, it is a tray icon and a native menu with
-no webview at all.
+A tray icon and one window for tunlion. It runs on Linux, Windows and macOS.
+
+What it claims, and no more:
+- **Idle:** the tray costs a few MB. It is a native icon and menu with no
+  webview at all: 2 MB private on Windows, 3 MB PSS on Linux.
+- **Opening the dashboard:** by default it opens in your own browser on
+  Linux and Windows, so the app adds only its small local page server.
+- **The dashboard in the app's own window** (one checkbox away) is a system
+  webview. With that window open, the app is in Electron's league on private
+  memory, not below it. The measured numbers are under "Weight" below.
 
 ## How it is put together
 
@@ -108,10 +115,11 @@ With this setting on, "Open tunlion" (and every screen link) opens the
   rather than pages.
 - **When the child ends:** the app cannot see the tab close, so the child
   ends on the next open, on Quit, or after 30 minutes.
-- **Default:** off on Windows and macOS. On Linux it is ON.
-  - Measured on the lease: browser mode adds 16.9 MB RSS (8.9 MB PSS) for the
-    tray plus the dashboard child.
-  - The same dashboard in a WebKitGTK window adds 420 MB RSS (189 MB PSS).
+- **Default:** ON on Linux and Windows; off on macOS for now, decided from
+  its first private-memory numbers. In both cases it is one checkbox.
+  - Browser mode adds the tray plus the dashboard child.
+  - The same dashboard in a system webview window costs a lot more (see
+    "Weight").
   - The browser's own tab is not counted, because most people already run
     one.
 
@@ -219,9 +227,16 @@ For development, `TUNLION_DESKTOP_CLI=/path/to/tunlion` points the app at
 another CLI, and `TUNLION_DESKTOP_STATE=dir` moves its state.
 
 The CI workflows:
-- `desktop-weight.yml` builds all three OSes on each PR. It measures installer
-  size, installed size and RSS (idle and open), and fails when a number goes
-  over `weight-budget.json`.
+- `desktop-weight.yml` builds all three OSes on each PR. It measures:
+  - installer size and installed size;
+  - memory idle, with the popover and the window open, after close, and in
+    browser mode.
+
+  It fails when a number goes over `weight-budget.json`. The gates judge
+  PRIVATE memory: PSS on Linux, USS on Windows, physical footprint on macOS.
+  RSS is reported but not gated, because it counts every shared page once
+  per process. Electron is measured beside it, both as a hello-world and
+  loading the same dashboard page.
 - `desktop-release.yml` runs on `desktop-v*` tags: it builds, signs the update
   artifacts, publishes the release, and refreshes `latest.json` on the
   `desktop-updater` release.
@@ -237,3 +252,24 @@ signing.
 - **"Extend 7 days" and "Let it end":** the Ending soon submenu opens the
   device's screen, because the CLI has no extend verb the tray can call.
 - **Requests this device sent** have no store, as noted above.
+
+## Weight
+
+First CI measurements, in MB. Private memory is PSS on Linux and USS on
+Windows. Each row is the app plus its webview plus the dashboard child; the
+daemon is reported apart.
+
+| | Linux RSS | Linux PSS | Windows RSS | Windows USS |
+|---|---|---|---|---|
+| Idle (tray only) | 3.8 | 2.1 | 10.9 | 2.1 |
+| Popover open | 358 | 196 | 321 | 127 |
+| Dashboard window open | 377 | 200 | 379 | 138 |
+| Browser mode open | 15.9 | 8.1 | 25.7 | 3.8 |
+| Electron hello-world | 501 | 219 | 257 | 79 |
+
+- Linux was measured under Xvfb with no GPU.
+- macOS, and Electron showing the same dashboard page, come from the next CI
+  run. The table will be updated with them.
+- Installers: deb and rpm 14.8 MB, AppImage 93 MB, Windows NSIS 9.9 MB,
+  macOS dmg 12.2 MB.
+- Installed: 32.7 MB on Linux, 36.6 MB on Windows, 25.6 MB on macOS.

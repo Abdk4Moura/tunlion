@@ -29,7 +29,7 @@ impl Drop for Dash {
         // A code made in this window ends with it: cancel it first, so no
         // `tunlion add` outlives the page that showed its words.
         if self.cookie.lock().unwrap().is_some() {
-            let _ = self.http("POST", "/api/code/cancel", Some("{}"));
+            let _ = self.http_within("POST", "/api/code/cancel", Some("{}"), Duration::from_secs(3));
         }
     }
 }
@@ -74,8 +74,13 @@ impl Dash {
     /// listener's own Host and Origin (the Host/Origin gate is unchanged) and
     /// the session cookie.
     pub fn http(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        self.http_within(method, path, body, Duration::from_secs(90))
+    }
+
+    /// `http` with its own read timeout: closing must never wait 90 s.
+    fn http_within(&self, method: &str, path: &str, body: Option<&str>, limit: Duration) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(|_| "the local page is not answering")?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
+        let _ = s.set_read_timeout(Some(limit));
         let site = format!("127.0.0.1:{}", self.port);
         let body = body.unwrap_or("");
         let mut req = format!(
