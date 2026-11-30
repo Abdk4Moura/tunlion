@@ -152,3 +152,25 @@ fn daemon_version() {
         r#"{"api_version":1,"installed_version":null,"pid":1,"sha":"dev","stale_binary":false,"supervised":null,"version":"0.9.4"}"#,
     );
 }
+
+/// The committed fixture the browser test (frontend/tests/dashboard-redirect
+/// .spec.cjs) opens is exactly what redirect_page writes.
+#[test]
+fn the_redirect_page_matches_the_browser_fixture() {
+    assert_eq!(
+        redirect_page("http://127.0.0.1:{{PORT}}/#k={{SECRET}}"),
+        include_str!("../tests/fixtures/dashboard-redirect.html")
+    );
+}
+
+#[test]
+fn the_redirect_page_carries_the_link_escaped() {
+    let url = format!("http://127.0.0.1:7420/#k={}", "ab".repeat(32));
+    let page = redirect_page(&url);
+    assert!(page.contains(&format!("<meta http-equiv=\"refresh\" content=\"0;url={url}\">")), "{page}");
+    assert!(page.contains(&format!("<a href=\"{url}\">")), "{page}");
+    assert!(page.contains("<meta name=\"referrer\" content=\"no-referrer\">"));
+    // A quote or tag in the link cannot break out of the attribute.
+    let odd = redirect_page("http://x/\"><script>1</script>&'");
+    assert!(!odd.contains("<script>1</script>") && odd.contains("&quot;&gt;&lt;script&gt;") && odd.contains("&amp;&#39;"), "{odd}");
+}
