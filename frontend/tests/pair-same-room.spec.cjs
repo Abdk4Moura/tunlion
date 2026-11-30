@@ -88,25 +88,27 @@ async function waitHealth(timeoutMs) {
   return false;
 }
 
-// Socket.IO frames the slow path holds back: the claimer's pair-matched and
-// every relayed pake-confirm. Everything else passes at once.
-const slowFrame = (m) => typeof m === 'string'
-  && (m.startsWith('42["pair-matched"') || (m.startsWith('42["signal"') && m.includes('"pake-confirm"')));
+// The slow path holds back, in the page, the Socket.IO frames whose timing
+// decides the race: the claimer's pair-matched and every relayed pake-confirm.
+// Everything else is delivered at once, and the page's socket is otherwise
+// the real one.
+function slowSocket(ms) {
+  const Native = window.WebSocket;
+  const held = (d) => typeof d === 'string'
+    && (d.startsWith('42["pair-matched"') || (d.startsWith('42["signal"') && d.includes('"pake-confirm"')));
+  class SlowWebSocket extends Native {
+    set onmessage(fn) {
+      super.onmessage = typeof fn !== 'function' ? fn
+        : (ev) => (held(ev.data) ? setTimeout(() => fn.call(this, ev), ms) : fn.call(this, ev));
+    }
+    get onmessage() { return super.onmessage; }
+  }
+  window.WebSocket = SlowWebSocket;
+}
 
 async function device(browser, name, slow = false) {
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 900 }, serviceWorkers: 'block' });
-  if (slow) {
-    await ctx.routeWebSocket(/\/socket\.io\//, (ws) => {
-      const server = ws.connectToServer();
-      ws.onMessage((m) => server.send(m));
-      server.onMessage((m) => {
-        if (slowFrame(m)) setTimeout(() => { try { ws.send(m); } catch {} }, SLOW_MS);
-        else ws.send(m);
-      });
-      ws.onClose((code, reason) => server.close({ code, reason }));
-      server.onClose((code, reason) => ws.close({ code, reason }));
-    });
-  }
+  if (slow) await ctx.addInitScript(slowSocket, SLOW_MS);
   await ctx.addInitScript((n) => {
     try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', n) } catch {}
     try { localStorage.setItem('tunlionLog', 'debug') } catch {}
