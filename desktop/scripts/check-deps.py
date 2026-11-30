@@ -69,6 +69,8 @@ def rule3():
         return
     src = open(SHARED, encoding="utf-8").read()
     body = re.split(r"#\[cfg\(test\)\]\s*mod tests", src)[0]
+    # Comments may mention what the file must not do; only code counts.
+    body = "\n".join(line.split("//", 1)[0] for line in body.splitlines())
     for m in re.finditer(r"^\s*(?:pub\s+)?use\s+([\w:]+)", body, re.M):
         root = m.group(1).split("::")[0]
         if root not in ("serde", "std", "core"):
