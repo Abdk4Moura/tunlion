@@ -232,11 +232,19 @@ The CI workflows:
   - memory idle, with the popover and the window open, after close, and in
     browser mode.
 
-  It fails when a number goes over `weight-budget.json`. The gates judge
-  PRIVATE memory: PSS on Linux, USS on Windows, physical footprint on macOS.
-  RSS is reported but not gated, because it counts every shared page once
-  per process. Electron is measured beside it, both as a hello-world and
-  loading the same dashboard page.
+  It fails when a number goes over `weight-budget.json`.
+  - **What is judged:** PRIVATE memory: PSS on Linux, USS on Windows,
+    physical footprint on macOS. RSS is reported but not gated, because it
+    counts every shared page once per process.
+  - **Hard gate:** the default states (idle, closed, and browser mode) must
+    stay under 15 MB on every OS.
+  - **Ratchet:** the opt-in webview states (popover open and window open)
+    must not grow more than 10% over the values recorded per OS. Run-to-run
+    noise has stayed under 3%. When a change makes a number smaller, lower
+    its ratchet.
+  - **Electron:** measured beside it, as a hello-world and loading the same
+    dashboard page. The window-open number is reported against the
+    same-page Electron.
 - `desktop-release.yml` runs on `desktop-v*` tags: it builds, signs the update
   artifacts, publishes the release, and refreshes `latest.json` on the
   `desktop-updater` release.

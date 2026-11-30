@@ -357,6 +357,11 @@ def main():
         except Exception as e:
             res["electron"] = {"error": str(e)}
 
+    # The window against Electron showing the same page, in the private metric.
+    pk = "pss_mb" if SYS == "linux" else "uss_mb"
+    if pk in res.get("electron_dashboard", {}):
+        res["window_vs_electron_same_page"] = {"app": res["open_window"][pk], "electron": res["electron_dashboard"][pk], "metric": pk}
+
     # The app's own logs (never a link or a secret), for when a gate fails.
     res["logs"] = {}
     for name in ("tray.log", "ui.log", "updater.log"):
@@ -369,19 +374,27 @@ def main():
     print(json.dumps(res, indent=2))
 
     if a.budget:
-        b = json.load(open(a.budget)).get(SYS, {})
+        budget = json.load(open(a.budget))
+        b = budget.get(SYS, {})
         fails = []
         def over(name, got, limit):
             if got is not None and limit is not None and got > limit:
                 fails.append(f"{name}: {got} > {limit}")
-        # The gates judge PRIVATE memory: PSS on Linux, USS on Windows and
-        # macOS. RSS counts every shared page once per process (a
-        # multi-process webview many times over), so it is reported, not
-        # gated.
         key = "pss_mb" if SYS == "linux" else "uss_mb"
-        over(f"idle private MB ({key})", res["idle"][key], b.get("idle_private_mb"))
-        over(f"open (tray) private MB ({key})", res["open_tray"][key], b.get("open_private_mb"))
-        over(f"open (window) private MB ({key})", res["open_window"][key], b.get("open_private_mb"))
+        # (1) HARD gate on the default states: idle, closed, browser mode.
+        for state in ("idle", "closed", "open_browser"):
+            over(f"{state} private MB ({key}, default-state gate)", res[state][key], b.get("default_private_mb"))
+        over(f"closed private MB ({key}) vs idle + 2", res["closed"][key], round(res["idle"][key] + 2, 1))
+        # (2) Ratchet on the opt-in webview states: no regression beyond the
+        # tolerance from the recorded value.
+        tol = budget.get("ratchet_tolerance", 0.10)
+        for state, base in b.get("ratchet_private_mb", {}).items():
+            over(f"{state} private MB ({key}, ratchet {base} +{int(tol * 100)}%)", res[state][key], round(base * (1 + tol), 1))
+        # The window against Electron showing the same page (reported, not gated).
+        ed = res.get("electron_dashboard", {})
+        if key in ed:
+            res["window_vs_electron_same_page"] = {"app": res["open_window"][key], "electron": ed[key], "metric": key}
+            print(f"weight: window open {res['open_window'][key]} MB vs Electron on the same page {ed[key]} MB ({key})")
         over("installed MB", res.get("installed_mb"), b.get("installed_mb"))
         for n, mb in res["installers"].items():
             for pat, limit in b.get("installer_mb", {}).items():
@@ -389,8 +402,6 @@ def main():
                     over(f"installer {n} MB", mb, limit)
         # Close releases everything: after the window closes, the tree is
         # back to the idle number.
-        over(f"closed private MB ({key}, idle budget)", res["closed"][key], b.get("idle_private_mb"))
-        over(f"closed private MB ({key}) vs idle + 2", res["closed"][key], round(res["idle"][key] + 2, 1))
         if res["open_browser"]["ui_running"]:
             fails.append("browser mode started a window process")
         if not res.get("init_ok"):
