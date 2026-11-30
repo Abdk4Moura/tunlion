@@ -36,9 +36,10 @@ export const PAIR_V2_CAPS = ['transfer']
 /// net/app/pakePairing.js; this only binds it to the shared Rust core.
 ///
 /// `sendSignal(data)` relays an opaque payload to the peer via the server.
-/// `getFingerprints()` returns {mine, theirs} once SDP is exchanged (or null).
+/// `getFingerprints()` returns {mine, theirs} once SDP is exchanged (or null);
+/// `getStaleFingerprints()` the same for recently closed links to that peer.
 export class PakePairing extends PakeCeremony {
-  constructor({ nameplate, password, caps = PAIR_V2_CAPS, sendSignal, getFingerprints }) {
+  constructor({ nameplate, password, caps = PAIR_V2_CAPS, sendSignal, getFingerprints, getStaleFingerprints }) {
     super({
       nameplate,
       caps,
@@ -46,6 +47,7 @@ export class PakePairing extends PakeCeremony {
       session: new PakeSession(utf8(password), utf8(nameplate)),
       sendSignal,
       getFingerprints,
+      getStaleFingerprints,
     })
     this.password = password
   }

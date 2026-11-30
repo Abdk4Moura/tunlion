@@ -8,10 +8,23 @@
 // claimer keeps re-joining: a CLI creator recognizes its claimer by that join.)
 // pair-same-room-mutants.sh shows the gate fails with the fix reverted.
 //
+// The second defect, in the same flow: a confirmation is bound to the link it
+// was made on (its DTLS fingerprints), and the claimer's rejoin replaces that
+// link. When the claimer fed the ceremony between its claim and pair-matched,
+// the creator answered with a confirmation made for the OLD link, which
+// reached the claimer after it moved to the new one, failed to verify there,
+// and read as "That code didn't match" (CI: 1 in 40 webkit fragment runs; on
+// a real network the window is one relay round trip). Both sides now remember
+// recently closed links and ignore a confirmation that verifies against one
+// of them. The fragment-slow path makes that interleaving the common case.
+//
 // Each run: fresh contexts A and B at "/" (one auto room, one IP), A creates a
 // code, B enters it in "Remember a device" mode right away. Two entry paths:
 //   typed     B types the code into the box
 //   fragment  B opens /#CODE (a shared code link) and connects
+//   fragment-slow  as fragment, with relay latency on the two frames whose
+//            timing decides that race: pair-matched (to B) and every relayed
+//            pake-confirm (to either side) arrive PSR_SLOW_MS late
 // A run passes only when BOTH sides reach the Remember banner and neither
 // side ever showed a pairing failure. Any failure fails the gate.
 //
@@ -33,6 +46,7 @@ const PY = process.env.TUNLION_TEST_VENV
 const PORT = Number(process.env.PSR_PORT || 8303);
 const BASE = `http://127.0.0.1:${PORT}`;
 const RUNS = Number(process.env.PSR_RUNS || 10);
+const SLOW_MS = Number(process.env.PSR_SLOW_MS || 500);
 
 let backend = null;
 const LOG = path.join(require('os').tmpdir(), `same-room-relay-${PORT}-${process.pid}.log`);
@@ -74,8 +88,25 @@ async function waitHealth(timeoutMs) {
   return false;
 }
 
-async function device(browser, name) {
+// Socket.IO frames the slow path holds back: the claimer's pair-matched and
+// every relayed pake-confirm. Everything else passes at once.
+const slowFrame = (m) => typeof m === 'string'
+  && (m.startsWith('42["pair-matched"') || (m.startsWith('42["signal"') && m.includes('"pake-confirm"')));
+
+async function device(browser, name, slow = false) {
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 900 }, serviceWorkers: 'block' });
+  if (slow) {
+    await ctx.routeWebSocket(/\/socket\.io\//, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((m) => server.send(m));
+      server.onMessage((m) => {
+        if (slowFrame(m)) setTimeout(() => { try { ws.send(m); } catch {} }, SLOW_MS);
+        else ws.send(m);
+      });
+      ws.onClose((code, reason) => server.close({ code, reason }));
+      server.onClose((code, reason) => ws.close({ code, reason }));
+    });
+  }
   await ctx.addInitScript((n) => {
     try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', n) } catch {}
     try { localStorage.setItem('tunlionLog', 'debug') } catch {}
@@ -98,8 +129,9 @@ async function pairError(page) {
 }
 
 async function oneRun(browser, engine, mode, i) {
-  const A = await device(browser, "Abdul's iPad");
-  const B = await device(browser, 'Kabir Laptop');
+  const slow = mode === 'fragment-slow';
+  const A = await device(browser, "Abdul's iPad", slow);
+  const B = await device(browser, 'Kabir Laptop', slow);
   const tag = `[${engine} ${mode} #${i}]`;
   try {
     await A.page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
@@ -156,7 +188,7 @@ async function runEngine(engine) {
   const browser = engine === 'webkit' ? await webkit.launch({ headless: true }) : await chromium.launch({ headless: true });
   const failures = [];
   try {
-    for (const mode of (process.env.PSR_MODES || 'typed,fragment').split(',')) {
+    for (const mode of (process.env.PSR_MODES || 'typed,fragment,fragment-slow').split(',')) {
       for (let i = 1; i <= RUNS; i++) {
         const f = await oneRun(browser, engine, mode, i);
         if (f) { console.log('[same-room] RUN FAILED:', f); failures.push(f.split('\n')[0]); }
