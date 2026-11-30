@@ -258,13 +258,11 @@ pub struct Prefs {
 }
 
 /// Open the dashboard window in the default browser instead of a webview?
-/// On by default on Linux and Windows (the reviewer's decision, from the
-/// first measurements): a WebKitGTK window costs about 195 MB PSS, and a
-/// WebView2 window about 300 MB working set, while browser mode adds only
-/// the dashboard child to a browser the person already runs. macOS stays off
-/// until WKWebView's private memory is measured. The window is always one
-/// checkbox away.
-pub const BROWSER_MODE_DEFAULT: bool = cfg!(any(target_os = "linux", windows));
+/// ON by default on every OS (the reviewer's decision, from the first
+/// measurements). A system webview window costs far more private memory
+/// than the dashboard child that browser mode adds to a browser the person
+/// already runs. The window is always one checkbox away.
+pub const BROWSER_MODE_DEFAULT: bool = true;
 
 pub fn browser_mode() -> bool {
     prefs().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT)
@@ -638,6 +636,10 @@ pub const UI_CLOSE_REQUEST: &str = "ui-close.request";
 /// close the window, stop the daemon it started, release its lock and
 /// exit. On Windows the installer cannot replace files that are running.
 pub const PREPARE_UPDATE: &str = "prepare-update.request";
+/// Left by the updater before it hands over to the installer. On Windows
+/// the installer starts the app again with the updater's own arguments
+/// (`--check-update`), not the tray; that run sees this and starts the tray.
+pub const RESTART_TRAY_MARKER: &str = "restart-tray.after-update";
 
 /// Does the app update itself here? A .deb or .rpm defers to its package
 /// manager and the app never rewrites files the package owns. On Linux only
@@ -806,10 +808,10 @@ mod tests {
 
     #[test]
     fn browser_mode_defaults_are_pinned_per_os() {
-        #[cfg(any(target_os = "linux", windows))]
+        // On for Linux, Windows and macOS alike, and a fresh profile follows it.
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         assert!(BROWSER_MODE_DEFAULT);
-        #[cfg(target_os = "macos")]
-        assert!(!BROWSER_MODE_DEFAULT);
+        assert_eq!(Prefs::default().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT), true);
     }
 
     #[test]

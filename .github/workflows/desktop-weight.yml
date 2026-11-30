@@ -246,7 +246,9 @@ jobs:
           if (-not (Test-Path "$inst/tunlion-desktop.exe")) { $inst = Join-Path $env:LOCALAPPDATA "tunlion" }
           Get-ChildItem $inst | Format-Table Name, Length, LastWriteTime
           & "$inst/tunlion.exe" init --json --yes --name ci-update --recovery-file "$env:RUNNER_TEMP/recovery.txt" | Out-Null
-          $before = (Get-Item "$inst/tunlion-tray.exe").LastWriteTimeUtc
+          # NSIS keeps each file's build timestamp, so the version the
+          # installed main binary reports is the proof, not a file time.
+          $before = (Get-Item "$inst/tunlion-desktop.exe").VersionInfo.ProductVersion
           $env:TUNLION_DESKTOP_NO_AUTOSTART = "1"
           Start-Process "$inst/tunlion-tray.exe"
           Start-Sleep 20
@@ -264,14 +266,15 @@ jobs:
           Start-Sleep 2
           $up = Start-Process "$inst/tunlion-desktop.exe" -ArgumentList "--check-update","--manual" -PassThru
           $up | Wait-Process -Timeout 240 -ErrorAction SilentlyContinue
-          Start-Sleep 30
-          $after = (Get-Item "$inst/tunlion-tray.exe").LastWriteTimeUtc
-          $tray2 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
+          # Wait for the installer to finish and the tray to come back.
+          $tray2 = $null
+          for ($i = 0; $i -lt 60 -and -not $tray2; $i++) { Start-Sleep 3; $tray2 = Get-Process tunlion-tray -ErrorAction SilentlyContinue }
+          $after = (Get-Item "$inst/tunlion-desktop.exe").VersionInfo.ProductVersion
           Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/tray.log") -ErrorAction SilentlyContinue
           "--- updater.log"
           Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/updater.log") -ErrorAction SilentlyContinue
           Stop-Process $srv -ErrorAction SilentlyContinue
-          "files replaced: $($after -gt $before) ($before -> $after)"
+          "installed version: $before -> $after"
           "tray before: $($tray1.Id)  after: $($tray2.Id)"
-          if (-not ($after -gt $before)) { throw "the installer did not replace the files (locked?)" }
+          if (-not ("$after" -like "9.9.9*")) { throw "the installer did not replace the files (still $after)" }
           if (-not $tray2) { throw "the app did not come back after the update" }

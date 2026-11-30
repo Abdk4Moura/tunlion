@@ -5,8 +5,8 @@ A tray icon and one window for tunlion. It runs on Linux, Windows and macOS.
 What it claims, and no more:
 - **Idle:** the tray costs a few MB. It is a native icon and menu with no
   webview at all: 2 MB private on Windows, 3 MB PSS on Linux.
-- **Opening the dashboard:** by default it opens in your own browser on
-  Linux and Windows, so the app adds only its small local page server.
+- **Opening the dashboard:** by default it opens in your own browser, so the
+  app adds only its small local page server.
 - **The dashboard in the app's own window** (one checkbox away) is a system
   webview. With that window open, the app is in Electron's league on private
   memory, not below it. The measured numbers are under "Weight" below.
@@ -115,8 +115,8 @@ With this setting on, "Open tunlion" (and every screen link) opens the
   rather than pages.
 - **When the child ends:** the app cannot see the tab close, so the child
   ends on the next open, on Quit, or after 30 minutes.
-- **Default:** ON on Linux and Windows; off on macOS for now, decided from
-  its first private-memory numbers. In both cases it is one checkbox.
+- **Default:** ON on Linux, Windows and macOS. The window is one checkbox
+  away.
   - Browser mode adds the tray plus the dashboard child.
   - The same dashboard in a system webview window costs a lot more (see
     "Weight").
@@ -255,21 +255,38 @@ signing.
 
 ## Weight
 
-First CI measurements, in MB. Private memory is PSS on Linux and USS on
-Windows. Each row is the app plus its webview plus the dashboard child; the
-daemon is reported apart.
+Measured in CI at 055ffb2da on GitHub runners (ubuntu-22.04, windows-latest,
+macos-latest arm64), in MB.
+- **Private memory**, which the gates judge: PSS on Linux, USS on Windows,
+  and the physical footprint from `vmmap` on macOS.
+- **RSS** is shown too, but it counts every shared page once per process.
+- Each row is the app plus its webview plus the dashboard child. The daemon
+  is reported apart.
 
-| | Linux RSS | Linux PSS | Windows RSS | Windows USS |
-|---|---|---|---|---|
-| Idle (tray only) | 3.8 | 2.1 | 10.9 | 2.1 |
-| Popover open | 358 | 196 | 321 | 127 |
-| Dashboard window open | 377 | 200 | 379 | 138 |
-| Browser mode open | 15.9 | 8.1 | 25.7 | 3.8 |
-| Electron hello-world | 501 | 219 | 257 | 79 |
+| | Linux RSS | Linux PSS | Windows RSS | Windows USS | macOS RSS | macOS footprint |
+|---|---|---|---|---|---|---|
+| Idle (tray only) | 3.9 | 2.1 | 11.1 | 2.2 | 65.5 | 10.3 |
+| Popover open | 356 | 195 | 325 | 131 | 276 | 65.3 |
+| Dashboard window open | 375 | 201 | 387 | 141 | 296 | 79.3 |
+| Browser mode open | 15.9 | 8.2 | 26.1 | 4.2 | 73.7 | 13.8 |
+| Electron, same dashboard page | 541 | 241 | 308 | 90 | 359 | 116 |
+| Electron, hello-world | 496 | 215 | 263 | 80 | 318 | 90 |
+| Daemon (apart) | 22.1 | 19.8 | 23.8 | 12.4 | 20.7 | 5.8 |
 
-- Linux was measured under Xvfb with no GPU.
-- macOS, and Electron showing the same dashboard page, come from the next CI
-  run. The table will be updated with them.
-- Installers: deb and rpm 14.8 MB, AppImage 93 MB, Windows NSIS 9.9 MB,
+What the table says:
+- **Idle and browser mode,** the defaults, are a few MB of private memory on
+  every OS.
+- **With the app's own window open:**
+  - On Linux and macOS the app is below Electron showing the same page.
+  - On Windows it is above it: WebView2 runs seven processes to Electron's
+    four.
+  - Hence the default: the dashboard opens in your browser.
+- **Notes on the measurement:**
+  - Linux ran under Xvfb with no GPU.
+  - macOS RSS counts the shared AppKit and dyld cache in every process,
+    which is why its idle RSS is 65 MB while its footprint is 10 MB.
+
+**Sizes:**
+- Installers: deb and rpm 14.8 MB, AppImage 88 MB, Windows NSIS 9.9 MB,
   macOS dmg 12.2 MB.
-- Installed: 32.7 MB on Linux, 36.6 MB on Windows, 25.6 MB on macOS.
+- Installed: 32.7 MB on Linux, 36.7 MB on Windows, 25.7 MB on macOS.

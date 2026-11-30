@@ -438,6 +438,18 @@ fn run_cli_passthrough(args: &[String]) -> ! {
 /// 4. Install. On Windows the NSIS installer takes over and starts the app
 ///    again when done. Elsewhere this process starts the tray again.
 fn check_update(manual: bool) {
+    // Started again by the installer after an update: bring the tray back.
+    let marker = common::state_file(common::RESTART_TRAY_MARKER);
+    if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+        common::log_to("updater.log", "relaunched after an update; starting the tray");
+        if !common::tray_running() {
+            let mut c = std::process::Command::new(common::launcher());
+            common::no_window(&mut c);
+            let _ = c.arg("--tray").spawn();
+        }
+        return;
+    }
     if !common::updates_apply_here() {
         common::log_to("updater.log", "not checking: a .deb or .rpm is updated by its package manager");
         return;
@@ -480,6 +492,7 @@ fn check_update(manual: bool) {
                 };
                 say(&format!("Updating tunlion to {}.", update.version));
                 // Step 3: the tray steps aside and releases its lock.
+                let _ = common::write_atomic(&common::state_file(common::RESTART_TRAY_MARKER), b"update");
                 let _ = common::write_atomic(&common::state_file(common::PREPARE_UPDATE), b"update");
                 for _ in 0..120 {
                     if !common::tray_running() {
@@ -494,6 +507,7 @@ fn check_update(manual: bool) {
                 let ok = res.is_ok();
                 // Not reached on Windows after a successful install: the
                 // installer replaces this process and relaunches the app.
+                let _ = std::fs::remove_file(common::state_file(common::RESTART_TRAY_MARKER));
                 let mut c = std::process::Command::new(common::launcher());
                 common::no_window(&mut c);
                 let _ = c.arg("--tray").spawn();

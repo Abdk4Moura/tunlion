@@ -277,6 +277,7 @@ def main():
         # A CI desktop gives a new window no focus, so the popover would
         # close itself on blur before it could be measured.
         "TUNLION_DESKTOP_POPOVER_STAYS": "1",
+        "TUNLION_DESKTOP_NO_UPDATE_CHECK": "1",
     })
     # An identity, so the daemon and the dashboard child can start.
     init = subprocess.run([bins["tunlion"], "init", "--json", "--yes", "--name", "weight-" + SYS,

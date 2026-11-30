@@ -411,7 +411,9 @@ impl Core {
     /// Check for an update a minute after start, then once a day. Never on
     /// a .deb or .rpm, which its package manager updates.
     fn maybe_check_update(&mut self) {
-        if !common::updates_apply_here() || self.started.elapsed() < Duration::from_secs(60) {
+        // TUNLION_DESKTOP_NO_UPDATE_CHECK: the weight harness measures the app, not
+        // an updater run against the real manifest.
+        if !common::updates_apply_here() || self.started.elapsed() < Duration::from_secs(60) || std::env::var_os("TUNLION_DESKTOP_NO_UPDATE_CHECK").is_some() {
             return;
         }
         if self.update_checked.is_some_and(|t| t.elapsed() < UPDATE_EVERY) {
