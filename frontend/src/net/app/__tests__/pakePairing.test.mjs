@@ -144,5 +144,67 @@ check('backoff: 250 then 500, 1000, capped at 2000',
   check('a refused or confirmed ceremony stops re-sending', r.sent.a.length + r.sent.b.length === after)
 }
 
+// --- the link is replaced mid-ceremony (a same-room rejoin) ---------------------
+// Both browsers were in one room with a link up, the claimer left and re-joined
+// that room, and the ceremony moved to a fresh link with new fingerprints. A's
+// confirmation made for the OLD link reaches B after B moved to the new one.
+function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
+  let t = 0
+  const now = () => t
+  const queue = []
+  const fps = { a: { mine: 'old-a', theirs: 'old-b' }, b: { mine: 'old-b', theirs: 'old-a' } }
+  const closed = { a: [], b: [] }
+  const mk = (name, pw) => {
+    const c = new PakeCeremony({
+      nameplate: '314', caps: ['transfer'], capsCanon: 'transfer', session: fakeSession(pw), now,
+      getFingerprints: () => fps[name],
+      getStaleFingerprints: () => (rememberOld ? closed[name] : []),
+      sendSignal: (payload) => queue.push([name, payload]),
+    })
+    return c
+  }
+  const a = mk('a', 'brave-otter')
+  const b = mk('b', pwB)
+  const deliver = (n) => {
+    for (let i = 0; i < n && queue.length; i++) {
+      const [from, payload] = queue.shift()
+      ;(from === 'a' ? b : a).onSignal(structuredClone(payload))
+    }
+  }
+  // B's element (old link) reaches A; A derives K and confirms for the OLD link.
+  b.sendOurMessage()
+  deliver(1)
+  a.sendOurMessage()
+  // B rejoins: its old link closes; A's element + old-link confirm are in flight.
+  closed.b.unshift(fps.b)
+  fps.b = null
+  deliver(queue.length) // B absorbs A's element; A's confirm is stashed (no link)
+  // A sees the leave + join: its old link closes too; the new link comes up.
+  closed.a.unshift(fps.a)
+  fps.a = { mine: 'new-a', theirs: 'new-b' }
+  fps.b = { mine: 'new-b', theirs: 'new-a' }
+  a.relinked(); b.relinked()
+  for (let i = 0; i < 100 && !((a.secret || a.aborted) && (b.secret || b.aborted)); i++) {
+    t += 100
+    for (const c of [a, b]) { c.tick(); c.tryConfirm() }
+    deliver(queue.length)
+  }
+  return { a, b, t }
+}
+{
+  const r = relinkRig()
+  check('relink: an old-link confirmation is not a wrong code', !r.a.aborted && !r.b.aborted, `${r.a.aborted || r.b.aborted}`)
+  check('relink: both confirm on the new link', !!r.a.secret && r.a.secret === r.b.secret)
+  check('relink: the stale copy was seen and ignored', r.b.staleConfirms >= 1, `stale=${r.b.staleConfirms}`)
+  check('relink: done within a second of the new link', r.t <= 1000, `${r.t}ms`)
+  // Without the old link remembered, the same sequence refuses the code: this
+  // is the fault the browser gate saw ("That code didn't match").
+  const bad = relinkRig({ rememberOld: false })
+  check('relink: without the closed link it is refused (the gate fault)', !!bad.b.aborted)
+  // A wrong code across the same relink is still refused.
+  const wrong = relinkRig({ pwB: 'brave-ottar' })
+  check('relink: a wrong code is still refused', !wrong.a.secret && !wrong.b.secret && (!!wrong.a.aborted || !!wrong.b.aborted))
+}
+
 if (!ok) { console.log('FAIL'); process.exit(1) }
 console.log('PASS')
