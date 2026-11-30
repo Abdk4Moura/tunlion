@@ -60,6 +60,9 @@ def webkit_xpc():
 
 
 def weigh(procs):
+    """RSS (counts shared pages in every process), PSS on Linux (shares
+    them fairly), and USS (pages private to the process, on every OS)."""
+    uss = 0
     rss = pss = 0
     names = []
     seen = set()
@@ -69,12 +72,15 @@ def weigh(procs):
         seen.add(p.pid)
         try:
             rss += p.memory_info().rss
+            full = p.memory_full_info()
+            uss += getattr(full, "uss", 0)
             if SYS == "linux":
-                pss += p.memory_full_info().pss
+                pss += full.pss
             names.append(f"{p.name()}:{p.memory_info().rss // 1024}K")
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    return {"rss_mb": round(rss / MB, 1), "pss_mb": round(pss / MB, 1) if SYS == "linux" else None, "procs": names}
+    return {"rss_mb": round(rss / MB, 1), "pss_mb": round(pss / MB, 1) if SYS == "linux" else None,
+            "uss_mb": round(uss / MB, 1), "procs": names}
 
 
 def is_cli(p):
@@ -212,6 +218,9 @@ def main():
         "TUNLION_NONINTERACTIVE": "1",
         # Browser mode must not launch a real browser on a runner.
         "TUNLION_DESKTOP_NO_OPEN": "1",
+        # A CI desktop gives a new window no focus, so the popover would
+        # close itself on blur before it could be measured.
+        "TUNLION_DESKTOP_POPOVER_STAYS": "1",
     })
     # An identity, so the daemon and the dashboard child can start.
     init = subprocess.run([bins["tunlion"], "init", "--json", "--yes", "--name", "weight-" + SYS,

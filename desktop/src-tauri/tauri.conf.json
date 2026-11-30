@@ -81,10 +81,7 @@
     },
     "macOS": {
       "signingIdentity": "-",
-      "minimumSystemVersion": "11.0",
-      "files": {
-        "MacOS/install.json": "../packaging/install.json"
-      }
+      "minimumSystemVersion": "11.0"
     },
     "windows": {
       "webviewInstallMode": {

@@ -120,13 +120,16 @@ pub fn cli_command(args: &[&str]) -> Command {
     c
 }
 
-/// Keep a console from flashing up for every child on Windows.
+/// Keep a console (and its conhost.exe) away from every child on Windows.
 pub fn no_window(c: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
+        // DETACHED_PROCESS: no console at all. CREATE_NO_WINDOW still gives
+        // every console child its own hidden conhost.exe (about 7 MB each,
+        // measured on the first Windows CI run). Pipes and files still work.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        c.creation_flags(DETACHED_PROCESS);
     }
     #[cfg(not(windows))]
     let _ = c;
@@ -694,6 +697,20 @@ pub fn icon_where() -> &'static str {
         "in the notification area. If you don't see it, open the ^ arrow next to the clock"
     } else {
         "in the top bar"
+    }
+}
+
+/// Append one line to a log file in the state dir (`tray.log`,
+/// `updater.log`). Never given a link or a secret.
+pub fn log_to(file: &str, line: &str) {
+    use std::io::Write as _;
+    let p = state_file(file);
+    if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&p, p.with_extension("log.1"));
+    }
+    let _ = std::fs::create_dir_all(state_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} {line}", now_secs());
     }
 }
 

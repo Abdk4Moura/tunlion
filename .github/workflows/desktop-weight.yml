@@ -174,10 +174,10 @@ jobs:
               r = json.load(open(f))
               e = r.get("electron", {})
               print(f"### {r['os']} {r['machine']}")
-              print("| | RSS MB | PSS MB |\n|---|---|---|")
+              print("| | RSS MB | PSS MB | USS MB |\n|---|---|---|---|")
               for k in ("idle", "open_tray", "open_window", "closed", "open_browser", "daemon"):
-                  print(f"| {k} | {r[k]['rss_mb']} | {r[k].get('pss_mb') or ''} |")
-              print(f"| Electron hello | {e.get('rss_mb', e.get('error', ''))} | {e.get('pss_mb') or ''} |")
+                  print(f"| {k} | {r[k]['rss_mb']} | {r[k].get('pss_mb') or ''} | {r[k].get('uss_mb') or ''} |")
+              print(f"| Electron hello | {e.get('rss_mb', e.get('error', ''))} | {e.get('pss_mb') or ''} | {e.get('uss_mb') or ''} |")
               print(f"\nInstalled: {r.get('installed_mb')} MB. Installers: {r['installers']}. Binaries: {r['binaries_mb']}")
           EOF
       - uses: actions/upload-artifact@v4
@@ -258,6 +258,8 @@ jobs:
           $after = (Get-Item "$inst/tunlion-tray.exe").LastWriteTimeUtc
           $tray2 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
           Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/tray.log") -ErrorAction SilentlyContinue
+          "--- updater.log"
+          Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/updater.log") -ErrorAction SilentlyContinue
           Stop-Process $srv -ErrorAction SilentlyContinue
           "files replaced: $($after -gt $before) ($before -> $after)"
           "tray before: $($tray1.Id)  after: $($tray2.Id)"

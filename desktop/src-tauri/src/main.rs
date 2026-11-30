@@ -439,6 +439,7 @@ fn run_cli_passthrough(args: &[String]) -> ! {
 ///    again when done. Elsewhere this process starts the tray again.
 fn check_update(manual: bool) {
     if !common::updates_apply_here() {
+        common::log_to("updater.log", "not checking: a .deb or .rpm is updated by its package manager");
         return;
     }
     let mut p = common::prefs();
@@ -457,15 +458,19 @@ fn check_update(manual: bool) {
         let say = |body: &str| {
             let _ = h.notification().builder().title("tunlion").body(body).show();
         };
+        let ulog = |l: &str| common::log_to("updater.log", l);
+        ulog(&format!("checking (running {}, manual {manual})", env!("CARGO_PKG_VERSION")));
         let update = match h.updater() {
             Ok(u) => u.check().await,
             Err(e) => Err(e),
         };
         match update {
             Ok(Some(update)) => {
+                ulog(&format!("found {}", update.version));
                 let bytes = match update.download(|_, _| {}, || {}).await {
                     Ok(b) => b,
-                    Err(_) => {
+                    Err(e) => {
+                        ulog(&format!("download failed: {e}"));
                         if manual {
                             say("The update did not download. Try again later.");
                         }
@@ -483,7 +488,10 @@ fn check_update(manual: bool) {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 let _ = std::fs::remove_file(common::state_file(common::PREPARE_UPDATE));
-                let ok = update.install(bytes).is_ok();
+                ulog(&format!("tray stepped aside: {}", !common::tray_running()));
+                let res = update.install(bytes);
+                ulog(&format!("install: {res:?}"));
+                let ok = res.is_ok();
                 // Not reached on Windows after a successful install: the
                 // installer replaces this process and relaunches the app.
                 let mut c = std::process::Command::new(common::launcher());
@@ -495,12 +503,14 @@ fn check_update(manual: bool) {
                 h.exit(if ok { 0 } else { 1 });
             }
             Ok(None) => {
+                ulog("up to date");
                 if manual {
                     say(&format!("tunlion {} is up to date.", env!("CARGO_PKG_VERSION")));
                 }
                 h.exit(0);
             }
-            Err(_) => {
+            Err(e) => {
+                ulog(&format!("check failed: {e}"));
                 if manual {
                     say("Could not reach the update server.");
                 }
@@ -609,7 +619,11 @@ fn main() {
                 }
             }
             // The popover closes when it loses focus, as a popover does.
-            WindowEvent::Focused(false) if w.label() == "tray" && !cfg!(target_os = "linux") => {
+            // (TUNLION_DESKTOP_POPOVER_STAYS keeps it for the weight harness,
+            // where a CI desktop gives the new window no focus at all.)
+            WindowEvent::Focused(false)
+                if w.label() == "tray" && !cfg!(target_os = "linux") && std::env::var_os("TUNLION_DESKTOP_POPOVER_STAYS").is_none() =>
+            {
                 let _ = w.destroy();
             }
             _ => {}
