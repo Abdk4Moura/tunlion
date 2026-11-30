@@ -19,3 +19,34 @@ export function isSamePeerBack(left, joined) {
   if (left.id && joined.id === left.id) return true
   return !!(left.uid && joined.uid && joined.uid === left.uid)
 }
+
+/// How long, and how many, closed links' fingerprints are kept per peer: long
+/// enough for a confirmation made on the old link to arrive after a rejoin.
+export const CLOSED_LINK_KEEP_MS = 60000
+export const CLOSED_LINK_KEEP_MAX = 4
+
+/// Remember a closed link's DTLS fingerprints ({mine, theirs}) under each of
+/// `keys` (the peer's sid, and its uid when known). A ceremony uses them to
+/// tell a peer's confirmation made for that old link from a wrong code.
+export function rememberClosedLink(store, keys, fps, now = Date.now()) {
+  if (!fps?.mine || !fps?.theirs) return
+  for (const key of keys) {
+    if (!key) continue
+    const kept = (store.get(key) || []).filter((e) => now - e.at < CLOSED_LINK_KEEP_MS
+      && !(e.mine === fps.mine && e.theirs === fps.theirs))
+    store.set(key, [{ mine: fps.mine, theirs: fps.theirs, at: now }, ...kept].slice(0, CLOSED_LINK_KEEP_MAX))
+  }
+}
+
+/// The remembered closed links of a peer under any of `keys`, newest first.
+export function closedLinks(store, keys, now = Date.now()) {
+  const out = []
+  for (const key of keys) {
+    if (!key) continue
+    for (const e of store.get(key) || []) {
+      if (now - e.at >= CLOSED_LINK_KEEP_MS) continue
+      if (!out.some((o) => o.mine === e.mine && o.theirs === e.theirs)) out.push(e)
+    }
+  }
+  return out.sort((x, y) => y.at - x.at)
+}

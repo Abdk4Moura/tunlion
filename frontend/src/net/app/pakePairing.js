@@ -12,6 +12,15 @@
 // a re-sent element is ignored (K comes from the first), and a re-sent
 // confirmation after we confirmed is answered once with our same confirmation
 // (the peer is still waiting for it), never verified as a second attempt.
+//
+// A confirmation binds the link it was made on. Two browsers already in one
+// room have a link before the code is claimed, and the claimer then leaves and
+// re-joins that room, so the ceremony can start on the old link and finish on
+// a fresh one. A peer's confirmation made for the old link can arrive after we
+// moved to the new one. It verifies against that old link's fingerprints, so
+// it is a stale copy from a peer that holds K, not a wrong code: ignore it and
+// wait for the copy made for this link (the peer's re-send binds its current
+// link). Only a confirmation that matches no link of ours refuses the code.
 
 export const RESEND_FIRST_MS = 250
 export const RESEND_CAP_MS = 2000
@@ -30,16 +39,19 @@ export function resendDelay(step) {
 /// `session` is the SPAKE2 session (message/finish/ourConfirm/
 /// verifyPeerConfirm/secret). `sendSignal(data)` relays an opaque payload to
 /// the peer via the server. `getFingerprints()` returns {mine, theirs} once SDP
-/// is exchanged (or null).
+/// is exchanged (or null). `getStaleFingerprints()` returns the {mine, theirs}
+/// of earlier, closed links to the same peer (newest first).
 export class PakeCeremony {
-  constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, now = () => Date.now() }) {
+  constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, getStaleFingerprints = () => [], now = () => Date.now() }) {
     this.nameplate = nameplate
     this.caps = caps
     this.capsCanon = capsCanon
     this.session = session
     this.sendSignal = sendSignal
     this.getFingerprints = getFingerprints
+    this.getStaleFingerprints = getStaleFingerprints
     this.now = now
+    this.staleConfirms = 0 // peer confirmations made for an earlier link, ignored
     this.msg = session.message()
     this.sentMsg = false
     this.sentConfirm = false
@@ -71,6 +83,15 @@ export class PakeCeremony {
     this._arm()
     // A confirm from the peer may have arrived first; process it now.
     if (this._pendingConfirmMac && !this.secret) this._verify(this._pendingConfirmMac)
+  }
+
+  /// The link to the peer was replaced: send our current message on the next
+  /// tick instead of waiting out the backoff, so the peer gets a confirmation
+  /// bound to the new link promptly.
+  relinked() {
+    if (this.secret || this.aborted || this._resendAt == null) return
+    this._resendStep = 0
+    this._resendAt = this.now()
   }
 
   /// Re-send the current message if its backoff slot is due. Call on a short
@@ -138,9 +159,20 @@ export class PakeCeremony {
       this.secret = this.session.secret()
       // Ours may not have gone out yet (the fingerprints arrived with theirs).
       this.tryConfirm()
+    } else if (this._madeForStaleLink(mac)) {
+      this.staleConfirms += 1
     } else {
       this.aborted = 'key confirmation failed: wrong code or tampering (a server cannot forge this)'
     }
+  }
+
+  // The peer's MAC verifies against an earlier link's fingerprints: it holds K
+  // and made this copy before the link was replaced. It confirms nothing here.
+  _madeForStaleLink(mac) {
+    let stale = []
+    try { stale = this.getStaleFingerprints() || [] } catch {}
+    return stale.some((fps) => fps?.mine && fps?.theirs
+      && this.session.verifyPeerConfirm(fps.mine, fps.theirs, this.capsCanon, mac))
   }
 
   // Already confirmed, and the peer re-sent its confirmation: it has not heard

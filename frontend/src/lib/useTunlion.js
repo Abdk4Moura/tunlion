@@ -24,7 +24,7 @@ import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
 import { pakePartnerFor } from '../net/app/pakePartner.js'
-import { isSamePeerBack, PEER_LEFT_GRACE_MS } from '../net/app/pairRejoin.js'
+import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
 
@@ -299,6 +299,10 @@ export function useTunlion() {
   // The ceremony's partner left mid-ceremony: {id, uid, at, timer}. A prompt
   // rejoin of the same peer cancels the timer; otherwise it fails the pairing.
   const pakeLeftRef = useRef(null)
+  // DTLS fingerprints of recently closed links, by peer sid and uid. A peer's
+  // confirmation made for a link that a room rejoin replaced verifies against
+  // these: a stale copy, not a wrong code (net/app/pakePairing.js).
+  const closedLinksRef = useRef(new Map())
   // The last CONFIRMED ceremony, kept to answer its peer's re-sent
   // confirmation should ours have been lost: { peerId, pairing }.
   const pakeDoneRef = useRef(null)
@@ -467,6 +471,7 @@ export function useTunlion() {
         // web-shell: the peer announced whether it offers a terminal, surfaces
         // the per-device shell button only for shell-enabled devices.
         onCaps: (caps) => updatePeer(id, { shell: !!caps.shell }),
+        onClose: (fps) => rememberClosedLink(closedLinksRef.current, [id, uid], fps),
         // Resume: once the channel is open, re-offer any paused sends that were
         // headed to this same device (matched by its stable uid).
         onChannelOpen: () => {
@@ -474,6 +479,9 @@ export function useTunlion() {
           // L1-a: a v2 pairing is in flight for this peer; now that SDP (and
           // thus the DTLS fingerprints) is exchanged, run the SPAKE2 ceremony.
           if (pendingPakeRef.current) {
+            // A ceremony already bound to this peer is on a fresh link now:
+            // re-send at once so the peer gets a copy bound to this link.
+            if (pakeRef.current && pakePeerRef.current === id) pakeRef.current.relinked()
             ensurePakePairing(id)
             drivePake()
           }
@@ -1159,6 +1167,10 @@ export function useTunlion() {
       // fresh sid is rebound in peer-joined, and the ceremony follows it.
       sendSignal: (payload) => sigRef.current?.signal(pakePeerRef.current || peerId, payload),
       getFingerprints: () => linksRef.current.get(pakePeerRef.current || peerId)?.fingerprints() || null,
+      getStaleFingerprints: () => {
+        const sid = pakePeerRef.current || peerId
+        return closedLinks(closedLinksRef.current, [sid, linksRef.current.get(sid)?.peerUid])
+      },
     })
     // C30: a lost element or confirmation is re-sent on backoff by the
     // ceremony; this tick gives it the chance. It stops with the ceremony.

@@ -370,7 +370,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -395,6 +395,7 @@ export class PeerLink {
     this.onPtyClose = onPtyClose || (() => {}) // shell exited / stream closed
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
+    this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
@@ -1314,6 +1315,7 @@ export class PeerLink {
     this._upgrade.disarm() // P5: disarm the relay→direct upgrade prober
     if (this._closed) return
     this._closed = true
+    try { this.onClose(this.fingerprints()) } catch {}
     clearTimeout(this._dcTimer)
     clearTimeout(this._watchdog)
     this._failActive() // flush 'failed' to the UI before we go silent
