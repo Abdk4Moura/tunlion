@@ -11,7 +11,9 @@
 //!      relative to the canonical executable: beside it, then
 //!      `<exe dir>/../share/tunlion/install.json` (so /usr/bin/tunlion reads
 //!      /usr/share/tunlion/install.json and ~/.local/bin/tunlion reads
-//!      ~/.local/share/tunlion/install.json).
+//!      ~/.local/share/tunlion/install.json). Inside a macOS app bundle,
+//!      then `Contents/Resources/install.json`, accepted only when its `bin`
+//!      names this executable.
 //!   2. A receipt in a fixed location (the per-user data dir), accepted only
 //!      when its `bin` field names this executable, so a receipt written for
 //!      one copy never classifies another.
@@ -300,9 +302,11 @@ impl Detection {
         };
         // 1 and 2: receipts, relative ones first.
         let relative = relative_receipt_paths(exe);
+        let bundle = app_bundle_receipt_path(exe);
         let candidates = relative
             .iter()
             .map(|p| (p, false))
+            .chain(bundle.iter().map(|p| (p, true)))
             .chain(fixed.iter().map(|p| (p, true)));
         for (path, needs_bin) in candidates {
             let Some(r) = read(path).as_deref().and_then(InstallReceipt::parse) else {
@@ -340,6 +344,19 @@ pub(crate) fn relative_receipt_paths(exe: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Inside a macOS app bundle (`X.app/Contents/MacOS/tunlion`), the receipt
+/// lives in `X.app/Contents/Resources/install.json`: codesign refuses unsigned
+/// files in `Contents/MacOS`, so it cannot sit beside the binary. Accepted
+/// only with a `bin` that names this executable. None outside a bundle.
+pub(crate) fn app_bundle_receipt_path(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    if macos.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
+        return None;
+    }
+    Some(contents.join("Resources").join(RECEIPT_FILE))
 }
 
 /// The per-user receipt the installer scripts write when the binary went to
@@ -571,6 +588,68 @@ mod tests {
         let d = run("/usr/local/bin/tunlion", &[], &[], None);
         assert_eq!(d.source, InstallSource::SelfInstalled);
         assert_eq!(d.by, DetectedBy::Default);
+    }
+
+    const APP: &str = "/Applications/Tunlion.app/Contents/MacOS/tunlion";
+    const APP_RECEIPT: &str = "/Applications/Tunlion.app/Contents/Resources/install.json";
+
+    fn desktop_receipt(bin: Option<&str>) -> String {
+        match bin {
+            Some(b) => format!(r#"{{"source":"desktop","channel":"stable","pkg":"tunlion","bin":"{b}"}}"#),
+            None => r#"{"source":"desktop","channel":"stable","pkg":"tunlion"}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_macos_app_bundle_keeps_its_receipt_in_resources() {
+        assert_eq!(app_bundle_receipt_path(Path::new(APP)), Some(PathBuf::from(APP_RECEIPT)));
+        // Only inside a bundle's Contents/MacOS.
+        assert_eq!(app_bundle_receipt_path(Path::new("/usr/local/bin/tunlion")), None);
+        assert_eq!(app_bundle_receipt_path(Path::new("/x/MacOS/tunlion")), None);
+        assert_eq!(app_bundle_receipt_path(Path::new("/x/Contents/bin/tunlion")), None);
+
+        let d = run(APP, &[], &[(APP_RECEIPT, &desktop_receipt(Some(APP)))], None);
+        assert_eq!(d.source, InstallSource::Desktop);
+        assert_eq!(d.by, DetectedBy::Receipt(APP_RECEIPT.into()));
+    }
+
+    #[test]
+    fn a_bundle_receipt_must_name_this_binary() {
+        // Another binary named, or none at all: not trusted.
+        let other = desktop_receipt(Some("/Applications/Other.app/Contents/MacOS/tunlion"));
+        let d = run(APP, &[], &[(APP_RECEIPT, &other)], None);
+        assert_eq!(d.source, InstallSource::SelfInstalled);
+        let d = run(APP, &[], &[(APP_RECEIPT, &desktop_receipt(None))], None);
+        assert_eq!(d.source, InstallSource::SelfInstalled);
+    }
+
+    /// Beside the binary, then the share dir, then the bundle's Resources,
+    /// then the per-user receipt: the first that applies wins.
+    #[test]
+    fn the_lookup_order_puts_the_bundle_after_the_relative_receipts() {
+        let beside = "/Applications/Tunlion.app/Contents/MacOS/install.json";
+        let d = run(
+            APP,
+            &["/Users/u/.local/share/tunlion/install.json"],
+            &[
+                (beside, &receipt("install-sh", "edge")),
+                (APP_RECEIPT, &desktop_receipt(Some(APP))),
+                ("/Users/u/.local/share/tunlion/install.json", &desktop_receipt(Some(APP))),
+            ],
+            None,
+        );
+        assert_eq!(d.by, DetectedBy::Receipt(beside.into()));
+        let d = run(
+            APP,
+            &["/Users/u/.local/share/tunlion/install.json"],
+            &[
+                (APP_RECEIPT, &desktop_receipt(Some(APP))),
+                ("/Users/u/.local/share/tunlion/install.json", &receipt("install-sh", "edge").replace('}', &format!(r#","bin":"{APP}"}}"#))),
+            ],
+            None,
+        );
+        assert_eq!(d.by, DetectedBy::Receipt(APP_RECEIPT.into()));
+        assert_eq!(d.source, InstallSource::Desktop);
     }
 
     #[test]
