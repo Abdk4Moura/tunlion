@@ -200,34 +200,57 @@ mod presence_tests {
     }
 
     #[test]
-    fn an_answering_link_is_online_whatever_the_stamp() {
-        assert_eq!(presence(Some(&set(&["mac"])), "mac", 0, NOW), Some(true));
-        // The daemon's link name and the stored name can differ in case.
-        assert_eq!(presence(Some(&set(&["Mac"])), "mac", 0, NOW), Some(true));
+    fn a_link_whose_peer_is_there_is_online_whatever_the_stamp() {
+        assert_eq!(presence(Some(&set(&["mac"])), &set(&[]), "mac", 0, NOW), Some(true));
     }
 
-    /// The owner's `tunlion shell dovm` from the Mac is a live link to the Mac
-    /// that dovm's daemon stamps every 8 s, though it is not the Mac's daemon
-    /// and so does not answer a liveness ping. It was "idle, last seen just now".
+    /// Names match exactly, as stored: no case folding.
     #[test]
-    fn a_device_seen_within_the_window_is_online_without_an_answering_link() {
-        assert_eq!(presence(Some(&set(&[])), "mac", NOW - 3, NOW), Some(true));
-        assert_eq!(presence(Some(&set(&[])), "mac", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
+    fn names_match_exactly() {
+        assert_eq!(presence(Some(&set(&["Mac"])), &set(&[]), "mac", 0, NOW), Some(false));
+        assert_eq!(presence(Some(&set(&[])), &set(&["Mac"]), "mac", NOW - 2, NOW), Some(true));
+    }
+
+    /// A frozen or powered-off peer on direct QUIC keeps its link "alive"
+    /// until the idle timeout and the daemon stamps it meanwhile. The failed
+    /// ping wins over the fresh stamp.
+    #[test]
+    fn a_daemon_link_that_failed_its_ping_is_offline_even_with_a_fresh_stamp() {
+        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW - 1, NOW), Some(false));
+        assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW, NOW), Some(false));
+    }
+
+    /// No daemon link at all: a command process here (`tunlion shell dovm` on
+    /// the Mac, whose daemon has no link to dovm) stamps the device it holds
+    /// a link to. It was "seen 43m ago" while the owner typed into it.
+    #[test]
+    fn with_no_daemon_link_a_fresh_stamp_is_online() {
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - 3, NOW), Some(true));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
     }
 
     #[test]
     fn a_device_seen_before_the_window_is_offline() {
-        assert_eq!(presence(Some(&set(&[])), "mac", NOW - PRESENCE_FRESH_SECS - 1, NOW), Some(false));
-        assert_eq!(presence(Some(&set(&["other"])), "mac", 0, NOW), Some(false));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW - PRESENCE_FRESH_SECS - 1, NOW), Some(false));
+        assert_eq!(presence(Some(&set(&["other"])), &set(&[]), "mac", 0, NOW), Some(false));
+    }
+
+    /// A wall clock that stepped back leaves stamps in the future; they do
+    /// not count as fresh beyond a few seconds of slack.
+    #[test]
+    fn a_stamp_from_the_future_is_not_fresh() {
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3600, NOW), Some(false));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "mac", NOW + 3, NOW), Some(true));
+        assert_eq!(presence(None, &set(&[]), "mac", NOW + 3600, NOW), None);
     }
 
     /// #217: no daemon answer is not "offline". A fresh stamp (a command
     /// process's own link) still says online.
     #[test]
     fn with_no_daemon_only_a_fresh_stamp_says_anything() {
-        assert_eq!(presence(None, "mac", NOW - 600, NOW), None);
-        assert_eq!(presence(None, "mac", 0, NOW), None);
-        assert_eq!(presence(None, "mac", NOW - 2, NOW), Some(true));
+        assert_eq!(presence(None, &set(&[]), "mac", NOW - 600, NOW), None);
+        assert_eq!(presence(None, &set(&[]), "mac", 0, NOW), None);
+        assert_eq!(presence(None, &set(&[]), "mac", NOW - 2, NOW), Some(true));
     }
 }
 
@@ -395,44 +418,55 @@ pub(crate) fn list_tier(
     tier_for(cert, same_owner, invited_as_person)
 }
 
-/// How recently a device must have been seen to count as online without an
-/// answering daemon link. Every process that holds a live link to a device
-/// stamps its `lastSeen`: the daemon every 8 s for each present link, and a
-/// command process (`shell`, `exec`, ...) every 10 s for its own link
-/// (`l2::note_presence`). So a device with any live link from this one is
-/// never more than one stamp old.
+/// How recently a device must have been seen to count as online when the
+/// daemon holds no link to it. A command process (`shell`, `exec`, ...) on
+/// this device stamps the device it holds its own link to every 10 s
+/// (`l2::note_presence`), so such a device is never more than one stamp old.
 pub(crate) const PRESENCE_FRESH_SECS: u64 = 25;
+
+/// How far a stamp may sit in the future and still count: a wall clock that
+/// stepped back must not make every stamp fresh.
+const PRESENCE_CLOCK_SLACK_SECS: u64 = 5;
 
 /// Is `name` online? The one rule every surface uses (`devices`, its
 /// `--json`, the dashboard, the tray through `requests --json`, the ladder
 /// picker). Pure.
 ///
-/// - Online when the daemon's link to it answered just now (`answering`
-///   names the devices whose link answered a liveness ping), OR when any
-///   process on this device saw it within [`PRESENCE_FRESH_SECS`]. The second
-///   arm counts a link the daemon does not route requests on: the owner's
-///   `tunlion shell` from a laptop is a live link to that laptop even while
-///   the laptop's own daemon has no link here, and it was shown "idle, last
-///   seen just now".
-/// - Offline when the daemon answered and neither holds.
-/// - Unknown (`None`) when no daemon answered and nothing saw it lately
-///   (#217): nothing here can tell.
+/// - Online when the daemon holds a link to it whose peer is there now
+///   (`here`: its daemon link answered a liveness ping, or the link reaches
+///   one of its command processes, such as the owner's `tunlion shell` from
+///   a laptop whose own daemon has no link here).
+/// - Offline when the daemon's link to it did not answer (`silent`), whatever
+///   `lastSeen` says: a frozen or powered-off peer keeps a direct link
+///   "alive" until the QUIC idle timeout, and is stamped meanwhile.
+/// - With no daemon link either way: online when a process here saw it within
+///   [`PRESENCE_FRESH_SECS`] (a command process's own link), else offline
+///   when the daemon answered, else unknown (`None`, #217).
 pub(crate) fn presence(
-    answering: Option<&std::collections::HashSet<String>>,
+    here: Option<&std::collections::HashSet<String>>,
+    silent: &std::collections::HashSet<String>,
     name: &str,
     last_seen: u64,
     now: u64,
 ) -> Option<bool> {
-    let fresh = last_seen > 0 && now.saturating_sub(last_seen) <= PRESENCE_FRESH_SECS;
-    let answered = answering.map(|set| set.iter().any(|n| n.eq_ignore_ascii_case(name)));
-    match answered {
-        Some(a) => Some(a || fresh),
+    if here.is_some_and(|h| h.contains(name)) {
+        return Some(true);
+    }
+    if silent.contains(name) {
+        return Some(false);
+    }
+    let fresh = last_seen > 0
+        && last_seen <= now + PRESENCE_CLOCK_SLACK_SECS
+        && now.saturating_sub(last_seen) <= PRESENCE_FRESH_SECS;
+    match here {
+        Some(_) => Some(fresh),
         None => fresh.then_some(true),
     }
 }
 
 pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::DeviceEntry> {
     let warm_names = warm_device_names(warm);
+    let silent = crate::dispatch::silent_names(warm);
     let same_owner = same_owner_key();
     // This device joined someone and its own access has ended: the rows of
     // that owner's devices say so instead of listing what it may no longer do.
@@ -475,7 +509,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             };
             let caps = effective_device_caps(&name);
             let (last_seen, stored_v6, stored_v4) = devices_info(&name).unwrap_or((0, None, None));
-            let online = presence(warm.map(|_| &warm_names), &name, last_seen, now);
+            let online = presence(warm.map(|_| &warm_names), &silent, &name, last_seen, now);
             let address = stored_v6.or(stored_v4);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);

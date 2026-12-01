@@ -86,7 +86,8 @@ pub struct Ctx<'a> {
 }
 
 fn seen(now: u64, t: Option<u64>) -> String {
-    let Some(t) = t else { return "offline".into() };
+    // 0 is "never seen" (an older `devices --json` wrote 0), not 1970.
+    let Some(t) = t.filter(|t| *t > 0) else { return "offline".into() };
     let d = now.saturating_sub(t);
     if d < 3600 {
         format!("seen {}m ago", (d / 60).max(1))
@@ -344,5 +345,14 @@ mod tests {
         assert_eq!(window_words("1h"), "1 hour");
         assert_eq!(window_words("3d"), "3 days");
         assert_eq!(ask_label("jane", "shell", Some("3d")), "jane asks for shell for 3 days");
+    }
+
+    /// A device never seen has lastSeen null (or 0 from an older CLI): it
+    /// reads "offline", never "seen 20423d ago".
+    #[test]
+    fn never_seen_is_offline_not_1970() {
+        assert_eq!(seen(1_800_000_000, Some(0)), "offline");
+        assert_eq!(seen(1_800_000_000, None), "offline");
+        assert_eq!(seen(1_800_000_000, Some(1_800_000_000 - 120)), "seen 2m ago");
     }
 }

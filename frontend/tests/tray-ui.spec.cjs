@@ -264,6 +264,16 @@ function startServer() {
   if (!(await p.getByTestId('tray-all-devices').getByText('All 8 devices and people…').count())) fail('no "All 8 devices and people" row');
   await shot('main-many'); await clean('main (many)');
   ok('6 devices, then "All 8 devices and people…"');
+
+  // 2c. nothing known about who is online (the daemon is not answering, or a
+  // joined device holds only roster devices): the count says how many, never
+  // "2 of 2 online".
+  state.data = seed();
+  for (const d of state.data.devices) { d.online = null; d.status = null; }
+  await p.reload(); await p.getByTestId('tray-main').waitFor();
+  const unknown = await p.getByTestId('online-count').innerText();
+  if (unknown !== '2 devices') fail(`with online unknown the header says "${unknown}", want "2 devices"`);
+  ok('online unknown: the header says "2 devices", not "2 of 2 online"');
   state.data = seed();
   state.data.requests = [];
 

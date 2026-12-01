@@ -573,18 +573,23 @@ fn note_presence(peer_name: &str, t: &Arc<dyn Transport>) {
     let weak = Arc::downgrade(t);
     tokio::spawn(async move {
         loop {
-            let present = weak.upgrade().is_some_and(|t| {
-                // `direct: true` leaves the verdict to the transport: a direct
-                // link's is_alive() is its own, and a relay link reports
-                // heard_ms, which peer_present prefers over the direct flag.
-                !t.is_dead()
-                    && filament_peerloop::link_manager::peer_present(t.is_alive(), true, t.heard_ms(), t.idle_ms())
-            });
-            if !present {
+            // Gone for good only when the link is: dropped, or severed. A
+            // quiet spell (a relay gap during a big upload) skips one stamp
+            // and the loop keeps going, so a long forward, mount or sync
+            // session does not drift back to offline.
+            let Some(t) = weak.upgrade() else { return };
+            if t.is_dead() {
                 return;
             }
-            let n = name.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::device_view::devices_touch(&n, None, None)).await;
+            // `direct: true` leaves the verdict to the transport: a direct
+            // link's is_alive() is its own, and a relay link reports
+            // heard_ms, which peer_present prefers over the direct flag.
+            let present = filament_peerloop::link_manager::peer_present(t.is_alive(), true, t.heard_ms(), t.idle_ms());
+            drop(t);
+            if present {
+                let n = name.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::device_view::devices_touch(&n, None, None)).await;
+            }
             tokio::time::sleep(PRESENCE_STAMP).await;
         }
     });

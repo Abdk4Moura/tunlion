@@ -98,7 +98,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod devices_view;
 mod gating;
 mod grant_args;
-pub(crate) use devices_view::{answering_links_now, devices_json_envelope, devices_json_rows};
+pub(crate) use devices_view::{answering_links_now, devices_json_envelope, devices_json_rows, silent_names};
 use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
@@ -1552,12 +1552,13 @@ pub(crate) async fn async_main() -> Result<()> {
                     } else {
                         // "online" on this screen means what it means in
                         // --json (device_view::presence): the device answered
-                        // a liveness ping on the held link just now, or a
-                        // present link from any process here saw it lately.
+                        // a liveness ping on the held link just now (or the
+                        // link reaches one of its command processes), or, with
+                        // no daemon link at all, a process here saw it lately.
                         // A held link alone showed a SIGSTOPped, stopped or
                         // wiped peer as "online (last seen just now)" while
-                        // every send to it failed; `lastSeen` is stamped only
-                        // for a link whose peer is present (peer_present).
+                        // every send to it failed; a link that fails its ping
+                        // is offline whatever lastSeen says (split_by_ping).
                         let warm = answering_links(ctl::try_list_warm().await).await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();

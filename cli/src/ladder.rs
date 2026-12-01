@@ -661,9 +661,10 @@ async fn interactive(ui_caps: &UiCapability, server: &str, relay: bool) -> Resul
     // The same rule as `devices` and the dashboard (device_view::presence).
     let now = crate::identity::now_secs();
     let answering = warm.as_ref().map(|w| crate::warm_device_names(Some(w)));
+    let silent = crate::dispatch::silent_names(warm.as_ref());
     let online = |n: &str| -> Option<bool> {
         let seen = crate::devices_info(n).map(|(t, _, _)| t).unwrap_or(0);
-        crate::device_view::presence(answering.as_ref(), n, seen, now)
+        crate::device_view::presence(answering.as_ref(), &silent, n, seen, now)
     };
     'device: loop {
         let all = all_facts();

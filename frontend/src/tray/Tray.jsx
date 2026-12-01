@@ -201,7 +201,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
           <span style={{ fontSize: 14.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}><b>tunlion</b> <span style={{ color: T.sub }}>on {me}</span></span>
           <span style={{ fontSize: 12, color: T.sub }}>From the command line</span>
         </div>
-        <span data-testid="online-count" style={{ fontSize: 12, color: T.sub, whiteSpace: 'nowrap' }}>{c.online == null ? c.total : c.online} of {c.total} online</span>
+        <span data-testid="online-count" style={{ fontSize: 12, color: T.sub, whiteSpace: 'nowrap' }}>{c.online == null ? `${c.total} ${c.total === 1 ? 'device' : 'devices'}` : `${c.online} of ${c.total} online`}</span>
       </div>
       {!state.daemon.answering && <div style={{ fontSize: 12.5, color: T.sub, paddingTop: 10, lineHeight: 1.4 }}>The background service is not answering, so asks and who is online can't be shown.</div>}
 

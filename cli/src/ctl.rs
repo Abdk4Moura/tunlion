@@ -89,7 +89,7 @@ pub use imp::{
     daemon_present, daemon_responds, forward_probe, serve_at, try_approve_request,
     try_bootstrap, try_cap_status, try_deny_request, try_dial, try_dial_reason, try_fleet_rendezvous,
     try_l3_state, try_list_pending, try_list_warm, try_mount, try_open, try_open_reason, try_ping,
-    try_pty_reason, try_reconfigure, try_reload, try_reload_expose, try_resize,
+    try_ping_verdict, try_pty_reason, try_reconfigure, try_reload, try_reload_expose, try_resize,
     try_revocation_sync, try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
 
@@ -97,7 +97,7 @@ pub use imp::{
 pub use stub::{
     daemon_present, daemon_responds, forward_probe, try_approve_request, try_cap_status,
     try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm, try_ping,
-    try_reconfigure, try_reload, try_revocation_sync, try_wake, try_depart,
+    try_ping_verdict, try_reconfigure, try_reload, try_revocation_sync, try_wake, try_depart,
 };
 
 // --------------------------------------------------------------- unix impl ----
@@ -399,6 +399,31 @@ mod imp {
             .ok()?;
         let v: Value = serde_json::from_str(&reply).ok()?;
         (v["ok"].as_bool() == Some(true)).then_some(v)
+    }
+
+    /// [`try_ping`] with the daemon's reason when it did not answer yes:
+    /// `Err("no warm link")` when it holds no link to `peer`'s daemon (a link
+    /// to one of its command processes may still be there), `Err("warm link
+    /// did not answer")` when that daemon link stayed silent, and `Err("no
+    /// reply")` when the daemon itself did not answer. Bounded like try_ping.
+    pub async fn try_ping_verdict(peer: &str) -> Result<Value, String> {
+        let no_reply = || "no reply".to_string();
+        let mut s = UnixStream::connect(control_sock_path()).await.map_err(|_| no_reply())?;
+        let req = json!({ "op": "ping", "peer": peer });
+        let mut line = serde_json::to_vec(&req).map_err(|_| no_reply())?;
+        line.push(b'\n');
+        s.write_all(&line).await.map_err(|_| no_reply())?;
+        s.flush().await.map_err(|_| no_reply())?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(4), read_line(&mut s, 4096))
+            .await
+            .map_err(|_| no_reply())?
+            .map_err(|_| no_reply())?;
+        let v: Value = serde_json::from_str(&reply).map_err(|_| no_reply())?;
+        if v["ok"].as_bool() == Some(true) {
+            Ok(v)
+        } else {
+            Err(v["err"].as_str().map_or_else(no_reply, str::to_string))
+        }
     }
 
     /// Tell a running `up` daemon that setting `key` changed, so it re-reads its
@@ -1271,6 +1296,11 @@ mod stub {
     /// dead here, since `via_daemon` is always false on non-unix — still compile.
     pub async fn try_ping(_peer: &str) -> Option<Value> {
         None
+    }
+
+    /// No control socket here: the daemon never answers.
+    pub async fn try_ping_verdict(_peer: &str) -> Result<Value, String> {
+        Err("no reply".to_string())
     }
 
     /// No control socket here (#205), so there is no loop to wake; the
