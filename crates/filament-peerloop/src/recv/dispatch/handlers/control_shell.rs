@@ -281,7 +281,8 @@ impl RecvLoop<'_> {
                     .unwrap_or(false),
                 (!cap_reason.is_empty()).then_some(cap_reason),
                 dev.clone(),
-            );
+            )
+            .with_lapse(host.as_ref(), dev.as_deref(), "shell");
             // Filed only when this bootstrap asks; otherwise the newest is reported.
             crate::shell::off::attach_request(host.as_ref(), &mut refusal, Some(&v), "shell");
             let mut f = json!({

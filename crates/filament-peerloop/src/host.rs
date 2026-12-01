@@ -644,6 +644,21 @@ pub trait HostServices: Send + Sync + 'static {
     fn fleet_grant_applies(&self, _device_pub: &[u8; 32], _capability: &str) -> bool {
         false
     }
+    /// When the grant this device's store holds for device `name` and
+    /// `capability` reached its own end on schedule (a bounded grant, such as
+    /// an approved ask, whose end passed), that end. None while it lasts, when
+    /// none was bounded, and when the capability was revoked (a revoke is a
+    /// decision, never "it ended"). Read when a refusal or a live session's
+    /// close says why: an end must never read as a revoked certificate (#881).
+    fn cap_ended_at(&self, _name: &str, _capability: &str) -> Option<u64> {
+        None
+    }
+    /// The bounded grants whose end passed since the last call, as (device
+    /// name, capability, end), for the daemon log's "dovm shell ended" line.
+    /// The first call only starts the clock. Inert hosts hold none.
+    fn grant_ends_passed(&self, _now: u64) -> Vec<(String, String, u64)> {
+        Vec::new()
+    }
     /// When the owner's grant held here for `device_pub` and `capability` has
     /// reached its own end, that end; None while it lasts or when none is
     /// held. Read by a live session's re-check to say why it closed. Inert

@@ -113,13 +113,15 @@ export function Row({ children }) {
   return <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '12px 0', borderBottom: '1px solid ' + T.rule, minHeight: 48, flexWrap: 'wrap' }}>{children}</div>
 }
 
-export function Seg({ options, value, onChange, label }) {
+// `fit`: each choice keeps its whole label and the row wraps when it does not
+// fit, instead of the choices shrinking (and clipping) to one line.
+export function Seg({ options, value, onChange, label, fit }) {
   const { T, narrow } = useT()
   return (
     <div role="radiogroup" aria-label={label} style={{ display: 'flex', border: '1.5px solid ' + T.ink, borderRadius: 7, overflow: 'hidden', flexWrap: 'wrap' }}>
       {options.map(([v, l]) => (
         <button key={v} type="button" role="radio" aria-checked={value === v} onClick={() => onChange(v)} className="tl-focus"
-          style={{ flex: 1, minWidth: 0, minHeight: narrow ? 44 : 40, padding: '0 12px', border: 0, borderRight: '1px solid ' + T.rule, background: value === v ? T.ink : 'transparent', color: value === v ? T.inv : T.ink, font: '600 13.5px ' + FONT_SANS, cursor: 'pointer', whiteSpace: 'nowrap' }}>{l}</button>
+          style={{ flex: fit ? '1 0 auto' : 1, minWidth: fit ? 'auto' : 0, minHeight: narrow ? 44 : 40, padding: '0 12px', border: 0, borderRight: '1px solid ' + T.rule, background: value === v ? T.ink : 'transparent', color: value === v ? T.inv : T.ink, font: '600 13.5px ' + FONT_SANS, cursor: 'pointer', whiteSpace: 'nowrap' }}>{l}</button>
       ))}
     </div>
   )

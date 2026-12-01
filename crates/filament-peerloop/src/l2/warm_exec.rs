@@ -220,8 +220,8 @@ async fn run_warm_exec(
         return;
     }
     // FROM HERE ON an `exec-open` is on the wire: no fallback, ever.
-    match await_ack(&mux, &mut ctl, &t, sid, &peer).await {
-        Ack::Opened => {}
+    let ends = match await_ack(&mux, &mut ctl, &t, sid, &peer).await {
+        Ack::Opened(e) => e,
         Ack::Refused(frame) => {
             mux.drop_stream(sid).await;
             mux.drop_stream(err_sid).await;
@@ -249,9 +249,14 @@ async fn run_warm_exec(
             req.reject(&format!("failed: {why}")).await;
             return;
         }
-    }
+    };
 
-    let sock = req.accept().await;
+    // An end within the warning window (the ack's `ends`) rides to the CLI,
+    // which tells the person before it lands (#881).
+    let sock = match ends {
+        Some(t) => req.accept_with(&json!({ "ends": t })).await,
+        None => req.accept().await,
+    };
     let (read_half, write_half) = sock.into_split();
     // A dedicated reader task owns the read half so a partial frame can never be
     // lost to select cancellation; its channel closing means the CLIENT went
@@ -670,7 +675,8 @@ fn queued_ctl(
 
 /// The peer's answer to a warm `exec-open`, or the honest reason there was none.
 enum Ack {
-    Opened,
+    /// Opened; the end the peer named (`ends`) when the capability ends soon.
+    Opened(Option<u64>),
     /// The peer answered with a refusal: the exact `l2-close`/`link-revoked`
     /// frame, so the CLI can render its code/as/reinvite remedy.
     Refused(Value),
@@ -692,7 +698,7 @@ async fn await_ack(
         tokio::select! {
             msg = ctl.recv() => match msg {
                 Some(v) if v["type"].as_str() == Some("exec-open-ack")
-                    && v["sid"].as_u64() == Some(sid as u64) => return Ack::Opened,
+                    && v["sid"].as_u64() == Some(sid as u64) => return Ack::Opened(v["ends"].as_u64()),
                 Some(v) if v["type"].as_str() == Some("exec-close") => {
                     return Ack::Failed(format!(
                         "'{peer}' closed the exec stream before acknowledging the open"

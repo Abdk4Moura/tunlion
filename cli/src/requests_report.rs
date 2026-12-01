@@ -50,6 +50,35 @@ pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a 
     active.iter().copied().filter(|d| !temporary(d)).collect()
 }
 
+/// Each capability `name` holds here that ends, with its end, from its
+/// `device_perms` rows (`caps[].{action, resource, valid_until, effective}`).
+/// A capability held twice ends at the LATER end, and not at all when any
+/// live row has no end; an end already past is no end here. Pure.
+pub(crate) fn cap_ends(perms: &[Value], name: &str, now: u64) -> Vec<(String, u64)> {
+    let Some(rows) = perms.iter().find(|p| p["name"].as_str() == Some(name)).and_then(|p| p["caps"].as_array()) else {
+        return Vec::new();
+    };
+    let live: Vec<&Value> = rows
+        .iter()
+        .filter(|c| c["resource"].as_str() == Some("self") && c["effective"].as_bool() != Some(false))
+        .filter(|c| c["valid_until"].as_u64().is_none_or(|t| t > now))
+        .collect();
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for action in live.iter().filter_map(|c| c["action"].as_str()) {
+        if out.iter().any(|(a, _)| a == action) {
+            continue;
+        }
+        let ends: Vec<Option<u64>> =
+            live.iter().filter(|c| c["action"].as_str() == Some(action)).map(|c| c["valid_until"].as_u64()).collect();
+        if ends.iter().all(Option::is_some) {
+            if let Some(t) = ends.iter().flatten().max() {
+                out.push((action.to_string(), *t));
+            }
+        }
+    }
+    out
+}
+
 /// The report from already-read stores. Pure, so it is tested with no files.
 ///
 /// - `requests`: requests.json as stored.
@@ -70,7 +99,7 @@ pub(crate) fn report(
         .filter(|r| r.status == "pending")
         .filter(|r| now.saturating_sub(r.timestamp) <= crate::REQUEST_TTL_SECS)
         .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, now)).is_none())
-        .map(|r| api::Ask { ago: ago(now, r.timestamp), capability: r.capability.clone(), id: r.id, peer: r.peer.clone(), wants: r.ask().map(crate::ask_window::wire_word) })
+        .map(|r| api::Ask::new(ago(now, r.timestamp), r.capability.clone(), r.id, r.peer.clone(), r.ask().map(crate::ask_window::wire_word)))
         .collect();
 
     let active: Vec<&Value> = devices.iter().filter(|d| d["state"].as_str().unwrap_or("active") == "active").collect();
@@ -83,17 +112,15 @@ pub(crate) fn report(
         .iter()
         .filter_map(|d| {
             let name = d["name"].as_str()?;
-            let until = d["accessUntil"].as_u64().or_else(|| {
-                perms
-                    .iter()
-                    .find(|p| p["name"].as_str() == Some(name))?["caps"]
-                    .as_array()?
-                    .iter()
-                    .filter(|c| c["resource"].as_str() == Some("self") && c["effective"].as_bool() != Some(false))
-                    .filter_map(|c| c["valid_until"].as_u64())
-                    .min()
-            })?;
-            (until > now && until - now < SOON_SECS).then(|| api::EndingSoon {
+            // The earliest end: the end of all its access (an invitation's
+            // deadline) or a capability's own end, whichever comes first.
+            // It used to be the invitation's deadline when there was one,
+            // which hid a 1 hour grant behind a deadline months away (#881).
+            let all = d["accessUntil"].as_u64().filter(|t| *t > now).map(|t| (t, None));
+            let caps = cap_ends(perms, name, now).into_iter().map(|(c, t)| (t, Some(c)));
+            let (until, cap) = all.into_iter().chain(caps).min_by_key(|(t, _)| *t)?;
+            (until - now < SOON_SECS).then(|| api::EndingSoon {
+                cap,
                 caps: d["caps"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                 ends: until,
                 name: name.to_string(),
@@ -159,11 +186,42 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!(
-                r#"{{"api_version":1,"asks":[{{"ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"total":4}},"ending_soon":[{{"caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
+                r#"{{"api_version":1,"asks":[{{"accept":"1h","ago":"2m ago","capability":"shell","id":1,"peer":"jane-phone"}}],"devices":{{"online":1,"total":4}},"ending_soon":[{{"cap":"transfer","caps":["transfer"],"ends":{},"name":"dana"}},{{"caps":["transfer"],"ends":{},"name":"jane-phone"}}],"ok":true,"verb":"requests"}}"#,
                 NOW + 3600,
                 NOW + 2 * 86400
             )
         );
+    }
+
+    /// #881: a 1 hour grant from an approved ask on a device whose invitation
+    /// runs for months is ending soon, named by its capability. It was hidden
+    /// behind the invitation's deadline. A capability also held with no end,
+    /// or held again for longer, does not end at the shorter row.
+    #[test]
+    fn a_capability_end_is_not_hidden_behind_the_invitation_deadline() {
+        let devices = vec![
+            json!({"name": "dovm", "state": "active", "online": true, "caps": ["mount", "shell", "transfer"], "accessUntil": NOW + 60 * 86400}),
+            json!({"name": "mac", "state": "active", "online": true, "caps": ["shell"], "accessUntil": null}),
+        ];
+        let perms = vec![
+            json!({"name": "dovm", "caps": [
+                {"action": "mount", "resource": "self", "valid_until": NOW + 600, "effective": true},
+                {"action": "transfer", "resource": "self", "valid_until": null, "effective": true}]}),
+            json!({"name": "mac", "caps": [
+                {"action": "shell", "resource": "self", "valid_until": NOW + 600, "effective": true},
+                {"action": "shell", "resource": "self", "valid_until": null, "effective": true},
+                {"action": "mount", "resource": "self", "valid_until": NOW + 300, "effective": true},
+                {"action": "mount", "resource": "self", "valid_until": NOW + 7200, "effective": true},
+                {"action": "transfer", "resource": "self", "valid_until": NOW - 5, "effective": true}]}),
+        ];
+        let r = report(&[], None, &devices, &perms, NOW);
+        let got: Vec<(String, Option<String>, u64)> = r.ending_soon.iter().map(|e| (e.name.clone(), e.cap.clone(), e.ends)).collect();
+        assert_eq!(
+            got,
+            vec![("dovm".into(), Some("mount".into()), NOW + 600), ("mac".into(), Some("mount".into()), NOW + 7200)]
+        );
+        assert!(r.ending_soon[0].heads_up(NOW));
+        assert!(!r.ending_soon[1].heads_up(NOW));
     }
 
     /// The counts are your own devices: three online CI leases and a

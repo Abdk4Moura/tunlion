@@ -224,6 +224,12 @@ impl HostServices for CliHost {
         // The local fleet.owner_grants is read here, at use, every time.
         crate::devices_store::store().fleet_grant_applies(device_pub, capability, crate::identity::now_secs())
     }
+    fn cap_ended_at(&self, name: &str, capability: &str) -> Option<u64> {
+        crate::device_caps::cap_ended_at(name, capability, crate::identity::now_secs())
+    }
+    fn grant_ends_passed(&self, now: u64) -> Vec<(String, String, u64)> {
+        crate::device_caps::grant_ends_passed(now)
+    }
     fn owner_grant_ended_at(&self, device_pub: &[u8; 32], capability: &str) -> Option<u64> {
         crate::devices_store::store().fleet_grant_ended_at(device_pub, capability, crate::identity::now_secs())
     }

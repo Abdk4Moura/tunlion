@@ -75,7 +75,8 @@ export default function Dashboard() {
     const r = await act(verb, args)
     setBusy(false)
     await refresh()
-    if (r.ok) say(okMsg, undo)
+    // A null okMsg: the caller says it, from the reply.
+    if (r.ok) { if (okMsg != null) say(okMsg, undo) }
     else say(r.error || r.message || 'That did not work.', null, 'bad')
     return r
   }
@@ -158,20 +159,71 @@ export default function Dashboard() {
   )
 }
 
-// The window an Accept grants by default: what the device asked for, else
-// 1 hour (the CLI's bare `requests approve`). An ask for no end is shown as
-// such and needs a second, explicit confirm; it is never the silent default.
+// The window an Accept grants by default: the ask's `accept`, which the CLI
+// fills from its one rule (api_types::accept_window) for every surface: what
+// the device asked for when it is a plain length of at most 30 days, else 1
+// hour. `accept: null` means the owner picks (the asked length stays on
+// offer as an explicit choice, never the default). An ask for no end
+// defaults to 1 hour too; no end is its own choice with a second, explicit
+// confirm. Never the device's other ends. A row from an older CLI has no
+// `accept`; the fallback applies the same rule.
 export function askDefault(a) {
-  return a && a.wants ? a.wants : '1h'
+  if (a && Object.prototype.hasOwnProperty.call(a, 'accept')) return a.accept || '1h'
+  const w = a && a.wants
+  return w && w !== 'never' && LEN_RE.test(w) && lenSecs(w, 0) <= 30 * 86400 ? w : '1h'
 }
 
-const ASK_FOR = [['1h', '1 hour'], ['1d', '1 day'], ['7d', '7 days'], ['30d', '30 days']]
+const LEN_RE = /^([1-9]\d{0,4})([mhdw])$/
+const UNIT_SECS = { m: 60, h: 3600, d: 86400, w: 7 * 86400 }
+const UNIT_WORD = { m: 'minute', h: 'hour', d: 'day', w: 'week' }
+// `3d` -> `3 days`; anything else as given.
+export function lenWords(v) {
+  const m = LEN_RE.exec(v || '')
+  return m ? `${m[1]} ${UNIT_WORD[m[2]]}${m[1] === '1' ? '' : 's'}` : v
+}
+// Seconds from `now` (Unix seconds) that a picked length grants: `today` runs
+// to the next local midnight; `never` is no end (null).
+export function lenSecs(v, now) {
+  if (v === 'never') return null
+  if (v === 'today') {
+    const end = new Date(now * 1000); end.setHours(24, 0, 0, 0)
+    return Math.max(60, Math.floor(end.getTime() / 1000) - now)
+  }
+  const m = LEN_RE.exec(v || '')
+  return m ? Number(m[1]) * UNIT_SECS[m[2]] : null
+}
+// The `--for` value a picked length sends: `today` as whole minutes.
+export function lenArg(v, now) {
+  return v === 'today' ? `${Math.floor(lenSecs(v, now) / 60)}m` : v
+}
 
-function askOptions(a) {
+const ASK_FOR = [['1h', '1 hour'], ['today', 'Today'], ['7d', '7 days'], ['30d', '30 days']]
+
+export function askOptions(a) {
   const opts = ASK_FOR.slice()
-  if (a.wants && a.wants !== 'never' && !opts.some(([v]) => v === a.wants)) opts.unshift([a.wants, a.wants + ' (asked)'])
-  if (a.wants === 'never') opts.push(['never', 'No end'])
+  // The asked length, when it is one the API takes (at most a year), offered
+  // first; it is the default only when the rule says so.
+  const w = a.wants
+  if (w && LEN_RE.test(w) && lenSecs(w, 0) <= 365 * 86400 && !opts.some(([v]) => v === w)) opts.unshift([w, lenWords(w) + ' (asked)'])
+  opts.push(['never', 'No end'])
   return opts
+}
+
+// When an Accept with length `v` ends, and why: the length's own end, or an
+// EARLIER end it is clamped to (the device's access here ends then; the
+// earliest end applies). `until` is that device's own end here, if any.
+export function askEnd(v, now, until) {
+  const secs = lenSecs(v, now)
+  const own = secs == null ? null : now + secs
+  if (until && until > now && (own == null || until < own)) return { at: until, clamped: true }
+  return { at: own, clamped: false }
+}
+
+// The CLI's own words for an approval, without its check mark: they name the
+// real end, also when the device already held it longer.
+export function approvedText(message) {
+  const t = String(message || '').split('\n').map((l) => l.trim()).filter(Boolean).join(' ')
+  return t.replace(/^[^A-Za-z0-9]+\s*/, '')
 }
 
 function AskCard({ a, A }) {
@@ -179,13 +231,20 @@ function AskCard({ a, A }) {
   const [dur, setDur] = React.useState(askDefault(a))
   const [sure, setSure] = React.useState(false)
   const me = A.state.me.name
-  const asked = a.wants === 'never' ? 'with NO END' : a.wants ? `for ${a.wants}` : ''
-  const accept = () => {
+  const now = A.state.now
+  const asked = a.wants === 'never' ? 'with NO END' : a.wants ? `for ${lenWords(a.wants)}` : ''
+  const dev = (A.state.devices || []).find((d) => d.name === a.peer)
+  const end = askEnd(dur, now, dev && dev.accessUntil)
+  const endLine = end.at == null
+    ? `No end: ${a.peer} keeps ${capWord(a.capability)} on ${me} until you remove it.`
+    : end.clamped
+      ? `Ends ${utc(end.at)}, when ${a.peer}'s access here ends. That is earlier than the length picked, and the earliest end applies.`
+      : `Ends ${utc(end.at)}.`
+  const accept = async () => {
     if (dur === 'never' && !sure) { setSure(true); return }
     setSure(false)
-    A.run('approve', { id: a.id, cap: a.capability, for: dur }, dur === 'never'
-      ? `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} here until you revoke it.`
-      : `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} here for ${dur}.`)
+    const r = await A.run('approve', { id: a.id, cap: a.capability, for: lenArg(dur, now), ...(dur === 'never' ? { confirm: true } : {}) }, null)
+    if (r && r.ok) A.say(approvedText(r.message) || `Applied on ${me}. ${endLine}`)
   }
   return (
     <div data-testid="ask" style={{ display: 'grid', gap: 10, padding: '14px 0', borderBottom: '1px solid ' + T.rule }}>
@@ -195,10 +254,11 @@ function AskCard({ a, A }) {
         <span style={{ fontSize: 12.5, color: T.sub }}>{a.ago}</span>
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <div style={{ minWidth: 240 }}><Seg label="For how long" value={dur} onChange={(v) => { setDur(v); setSure(false) }} options={askOptions(a)} /></div>
+        <div style={{ minWidth: 240, flex: '0 1 auto', maxWidth: '100%' }}><Seg fit label="For how long" value={dur} onChange={(v) => { setDur(v); setSure(false) }} options={askOptions(a)} /></div>
         <Btn kind="pri" small testid="ask-accept" onClick={accept}>{dur === 'never' ? (sure ? 'Yes, no end' : 'Accept with no end') : 'Accept'}</Btn>
         <Btn small onClick={() => A.run('deny', { id: a.id }, 'Declined. Nothing changed.')}>Decline</Btn>
       </div>
+      <span data-testid="ask-ends" data-clamped={end.clamped ? 'true' : undefined} style={{ fontSize: 13.5, color: end.at == null || end.clamped ? T.warn : T.ink }}>{endLine}</span>
       <span style={{ fontSize: 12.5, color: T.sub }}>{me} is the device being reached, so Accept applies here at once.</span>
     </div>
   )

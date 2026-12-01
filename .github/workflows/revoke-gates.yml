@@ -79,6 +79,7 @@ on:
       - 'cli/tests/invite-expiry-gates.sh'
       - 'cli/tests/grant-for-gates.sh'
       - 'cli/tests/approve-widen-gates.sh'
+      - 'cli/tests/access-length-gates.sh'
       - 'cli/tests/ask-tty-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
@@ -263,6 +264,12 @@ jobs:
             # asked window or 1h; no end only on purpose; --for overrides; a
             # grant settles what it covers; one id everywhere; forms on typos).
             [cli/tests/approve-widen-gates.sh]=12
+            # 8 = N0 (never granted) + A0 (the approval logged by name) + A1
+            # (devices and requests --json read the same end) + W0 (a heads-up
+            # before it) + E0/E1 (a held and a new exec after it say it ENDED,
+            # never a revoked certificate) + E2 (the end logged by name) + R0
+            # (a revoke still reads as one). #881.
+            [cli/tests/access-length-gates.sh]=8
             # 8 = T1-T6 (the ask menu on a real terminal: cancel, approve opens
             # the shell, deny, timeout, custom echo, the approver's no-end
             # confirm) + T7 at 10 and 30 rows (the home list scrolls to an entry
@@ -303,6 +310,7 @@ jobs:
                 cli/tests/invite-expiry-gates.sh
                 cli/tests/grant-for-gates.sh
                 cli/tests/approve-widen-gates.sh
+                cli/tests/access-length-gates.sh
                 cli/tests/ask-tty-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh

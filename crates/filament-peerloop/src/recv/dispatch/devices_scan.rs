@@ -66,6 +66,9 @@ pub(super) struct ScanFacts {
     pub paired: Vec<(String, String)>,
     /// The invitation of each of `access_pubs` that has one.
     pub access: HashMap<[u8; 32], crate::host::DelegatedAccess>,
+    /// Bounded grants whose end passed since the last scan: (device name,
+    /// capability, end).
+    pub ended: Vec<(String, String, u64)>,
 }
 
 impl SweepFacts {
@@ -144,5 +147,8 @@ pub(super) fn read(
         .iter()
         .filter_map(|p| host.delegated_access_for(p).map(|a| (*p, a)))
         .collect();
-    ScanFacts { sweep, paired, access }
+    // Bounded grants that reached their end since the last scan, for the
+    // log's "dovm shell ended" line (#881).
+    let ended = host.grant_ends_passed(identity::now_secs());
+    ScanFacts { sweep, paired, access, ended }
 }

@@ -45,7 +45,13 @@ export function rows(state) {
     // one thing the device may do, so it is named once.
     const caps = [...new Set(live.map((c) => c.action))]
     const ends = live.map((c) => c.valid_until).filter(Boolean)
-    const until = d.accessUntil || (ends.length ? Math.min(...ends) : null)
+    // The EARLIEST end: the end of all its access (an invitation's deadline)
+    // or a capability's own. The deadline alone hid a 1 hour grant behind an
+    // end months away (#881).
+    const all = [d.accessUntil, ...ends].filter(Boolean)
+    const until = all.length ? Math.min(...all) : null
+    // Which capability ends then, when it is not all of the access.
+    const endsCap = until && until !== d.accessUntil ? (live.find((c) => c.valid_until === until) || {}).action : null
     const gone = d.state && d.state !== 'active'
     // The row's own tier (`devices --json`), else the perms row's. MESH is
     // one of your devices known from your owner's roster, not yet in contact.
@@ -57,7 +63,7 @@ export function rows(state) {
     if (d.state === 'revoked') line = `cut off by ${me} · nothing allowed here`
     else if (gone) line = `ended${until ? ' ' + utc(until) : ''} · nothing allowed here`
     else if (tier === 'MESH') line = `${word} · known from your owner, not in contact with ${me} yet`
-    else line = `${word} · ${d.name} can use ${me} for: ${list(caps.map(capWord))} · ${until ? 'ends ' + utc(until) : 'no end time'}`
+    else line = `${word} · ${d.name} can use ${me} for: ${list(caps.map(capWord))} · ${until ? (endsCap && caps.length > 1 ? capWord(endsCap) + ' access ' : '') + 'ends ' + utc(until) : 'no end time'}`
     // An invited device's access has one end, its invitation's, which
     // covers everything it allows (`devices --json` accessUntil, or caps that
     // come from its enrolment ceiling).

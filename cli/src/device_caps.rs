@@ -181,6 +181,144 @@ pub(crate) fn existing_cap_end(name: &str, capability: &str, now: u64) -> Option
     latest_live_device_end(&store, &cert.device_pub, capability, now).map(Some)
 }
 
+/// When `name`'s bounded grant for `capability` here reached its end on
+/// schedule, that end ([`cap_ended_at_in`] over this device's stores).
+pub(crate) fn cap_ended_at(name: &str, capability: &str, now: u64) -> Option<u64> {
+    let path = devices_path();
+    let records: Vec<Value> =
+        std::fs::read_to_string(&path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let store = crate::capability::load_cap_store(dir);
+    // An owner fleet grant for this key and capability, held now or ended
+    // (each end is told by its own path): then the record grant was not the
+    // only source, and its end is not why access stopped.
+    let fleet = |key: &[u8; 32]| {
+        let s = crate::devices_store::store();
+        s.fleet_grant_applies(key, capability, now) || s.fleet_grant_ended_at(key, capability, now).is_some()
+    };
+    cap_ended_at_in(&records, &store, name, capability, now, &fleet)
+}
+
+/// The end a bounded grant for `cap` held by `name` reached, when it has
+/// passed AND that grant was the only source of the capability: the record's
+/// own end (`capExpires`, what an approved ask or `grant --for` writes), else
+/// the latest end among the owner-signed grants for the device's key that
+/// carry it, when every one has ended. None while it lasts, when it never had
+/// an end, when the capability was revoked (`deniedCaps`, or a revoke in the
+/// signed store), and when another source held it too: a signed grant that
+/// outlasts the record's end, or an owner fleet grant (`other_source`, held
+/// or ended). The CALLER also checks the end is recent enough to be the
+/// cause (refusal::lapse_is_cause): a stale end on the record never
+/// relabels a later withdrawal. Pure over its inputs.
+pub(crate) fn cap_ended_at_in(
+    records: &[Value],
+    store: &[Value],
+    name: &str,
+    cap: &str,
+    now: u64,
+    other_source: &dyn Fn(&[u8; 32]) -> bool,
+) -> Option<u64> {
+    let record = records.iter().find(|d| d["name"].as_str() == Some(name))?;
+    let listed = |key: &str| record[key].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(cap)));
+    if listed("deniedCaps") {
+        return None;
+    }
+    let cert = crate::identity::DeviceCert::from_json(&record["deviceCert"]);
+    let target = cert.as_ref().map(|c| hex::encode(c.device_pub));
+    let names_key = |e: &Value| target.as_deref().is_some_and(|t| e["targetKind"].as_u64() == Some(0x01) && e["target"].as_str() == Some(t));
+    let carries = |e: &Value| e["permissions"].as_array().is_some_and(|p| p.iter().any(|c| c.as_str() == Some(cap)));
+    // A revoke of a signed grant of `cap` for this key (or of all it held:
+    // a tombstone with no permissions) that is NEWER than every grant of
+    // `cap` for it: a decision, not an end. An older revoke, followed by a
+    // newer grant that then lapsed, is an end (tombstones stay beside later
+    // grants).
+    let version = |e: &Value| e["version"].as_u64().unwrap_or(0);
+    let newest_grant = store
+        .iter()
+        .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("cap_grant") && names_key(e) && carries(e))
+        .map(version)
+        .max();
+    let covers = |e: &Value| carries(e) || e["permissions"].as_array().is_none_or(|p| p.is_empty());
+    if store.iter().any(|e| {
+        e.get("type").and_then(|v| v.as_str()) == Some(crate::capability::CAP_TOMBSTONE_TYPE)
+            && names_key(e)
+            && covers(e)
+            && newest_grant.is_none_or(|g| version(e) > g)
+    }) {
+        return None;
+    }
+    if cert.as_ref().is_some_and(|c| other_source(&c.device_pub)) {
+        return None;
+    }
+    let signed_ends: Vec<Option<u64>> = store
+        .iter()
+        .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("cap_grant") && names_key(e) && carries(e))
+        .map(|e| e["expires"].as_u64())
+        .collect();
+    if listed("caps") {
+        if let Some(t) = record["capExpires"][cap].as_u64() {
+            if crate::capability::grant_active(t, now) {
+                return None;
+            }
+            // A signed grant that runs past this end (or has none) was
+            // another source; the one written WITH this end ends with it.
+            if signed_ends.iter().any(|e| e.is_none_or(|e| e > t)) {
+                return None;
+            }
+            return Some(t);
+        }
+    }
+    let key = cert?.device_pub;
+    if !crate::capability::device_grant_ended(store, &key, cap, now) {
+        return None;
+    }
+    signed_ends.into_iter().flatten().max()
+}
+
+/// The bounded record grants whose end falls in `(after, now]`, as (device
+/// name, capability, end), revoked capabilities left out. Pure.
+pub(crate) fn grant_ends_between(records: &[Value], after: u64, now: u64) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    for r in records {
+        let Some(name) = r["name"].as_str() else { continue };
+        let has = |key: &str, cap: &str| r[key].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(cap)));
+        let Some(ends) = r["capExpires"].as_object() else { continue };
+        for (cap, t) in ends {
+            let Some(t) = t.as_u64() else { continue };
+            if t > after && t <= now && has("caps", cap) && !has("deniedCaps", cap) {
+                out.push((name.to_string(), cap.clone(), t));
+            }
+        }
+    }
+    out.sort_by_key(|(_, _, t)| *t);
+    out
+}
+
+/// The bounded grants that ended since the previous call (the daemon's ~2 s
+/// devices scan), for its "dovm shell ended" line. The first call only starts
+/// the clock, so a restart does not replay old ends.
+pub(crate) fn grant_ends_passed(now: u64) -> Vec<(String, String, u64)> {
+    static LAST: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // A store that cannot be read leaves the clock where it was, so the ends
+    // in between are logged by the next scan that reads it.
+    let records: Option<Vec<Value>> =
+        std::fs::read_to_string(devices_path()).ok().and_then(|raw| serde_json::from_str(&raw).ok());
+    let Some(records) = records else { return Vec::new() };
+    grant_ends_step(&mut last, &records, now)
+}
+
+/// One step of [`grant_ends_passed`] over a store that was read: the first
+/// call starts the clock; each later one returns the ends since the last.
+/// Pure over `last`.
+pub(crate) fn grant_ends_step(last: &mut Option<u64>, records: &[Value], now: u64) -> Vec<(String, String, u64)> {
+    let Some(after) = last.replace(now) else { return Vec::new() };
+    if now <= after {
+        return Vec::new();
+    }
+    grant_ends_between(records, after, now)
+}
+
 /// The latest end among live grants naming this device key that carry `cap`.
 fn latest_live_device_end(store: &[Value], device_pub: &[u8; 32], cap: &str, now: u64) -> Option<u64> {
     let target = hex::encode(device_pub);
@@ -545,4 +683,109 @@ pub(crate) fn issue_signed_bounded_grant(
 
 pub(crate) fn devices_remove(name: &str) -> Result<()> {
     crate::devices_store::store().devices_remove(name)
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::{cap_ended_at_in, grant_ends_between, grant_ends_step};
+    use serde_json::{Value, json};
+
+    const NOW: u64 = 1_796_032_800;
+    const KEY: [u8; 32] = [0xa2; 32];
+    fn no_other(_: &[u8; 32]) -> bool { false }
+    const NONE: &dyn Fn(&[u8; 32]) -> bool = &no_other;
+
+    fn cert() -> Value {
+        json!({"devicePub": hex::encode(KEY), "userPub": hex::encode([0x22u8; 32]), "expires": NOW + 86400, "issued": 1u64, "sig": hex::encode([0u8; 64])})
+    }
+    fn signed(kind: &str, perms: &[&str], expires: Option<u64>) -> Value {
+        signed_v(kind, perms, expires, 1)
+    }
+    fn signed_v(kind: &str, perms: &[&str], expires: Option<u64>, version: u64) -> Value {
+        json!({"type": kind, "targetKind": 1, "target": hex::encode(KEY), "permissions": perms, "expires": expires, "version": version})
+    }
+
+    /// #881: a bounded grant whose end passed is "ended at", one still
+    /// running or never bounded is not, and a revoked one never is (a revoke
+    /// is a decision, and its refusal says so).
+    #[test]
+    fn an_ended_grant_is_told_apart_from_a_revoke_and_from_never_granted() {
+        let records = vec![
+            json!({"name": "dovm", "caps": ["transfer", "shell"], "capExpires": {"shell": NOW - 60}}),
+            json!({"name": "running", "caps": ["shell"], "capExpires": {"shell": NOW + 60}}),
+            json!({"name": "open", "caps": ["shell"]}),
+            json!({"name": "revoked", "caps": ["transfer"], "deniedCaps": ["shell"], "capExpires": {"shell": NOW - 60}}),
+            json!({"name": "never", "caps": ["transfer"]}),
+        ];
+        assert_eq!(cap_ended_at_in(&records, &[], "dovm", "shell", NOW, NONE), Some(NOW - 60));
+        assert_eq!(cap_ended_at_in(&records, &[], "dovm", "transfer", NOW, NONE), None);
+        assert_eq!(cap_ended_at_in(&records, &[], "running", "shell", NOW, NONE), None);
+        assert_eq!(cap_ended_at_in(&records, &[], "open", "shell", NOW, NONE), None);
+        assert_eq!(cap_ended_at_in(&records, &[], "revoked", "shell", NOW, NONE), None);
+        assert_eq!(cap_ended_at_in(&records, &[], "never", "shell", NOW, NONE), None);
+        assert_eq!(cap_ended_at_in(&records, &[], "unknown", "shell", NOW, NONE), None);
+    }
+
+    /// #881 review: an end is the cause only when the record grant was the
+    /// only source. A stale end (an approval last week) next to an owner
+    /// fleet grant, a signed grant that outlasts it, or a signed revoke is
+    /// not "ended at": the withdrawal reads as what it was.
+    #[test]
+    fn a_stale_end_beside_another_source_is_not_called_an_end() {
+        let week = NOW - 7 * 86400;
+        let records = vec![json!({"name": "dovm", "caps": ["shell"], "capExpires": {"shell": week}, "deviceCert": cert()})];
+        assert_eq!(cap_ended_at_in(&records, &[], "dovm", "shell", NOW, NONE), Some(week), "alone, it is the end");
+        let fleet: &dyn Fn(&[u8; 32]) -> bool = &|k| *k == KEY;
+        assert_eq!(cap_ended_at_in(&records, &[], "dovm", "shell", NOW, fleet), None, "an owner fleet grant held it too");
+        let later = vec![signed("cap_grant", &["shell"], Some(NOW - 10))];
+        assert_eq!(cap_ended_at_in(&records, &later, "dovm", "shell", NOW, NONE), None, "a signed grant outlasted it");
+        let open = vec![signed("cap_grant", &["shell"], None)];
+        assert_eq!(cap_ended_at_in(&records, &open, "dovm", "shell", NOW, NONE), None);
+        let tomb = vec![signed(crate::capability::CAP_TOMBSTONE_TYPE, &[], None)];
+        assert_eq!(cap_ended_at_in(&records, &tomb, "dovm", "shell", NOW, NONE), None, "a signed revoke is a revoke");
+        // The signed grant written WITH the approval ends with it: still an end.
+        let same = vec![signed("cap_grant", &["shell"], Some(week))];
+        assert_eq!(cap_ended_at_in(&records, &same, "dovm", "shell", NOW, NONE), Some(week));
+    }
+
+    /// #881 re-review: a revoke counts only when it carries this capability
+    /// (or all of the key's) and is NEWER than the newest grant of it.
+    /// Tombstones stay beside later grants: an old `revoke dovm shell`, then
+    /// an approved hour that lapsed, is an end, not a revoke.
+    #[test]
+    fn only_a_revoke_newer_than_the_grant_is_a_revoke() {
+        let end = NOW - 60;
+        let records = vec![json!({"name": "dovm", "caps": ["shell"], "capExpires": {"shell": end}, "deviceCert": cert()})];
+        let at = |store: Vec<Value>| cap_ended_at_in(&records, &store, "dovm", "shell", NOW, NONE);
+        let old_revoke = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["shell"], None, 3);
+        let grant = signed_v("cap_grant", &["shell"], Some(end), 4);
+        assert_eq!(at(vec![old_revoke.clone(), grant.clone()]), Some(end), "an old revoke, then a newer grant that lapsed: ended");
+        let new_revoke = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["shell"], None, 5);
+        assert_eq!(at(vec![grant.clone(), new_revoke]), None, "a revoke newer than the grant: revoked");
+        let whole_key = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &[], None, 5);
+        assert_eq!(at(vec![grant.clone(), whole_key]), None, "a newer revoke of all the key held");
+        let other_cap = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["mount"], None, 5);
+        assert_eq!(at(vec![grant, other_cap]), Some(end), "a revoke of another capability is not this one");
+    }
+
+    /// The daemon log's "dovm shell ended" comes from the ends that fall
+    /// between two scans: each end once, none before the clock started, and
+    /// never a revoked capability.
+    #[test]
+    fn each_end_is_logged_once_between_scans() {
+        let records = vec![
+            json!({"name": "dovm", "caps": ["shell", "mount"], "capExpires": {"shell": NOW, "mount": NOW + 100}}),
+            json!({"name": "pop-os", "caps": ["transfer"], "deniedCaps": ["shell"], "capExpires": {"shell": NOW}}),
+        ];
+        assert_eq!(grant_ends_between(&records, NOW - 2, NOW), vec![("dovm".into(), "shell".into(), NOW)]);
+        assert!(grant_ends_between(&records, NOW, NOW + 2).is_empty(), "already logged");
+        assert_eq!(grant_ends_between(&records, NOW + 98, NOW + 100), vec![("dovm".into(), "mount".into(), NOW + 100)]);
+        // The clock: the first step starts it, the next reports what passed.
+        // (A store that cannot be read never reaches a step, so it never
+        // moves the clock past an end.)
+        let mut last = None;
+        assert!(grant_ends_step(&mut last, &records, NOW - 5).is_empty());
+        assert_eq!(grant_ends_step(&mut last, &records, NOW + 1), vec![("dovm".into(), "shell".into(), NOW)]);
+        assert_eq!(last, Some(NOW + 1));
+    }
 }

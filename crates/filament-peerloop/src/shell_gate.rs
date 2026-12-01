@@ -278,6 +278,9 @@ pub struct TerminalSessionScope {
     pair_binding: Option<String>,
     require_name_key: bool,
     identity_state: filament_cap::capability::IdentityState,
+    /// When the terminal was admitted (host clock): an end before it cannot
+    /// be why the terminal was withdrawn.
+    admitted_at: u64,
 }
 
 fn terminal_pair_binding(sibling: bool, secret: Option<&str>) -> Option<String> {
@@ -311,6 +314,7 @@ impl TerminalSessionScope {
             pair_binding,
             require_name_key,
             identity_state: inputs.identity_state,
+            admitted_at: conn.host.now_secs(),
         }
     }
 
@@ -323,7 +327,11 @@ impl TerminalSessionScope {
                 return crate::refusal::owner_grant_ended_reason("shell", at);
             }
         }
-        filament_cap::capability::REVOKED_REASON.to_string()
+        // A bounded grant held HERE (an approved ask, `grant --for`) that
+        // reached its end while this terminal was open. It used to fall
+        // through to the revoked reason, which the initiator read as a
+        // revoked certificate (#881); an older end is not the cause.
+        crate::refusal::withdrawn_reason_for(host, self.name.as_deref(), "shell", self.admitted_at)
     }
 
     /// Re-run the same admission gate over fresh receiver facts. This is scoped
@@ -804,6 +812,7 @@ mod terminal_lifecycle_tests {
             binding: BindingStrength::Proven, expires: Some(u64::MAX), key_caps: None,
             trusted: true, policy_allows: false, sibling: true, pair_binding: None, require_name_key: false,
             identity_state: filament_cap::capability::IdentityState::Resolved,
+            admitted_at: 0,
         }
     }
 

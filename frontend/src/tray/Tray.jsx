@@ -17,14 +17,23 @@ const THEMES = {
   light: { mode: 'light', bg: '#f7f6f2', surf: '#ffffff', ink: '#1d1c1a', sub: '#5d5a53', rule: '#dedad0', soft: '#efede6', acc: '#d55c13', ok: '#137738', bad: '#af3b43', inv: '#ffffff' },
   dark: { mode: 'dark', bg: '#141412', surf: '#1d1c1a', ink: '#f2efe6', sub: '#a29e94', rule: '#33312d', soft: '#26251f', acc: '#e36927', ok: '#73c385', bad: '#f58a8b', inv: '#141412' },
 }
-// How long Accept grants. It starts at what the device asked for, else 1
-// hour (the CLI's bare `requests approve`), and the length select next to it
-// offers 1 hour, today, 7 days and 30 days. An ask for no end is never
-// granted here: "no end" is confirmed in the dashboard (Details).
-export function trayFor(a) {
-  return a && a.wants && a.wants !== 'never' ? a.wants : '1h'
-}
+// How long Accept grants: the ask's `accept`, which the CLI fills from its
+// one rule (api_types::accept_window) for every surface: what the device
+// asked for when that is a plain length of at most 30 days, else 1 hour when
+// it named none or asked for no end. `accept: null` means the owner picks
+// (an ask in seconds or past 30 days): the select starts at 1 hour and does
+// not offer the asked length. No end is never granted here: it is confirmed
+// in the dashboard (Details). A row from an older CLI has no `accept`; the
+// fallback applies the same rule.
 const DUR_RE = /^[1-9]\d{0,4}[mhdw]$/
+const SECS = { m: 60, h: 3600, d: 86400, w: 7 * 86400 }
+const MAX_SECS = 30 * 86400
+export function trayFor(a) {
+  if (a && Object.prototype.hasOwnProperty.call(a, 'accept')) return a.accept || null
+  const w = a && a.wants
+  if (!w || w === 'never') return '1h'
+  return DUR_RE.test(w) && parseInt(w, 10) * SECS[w.slice(-1)] <= MAX_SECS ? w : null
+}
 const UNIT = { m: 'minute', h: 'hour', d: 'day', w: 'week' }
 // `3d` -> `3 days`; anything else as given.
 export function durWords(d) {
@@ -37,22 +46,23 @@ export function untilMidnight(now = new Date()) {
   const end = new Date(now); end.setHours(24, 0, 0, 0)
   return `${Math.max(1, Math.ceil((end - now) / 60000))}m`
 }
-const SECS = { m: 60, h: 3600, d: 86400, w: 7 * 86400 }
-const MAX_SECS = 30 * 86400
-// The lengths Accept can grant for ask `a`: the asked window first when it
-// is a plain window of at most 30 days and not one of the usual four, then
-// 1 hour, today, 7 days, 30 days.
+// The lengths Accept can grant for ask `a`: the default first when it is
+// not one of the usual four, then 1 hour, today, 7 days, 30 days.
 export function lengths(a) {
   const usual = [{ v: '1h', label: '1 hour' }, { v: 'today', label: 'Today' }, { v: '7d', label: '7 days' }, { v: '30d', label: '30 days' }]
   const asked = trayFor(a)
-  const ok = DUR_RE.test(asked) && parseInt(asked, 10) * SECS[asked.slice(-1)] <= MAX_SECS
-  return usual.some((x) => x.v === asked) || !ok ? usual : [{ v: asked, label: durWords(asked) }, ...usual]
+  return !asked || usual.some((x) => x.v === asked) ? usual : [{ v: asked, label: durWords(asked) }, ...usual]
 }
-// Where the select starts: what was asked when it is offered, else 1 hour.
+// Where the select starts: the default when there is one, else 1 hour.
 // What the select shows is always what Accept sends.
 export function startLength(a) {
-  const asked = trayFor(a)
-  return lengths(a).some((o) => o.v === asked) ? asked : '1h'
+  return trayFor(a) || '1h'
+}
+// The CLI's own words for an approval (`requests approve`), without its
+// leading check mark: they name the real end, also when nothing changed.
+export function approvedText(message) {
+  const t = String(message || '').split('\n').map((l) => l.trim()).filter(Boolean).join(' ')
+  return t.replace(/^[^A-Za-z0-9]+\s*/, '')
 }
 // The ask a notification was clicked for (set by the desktop shell).
 const focusAsk = () => {
@@ -235,7 +245,9 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
     setBusy(null)
     await S.refresh()
     if (!r.ok) say({ bad: true, text: r.error || r.message || 'That did not work.' })
-    else say(yes ? { ok: true, text: `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} ${how}.` } : { text: 'Declined. Nothing changed.' })
+    // What the CLI said: it names the real end, including when the device
+    // already held it longer or an earlier end clamps it.
+    else say(yes ? { ok: true, text: approvedText(r.message) || `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} ${how}.` } : { text: 'Declined. Nothing changed.' })
   }
   return (
     <div data-testid="tray-main">

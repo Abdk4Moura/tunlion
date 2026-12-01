@@ -181,6 +181,10 @@ mod imp {
             crate::ui::debug(&format!(
                 "exec: riding the local daemon's warm link to '{peer}'"
             ));
+            // The acceptor named an end within its warning window (#881).
+            if let Some(end) = v["ends"].as_u64() {
+                crate::ui::say(&crate::exec_send::ends_soon_line(peer, end, crate::capability::now_secs()));
+            }
             return WarmExec::Done(serve(sock, peer, opts, interrupted).await);
         }
         let err = v["err"].as_str().unwrap_or("rejected").to_string();

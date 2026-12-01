@@ -25,6 +25,9 @@ pub enum Cmd {
     Open(View),
     /// Approve request `id` for `window` (a `--for` value).
     Accept { id: u64, capability: String, window: String },
+    /// Move the end of `device`'s `capability` here to `window` from now (a
+    /// `--for` value): the heads-up's Extend, through `grant --for`.
+    Extend { device: String, capability: String, window: String },
     Decline(u64),
     ToggleAutostart,
     ToggleBrowser,
@@ -185,6 +188,17 @@ pub fn build(c: &Ctx) -> Vec<Item> {
             }
             m.push(Item::Sep);
         }
+        // A heads-up before access here ends on schedule: "dovm's shell ends
+        // in 10 min · Extend". Extend moves that end an hour past where it
+        // is now; an invitation's deadline (no capability) opens the device.
+        let heads: Vec<&tunlion_desktop_common::api_types::EndingSoon> =
+            r.ending_soon.iter().filter(|e| e.heads_up(c.snap.now)).collect();
+        for e in &heads {
+            m.push(heads_up_item(c.snap.now, e));
+        }
+        if !heads.is_empty() {
+            m.push(Item::Sep);
+        }
     }
     let devs: Vec<Item> = c
         .snap
@@ -206,7 +220,10 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                     .ending_soon
                     .iter()
                     .map(|e| Item::Action {
-                        label: format!("{} · {}", e.name, ends_word(c.snap.now, e.ends)),
+                        label: match &e.cap {
+                            Some(cap) => format!("{} · {cap} {}", e.name, ends_word(c.snap.now, e.ends)),
+                            None => format!("{} · {}", e.name, ends_word(c.snap.now, e.ends)),
+                        },
                         cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
                     })
                     .collect(),
@@ -251,8 +268,9 @@ pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
     }
 }
 
-/// The longest one click grants (menu, notification): 30 days.
-pub const MAX_ONE_CLICK_SECS: u64 = 30 * 86400;
+/// The longest one click grants (menu, notification): 30 days. The rule
+/// lives in `api_types`, shared with the CLI and the dashboard.
+pub use tunlion_desktop_common::api_types::MAX_ONE_CLICK_SECS;
 
 /// A window in the CLI's short form (`90s`, `30m`, `3h`, `2d`, `2w`), in
 /// seconds; None for anything else.
@@ -269,23 +287,36 @@ pub fn window_secs(w: &str) -> Option<u64> {
     })
 }
 
-/// The dashboard's check for a `--for` value (cli/src/dashboard.rs
-/// `valid_duration`): 1 to 5 digits, no leading zero, then m, h, d or w.
+/// The dashboard's check for a `--for` value (`api_types::valid_duration`,
+/// which cli/src/dashboard.rs uses too): 1 to 5 digits, no leading zero,
+/// then m, h, d or w.
 pub fn valid_duration(w: &str) -> bool {
-    let (num, unit) = w.split_at(w.len().saturating_sub(1));
-    !num.is_empty() && num.len() <= 5 && !num.starts_with('0') && num.bytes().all(|b| b.is_ascii_digit()) && matches!(unit, "m" | "h" | "d" | "w")
+    tunlion_desktop_common::api_types::valid_duration(w)
 }
 
-/// The window one click grants: what was asked, else 1 hour (the CLI's bare
-/// `requests approve`). An ask for no end is never granted in one click: the
-/// tray grants 1 hour and the dashboard confirms "no end". None when what
+/// The window one click grants: the one rule every surface uses
+/// (`api_types::accept_window`, shared with the CLI and the dashboard): what
+/// was asked, else 1 hour. An ask for no end is never granted in one click:
+/// the tray grants 1 hour and the dashboard confirms "no end". None when what
 /// was asked is not a plain window of at most 30 days: then there is no
 /// one-click Accept, and the popover asks how long.
 pub fn accept_window(wants: Option<&str>) -> Option<String> {
-    match wants {
-        None | Some("never") | Some("") => Some("1h".to_string()),
-        Some(w) if valid_duration(w) && window_secs(w).is_some_and(|s| s <= MAX_ONE_CLICK_SECS) => Some(w.to_string()),
-        _ => None,
+    tunlion_desktop_common::api_types::accept_window(wants)
+}
+
+/// The heads-up row for an end within the next 15 minutes. Pure.
+pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {
+    let mins = e.ends.saturating_sub(now).div_ceil(60).max(1);
+    match &e.cap {
+        Some(cap) => Item::Action {
+            label: format!("{}'s {cap} ends in {mins} min · Extend 1 hour", e.name),
+            // An hour past the current end, as minutes from now.
+            cmd: Cmd::Extend { device: e.name.clone(), capability: cap.clone(), window: format!("{}m", mins + 60) },
+        },
+        None => Item::Action {
+            label: format!("{}'s access ends in {mins} min", e.name),
+            cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
+        },
     }
 }
 
@@ -343,11 +374,11 @@ mod tests {
             requests: Some(RequestsReport {
                 api_version: 1,
                 asks: vec![
-                    Ask { ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
-                    Ask { ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
+                    Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
+                    Ask { accept: None, ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
                 ],
                 devices: DeviceCounts { online: Some(1), total: 2 },
-                ending_soon: vec![EndingSoon { caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
+                ending_soon: vec![EndingSoon { cap: None, caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
                 ok: true,
                 verb: "requests".into(),
             }),
@@ -413,6 +444,44 @@ mod tests {
         assert_eq!(ask_label("jane", "shell", Some("3d")), "jane asks for shell for 3 days");
     }
 
+    /// #881: an end within 15 minutes gets its own line with Extend, which
+    /// runs `grant --for` an hour past that end; a later one does not.
+    #[test]
+    fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
+        let now = 1_800_000_000;
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dovm".into() };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "pop-os".into() };
+        let snap = Snapshot {
+            status: Some(up()),
+            requests: Some(RequestsReport {
+                api_version: 1,
+                asks: vec![],
+                devices: DeviceCounts { online: Some(1), total: 2 },
+                ending_soon: vec![soon.clone(), later],
+                ok: true,
+                verb: "requests".into(),
+            }),
+            now,
+            ..Default::default()
+        };
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: false });
+        let l = labels(&m);
+        assert!(l.contains(&"dovm's shell ends in 10 min · Extend 1 hour".to_string()), "{l:?}");
+        assert!(!l.iter().any(|x| x.starts_with("pop-os's")), "{l:?}");
+        assert_eq!(
+            heads_up_item(now, &soon),
+            Item::Action {
+                label: "dovm's shell ends in 10 min · Extend 1 hour".into(),
+                cmd: Cmd::Extend { device: "dovm".into(), capability: "shell".into(), window: "70m".into() }
+            }
+        );
+        let all = EndingSoon { cap: None, ..soon };
+        let bad = crate::notice::extend_result("dovm", "shell", false);
+        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body.contains("Nothing changed"));
+        assert!(crate::notice::extend_result("dovm", "shell", true).title.contains("extended by 1 hour"));
+        assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
+    }
+
     /// A device never seen has lastSeen null (or 0 from an older CLI): it
     /// reads "offline", never "seen 20423d ago".
     #[test]
@@ -438,7 +507,7 @@ mod tests {
             status: Some(up()),
             requests: Some(RequestsReport {
                 api_version: 1,
-                asks: vec![Ask { ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
+                asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
                 devices: DeviceCounts { online: Some(1), total: 1 },
                 ending_soon: vec![],
                 ok: true,
