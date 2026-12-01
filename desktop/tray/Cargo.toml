@@ -47,4 +47,6 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 
 # Toasts on Windows: the windows crate version tao already links.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+# Win32_UI_WindowsAndMessaging: AllowSetForegroundWindow, so the popover the
+# tray starts on a click may take the foreground (and close on focus loss).
+windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_UI_WindowsAndMessaging"] }

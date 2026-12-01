@@ -61,13 +61,13 @@ fn main() {
     core.set_events(tx.clone());
     // `--open VIEW`: the launcher started this tray and wants a window, too.
     if let Some(i) = args.iter().position(|a| a == "--open") {
-        let v = match args.get(i + 1).map(String::as_str) {
-            Some("tray") => model::View::Tray { at: None },
-            Some("send") => model::View::Send,
-            Some("code") => model::View::Code,
-            _ => model::View::Window(String::new()),
-        };
-        core.open(&v);
+        match args.get(i + 1).map(String::as_str) {
+            // No tray icon here: the tray view is the main window, a webview.
+            Some("tray") => core.open_launcher_tray(),
+            Some("send") => core.open(&model::View::Send),
+            Some("code") => core.open(&model::View::Code),
+            _ => core.open(&model::View::Window(String::new())),
+        }
     }
     let ptx = tx.clone();
     std::thread::spawn(move || {

@@ -121,6 +121,8 @@ pub struct Core {
     owned: Option<Owned>,
     starting_since: Option<Instant>,
     ui: Vec<Child>,
+    /// The popover process (`tunlion-popover`, Slint), while it is open.
+    popover: Option<Child>,
     pub no_tray: bool,
     pub reduced_motion: bool,
     pub frame: u64,
@@ -158,6 +160,7 @@ impl Core {
             owned: None,
             starting_since: None,
             ui: Vec::new(),
+            popover: None,
             no_tray: false,
             reduced_motion: crate::platform::reduced_motion(),
             frame: 0,
@@ -352,6 +355,11 @@ impl Core {
     /// Announce new asks and take down the ones answered elsewhere, with or
     /// without a tray icon.
     fn notify_asks(&mut self, snap: &Snapshot) {
+        // TUNLION_DESKTOP_NO_NOTICES: a test or benchmark tray fed fixture
+        // asks never puts them on screen as notifications.
+        if std::env::var_os("TUNLION_DESKTOP_NO_NOTICES").is_some() {
+            return;
+        }
         let up = self.notices.observe(snap.requests.as_ref());
         if up.show.is_none() && up.withdraw.is_empty() {
             return;
@@ -483,6 +491,19 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if self.popover.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            self.popover = None;
+        }
+        // The popover asks for a window (Details, Open tunlion, Send, Make a
+        // code) through a request file, so the tray's own rules apply:
+        // browser mode, the AppImage's working directory, one webview.
+        let o = common::state_file(common::OPEN_VIEW_REQUEST);
+        if let Ok(req) = std::fs::read_to_string(&o) {
+            let _ = std::fs::remove_file(&o);
+            if let Some(v) = view_request(&req) {
+                self.open(&v);
+            }
+        }
         if self.updater.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
             self.updater = None;
         }
@@ -612,14 +633,75 @@ impl Core {
 
     pub fn open(&mut self, v: &View) {
         // The menu's "Choose how long…" names no place: under the icon.
-        if let View::Ask { id, at: None } = v {
-            return self.open_webview(&View::Ask { id: *id, at: self.anchor });
+        if let (View::Ask { id, at: None }, Some(at)) = (v, self.anchor) {
+            return self.open(&View::Ask { id: *id, at: Some(at) });
+        }
+        // The popover is the Slint one, its own small process, unless
+        // TUNLION_POPOVER=webview asks for the old webview popover (kept as
+        // a fallback for one release) or the binary is missing.
+        if let View::Tray { at } | View::Ask { at, .. } = v {
+            let ask = if let View::Ask { id, .. } = v { Some(*id) } else { None };
+            let exe = common::popover_exe();
+            match popover_choice(std::env::var("TUNLION_POPOVER").ok().as_deref(), exe.is_file()) {
+                PopoverKind::Slint => {
+                    if self.open_popover(&exe, ask, *at) {
+                        return;
+                    }
+                }
+                PopoverKind::WebviewMissing => log(&format!("no popover at {}; opening the webview popover", exe.display())),
+                PopoverKind::Webview => {}
+            }
         }
         if let (View::Window(route), true) = (v, self.browser) {
             let route = route.clone();
             return self.open_in_browser(&route);
         }
         self.open_webview(v)
+    }
+
+    /// The launcher asked for the tray view (no tray icon on this desktop):
+    /// there the webview's tray view is the app's main window, not a
+    /// popover, so it stays the webview one.
+    pub fn open_launcher_tray(&mut self) {
+        self.open_webview(&View::Tray { at: None });
+    }
+
+    /// Start the Slint popover, after closing one already open (a second
+    /// click opens it afresh, on the newest asks). False when it could not
+    /// be started.
+    fn open_popover(&mut self, exe: &Path, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
+        self.close_popover();
+        let mut c = std::process::Command::new(exe);
+        common::no_window(&mut c);
+        c.args(popover_args(ask, at, self.snap.me.as_deref()));
+        // When the click happened, for the click-to-first-frame figure the
+        // popover writes to TUNLION_POPOVER_TIMING (benchmarks only).
+        let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        c.env("TUNLION_POPOVER_T0_NS", t0.to_string());
+        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => {
+                // Windows lets only the foreground process (the tray, which
+                // took the click) hand the foreground on; without it the
+                // popover would open behind and never get focus to lose.
+                #[cfg(windows)]
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+                }
+                self.popover = Some(child);
+                true
+            }
+            Err(e) => {
+                log(&format!("could not open the popover: {e}; opening the webview popover"));
+                false
+            }
+        }
+    }
+
+    fn close_popover(&mut self) {
+        if let Some(mut c) = self.popover.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 
     /// Open `v` in the window process, in a webview whatever the browser
@@ -698,6 +780,7 @@ impl Core {
                 b.withdraw(&k);
             }
         }
+        self.close_popover();
         self.close_ui();
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
@@ -811,6 +894,58 @@ pub fn answer_cli(cmd: &Cmd) -> bool {
     matches!(r, Some((0, _)))
 }
 
+/// Which popover a click opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PopoverKind {
+    /// The Slint popover, `tunlion-popover`: the default.
+    Slint,
+    /// The webview popover: TUNLION_POPOVER=webview, for one release.
+    Webview,
+    /// The Slint popover was wanted but its binary is not there.
+    WebviewMissing,
+}
+
+/// `env` is TUNLION_POPOVER; `exists`: is the popover binary in place.
+/// Pure.
+pub fn popover_choice(env: Option<&str>, exists: bool) -> PopoverKind {
+    match env {
+        Some("webview") => PopoverKind::Webview,
+        _ if exists => PopoverKind::Slint,
+        _ => PopoverKind::WebviewMissing,
+    }
+}
+
+/// The popover's arguments: the ask a notification was clicked for, the
+/// point under (or above) the icon in physical pixels, and this device's
+/// name when the tray knows it. Pure.
+pub fn popover_args(ask: Option<u64>, at: Option<(i32, i32)>, me: Option<&str>) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(id) = ask {
+        a.extend(["--ask".to_string(), id.to_string()]);
+    }
+    if let Some((x, y)) = at {
+        a.extend(["--at".to_string(), format!("{x},{y}")]);
+    }
+    if let Some(me) = me.filter(|m| !m.is_empty()) {
+        a.extend(["--me".to_string(), me.to_string()]);
+    }
+    a
+}
+
+/// What the popover asked to open (OPEN_VIEW_REQUEST): `window ROUTE`,
+/// `send` or `code`. The route keeps only the characters a screen name
+/// uses. None for anything else. Pure.
+pub fn view_request(req: &str) -> Option<View> {
+    let req = req.trim();
+    let (verb, rest) = req.split_once(' ').unwrap_or((req, ""));
+    match verb {
+        "window" => Some(View::Window(rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%".contains(*c)).take(80).collect())),
+        "send" => Some(View::Send),
+        "code" => Some(View::Code),
+        _ => None,
+    }
+}
+
 /// The directory the window process runs in: `$APPDIR/usr` under an
 /// AppImage (Linux), else the tray's own. Pure.
 pub fn ui_dir(appdir: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -831,7 +966,36 @@ pub fn home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::ui_dir;
+    use super::{PopoverKind, popover_args, popover_choice, ui_dir, view_request};
+    use crate::model::View;
+
+    #[test]
+    fn the_slint_popover_is_the_default_and_webview_the_fallback() {
+        assert_eq!(popover_choice(None, true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some(""), true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some("slint"), true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some("webview"), true), PopoverKind::Webview);
+        assert_eq!(popover_choice(Some("webview"), false), PopoverKind::Webview);
+        assert_eq!(popover_choice(None, false), PopoverKind::WebviewMissing);
+    }
+
+    #[test]
+    fn the_popover_gets_the_ask_the_point_and_the_name() {
+        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dovm")), ["--ask", "7", "--at", "900,40", "--me", "dovm"]);
+        assert!(popover_args(None, None, Some("")).is_empty());
+    }
+
+    #[test]
+    fn the_popover_can_ask_only_for_a_screen_send_or_code() {
+        assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
+        assert_eq!(view_request("window device=pop-os"), Some(View::Window("device=pop-os".into())));
+        assert_eq!(view_request("window"), Some(View::Window(String::new())));
+        assert_eq!(view_request("window a#k=x&y"), Some(View::Window("ak=xy".into())));
+        assert_eq!(view_request("send"), Some(View::Send));
+        assert_eq!(view_request("code"), Some(View::Code));
+        assert_eq!(view_request("quit"), None);
+        assert_eq!(view_request(""), None);
+    }
 
     #[test]
     fn under_an_appimage_the_window_runs_in_appdir_usr() {
