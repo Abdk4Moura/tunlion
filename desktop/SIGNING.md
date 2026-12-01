@@ -140,19 +140,34 @@ bundler downloads helper binaries at build time:
   GStreamer plugin into the .deb and .rpm as well, whether or not the app
   plays media. `bundleMediaFramework` is false here, which keeps it out of
   the AppImage only.
-- **Windows:** the NSIS toolchain.
+- **Windows:** the NSIS toolchain (nsis-3.13.zip) and the nsis_tauri_utils
+  0.6.1 plugin. The bundles are NSIS only, so WiX is never fetched, and
+  WebView2 is fetched by the installer at install time
+  (`downloadBootstrapper`), not by the build.
+- **macOS:** nothing. The .app is assembled locally and the .dmg script is
+  compiled into the bundler.
 
 How each is pinned:
 - **The Tauri CLI is pinned to one exact version** (`TAURI_CLI_VERSION` in
   desktop-weight.yml and desktop-release.yml). The bundler inside it fixes
   the tools' URLs and checks some of their hashes, so a floating CLI would
   float them all.
-- **Linux tools are pinned by sha256** in `scripts/build-tools.sha256`.
-  `scripts/build-tools.sh` places verified copies in the bundler's tools
+- **Every tool is pinned by sha256** in `scripts/build-tools.sha256`, per
+  OS. `scripts/build-tools.sh` places verified copies in the bundler's tools
   cache before the build, so the bundler finds them and downloads nothing.
-  A file that does not match its pin fails the build. The one tool that
-  upstream ships only as a moving "continuous" release, the linuxdeploy
-  AppImage plugin, is taken from a tagged release instead.
+  A download that does not match its pin is retried three times, then
+  fails the build. The one tool that upstream ships only as a moving
+  "continuous" release, the linuxdeploy AppImage plugin, is taken from a
+  tagged release instead.
+- **The Windows pins agree with the bundler's own.** The bundler checks
+  nsis-3.13.zip by sha1 and the plugin zip by sha256; both pinned files
+  match those, and the unpacked trees pass the bundler's cache checks
+  (NSIS.exe's sha1, the plugin DLLs' sha256), so it uses them as they are.
+  The zips are unpacked afresh from the verified files on every build.
+- **Every build proves it.** `scripts/tauri-build.sh` wraps each
+  `tauri build` in desktop-weight.yml and desktop-release.yml, logs
+  "downloads during the build: N" on every OS, and fails the job if N is
+  not 0. A missing or stale pin cannot pass silently.
 - **The tools cache** (`~/.cache/tauri`, and `%LOCALAPPDATA%\tauri` on
   Windows) is kept with actions/cache. The key is the CLI version plus the
   pins file's hash, so a changed pin never reuses an old cache.
@@ -160,10 +175,15 @@ How each is pinned:
   "failed to download libgsttauriasset-x86_64.so: hash mismatch". The same
   file, downloaded again, matches the bundler's pin
   (7e94585b...cdb0d2f8), so it was a bad download. With the pinned cache
-  the build no longer depends on that download working.
+  the build no longer depends on that download working. A Windows run
+  (#868, job 142472138241) failed the same way on nsis_tauri_utils v0.6.1;
+  one fetch of that URL served an HTML error page from the CDN instead of
+  the zip.
 - **Bumping the Tauri CLI:** check the paths and hashes in
   `build-tools.sha256` against the new bundler's
-  `linux/appimage/linuxdeploy.rs` and `linux/gst_plugin.rs` first.
+  `linux/appimage/linuxdeploy.rs`, `linux/gst_plugin.rs` and
+  `windows/nsis/mod.rs` first. If you miss one, the download check fails
+  the first build and names the URL.
 
 
 1. Ship the first `desktop-v*` release unsigned on Windows, and document the

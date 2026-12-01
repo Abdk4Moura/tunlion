@@ -76,8 +76,10 @@ empty pubkey.
 
 Build provenance (nothing to set up, just to know):
 - The release builds use one pinned Tauri CLI version.
-- The Linux AppImage tools are sha256-pinned and cached (SIGNING.md, "Build
-  provenance"). A release never fetches an unpinned binary.
+- The bundler's build tools (Linux AppImage tools, Windows NSIS) are
+  sha256-pinned and cached (SIGNING.md, "Build provenance"). macOS needs
+  none. Every build logs "downloads during the build: 0" and fails on any
+  other count, so a release never fetches an unpinned binary.
 - If a desktop build fails with "does not match its pinned sha256", an
   upstream file changed. Check it before updating a pin; never update a pin
   without checking.

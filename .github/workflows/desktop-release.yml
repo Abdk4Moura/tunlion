@@ -124,8 +124,7 @@ jobs:
             ~/.cache/tauri
             ~/AppData/Local/tauri
           key: tauri-tools-${{ runner.os }}-${{ env.TAURI_CLI_VERSION }}-${{ hashFiles('desktop/scripts/build-tools.sha256') }}
-      - name: Pinned Linux build tools (sha256 verified; the bundler then downloads nothing)
-        if: runner.os == 'Linux'
+      - name: Pinned build tools (sha256 verified; the bundler then downloads nothing)
         shell: bash
         run: bash desktop/scripts/build-tools.sh
       - name: Build, with signed updater artifacts
@@ -150,7 +149,8 @@ jobs:
             echo "::error::The updater public key is empty: set the TAURI_UPDATER_PUBKEY variable or commit plugins.updater.pubkey. See desktop/OWNER-SETUP.md."; exit 1
           fi
           conf=$(PUBKEY="$pubkey" python3 -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUBKEY"]}}}))')
-          npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf"
+          # tauri-build.sh logs "downloads during the build: N" and fails on N > 0.
+          bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf"
       - name: Collect
         shell: bash
         run: |
