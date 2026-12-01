@@ -208,6 +208,18 @@ const EXEC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(12)
 
 /// The daemon closed this session's link because it no longer recognizes
 /// this device (`devices forget`, a revocation). A refusal, not a dead link.
+/// The one line a command prints when the shell access it rides ends soon
+/// (the acceptor's `ends`, sent within its 10 minute window), on stderr so a
+/// script's stdout is untouched (#881). Pure.
+pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
+    let mins = ends.saturating_sub(now).div_ceil(60).max(1);
+    format!(
+        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: tunlion exec {} --request -- <command>",
+        filament_peerloop::consent::clock_text(ends, now),
+        crate::refusal::word(peer)
+    )
+}
+
 pub(crate) fn revoked_mid_session(peer: &str, v: &Value) -> String {
     let reason = v
         .get("reason")
@@ -468,7 +480,10 @@ async fn exec_once(
             },
         },
     };
-    let _ = ack;
+    // The acceptor names an end within its warning window (#881).
+    if let Some(end) = ack["ends"].as_u64() {
+        crate::ui::say(&ends_soon_line(peer, end, crate::capability::now_secs()));
+    }
     // Heartbeats, on their own task so a pump blocked on a slow local
     // consumer never looks like a dead initiator: the acceptor ends the
     // remote command when they stop (kill -9 of this process, a vanished

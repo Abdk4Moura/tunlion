@@ -215,6 +215,20 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
     ]
 }
 
+/// The refusal for access that reached its end on schedule: "'mac' refused
+/// exec: your shell access on 'mac' ended at 16:05 UTC", then how to ask
+/// again. Never the revoked-certificate text, which is for a revoke. Pure.
+pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
+    let when = filament_peerloop::consent::clock_text(at, now);
+    let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
+    let ask = if action == "shell" {
+        format!("tunlion exec {} --request -- <command>", word(peer))
+    } else {
+        format!("ask its owner to grant {action} again, on '{peer}'")
+    };
+    format!("{head}\n  It reached the end it was given; nothing was revoked. To ask for it again:\n    {ask}")
+}
+
 /// [`explain`] from a whole refusal frame: the code, the acceptor's name for
 /// us, and (for an expiry) the re-invite it sent.
 pub(crate) fn explain_frame(verb: &str, peer: &str, v: &Value, reason_key: &str) -> String {
@@ -246,6 +260,11 @@ pub(crate) fn explain_with(
         Code::ShellOff | Code::TunnelOff => Refusal::new(code, None).reason,
         _ => reason.to_string(),
     };
+    // Access that reached its end on schedule says so, with when: it is not
+    // a revoke, and the remedy is asking again (#881).
+    if let Some((action, at)) = filament_peerloop::refusal::grant_ended_from_reason(&reason) {
+        return ended_text(verb, peer, &action, at, crate::capability::now_secs());
+    }
     let head = format!("'{peer}' refused {verb}: {reason}");
     let fallback = crate::display_name();
     let me = as_name
@@ -286,6 +305,36 @@ mod tests {
         let msg = explain("exec", "p1-a", &r.reason, Some(r.code), r.as_name.as_deref());
         assert!(msg.contains("tunlion grant p1-b shell"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
+    }
+
+    /// #881: what the person reads for each cause. A lapse says it ended
+    /// and when, with how to ask again; a revoked grant says the grant was
+    /// revoked; only a revoked certificate says so and names `promote`.
+    #[test]
+    fn a_lapse_reads_as_an_end_and_only_a_cert_revoke_as_a_revoked_certificate() {
+        let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
+        let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
+        let lapse = explain("exec", "macs-macbook-pro", &reason, Some(Code::NotGranted), Some("dovm"));
+        assert!(lapse.starts_with("'macs-macbook-pro' refused exec: your shell access on 'macs-macbook-pro' ended at "), "{lapse}");
+        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion exec macs-macbook-pro --request -- <command>"), "{lapse}");
+        assert!(!lapse.contains("certificate") && !lapse.contains("promote"), "{lapse}");
+        assert_eq!(
+            ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
+            "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
+        );
+        // The live close for a withdrawn grant: a revoke of the grant.
+        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dovm"));
+        assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
+        assert!(!withdrawn.contains("certificate"), "{withdrawn}");
+        // A revoked certificate, and only that, says so.
+        let cert = explain("exec", "mac", "device revoked", None, Some("dovm"));
+        assert!(cert.contains("revoked this device's certificate") && cert.contains("tunlion promote dovm"), "{cert}");
+        // Never granted: the plain missing grant.
+        let never = explain("exec", "mac", "shell not granted to 'dovm' here", None, None);
+        assert!(!never.contains("ended at") && !never.contains("certificate"), "{never}");
+        // The heads-up a command prints before an end.
+        let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
+        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: tunlion exec mac --request -- <command>");
     }
 
     #[test]

@@ -312,6 +312,7 @@ impl RecvLoop<'_> {
                             r.status = "approved".to_string();
                             r.granted_at = Some(cap::now_secs());
                             host.requests_save(&requests);
+                            log.say(&crate::consent::approval_log_line(&peer, &cap, expires, Some(held), cap::now_secs()));
                             req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
                         } else if let Err(e) = host.device_set_cap(&peer, &cap, true, expires) {
                             req.reject(&format!("grant failed: {e}")).await;
@@ -323,6 +324,7 @@ impl RecvLoop<'_> {
                             r.status = "approved".to_string();
                             r.granted_at = Some(cap::now_secs());
                             host.requests_save(&requests);
+                            log.say(&crate::consent::approval_log_line(&peer, &cap, expires, None, cap::now_secs()));
                             req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
                         }
                     } else {

@@ -183,7 +183,11 @@ function startServer() {
   if (!(await soon.getByText('jane-phone').count())) fail('Ending soon does not list jane-phone');
   ok('Ending soon lists jane-phone');
 
-  // 3. accept and decline
+  // 3. accept and decline. The length shown is what Accept sends (#881):
+  // the asked 3 days here, 1 hour for an ask that named none.
+  const lens = await p.getByTestId('tray-length').evaluateAll((ss) => ss.map((e) => e.value));
+  if (lens.join('|') !== '3d|1h') fail(`the lengths shown are ${lens.join('|')}`);
+  if (await p.getByText(/Accept allows it for 1 day/).count()) fail('the footer still says Accept allows 1 day');
   await p.getByTestId('tray-accept').first().click();
   await p.getByTestId('tray-status').waitFor();
   const ap = state.acts.find((a) => a.verb === 'approve');
@@ -353,6 +357,10 @@ function startServer() {
       { id: 26, peer: 'nas', capability: 'mount', ago: 'now', wants: '2h' },
       { id: 27, peer: 'odd-box', capability: 'shell', ago: 'now', wants: '31535999s' },
       { id: 28, peer: 'long-box', capability: 'shell', ago: 'now', wants: '60d' },
+      // Rows as this CLI writes them (#881): `accept` from its one rule,
+      // null when the owner must pick.
+      { id: 29, peer: 'cli-long', capability: 'mount', ago: 'now', wants: '45d', accept: null },
+      { id: 30, peer: 'cli-asked', capability: 'mount', ago: 'now', wants: '3d', accept: '3d' },
     ];
     await f.goto(`${base}/tray.html`);
     const focused = f.locator('[data-testid=tray-ask][data-focused=true]');
@@ -374,7 +382,9 @@ function startServer() {
     if (!(await f.getByText('Accept allows the length picked. No end is set in Details.').count())) fail('the footer does not say what Accept grants');
     // An odd or over-30-day asked window is not offered: the select starts
     // at 1 hour, and that is what Accept sends.
-    for (const peer of ['odd-box', 'long-box']) {
+    const asked3 = f.getByTestId('tray-ask').filter({ hasText: 'cli-asked asks' });
+    if ((await asked3.getByTestId('tray-length').inputValue()) !== '3d') fail("the row's accept is not the default");
+    for (const peer of ['odd-box', 'long-box', 'cli-long']) {
       const row = f.getByTestId('tray-ask').filter({ hasText: `${peer} asks` });
       const v = await row.getByTestId('tray-length').inputValue();
       const shown = await row.getByTestId('tray-length').evaluate((e) => e.options[e.selectedIndex].text);

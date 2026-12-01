@@ -110,6 +110,12 @@ pub struct DaemonState {
 /// One ask that waits on this device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
+    /// The length a one-click Accept grants ([`accept_window`]), as a
+    /// `--for` value; null when the owner must pick one (the ask named a
+    /// length that is not plain or is longer than 30 days). Every surface
+    /// shows and sends this one value. Absent (not null) from an older CLI.
+    #[serde(default)]
+    pub accept: Option<String>,
     pub ago: String,
     pub capability: String,
     pub id: u64,
@@ -117,6 +123,72 @@ pub struct Ask {
     /// The window it asked for (`1h`, `3d`, `never`); absent when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants: Option<String>,
+}
+
+impl Ask {
+    /// An ask row, with the length its Accept grants filled in by the rule.
+    pub fn new(ago: String, capability: String, id: u64, peer: String, wants: Option<String>) -> Ask {
+        Ask { accept: accept_window(wants.as_deref()), ago, capability, id, peer, wants }
+    }
+}
+
+/// The length an Accept grants when the ask named none: 1 hour.
+pub const DEFAULT_ACCEPT: &str = "1h";
+
+/// The longest a default or one-click Accept grants: 30 days. Longer is
+/// always the owner's explicit pick.
+pub const MAX_ONE_CLICK_SECS: u64 = 30 * 86400;
+
+/// THE rule for how long an approved ask lasts unless the owner picks a
+/// length (#881, with #884's one-click cap): what the device asked for, when
+/// that is a plain length ([`valid_duration`]) of at most 30 days; 1 hour when
+/// it named none, or asked for no end (no end is only ever its own confirmed
+/// choice, `--for never`). `None` when it asked for anything else (a length in
+/// seconds, past 30 days, or malformed): then the owner picks the length, and
+/// nothing grants more than was asked on its own. Never the device record's
+/// end either: a grant ends when this says, or earlier.
+///
+/// Every surface uses it: `requests approve` with no `--for`, the dashboard
+/// and the tray popover (through the [`Ask::accept`] field of the rows they
+/// read), the tray menu and its notifications. `wants` is the wire word
+/// (`1h`, `3d`, `90s`, `never`). Pure.
+pub fn accept_window(wants: Option<&str>) -> Option<String> {
+    match wants.map(str::trim) {
+        None | Some("") | Some("never") => Some(DEFAULT_ACCEPT.to_string()),
+        Some(w) if valid_duration(w) && length_secs(w).is_some_and(|s| s <= MAX_ONE_CLICK_SECS) => Some(w.to_string()),
+        _ => None,
+    }
+}
+
+/// The shape of a `--for` length a page may send: 1 to 5 digits with no
+/// leading zero, then m, h, d or w. Pure.
+pub fn valid_duration(d: &str) -> bool {
+    let (num, unit) = d.split_at(d.len().saturating_sub(1));
+    !num.is_empty()
+        && num.len() <= 5
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && matches!(unit, "m" | "h" | "d" | "w")
+}
+
+/// A length the dashboard's approve takes: [`valid_duration`], at most a
+/// year (the longest an ask may carry). Pure.
+pub fn valid_length(d: &str) -> bool {
+    valid_duration(d) && length_secs(d).is_some_and(|s| s <= 365 * 86400)
+}
+
+/// A length (`30m`, `1h`, `3d`, `2w`) in seconds. Pure.
+pub fn length_secs(d: &str) -> Option<u64> {
+    let (num, unit) = d.split_at(d.len().saturating_sub(1));
+    let n: u64 = num.parse().ok()?;
+    let mul = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 7 * 86400,
+        _ => return None,
+    };
+    n.checked_mul(mul).filter(|s| *s > 0)
 }
 
 /// Everything the dashboard shows, read from this machine. `D`, `P`, `L` and
@@ -145,6 +217,10 @@ pub struct State<D, P, L, I> {
 pub struct ActRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<String>,
+    /// The page's second, explicit click for an approval with NO END
+    /// (`for: "never"`); an approve for never without it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     /// How long an approval lasts, such as `1d` (approve), or when a
@@ -270,14 +346,31 @@ pub struct DeviceCounts {
     pub total: u32,
 }
 
-/// A device whose access here ends within the next 7 days.
+/// A device whose access here ends within the next 7 days: the EARLIEST end
+/// among its capabilities' own ends and the end of all its access (an
+/// invitation's deadline).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndingSoon {
+    /// The capability that ends at `ends`; absent when all of the device's
+    /// access ends then (its invitation's deadline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<String>,
     /// What it may use here now, in the CLI's capability names.
     pub caps: Vec<String>,
-    /// When its access here ends, in Unix seconds.
+    /// When its access (or `cap`) here ends, in Unix seconds.
     pub ends: u64,
     pub name: String,
+}
+
+/// How long before an end the owner gets a heads-up (the tray's "ends in 10
+/// min · Extend"), and the requester a warning when it uses the capability.
+pub const HEADS_UP_SECS: u64 = 15 * 60;
+
+impl EndingSoon {
+    /// Does this end warrant a heads-up at `now`? Pure.
+    pub fn heads_up(&self, now: u64) -> bool {
+        self.ends > now && self.ends - now <= HEADS_UP_SECS
+    }
 }
 
 /// The one line `tunlion requests --json` prints: the asks waiting on this

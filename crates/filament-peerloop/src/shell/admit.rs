@@ -190,7 +190,8 @@ pub async fn admit_pty_open(
             gate_inputs.denied,
             cap_reason.as_deref(),
             device.clone(),
-        );
+        )
+        .with_lapse(host.as_ref(), device.as_deref(), cap::CAP_SHELL);
         return ShellAdmission::Denied(ShellDenial {
             sid,
             transport: t,
@@ -295,7 +296,8 @@ pub async fn admit_exec_open(
             gate_inputs.denied,
             cap_reason.as_deref(),
             device.clone(),
-        );
+        )
+        .with_lapse(host.as_ref(), device.as_deref(), cap::CAP_SHELL);
         // The historical exec wording is the refusal's own reason; pty's
         // coarse fallback is deliberate and stays there.
         let reason = refusal.reason.clone();

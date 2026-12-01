@@ -30,7 +30,8 @@ pub struct PendingRequest {
     /// How long the asker asked for, in seconds, when it named a window
     /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent on
     /// requests filed before asks carried one; a bare `requests approve`
-    /// then grants [`DEFAULT_APPROVAL_SECS`].
+    /// then grants one hour (the CLI's `api_types::accept_window`, the one
+    /// rule every surface reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants_secs: Option<u64>,
     /// The asker asked for access with NO END. A bare approve never grants
@@ -38,10 +39,6 @@ pub struct PendingRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants_no_end: Option<bool>,
 }
-
-/// The window a bare `requests approve <id>` grants when the request names
-/// none: one hour. Bounded on purpose; a longer one is always asked or typed.
-pub const DEFAULT_APPROVAL_SECS: u64 = 3600;
 
 /// How many asks may wait at once; the oldest is evicted past it (the CLI's
 /// `MAX_PENDING`).
@@ -84,17 +81,6 @@ impl PendingRequest {
             return Some(Ask::NoEnd);
         }
         self.wants_secs.filter(|s| *s > 0).map(|s| Ask::For(s.min(MAX_ASK_SECS)))
-    }
-}
-
-/// The window a bare approval grants for an ask: what it asked for (clamped
-/// to [`MAX_ASK_SECS`]), else [`DEFAULT_APPROVAL_SECS`]. `None` only for an
-/// asked "no end", which a bare approval must not grant silently. Pure.
-pub fn default_approval_secs(wants: Option<Ask>) -> Option<u64> {
-    match wants {
-        Some(Ask::For(s)) => Some(s.clamp(1, MAX_ASK_SECS)),
-        Some(Ask::NoEnd) => None,
-        None => Some(DEFAULT_APPROVAL_SECS),
     }
 }
 
@@ -320,6 +306,60 @@ pub enum ApprovalEnd2 {
     Unchanged(Option<u64>),
 }
 
+/// How long before a grant's end the device using it is told, when it opens
+/// a command (the exec-open-ack's `ends`): 10 minutes.
+pub const WARN_BEFORE_END_SECS: u64 = 10 * 60;
+
+/// A length as the daemon log says it: `1h`, `7d`, `90m`, `1h30m`, rounded to
+/// the minute. Pure.
+pub fn span_word(secs: u64) -> String {
+    let m = secs.saturating_add(30) / 60;
+    if m >= 1440 && m % 1440 == 0 {
+        format!("{}d", m / 1440)
+    } else if m >= 60 && m % 60 == 0 {
+        format!("{}h", m / 60)
+    } else if m >= 60 {
+        format!("{}h{}m", m / 60, m % 60)
+    } else {
+        format!("{}m", m.max(1))
+    }
+}
+
+/// An end as the daemon log says it: `16:05 UTC` within a day of `now`,
+/// else with its date. Pure.
+pub fn clock_text(at: u64, now: u64) -> String {
+    let secs = i64::try_from(at).unwrap_or(i64::MAX).min(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp());
+    let Some(t) = chrono::DateTime::from_timestamp(secs, 0) else { return at.to_string() };
+    if at.abs_diff(now) < 86400 {
+        t.format("%H:%M UTC").to_string()
+    } else {
+        t.format("%Y-%m-%d %H:%M UTC").to_string()
+    }
+}
+
+/// The daemon log line for an approval, by device name, so `tunlion logs |
+/// grep dovm` finds it (#881): "approved dovm shell for 1h, ends 16:05 UTC".
+/// `held` is set when the device already held it at least as long and
+/// nothing changed. Pure.
+pub fn approval_log_line(peer: &str, cap: &str, expires: Option<u64>, held: Option<Option<u64>>, now: u64) -> String {
+    match (held, expires) {
+        (Some(None), _) => format!("approved {peer} {cap}: it already has it with no end; nothing changed"),
+        (Some(Some(t)), _) => {
+            format!("approved {peer} {cap}: it already has it until {}; nothing changed", clock_text(t, now))
+        }
+        (None, Some(t)) => {
+            format!("approved {peer} {cap} for {}, ends {}", span_word(t.saturating_sub(now)), clock_text(t, now))
+        }
+        (None, None) => format!("approved {peer} {cap} with no end"),
+    }
+}
+
+/// The daemon log line when a bounded grant reaches its end: "dovm shell
+/// ended at 16:05 UTC". Pure.
+pub fn ended_log_line(name: &str, cap: &str, at: u64, now: u64) -> String {
+    format!("{name} {cap} ended at {}", clock_text(at, now))
+}
+
 /// The line an approval that changed nothing prints. Pure.
 pub fn approval_unchanged_line(peer: &str, cap: &str, end: Option<u64>) -> String {
     match end {
@@ -486,11 +526,16 @@ mod tests {
 
     #[test]
     fn a_bare_approval_grants_what_was_asked_or_one_hour_never_unbounded() {
-        assert_eq!(default_approval_secs(None), Some(3600));
-        assert_eq!(default_approval_secs(Some(Ask::For(86400))), Some(86400));
-        assert_eq!(default_approval_secs(Some(Ask::For(u64::MAX))), Some(MAX_ASK_SECS));
-        // An asked "no end" has no silent default: the owner must confirm it.
-        assert_eq!(default_approval_secs(Some(Ask::NoEnd)), None);
+        // The default length itself is the CLI's api_types::accept_window,
+        // the one rule every surface reads (#881). The log names it:
+        let now = 1_796_731_200; // 2026-12-08 12:00:00 UTC
+        assert_eq!(approval_log_line("dovm", "shell", Some(now + 3600), None, now), "approved dovm shell for 1h, ends 13:00 UTC");
+        assert_eq!(approval_log_line("dovm", "mount", Some(now + 7 * 86400), None, now), "approved dovm mount for 7d, ends 2026-12-15 12:00 UTC");
+        assert_eq!(approval_log_line("dovm", "shell", None, None, now), "approved dovm shell with no end");
+        assert!(approval_log_line("dovm", "shell", Some(now + 60), Some(Some(now + 7200)), now).contains("already has it until 14:00 UTC; nothing changed"));
+        assert_eq!(ended_log_line("dovm", "shell", now - 5, now), "dovm shell ended at 11:59 UTC");
+        assert_eq!(span_word(5400), "1h30m");
+        assert_eq!(span_word(20), "1m");
         assert_eq!(Ask::from_json(&serde_json::json!("never")), Some(Ask::NoEnd));
         assert_eq!(Ask::from_json(&serde_json::json!(0)), None);
         assert_eq!(Ask::from_json(&serde_json::json!("forever")), None);

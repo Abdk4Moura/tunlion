@@ -209,6 +209,18 @@ impl Req {
         self.sock
     }
 
+    /// [`Req::accept`], with facts beside `ok` (each of `extra`'s fields).
+    pub async fn accept_with(mut self, extra: &Value) -> tokio::net::UnixStream {
+        let mut v = serde_json::json!({ "ok": true });
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            for (k, x) in e {
+                o.insert(k.clone(), x.clone());
+            }
+        }
+        send_reply(&mut self.sock, &v).await;
+        self.sock
+    }
+
     /// Decline (no warm link / not permitted); the client falls back to a
     /// fresh establish. Best-effort; the socket drops on return.
     pub async fn reject(mut self, err: &str) {

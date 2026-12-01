@@ -253,6 +253,45 @@ pub struct ExecSessionAuthz {
     pub admitted_via_ceiling: bool,
 }
 
+/// Why a live command closes: the cut's own reason (revoked certificate,
+/// expiry, forgotten) when there is one; the withdrawn grant's reason
+/// (`withdrawn`, which names an end only when the end is the cause) when the
+/// grant re-check failed; else (a narrowed ceiling, a lapsed deadline) the
+/// revoked reason, never "ended at". Pure.
+pub fn live_close_reason(cut: Option<String>, grant_gone: bool, withdrawn: impl FnOnce() -> String) -> String {
+    match cut {
+        Some(r) => r,
+        None if grant_gone => withdrawn(),
+        None => filament_cap::capability::REVOKED_REASON.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod live_close_reason_tests {
+    use super::live_close_reason;
+
+    /// #881 review: only the withdrawn-grant path may name an end; a
+    /// narrowed ceiling or a lapsed deadline never reads as one.
+    #[test]
+    fn a_ceiling_or_deadline_close_is_never_called_an_end() {
+        let ended = || crate::refusal::owner_grant_ended_reason("shell", 1000);
+        assert_eq!(live_close_reason(None, true, ended), ended());
+        assert_eq!(live_close_reason(None, false, ended), filament_cap::capability::REVOKED_REASON);
+        assert_eq!(live_close_reason(Some("device revoked".into()), true, ended), "device revoked");
+    }
+}
+
+/// When `name`'s `capability` here ends within
+/// [`crate::consent::WARN_BEFORE_END_SECS`], that end; else None (no end,
+/// later, or not held). Read for the exec-open-ack's `ends`.
+fn ends_soon(host: &dyn HostServices, name: &str, capability: &str) -> Option<u64> {
+    let now = host.now_secs();
+    match host.existing_cap_end(name, capability) {
+        Some(Some(t)) if t > now && t - now <= crate::consent::WARN_BEFORE_END_SECS => Some(t),
+        _ => None,
+    }
+}
+
 /// Serve one accepted exec open: spawn argv[] directly (NO shell, NO login
 /// shell -- that path does not exist here), pump stdout and stderr to their
 /// separate stream channels, feed stdin from the registered pipe, and on child
@@ -276,6 +315,8 @@ pub async fn serve_exec(
     // (same value the initiator registered before sending): allocating a
     // second sid here would name a stream nobody listens on.
     let err_sid = req.err_sid;
+    // When this command was admitted: an end before it is never why it closes.
+    let admitted_at = host.now_secs();
     // argv[0] resolves on the PATH the child gets: an explicit `--env PATH`
     // when the initiator sent one, else the account's default.
     let explicit_path = req
@@ -384,9 +425,20 @@ pub async fn serve_exec(
             return;
         }
     };
-    let _ = t
-        .send_control(&json!({ "type": "exec-open-ack", "sid": sid, "out": sid, "err": err_sid }))
-        .await;
+    let mut ack = json!({ "type": "exec-open-ack", "sid": sid, "out": sid, "err": err_sid });
+    // A shell grant that ends within the warning window says when, so the
+    // requester hears it before it lands (#881). Additive: an older
+    // initiator ignores the field. Not for a command the `up --shell`
+    // policy admitted: that access does not end with the grant.
+    if let Some(end) = authz
+        .dev_name
+        .as_deref()
+        .filter(|_| !authz.policy_allows)
+        .and_then(|n| ends_soon(host.as_ref(), n, "shell"))
+    {
+        ack["ends"] = json!(end);
+    }
+    let _ = t.send_control(&ack).await;
     let stdout = match child.take_stdout() {
         Some(s) => s,
         None => {
@@ -690,14 +742,18 @@ pub async fn serve_exec(
                     // The close names the cause: an expiry must read as one
                     // (the initiator exits 4 and prints the re-invite), not as
                     // a revocation the owner never made.
-                    let reason = match &cut {
-                        Some(c) => c.reason.clone(),
-                        None => authz
+                    // Only a WITHDRAWN grant may read as one that ended on
+                    // schedule; a narrowed ceiling or a lapsed certificate
+                    // keeps the revoked reason (#881 review).
+                    let reason = live_close_reason(cut.as_ref().map(|c| c.reason.clone()), grant_gone, || {
+                        authz
                             .terminal_scope
                             .as_ref()
                             .map(|scope| scope.withdrawn_reason(host.as_ref()))
-                            .unwrap_or_else(|| filament_cap::capability::REVOKED_REASON.to_string()),
-                    };
+                            .unwrap_or_else(|| {
+                                crate::refusal::withdrawn_reason_for(host.as_ref(), authz.dev_name.as_deref(), "shell", admitted_at)
+                            })
+                    });
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
                     } else if reason.starts_with("access ended at") {

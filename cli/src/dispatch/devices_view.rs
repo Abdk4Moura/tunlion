@@ -148,7 +148,11 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 "grantedCaps": access["grantedCaps"].clone(),
                 "state": access["state"].clone(),
                 "certExpires": access["certExpires"].clone(),
+                // The end of ALL its access here (an invitation's deadline);
+                // null when there is none. A capability can end sooner:
+                // `capEnds` names each one that has its own end (#881).
                 "accessUntil": access["accessUntil"].clone(),
+                "capEnds": cap_ends_json(n, &caps, now),
                 "invitationEnds": access["invitationEnds"].clone(),
                 // null when never seen, not 0 (which read as 1970).
                 "lastSeen": (last_seen > 0).then_some(last_seen),
@@ -177,6 +181,20 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
 
 /// The row's tier in the words `devices --caps` and the dashboard's perms
 /// use. `MESH` is one of your devices known only from your owner's roster.
+/// `capEnds` for a `devices --json` row: each capability in `caps` that ends
+/// on its own, with the end the gates hold it to (the earliest end applies),
+/// e.g. `{"shell": 1796036400}`. A grant from an approved ask has one; it
+/// used to show only in `requests --json` (#881).
+fn cap_ends_json(name: &str, caps: &Value, now: u64) -> Value {
+    let mut out = serde_json::Map::new();
+    for cap in caps.as_array().into_iter().flatten().filter_map(|c| c.as_str()) {
+        if let Some(Some(t)) = crate::device_caps::existing_cap_end(name, cap, now) {
+            out.insert(cap.to_string(), json!(t));
+        }
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str {
     use crate::fleet_ui::devices::DeviceTier as T;
     match t {

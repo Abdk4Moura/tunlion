@@ -64,11 +64,11 @@ fn state() {
         now: 1792000000,
         ok: true,
         perms: vec!["p".into()],
-        requests: vec![Ask { ago: "3m ago".into(), capability: "shell".into(), id: 7, peer: "jane-phone".into(), wants: None }],
+        requests: vec![Ask { accept: Some("1h".into()), ago: "3m ago".into(), capability: "shell".into(), id: 7, peer: "jane-phone".into(), wants: None }],
     };
     pin(
         &s,
-        r#"{"api_version":1,"daemon":{"answering":true,"running":true},"devices":["d"],"history":["h"],"invitations":[],"ladder":[],"me":{"identity":true,"name":"laptop","owner":true},"now":1792000000,"ok":true,"perms":["p"],"requests":[{"ago":"3m ago","capability":"shell","id":7,"peer":"jane-phone"}]}"#,
+        r#"{"api_version":1,"daemon":{"answering":true,"running":true},"devices":["d"],"history":["h"],"invitations":[],"ladder":[],"me":{"identity":true,"name":"laptop","owner":true},"now":1792000000,"ok":true,"perms":["p"],"requests":[{"accept":"1h","ago":"3m ago","capability":"shell","id":7,"peer":"jane-phone"}]}"#,
     );
 }
 
@@ -125,13 +125,13 @@ fn requests_report() {
     pin(
         &RequestsReport {
             api_version: API_VERSION,
-            asks: vec![Ask { ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
+            asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts { online: Some(1), total: 3 },
-            ending_soon: vec![EndingSoon { caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
+            ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
             ok: true,
             verb: "requests".into(),
         },
-        r#"{"api_version":1,"asks":[{"ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
+        r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
     pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
 }
@@ -173,4 +173,51 @@ fn the_redirect_page_carries_the_link_escaped() {
     // A quote or tag in the link cannot break out of the attribute.
     let odd = redirect_page("http://x/\"><script>1</script>&'");
     assert!(!odd.contains("<script>1</script>") && odd.contains("&quot;&gt;&lt;script&gt;") && odd.contains("&amp;&#39;"), "{odd}");
+}
+
+/// #881 with #884's cap: one rule for the length an approved ask lasts, on
+/// every surface. Never more than was asked, never no end, never past 30
+/// days without the owner picking it.
+#[test]
+fn an_accept_grants_what_was_asked_else_one_hour_never_no_end() {
+    let a = |w: Option<&str>| accept_window(w);
+    assert_eq!(a(None).as_deref(), Some("1h"));
+    assert_eq!(a(Some("")).as_deref(), Some("1h"));
+    assert_eq!(a(Some("3d")).as_deref(), Some("3d"));
+    assert_eq!(a(Some("30m")).as_deref(), Some("30m"));
+    assert_eq!(a(Some("2w")).as_deref(), Some("2w"));
+    assert_eq!(a(Some("30d")).as_deref(), Some("30d"));
+    // No end is its own, confirmed choice: never the default.
+    assert_eq!(a(Some("never")).as_deref(), Some("1h"));
+    // Anything else is the owner's pick: a length in seconds (rounding it
+    // either way would grant other than was asked), past 30 days, or
+    // malformed. Never a longer default.
+    for w in ["30s", "90s", "7432s", "31d", "5w", "400d", "100000m", "0h", "01h", "1y", "h", "forever"] {
+        assert_eq!(a(Some(w)), None, "{w}");
+    }
+    assert!(valid_length("365d") && !valid_length("366d") && !valid_length("90s"));
+    let ask = Ask::new("1m ago".into(), "shell".into(), 3, "dovm".into(), Some("3d".into()));
+    assert_eq!(ask.accept.as_deref(), Some("3d"));
+    pin(
+        &Ask::new("1m ago".into(), "mount".into(), 6, "dovm".into(), None),
+        r#"{"accept":"1h","ago":"1m ago","capability":"mount","id":6,"peer":"dovm"}"#,
+    );
+    // The owner picks: null, which a page tells apart from an older CLI's
+    // row that has no field at all.
+    pin(
+        &Ask::new("1m ago".into(), "mount".into(), 6, "dovm".into(), Some("45d".into())),
+        r#"{"accept":null,"ago":"1m ago","capability":"mount","id":6,"peer":"dovm","wants":"45d"}"#,
+    );
+    let old: Ask = from_str(r#"{"ago":"1m ago","capability":"mount","id":6,"peer":"dovm"}"#).unwrap();
+    assert_eq!(old.accept, None);
+}
+
+#[test]
+fn an_end_names_its_capability_and_says_when_to_warn() {
+    let e = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: 10_000, name: "dovm".into() };
+    pin(&e, r#"{"cap":"shell","caps":["shell"],"ends":10000,"name":"dovm"}"#);
+    assert!(e.heads_up(10_000 - 600));
+    assert!(e.heads_up(10_000 - HEADS_UP_SECS));
+    assert!(!e.heads_up(10_000 - HEADS_UP_SECS - 1));
+    assert!(!e.heads_up(10_000), "an end that has passed is not a heads-up");
 }

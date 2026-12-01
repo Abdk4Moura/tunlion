@@ -78,6 +78,57 @@ pub fn owner_grant_ended_reason(action: &str, at: u64) -> String {
     format!("{OWNER_GRANT_ENDED_PREFIX} {when}: the owner's grant for {action} on this device has ended")
 }
 
+/// How recent a bounded grant's end must be to be WHY a live session was
+/// withdrawn: the re-check runs every 5 s, so a lapse is seen within seconds
+/// of its end. An older end on the record is stale, not the cause.
+pub const LIVE_LAPSE_WINDOW_SECS: u64 = 60;
+
+/// How recent an end must be for a refused open to say "ended at": a day.
+/// An older end is history; the refusal is the plain "not granted".
+pub const ADMIT_LAPSE_WINDOW_SECS: u64 = 86400;
+
+/// Is `end` the cause of a withdrawal seen at `now`: after `since` (when the
+/// session was admitted, or the start of the window) and not in the future.
+/// Pure.
+pub fn lapse_is_cause(end: u64, since: u64, now: u64) -> bool {
+    end > since && end <= now
+}
+
+/// Why a live session for `name`, admitted at `admitted_at`, closed when its
+/// grant for `action` was WITHDRAWN (the grant re-check failed): the grant's
+/// own end when that end is the cause (it fell after the session was
+/// admitted and within the last [`LIVE_LAPSE_WINDOW_SECS`]), else the revoked
+/// reason. A stale end left on the record never relabels a real withdrawal
+/// (#881 review). Callers use this only on the grant-withdrawn path, never
+/// for a narrowed ceiling or a lapsed certificate.
+pub fn withdrawn_reason_for(
+    host: &dyn crate::host::HostServices,
+    name: Option<&str>,
+    action: &str,
+    admitted_at: u64,
+) -> String {
+    let now = host.now_secs();
+    let since = admitted_at.max(now.saturating_sub(LIVE_LAPSE_WINDOW_SECS));
+    match name.and_then(|n| host.cap_ended_at(n, action)) {
+        Some(at) if lapse_is_cause(at, since, now) => owner_grant_ended_reason(action, at),
+        _ => REVOKED_REASON.to_string(),
+    }
+}
+
+/// The capability and end an [`owner_grant_ended_reason`] names, when it
+/// parses. Pure.
+pub fn grant_ended_from_reason(reason: &str) -> Option<(String, u64)> {
+    let rest = reason.trim().strip_prefix(OWNER_GRANT_ENDED_PREFIX)?.trim_start();
+    let stamp = rest.get(..23)?; // "YYYY-MM-DD HH:MM:SS UTC"
+    let at = chrono::NaiveDateTime::parse_from_str(stamp.trim_end_matches(" UTC"), "%Y-%m-%d %H:%M:%S")
+        .ok()?
+        .and_utc()
+        .timestamp()
+        .max(0) as u64;
+    let action = rest.get(23..)?.strip_prefix(": the owner's grant for ")?.split(" on this device").next()?;
+    (!action.is_empty() && action.len() <= 32 && !action.contains(char::is_whitespace)).then(|| (action.to_string(), at))
+}
+
 /// The expiry time named in an [`expired_reason`], when it parses. Pure.
 pub fn expired_at_from_reason(reason: &str) -> Option<u64> {
     let rest = reason.trim().strip_prefix(EXPIRED_PREFIX)?.trim_start().strip_prefix("at ")?;
@@ -431,6 +482,22 @@ impl Refusal {
         r
     }
 
+    /// A "not granted" refusal for a device whose bounded grant for `action`
+    /// here reached its end on schedule says so, with when: "access ended at
+    /// ...: the owner's grant for shell on this device has ended". The code
+    /// stays NotGranted (the remedy is the same: ask, or be granted again),
+    /// so an older initiator still reads it. Any other cause is unchanged.
+    pub fn with_lapse(mut self, host: &dyn crate::host::HostServices, name: Option<&str>, action: &str) -> Refusal {
+        if self.code == Code::NotGranted {
+            let now = host.now_secs();
+            let since = now.saturating_sub(ADMIT_LAPSE_WINDOW_SECS);
+            if let Some(at) = name.and_then(|n| host.cap_ended_at(n, action)).filter(|at| lapse_is_cause(*at, since, now)) {
+                self.reason = owner_grant_ended_reason(action, at);
+            }
+        }
+        self
+    }
+
     /// Add the code and name to an outgoing refusal frame.
     pub fn annotate(&self, frame: &mut Value) {
         frame["code"] = json!(self.code.as_wire());
@@ -480,11 +547,16 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     if r.starts_with("shell revoked for") {
         return Some(Code::Revoked);
     }
-    // REVOKED_REASON is the mid-session close, sent for a revoked certificate
-    // as well as a withdrawn grant; the restore remedy is the one the shell
-    // path has always given for it.
-    if r == "device revoked" || r == REVOKED_REASON {
+    // A revoked certificate is "device revoked", on every path (the live
+    // cut says it since the two words were made one). REVOKED_REASON is the
+    // mid-session close for a WITHDRAWN grant (a revoke of the capability, a
+    // narrowed ceiling), never a certificate: reading it as one told a device
+    // whose grant had simply ended that its certificate was revoked (#881).
+    if r == "device revoked" {
         return Some(Code::CertRevoked);
+    }
+    if r == REVOKED_REASON {
+        return Some(Code::Revoked);
     }
     if r == USER_DROP_REASON {
         return Some(Code::UserDropUnavailable);
@@ -686,5 +758,111 @@ mod owner_grant_ended_tests {
         assert!(!r.starts_with(EXPIRED_PREFIX), "not the invitation's expiry, whose remedy is a re-invite");
         assert_ne!(r, REVOKED_REASON);
         assert_eq!(code_from_reason(&r), Some(Code::NotGranted), "a refusal (exit 4) whose remedy is a new grant");
+        assert_eq!(grant_ended_from_reason(&r), Some(("shell".to_string(), 0)));
+        assert_eq!(grant_ended_from_reason(&owner_grant_ended_reason("mount", 1_796_032_800)), Some(("mount".to_string(), 1_796_032_800)));
+        assert_eq!(grant_ended_from_reason(REVOKED_REASON), None);
+        assert_eq!(grant_ended_from_reason("access ended at garbage"), None);
+    }
+
+    /// A host whose store says `dovm`'s shell ended at 1000 (a lapse), and
+    /// knows nothing of anyone else (never granted, or revoked: a revoke
+    /// leaves no "ended" end, see device_caps::cap_ended_at_in).
+    /// `now` is the host clock.
+    struct LapseHost { now: u64 }
+
+    #[async_trait::async_trait]
+    impl crate::host::HostServices for LapseHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> {
+            crate::host::NoHost.settings_get_str(key)
+        }
+        fn devices_load(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool {
+            false
+        }
+        fn rejoin_unwarned(&self) -> std::time::Duration {
+            crate::host::NoHost.rejoin_unwarned()
+        }
+        fn relay_banner(&self) -> String {
+            String::new()
+        }
+        fn relay_forbidden(&self) -> bool {
+            false
+        }
+        fn channel_of(&self, _: &str) -> String {
+            String::new()
+        }
+        fn roster_snapshot_json(&self) -> Option<String> {
+            None
+        }
+        fn fleet_rv_present(&self) -> bool {
+            false
+        }
+        fn cap_ended_at(&self, name: &str, cap: &str) -> Option<u64> {
+            (name == "dovm" && cap == "shell").then_some(1000)
+        }
+        fn now_secs(&self) -> u64 {
+            self.now
+        }
+    }
+
+    /// #881: a lapse, a revoke and a device never granted each read as
+    /// themselves, at admission and when a live session closes. The revoked
+    /// certificate text belongs to a certificate revoke alone.
+    #[test]
+    fn a_lapse_a_revoke_and_never_granted_are_told_apart() {
+        let h = LapseHost { now: 1010 };
+        // Lapse: refused at admission as not granted, saying it ENDED and when.
+        let lapse = Refusal::from_shell_gate(false, false, false, None, Some("dovm".into())).with_lapse(&h, Some("dovm"), "shell");
+        assert_eq!(lapse.code, Code::NotGranted);
+        assert_eq!(lapse.reason, owner_grant_ended_reason("shell", 1000));
+        assert!(askable(lapse.code), "asking again is the remedy");
+        // Never granted: the plain not-granted reason, no end.
+        let never = Refusal::from_shell_gate(false, false, false, None, Some("pop-os".into())).with_lapse(&h, Some("pop-os"), "shell");
+        assert_eq!(never.code, Code::NotGranted);
+        assert!(!never.reason.starts_with(OWNER_GRANT_ENDED_PREFIX), "{}", never.reason);
+        // A revoke of the capability stays a revoke, even with an end on file.
+        let revoked = Refusal::from_shell_gate(false, false, true, None, Some("dovm".into())).with_lapse(&h, Some("dovm"), "shell");
+        assert_eq!(revoked.code, Code::Revoked);
+        // A revoked certificate stays one.
+        let cert = Refusal::from_shell_gate(false, true, false, None, Some("dovm".into())).with_lapse(&h, Some("dovm"), "shell");
+        assert_eq!(cert.code, Code::CertRevoked);
+        // A live session's close: the end for a lapse, never "access revoked".
+        assert_eq!(withdrawn_reason_for(&h, Some("dovm"), "shell", 990), owner_grant_ended_reason("shell", 1000));
+        assert_eq!(withdrawn_reason_for(&h, Some("pop-os"), "shell", 990), REVOKED_REASON);
+        assert_eq!(withdrawn_reason_for(&h, None, "shell", 990), REVOKED_REASON);
+        // And what the initiator reads from each close: an end is not
+        // granted (ask again); a withdrawn grant is a revoke of the grant;
+        // only "device revoked" is a revoked certificate.
+        assert_eq!(code_from_reason(&withdrawn_reason_for(&h, Some("dovm"), "shell", 990)), Some(Code::NotGranted));
+        assert_eq!(code_from_reason(REVOKED_REASON), Some(Code::Revoked));
+        assert_eq!(code_from_reason("device revoked"), Some(Code::CertRevoked));
+    }
+
+    /// #881 review: an end is named only when it is the CAUSE. A session
+    /// admitted after that end (it held the capability by another grant
+    /// since) that is withdrawn reads as revoked, not "ended at"; so does a
+    /// refusal long after the end; and the end must not be in the future.
+    #[test]
+    fn a_stale_end_never_relabels_a_withdrawal() {
+        // Admitted at 1005, after the record's end at 1000: a later
+        // withdrawal (a fleet grant taken back) is a revoke.
+        let h = LapseHost { now: 1020 };
+        assert_eq!(withdrawn_reason_for(&h, Some("dovm"), "shell", 1005), REVOKED_REASON);
+        // Admitted before the end, withdrawn within the window: the end.
+        assert_eq!(withdrawn_reason_for(&h, Some("dovm"), "shell", 900), owner_grant_ended_reason("shell", 1000));
+        // Admitted before it, but the end is far older than the re-check
+        // cadence: something else ended the session.
+        let late = LapseHost { now: 1000 + LIVE_LAPSE_WINDOW_SECS + 5 };
+        assert_eq!(withdrawn_reason_for(&late, Some("dovm"), "shell", 900), REVOKED_REASON);
+        // A refusal more than a day after the end is the plain not-granted.
+        let week = LapseHost { now: 1000 + 7 * 86400 };
+        let r = Refusal::from_shell_gate(false, false, false, None, Some("dovm".into())).with_lapse(&week, Some("dovm"), "shell");
+        assert!(!r.reason.starts_with(OWNER_GRANT_ENDED_PREFIX), "{}", r.reason);
+        let soon = LapseHost { now: 1000 + 3600 };
+        let r = Refusal::from_shell_gate(false, false, false, None, Some("dovm".into())).with_lapse(&soon, Some("dovm"), "shell");
+        assert_eq!(r.reason, owner_grant_ended_reason("shell", 1000));
+        assert!(!lapse_is_cause(1000, 900, 999), "an end in the future is not a cause");
     }
 }

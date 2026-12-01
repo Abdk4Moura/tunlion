@@ -6,7 +6,11 @@
 //      bar, or works a second time;
 //   2. an ask's Accept does not send approve with the request's id, capability
 //      and the window asked for (1h when none), or grants an asked "no end"
-//      without a second, explicit click;
+//      without a second, explicit click, or defaults one to anything but 1h;
+//  14. the Asks view does not show the length (1 hour, Today, 7 days, 30
+//      days, the asked one, No end) and the real end time before Accept, or
+//      hides that an earlier end clamps it, or scrolls sideways in light,
+//      dark, wide or narrow;
 //   3. Allow shell takes effect on the first click (it must confirm), or a
 //      narrowing (Remove) does not say it applied;
 //   4. Cut off on an online device does not confirm first;
@@ -41,6 +45,14 @@ const SHOT_DIR = path.join(__dirname, '.relay-shots');
 const SECRET = 'ab'.repeat(32);
 const NOW = 1792000000;
 
+// The page's own time format (model.js utc).
+function utc(secs) {
+  const d = new Date(secs * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${DAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MON[d.getUTCMonth()]} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
+}
 function fail(msg) { console.error('[dashboard-ui] FAIL:', msg); process.exit(1); }
 function ok(msg) { console.log('[dashboard-ui] ok:', msg); }
 
@@ -97,7 +109,19 @@ function seed() {
       { id: '0123456789ab', name: 'ci', kind: 'device', allow: ['transfer'], uses: 1, maxUses: 20, usesLeft: 19, expires: NOW + 30 * 86400, created: NOW - 3600 },
       { id: 'abcdef012345', name: 'alice', kind: 'person', allow: ['transfer'], uses: 0, maxUses: 'forever', usesLeft: null, expires: NOW + 86400, created: NOW - 60 },
     ],
-    requests: [{ id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago' }, { id: 8, peer: 'mac', capability: 'shell', ago: '1m ago', wants: 'never' }],
+    // `accept` as the CLI fills it (api_types::accept_window): what was
+    // asked, else 1h; an ask for no end gets 1h too.
+    requests: [
+      { id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago', accept: '1h' },
+      { id: 8, peer: 'mac', capability: 'shell', ago: '1m ago', wants: 'never', accept: '1h' },
+      { id: 9, peer: 'nas', capability: 'mount', ago: '2m ago', wants: '3d', accept: '3d' },
+      // ci-1's access here ends in an hour (accessUntil): a 7 day Accept is
+      // clamped to it, and the page says so.
+      { id: 10, peer: 'ci-1', capability: 'mount', ago: '1m ago', wants: '7d', accept: '7d' },
+      // Longer than 30 days: the CLI leaves the length to the owner (null);
+      // the asked 45 days is on offer, never the default.
+      { id: 11, peer: 'pop-os', capability: 'mount', ago: '1m ago', wants: '45d', accept: null },
+    ],
     history: ['2026-10-14 07:13:37 web-vps opened a shell', '2026-10-14 08:15:02 received notes.txt from jane-phone'],
   };
 }
@@ -186,9 +210,14 @@ function startServer() {
   const ap = state.acts.find((a) => a.verb === 'approve');
   if (!ap || ap.id !== 7 || ap.cap !== 'shell' || ap.for !== '1h') fail(`approve sent ${JSON.stringify(ap)}`);
   ok('Accept sends approve with id, capability and the default 1h (no window asked)');
-  // An ask for no end says so, and Accept needs a second, explicit click.
+  // An ask for no end says so. Its default is 1 hour, like every surface
+  // (#881: no end is never the default, also when asked); No end is its own
+  // choice, granted only on a second, explicit click. (This used to preselect
+  // No end; changed on purpose with the one rule.)
   const never = p.getByTestId('ask').filter({ hasText: 'mac' });
   if (!(await never.getByTestId('ask-window').getByText('with NO END').count())) fail('a no-end ask does not say NO END');
+  if ((await never.getByRole('radio', { checked: true }).innerText()) !== '1 hour') fail('a no-end ask does not default to 1 hour');
+  await never.getByRole('radio', { name: 'No end' }).click();
   const beforeNever = state.acts.filter((a) => a.verb === 'approve').length;
   await never.getByTestId('ask-accept').click();
   await p.waitForTimeout(200);
@@ -196,8 +225,68 @@ function startServer() {
   await never.getByTestId('ask-accept').click();
   await p.waitForTimeout(300);
   const ap8 = state.acts.find((a) => a.verb === 'approve' && a.id === 8);
-  if (!ap8 || ap8.for !== 'never') fail(`no-end approve sent ${JSON.stringify(ap8)}`);
-  ok('a no-end ask shows NO END and is granted only on the second, explicit click');
+  if (!ap8 || ap8.for !== 'never' || ap8.confirm !== true) fail(`no-end approve sent ${JSON.stringify(ap8)}`);
+  ok('a no-end ask shows NO END, defaults to 1 hour, and grants no end only on the second, explicit click');
+
+  // 14. #881: the length is shown and picked before Accept. The picker
+  // offers 1 hour, Today, 7 days, 30 days, the asked length when it is not
+  // one of those, and No end; the line under it names the real end time,
+  // and says so when an earlier end clamps it.
+  await p.getByRole('button', { name: /^Asks/ }).first().click();
+  await p.getByRole('heading', { name: 'Asks', exact: true }).waitFor();
+  const card = (who) => p.getByTestId('ask').filter({ hasText: who });
+  const opts = await card('jane-phone').getByRole('radio').allInnerTexts();
+  if (opts.join('|') !== '1 hour|Today|7 days|30 days|No end') fail(`the length picker offers ${opts.join('|')}`);
+  const janeEnds = await card('jane-phone').getByTestId('ask-ends').innerText();
+  if (!janeEnds.includes(`Ends ${utc(NOW + 3600)}`)) fail(`the default 1 hour does not name its end: ${janeEnds}`);
+  const nasOpts = await card('nas').getByRole('radio').allInnerTexts();
+  if (nasOpts[0] !== '3 days (asked)' || (await card('nas').getByRole('radio', { checked: true }).innerText()) !== '3 days (asked)') fail(`an asked 3 days is not offered first and picked: ${nasOpts.join('|')}`);
+  if (!(await card('nas').getByTestId('ask-ends').innerText()).includes(`Ends ${utc(NOW + 3 * 86400)}`)) fail('an asked 3 days does not name its end');
+  await card('nas').getByRole('radio', { name: '7 days' }).click();
+  if (!(await card('nas').getByTestId('ask-ends').innerText()).includes(`Ends ${utc(NOW + 7 * 86400)}`)) fail('picking 7 days does not move the end shown');
+  if ((await card('pop-os').getByRole('radio', { checked: true }).innerText()) !== '1 hour') fail('an ask past 30 days is not left at 1 hour');
+  if ((await card('pop-os').getByRole('radio').first().innerText()) !== '45 days (asked)') fail('an ask past 30 days is not offered as an explicit pick');
+  const ci = card('ci-1').getByTestId('ask-ends');
+  if ((await ci.getAttribute('data-clamped')) !== 'true' || !/when ci-1's access here ends/.test(await ci.innerText()) || !(await ci.innerText()).includes(utc(NOW + 3600))) fail(`a 7 day Accept clamped by an earlier end does not say so: ${await ci.innerText()}`);
+  await card('jane-phone').getByRole('radio', { name: 'Today' }).click();
+  const n0 = state.acts.length;
+  await card('jane-phone').getByTestId('ask-accept').click();
+  await p.waitForTimeout(300);
+  const today = state.acts.slice(n0).find((a) => a.verb === 'approve');
+  if (!today || today.id !== 7 || !/^[1-9]\d*m$/.test(today.for) || parseInt(today.for, 10) > 1440) fail(`Today sent ${JSON.stringify(today)}`);
+  await card('nas').getByRole('radio', { name: '3 days (asked)' }).click();
+  const n1 = state.acts.length;
+  await card('nas').getByTestId('ask-accept').click();
+  await p.waitForTimeout(300);
+  const ap9 = state.acts.slice(n1).find((a) => a.verb === 'approve');
+  if (!ap9 || ap9.id !== 9 || ap9.for !== '3d') fail(`the asked 3 days sent ${JSON.stringify(ap9)}`);
+  ok('the Asks view shows the length and its end before Accept, offers the asked length, sends Today as minutes, and says when an earlier end clamps it');
+  for (const [mode, w, h] of [['light', 1280, 860], ['dark', 1280, 860], ['light', 390, 844], ['dark', 390, 844]]) {
+    const c = await browser.newContext({ viewport: { width: w, height: h }, colorScheme: mode });
+    await c.addCookies([{ name: 'tl_dash', value: state.token, domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Strict' }]);
+    const q = await c.newPage();
+    q.on('pageerror', (e) => errs.push(String(e)));
+    await q.goto(`${base}/#asks`);
+    await q.getByRole('heading', { name: 'Asks', exact: true }).waitFor({ timeout: 15000 });
+    const n = await q.getByTestId('ask-ends').count();
+    if (n !== 5) fail(`${mode} ${w}px: ${n} end lines for 5 asks`);
+    const wide = await q.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    if (wide > 1) fail(`${mode} ${w}px: the Asks view scrolls sideways by ${wide}px`);
+    for (const t of await q.getByTestId('ask-ends').allInnerTexts()) {
+      const box = await q.getByTestId('ask-ends').filter({ hasText: t.slice(0, 20) }).first().boundingBox();
+      if (!box || box.x < 0 || box.x + box.width > w + 1) fail(`${mode} ${w}px: an end line is cut off: ${t}`);
+    }
+    // Every length keeps its whole label (it used to clip "3 days (asked)").
+    const clipped = await q.$$eval('[data-testid=ask] [role=radio]', (bs) => bs.filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.innerText));
+    if (clipped.length) fail(`${mode} ${w}px: clipped length labels: ${clipped.join('|')}`);
+    const t = await q.evaluate(() => document.body.innerText);
+    if (/[—–]/.test(t)) fail(`em or en dash on asks ${mode} ${w}px`);
+    await q.screenshot({ path: path.join(SHOT_DIR, `dashboard-asks-${mode}-${w}.png`), fullPage: true });
+    await c.close();
+  }
+  ok('the Asks view with lengths and ends renders in light and dark, wide and narrow, with no sideways scroll');
+  await p.getByRole('button', { name: 'Overview', exact: true }).click();
+  await p.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
 
   // 3. device page: Allow shell confirms; Remove says applied
   await p.getByRole('button', { name: 'Devices and people', exact: true }).click();

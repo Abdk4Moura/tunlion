@@ -519,7 +519,13 @@ impl RecvLoop<'_> {
                 StoreDone::DevicesScanned { seq, facts } => {
                     // The devices scan's reads, done off the loop
                     // (devices_scan.rs): apply them as the inline scan did,
-                    // and only for the scan that queued them.
+                    // and only for the scan that queued them. The ends it saw
+                    // are logged whichever scan it was: the read already
+                    // moved past them.
+                    let now_s = identity::now_secs();
+                    for (name, cap, at) in &facts.ended {
+                        log.say(&crate::consent::ended_log_line(name, cap, *at, now_s));
+                    }
                     let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;

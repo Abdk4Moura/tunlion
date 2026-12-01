@@ -449,8 +449,11 @@ fi
 say "B4: the exec held on charlie was closed after the end"
 rcB4=$(cat "$WORK/bh-exec.rc" 2>/dev/null)
 echo "## held exec rc='$rcB4'"; tail -3 "$WORK/bh-exec.err" 2>/dev/null
+# The initiator says it in its own words since #881 ("your shell access on
+# 'charlie' ended at ..."; it used to print the acceptor's sentence as is).
 if [ "$rcB4" = 4 ] \
-   && grep -q "the owner's grant for shell on this device has ended" "$WORK/bh-exec.err"; then
+   && grep -q "your shell access on 'charlie' ended at" "$WORK/bh-exec.err" \
+   && ! grep -q "revoked this device's certificate" "$WORK/bh-exec.err"; then
   ok "gateB4: the exec bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB4), saying the owner's grant ended"
 else
   bad "gateB4: the exec held on charlie outlived the end (rc='$rcB4')"

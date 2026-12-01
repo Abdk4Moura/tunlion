@@ -281,13 +281,9 @@ fn valid_cap(c: &str) -> bool {
         && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b":/._-".contains(&b))
 }
 
+/// The shape of a length the page may send (shared with the tray's check).
 fn valid_duration(d: &str) -> bool {
-    let (num, unit) = d.split_at(d.len().saturating_sub(1));
-    !num.is_empty()
-        && num.len() <= 5
-        && !num.starts_with('0')
-        && num.bytes().all(|b| b.is_ascii_digit())
-        && matches!(unit, "m" | "h" | "d" | "w")
+    api::valid_duration(d)
 }
 
 fn valid_new_name(n: &str) -> bool {
@@ -341,10 +337,16 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
         "forget" => [v(&["devices", "forget"]), vec![device()?], v(&["-y"])].concat(),
         "approve" => {
             let (i, c, dur) = (id()?, cap()?, opt(&a.for_));
-            // `never` is the page's explicit, confirmed "no end"; it is
-            // passed as typed, never defaulted.
-            if !(valid_duration(&dur) || dur == "never") {
-                return Err("Pick how long: for example 1h, 1d or 7d, or never.".to_string());
+            // `never` is the page's explicit, confirmed "no end": it needs
+            // the confirm flag the page's second click sends, and is passed
+            // as typed, never defaulted. A length is at most a year, the
+            // longest an ask may carry (the same check the page applies).
+            if dur == "never" {
+                if a.confirm != Some(true) {
+                    return Err("No end needs confirming: confirm it on the page.".to_string());
+                }
+            } else if !api::valid_length(&dur) {
+                return Err("Pick how long: for example 1h, 1d or 7d (at most a year), or never.".to_string());
             }
             [v(&["requests", "approve"]), vec![i], v(&["--allow"]), vec![c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
         }
@@ -493,7 +495,7 @@ async fn state_json() -> api::State<Value, Value, Value, Value> {
         .map(|v| {
             crate::request_entries(v, false)
                 .into_iter()
-                .map(|r| api::Ask { ago: r.ago, capability: r.capability, id: r.id, peer: r.peer, wants: r.wants.map(crate::ask_window::wire_word) })
+                .map(|r| api::Ask::new(r.ago, r.capability, r.id, r.peer, r.wants.map(crate::ask_window::wire_word)))
                 .collect()
         })
         .unwrap_or_default();
@@ -1332,8 +1334,14 @@ mod tests {
         let a = act(json!({"id": 3, "cap": "shell", "for": "1d"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "1d", "-y"]);
         assert!(act(json!({"id": 3, "cap": "shell", "for": "forever"}), "approve", &known).is_err());
-        let a = act(json!({"id": 3, "cap": "shell", "for": "never"}), "approve", &known).unwrap();
+        // No end only with the page's explicit confirm (#881 review).
+        assert!(act(json!({"id": 3, "cap": "shell", "for": "never"}), "approve", &known).is_err());
+        assert!(act(json!({"id": 3, "cap": "shell", "for": "never", "confirm": false}), "approve", &known).is_err());
+        let a = act(json!({"id": 3, "cap": "shell", "for": "never", "confirm": true}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "never", "-y"]);
+        // At most a year, as the page offers.
+        assert!(act(json!({"id": 3, "cap": "shell", "for": "366d"}), "approve", &known).is_err());
+        assert!(act(json!({"id": 3, "cap": "shell", "for": "365d"}), "approve", &known).is_ok());
         let a = act(json!({"id": 3, "cap": "shell", "for": "2w"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "2w", "-y"]);
         assert!(act(json!({"id": "3", "cap": "shell", "for": "1d"}), "approve", &known).is_err());

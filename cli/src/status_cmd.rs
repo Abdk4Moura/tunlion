@@ -700,6 +700,13 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                                 fleet_ui::requests::render_approve_success(peer, cap, &expiry),
                                 ui::paint(ui::Tone::Dim, &format!("({why_window})"))
                             ));
+                            // The earliest end applies: an invitation's
+                            // deadline or an owner grant's end before this
+                            // one ends the access sooner. Say so.
+                            let held = crate::device_caps::existing_cap_end(peer, cap, crate::capability::now_secs());
+                            if let Some(line) = clamped_line(peer, granted_expires, held) {
+                                ui::say(&format!("  {line}"));
+                            }
                         }
                         // The daemon said ok but the reply does not say what
                         // was granted to whom, or until when. Printing nothing
@@ -752,9 +759,12 @@ pub(crate) enum ApprovePlan {
 }
 
 /// The window for an approval: `--for` when given (which overrides the ask
-/// either way); else what was asked; else one hour. An asked "no end" with
-/// no `--for` needs confirming at a terminal (`can_confirm`), and without
-/// one it is refused with the command that grants it on purpose. Pure.
+/// either way); else the one rule every surface uses
+/// ([`crate::api_types::accept_window`]: what was asked, else one hour; a
+/// length past 30 days or not plain needs `--for`). An
+/// asked "no end" with no `--for` needs confirming at a terminal
+/// (`can_confirm`), and without one it is refused with the command that
+/// grants it on purpose. Pure.
 pub(crate) fn approve_window(
     for_: Option<&str>,
     asked: Option<filament_peerloop::consent::Ask>,
@@ -764,15 +774,42 @@ pub(crate) fn approve_window(
     if let Some(w) = for_ {
         return crate::ask_window::parse_window(w, now, true).map(ApprovePlan::Grant).map_err(|e| format!("--for: {e}"));
     }
-    match filament_peerloop::consent::default_approval_secs(asked) {
-        Some(s) => Ok(ApprovePlan::Grant(filament_peerloop::consent::Ask::For(s))),
-        None if can_confirm => Ok(ApprovePlan::ConfirmNoEnd),
-        None => Err(
+    let wants = asked.map(crate::ask_window::wire_word);
+    match asked {
+        Some(filament_peerloop::consent::Ask::NoEnd) if can_confirm => Ok(ApprovePlan::ConfirmNoEnd),
+        Some(filament_peerloop::consent::Ask::NoEnd) => Err(
             "this request asks for access with NO END, which is never granted without saying so. \
              Grant it on purpose with `--for never`, or bound it, e.g. `--for 1d`"
                 .to_string(),
         ),
+        _ => match crate::api_types::accept_window(wants.as_deref()) {
+            Some(w) => crate::ask_window::parse_window(&w, now, false).map(ApprovePlan::Grant),
+            // Longer than 30 days, or not a plain length: never a default.
+            None => Err(format!(
+                "this request asks for {}, which an approval does not grant without a length you pick. \
+                 Pick one with --for, e.g. `--for 1d`{}",
+                asked.map(crate::ask_window::words).unwrap_or_default(),
+                wants.as_deref().filter(|w| crate::api_types::valid_length(w)).map(|w| format!(", or `--for {w}` for what it asked")).unwrap_or_default()
+            )),
+        },
     }
+}
+
+/// The line after an approval whose end an EARLIER end clamps (the
+/// earliest-end rule: the device's invitation deadline, or the end of the
+/// grant that backs the record), or None when the approval's own end holds.
+/// `granted`: the approval's end (None: no end); `held`: the end the gates
+/// now hold the capability to ([`crate::device_caps::existing_cap_end`]).
+/// Pure.
+pub(crate) fn clamped_line(peer: &str, granted: Option<u64>, held: Option<Option<u64>>) -> Option<String> {
+    let Some(Some(t)) = held else { return None };
+    if granted.is_some_and(|g| g <= t) {
+        return None;
+    }
+    Some(format!(
+        "It ends earlier, at {}: {peer}'s access here ends then, and the earliest end applies.",
+        format_approval_expiry(t)
+    ))
 }
 
 /// The parenthetical after a successful approve: which window, and why. Pure.
@@ -1130,6 +1167,42 @@ mod approve_window_tests {
     fn a_bare_approve_grants_the_asked_window_or_one_hour() {
         assert_eq!(approve_window(None, None, NOW, false), Ok(ApprovePlan::Grant(Ask::For(3600))));
         assert_eq!(approve_window(None, Some(Ask::For(3 * 86400)), NOW, false), Ok(ApprovePlan::Grant(Ask::For(3 * 86400))));
+    }
+
+    #[test]
+    fn an_end_clamped_by_an_earlier_one_says_so() {
+        use super::clamped_line;
+        assert_eq!(clamped_line("dovm", Some(NOW + 3600), Some(Some(NOW + 3600))), None);
+        assert_eq!(clamped_line("dovm", Some(NOW + 3600), Some(Some(NOW + 7200))), None);
+        let l = clamped_line("dovm", Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
+        assert!(l.contains("ends earlier") && l.contains("dovm's access here ends then"), "{l}");
+        assert!(clamped_line("dovm", None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
+        assert_eq!(clamped_line("dovm", None, Some(None)), None);
+        assert_eq!(clamped_line("dovm", Some(NOW + 60), None), None);
+    }
+
+    /// #881: the CLI's bare approve and every other surface read ONE rule
+    /// (api_types::accept_window), so they grant the same length for the
+    /// same ask, including an asked window in seconds (rounded down).
+    #[test]
+    fn a_bare_approve_grants_what_every_surface_shows() {
+        for asked in [None, Some(Ask::For(1800)), Some(Ask::For(7 * 86400)), Some(Ask::For(30 * 86400))] {
+            let shown = crate::api_types::accept_window(asked.map(crate::ask_window::wire_word).as_deref()).unwrap();
+            let secs = crate::api_types::length_secs(&shown).unwrap();
+            assert_eq!(approve_window(None, asked, NOW, false), Ok(ApprovePlan::Grant(Ask::For(secs))), "{asked:?}");
+            if let Some(Ask::For(s)) = asked {
+                assert!(secs <= s, "never more than was asked: {asked:?} -> {shown}");
+            }
+        }
+        // An ask in seconds, or past 30 days: every surface leaves the length
+        // to the owner, and the CLI says how; it never grants more (30 s
+        // used to become 1 minute).
+        for asked in [Ask::For(30), Ask::For(90), Ask::For(7432), Ask::For(45 * 86400)] {
+            assert_eq!(crate::api_types::accept_window(Some(&crate::ask_window::wire_word(asked))), None, "{asked:?}");
+            let e = approve_window(None, Some(asked), NOW, false).unwrap_err();
+            assert!(e.contains("--for"), "{e}");
+        }
+        assert!(approve_window(None, Some(Ask::For(45 * 86400)), NOW, false).unwrap_err().contains("`--for 45d`"));
     }
 
     #[test]

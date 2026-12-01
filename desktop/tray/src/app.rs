@@ -714,6 +714,25 @@ impl Core {
             Cmd::Accept { .. } | Cmd::Decline(_) => {
                 self.answer(&cmd);
             }
+            // The heads-up's Extend: the same `grant <device> <cap> --for`
+            // the dashboard's Extend runs, which decides whether a later end
+            // needs the device owner's consent.
+            Cmd::Extend { device, capability, window } => {
+                let r = common::run_cli(&["grant", &device, &capability, "--for", &window, "-y"], Duration::from_secs(20));
+                log(&format!("extend {device} {capability} --for {window}: {:?}", r.as_ref().map(|x| x.0)));
+                // Said where the person looks, not only in the log: an
+                // extend the CLI refused (outside the device's ceiling, no
+                // such access) changed nothing.
+                let n = crate::notice::extend_result(&device, &capability, matches!(r, Some((0, _))));
+                if self.notifier.is_none() {
+                    self.notifier = self.events.clone().and_then(crate::notifier::backend);
+                }
+                match self.notifier.is_some() {
+                    true => self.confirm(&n),
+                    false => crate::platform::notify(&n.title, &n.body),
+                }
+                let _ = self.poll_now.send(());
+            }
             Cmd::Notice { key, act } => self.on_notice(&key, act),
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),

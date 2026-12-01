@@ -57,6 +57,17 @@ impl Notice {
     }
 }
 
+/// What the heads-up's Extend did, said in a notification (it used to
+/// reach only the log): it moved the end, or it changed nothing. Pure.
+pub fn extend_result(device: &str, cap: &str, ok: bool) -> Notice {
+    let key = format!("extend-{device}-{cap}");
+    if ok {
+        Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later")
+    } else {
+        Notice::info(&key, format!("Could not extend {device}'s {cap}"), "Nothing changed. Open tunlion to see why")
+    }
+}
+
 /// What the person did with a notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -254,7 +265,7 @@ mod tests {
     use tunlion_desktop_common::api_types::DeviceCounts;
 
     fn ask(id: u64, peer: &str, cap: &str, wants: Option<&str>) -> Ask {
-        Ask { ago: "1m ago".into(), capability: cap.into(), id, peer: peer.into(), wants: wants.map(str::to_string) }
+        Ask { accept: None, ago: "1m ago".into(), capability: cap.into(), id, peer: peer.into(), wants: wants.map(str::to_string) }
     }
 
     fn report(asks: Vec<Ask>) -> RequestsReport {
