@@ -74,6 +74,20 @@ export function Tag({ children, tone = 'n' }) {
   return <span style={{ font: '600 10.5px/1 ' + FONT_MONO, letterSpacing: '.06em', textTransform: 'uppercase', padding: '5px 7px', borderRadius: 4, background: c[0], color: c[1], whiteSpace: 'nowrap' }}>{children}</span>
 }
 
+// A state, not an action: a small dot and one plain word.
+export function Status({ word, tone = 'n', testid }) {
+  const { T } = useT()
+  if (!word) return null
+  return (
+    <span data-testid={testid} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, font: '500 12.5px/1 ' + FONT_SANS, color: tone === 'ok' ? T.ok : T.sub, whiteSpace: 'nowrap' }}>
+      <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: '50%', background: tone === 'ok' ? T.ok : 'transparent', border: '1.5px solid ' + (tone === 'ok' ? T.ok : T.sub), boxSizing: 'border-box', flexShrink: 0 }} />
+      {word}
+    </span>
+  )
+}
+
+export const TABULAR = { fontVariantNumeric: 'tabular-nums' }
+
 export function Section({ children, right }) {
   const { T } = useT()
   return (

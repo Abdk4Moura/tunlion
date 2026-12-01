@@ -8,7 +8,7 @@
 // (`/#asks`, `/#device=<name>`).
 import React from 'react'
 import { signIn, getState, act, startCode, cancelCode, codeStatus } from '../dashboard/api.js'
-import { rows as toRows, utc, ago, capWord } from '../dashboard/model.js'
+import { rows as toRows, utc, ago, capWord, byPresence, counts } from '../dashboard/model.js'
 
 const SANS = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
 const MONO = "ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace"
@@ -154,8 +154,9 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   const { state, rs } = S
   const me = state.me.name
   const live = rs.filter((r) => r.group !== 'gone')
-  const devs = live.slice().sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0))
-  const online = live.filter((r) => r.online).length
+  const devs = live.slice().sort(byPresence)
+  // Your own devices, as the dashboard and `requests --json` count them.
+  const c = counts(rs)
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const asks = state.requests || []
   const [busy, setBusy] = React.useState(null)
@@ -200,7 +201,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
           <span style={{ fontSize: 14.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}><b>tunlion</b> <span style={{ color: T.sub }}>on {me}</span></span>
           <span style={{ fontSize: 12, color: T.sub }}>From the command line</span>
         </div>
-        <span data-testid="online-count" style={{ fontSize: 12, color: T.sub, whiteSpace: 'nowrap' }}>{online} of {live.length} online</span>
+        <span data-testid="online-count" style={{ fontSize: 12, color: T.sub, whiteSpace: 'nowrap' }}>{c.online == null ? `${c.total} ${c.total === 1 ? 'device' : 'devices'}` : `${c.online} of ${c.total} online`}</span>
       </div>
       {!state.daemon.answering && <div style={{ fontSize: 12.5, color: T.sub, paddingTop: 10, lineHeight: 1.4 }}>The background service is not answering, so asks and who is online can't be shown.</div>}
 
@@ -228,7 +229,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
       {devs.slice(0, MAX_DEVICES).map((r) => (
         <Row key={r.name} testid="tray-device" label={r.name} onClick={() => openWindow('device=' + encodeURIComponent(r.name))}>
           <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: '50%', background: r.online ? T.ok : T.rule, flexShrink: 0 }} />
-          <span style={{ flex: 1, fontSize: 13.5, color: r.online ? T.ink : T.sub, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.name} <span style={{ color: T.sub }}>· {r.group === 'mine' ? 'yours' : 'remembered'}</span></span>
+          <span style={{ flex: 1, fontSize: 13.5, color: r.online ? T.ink : T.sub, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.name} <span style={{ color: T.sub }}>· {{ mine: 'yours', temporary: 'temporary' }[r.group] || 'remembered'}</span></span>
           <span style={{ fontSize: 12, color: T.sub, whiteSpace: 'nowrap', flexShrink: 0 }}>{r.online ? (r.route === 'lan' ? 'local network' : 'online') : ago(state.now, r.lastSeen)}</span>
         </Row>
       ))}
@@ -366,7 +367,7 @@ function Send({ S, back }) {
   const T = useT()
   const [to, setTo] = React.useState(null)
   const [copied, setCopied] = React.useState(false)
-  const devs = S.rs.filter((r) => r.group !== 'gone').sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0))
+  const devs = S.rs.filter((r) => r.group !== 'gone').sort(byPresence)
   const cmd = to ? `tunlion send <file> --to ${to}` : ''
   const copy = async () => { try { await navigator.clipboard.writeText(cmd); setCopied(true) } catch (e) { setCopied(false) } }
   return (

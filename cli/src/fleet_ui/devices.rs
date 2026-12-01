@@ -211,10 +211,11 @@ fn render_device_row(d: &DeviceEntry) -> String {
             None => ui::paint(Tone::Ok, "online"),
         },
         Some(false) if d.tier == DeviceTier::MeshRoster => ui::paint(Tone::Dim, "via owner"),
-        // #217: "a warm link is NOT held open right now" is the normal, healthy
-        // idle state, not an absence. "offline" promised far more than the value
-        // supports and read as a failure next to "last seen just now".
-        Some(false) => ui::paint(Tone::Dim, "idle"),
+        // Not reachable from here right now. "idle" reads as "on but doing
+        // nothing", which is not what this knows. "offline" no longer sits next
+        // to "last seen just now": a device seen within
+        // device_view::PRESENCE_FRESH_SECS is online (`presence`).
+        Some(false) => ui::paint(Tone::Dim, "offline"),
         None => "".to_string(),
     };
     let mut line = format!(

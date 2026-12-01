@@ -1,7 +1,7 @@
 import React from 'react'
-import { Ctx, useT, useThemeMode, useNarrow, Mark, Btn, Tag, Section, Card, Line, Row, Seg, Check, Applied, Title, Page, FONT_SANS, FONT_MONO } from './ui.jsx'
+import { Ctx, useT, useThemeMode, useNarrow, Mark, Btn, Tag, Status, TABULAR, Section, Card, Line, Row, Seg, Check, Applied, Title, Page, FONT_SANS, FONT_MONO } from './ui.jsx'
 import { signIn, getState, act, invite, startCode, cancelCode, codeStatus, fragmentRoute } from './api.js'
-import { rows as toRows, exposure as toExposure, history as toHistory, utc, ago, capWord, GRANTABLE } from './model.js'
+import { rows as toRows, exposure as toExposure, history as toHistory, utc, ago, capWord, presence, counts, GRANTABLE } from './model.js'
 
 const NAV = [['overview', 'Overview'], ['devices', 'Devices and people'], ['codes', 'Codes and invitations'], ['asks', 'Asks'], ['exposure', 'Exposure'], ['history', 'History']]
 const PHONE_NAV = [['overview', 'Overview'], ['devices', 'Devices'], ['asks', 'Asks']]
@@ -208,22 +208,29 @@ function Overview({ A }) {
   const { T, narrow } = useT()
   const { state, rs, ex, asks } = A
   const live = rs.filter((r) => r.group !== 'gone')
-  const online = live.filter((r) => r.online).length
+  const c = counts(rs)
   const people = live.filter((r) => r.group === 'remembered').length
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const hi = ex.filter((x) => x.risk === 'high').length
   const openCodes = (state.invitations || []).length
-  const stat = (n, l, to) => (
-    <button type="button" onClick={() => A.go(to)} className="tl-focus" style={{ textAlign: 'left', border: '1px solid ' + T.rule, background: T.surf, borderRadius: 10, padding: '16px 18px', cursor: 'pointer', color: T.ink, display: 'grid', gap: 4, font: 'inherit' }}>
-      <span style={{ font: `600 ${narrow ? 28 : 34}px/1 ${FONT_SANS}`, letterSpacing: '-.02em' }}>{n}</span><span style={{ fontSize: 13.5, color: T.sub }}>{l} →</span>
+  const stat = (n, l, to, extra, testid) => (
+    <button type="button" onClick={() => A.go(to)} data-testid={testid} className="tl-focus" style={{ textAlign: 'left', border: '1px solid ' + T.rule, background: T.surf, borderRadius: 10, padding: '16px 18px', cursor: 'pointer', color: T.ink, display: 'grid', gap: 4, font: 'inherit', alignContent: 'start' }}>
+      <span style={{ font: `600 ${narrow ? 28 : 34}px/1 ${FONT_SANS}`, letterSpacing: '-.02em', ...TABULAR }}>{n}</span><span style={{ fontSize: 13.5, color: T.sub }}>{l} →</span>
+      {extra && <span style={{ fontSize: 12.5, color: T.sub, ...TABULAR }}>{extra}</span>}
     </button>
   )
+  // Your own devices only: temporary boxes (CI leases, borrowed machines)
+  // come and go by themselves and are counted apart.
+  const whose = c.yours ? 'your devices' : 'devices'
+  const onlineStat = c.online == null
+    ? stat(c.total, whose, 'devices', null, 'stat-online')
+    : stat(<>{c.online}<span style={{ fontSize: '0.55em', fontWeight: 500, color: T.sub }}> of {c.total}</span></>, `${narrow ? (c.yours ? 'yours' : 'devices') : whose} online`, 'devices', c.temp ? `${c.tempOnline} of ${c.temp} temporary online` : null, 'stat-online')
   return (
     <Page>
       <Title sub={`Served by ${state.me.name}${state.me.owner ? ', which holds your owner key' : ''}. Every change here is written by ${state.me.name}, the device being reached.`}>Overview</Title>
       {asks.length > 0 && <Card><Section>Waiting on you</Section>{asks.map((a) => <AskCard key={a.id} a={a} A={A} />)}</Card>}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
-        {stat(online, 'devices online', 'devices')}{stat(people, narrow ? 'people' : 'people with access', 'devices')}{stat(openCodes, narrow ? 'codes open' : 'codes still open', 'codes')}
+        {onlineStat}{stat(people, narrow ? 'people' : 'people with access', 'devices')}{stat(openCodes, narrow ? 'codes open' : 'codes still open', 'codes')}
       </div>
       <Card>
         <Section>Ending soon · next 7 days</Section>
@@ -254,7 +261,7 @@ function Devices({ A }) {
   const [confirm, setConfirm] = React.useState(false)
   const qq = q.trim().toLowerCase()
   const match = (r) => !qq || (r.name + ' ' + r.line).toLowerCase().includes(qq)
-  const groups = [['mine', 'My devices'], ['remembered', 'Remembered'], ['gone', 'Ended or cut off']]
+  const groups = [['mine', 'My devices'], ['remembered', 'Remembered'], ['temporary', 'Temporary'], ['gone', 'Ended or cut off']]
   const pick = (n) => setPicked((p) => (p.includes(n) ? p.filter((x) => x !== n) : [...p, n]))
   const cutAll = async () => {
     const names = picked.slice()
@@ -288,8 +295,8 @@ function Devices({ A }) {
               <div key={r.name} data-testid="device-row" style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: '12px 0', borderBottom: '1px solid ' + T.rule }}>
                 {g === 'gone' ? <span style={{ width: 22, flexShrink: 0 }} /> : <input type="checkbox" aria-label={'Select ' + r.name} checked={picked.includes(r.name)} onChange={() => pick(r.name)} style={{ width: 22, height: 22, marginTop: 2, accentColor: T.ink, flexShrink: 0 }} />}
                 <button type="button" onClick={() => A.open(r.name)} className="tl-focus" style={{ flex: 1, minWidth: 0, textAlign: 'left', border: 0, background: 'none', padding: 0, color: T.ink, cursor: 'pointer', display: 'grid', gap: 6, font: 'inherit' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}><b style={{ fontSize: 15 }}>{r.name}</b>{r.online != null && <Tag tone={r.online ? 'ok' : 'n'}>{r.online ? 'online' : 'idle'}</Tag>}<span style={{ fontSize: 12.5, color: T.sub }}>{r.online ? 'online now' : 'last seen ' + ago(A.state.now, r.lastSeen)}</span></span>
-                  <span style={{ font: '500 12.5px/1.45 ' + FONT_MONO, color: T.sub, overflowWrap: 'anywhere' }}>{r.line}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}><b style={{ fontSize: 15, color: r.online === true ? T.ink : T.sub }}>{r.name}</b><Status testid="device-status" word={presence(r, A.state.now).word} tone={presence(r, A.state.now).tone} />{presence(r, A.state.now).seen && <span style={{ fontSize: 12.5, color: T.sub, ...TABULAR }}>{presence(r, A.state.now).seen}</span>}</span>
+                  <span style={{ fontSize: 13, lineHeight: 1.45, color: T.sub, overflowWrap: 'anywhere' }}>{r.line}</span>
                 </button>
               </div>
             ))}
@@ -365,7 +372,7 @@ function Device({ A, sel }) {
   return (
     <Page>
       <button type="button" onClick={() => A.go('devices')} className="tl-focus" style={{ alignSelf: 'flex-start', border: 0, background: 'none', color: T.sub, fontSize: 14, cursor: 'pointer', padding: '0 4px', minHeight: 44 }}>← Devices and people</button>
-      <Title right={<span style={{ display: 'flex', gap: 8 }}>{r.online != null && <Tag tone={r.online ? 'ok' : 'n'}>{r.online ? 'online' : 'idle'}</Tag>}</span>} sub={r.online ? 'online now' : 'last seen ' + ago(A.state.now, r.lastSeen)}>{r.name}</Title>
+      <Title right={<Status testid="device-status" word={presence(r, A.state.now).word} tone={presence(r, A.state.now).tone} />} sub={presence(r, A.state.now).seen}>{r.name}</Title>
       <Line>{r.line}</Line>
       {r.caveats.length > 0 && <div style={{ fontSize: 13.5, color: T.sub }}>{r.caveats.join(' ')}</div>}
       <Ladder A={A} name={r.name} />

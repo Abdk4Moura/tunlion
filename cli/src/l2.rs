@@ -542,7 +542,57 @@ pub(crate) async fn bring_up_to_known(
     LinkGuard,
     crate::diag::Attempt,
 )> {
-    bring_up_to_known_in_span(server, peer_name, relay, role, crate::diag::correlation_id()).await
+    let up = bring_up_to_known_in_span(server, peer_name, relay, role, crate::diag::correlation_id()).await?;
+    note_presence(peer_name, &up.0);
+    Ok(up)
+}
+
+/// How often a command process stamps the device it holds a link to.
+const PRESENCE_STAMP: Duration = Duration::from_secs(10);
+
+/// While this process holds a link to `peer_name` and the peer is present on
+/// it, stamp the device's `lastSeen` every [`PRESENCE_STAMP`].
+///
+/// Only the daemon stamped it, and only for links the daemon holds. A
+/// `tunlion shell dovm` on a Mac whose daemon had no link to dovm left dovm
+/// "seen 43m ago" in the Mac's tray while the owner was typing into it.
+/// `devices` counts a fresh stamp as online (device_view::presence), so every
+/// surface on this device now sees what this process sees. Holds the
+/// transport weakly: it never keeps a link open, and it stops when the link
+/// is dropped or its peer stops being present.
+fn note_presence(peer_name: &str, t: &Arc<dyn Transport>) {
+    let Some(name) = crate::devices_store::store()
+        .devices_records()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .find(|n| n.eq_ignore_ascii_case(peer_name))
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let weak = Arc::downgrade(t);
+    tokio::spawn(async move {
+        loop {
+            // Gone for good only when the link is: dropped, or severed. A
+            // quiet spell (a relay gap during a big upload) skips one stamp
+            // and the loop keeps going, so a long forward, mount or sync
+            // session does not drift back to offline.
+            let Some(t) = weak.upgrade() else { return };
+            if t.is_dead() {
+                return;
+            }
+            // `direct: true` leaves the verdict to the transport: a direct
+            // link's is_alive() is its own, and a relay link reports
+            // heard_ms, which peer_present prefers over the direct flag.
+            let present = filament_peerloop::link_manager::peer_present(t.is_alive(), true, t.heard_ms(), t.idle_ms());
+            drop(t);
+            if present {
+                let n = name.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::device_view::devices_touch(&n, None, None)).await;
+            }
+            tokio::time::sleep(PRESENCE_STAMP).await;
+        }
+    });
 }
 
 /// [`bring_up_to_known`] recording its connect span under `span_id`, so a

@@ -13,6 +13,17 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- The device list tells the truth about who is reachable. A device with a
+  live link from any process on this one (for example a `tunlion shell`
+  you are typing into) is online, and its last-seen time keeps up with it;
+  before, it read "idle, last seen just now" here and "seen 43m ago" on the
+  other end. A device that is not reachable now is called "offline" with
+  when it was last seen, never "idle" (`devices`, `devices --json` status,
+  the dashboard, the promote/demote picker). Online devices sort first in
+  each group, a capability held twice is named once, and temporary boxes
+  (CI leases) get their own group. The dashboard Overview and the tray count
+  "N of M" of your own devices, with temporary boxes counted apart.
+
 - Asking for shell access is a choice now, and approving it takes one
   command. A refused `exec` or `shell` no longer files a request on the other
   device by itself. On a terminal it offers to ask (1 hour, no end, or a
