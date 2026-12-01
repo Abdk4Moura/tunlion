@@ -178,6 +178,45 @@ def count_dashboards(cli):
     return n
 
 
+def ui_log_lines(state):
+    lp = os.path.join(state, "ui.log")
+    try:
+        return open(lp, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return []
+
+
+def close_probe(bins, env, extra_env):
+    """Open the popover, hand the window to it through a second launch
+    (the single-instance path), then send the tray's close request. Returns
+    how long the window process took to exit, whether it needed the 5 s
+    fallback, and the ui.log lines it wrote (#866)."""
+    state = env["TUNLION_DESKTOP_STATE"]
+    e = dict(env, **extra_env)
+    before = len(ui_log_lines(state))
+    subprocess.Popen([bins["tunlion-desktop"], "--view", "tray"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    settle(8)
+    subprocess.Popen([bins["tunlion-desktop"], "--view", "window"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    settle(8)
+    opened = bool(find_uis())
+    t0 = time.time()
+    open(os.path.join(state, "ui-close.request"), "w").close()
+    while time.time() - t0 < 15 and find_uis():
+        time.sleep(0.1)
+    took = round(time.time() - t0, 1)
+    left = bool(find_uis())
+    for ui in find_uis():
+        for c in tree(ui):
+            try:
+                c.kill()
+            except psutil.NoSuchProcess:
+                pass
+    settle(2)
+    lines = ui_log_lines(state)[before:]
+    return {"opened": opened, "seconds_to_exit": took, "still_running": left,
+            "fallback": any("leaving directly" in l for l in lines), "log": lines}
+
+
 def find_ui():
     u = find_uis()
     return u[0] if u else None
@@ -321,6 +360,14 @@ def main():
     app, _ = split_daemon(tp)
     res["closed"] = weigh(app)
     res["closed"]["ui_running"] = find_ui() is not None
+    res["closed_fallback"] = any("leaving directly" in l for l in ui_log_lines(env["TUNLION_DESKTOP_STATE"]))
+
+    # #866: how the window process leaves on a close request, the default
+    # way and the old inline single-instance way, side by side.
+    res["close_probe"] = close_probe(bins, env, {})
+    res["close_probe_inline"] = close_probe(bins, env, {"TUNLION_DESKTOP_SI_INLINE": "1"})
+    for k in ("close_probe", "close_probe_inline"):
+        print(f"weight: {k}: exit in {res[k]['seconds_to_exit']} s, fallback {res[k]['fallback']}, log {res[k]['log']}")
 
     # Browser mode: the tray starts a dashboard child and hands its link to
     # the OS opener (skipped here). No webview, no window process. What the
@@ -411,6 +458,12 @@ def main():
                 fails.append(f"{v}: the window did not run (ui_running={res[v]['ui_running']}, webview={res[v]['webview_seen']})")
         if res["dashboards_left_after_close"]:
             fails.append(f"{res['dashboards_left_after_close']} dashboard child(ren) outlived the window")
+        # The close request must work by itself; the 5 s fallback is a
+        # safety net only (#866).
+        if res["closed_fallback"] or res["close_probe"]["fallback"]:
+            fails.append("the window process needed the 5 s fallback to leave on a close request")
+        if not res["close_probe"]["opened"] or res["close_probe"]["still_running"]:
+            fails.append("close probe: the window did not open, or did not leave")
         if res["closed"]["ui_running"]:
             fails.append("the window process outlived its window")
         if not res["quit_ok"] or res["daemon_left_running"]:

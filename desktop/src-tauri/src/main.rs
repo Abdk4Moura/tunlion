@@ -227,11 +227,34 @@ fn show_as(app: &AppHandle, v: View, webview: bool) {
         }
     }
     *st.dash.lock().unwrap() = None;
-    let r = build(app, &v);
-    *st.switching.lock().unwrap() = false;
-    if let Err(e) = r {
+    common::log_to("ui.log", &format!("show: building {v:?}"));
+    // On Windows, building a WebView2 window from inside an event-loop
+    // callback (a single-instance handover, or anything posted with
+    // run_on_main_thread) never returns. The window appears, but the call
+    // blocks the event loop for good, so a later close request is never
+    // handled (#866; CI ui.log showed "show: building Window" with no
+    // "show: built" after it). Tauri's documented rule: create windows off
+    // the event loop thread and let it dispatch. So on Windows the build
+    // runs on its own thread.
+    let finish = |app: &AppHandle, r: Result<(), String>| {
+        common::log_to("ui.log", &format!("show: built ({})", if r.is_ok() { "ok" } else { "error" }));
+        *app.state::<St>().switching.lock().unwrap() = false;
+        if let Err(e) = r {
+            let a = app.clone();
+            app.dialog().message(e).title("tunlion").kind(MessageDialogKind::Error).show(move |_| a.exit(1));
+        }
+    };
+    if cfg!(windows) {
         let a = app.clone();
-        app.dialog().message(e).title("tunlion").kind(MessageDialogKind::Error).show(move |_| a.exit(1));
+        std::thread::spawn(move || {
+            let r = build(&a, &v);
+            finish(&a, r);
+        });
+    } else {
+        // Elsewhere the build stays on this thread: on Linux the dashboard
+        // child's death signal follows the thread that spawned it.
+        let r = build(app, &v);
+        finish(app, r);
     }
 }
 
@@ -541,17 +564,47 @@ fn no_tray_now() -> bool {
 
 /// Close when the tray asks (UI_CLOSE_REQUEST): a normal exit, so the
 /// dashboard child ends through Drop and a pending code is cancelled.
+/// When the event loop last ran a closure posted to it (ms since the epoch).
+/// A heartbeat posts one every second; on a close request the log says how
+/// long ago the loop last answered, which tells a busy or stuck loop from a
+/// close path that does not work (#866).
+static LOOP_LAST_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn watch_close(app: AppHandle) {
     let req = common::state_file(common::UI_CLOSE_REQUEST);
     let _ = std::fs::remove_file(&req);
+    let hb = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = hb.run_on_main_thread(|| LOOP_LAST_ANSWER.store(now_ms(), std::sync::atomic::Ordering::Relaxed));
+    });
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if req.exists() {
+            let last = LOOP_LAST_ANSWER.load(std::sync::atomic::Ordering::Relaxed);
+            common::log_to("ui.log", &format!(
+                "event loop last answered {} ms before the close request",
+                if last == 0 { -1 } else { now_ms().saturating_sub(last) as i64 }
+            ));
             let _ = std::fs::remove_file(&req);
             common::log_to("ui.log", "close requested");
-            // Exit from the event loop's own thread.
+            // On the event loop's own thread: destroy the windows first (the
+            // same path as a person closing the last window), then exit.
             let a = app.clone();
-            let _ = app.run_on_main_thread(move || a.exit(0));
+            let _ = app.run_on_main_thread(move || {
+                common::log_to("ui.log", "close: on the event loop");
+                let mut n = 0;
+                for (_, w) in a.webview_windows() {
+                    let _ = w.destroy();
+                    n += 1;
+                }
+                common::log_to("ui.log", &format!("close: destroyed {n} window(s)"));
+                a.exit(0);
+            });
             // If the loop does not get there (seen on the first Windows CI
             // runs), end the dashboard child here and leave anyway.
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -628,7 +681,19 @@ fn main() {
             // A second launch hands its view to this process.
             let v = parse_view(&argv.iter().skip(1).cloned().collect::<Vec<_>>()).unwrap_or(View::Window(String::new()));
             let webview = argv.iter().any(|a| a == "--webview");
-            show_as(app, v, webview);
+            // The callback runs inside the single-instance plugin's own
+            // message handling. Building a WebView2 window right there
+            // nests a window and its webview inside that handler. So the
+            // view is posted to the event loop and built from there.
+            // TUNLION_DESKTOP_SI_INLINE keeps the old inline call: the
+            // weight harness uses it to show the difference (#866).
+            if std::env::var_os("TUNLION_DESKTOP_SI_INLINE").is_some() {
+                common::log_to("ui.log", "single-instance: showing inline");
+                show_as(app, v, webview);
+            } else {
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || show_as(&a, v, webview));
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -661,8 +726,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("tauri");
     app.run(move |app, e| match e {
-        RunEvent::ExitRequested { code: None, api, .. } => {
-            if *app.state::<St>().switching.lock().unwrap() {
+        RunEvent::ExitRequested { code, api, .. } => {
+            let switching = *app.state::<St>().switching.lock().unwrap();
+            common::log_to("ui.log", &format!("exit requested (code {code:?}, switching {switching})"));
+            if code.is_none() && switching {
                 api.prevent_exit();
             }
         }
