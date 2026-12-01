@@ -30,6 +30,9 @@ on:
       - "cli/src/api_types.rs"
   workflow_dispatch:
 
+env:
+  TAURI_CLI_VERSION: "2.13.0"
+
 permissions:
   contents: read
 
@@ -98,10 +101,21 @@ jobs:
         run: |
           ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
           bash desktop/scripts/stage.sh "target/${{ matrix.triple }}/release/tunlion$ext" ${{ matrix.triple }}
+      - name: Tauri tools cache (pinned by the CLI version and build-tools.sha256)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/tauri
+            ~/AppData/Local/tauri
+          key: tauri-tools-${{ runner.os }}-${{ env.TAURI_CLI_VERSION }}-${{ hashFiles('desktop/scripts/build-tools.sha256') }}
+      - name: Pinned Linux build tools (sha256 verified; the bundler then downloads nothing)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash desktop/scripts/build-tools.sh
       - name: Build the app
         shell: bash
         working-directory: desktop/src-tauri
-        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci
+        run: npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci
       - name: Lay out the installed app
         id: lay
         shell: bash
@@ -220,22 +234,27 @@ jobs:
       - name: Stage
         shell: bash
         run: bash desktop/scripts/stage.sh target/x86_64-pc-windows-msvc/release/tunlion.exe x86_64-pc-windows-msvc
+      - name: Tauri tools cache (pinned by the CLI version)
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-tools-Windows-${{ env.TAURI_CLI_VERSION }}
       - name: Build with a throwaway updater key and a local endpoint (test only)
         shell: bash
         working-directory: desktop/src-tauri
         run: |
           set -euo pipefail
-          npx --yes @tauri-apps/cli@2 signer generate --ci -p test -w "$RUNNER_TEMP/test.key" -f
+          npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} signer generate --ci -p test -w "$RUNNER_TEMP/test.key" -f
           export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/test.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test
           conf=$(PUB="$(cat "$RUNNER_TEMP/test.key.pub")" python -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUB"],"endpoints":["http://127.0.0.1:8123/latest.json"],"dangerousInsecureTransportProtocol":True,"windows":{"installMode":"quiet"}}}}))')
-          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf"
+          npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf"
           # The installed version, kept aside before the update build.
           mkdir -p "$RUNNER_TEMP/v1"
           cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/v1/"
           # The update: the same code built as 9.9.9. The updater refuses an
           # installer signed for a version other than the one announced.
           conf2=$(CONF="$conf" python -c 'import json,os; c=json.loads(os.environ["CONF"]); c["version"]="9.9.9"; print(json.dumps(c))')
-          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf2"
+          npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf2"
           mkdir -p "$RUNNER_TEMP/v2"
           cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe.sig "$RUNNER_TEMP/v2/"
           ls -la "$RUNNER_TEMP/v1" "$RUNNER_TEMP/v2"

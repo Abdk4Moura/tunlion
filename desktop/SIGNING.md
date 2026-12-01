@@ -131,7 +131,40 @@ separate key from any OS code-signing certificate.
 - **If the private key is lost,** installed apps cannot verify any further
   update. Keep an offline backup of the key and its password.
 
-## Plan
+## Build provenance: no unpinned downloads
+
+A release is only as trustworthy as the tools that built it. The Tauri
+bundler downloads helper binaries at build time:
+- **Linux:** the AppImage runtime (AppRun), linuxdeploy, the linuxdeploy
+  AppImage plugin, and a GStreamer "asset" plugin. The bundler puts the
+  GStreamer plugin into the .deb and .rpm as well, whether or not the app
+  plays media. `bundleMediaFramework` is false here, which keeps it out of
+  the AppImage only.
+- **Windows:** the NSIS toolchain.
+
+How each is pinned:
+- **The Tauri CLI is pinned to one exact version** (`TAURI_CLI_VERSION` in
+  desktop-weight.yml and desktop-release.yml). The bundler inside it fixes
+  the tools' URLs and checks some of their hashes, so a floating CLI would
+  float them all.
+- **Linux tools are pinned by sha256** in `scripts/build-tools.sha256`.
+  `scripts/build-tools.sh` places verified copies in the bundler's tools
+  cache before the build, so the bundler finds them and downloads nothing.
+  A file that does not match its pin fails the build. The one tool that
+  upstream ships only as a moving "continuous" release, the linuxdeploy
+  AppImage plugin, is taken from a tagged release instead.
+- **The tools cache** (`~/.cache/tauri`, and `%LOCALAPPDATA%\tauri` on
+  Windows) is kept with actions/cache. The key is the CLI version plus the
+  pins file's hash, so a changed pin never reuses an old cache.
+- **Why:** a desktop-weight run (#862, run 46556614336) once failed with
+  "failed to download libgsttauriasset-x86_64.so: hash mismatch". The same
+  file, downloaded again, matches the bundler's pin
+  (7e94585b...cdb0d2f8), so it was a bad download. With the pinned cache
+  the build no longer depends on that download working.
+- **Bumping the Tauri CLI:** check the paths and hashes in
+  `build-tools.sha256` against the new bundler's
+  `linux/appimage/linuxdeploy.rs` and `linux/gst_plugin.rs` first.
+
 
 1. Ship the first `desktop-v*` release unsigned on Windows, and document the
    SmartScreen "More info > Run anyway" step. Ship macOS ad-hoc signed.

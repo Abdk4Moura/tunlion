@@ -219,7 +219,8 @@ Heavy builds never run on the production VPS. Use a lease or CI.
 cargo build --release --locked -p tunlion                     # repo root: the bundled CLI
 (cd frontend && npm ci && npx vite build -c vite.tray.config.js)
 bash desktop/scripts/stage.sh target/release/tunlion          # pages + sidecars
-(cd desktop/src-tauri && npx @tauri-apps/cli@2 build)
+bash desktop/scripts/build-tools.sh                           # Linux: pinned AppImage tools, sha256 checked
+(cd desktop/src-tauri && npx @tauri-apps/cli@2.13.0 build)
 python3 desktop/scripts/check-deps.py
 ```
 

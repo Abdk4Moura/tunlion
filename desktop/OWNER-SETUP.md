@@ -74,6 +74,15 @@ empty pubkey.
 
 ## B. First desktop release
 
+Build provenance (nothing to set up, just to know):
+- The release builds use one pinned Tauri CLI version.
+- The Linux AppImage tools are sha256-pinned and cached (SIGNING.md, "Build
+  provenance"). A release never fetches an unpinned binary.
+- If a desktop build fails with "does not match its pinned sha256", an
+  upstream file changed. Check it before updating a pin; never update a pin
+  without checking.
+
+
 ```sh
 # desktop/Cargo.toml [workspace.package] version = "0.1.0"
 git tag desktop-v0.1.0 && git push origin desktop-v0.1.0
