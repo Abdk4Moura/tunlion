@@ -568,7 +568,8 @@ pub(crate) enum Cmd {
     /// when it answers but this device has no identity yet. `--json` exits
     /// with the same code, `ok` true exactly when it is 0.
     Status {
-        /// Machine-readable JSON (for scripts): {running, pid, devices, exposed, recent}.
+        /// Machine-readable JSON (for scripts), one line on stdout:
+        /// {running, pid, devices, exposed, recent, ...}.
         #[arg(long)]
         json: bool,
     },
