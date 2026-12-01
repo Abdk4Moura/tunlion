@@ -116,6 +116,22 @@ jobs:
         shell: bash
         working-directory: desktop/src-tauri
         run: npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci
+      # The built bundles, for installing on a real machine (kept 7 days).
+      # On macOS take the .dmg: an artifact zip drops the executable bits
+      # inside a bare .app.
+      - name: Keep the built bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-desktop-${{ runner.os }}-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            desktop/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg
+            desktop/target/${{ matrix.triple }}/release/bundle/macos/*.app
+            desktop/target/${{ matrix.triple }}/release/bundle/appimage/*.AppImage
+            desktop/target/${{ matrix.triple }}/release/bundle/deb/*.deb
+            desktop/target/${{ matrix.triple }}/release/bundle/rpm/*.rpm
+            desktop/target/${{ matrix.triple }}/release/bundle/nsis/*-setup.exe
       - name: Lay out the installed app
         id: lay
         shell: bash
