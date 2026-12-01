@@ -4,7 +4,9 @@
 # bundled tunlion from this same commit, release profile) and measures:
 # - installer size;
 # - installed size;
-# - RSS, idle and with a window open.
+# - RSS, idle and with a window open;
+# - the Slint popover open (open_popover), with the shared popover harness
+#   (desktop/scripts/popover_bench.py), beside an idle tray.
 # It fails when a number goes over desktop/weight-budget.json. It also records
 # an Electron hello-world on the same runner, for comparison. The numbers are
 # uploaded as an artifact and shown in the job summary.
@@ -46,11 +48,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: No path dependency leaves desktop/, one shared file, serde only
+      # The popover's text stack (Slint through fontique) links fontconfig.
+      - name: fontconfig headers
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      - name: No path dependency leaves desktop/, one shared file, serde only, Slint only in the popover
         run: python3 desktop/scripts/check-deps.py
-      - name: Unit tests (common, tray model and icon)
+      - name: Unit tests (common, tray model and icon, popover rules and placement)
         working-directory: desktop
-        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray
+        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray -p tunlion-popover
+      # Headless renders of the popover (no display), light and dark, from a
+      # fixture: checked here, uploaded for review.
+      - name: Popover renders, light and dark
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          mkdir -p ../popover-renders
+          bin=target/debug/tunlion-popover
+          cargo build --locked -p tunlion-popover
+          $bin --png ../popover-renders/light.png --theme light
+          $bin --png ../popover-renders/dark.png --theme dark
+          $bin --png ../popover-renders/applied-dark.png --theme dark --status ok
+          $bin --png ../popover-renders/gone-light.png --theme light --status gone --focus 6
+          python3 scripts/check-renders.py ../popover-renders
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: popover-renders
+          path: popover-renders/*.png
 
   weight:
     needs: boundary
@@ -83,7 +107,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf rpm xvfb dbus-x11 xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm xvfb dbus-x11 xdotool
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -96,8 +120,16 @@ jobs:
         shell: bash
         working-directory: frontend
         run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
-      - name: Stage pages and sidecars
+      # Every desktop crate, Slint included, comes from desktop/Cargo.lock;
+      # once fetched, the tray and the popover build with no network.
+      - name: Fetch the pinned desktop crates
         shell: bash
+        working-directory: desktop
+        run: cargo fetch --locked
+      - name: Stage pages and sidecars (offline)
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: |
           ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
           bash desktop/scripts/stage.sh "target/${{ matrix.triple }}/release/tunlion$ext" ${{ matrix.triple }}
@@ -154,19 +186,34 @@ jobs:
               [ "$(dpkg-deb -f "$deb" Package)" = tunlion-desktop ] || { echo "::error::deb package is not tunlion-desktop"; exit 1; }
               [ "$(rpm -qp --qf '%{NAME}' "$rpmf")" = tunlion-desktop ] || { echo "::error::rpm package is not tunlion-desktop"; exit 1; }
               dpkg-deb -x "$deb" "$inst"
+              # The popover ships beside the tray in every package.
+              rpm -qlp "$rpmf" | grep -x /usr/bin/tunlion-popover
+              ai=$(ls $b/appimage/*.AppImage | head -1)
+              (cd "$RUNNER_TEMP" && rm -rf squashfs-root && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$ai" --appimage-extract >/dev/null && ls -la squashfs-root/usr/bin/tunlion-popover && rm -rf squashfs-root)
               echo "bin=$inst/usr/bin" >> "$GITHUB_OUTPUT"
+              echo "popover=$inst/usr/bin/tunlion-popover" >> "$GITHUB_OUTPUT"
+              echo "tray=$inst/usr/bin/tunlion-tray" >> "$GITHUB_OUTPUT"
               echo "installers=$(ls $b/deb/*.deb $b/rpm/*.rpm $b/appimage/*.AppImage | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
             macOS)
               cp -R $b/macos/*.app "$inst/"
               app=$(ls -d "$inst"/*.app | head -1)
+              helper="$app/Contents/Helpers/tunlion-tray.app"
+              ls -la "$helper/Contents/MacOS"
+              codesign --verify --strict --verbose=2 "$helper/Contents/MacOS/tunlion-popover"
+              codesign --verify --strict --verbose=2 "$helper"
               echo "bin=$app/Contents/MacOS" >> "$GITHUB_OUTPUT"
+              echo "popover=$helper/Contents/MacOS/tunlion-popover" >> "$GITHUB_OUTPUT"
+              echo "tray=$helper/Contents/MacOS/tunlion-tray" >> "$GITHUB_OUTPUT"
               echo "installers=$(ls $b/dmg/*.dmg | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
             Windows)
               setup=$(ls $b/nsis/*-setup.exe | head -1)
               "$setup" //S //D="$(cygpath -w "$inst")" || true
               # A per-user NSIS install may ignore /D; fall back to its default.
               if [ ! -f "$inst/tunlion-desktop.exe" ]; then inst="$LOCALAPPDATA/tunlion"; fi
+              ls -la "$inst/tunlion-popover.exe"
               echo "bin=$inst" >> "$GITHUB_OUTPUT"
+              echo "popover=$inst/tunlion-popover.exe" >> "$GITHUB_OUTPUT"
+              echo "tray=$inst/tunlion-tray.exe" >> "$GITHUB_OUTPUT"
               echo "installers=$setup" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "dir=$inst" >> "$GITHUB_OUTPUT"
@@ -183,6 +230,65 @@ jobs:
           else
             $run
           fi
+      # The Slint popover: its own process, opened 20 times beside an idle
+      # tray, fed fixture asks by a fake `tunlion`. Fails over
+      # open_popover_private_mb, or when the idle tray goes over the
+      # default-state gate or grows across the opens.
+      - name: Popover open (open_popover gate)
+        shell: bash
+        run: |
+          run="python3 desktop/scripts/popover_bench.py --direct ${{ steps.lay.outputs.popover }} --idle-tray ${{ steps.lay.outputs.tray }} --label slint-${{ runner.os }} --cycles 20 --budget desktop/weight-budget.json --out popover-${{ runner.os }}.json"
+          if [ "${{ runner.os }}" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1920x1080x24" dbus-run-session -- $run
+          else
+            $run
+          fi
+      # The installed popover, driven with the mouse and keys on Xvfb:
+      # Accept and Decline run the CLI's commands after a fresh read, a
+      # picked length is granted, a gone ask is not acted on, Details asks
+      # the tray for the dashboard, Escape and focus loss close it.
+      - name: Popover end to end (Linux, xdotool)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" bash desktop/scripts/popover-e2e.sh ${{ steps.lay.outputs.popover }}
+      # What a screen reader gets (UI Automation, read by NVDA and
+      # Narrator): the asks as list items, the length as a combobox with its
+      # value, and buttons that say whose ask they answer.
+      - name: Popover screen-reader tree (Windows UI Automation)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = Join-Path $env:RUNNER_TEMP "uia"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          $cli = (python desktop/scripts/popover_bench.py --write-fake-cli $work).Trim()
+          $env:TUNLION_DESKTOP_CLI = $cli
+          $env:TUNLION_DESKTOP_STATE = Join-Path $work "state"
+          $env:TUNLION_DESKTOP_POPOVER_STAYS = "1"
+          $p = Start-Process "${{ steps.lay.outputs.popover }}" -ArgumentList "--ask","3","--at","1200,1040","--me","bench" -PassThru
+          Start-Sleep 6
+          $tree = pwsh desktop/scripts/uia-dump.ps1 -Title tunlion
+          Stop-Process $p -ErrorAction SilentlyContinue
+          $tree | Set-Content uia-popover.txt
+          $tree
+          $want = @(
+            "ListItem 'jane asks for shell on bench, asked 1m ago, from the notification'",
+            "ComboBox 'How long jane gets shell' value=1 hour",
+            "Button 'Decline jane's ask for shell'",
+            "Button 'Accept jane for 1 hour'",
+            "ComboBox 'How long phone gets files' value=3 days",
+            "Button 'Details, in the dashboard'"
+          )
+          $missing = $want | Where-Object { -not ($tree | Select-String -SimpleMatch $_) }
+          if ($missing) { throw "missing from the UIA tree: $($missing -join '; ')" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: popover-${{ runner.os }}
+          path: |
+            popover-${{ runner.os }}.json
+            uia-popover.txt
+          if-no-files-found: ignore
       # macOS: the tray's menu-bar item is created exactly once and the menu
       # bar accepts it (no status-item scene errors in the unified log), when
       # started the way people and the login item start it.
@@ -222,6 +328,14 @@ jobs:
               if v:
                   print(f"\nWindow open {v['app']} MB vs Electron on the same page {v['electron']} MB ({v['metric']}).")
               print(f"\nInstalled: {r.get('installed_mb')} MB. Installers: {r['installers']}. Binaries: {r['binaries_mb']}")
+          for f in glob.glob("popover-*.json"):
+              r = json.load(open(f))
+              ff = r.get("first_frame_ms", {})
+              print(f"\n### Slint popover, {r['os']} ({r['metric']}, MB)")
+              print("| open, cycles 1 / 2 / 20 | budget | idle tray before / after 1 / after 20 | first frame cold / warm median (ms) |\n|---|---|---|---|")
+              opens = " / ".join(str(o["popover_mb"]) for o in r.get("open", []))
+              ia = r.get("idle_after_mb", {})
+              print(f"| {opens} | {r.get('budget_mb')} | {r.get('idle_before_mb')} / {ia.get('1')} / {ia.get('20')} | {ff.get('cold')} / {ff.get('warm_median')} |")
           EOF
       - uses: actions/upload-artifact@v4
         if: always()

@@ -41,10 +41,12 @@
     ],
     "externalBin": [
       "binaries/tunlion",
-      "binaries/tunlion-tray"
+      "binaries/tunlion-tray",
+      "binaries/tunlion-popover"
     ],
     "resources": {
-      "../packaging/install.json": "install.json"
+      "../packaging/install.json": "install.json",
+      "../THIRD_PARTY.md": "THIRD_PARTY.md"
     },
     "createUpdaterArtifacts": false,
     "linux": {
