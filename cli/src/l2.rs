@@ -547,6 +547,21 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
+/// The ICE route of the last WebRTC link this process brought up, per peer
+/// name ("relay", "direct over eth0", ...). Read once by the caller.
+static LAST_ROUTE: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+fn note_route(peer: &str, route: &str) {
+    if let Ok(mut m) = LAST_ROUTE.lock() {
+        m.get_or_insert_with(HashMap::new).insert(peer.to_ascii_lowercase(), route.to_string());
+    }
+}
+
+/// The route `note_route` recorded for `peer`'s latest WebRTC link, taken.
+pub(crate) fn take_route(peer: &str) -> Option<String> {
+    LAST_ROUTE.lock().ok()?.as_mut()?.remove(&peer.to_ascii_lowercase())
+}
+
 /// How often a command process stamps the device it holds a link to.
 const PRESENCE_STAMP: Duration = Duration::from_secs(10);
 
@@ -808,7 +823,9 @@ async fn bring_up_to_known_in_span(
     let wait_timer =
         tokio::time::sleep_until(tokio::time::Instant::now() + crate::ui::WAIT_STATUS_DELAY);
     tokio::pin!(wait_timer);
-    if !silent && role != "exec" {
+    // `forward` reports its link in its own view, so it skips the opening
+    // line; it keeps the heartbeat and the offline hint below.
+    if !silent && role != "exec" && role != "forward" {
         crate::ui::say(&match role {
             "bootstrap" => format!("tunlion: authenticating with '{peer_name}'..."),
             _ => format!("\rtunlion: waiting for known device '{peer_name}'..."),
@@ -1389,6 +1406,13 @@ async fn bring_up_to_known_in_span(
                         );
                         t.send_control(&json!({ "type": "pair-proof", "mac": mac }))
                             .await?;
+                    }
+                }
+                // Remember which path ICE picked, so a caller that only holds the
+                // transport (forward's status view) can say "relay".
+                if let Some(p) = &peer {
+                    if let Some(r) = p.route().await {
+                        note_route(peer_name, &r);
                     }
                 }
                 // Hand sio + peer to the caller via a guard: a long-lived tunnel
@@ -2207,10 +2231,10 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<S> {
 struct ForwardActivity {
     view: crate::forward_view::ForwardView,
     /// A POLICY refusal (revoked, not granted, tunnels off) is final: every later
-    /// connection would be refused the same way. The connection task reports it
-    /// here and the accept loop ends the process with the denied exit code, so a
-    /// supervisor sees the forward stop instead of a listener that resets every
-    /// client forever while the reason goes only to the log.
+    /// connection would be refused the same way. Whoever learns it (a connection
+    /// on the warm or the cold path, or a probe) reports it here and the accept
+    /// loop ends the process with the denied exit code, so a supervisor sees the
+    /// forward stop instead of a listener that resets every client forever.
     denied: tokio::sync::mpsc::UnboundedSender<String>,
     /// The peer could not be reached within `cold_link_bound` and no live link
     /// has appeared since: new connections are closed at once rather than held.
@@ -2247,27 +2271,11 @@ impl ForwardActivity {
         }
     }
 
-    /// #232/#268: the peer said no, and said why. Surface it.
-    ///
-    /// A POLICY refusal (revoked, tunnels off, no grant) cannot clear without
-    /// the owner, so its reason and remedy are always printed and the accept
-    /// loop is told to end the process (`FORWARD_DENIED_EXIT`).
-    ///
-    /// Anything else (nothing listening on the port, a transient failure)
-    /// keeps the forward up. Those used to print one identical line per
-    /// connection: a browser retrying a dead port scrolled twenty of them. The
-    /// view explains the FIRST refusal (what it means and what to do), then
-    /// only counts, with a periodic "still refused, N tries in S s" on a plain
-    /// stream and a red Status row with a Hint at a terminal.
-    fn refused_once(&self, reason: &str) {
-        let policy = classify_forward_refusal(reason) == ForwardRefusal::Policy;
-        if !policy {
-            self.view.refused(reason);
-            return;
-        }
-        // The process is about to end: take the panel down first, so the
-        // reason prints as plain lines that stay on screen.
-        self.view.finish();
+    /// A POLICY refusal, from any source: print the reason and its remedy and
+    /// tell the accept loop to end the process (`FORWARD_DENIED_EXIT`). The
+    /// warm path, the cold path and a probe all come through here, so the
+    /// forward stops the same way whichever learned it first.
+    fn denied_by_policy(&self, reason: &str) {
         crate::ui::critical(&format!(
             "tunlion: {}:{} refused the connection: {reason}",
             self.peer, self.rport
@@ -2282,6 +2290,40 @@ impl ForwardActivity {
             crate::ui::critical(&format!("  {note}"));
         }
         let _ = self.denied.send(reason.trim().to_string());
+    }
+
+    /// #232/#268: the peer refused a CONNECTION, and said why. Surface it.
+    ///
+    /// Anything but policy (nothing listening on the port, a transient failure)
+    /// keeps the forward up. Those used to print one identical line per
+    /// connection: a browser retrying a dead port scrolled twenty of them. The
+    /// view explains the FIRST refusal (and again when the reason changes),
+    /// then only counts, with a periodic "still refused" on a plain stream, a
+    /// red Status row with a Hint at a terminal, and the count at exit.
+    fn refused_once(&self, reason: &str) {
+        if classify_forward_refusal(reason) == ForwardRefusal::Policy {
+            // The process is about to end: the panel goes first, so the reason
+            // prints as plain lines that stay on screen.
+            panel_teardown(&self.view);
+            self.denied_by_policy(reason);
+            return;
+        }
+        self.view.refused(reason);
+    }
+
+    /// What one probe of the far port learned, from any path. Policy ends the
+    /// forward like a refused connection does; anything else only updates the
+    /// view (a probe is never counted as a connection).
+    fn probe_verdict(&self, probe: ForwardProbe) {
+        match probe {
+            ForwardProbe::Accepted => self.view.answered(true),
+            ForwardProbe::Refused(r) if classify_forward_refusal(&r) == ForwardRefusal::Policy => {
+                panel_teardown(&self.view);
+                self.denied_by_policy(&r);
+            }
+            ForwardProbe::Refused(r) => self.view.probe_refused(&r),
+            ForwardProbe::Silent => {}
+        }
     }
 
     /// A connection waited `cold_link_bound` for the peer and was closed. Said
@@ -2301,13 +2343,7 @@ impl ForwardActivity {
     fn reachable(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.unreachable.swap(false, Relaxed) {
-            self.view.note(&format!("{} reachable again", self.peer));
-            if self.view.mode == crate::forward_view::Mode::Lines {
-                crate::ui::critical(&format!(
-                    "tunlion: {} is reachable again; forwarding connections",
-                    self.peer
-                ));
-            }
+            self.view.reachable_again();
         }
     }
 
@@ -2420,16 +2456,25 @@ pub async fn forward_cmd(
     };
 
     // How this forward reports itself: a live panel at an interactive
-    // terminal, plain collapsed lines anywhere else (forward_view).
+    // terminal it owns the foreground of, plain collapsed lines anywhere else
+    // (forward_view). A `forward ... &` gets lines from the first byte.
     use std::io::IsTerminal;
     let mode = crate::forward_view::mode_from(
         crate::ui::caps().live,
         std::io::stdout().is_terminal(),
         crate::exit_codes::json_mode(),
         !crate::ui::enabled(crate::ui::Level::Info),
+        panel_term::foreground(2),
     );
     let view = ForwardView::new(lport, peer, rport, mode);
     let ready = crate::forward_view::ready_sentence(lport, peer, rport, crate::forward_view::this_machine());
+    // The panel's header line, printed once above it (and again after a resize
+    // clears the screen). It names the address only: the panel carries state.
+    let header = format!("tunlion: {ready}");
+    // The transport's own line for a dropped link repeats what the view
+    // already says; in this process it shows only with -v. The daemon and
+    // other commands keep printing it.
+    crate::ui::demote_to_debug("l2: link reader exited");
 
     // Ride a local `up` daemon's warm link when one exists (unix control socket):
     // connections are then instant and open NO new presence on the peer (the
@@ -2457,7 +2502,6 @@ pub async fn forward_cmd(
         let probe = crate::ctl::forward_probe(peer, rport).await;
         let target = match &probe {
             Some(Err(reason)) => {
-                let reason = reason.clone();
                 forward_probe_verdict_quiet(peer, rport, ForwardProbe::Refused(reason.clone()), &view)?
             }
             Some(Ok(())) => {
@@ -2477,37 +2521,33 @@ pub async fn forward_cmd(
                 None
             }
         };
-        if mode == Mode::Lines {
-            let line = match (&linked, target) {
-                (Some(route), t) => format!(
+        if view.lines() {
+            crate::ui::critical(&match &linked {
+                // Reached: the daemon holds a link, and the port was asked.
+                Some(route) => format!(
                     "tunlion: {}, over the daemon's {route} link. {ready}",
-                    forward_ready_word(rport, t)
+                    forward_ready_word(rport, target)
                 ),
-                (None, t) => format!(
-                    "tunlion: {}. {ready} No link to {peer} yet; the local daemon is bringing it up (`tunlion reach {peer}` checks it).",
-                    forward_ready_word(rport, t)
-                ),
-            };
-            crate::ui::critical(&line);
+                // NOT reached. Saying "ready" here was a claim nothing backed.
+                None => crate::forward_view::listening_no_link_line(lport, peer, rport),
+            });
         } else {
-            // The panel below carries the state; this line is only the address.
-            crate::ui::critical(&format!("tunlion: {ready}"));
+            crate::ui::critical(&header);
         }
-        // Watch the daemon's link for the life of the forward: the Status row
-        // follows it, and the far port is asked once as soon as a link exists
-        // (and again every few seconds while it refuses), so the answer does
-        // not wait for the first local client.
-        let (v, p, cold) = (view.clone(), peer.to_string(), cold_started.clone());
-        let probed = probe.is_some();
-        let denied = activity.denied.clone();
-        tokio::spawn(async move { watch_daemon_link(v, p, rport, probed, cold, denied).await });
+        // Follow the daemon's link for the life of the forward. The far port is
+        // asked again only when that link comes (back) up, never on a timer: a
+        // probe is a real connection, and a single-accept service (`nc -l`,
+        // debugpy waiting for a client) must not have it stolen.
+        let cold = cold_started.clone();
+        let act = activity.handle();
+        tokio::spawn(async move { watch_daemon_link(act, linked.is_some(), probe.is_some(), cold).await });
         None
     } else {
         crate::ui::status(&format!("tunlion: bringing up the link to {peer} ..."));
         let (tx, mut rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
         {
-            let (server, peer_s, v) = (server.to_string(), peer.to_string(), view.clone());
-            tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((v, rport))).await });
+            let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
+            tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((act, rport))).await });
         }
         // Wait for the first link so "ready" is honest, but BOUNDED: the
         // listener is already bound, so while this waited the kernel completed
@@ -2535,14 +2575,13 @@ pub async fn forward_cmd(
                     },
                     None => ForwardTarget::Open,
                 };
-                let word = forward_ready_word(rport, target);
-                if mode == Mode::Lines {
+                if view.lines() {
                     crate::ui::critical(&format!(
-                        "tunlion: {word}. {ready} Run `tunlion up` here to avoid a separate presence on {peer}."
+                        "tunlion: {}. {ready} Run `tunlion up` here to avoid a separate presence on {peer}.",
+                        forward_ready_word(rport, target)
                     ));
                 } else {
-                    // The panel below carries the state; this line is only the address.
-                    crate::ui::critical(&format!("tunlion: {ready}"));
+                    crate::ui::critical(&header);
                 }
             }
             Ok(false) => bail!(
@@ -2559,17 +2598,37 @@ pub async fn forward_cmd(
                     ),
                     &format!("no link within {secs}s"),
                 );
+                if !view.lines() {
+                    crate::ui::critical(&header);
+                }
+                // The first link, whenever it comes, gets the one probe the
+                // startup could not make.
+                let (act, mut rx2) = (activity.handle(), rx.clone());
+                tokio::spawn(async move {
+                    while rx2.borrow().is_none() {
+                        if rx2.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    let first = rx2.borrow().clone();
+                    if let Some(m) = first {
+                        act.probe_verdict(probe_forward(&m, rport).await);
+                    }
+                });
             }
         }
         cold_started.store(true, Ordering::Relaxed);
         Some(rx)
     };
 
-    // The panel: drawn below the ready line, redrawn twice a second, with
-    // `q` and `c` when stdin is a terminal too.
+    // Exits (Ctrl-C, SIGTERM) end with the final count in either mode; the
+    // panel, when on, is drawn below the header and kept in step with the
+    // terminal (foreground, suspend, resize).
+    let _term_guard = panel_term::Guard;
+    install_exit_handlers(&view);
     let mut keys_rx = None;
     if mode == Mode::Panel {
-        keys_rx = start_panel(&view, lport);
+        keys_rx = start_panel(&view, header.clone());
     }
 
     loop {
@@ -2577,10 +2636,10 @@ pub async fn forward_cmd(
         // tear down the listener; back off briefly and keep serving.
         let accepted = tokio::select! {
             r = listener.accept() => r,
-            // A connection task saw a POLICY refusal (revoked, not granted,
-            // tunnels off). The forward can never work again without the owner,
-            // so stop listening and exit with the denied code instead of
-            // resetting every later client. Transport errors never reach here.
+            // A POLICY refusal (revoked, not granted, tunnels off), from a
+            // connection on either path or from a probe. The forward can never
+            // work again without the owner, so stop listening and exit with the
+            // denied code instead of resetting every later client.
             Some(reason) = denied_rx.recv() => {
                 panel_teardown(&view);
                 crate::ui::critical(&forward_denied_line(peer, rport, &reason));
@@ -2597,16 +2656,12 @@ pub async fn forward_cmd(
                         panel_teardown(&view);
                         std::process::exit(0);
                     }
-                    PanelKey::Interrupt => {
-                        panel_teardown(&view);
-                        crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED);
-                    }
                     PanelKey::Copy => {
                         let addr = format!("localhost:{lport}");
-                        if crate::ui::clipboard(&addr) {
+                        if copy_text(&addr) {
                             view.note(&format!("copied {addr}"));
                         } else {
-                            view.note(&format!("copy {addr} by hand (no clipboard)"));
+                            view.note(&format!("copy {addr} by hand"));
                         }
                         view.draw();
                     }
@@ -2643,8 +2698,8 @@ pub async fn forward_cmd(
                     });
                     continue;
                 }
-                // The PEER said no: say so (collapsed), for this connection,
-                // and drop it. A cold retry would only be refused again.
+                // The PEER said no: report it (collapsed; policy ends the
+                // forward exactly as on the cold path) and drop this one.
                 Err(Some(reason)) if reason.starts_with("refused:") => {
                     activity.reachable();
                     activity.view.conn_tried();
@@ -2666,8 +2721,8 @@ pub async fn forward_cmd(
             ));
             cold_started.store(true, Ordering::Relaxed);
             let (tx, rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
-            let (server, peer_s, v) = (server.to_string(), peer.to_string(), view.clone());
-            tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((v, rport))).await });
+            let (server, peer_s, act) = (server.to_string(), peer.to_string(), activity.handle());
+            tokio::spawn(async move { manage_cold_link(server, peer_s, relay, tx, Some((act, rport))).await });
             cold_rx = Some(rx);
         }
         let rx = cold_rx.clone().unwrap();
@@ -2675,6 +2730,7 @@ pub async fn forward_cmd(
         // this connection now instead of making the client wait out the bound
         // again. The outage was announced once when it began.
         if activity.is_unreachable() && !cold_link_live(&rx) {
+            activity.view.conn_tried();
             view.note("closed a connection at once (unreachable)");
             drop(sock);
             continue;
@@ -2698,7 +2754,7 @@ pub async fn forward_cmd(
 
 /// [`forward_probe_verdict`], with a non-policy refusal reported through the
 /// view (explained once) instead of its own line. A policy refusal still ends
-/// the forward with its reason and remedy.
+/// the forward at startup with its reason and remedy, on either path.
 #[cfg(feature = "forward-server")]
 fn forward_probe_verdict_quiet(
     peer: &str,
@@ -2722,51 +2778,42 @@ fn forward_probe_verdict_quiet(
     forward_probe_verdict(peer, rport, probe)
 }
 
-/// Follow the daemon's link to `peer` for a warm forward: the view's Status
-/// row tracks it, and the far port is probed once a link exists (and again
-/// every few seconds while it refuses, so the row turns green when the
-/// service starts). A POLICY refusal found this way ends the forward the same
-/// way a refused connection does.
+/// Follow the daemon's link to the peer for a warm forward. One answered ping
+/// brings it up; only `PING_MISSES_DOWN` misses in a row take it down (a busy
+/// or relayed link misses a pong now and then). The far port is probed once
+/// each time the link comes (back) up, and never on a timer.
 #[cfg(feature = "forward-server")]
-async fn watch_daemon_link(
-    view: crate::forward_view::ForwardView,
-    peer: String,
-    rport: u16,
-    mut probed: bool,
-    cold: Arc<AtomicBool>,
-    denied: tokio::sync::mpsc::UnboundedSender<String>,
-) {
-    let mut last_probe = Instant::now();
+async fn watch_daemon_link(act: ForwardActivity, linked: bool, probed_at_start: bool, cold: Arc<AtomicBool>) {
+    use crate::forward_view::{PingMisses, PingTurn};
+    let mut ping = PingMisses::new(linked);
+    // A link that was up at start but whose port could not be asked (the
+    // daemon's open failed) is probed on the first good ping.
+    let mut owe_probe = linked && !probed_at_start;
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         // Once this process runs its own cold link, that manager reports.
         if cold.load(Ordering::Relaxed) {
             return;
         }
-        match crate::ctl::try_ping_verdict(&peer).await {
+        match crate::ctl::try_ping_verdict(&act.peer).await {
             Ok(facts) => {
-                view.link_up(Some(facts["route"].as_str().unwrap_or("link")));
-                let due = !probed || (view.is_refused() && last_probe.elapsed() >= Duration::from_secs(5));
-                if due {
-                    last_probe = Instant::now();
-                    match crate::ctl::forward_probe(&peer, rport).await {
-                        Some(Ok(())) => {
-                            probed = true;
-                            view.answered(true);
-                        }
-                        Some(Err(reason)) => {
-                            probed = true;
-                            if classify_forward_refusal(&reason) == ForwardRefusal::Policy {
-                                let _ = denied.send(reason.trim().to_string());
-                                return;
-                            }
-                            view.probe_refused(&reason);
-                        }
-                        None => {}
-                    }
+                let turn = ping.observe(true);
+                act.view.link_up(Some(facts["route"].as_str().unwrap_or("link")));
+                if turn == Some(PingTurn::Up) || owe_probe {
+                    owe_probe = false;
+                    let probe = match crate::ctl::forward_probe(&act.peer, act.rport).await {
+                        Some(Ok(())) => ForwardProbe::Accepted,
+                        Some(Err(r)) => ForwardProbe::Refused(r),
+                        None => ForwardProbe::Silent,
+                    };
+                    act.probe_verdict(probe);
                 }
             }
-            Err(_) => view.link_down(0, None),
+            Err(_) => {
+                if ping.observe(false) == Some(PingTurn::Down) {
+                    act.view.link_down(0, None);
+                }
+            }
         }
     }
 }
@@ -2775,32 +2822,45 @@ async fn watch_daemon_link(
 #[cfg(feature = "forward-server")]
 enum PanelKey {
     Quit,
-    Interrupt,
     Copy,
 }
 
-/// Raw mode is on for the panel's keys (so the teardown knows to undo it).
+/// Copy `text` to the system clipboard with the platform's own tool, so
+/// "copied" is said only when it is known to have worked (Terminal.app and
+/// others ignore the OSC 52 escape, and it gives no answer either way).
 #[cfg(feature = "forward-server")]
-static PANEL_RAW: AtomicBool = AtomicBool::new(false);
-
-/// Start the panel: a ticker that redraws it, and (when stdin is a terminal)
-/// a key reader for `q` and `c`. Ctrl-C and SIGTERM take the panel down
-/// before the process ends, so the terminal is never left raw or mid-panel.
-#[cfg(feature = "forward-server")]
-fn start_panel(
-    view: &crate::forward_view::ForwardView,
-    _lport: u16,
-) -> Option<tokio::sync::mpsc::UnboundedReceiver<PanelKey>> {
-    use std::io::IsTerminal;
-    {
-        let v = view.clone();
-        tokio::spawn(async move {
-            loop {
-                v.draw();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        });
+fn copy_text(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+    };
+    for (bin, args) in tools {
+        let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = child.stdin.take().map(|mut s| s.write_all(text.as_bytes()).is_ok()).unwrap_or(false);
+        if wrote && child.wait().map(|s| s.success()).unwrap_or(false) {
+            return true;
+        }
     }
+    false
+}
+
+/// Ctrl-C and SIGTERM end the forward with its final count in either mode,
+/// after taking the panel down (and restoring the terminal) when it is up.
+#[cfg(feature = "forward-server")]
+fn install_exit_handlers(view: &crate::forward_view::ForwardView) {
     {
         let v = view.clone();
         tokio::spawn(async move {
@@ -2810,7 +2870,6 @@ fn start_panel(
         });
     }
     {
-        // Ctrl-C while raw mode is off (no key reader) still arrives as SIGINT.
         let v = view.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
@@ -2818,55 +2877,299 @@ fn start_panel(
             crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED);
         });
     }
-    if !std::io::stdin().is_terminal() || crossterm::terminal::enable_raw_mode().is_err() {
-        view.draw();
-        return None;
-    }
-    PANEL_RAW.store(true, Ordering::SeqCst);
-    crate::ui::set_raw(true);
-    view.set_keys(true);
-    view.draw();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-        loop {
-            match event::poll(Duration::from_millis(200)) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if tx.is_closed() {
-                        return;
+}
+
+/// Start the panel: a ticker that redraws it and keeps it in step with the
+/// terminal, the key reader for `q` and `c` (stdin a terminal only), and the
+/// suspend handling. Returns the key channel when keys are live.
+///
+/// The terminal is never put in raw mode. Only ICANON and ECHO are turned off
+/// (keys arrive one at a time and are not echoed), and ISIG stays on, so
+/// Ctrl-C, Ctrl-Z and Ctrl-\ keep their usual signals and reach the whole
+/// process group. Nothing touches the terminal unless this process is in its
+/// foreground: a `bg`'d forward prints plain lines and leaves the prompt alone.
+#[cfg(feature = "forward-server")]
+fn start_panel(
+    view: &crate::forward_view::ForwardView,
+    header: String,
+) -> Option<tokio::sync::mpsc::UnboundedReceiver<PanelKey>> {
+    use std::io::IsTerminal;
+    panel_term::install_panic_hook();
+    let keys = std::io::stdin().is_terminal();
+    {
+        let v = view.clone();
+        tokio::spawn(async move {
+            use crate::forward_view::PANEL_MIN_WIDTH;
+            let mut width = crate::codeentry::term_width();
+            // The panel was taken off because the terminal got too narrow:
+            // what is on screen was rewrapped, so its return starts clean.
+            let mut narrowed = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let now_w = crate::codeentry::term_width();
+                let resized = now_w != width;
+                width = now_w;
+                let fg = panel_term::foreground(2);
+                if v.panel_is_on() && !fg {
+                    // Someone else owns the terminal now: stop drawing and do
+                    // not erase (that would hit their screen). Lines from here.
+                    panel_term::keys_off();
+                    v.panel_off(false);
+                    continue;
+                }
+                if v.panel_is_on() && now_w < PANEL_MIN_WIDTH {
+                    // Too narrow for the rows: a clean screen (the rows were
+                    // rewrapped, so they cannot be rewound), then plain lines.
+                    crate::ui::block_clear_screen();
+                    v.panel_off(false);
+                    crate::ui::critical(&header);
+                    narrowed = true;
+                    continue;
+                }
+                if !v.panel_is_on() {
+                    // Back in the foreground (fg), or wide enough again.
+                    if !panel_term::SUSPENDING.load(std::sync::atomic::Ordering::SeqCst)
+                        && fg
+                        && now_w >= PANEL_MIN_WIDTH
+                    {
+                        if narrowed {
+                            crate::ui::block_clear_screen();
+                            crate::ui::critical(&header);
+                            narrowed = false;
+                        }
+                        if keys {
+                            panel_term::keys_on();
+                        }
+                        v.panel_on();
                     }
                     continue;
                 }
-                Err(_) => return,
+                if resized {
+                    // A resize rewraps what is on screen, so the rows to
+                    // rewind are no longer known: start from a clean screen.
+                    crate::ui::block_clear_screen();
+                    crate::ui::critical(&header);
+                }
+                v.draw();
             }
-            let Ok(Event::Key(k)) = event::read() else { continue };
-            if k.kind == KeyEventKind::Release {
-                continue;
+        });
+    }
+    #[cfg(unix)]
+    {
+        // Ctrl-Z: take the panel off (this process still owns the terminal at
+        // this moment), give the terminal back, then stop for real. The
+        // ticker puts it back after `fg`; after `bg` it stays off.
+        let v = view.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut tstp) = signal(SignalKind::from_raw(libc::SIGTSTP)) else { return };
+            while tstp.recv().await.is_some() {
+                panel_term::SUSPENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+                v.panel_off(panel_term::foreground(2));
+                panel_term::keys_off();
+                // SAFETY: stopping this process; the shell resumes it with SIGCONT.
+                unsafe {
+                    libc::kill(libc::getpid(), libc::SIGSTOP);
+                }
+                // Resumed (fg or bg): the ticker decides whether to draw again.
+                panel_term::SUSPENDING.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            let key = match k.code {
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => PanelKey::Interrupt,
-                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => PanelKey::Quit,
-                KeyCode::Char('c') | KeyCode::Char('C') => PanelKey::Copy,
-                _ => continue,
-            };
-            if tx.send(key).is_err() {
-                return;
+        });
+        // Ctrl-\: restore the terminal, then the signal's own default action.
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut quit) = signal(SignalKind::quit()) else { return };
+            if quit.recv().await.is_some() {
+                panel_term::keys_off();
+                crate::ui::block_forget();
+                // SAFETY: restore the default disposition and re-raise.
+                unsafe {
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    libc::raise(libc::SIGQUIT);
+                }
             }
-        }
-    });
+        });
+    }
+    if !keys || !panel_term::keys_on() {
+        view.draw();
+        return None;
+    }
+    view.set_keys(true);
+    view.draw();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    panel_term::spawn_reader(tx);
     Some(rx)
 }
 
-/// Take the panel down: restore the terminal, and leave a one-line summary
-/// where the panel was. Safe to call more than once and in Lines mode.
+/// Take the panel down: restore the terminal, and leave the final count where
+/// the panel was (on a plain stream, after the last line). Safe more than once.
 #[cfg(feature = "forward-server")]
 fn panel_teardown(view: &crate::forward_view::ForwardView) {
-    if PANEL_RAW.swap(false, Ordering::SeqCst) {
-        let _ = crossterm::terminal::disable_raw_mode();
-        crate::ui::set_raw(false);
+    panel_term::keys_off();
+    view.finish(panel_term::foreground(2));
+}
+
+/// The few terminal calls the forward panel makes. Unix: termios and process
+/// groups through libc. Elsewhere: no keys, and the foreground is assumed.
+#[cfg(feature = "forward-server")]
+mod panel_term {
+    #[cfg(unix)]
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The terminal settings `keys_on` replaced, to put back.
+    #[cfg(unix)]
+    static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
+    /// Keys are being read.
+    pub(super) static KEYS: AtomicBool = AtomicBool::new(false);
+    /// Between Ctrl-Z and the stop: the ticker must not put the panel back.
+    pub(super) static SUSPENDING: AtomicBool = AtomicBool::new(false);
+
+    /// Undoes `keys_on` when the forward's scope ends.
+    pub(super) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            keys_off();
+        }
     }
-    view.finish();
+
+    /// This process is in the foreground process group of the terminal on `fd`.
+    #[cfg(unix)]
+    pub(super) fn foreground(fd: i32) -> bool {
+        // SAFETY: plain queries on a descriptor; a non-terminal answers -1.
+        unsafe {
+            let pg = libc::tcgetpgrp(fd);
+            pg > 0 && pg == libc::getpgrp()
+        }
+    }
+    #[cfg(not(unix))]
+    pub(super) fn foreground(_fd: i32) -> bool {
+        true
+    }
+
+    /// `f` with SIGTTOU ignored, so restoring the terminal from the background
+    /// does not stop the process.
+    #[cfg(unix)]
+    fn without_ttou<R>(f: impl FnOnce() -> R) -> R {
+        // SAFETY: swaps one signal disposition and restores it.
+        unsafe {
+            let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            let r = f();
+            libc::signal(libc::SIGTTOU, old);
+            r
+        }
+    }
+
+    /// Keys on: ICANON and ECHO off on stdin, ISIG kept, bracketed paste on.
+    /// Only from the foreground (a background tcsetattr would stop us).
+    #[cfg(unix)]
+    pub(super) fn keys_on() -> bool {
+        if KEYS.load(Ordering::SeqCst) {
+            return true;
+        }
+        if !foreground(0) || !foreground(2) {
+            return false;
+        }
+        // SAFETY: termios on stdin, which is a terminal (checked by caller).
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) != 0 {
+                return false;
+            }
+            let mut n = t;
+            n.c_lflag &= !(libc::ICANON | libc::ECHO);
+            n.c_cc[libc::VMIN] = 1;
+            n.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(0, libc::TCSANOW, &n) != 0 {
+                return false;
+            }
+            *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+        }
+        // A paste arrives wrapped (ESC [200~ ... ESC [201~), so it reads as a
+        // burst, never as a key.
+        eprint!("\x1b[?2004h");
+        KEYS.store(true, Ordering::SeqCst);
+        true
+    }
+    #[cfg(not(unix))]
+    pub(super) fn keys_on() -> bool {
+        false
+    }
+
+    /// Keys off: put back what `keys_on` changed. Any number of times, from
+    /// anywhere (a panic hook, a signal task, the background).
+    pub(super) fn keys_off() {
+        if !KEYS.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(t) = saved {
+                // SAFETY: restoring settings read from the same descriptor.
+                without_ttou(|| unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) });
+            }
+            if foreground(2) {
+                eprint!("\x1b[?2004l");
+            }
+        }
+    }
+
+    /// A panic must not leave the terminal without echo.
+    pub(super) fn install_panic_hook() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                keys_off();
+                crate::ui::block_forget();
+                previous(info);
+            }));
+        });
+    }
+
+    /// Read single key presses from stdin while keys are on and this process
+    /// is in the foreground (a background read would stop it with SIGTTIN).
+    /// A read of more than one byte is a paste or an escape sequence: ignored.
+    #[cfg(unix)]
+    pub(super) fn spawn_reader(tx: tokio::sync::mpsc::UnboundedSender<super::PanelKey>) {
+        std::thread::spawn(move || {
+            loop {
+                if tx.is_closed() {
+                    return;
+                }
+                if !KEYS.load(Ordering::SeqCst) || !foreground(0) {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one pollfd on stdin.
+                let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+                if r <= 0 || !KEYS.load(Ordering::SeqCst) || !foreground(0) {
+                    continue;
+                }
+                let mut buf = [0u8; 64];
+                // SAFETY: reading into a local buffer of the given length.
+                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n == 0 {
+                    return; // stdin closed
+                }
+                if n != 1 {
+                    continue;
+                }
+                let key = match buf[0] {
+                    b'q' | b'Q' => super::PanelKey::Quit,
+                    b'c' | b'C' => super::PanelKey::Copy,
+                    _ => continue,
+                };
+                if tx.send(key).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    pub(super) fn spawn_reader(_tx: tokio::sync::mpsc::UnboundedSender<super::PanelKey>) {}
 }
 
 #[cfg(test)]

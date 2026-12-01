@@ -20,15 +20,23 @@ release build failed and nothing was published under it.
   remote address, how long the link has been up, open and total
   connections, and traffic with its rate. `q` quits, `c` copies the local
   address. Color only marks the state, and the state is always written out,
-  so it reads the same with `NO_COLOR` or `--color never`. It checks the far
-  port as soon as a link exists, so "nothing is listening on dovm port
-  13389" shows before any client connects. Piped or under `-q`, it prints
-  plain lines as before, but a refused port is explained once and then
-  counted ("still refused, 20 tries in 40 s"), a flapping link is folded
-  into one line per minute, and the first connection that gets through
-  says so. The ready line names each address once: "Open localhost:13389
-  on this Mac to reach dovm's port 13389." The internal
-  `l2: link reader exited ...` line now shows only with `-v`.
+  so it reads the same with `NO_COLOR` or `--color never`. The terminal is
+  never put in raw mode: Ctrl-C, Ctrl-Z and Ctrl-\ work as usual, Ctrl-Z
+  takes the panel down and `fg` puts it back, and a forward started with
+  `&` or sent to the background with `bg` prints plain lines and leaves your
+  prompt alone. It checks the far port once when a link comes up, so
+  "nothing is listening on dovm port 13389" shows before any client
+  connects; it never probes on a timer, so a service that takes one
+  connection (`nc -l`, a debugger waiting for its client) keeps it. Piped
+  or under `-q`, it prints plain lines as before, but a refused port is
+  explained once (again if the reason changes) and then counted, a
+  flapping link is folded into one line per minute, the first connection
+  that gets through says so, and the forward prints its counts when it
+  stops. With a local daemon but no link to the peer yet, it says it is
+  listening rather than ready. The ready line names each address once:
+  "Open localhost:13389 on this Mac to reach dovm's port 13389." The
+  internal `l2: link reader exited ...` line no longer appears in a
+  forward's output (it shows with `-v`); the daemon log keeps it.
 
 - The device list tells the truth about who is reachable. A device with a
   live link from any process on this one (for example a `tunlion shell`

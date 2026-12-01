@@ -597,6 +597,9 @@ pub fn block_rewind(rows: usize) -> String {
     for _ in 1..rows {
         s.push_str("\x1b[1A\x1b[2K");
     }
+    // Then everything below: a row the terminal wrapped (a resize) left a
+    // tail under the block that the per-row erase never reaches.
+    s.push_str("\x1b[J");
     s
 }
 
@@ -635,6 +638,26 @@ pub fn block_end() {
     let Ok(mut b) = BLOCK.lock() else { return };
     if let Some(rows) = b.take() {
         err_write(&block_rewind(rows.len()));
+    }
+}
+
+/// Stop tracking the live block WITHOUT touching the screen: the terminal
+/// belongs to someone else now (the process was backgrounded or suspended),
+/// so writing a rewind there would erase the shell's prompt. The next
+/// `block_show` draws a fresh block at the cursor.
+pub fn block_forget() {
+    if let Ok(mut b) = BLOCK.lock() {
+        b.take();
+    }
+}
+
+/// Clear the whole screen and forget the block. After a resize the terminal
+/// may have rewrapped the block's rows, so the rows to rewind are no longer
+/// known; a clean screen is the one state that is.
+pub fn block_clear_screen() {
+    if let Ok(mut b) = BLOCK.lock() {
+        b.take();
+        err_write("\x1b[H\x1b[2J");
     }
 }
 
@@ -869,9 +892,33 @@ fn pty_log(line: &str) {
 /// ✓ peer / route, transfer started/complete, pairing success. Printed at the
 /// default verbosity and above; suppressed under `-q`.
 pub fn say(line: &str) {
+    if demoted(line) {
+        debug(line);
+        return;
+    }
     if enabled(Level::Info) {
         emit(line);
     }
+}
+
+/// Line prefixes this process shows only at `-v`, whatever level their
+/// sender chose. A command that reports a state its own way (the forward's
+/// status view) demotes the internal lines that would repeat it, without
+/// changing what the daemon and the log hosts print.
+static DEMOTED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Show lines starting with `prefix` only at `-v` in this process.
+pub fn demote_to_debug(prefix: &'static str) {
+    if let Ok(mut d) = DEMOTED.lock() {
+        if !d.contains(&prefix) {
+            d.push(prefix);
+        }
+    }
+}
+
+fn demoted(line: &str) -> bool {
+    let l = line.trim_start_matches('\r');
+    DEMOTED.lock().map(|d| d.iter().any(|p| l.starts_with(p))).unwrap_or(false)
 }
 
 /// One machine-readable JSON document on STDOUT, a line of its own. The
@@ -1387,15 +1434,25 @@ pub fn qr_too_tall_note(url: &str, rows_used: usize) -> Option<String> {
 
 #[cfg(test)]
 mod live_block_tests {
-    use super::{block_frame, block_rewind};
+    use super::{block_frame, block_rewind, demote_to_debug, demoted};
 
-    /// Rewinding N rows clears the row the cursor is on and climbs N-1 more,
-    /// so a redraw starts exactly where the block began.
+    /// A demoted prefix is recognised (also behind a CR); other lines are not.
+    #[test]
+    fn demoted_prefixes_match_only_their_lines() {
+        demote_to_debug("l2: link reader exited");
+        assert!(demoted("l2: link reader exited peer=x primary=true"));
+        assert!(demoted("\rl2: link reader exited peer=x"));
+        assert!(!demoted("l2: peer revoked, closing the live stream"));
+    }
+
+    /// Rewinding N rows clears the row the cursor is on, climbs N-1 more, and
+    /// erases to the end of the screen (a wrapped tail), so a redraw starts
+    /// exactly where the block began.
     #[test]
     fn rewind_climbs_one_less_than_the_rows_drawn() {
         assert_eq!(block_rewind(0), "");
-        assert_eq!(block_rewind(1), "\r\x1b[2K");
-        assert_eq!(block_rewind(3), "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K");
+        assert_eq!(block_rewind(1), "\r\x1b[2K\x1b[J");
+        assert_eq!(block_rewind(3), "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[J");
     }
 
     /// Rows are joined with CR LF (correct in raw and cooked mode), each is

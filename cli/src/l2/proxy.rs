@@ -889,42 +889,63 @@ pub(super) async fn manage_cold_link(
     peer: String,
     relay: bool,
     tx: tokio::sync::watch::Sender<Option<Arc<Mux>>>,
-    // `forward`'s view and far port: link state is reported there (the
-    // panel's Status row, or folded lines on a pipe) instead of as a scroll of
-    // "waiting for known device" / "recovered" pairs. The SOCKS proxy passes
-    // None and keeps its transient status line.
-    view: Option<(crate::forward_view::ForwardView, u16)>,
+    // `forward`'s activity and far port: link state goes to its view (the
+    // panel's Status row, or folded lines on a pipe) instead of a scroll of
+    // "waiting for known device" / "recovered" pairs, and each RE-connected
+    // link gets one probe of the port. The SOCKS proxy passes None and keeps
+    // its transient status line.
+    #[cfg(feature = "forward-server")] fwd: Option<(ForwardActivity, u16)>,
+    #[cfg(not(feature = "forward-server"))] fwd: Option<((), u16)>,
 ) {
     let mut backoff_ms = 500u64;
     let mut had_link = false; // distinguishes first bring-up from a recovery
     let mut attempt = 0u32;
-    // A forward owns its own wording, so its bring-up is silent ("reconnect"
-    // roles print no waiting / still-reaching lines).
-    let role = if view.is_some() { "reconnect-forward" } else { "init" };
     loop {
         attempt += 1;
+        // A forward owns its link wording. On a plain stream it keeps the
+        // heartbeat and the offline hint ("forward"); under the panel the
+        // bring-up is silent ("reconnect-" roles), the panel shows the state.
+        #[cfg(feature = "forward-server")]
+        let role = match &fwd {
+            Some((a, _)) if !a.view.lines() => "reconnect-forward",
+            Some(_) => "forward",
+            None => "init",
+        };
+        #[cfg(not(feature = "forward-server"))]
+        let role = "init";
         let mux = match bring_up_to_known(&server, &peer, relay, role).await {
             Ok((t, rx, guard, mut diag)) => {
                 guard.forget();
                 diag.up("tunnel", "datachannel-or-direct");
-                let route = if t.quic_connection().is_some() { "direct" } else { "webrtc" };
+                let route = if t.quic_connection().is_some() {
+                    "direct".to_string()
+                } else {
+                    match super::take_route(&peer).as_deref() {
+                        Some(net::ROUTE_RELAY) => "relay".to_string(),
+                        _ => "webrtc".to_string(),
+                    }
+                };
                 let m = Mux::new(t, crate::host_impl::cli_host());
                 tokio::spawn(pump_initiator(rx, m.clone()));
-                if let Some((v, _)) = &view {
-                    v.link_up(Some(route));
+                #[cfg(feature = "forward-server")]
+                if let Some((a, _)) = &fwd {
+                    a.view.link_up(Some(&route));
                 }
+                let _ = &route;
                 m
             }
             Err(e) => {
                 let wait = backoff_ms.div_ceil(1000);
-                match &view {
-                    Some((v, _)) => {
+                match &fwd {
+                    #[cfg(feature = "forward-server")]
+                    Some((a, _)) => {
                         crate::ui::debug(&format!("tunlion: reaching {peer} failed ({e}), retrying..."));
-                        v.link_down(attempt, Some(wait));
+                        a.view.link_down(attempt, Some(wait));
                     }
-                    None => crate::ui::status(&format!(
-                        "tunlion: reaching {peer} failed ({e}), retrying..."
-                    )),
+                    _ => {
+                        let _ = wait;
+                        crate::ui::status(&format!("tunlion: reaching {peer} failed ({e}), retrying..."))
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(8000);
@@ -933,45 +954,39 @@ pub(super) async fn manage_cold_link(
         };
         backoff_ms = 500;
         attempt = 0;
-        if had_link && view.is_none() {
+        if had_link && fwd.is_none() {
             crate::ui::say(&format!("tunlion: link to {peer} recovered"));
+        }
+        // A RE-connected link gets one probe of the far port, off this loop
+        // (a probe waits on the peer, the liveness watch must not). The first
+        // link is probed by the forward's startup, which needs the answer
+        // before it may say ready. Never on a timer: a probe is a real
+        // connection, and a single-accept service must not lose it.
+        #[cfg(feature = "forward-server")]
+        if had_link {
+            if let Some((a, rport)) = &fwd {
+                let (a, m, rport) = (a.handle(), mux.clone(), *rport);
+                tokio::spawn(async move { a.probe_verdict(super::probe_forward(&m, rport).await) });
+            }
         }
         had_link = true;
         if tx.send(Some(mux.clone())).is_err() {
             return; // forward command gone
         }
         // Watch liveness; a dead transport means the link dropped under us.
-        // While the far port refuses, ask it again every few seconds, so the
-        // forward turns green when the service there starts.
-        #[cfg(feature = "forward-server")]
-        let mut last_probe = Instant::now();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if tx.is_closed() {
                 return;
             }
             if !mux.transport().is_alive() {
-                match &view {
-                    Some((v, _)) => v.link_down(1, None),
-                    None => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...")),
+                match &fwd {
+                    #[cfg(feature = "forward-server")]
+                    Some((a, _)) => a.view.link_down(1, None),
+                    _ => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...")),
                 }
                 let _ = tx.send(None);
                 break;
-            }
-            #[cfg(feature = "forward-server")]
-            if let Some((v, rport)) = &view {
-                if v.is_refused() && last_probe.elapsed() >= Duration::from_secs(5) {
-                    last_probe = Instant::now();
-                    match super::probe_forward(&mux, *rport).await {
-                        super::ForwardProbe::Accepted => v.answered(true),
-                        super::ForwardProbe::Refused(r)
-                            if classify_forward_refusal(&r) != ForwardRefusal::Policy =>
-                        {
-                            v.probe_refused(&r)
-                        }
-                        _ => {}
-                    }
-                }
             }
         }
     }

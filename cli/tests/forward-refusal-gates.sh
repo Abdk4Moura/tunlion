@@ -165,7 +165,11 @@ run_forward() {
     sleep 1
   done
   sleep 2
-  kill "$(cat "$WORK/fwd.pid")" 2>/dev/null
+  # SIGTERM, then wait for the exit: the forward prints its final count on the
+  # way out, and a gate reading the log before that line lands reads a race.
+  local fp; fp=$(cat "$WORK/fwd.pid")
+  kill "$fp" 2>/dev/null
+  for _ in $(seq 1 20); do kill -0 "$fp" 2>/dev/null || break; sleep 0.25; done
 }
 
 # ------------------------------------------------------------ gates A, B, C
@@ -249,26 +253,50 @@ say "forward-refusal gate E: L2 ON, nothing listening on the remote port"
 # peer's log. The contract changed with the forward status view: a browser
 # retrying a dead port used to scroll one identical line per connection, so the
 # FIRST refusal is explained (what it means, what to do) and every later one is
-# COUNTED, reported as "still refused, N tries in S s" at most once per summary
-# window. The window is shortened here so the count shows inside this run, and
-# the gate demands both halves: exactly one explanation, and a count that
-# includes the failed connections (a count that stopped at the startup probe
-# would mean the connections went unreported).
-export TUNLION_FORWARD_SUMMARY_SECS=1
+# COUNTED, with a periodic "still refused" and the count in the line the
+# forward prints when it stops. The startup probe may explain the refusal, but
+# it is not a connection and is never counted, so the count must be exactly
+# the three connections made here: fewer means connections went unreported,
+# more means probes were counted as connections.
 run_forward 39803 39998 3
-unset TUNLION_FORWARD_SUMMARY_SECS
 fwd3=$(tr -d '\r' <"$WORK/fwd-39803.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd3" | grep -avE '^\s*$' | sed 's/^/   /' | tail -8
 nexp=$(printf '%s\n' "$fwd3" | grep -c 'nothing is listening on bravo port 39998' || true)
-ntries=$(printf '%s\n' "$fwd3" | sed -n 's/.*still refused, \([0-9]*\) tries.*/\1/p' | sort -n | tail -1)
+stopped=$(printf '%s\n' "$fwd3" | grep 'forward to bravo:39998 stopped:' | tail -1)
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateE: the forward did not stay up for a merely closed remote port"
 elif [ "$nexp" -ne 1 ]; then
   bad "gateE: $nexp explanations of the refusal (want exactly one, then a count)"
-elif [ "${ntries:-0}" -lt 3 ]; then
-  bad "gateE: refusal count ${ntries:-none} for 3 failed connections (want at least 3 counted)"
+elif ! printf '%s\n' "$stopped" | grep -q '3 connections (3 refused)'; then
+  bad "gateE: the final count does not name the 3 refused connections: ${stopped:-no final line}"
 else
-  ok "gateE: the refusal was explained once and counted ($ntries tries)"
+  ok "gateE: the refusal was explained once and all 3 connections were counted"
+fi
+
+# ---------------------------------------------------------------- gate F
+say "forward-refusal gate F: a local daemon with no link to an offline peer"
+# Gate C's question for the warm path: with a local daemon up but no link to
+# the peer (bravo is down), nothing has answered, so the forward must say it is
+# LISTENING with no link yet, and must not claim "ready" or any success.
+start_acceptor "$DA"
+if [ -n "$ACCEPTOR_PID" ]; then
+  kill "$ACCEPTOR_PID" 2>/dev/null
+  for _ in $(seq 1 20); do kill -0 "$ACCEPTOR_PID" 2>/dev/null || break; sleep 0.5; done
+  kill -9 "$ACCEPTOR_PID" 2>/dev/null
+fi
+env TUNLION_CONFIG_DIR="$BDIR" "$BIN" down >/dev/null 2>&1
+sleep 4
+run_forward 39804 39998 1
+fwd4=$(tr -d '\r' <"$WORK/fwd-39804.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
+echo "## forward said:"; printf '%s\n' "$fwd4" | grep -avE '^\s*$' | sed 's/^/   /' | tail -6
+if [ "${FORWARD_UP:-0}" -ne 1 ]; then
+  bad "gateF: the forward did not start listening while bravo was offline"
+elif ! printf '%s\n' "$fwd4" | grep -q 'no link to bravo yet'; then
+  bad "gateF: the forward did not say that no link to bravo exists yet"
+elif printf '%s\n' "$fwd4" | grep -qiE "$SUCCESS_RE"; then
+  bad "gateF: claims success with no link to the peer: $(printf '%s\n' "$fwd4" | grep -iE "$SUCCESS_RE" | head -1)"
+else
+  ok "gateF: listening with no link, and no claim that the peer is reached"
 fi
 
 echo
