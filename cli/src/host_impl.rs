@@ -224,6 +224,9 @@ impl HostServices for CliHost {
         // The local fleet.owner_grants is read here, at use, every time.
         crate::devices_store::store().fleet_grant_applies(device_pub, capability, crate::identity::now_secs())
     }
+    fn owner_grant_ended_at(&self, device_pub: &[u8; 32], capability: &str) -> Option<u64> {
+        crate::devices_store::store().fleet_grant_ended_at(device_pub, capability, crate::identity::now_secs())
+    }
     fn fleet_owner_grant_policy(&self) -> filament_cap::fleet_grants::OwnerGrantPolicy {
         crate::devices_store::store().owner_grant_policy()
     }

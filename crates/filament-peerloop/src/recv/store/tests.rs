@@ -1695,6 +1695,33 @@ mod fleet_grant_set_security {
     }
 
     #[test]
+    fn a_held_owner_grant_reports_its_end_once_passed() {
+        let (owner, ostore, jstore, a, b) = fleet("ended-at");
+        let now = now_secs();
+        let op = owner.public_key_bytes();
+        ostore.fleet_grant_add(&ME, &BRAVO, "shell", now + 30).unwrap();
+        ostore.fleet_grant_add(&ME, &BRAVO, "mount", 0).unwrap();
+        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
+        assert_eq!(jstore.verify_and_store_fleet_grants(&blob, &op, &ME, now).unwrap(), GrantSetJudgement::Accept);
+        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now), None, "still in force");
+        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 30), Some(now + 30));
+        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "mount", now + 3600), None, "no end, never ended");
+        assert_eq!(jstore.fleet_grant_ended_at(&[0x99; 32], "shell", now + 30), None, "not held for that subject");
+        // The owner's next set, minted after the end, no longer carries it:
+        // the end is still known.
+        let later = ostore.mint_fleet_grant_set(&owner, &ME, now + 40, 600).unwrap();
+        assert_eq!(jstore.verify_and_store_fleet_grants(&later, &op, &ME, now + 40).unwrap(), GrantSetJudgement::Accept);
+        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now + 40));
+        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 40), Some(now + 30), "the end survives the set that dropped it");
+        // Granted again: no longer reported as ended.
+        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
+        let again = ostore.mint_fleet_grant_set(&owner, &ME, now + 50, 600).unwrap();
+        assert_eq!(jstore.verify_and_store_fleet_grants(&again, &op, &ME, now + 50).unwrap(), GrantSetJudgement::Accept);
+        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 60), None);
+        cleanup(a, b);
+    }
+
+    #[test]
     fn an_expired_set_is_never_applied_and_a_held_one_lapses() {
         let (owner, ostore, jstore, a, b) = fleet("expiry");
         let now = now_secs();
