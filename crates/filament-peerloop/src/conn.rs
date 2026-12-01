@@ -635,6 +635,10 @@ impl LinkPetname for Link {
     }
 }
 
+/// How long a sid the retry ladder gave up on stays retired from the
+/// re-announce paths (`Conn::sid_retired`).
+pub const RETIRED_SID_TTL: Duration = Duration::from_secs(30 * 60);
+
 /// How long a command waits on a known device with NO presence before saying
 /// it may simply be offline (it keeps waiting until its own timeout).
 pub const OFFLINE_HINT_AFTER: Duration = Duration::from_secs(5);
@@ -1203,6 +1207,8 @@ impl Conn {
                 upgrade_probe: SimHashMap::default(),
                 iface_snapshot: Vec::new(),
                 in_flight_since: SimHashMap::default(),
+                direct_flap: SimHashMap::default(),
+                flap_params: stall::direct_flap_params(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -1441,6 +1447,9 @@ impl Conn {
     }
 
     fn adoption_allowed(&mut self, peer_id: &str, source: AdoptSource) -> bool {
+        if source == AdoptSource::Contact {
+            self.digest.retired_at.remove(peer_id);
+        }
         match_adoption_source(&mut self.digest.suppressed_digest_adoptions, peer_id, source)
     }
 
@@ -1757,7 +1766,45 @@ impl Conn {
     /// from that sid). A device that comes back does so on a NEW sid, which is
     /// neither, so a laptop that slept is re-warmed as soon as it reappears.
     fn warm_dialable(&self, pid: &str) -> bool {
-        !self.digest.roster_absent.contains_key(pid) && !self.digest.suppressed_digest_adoptions.contains(pid)
+        !self.digest.roster_absent.contains_key(pid) && !self.sid_retired(pid)
+    }
+
+    /// Has the retry ladder given up on this sid (`STALL-LADDER-EXHAUSTED`, or
+    /// evicted at the link cap)? A retired sid is dialled by nothing that
+    /// signaling merely re-announces: not digest adoption, not warm-hold, and
+    /// not the known-peer or channel-digest arrival, which the server re-pushes
+    /// on every (re)subscribe and sync tick (#892: one never-answering sid was
+    /// re-adopted ~8 s after each of 32 exhaustions, an hour of ladders). It
+    /// comes back only when that sid itself signals us (`note_sid_contact`); a
+    /// device that really returns does so on a NEW sid, which is not retired.
+    ///
+    /// The re-announce paths honour the retirement for `RETIRED_SID_TTL`, not
+    /// forever: a sid that stays on signaling while its transport is broken
+    /// both ways (both ends exhausted, neither signals) would otherwise never
+    /// be dialled again until one end's signaling reconnects. One ladder per
+    /// TTL is the bound, against one per ~105 s before. Digest adoption keeps
+    /// its own, unbounded suppression (`match_adoption_source`).
+    pub fn sid_retired(&self, pid: &str) -> bool {
+        self.digest.suppressed_digest_adoptions.contains(pid)
+            && self
+                .digest
+                .retired_at
+                .get(pid)
+                .is_none_or(|at| at.elapsed() < RETIRED_SID_TTL)
+    }
+
+    /// The retry ladder (or the link cap) gave up on `pid`: retire it.
+    pub(super) fn retire_sid(&mut self, pid: &str) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        self.digest.retired_at.insert(pid.to_string(), Instant::now());
+    }
+
+    /// The sid `pid` sent us a signal: it is there. Lift its retirement.
+    pub fn note_sid_contact(&mut self, pid: &str) {
+        self.digest.retired_at.remove(pid);
+        if self.digest.suppressed_digest_adoptions.remove(pid) {
+            self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
+        }
     }
 
     /// What link `pid` holds and how long it has been up, for log lines.
@@ -1947,6 +1994,9 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
+        // #892: every link leaves through here, so this is where a direct
+        // path's end is counted (early loss, proof, or nothing).
+        self.note_direct_link_end(pid);
         // A drop is an invalidation: a candidate still building for this peer
         // must not publish after the link it was replacing is gone.
         self.cancel_build(pid);
@@ -2167,6 +2217,7 @@ impl Conn {
                         petname: link_petname(l),
                         name: &l.name,
                         live: self.has_live_transport(pid),
+                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not
@@ -2206,6 +2257,16 @@ impl Conn {
                         .unwrap_or_default();
                     self.log.debug(&format!(
                         "warm-hold: skip '{peer}' (link {pid} to it is live) principal={kind} sibling={sibling}"
+                    ));
+                    continue;
+                }
+                WarmDecision::Wait { pid } => {
+                    // Not the device's daemon yet (a build still in flight,
+                    // or a command process's link), and no other sid of the
+                    // device to dial. Nothing is settled or torn down.
+                    self.log.debug(&format!(
+                        "warm-hold: wait '{peer}' (link {pid} is {}, not a held daemon link)",
+                        self.link_kind(&pid)
                     ));
                     continue;
                 }

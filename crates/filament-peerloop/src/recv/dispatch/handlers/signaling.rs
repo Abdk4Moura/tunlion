@@ -77,6 +77,11 @@ impl RecvLoop<'_> {
             if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
                 continue;
             }
+            // #892: a sid the retry ladder gave up on is not re-adopted
+            // because the server's digest still lists it.
+            if conn.sid_retired(p["id"].as_str().unwrap_or_default()) {
+                continue;
+            }
             if let Some((name, secret)) = devices.iter().find(|(_, s)| {
                 host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
             }) {
@@ -535,6 +540,17 @@ impl RecvLoop<'_> {
         if code_only {
             return Ok(Step::NextPass);
         }
+        // #892: the server re-pushes `known-peer` on every (re)subscribe and
+        // sync tick. That is not the sid making contact, so a sid whose retry
+        // ladder was exhausted stays retired here: re-adopting it (this path
+        // used to call `maybe_adopt`, a Contact, which lifted the retirement)
+        // restarted a fresh five-attempt ladder ~8 s after each exhaustion,
+        // 32 times in an hour, for a sid that never answered. The device
+        // returning on a new sid is not affected.
+        if let Some(pid) = v["id"].as_str().filter(|p| conn.sid_retired(p)) {
+            log.trace(&format!("known-peer {pid} re-announced; its retry ladder was exhausted, not re-adopting"));
+            return Ok(Step::NextPass);
+        }
         // Dialing on a held secret is admitting it (a direct link is born
         // trusted on that MAC), so match against the store as it is NOW,
         // not as it was at start: a forgotten device must not be dialed.
@@ -814,6 +830,9 @@ impl RecvLoop<'_> {
         let st = &mut **st;
         if conn.stage_signal(&v) { return Ok(Step::NextPass); }
         let from = v["from"].as_str().unwrap_or_default().to_string();
+        // A signal FROM a sid is that sid making contact (the envelope's
+        // `from` is server-stamped): a retired sid is adoptable again.
+        conn.note_sid_contact(&from);
         let data = v["data"].clone();
         // A browser's PeerLink sends its transport hint BEFORE any SDP.
         // Apply it here, in the same ordered signal path as the offer,

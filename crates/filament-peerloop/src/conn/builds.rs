@@ -1241,7 +1241,7 @@ impl Conn {
         // episode at attempt 0) until the sid itself makes contact. Without
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
-        self.digest.suppressed_digest_adoptions.insert(victim.clone());
+        self.retire_sid(&victim);
         self.drop_link(&victim);
         true
     }
@@ -1952,7 +1952,7 @@ impl Conn {
                 Tone::Dim,
                 &format!("dropping peer (connection {why} after {attempts} attempts)"),
             ));
-            self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+            self.retire_sid(pid);
             self.drop_link(pid);
             return Ok(was_active);
         }

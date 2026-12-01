@@ -139,6 +139,9 @@ pub struct DigestTracker {
     /// Peer IDs whose exhausted stall ladder deliberately gave up. Contact
     /// clears these; digest reconciliation skips them.
     pub(super) suppressed_digest_adoptions: SimHashSet<String>,
+    /// When each sid in `suppressed_digest_adoptions` was retired by the
+    /// ladder or the link cap (`Conn::retire_sid`), for `RETIRED_SID_TTL`.
+    pub(super) retired_at: SimHashMap<String, Instant>,
     /// Owner-only roster push bookkeeping: the (epoch, valid_until) last pushed
     /// and the live links it reached, so a re-push fires only on a membership
     /// change (new epoch), a validity refresh (new valid_until), or a new link.

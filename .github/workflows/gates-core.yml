@@ -181,6 +181,21 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 6 ] || { echo "::error::send-warm-gates passed $got of 6"; exit 1; }
 
+      # #892: a device whose direct path dies soon after setup moves to WebRTC
+      # for a cooldown on the second early death, and goes back to direct only
+      # through the upgrade prober's verify window. Needs the test-hooks
+      # binary (the path-drop hook drops each direct path 4 s after setup).
+      - name: Direct-flap gates
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          ( cd cli && cargo build --bin tunlion --features test-hooks )
+          cp target/debug/tunlion "$RUNNER_TEMP/tunlion-hooks-df"
+          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 400 bash cli/tests/direct-flap-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
+          [ "$got" -eq 5 ] || { echo "::error::direct-flap-gates passed $got of 5"; exit 1; }
+
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash

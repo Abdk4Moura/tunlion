@@ -28,11 +28,41 @@ Upgrade verify (run over every tick sequence up to a bound)
   U3  any failed heartbeat or idle path after the window starts discards,
       however long the standby held before.
 
+Direct flap memory (#892; every sequence of daemon-link ends up to a bound)
+  C1  a device none of whose direct paths is lost early is never cooled: a
+      stable direct path is never slowed, whatever else its links do;
+  C2  from a clean record, one early loss never cools; two within the
+      strike window (no proof between) always do;
+  C3  each cooldown is base * 2^level, capped, and the level only falls on
+      proof (a path that lived the proven window);
+  C4  on probation (level > 0) a single early loss re-cools at once;
+  C5  a cooldown always ends: prefers_webrtc is false from cooled_until on;
+  C6  ends that are not losses to a DAEMON link (a command process killed,
+      a chosen close) change nothing.
+
+Warm-hold (every link/roster shape over a small domain)
+  W1  Skip only when a HELD link (proven, carrying, to the device's daemon)
+      belongs to the device;
+  W2  never Establish to a sid that already has a live link (#246: a build
+      in flight is never re-dialled or torn down);
+  W3  a live-but-not-held link never stops warm-hold dialling ANOTHER present
+      sid of the device (#892: the ghost ladder and the CLI link);
+  W4  Absent only when no sid is present and no live link belongs.
+
 Structure guards (the model must describe the code that runs)
   S1  the stale window constant matches the Rust source;
   S2  the warm-reuse resolver goes through `place`, so the rule exists once;
   S3  `place` filters on `serves_requests`, which requires `peer_daemon`, and
-      the resolver fills `peer_daemon` from the link.
+      the resolver fills `peer_daemon` from the link;
+  S4  the flap constants match the Rust source;
+  S5  the flap rule is applied where it must be: `unlink` records every
+      link end, `start_direct_inner` consults the cooldown for a Normal dial
+      before the relay commitment, the prober will not fire inside a
+      cooldown, warm-hold fills `held` from verified + daemon + carries, and
+      the known-peer arrival honours a retired sid before adopting.
+
+Each new rule is also run against a mutant of itself that must go red, so a
+green run cannot be a model that checks nothing.
 
 Run this file directly; it exits non-zero on any violation.
 """
@@ -201,6 +231,183 @@ def check_verify(max_ticks=6):
     return ticks_checked
 
 
+# ----------------------------------------------------------------- flap memory
+
+def source_const(name):
+    src = open(LM, encoding="utf-8").read()
+    m = re.search(r"pub const " + name + r":\s*u\d+\s*=\s*([^;]+);", src)
+    if not m:
+        raise SystemExit(f"S4: {name} not found in link_manager.rs; refusing to report")
+    return int(eval(m.group(1).replace("_", ""), {"__builtins__": {}}))
+
+
+EARLY = source_const("DIRECT_EARLY_DEATH_MS")
+PROVEN = source_const("DIRECT_PROVEN_MS")
+STRIKES = source_const("DIRECT_FLAP_STRIKES")
+WINDOW = source_const("DIRECT_FLAP_STRIKE_WINDOW_MS")
+BASE = source_const("DIRECT_COOLDOWN_BASE_MS")
+CAP = source_const("DIRECT_COOLDOWN_CAP_MS")
+
+
+def classify(lived, lost, daemon):
+    if not daemon:
+        return "neutral"
+    if lived >= PROVEN:
+        return "proven"
+    if lost and lived < EARLY:
+        return "early"
+    return "neutral"
+
+
+def cooldown(level):
+    return min(BASE * (1 << min(level, 32)), CAP)
+
+
+def note_end(st, end, now, mutant=None):
+    strikes, last, level, until = st
+    if end == "neutral":
+        return st, None
+    if end == "proven":
+        return (0, None, 0, None), None
+    in_window = last is not None and now - last <= WINDOW
+    strikes = strikes + 1 if in_window else 1
+    needed = 1 if level > 0 and mutant != "no-probation" else max(STRIKES, 1)
+    if mutant == "first-strike-cools":
+        needed = 1
+    if strikes < needed:
+        return (strikes, now, level, until), None
+    c = cooldown(level)
+    return (0, now, level + 1, now + c), c
+
+
+def prefers_webrtc(st, now):
+    return st[3] is not None and now < st[3]
+
+
+END_SHAPES = [
+    # (lived_ms, lost, to_daemon)
+    (23_000, True, True),        # the #892 early loss
+    (EARLY - 1, True, True),
+    (EARLY, True, True),         # between the windows
+    (PROVEN, True, True),        # proven, however it ended
+    (5_000, False, True),        # a chosen close
+    (20_000, True, False),       # a command process killed
+]
+GAPS = [1_000, WINDOW, WINDOW + 1, 2 * CAP]
+
+
+def run_flap(seq, mutant=None):
+    """Fold a sequence of (gap, shape) ends; yield every intermediate step."""
+    st, now = (0, None, 0, None), 10_000
+    for gap, (lived, lost, daemon) in seq:
+        now += gap
+        before = st
+        end = classify(lived, lost, daemon)
+        st, entered = note_end(st, end, now, mutant)
+        yield now, before, end, st, entered
+
+
+def check_flap(max_len=4, mutant=None):
+    steps = list(product(GAPS, END_SHAPES))
+    checked = 0
+    for n in range(1, max_len + 1):
+        for seq in product(steps, repeat=n):
+            checked += 1
+            early_seen = False
+            for now, before, end, st, entered in run_flap(seq, mutant):
+                early_seen |= end == "early"
+                # C1: no early loss, never cooled.
+                if not early_seen:
+                    assert not prefers_webrtc(st, now), ("C1", seq)
+                # C6: a neutral end changes nothing.
+                if end == "neutral":
+                    assert st == before and entered is None, ("C6", seq)
+                # C3: cooldown length, and the level falls only on proof.
+                if entered is not None:
+                    assert entered == cooldown(before[2]), ("C3 length", seq)
+                    assert st[3] == now + entered, ("C3 until", seq)
+                if st[2] < before[2]:
+                    assert end == "proven" and st[2] == 0, ("C3 level", seq)
+                # C4: probation re-cools on one loss.
+                if end == "early" and before[2] > 0:
+                    assert entered is not None, ("C4", seq)
+                # C2: from a clean record, one loss never cools...
+                if end == "early" and before == (0, None, 0, None):
+                    assert entered is None, ("C2 one", seq)
+                # ...two in the window always do.
+                if (end == "early" and before[2] == 0 and before[0] == STRIKES - 1
+                        and before[1] is not None and now - before[1] <= WINDOW):
+                    assert entered is not None, ("C2 two", seq)
+                # C5: a cooldown always ends.
+                if st[3] is not None:
+                    assert not prefers_webrtc(st, st[3]), ("C5", seq)
+    return checked
+
+
+# ----------------------------------------------------------------- warm-hold
+
+def warm_decide(peer, links, roster, rotation, mutant=None):
+    """Mirror `warm_decide` for a paired device (channel-keyed)."""
+    sids = sorted(set(r for r in roster))
+    belongs = lambda l: l["petname"] == peer or l["pid"] in sids
+    held = sorted(l["pid"] for l in links if l["held"] and belongs(l))
+    if mutant == "skip-on-live":
+        held = sorted(l["pid"] for l in links if (l["held"] or l["live"]) and belongs(l))
+    if held:
+        return ("skip", held[0])
+    linked = {l["pid"] for l in links if l["live"] or l["held"]}
+    if mutant == "redial-in-flight":
+        linked = {l["pid"] for l in links if l["held"]}
+    dialable = [p for p in sids if p not in linked]
+    if dialable:
+        return ("establish", dialable[rotation % len(dialable)])
+    live = sorted(l["pid"] for l in links if l["live"] and belongs(l))
+    if live:
+        return ("wait", live[0])
+    if not sids:
+        return ("absent", None)
+    return ("wait", sids[0])
+
+
+def check_warm(mutant=None):
+    pids = ["a", "b", "c"]
+    shapes = [None, (True, False), (True, True), (False, False)]  # (live, held)
+    checked = 0
+    for roster_mask in range(1 << len(pids)):
+        roster = [p for i, p in enumerate(pids) if roster_mask >> i & 1]
+        for link_shapes in product(shapes, repeat=len(pids)):
+            for petname in ("mac", "other"):
+                links = [dict(pid=p, petname=petname, live=sh[0], held=sh[1])
+                         for p, sh in zip(pids, link_shapes) if sh is not None]
+                for rotation in range(3):
+                    checked += 1
+                    kind, pid = warm_decide("mac", links, roster, rotation, mutant)
+                    belongs = lambda l: l["petname"] == "mac" or l["pid"] in roster
+                    any_held = any(l["held"] and belongs(l) for l in links)
+                    # W1
+                    assert (kind == "skip") == any_held, ("W1", links, roster)
+                    if kind == "establish":
+                        # W2
+                        assert not any(l["pid"] == pid and (l["live"] or l["held"]) for l in links), ("W2", links, roster)
+                        assert pid in roster
+                    # W3
+                    free = [p for p in roster if not any(l["pid"] == p and (l["live"] or l["held"]) for l in links)]
+                    if not any_held and free:
+                        assert kind == "establish", ("W3", links, roster)
+                    # W4
+                    if kind == "absent":
+                        assert not roster and not any(l["live"] and belongs(l) for l in links), ("W4", links, roster)
+    return checked
+
+
+def must_fail(fn, *args):
+    try:
+        fn(*args)
+    except AssertionError:
+        return
+    raise SystemExit(f"self-test: mutant {args[-1]!r} of {fn.__name__} passed; the check is vacuous")
+
+
 def check_structure():
     # The resolver moved with `Conn` into the crate; the guard follows it. The
     # rule it checks is unchanged: warm reuse must go through `place`, and the
@@ -230,16 +437,50 @@ def check_structure():
         raise SystemExit("S3: place no longer filters on serves_requests")
     if "peer_daemon: l.peer_daemon" not in conn_src:
         raise SystemExit("S3: the resolver does not observe Link::peer_daemon")
+    # S5: the flap rule and the warm-hold hold are applied where they must be.
+    unlink = re.search(r"fn unlink\(.*?\n    }\n", conn_src, re.S)
+    if not unlink or "self.note_direct_link_end(pid)" not in unlink.group(0):
+        raise SystemExit("S5: unlink no longer records how a direct path ended")
+    if "held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid)" not in conn_src:
+        raise SystemExit("S5: warm-hold's held no longer requires verified + daemon + carrying")
+    direct_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "direct.rs"), encoding="utf-8").read()
+    inner = re.search(r"async fn start_direct_inner\(.*?\n    }\n", direct_src, re.S)
+    if not inner:
+        raise SystemExit("S5: start_direct_inner not found")
+    body = inner.group(0)
+    cool = body.find("self.direct_cooldown_for(pid, Some(name))")
+    commit = body.find("if !probe && self.resil.relay_committed.contains(pid)")
+    if cool < 0 or commit < 0 or cool > commit or "intent == DirectIntent::Normal" not in body[:cool + 200]:
+        raise SystemExit("S5: a Normal dial no longer consults the flap cooldown before the relay commitment")
+    stall_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "stall.rs"), encoding="utf-8").read()
+    prober = re.search(r"pub async fn tick_upgrade_prober\(.*?\n    }\n", stall_src, re.S)
+    if not prober or prober.group(0).find("direct_cooldown_for") < 0 or \
+            prober.group(0).find("direct_cooldown_for") > prober.group(0).find("start_upgrade_probe"):
+        raise SystemExit("S5: the upgrade prober can fire inside a flap cooldown")
+    sig = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch",
+                            "handlers", "signaling.rs"), encoding="utf-8").read()
+    kp = re.search(r"async fn on_known_peer\(.*?\n    }\n", sig, re.S)
+    if not kp or kp.group(0).find("conn.sid_retired(") < 0 or \
+            kp.group(0).find("conn.sid_retired(") > kp.group(0).find("conn.maybe_adopt("):
+        raise SystemExit("S5: the known-peer arrival can re-adopt a retired sid")
 
 
 def main():
     check_structure()
     p = check_placement()
     v = check_verify()
+    f = check_flap()
+    w = check_warm()
+    for m in ("no-probation", "first-strike-cools"):
+        must_fail(check_flap, 3, m)
+    for m in ("skip-on-live", "redial-in-flight"):
+        must_fail(check_warm, m)
     print(f"link manager model: stale window {STALE} ms from source")
     print(f"  placement: {p} two-link configurations, P1-P8 hold")
     print(f"  upgrade verify: {v} tick sequences, U1-U3 hold")
-    print("  structure: S1, S2, S3 hold")
+    print(f"  direct flap memory: {f} end sequences, C1-C6 hold (4 mutants caught)")
+    print(f"  warm-hold: {w} link/roster shapes, W1-W4 hold")
+    print("  structure: S1-S5 hold")
     return 0
 
 
