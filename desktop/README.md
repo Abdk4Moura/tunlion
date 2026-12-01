@@ -154,7 +154,11 @@ Every new ask gets a notification, with or without a tray icon, once per ask.
 Several at once give one: "3 devices ask for access". One ask says who, what
 and how long ("pop-os asks for shell", "For 1 hour on this Mac"), and has two
 buttons, Decline first and Accept second, so the first button grants nothing.
-Clicking the body opens the dashboard on Asks and leaves the notification.
+Clicking the body opens the tray popover under the icon, on that ask: Decline,
+Accept and a length (1 hour, today, 7 days, 30 days; it starts at what was
+asked, else 1 hour). "No end" is only ever confirmed in the dashboard.
+Notifications are banners by default. To keep the buttons on screen until
+answered, pick Alerts in System Settings > Notifications > tunlion.
 
 - **What Accept grants:** exactly what the menu's Accept grants (the
   `requests approve` it runs, with `accept_window`). An ask for no end, or one
@@ -166,7 +170,7 @@ Clicking the body opens the dashboard on Asks and leaves the notification.
 - **Answered elsewhere:** an ask answered from the menu, the dashboard or
   the CLI takes its notification down.
 - **No secrets:** no notification holds the dashboard link or its key. The
-  body opens a route, and the link is made when it opens.
+  body passes only the ask's id to the popover.
 
 Per platform (`tray/src/notifier/`):
 - **macOS:** UNUserNotificationCenter, from the tray helper app. Permission

@@ -14,6 +14,9 @@ pub enum View {
     Window(String),
     Send,
     Code,
+    /// The popover, focused on ask `id`: where a notification's body click
+    /// lands. `at` as for Tray.
+    Ask { id: u64, at: Option<(i32, i32)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

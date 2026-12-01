@@ -136,6 +136,9 @@ pub struct Core {
     events: Option<mpsc::Sender<crate::Ev>>,
     /// Confirmations on screen, taken down a few seconds after they show.
     confirmations: Vec<(String, Instant)>,
+    /// Under the tray icon, where a popover opened from a notification
+    /// goes (set by the platform backend once the icon is placed).
+    pub anchor: Option<(i32, i32)>,
     /// "Open the dashboard in my browser".
     pub browser: bool,
     /// The dashboard child serving a browser tab, and when it was started.
@@ -166,6 +169,7 @@ impl Core {
             notifier: None,
             events: None,
             confirmations: Vec::new(),
+            anchor: None,
             browser: common::browser_mode(),
             browser_dash: None,
             poll_now,
@@ -388,6 +392,7 @@ impl Core {
         // A click on the body opens the asks and leaves the notification
         // (and its buttons) where it is; anything else is done with it.
         let shown = if act == Act::Open { None } else { self.notices.take(key) };
+        let first = self.notices.first_ask(key).or(shown.as_ref().and_then(|s| s.asks.first().map(|a| a.id)));
         let fresh = if matches!(act, Act::Accept | Act::Decline) {
             common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
         } else {
@@ -412,7 +417,12 @@ impl Core {
                 let n = crate::notice::answered(key, &cmd, &p, ok, clock.as_deref());
                 self.confirm(&n);
             }
-            Resolution::Open => self.open(&View::Window(crate::notice::ASKS_ROUTE.into())),
+            // The popover, on that ask, under the icon: Decline, Accept and
+            // a length, without the whole dashboard.
+            Resolution::Open => match first {
+                Some(id) => self.open(&View::Ask { id, at: self.anchor }),
+                None => self.open(&View::Tray { at: self.anchor }),
+            },
             Resolution::Refuse(n) => self.confirm(&n),
             Resolution::Nothing => {}
         }
@@ -625,6 +635,13 @@ impl Core {
                 if !route.is_empty() {
                     args.push("--route".into());
                     args.push(route.clone());
+                }
+            }
+            View::Ask { id, at } => {
+                args.extend(["--view".into(), "tray".into(), "--ask".into(), id.to_string()]);
+                if let Some((x, y)) = at {
+                    args.push("--at".into());
+                    args.push(format!("{x},{y}"));
                 }
             }
             View::Send => args.extend(["--view".into(), "send".into()]),

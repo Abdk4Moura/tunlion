@@ -128,6 +128,11 @@ impl Tracker {
         Some(self.shown.remove(i))
     }
 
+    /// The first ask behind a notification still on screen.
+    pub fn first_ask(&self, key: &str) -> Option<u64> {
+        self.shown.iter().find(|s| s.key == key).and_then(|s| s.asks.first()).map(|a| a.id)
+    }
+
     pub fn keys(&self) -> Vec<String> {
         self.shown.iter().map(|s| s.key.clone()).collect()
     }

@@ -338,6 +338,63 @@ function startServer() {
   ok('Send a file: choice disabled, exact command for the device picked');
   await p.getByRole('button', { name: 'Back' }).click();
 
+  // 9a. a notification's body click: the popover focuses that ask and
+  // offers a length (1 hour, today, 7 days, 30 days; never "no end"), in
+  // light and dark, narrow and wide.
+  for (const [mode, width] of [['light', 300], ['dark', 480]]) {
+    const fctx = await browser.newContext({ viewport: { width, height: 640 }, colorScheme: mode });
+    await fctx.addCookies([{ name: 'tl_dash', value: state.token, domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Strict' }]);
+    await fctx.addInitScript(() => { window.__TUNLION_FOCUS_ASK__ = 25; });
+    const f = await fctx.newPage();
+    f.on('pageerror', (e) => errs.push(String(e)));
+    state.data.requests = [
+      ...[20, 21, 22, 23, 24].map((id) => ({ id, peer: `box-${id}`, capability: 'transfer', ago: '1m ago' })),
+      { id: 25, peer: 'web-vps', capability: 'shell', ago: 'now', wants: 'never' },
+      { id: 26, peer: 'nas', capability: 'mount', ago: 'now', wants: '2h' },
+    ];
+    await f.goto(`${base}/tray.html`);
+    const focused = f.locator('[data-testid=tray-ask][data-focused=true]');
+    await focused.waitFor({ timeout: 15000 });
+    if ((await f.locator('[data-focused=true]').count()) !== 1) fail('more than one ask is focused');
+    if (!/web-vps asks for/.test(await focused.innerText())) fail(`the wrong ask is focused: ${await focused.innerText()}`);
+    const box = await focused.boundingBox();
+    if (!box || box.y < 0 || box.y + box.height > 640) fail(`the focused ask is not scrolled into view: ${JSON.stringify(box)}`);
+    const sel = focused.getByTestId('tray-length');
+    if ((await sel.inputValue()) !== '1h') fail(`an ask for no end does not start at 1 hour: ${await sel.inputValue()}`);
+    const opts = await sel.locator('option').allInnerTexts();
+    if (JSON.stringify(opts) !== JSON.stringify(['1 hour', 'Today', '7 days', '30 days'])) fail(`length options ${JSON.stringify(opts)}`);
+    if (/no end|never/i.test(await focused.innerText())) fail('the popover offers no end');
+    const order = await focused.locator('button').allInnerTexts();
+    if (order.indexOf('Decline') < 0 || order.indexOf('Decline') > order.indexOf('Accept')) fail(`Decline is not before Accept: ${order}`);
+    const nas = f.getByTestId('tray-ask').filter({ hasText: 'nas asks' });
+    if ((await nas.getByTestId('tray-length').inputValue()) !== '2h') fail('an asked window is not the default');
+    if ((await nas.getByTestId('tray-length').locator('option').first().innerText()) !== '2 hours') fail('the asked window is not offered first');
+    if (!(await f.getByText('Accept allows the length picked. No end is set in Details.').count())) fail('the footer does not say what Accept grants');
+    if (await f.getByText(/for 1 day/).count()) fail('the old "1 day" copy is still there');
+    await shot(`focus-${mode}-${width}`, f); await clean(`focused ask (${mode}, ${width} px)`, f);
+    const before = state.acts.length;
+    if (mode === 'light') {
+      await sel.selectOption('today');
+      await focused.getByTestId('tray-accept').click();
+      await f.getByTestId('tray-status').waitFor();
+      const ap = state.acts.slice(before).find((a) => a.verb === 'approve');
+      const mins = ap && /^\d+m$/.test(ap.for) ? parseInt(ap.for, 10) : NaN;
+      if (!ap || ap.id !== 25 || ap.cap !== 'shell' || !(mins >= 1 && mins <= 1440)) fail(`Today sent ${JSON.stringify(ap)}`);
+      if (!(await f.getByTestId('tray-status').getByText(/web-vps can use .* until midnight/).count())) fail('Today did not say until midnight');
+    } else {
+      await sel.selectOption('30d');
+      await focused.getByTestId('tray-accept').click();
+      await f.getByTestId('tray-status').waitFor();
+      const ap = state.acts.slice(before).find((a) => a.verb === 'approve');
+      if (!ap || ap.id !== 25 || ap.for !== '30d') fail(`30 days sent ${JSON.stringify(ap)}`);
+      if (!(await f.getByTestId('tray-status').getByText(/for 30 days/).count())) fail('30 days did not say so');
+    }
+    await shot(`focus-${mode}-${width}-accepted`, f);
+    await fctx.close();
+  }
+  state.data.requests = seed().requests;
+  ok('a clicked notification focuses its ask; lengths 1 hour, today, 7 days, 30 days; never no end');
+
   // 9b. dark
   const dctx = await browser.newContext({ viewport: VIEW, colorScheme: 'dark' });
   await dctx.addCookies([{ name: 'tl_dash', value: state.token, domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Strict' }]);
