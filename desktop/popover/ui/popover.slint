@@ -1,0 +1,370 @@
+// The tray popover, drawn natively. It shows what the webview popover's ask
+// area shows (frontend/src/tray/Tray.jsx): the header, the asks with the
+// clicked one marked, a length select, Decline then Accept, Details, the
+// confirmation line, and a footer that opens the app's windows. Its tokens
+// and components are desktop/ui-slint's (`@tunlion`).
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, SelectField, SelectList, SectionLabel, StatusDot } from "@tunlion";
+
+// Rust reaches the theme (headless renders force light or dark) through
+// this file.
+export { Theme, Choice }
+
+export struct AskRow {
+    id: int,
+    peer: string,
+    // "files", "shell", "folders": the capability in the words people use.
+    what: string,
+    // "asked 2m ago", or "asked 2m ago · wants no end".
+    sub: string,
+    focused: bool,
+    lengths: [Choice],
+    picked: int,
+    busy: bool,
+    // What a screen reader says for the row.
+    spoken: string,
+}
+
+component AskCard inherits Rectangle {
+    in property <AskRow> ask;
+    in property <string> me;
+    callback pick(int);
+    callback accept-ask();
+    callback decline-ask();
+    callback details();
+    property <bool> choosing;
+    border-radius: Radius.control;
+    border-width: ask.focused ? 1px : 0px;
+    // The one accent: the ask the notification was clicked for.
+    border-color: Theme.acc;
+    accessible-role: list-item;
+    accessible-label: ask.spoken;
+    accessible-item-selectable: false;
+    VerticalLayout {
+        padding-left: ask.focused ? Space.s8 : 0px;
+        padding-right: ask.focused ? Space.s8 : 0px;
+        padding-top: Space.s8;
+        padding-bottom: 10px;
+        spacing: Space.s8;
+        // Who asks for what, with Details on the right of that line, so the
+        // controls row fits wide fonts (DejaVu Sans on Linux).
+        HorizontalLayout {
+            spacing: Space.s8;
+            VerticalLayout {
+                spacing: Space.s2;
+                horizontal-stretch: 1;
+                accessible-role: none;
+                Text {
+                    text: root.ask.peer + " asks for " + root.ask.what;
+                    font-size: TypeSize.body;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    overflow: elide;
+                }
+                Text {
+                    text: "on " + root.me + (root.ask.sub != "" ? " · " + root.ask.sub : "");
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                Button {
+                    kind: ButtonKind.quiet;
+                    height: 20px;
+                    text: "Details";
+                    spoken: "Details, in the dashboard";
+                    clicked => {
+                        root.details();
+                    }
+                }
+            }
+        }
+        // Decline before Accept: the first button grants nothing.
+        HorizontalLayout {
+            spacing: Space.s8;
+            SelectField {
+                choices: root.ask.lengths;
+                picked: root.ask.picked;
+                enabled: !root.ask.busy;
+                spoken: "How long " + root.ask.peer + " gets " + root.ask.what;
+                open <=> root.choosing;
+                pick(i) => {
+                    root.pick(i);
+                }
+            }
+            Button {
+                text: "Decline";
+                spoken: "Decline " + root.ask.peer + "'s ask for " + root.ask.what;
+                enabled: !root.ask.busy;
+                clicked => {
+                    root.decline-ask();
+                }
+            }
+            Button {
+                text: "Accept";
+                spoken: "Accept " + root.ask.peer + " for " + root.ask.lengths[root.ask.picked].label;
+                kind: ButtonKind.primary;
+                enabled: !root.ask.busy;
+                clicked => {
+                    root.accept-ask();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+        if root.choosing: SelectList {
+            choices: root.ask.lengths;
+            picked: root.ask.picked;
+            spoken: "Lengths";
+            chosen(i) => {
+                root.pick(i);
+                root.choosing = false;
+            }
+        }
+    }
+    // The rule under an unmarked ask.
+    if !ask.focused: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+        accessible-role: none;
+    }
+}
+
+export component Popover inherits Window {
+    in property <string> me: "this device";
+    in property <string> online: "";
+    in property <[AskRow]> asks;
+    // "loading" or "ok": what the body shows.
+    in property <string> phase: "loading";
+    in property <string> note: "";
+    // The confirmation line after Accept or Decline; status 1 applied,
+    // 2 not done, 3 plain (declined).
+    in property <string> status-text;
+    in property <int> status: 0;
+    // A rounded panel. On a transparent window (headless renders) the
+    // corners are clear; with os-rounds the OS cuts them.
+    in property <bool> rounded: false;
+    // The OS rounds the window itself (macOS layer mask): the window is
+    // painted fully opaque, so no pixel relies on alpha (the software
+    // renderer's macOS surface drops alpha).
+    in property <bool> os-rounds: false;
+    // A normal window with a frame (Wayland, or no point to open at).
+    in property <bool> framed: false;
+    // The scroll position that brings the clicked ask into view.
+    in property <length> focus-y: 0px;
+    out property <length> content-height: body.preferred-height;
+
+    callback pick(int, int);
+    callback accept-ask(int);
+    callback decline-ask(int);
+    // `window ROUTE`, `send` or `code`: the tray opens it.
+    callback open-view(string);
+    callback dismiss();
+
+    title: "tunlion";
+    no-frame: !framed;
+    always-on-top: !framed;
+    width: 340px;
+    height: min(max(body.preferred-height, 120px), 560px);
+    background: rounded && !os-rounds ? transparent : Theme.surf;
+    default-font-size: TypeSize.body;
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            background: Theme.surf;
+            border-radius: root.rounded ? Radius.panel : 0px;
+            border-width: root.framed ? 0px : 1px;
+            border-color: Theme.rule;
+            clip: true;
+            Flickable {
+                content-height: body.preferred-height;
+                content-y: max(min(-root.focus-y, 0px), self.height - body.preferred-height);
+                body := VerticalLayout {
+                    padding: Space.s16;
+                    spacing: 0px;
+                    // Header: the mark, whose this is, and how many are online.
+                    HorizontalLayout {
+                        spacing: 10px;
+                        accessible-role: none;
+                        Mark {
+                            y: (parent.height - 20px) / 2;
+                        }
+                        VerticalLayout {
+                            spacing: 1px;
+                            HorizontalLayout {
+                                spacing: Space.s4;
+                                Text {
+                                    text: "tunlion";
+                                    font-size: TypeSize.heading;
+                                    font-weight: 700;
+                                    color: Theme.ink;
+                                }
+                                Text {
+                                    text: "on " + root.me;
+                                    font-size: TypeSize.heading;
+                                    color: Theme.sub;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "From the command line";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                            }
+                        }
+                        Text {
+                            text: root.online;
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    if root.phase == "loading": Text {
+                        text: "Loading";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        height: 36px;
+                        vertical-alignment: center;
+                    }
+                    if root.note != "": Text {
+                        text: root.note;
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.phase == "ok" && root.asks.length == 0 && root.note == "": VerticalLayout {
+                        padding-top: Space.s16;
+                        padding-bottom: Space.s4;
+                        spacing: Space.s4;
+                        Text {
+                            text: "Nothing is waiting on you";
+                            font-size: TypeSize.body;
+                            color: Theme.ink;
+                        }
+                        Text {
+                            text: "New asks show here and as a notification";
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                        }
+                    }
+                    if root.asks.length > 0: VerticalLayout {
+                        SectionLabel {
+                            text: "WAITING ON YOU · " + root.asks.length;
+                            spoken: "Waiting on you, " + root.asks.length;
+                        }
+                        VerticalLayout {
+                            accessible-role: list;
+                            accessible-label: "Waiting on you, " + root.asks.length;
+                            for a[i] in root.asks: AskCard {
+                                ask: a;
+                                me: root.me;
+                                pick(k) => {
+                                    root.pick(i, k);
+                                }
+                                accept-ask => {
+                                    root.accept-ask(i);
+                                }
+                                decline-ask => {
+                                    root.decline-ask(i);
+                                }
+                                details => {
+                                    root.open-view("window asks");
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: Space.s8;
+                            accessible-role: none;
+                        }
+                        Text {
+                            text: "Accept allows the length picked. No end is set in Details.";
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // The confirmation line.
+                    if root.status != 0: HorizontalLayout {
+                        padding-top: 10px;
+                        spacing: Space.s8;
+                        accessible-role: text;
+                        accessible-label: root.status-text;
+                        if root.status == 1: Rectangle {
+                            width: 8px;
+                            accessible-role: none;
+                            StatusDot {
+                                y: 5px;
+                                tone: Theme.ok;
+                            }
+                        }
+                        Text {
+                            text: root.status-text;
+                            font-size: TypeSize.small;
+                            font-weight: root.status == 1 ? 600 : 400;
+                            color: root.status == 1 ? Theme.ok : root.status == 2 ? Theme.bad : Theme.sub;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
+                    }
+                    // The footer: the app's windows, through the tray.
+                    VerticalLayout {
+                        padding-top: Space.s16;
+                        spacing: Space.s8;
+                        HorizontalLayout {
+                            spacing: Space.s8;
+                            Button {
+                                text: "Send a file…";
+                                horizontal-stretch: 1;
+                                clicked => {
+                                    root.open-view("send");
+                                }
+                            }
+                            Button {
+                                text: "Make a code…";
+                                horizontal-stretch: 1;
+                                clicked => {
+                                    root.open-view("code");
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.rule;
+                            accessible-role: none;
+                        }
+                        HorizontalLayout {
+                            Button {
+                                kind: ButtonKind.quiet;
+                                text: "Open tunlion";
+                                clicked => {
+                                    root.open-view("window");
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}
