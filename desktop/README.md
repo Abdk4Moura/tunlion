@@ -295,6 +295,26 @@ What the table says:
   - macOS RSS counts the shared AppKit and dyld cache in every process,
     which is why its idle RSS is 65 MB while its footprint is 10 MB.
 
+**WebView2 arguments (measured, none kept).** Can extra WebView2 browser
+arguments bring the Windows window close to Electron's same-page 90 MB?
+Measured in CI on windows-latest (run 46593526335, PR #868) on the
+dashboard window and the popover:
+
+| Arguments (after Tauri's defaults) | Window USS | Window RSS | Popover USS | Popover RSS | WebView2 processes |
+|---|---|---|---|---|---|
+| none (Tauri defaults) | 135.5 | 340.3 | 121.3 | 310.0 | 6 |
+| `--renderer-process-limit=1 --disable-gpu` | 136.8 | 344.7 | 121.3 | 309.8 | 6 |
+| `--in-process-gpu` | 133.8 | 318.2 | 119.5 | 288.1 | 5 |
+| `--renderer-process-limit=1 --in-process-gpu` | 134.5 | 330.4 | 121.2 | 291.1 | 5 |
+
+- **Rendering:** every variant rendered the dashboard correctly, judged from CI
+  screenshots.
+- **Best result:** `--in-process-gpu` saves about 1.7 MB and one process.
+  That still leaves it about 44 MB above same-page Electron.
+- **Verdict: keep none.**
+  - The Windows ratchet stays where it is.
+  - The Windows default stays browser mode, which adds about 4 MB.
+
 **Sizes:**
 - Installers: deb and rpm 14.8 MB, AppImage 88 MB, Windows NSIS 9.9 MB,
   macOS dmg 12.2 MB.
