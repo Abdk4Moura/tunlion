@@ -28,7 +28,8 @@
 #      certificate, not an uncertified record.
 #   J  `dashboard --json` prints exactly one JSON line on stdout (api_version,
 #      port, url with the secret), nothing else, and the secret on no other
-#      stream; that secret opens a session.
+#      stream; that secret opens a session. When its stdin (a pipe) closes,
+#      it exits within about 2 s and its port is closed.
 #   X  the dashboard closes when the background service it started beside
 #      stops.
 set -uo pipefail
@@ -228,7 +229,10 @@ fi
 # ---------------------------------------------------------------------- J --
 say "J: dashboard --json prints one JSON line on stdout, and the secret nowhere else"
 JPORT=$((DPORT + 1))
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" dashboard --json --port "$JPORT" >"$WORK/dj.out" 2>"$WORK/dj.err" &
+# Its stdin is a pipe this script holds open (fd 7), as a desktop app's would
+# be: closing it is the parent going away, and the dashboard must end then.
+mkfifo "$WORK/dj.in"; exec 7<>"$WORK/dj.in"
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" dashboard --json --port "$JPORT" <"$WORK/dj.in" >"$WORK/dj.out" 2>"$WORK/dj.err" 7>&- &
 DJ=$!; FIX_PIDS+=($DJ)
 for _ in $(seq 1 40); do [ -s "$WORK/dj.out" ] && break; sleep 0.25; done
 JS=$(python3 - "$WORK/dj.out" "$JPORT" <<'PY'
@@ -243,15 +247,22 @@ PY
 )
 j1=000
 [ -n "$JS" ] && j1=$(code -X POST -H "Origin: http://127.0.0.1:$JPORT" -H 'Content-Type: application/json' --data "{\"secret\":\"$JS\"}" "http://127.0.0.1:$JPORT/api/session")
+# The parent goes away: close its stdin. It must exit within about 2 s and
+# leave nothing listening on its port.
+exec 7>&-
+jgone=no
+for _ in $(seq 1 10); do kill -0 "$DJ" 2>/dev/null || { jgone=yes; break; }; sleep 0.25; done
+jport=closed
+curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$JPORT/" && jport=open
 kill "$DJ" 2>/dev/null; wait "$DJ" 2>/dev/null
 jl=$(wc -l <"$WORK/dj.out" | tr -d ' ')
 leak=no
 [ -n "$JS" ] && grep -q "$JS" "$WORK/dj.err" && leak=yes
-echo "## stdout lines after stop: $jl, line: $(head -c 60 "$WORK/dj.out")..., session -> $j1, secret on stderr: $leak"
-if [ -n "$JS" ] && [ "$jl" = 1 ] && [ "$j1" = 200 ] && [ "$leak" = no ]; then
-  ok "J: --json printed one line (api_version, port, url) and nothing else on stdout; its secret opened a session; stderr never carried it"
+echo "## stdout lines after stop: $jl, line: $(head -c 60 "$WORK/dj.out")..., session -> $j1, secret on stderr: $leak, exited 2.5 s after stdin closed: $jgone, port after: $jport"
+if [ -n "$JS" ] && [ "$jl" = 1 ] && [ "$j1" = 200 ] && [ "$leak" = no ] && [ "$jgone" = yes ] && [ "$jport" = closed ]; then
+  ok "J: --json printed one line (api_version, port, url) and nothing else on stdout; its secret opened a session; stderr never carried it; it exited when its stdin closed and freed its port"
 else
-  bad "J dashboard --json (secret '${JS:0:6}', lines $jl, session $j1, leak $leak)"; cat "$WORK/dj.out" "$WORK/dj.err"
+  bad "J dashboard --json (secret '${JS:0:6}', lines $jl, session $j1, leak $leak, gone $jgone, port $jport)"; cat "$WORK/dj.out" "$WORK/dj.err"
 fi
 
 # ---------------------------------------------------------------------- X --

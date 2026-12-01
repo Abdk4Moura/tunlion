@@ -1077,7 +1077,9 @@ pub(crate) enum Cmd {
     /// opens no browser and prints one line on stdout once it listens,
     /// {"api_version":N,"port":P,"url":"http://127.0.0.1:P/#k=<secret>"}, and
     /// nothing else on stdout. The secret is only in that line's URL fragment
-    /// and works once. Then it serves until stopped.
+    /// and works once. Then it serves until stopped, or, when its stdin is
+    /// not a terminal, until stdin closes (the program that started it
+    /// exited): then it cancels a waiting code and closes its port.
     Dashboard {
         /// Print the link instead of opening a browser.
         #[arg(long)]
