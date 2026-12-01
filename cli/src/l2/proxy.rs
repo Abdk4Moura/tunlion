@@ -964,7 +964,9 @@ pub(super) async fn manage_cold_link(
         // connection, and a single-accept service must not lose it.
         #[cfg(feature = "forward-server")]
         if had_link {
-            if let Some((a, rport)) = &fwd {
+            // Not while a connection is open, nor once one got through (see
+            // `ForwardView::should_probe_on_reconnect`).
+            if let Some((a, rport)) = fwd.as_ref().filter(|(a, _)| a.view.should_probe_on_reconnect()) {
                 let (a, m, rport) = (a.handle(), mux.clone(), *rport);
                 tokio::spawn(async move { a.probe_verdict(super::probe_forward(&m, rport).await) });
             }

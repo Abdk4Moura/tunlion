@@ -235,6 +235,59 @@ impl PingMisses {
     }
 }
 
+// ---------------------------------------------------------------- keys --
+
+/// Turns bytes read from the terminal into key presses. A paste is never a
+/// key: text between ESC[200~ and ESC[201~ (bracketed paste) is skipped
+/// whatever the read sizes, and so is an unbracketed burst of several keys in
+/// one read. Escape sequences (arrows, Alt+key) are skipped whole, even when a
+/// read splits them. Pure.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct KeyParser {
+    in_paste: bool,
+    esc: Vec<u8>,
+}
+
+impl KeyParser {
+    pub(crate) fn feed(&mut self, buf: &[u8]) -> Vec<u8> {
+        let mut keys = Vec::new();
+        for &b in buf {
+            if !self.esc.is_empty() || b == 0x1b {
+                self.esc.push(b);
+                if self.esc.len() == 2 && self.esc[1] != b'[' {
+                    // ESC + key (Alt+key): neither is a key press.
+                    self.esc.clear();
+                } else if self.esc.len() >= 3 && (0x40..=0x7e).contains(&b) {
+                    match self.esc.as_slice() {
+                        b"\x1b[200~" => self.in_paste = true,
+                        b"\x1b[201~" => self.in_paste = false,
+                        _ => {}
+                    }
+                    self.esc.clear();
+                } else if self.esc.len() > 16 {
+                    self.esc.clear();
+                }
+                continue;
+            }
+            if !self.in_paste {
+                keys.push(b);
+            }
+        }
+        if keys.len() > 1 {
+            // Several keys in one read: an unbracketed paste, not a press.
+            keys.clear();
+        }
+        keys
+    }
+}
+
+/// Whether a panic on `thread` ends the process: one on the main thread does
+/// (the forward runs there); one in a runtime worker only ends its task, so
+/// the terminal must be left as the live panel needs it. Pure.
+pub(crate) fn panic_ends_process(thread: Option<&str>) -> bool {
+    thread == Some("main")
+}
+
 // --------------------------------------------------------------- panel --
 
 /// The path to the peer.
@@ -517,6 +570,11 @@ pub(crate) fn next_rate(prev_rate: f64, prev_total: u64, total: u64, dt: Duratio
     if r < 1.0 { 0.0 } else { r }
 }
 
+/// See `ForwardView::should_probe_on_reconnect`. Pure.
+pub(crate) fn reconnect_probe_wanted(open: u64, answered_conn: bool) -> bool {
+    open == 0 && !answered_conn
+}
+
 /// The ready sentence, said once: no doubled address, the far port named
 /// plainly. Pure.
 pub(crate) fn ready_sentence(lport: u16, peer: &str, rport: u16, here: &str) -> String {
@@ -578,6 +636,9 @@ struct Inner {
     links: LinkNotes,
     /// The forward is ending; nothing draws the panel again.
     finished: bool,
+    /// A real connection got through since the last refusal: the far service
+    /// is known to work, so a reconnect needs no probe.
+    answered_conn: bool,
     rate_at: Instant,
     rate_in_total: u64,
     rate_out_total: u64,
@@ -608,6 +669,7 @@ impl ForwardView {
                 refusals: RefusalTally::default(),
                 links: LinkNotes::default(),
                 finished: false,
+                answered_conn: false,
                 rate_at: Instant::now(),
                 rate_in_total: 0,
                 rate_out_total: 0,
@@ -634,6 +696,19 @@ impl ForwardView {
 
     pub(crate) fn panel_is_on(&self) -> bool {
         self.panel_on.load(Ordering::SeqCst)
+    }
+
+    /// The forward is ending.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.with(|i| i.finished)
+    }
+
+    /// Whether a link that came back should get a probe of the far port. Not
+    /// while connections are open (a single-accept service is busy with one,
+    /// and a probe would fail and paint it red mid-session), and not once a
+    /// real connection got through (the service is known to work).
+    pub(crate) fn should_probe_on_reconnect(&self) -> bool {
+        self.with(|i| reconnect_probe_wanted(i.panel.open, i.answered_conn))
     }
 
     pub(crate) fn set_keys(&self, on: bool) {
@@ -736,6 +811,7 @@ impl ForwardView {
             i.panel.port = PortState::Refused(reason.trim().to_string());
             let now = Instant::now();
             if conn {
+                i.answered_conn = false;
                 i.panel.refused_conns += 1;
                 i.panel.event(&stamp(), "connection refused");
                 i.refusals.refused(reason, now)
@@ -769,6 +845,7 @@ impl ForwardView {
                 }
                 return None;
             }
+            i.answered_conn = true;
             if i.refusals.answered() {
                 i.panel.event(&stamp(), "connected");
                 return Some(format!("tunlion: connected: {peer}:{rport} is answering"));
@@ -1171,6 +1248,55 @@ mod tests {
         assert_eq!(mode_from(true, true, true, false, true), Mode::Lines, "--json");
         assert_eq!(mode_from(true, true, false, true, true), Mode::Lines, "-q");
         assert_eq!(mode_from(true, true, false, false, false), Mode::Lines, "started with &");
+    }
+
+    #[test]
+    fn a_bracketed_paste_is_never_a_key_whatever_the_reads() {
+        let mut k = KeyParser::default();
+        assert_eq!(k.feed(b"q"), b"q".to_vec());
+        assert_eq!(k.feed(b"c"), b"c".to_vec());
+        // A paste split over reads, with a lone q in the middle of it.
+        assert!(k.feed(b"\x1b[20").is_empty());
+        assert!(k.feed(b"0~").is_empty());
+        assert!(k.feed(b"q").is_empty(), "a q inside a paste");
+        assert!(k.feed(b"some text").is_empty());
+        assert!(k.feed(b"\x1b[201~").is_empty());
+        assert_eq!(k.feed(b"q"), b"q".to_vec(), "after the paste, keys again");
+    }
+
+    #[test]
+    fn escape_sequences_and_bursts_are_not_keys() {
+        let mut k = KeyParser::default();
+        assert!(k.feed(b"\x1b[A").is_empty(), "an arrow");
+        assert!(k.feed(b"\x1bq").is_empty(), "Alt+q");
+        assert!(k.feed(b"qc").is_empty(), "an unbracketed burst");
+        assert_eq!(k.feed(b"c"), b"c".to_vec());
+    }
+
+    #[test]
+    fn only_a_main_thread_panic_restores_the_terminal() {
+        assert!(panic_ends_process(Some("main")));
+        assert!(!panic_ends_process(Some("tokio-runtime-worker")));
+        assert!(!panic_ends_process(None));
+    }
+
+    #[test]
+    fn a_reconnect_probe_waits_for_an_idle_unproven_service() {
+        assert!(reconnect_probe_wanted(0, false));
+        assert!(!reconnect_probe_wanted(1, false), "a connection is open");
+        assert!(!reconnect_probe_wanted(0, true), "a connection got through");
+    }
+
+    #[test]
+    fn a_refusal_after_an_answer_makes_the_probe_wanted_again() {
+        let v = ForwardView::new(1, "d", 2, Mode::Lines);
+        assert!(v.should_probe_on_reconnect());
+        v.answered(false);
+        assert!(!v.should_probe_on_reconnect());
+        v.refused(NL);
+        assert!(v.should_probe_on_reconnect());
+        v.conn_open();
+        assert!(!v.should_probe_on_reconnect());
     }
 
     #[test]

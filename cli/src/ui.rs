@@ -562,9 +562,61 @@ fn clear_live() {
 /// (`send f --to b 2>&1 | head -1`) must not end the work. The write error is
 /// dropped; the command finishes and exits with its real result.
 fn err_write(s: &str) {
+    // A process that redraws a live block hands every stderr write to one
+    // writer thread (`queue_stderr`): a paused terminal (Ctrl-S, a stalled
+    // ssh) then blocks that thread only, never a caller holding a lock that a
+    // signal path needs. Order is kept: one queue, one writer.
+    if let Some(q) = STDERR_QUEUE.get() {
+        PENDING.fetch_add(1, Ordering::SeqCst);
+        if q.send(s.to_string()).is_ok() {
+            return;
+        }
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
     let mut e = std::io::stderr().lock();
     let _ = e.write_all(s.as_bytes());
     let _ = e.flush();
+}
+
+/// Write `s` to stderr as is (a terminal mode escape), in order with every
+/// other line this process prints.
+pub fn write_raw(s: &str) {
+    err_write(s);
+}
+
+static STDERR_QUEUE: OnceLock<std::sync::mpsc::Sender<String>> = OnceLock::new();
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// From now on, this process writes stderr through one writer thread. For a
+/// command that redraws a live block: no caller ever blocks on the terminal.
+pub fn queue_stderr() {
+    STDERR_QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for s in rx {
+                let mut e = std::io::stderr().lock();
+                let _ = e.write_all(s.as_bytes());
+                let _ = e.flush();
+                drop(e);
+                PENDING.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        tx
+    });
+}
+
+/// Wait, at most `limit`, for queued stderr to reach the terminal. Called
+/// before an exit so the last lines are not lost; bounded so a paused
+/// terminal cannot hold the exit forever. True when everything was written.
+pub fn flush_stderr(limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while PENDING.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 // Sticky status (C22): an open question or countdown survives interleaved

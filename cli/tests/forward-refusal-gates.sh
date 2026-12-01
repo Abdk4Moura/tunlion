@@ -16,8 +16,12 @@
 #   B  and the user is told the peer refused, with the reason              (#232)
 #   C  it never claims "ready" or that the peer forwarded anything         (#232)
 #   D  with L2 ON and a live target, the same forward still works          (control)
-#   E  with L2 ON and NOTHING on the remote port, the forward stays up and
-#      reports the refusal on its own stderr for EACH failed connection
+#   E  with L2 ON and NOTHING on the remote port, the forward stays up,
+#      explains the refusal ONCE on its own stderr, and counts every failed
+#      connection (and only connections, never its probes) in its exit line
+#   F  with a local daemon that has NO link to the (offline) peer, the forward
+#      says it is listening with no link, and claims neither "ready" nor any
+#      success (gate C's question for the warm path)
 #
 # D is the control that matters. A, B and C could all be satisfied by a build
 # that refuses everything, which would "pass" while destroying the feature.

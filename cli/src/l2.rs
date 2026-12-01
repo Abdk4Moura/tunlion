@@ -2643,6 +2643,7 @@ pub async fn forward_cmd(
             Some(reason) = denied_rx.recv() => {
                 panel_teardown(&view);
                 crate::ui::critical(&forward_denied_line(peer, rport, &reason));
+                crate::ui::flush_stderr(Duration::from_millis(800));
                 std::process::exit(FORWARD_DENIED_EXIT);
             }
             Some(key) = async {
@@ -2799,7 +2800,8 @@ async fn watch_daemon_link(act: ForwardActivity, linked: bool, probed_at_start: 
             Ok(facts) => {
                 let turn = ping.observe(true);
                 act.view.link_up(Some(facts["route"].as_str().unwrap_or("link")));
-                if turn == Some(PingTurn::Up) || owe_probe {
+                let reconnect = turn == Some(PingTurn::Up) && act.view.should_probe_on_reconnect();
+                if reconnect || owe_probe {
                     owe_probe = false;
                     let probe = match crate::ctl::forward_probe(&act.peer, act.rport).await {
                         Some(Ok(())) => ForwardProbe::Accepted,
@@ -2895,6 +2897,9 @@ fn start_panel(
 ) -> Option<tokio::sync::mpsc::UnboundedReceiver<PanelKey>> {
     use std::io::IsTerminal;
     panel_term::install_panic_hook();
+    // Every stderr write goes through one writer thread from here, so a
+    // paused terminal never blocks a lock holder (and so never a signal path).
+    crate::ui::queue_stderr();
     let keys = std::io::stdin().is_terminal();
     {
         let v = view.clone();
@@ -2936,6 +2941,9 @@ fn start_panel(
                             crate::ui::block_clear_screen();
                             crate::ui::critical(&header);
                             narrowed = false;
+                        }
+                        if v.is_finished() || panel_term::TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
                         }
                         if keys {
                             panel_term::keys_on();
@@ -3005,8 +3013,14 @@ fn start_panel(
 /// the panel was (on a plain stream, after the last line). Safe more than once.
 #[cfg(feature = "forward-server")]
 fn panel_teardown(view: &crate::forward_view::ForwardView) {
+    // First: from here nothing may turn keys back on (the ticker could be
+    // between its foreground check and `keys_on`).
+    panel_term::TEARING_DOWN.store(true, Ordering::SeqCst);
     panel_term::keys_off();
     view.finish(panel_term::foreground(2));
+    // The last lines are queued (ui::queue_stderr): let them reach the
+    // terminal, but never wait on a paused one (Ctrl-S, a stalled ssh).
+    crate::ui::flush_stderr(Duration::from_millis(800));
 }
 
 /// The few terminal calls the forward panel makes. Unix: termios and process
@@ -3024,6 +3038,8 @@ mod panel_term {
     pub(super) static KEYS: AtomicBool = AtomicBool::new(false);
     /// Between Ctrl-Z and the stop: the ticker must not put the panel back.
     pub(super) static SUSPENDING: AtomicBool = AtomicBool::new(false);
+    /// The forward is exiting: keys stay off for good.
+    pub(super) static TEARING_DOWN: AtomicBool = AtomicBool::new(false);
 
     /// Undoes `keys_on` when the forward's scope ends.
     pub(super) struct Guard;
@@ -3047,23 +3063,13 @@ mod panel_term {
         true
     }
 
-    /// `f` with SIGTTOU ignored, so restoring the terminal from the background
-    /// does not stop the process.
-    #[cfg(unix)]
-    fn without_ttou<R>(f: impl FnOnce() -> R) -> R {
-        // SAFETY: swaps one signal disposition and restores it.
-        unsafe {
-            let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-            let r = f();
-            libc::signal(libc::SIGTTOU, old);
-            r
-        }
-    }
-
     /// Keys on: ICANON and ECHO off on stdin, ISIG kept, bracketed paste on.
     /// Only from the foreground (a background tcsetattr would stop us).
     #[cfg(unix)]
     pub(super) fn keys_on() -> bool {
+        if TEARING_DOWN.load(Ordering::SeqCst) {
+            return false;
+        }
         if KEYS.load(Ordering::SeqCst) {
             return true;
         }
@@ -3083,11 +3089,14 @@ mod panel_term {
             if libc::tcsetattr(0, libc::TCSANOW, &n) != 0 {
                 return false;
             }
-            *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+            // Keep the FIRST settings seen: after a stop and `fg` the shell
+            // may hand back this process's own changed settings, and those
+            // are not what the user's terminal had.
+            SAVED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(t);
         }
-        // A paste arrives wrapped (ESC [200~ ... ESC [201~), so it reads as a
-        // burst, never as a key.
-        eprint!("\x1b[?2004h");
+        // A paste arrives wrapped (ESC [200~ ... ESC [201~), so `KeyParser`
+        // can skip it whole.
+        crate::ui::write_raw("\x1b[?2004h");
         KEYS.store(true, Ordering::SeqCst);
         true
     }
@@ -3104,13 +3113,22 @@ mod panel_term {
         }
         #[cfg(unix)]
         {
+            // Only the foreground writes the terminal back. In the background
+            // (stopped with `kill -STOP`, then `bg`) the shell owns it and has
+            // its own settings in force: writing ours would clobber them. The
+            // saved copy is kept for a later return to the foreground.
+            if !foreground(0) {
+                return;
+            }
             let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(t) = saved {
                 // SAFETY: restoring settings read from the same descriptor.
-                without_ttou(|| unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) });
+                unsafe {
+                    libc::tcsetattr(0, libc::TCSANOW, &t);
+                }
             }
             if foreground(2) {
-                eprint!("\x1b[?2004l");
+                crate::ui::write_raw("\x1b[?2004l");
             }
         }
     }
@@ -3121,8 +3139,15 @@ mod panel_term {
         ONCE.call_once(|| {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                keys_off();
-                crate::ui::block_forget();
+                // Only a panic that ends the process restores the terminal. A
+                // runtime worker's panic ends one task; the panel and its
+                // keys carry on and must stay as they are.
+                if crate::forward_view::panic_ends_process(std::thread::current().name()) {
+                    TEARING_DOWN.store(true, Ordering::SeqCst);
+                    keys_off();
+                    crate::ui::block_forget();
+                    crate::ui::flush_stderr(std::time::Duration::from_millis(200));
+                }
                 previous(info);
             }));
         });
@@ -3130,10 +3155,11 @@ mod panel_term {
 
     /// Read single key presses from stdin while keys are on and this process
     /// is in the foreground (a background read would stop it with SIGTTIN).
-    /// A read of more than one byte is a paste or an escape sequence: ignored.
+    /// `KeyParser` drops pastes and escape sequences.
     #[cfg(unix)]
     pub(super) fn spawn_reader(tx: tokio::sync::mpsc::UnboundedSender<super::PanelKey>) {
         std::thread::spawn(move || {
+            let mut parser = crate::forward_view::KeyParser::default();
             loop {
                 if tx.is_closed() {
                     return;
@@ -3154,16 +3180,18 @@ mod panel_term {
                 if n == 0 {
                     return; // stdin closed
                 }
-                if n != 1 {
+                if n < 0 {
                     continue;
                 }
-                let key = match buf[0] {
-                    b'q' | b'Q' => super::PanelKey::Quit,
-                    b'c' | b'C' => super::PanelKey::Copy,
-                    _ => continue,
-                };
-                if tx.send(key).is_err() {
-                    return;
+                for b in parser.feed(&buf[..n as usize]) {
+                    let key = match b {
+                        b'q' | b'Q' => super::PanelKey::Quit,
+                        b'c' | b'C' => super::PanelKey::Copy,
+                        _ => continue,
+                    };
+                    if tx.send(key).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -3420,6 +3448,15 @@ mod forward_refusal_tests {
         assert!(l.contains("access revoked"), "{l}");
         assert!(l.contains("exit 4"), "{l}");
         assert!(l.contains("bravo:8000"), "{l}");
+    }
+
+    /// Once teardown has begun, nothing can turn keys back on: the ticker may
+    /// be between its foreground check and `keys_on` when Ctrl-C or q lands.
+    #[test]
+    fn keys_stay_off_once_teardown_begins() {
+        super::panel_term::TEARING_DOWN.store(true, Ordering::SeqCst);
+        assert!(!super::panel_term::keys_on());
+        assert!(!super::panel_term::KEYS.load(Ordering::SeqCst));
     }
 
     #[test]
