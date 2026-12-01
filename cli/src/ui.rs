@@ -579,6 +579,70 @@ fn paint_live(line: &str) {
     LIVE.store(true, Ordering::Relaxed);
 }
 
+// ------------------------------------------------------------ live block --
+// A multi-row panel redrawn in place at the bottom of the terminal (the
+// running `forward`). Other lines print ABOVE it: `emit` erases the block,
+// writes its line, and draws the block again, so nothing scrolls through it.
+
+/// The rows on screen now (how many to rewind) and the rows to redraw.
+static BLOCK: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// The bytes that rewind and erase a block of `rows` rows drawn with no
+/// trailing newline, leaving the cursor at column 0 of its first row. Pure.
+pub fn block_rewind(rows: usize) -> String {
+    if rows == 0 {
+        return String::new();
+    }
+    let mut s = String::from("\r\x1b[2K");
+    for _ in 1..rows {
+        s.push_str("\x1b[1A\x1b[2K");
+    }
+    s
+}
+
+/// The frame for `rows`: each row erased before it is written (a shorter
+/// row leaves nothing of the longer one), joined with CR LF so the block
+/// draws the same in raw and cooked mode. Pure.
+pub fn block_frame(rows: &[String]) -> String {
+    let mut s = String::new();
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            s.push_str("\r\n");
+        }
+        s.push_str("\x1b[2K");
+        s.push_str(r);
+    }
+    s
+}
+
+/// Draw (or redraw) the live block. Live terminals only; a no-op elsewhere.
+pub fn block_show(rows: &[String]) {
+    if !caps().live || PTY_OWNED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut b) = BLOCK.lock() else { return };
+    clear_live();
+    let prev = b.as_ref().map(|r| r.len()).unwrap_or(0);
+    // One write per frame, so the redraw never flickers row by row.
+    let mut out = block_rewind(prev);
+    out.push_str(&block_frame(rows));
+    err_write(&out);
+    *b = Some(rows.to_vec());
+}
+
+/// Erase the live block and stop redrawing it.
+pub fn block_end() {
+    let Ok(mut b) = BLOCK.lock() else { return };
+    if let Some(rows) = b.take() {
+        err_write(&block_rewind(rows.len()));
+    }
+}
+
+/// Whether a live block owns the bottom of the terminal.
+pub fn block_active() -> bool {
+    BLOCK.lock().map(|b| b.is_some()).unwrap_or(false)
+}
+
 // ------------------------------------------------------------- broken pipe --
 
 /// A reader that stopped reading is not a failure of this command.
@@ -686,6 +750,17 @@ fn emit(line: &str) {
         return;
     }
     clear_live();
+    // A live block (the forward panel) stays at the bottom: rewind it, print
+    // this line where it was, and draw it again below.
+    if let Ok(b) = BLOCK.lock() {
+        if let Some(rows) = b.as_ref() {
+            let mut out = block_rewind(rows.len());
+            out.push_str(&terminal_line(&line, true));
+            out.push_str(&block_frame(rows));
+            err_write(&out);
+            return;
+        }
+    }
     err_write(&terminal_line(&line, RAW.load(Ordering::Acquire)));
     if let Ok(s) = STICKY.lock() {
         if let Some(st) = s.as_ref() {
@@ -895,7 +970,7 @@ pub fn trace(line: &str) {
 /// keypress) outranks transients, progress bars wait their turn rather than
 /// hiding the question (C23: users answered questions they couldn't see).
 pub fn status(line: &str) {
-    if !caps().live || PTY_OWNED.load(Ordering::Acquire) {
+    if !caps().live || PTY_OWNED.load(Ordering::Acquire) || block_active() {
         return;
     }
     if let Ok(s) = STICKY.lock() {
@@ -1308,6 +1383,30 @@ pub fn qr_too_tall_note(url: &str, rows_used: usize) -> Option<String> {
     (rows_used + rows > height).then(|| {
         format!("(the QR needs {rows} rows and this window has {height}; the top would be cut off)")
     })
+}
+
+#[cfg(test)]
+mod live_block_tests {
+    use super::{block_frame, block_rewind};
+
+    /// Rewinding N rows clears the row the cursor is on and climbs N-1 more,
+    /// so a redraw starts exactly where the block began.
+    #[test]
+    fn rewind_climbs_one_less_than_the_rows_drawn() {
+        assert_eq!(block_rewind(0), "");
+        assert_eq!(block_rewind(1), "\r\x1b[2K");
+        assert_eq!(block_rewind(3), "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K");
+    }
+
+    /// Rows are joined with CR LF (correct in raw and cooked mode), each is
+    /// erased before it is written, and there is no trailing newline, which
+    /// is what `block_rewind` assumes.
+    #[test]
+    fn a_frame_erases_each_row_and_ends_on_the_last() {
+        let f = block_frame(&["a".to_string(), "bb".to_string()]);
+        assert_eq!(f, "\x1b[2Ka\r\n\x1b[2Kbb");
+        assert!(!f.ends_with('\n'));
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,23 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- `tunlion forward` is a status view, not a log. At a terminal it draws a
+  small panel that updates in place: whether the far side is reachable
+  (green), being tried (amber, with the attempt and the wait) or refusing
+  (red, with the reason and a Hint row saying what to do), the local and
+  remote address, how long the link has been up, open and total
+  connections, and traffic with its rate. `q` quits, `c` copies the local
+  address. Color only marks the state, and the state is always written out,
+  so it reads the same with `NO_COLOR` or `--color never`. It checks the far
+  port as soon as a link exists, so "nothing is listening on dovm port
+  13389" shows before any client connects. Piped or under `-q`, it prints
+  plain lines as before, but a refused port is explained once and then
+  counted ("still refused, 20 tries in 40 s"), a flapping link is folded
+  into one line per minute, and the first connection that gets through
+  says so. The ready line names each address once: "Open localhost:13389
+  on this Mac to reach dovm's port 13389." The internal
+  `l2: link reader exited ...` line now shows only with `-v`.
+
 - The device list tells the truth about who is reachable. A device with a
   live link from any process on this one (for example a `tunlion shell`
   you are typing into) is online, and its last-seen time keeps up with it;

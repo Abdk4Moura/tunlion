@@ -1042,15 +1042,16 @@ fn is_idle_timeout(e: &quinn::ReadExactError) -> bool {
     )
 }
 
+/// A link reader ended on an error. An internal of the transport: the user
+/// learns the consequence from the command's own wording (a forward's Status
+/// row, a shell's reconnect, a send's resume), so the raw line is `-v` only.
+/// It printed at the default level for a primary link, and a running
+/// `forward` showed `l2: link reader exited ... read-error(hdr)` between its
+/// own lines every time the link dropped.
 fn note_reader_exit(peer_id: &str, primary: bool, reason: &str, frames: u64, dead: bool) {
-    let line = format!(
+    crate::hooks::debug(&format!(
         "l2: link reader exited peer={peer_id} primary={primary} reason={reason} frames={frames} dead={dead}"
-    );
-    if primary {
-        crate::hooks::say(&line);
-    } else {
-        crate::hooks::debug(&line);
-    }
+    ));
 }
 
 /// The link's read loop, as a future that does nothing until it is spawned.
@@ -1883,7 +1884,7 @@ pub async fn race_connect_answered(
                     crate::hooks::debug(&format!("tunlion: observed-address exchange failed ({e}); skipping"));
                 }
                 Err(_) => {
-                    crate::hooks::say("tunlion: peer agreed to the observed-address exchange but never sent the frame; skipping (inconsistent older build)");
+                    crate::hooks::debug("tunlion: peer agreed to the observed-address exchange but never sent the frame; skipping (inconsistent older build)");
                 }
             }
         } else {

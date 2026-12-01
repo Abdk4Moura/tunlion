@@ -785,7 +785,7 @@ async fn serve_mesh_connect(
         } else {
             let (tx, rx) = tokio::sync::watch::channel::<Option<Arc<Mux>>>(None);
             let (s, pr) = (server.to_string(), peer.clone());
-            tokio::spawn(async move { manage_cold_link(s, pr, relay, tx).await });
+            tokio::spawn(async move { manage_cold_link(s, pr, relay, tx, None).await });
             map.insert(peer.clone(), rx.clone());
             rx
         }
@@ -824,9 +824,9 @@ async fn serve_mesh_connect(
 /// the forward says so, instead of holding the client open indefinitely.
 /// Never propagates errors to the accept loop.
 #[cfg(feature = "forward-server")]
-pub(super) async fn serve_cold_connection(
+pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut rx: tokio::sync::watch::Receiver<Option<Arc<Mux>>>,
-    sock: TcpStream,
+    sock: S,
     rport: u16,
     // #232/#268: `forward`'s user is watching a terminal and needs to know the
     // peer refused, or cannot be reached.
@@ -849,6 +849,7 @@ pub(super) async fn serve_cold_connection(
         match open_stream_verified_reason(&mux, rport, left).await {
             WarmOpen::Opened(sid, first, rx_pipe) => {
                 activity.reachable();
+                activity.answered();
                 serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None).await;
                 // The acceptor's `l2-close{err}` landed in `close_err` before the
                 // pipe was dropped (on_close orders it that way deliberately), so
@@ -888,32 +889,51 @@ pub(super) async fn manage_cold_link(
     peer: String,
     relay: bool,
     tx: tokio::sync::watch::Sender<Option<Arc<Mux>>>,
+    // `forward`'s view and far port: link state is reported there (the
+    // panel's Status row, or folded lines on a pipe) instead of as a scroll of
+    // "waiting for known device" / "recovered" pairs. The SOCKS proxy passes
+    // None and keeps its transient status line.
+    view: Option<(crate::forward_view::ForwardView, u16)>,
 ) {
     let mut backoff_ms = 500u64;
     let mut had_link = false; // distinguishes first bring-up from a recovery
+    let mut attempt = 0u32;
+    // A forward owns its own wording, so its bring-up is silent ("reconnect"
+    // roles print no waiting / still-reaching lines).
+    let role = if view.is_some() { "reconnect-forward" } else { "init" };
     loop {
-        // (Re)establish. Transient states (retrying / reconnecting) update ONE
-        // status line in place via ui::status; only real transitions (recovered)
-        // print a permanent line via ui::say, which clears the live status line.
-        let mux = match bring_up_to_known(&server, &peer, relay, "init").await {
+        attempt += 1;
+        let mux = match bring_up_to_known(&server, &peer, relay, role).await {
             Ok((t, rx, guard, mut diag)) => {
                 guard.forget();
                 diag.up("tunnel", "datachannel-or-direct");
+                let route = if t.quic_connection().is_some() { "direct" } else { "webrtc" };
                 let m = Mux::new(t, crate::host_impl::cli_host());
                 tokio::spawn(pump_initiator(rx, m.clone()));
+                if let Some((v, _)) = &view {
+                    v.link_up(Some(route));
+                }
                 m
             }
             Err(e) => {
-                crate::ui::status(&format!(
-                    "tunlion: reaching {peer} failed ({e}), retrying..."
-                ));
+                let wait = backoff_ms.div_ceil(1000);
+                match &view {
+                    Some((v, _)) => {
+                        crate::ui::debug(&format!("tunlion: reaching {peer} failed ({e}), retrying..."));
+                        v.link_down(attempt, Some(wait));
+                    }
+                    None => crate::ui::status(&format!(
+                        "tunlion: reaching {peer} failed ({e}), retrying..."
+                    )),
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(8000);
                 continue;
             }
         };
         backoff_ms = 500;
-        if had_link {
+        attempt = 0;
+        if had_link && view.is_none() {
             crate::ui::say(&format!("tunlion: link to {peer} recovered"));
         }
         had_link = true;
@@ -921,15 +941,37 @@ pub(super) async fn manage_cold_link(
             return; // forward command gone
         }
         // Watch liveness; a dead transport means the link dropped under us.
+        // While the far port refuses, ask it again every few seconds, so the
+        // forward turns green when the service there starts.
+        #[cfg(feature = "forward-server")]
+        let mut last_probe = Instant::now();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if tx.is_closed() {
                 return;
             }
             if !mux.transport().is_alive() {
-                crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting..."));
+                match &view {
+                    Some((v, _)) => v.link_down(1, None),
+                    None => crate::ui::status(&format!("tunlion: link to {peer} lost, reconnecting...")),
+                }
                 let _ = tx.send(None);
                 break;
+            }
+            #[cfg(feature = "forward-server")]
+            if let Some((v, rport)) = &view {
+                if v.is_refused() && last_probe.elapsed() >= Duration::from_secs(5) {
+                    last_probe = Instant::now();
+                    match super::probe_forward(&mux, *rport).await {
+                        super::ForwardProbe::Accepted => v.answered(true),
+                        super::ForwardProbe::Refused(r)
+                            if classify_forward_refusal(&r) != ForwardRefusal::Policy =>
+                        {
+                            v.probe_refused(&r)
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }

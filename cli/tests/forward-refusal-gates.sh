@@ -245,18 +245,30 @@ fi
 # ---------------------------------------------------------------- gate E
 say "forward-refusal gate E: L2 ON, nothing listening on the remote port"
 # 39998: nothing listens there. The forward must still start (a service may come
-# up later), and each client that gets an empty reply must be told why, on the
-# forward's own stderr, every time (not once, and not only in a peer's log).
-run_forward 39803 39998 2
+# up later), and the refusals must reach the forward's own stderr, not only a
+# peer's log. The contract changed with the forward status view: a browser
+# retrying a dead port used to scroll one identical line per connection, so the
+# FIRST refusal is explained (what it means, what to do) and every later one is
+# COUNTED, reported as "still refused, N tries in S s" at most once per summary
+# window. The window is shortened here so the count shows inside this run, and
+# the gate demands both halves: exactly one explanation, and a count that
+# includes the failed connections (a count that stopped at the startup probe
+# would mean the connections went unreported).
+export TUNLION_FORWARD_SUMMARY_SECS=1
+run_forward 39803 39998 3
+unset TUNLION_FORWARD_SUMMARY_SECS
 fwd3=$(tr -d '\r' <"$WORK/fwd-39803.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
 echo "## forward said:"; printf '%s\n' "$fwd3" | grep -avE '^\s*$' | sed 's/^/   /' | tail -8
-nref=$(printf '%s\n' "$fwd3" | grep -c 'refused the connection' || true)
+nexp=$(printf '%s\n' "$fwd3" | grep -c 'nothing is listening on bravo port 39998' || true)
+ntries=$(printf '%s\n' "$fwd3" | sed -n 's/.*still refused, \([0-9]*\) tries.*/\1/p' | sort -n | tail -1)
 if [ "${FORWARD_UP:-0}" -ne 1 ]; then
   bad "gateE: the forward did not stay up for a merely closed remote port"
-elif [ "$nref" -ge 2 ]; then
-  ok "gateE: each failed connection reported its refusal on stderr ($nref)"
+elif [ "$nexp" -ne 1 ]; then
+  bad "gateE: $nexp explanations of the refusal (want exactly one, then a count)"
+elif [ "${ntries:-0}" -lt 3 ]; then
+  bad "gateE: refusal count ${ntries:-none} for 3 failed connections (want at least 3 counted)"
 else
-  bad "gateE: $nref refusal lines for 2 failed connections (want one per connection)"
+  ok "gateE: the refusal was explained once and counted ($ntries tries)"
 fi
 
 echo
