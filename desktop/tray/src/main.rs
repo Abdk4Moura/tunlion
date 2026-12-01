@@ -14,6 +14,8 @@ mod autostart;
 mod cmdline;
 mod icon;
 mod model;
+mod notice;
+mod notifier;
 mod platform;
 
 #[cfg(target_os = "linux")]
@@ -56,6 +58,7 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Ev>();
     let (poll_tx, poll_rx) = mpsc::channel::<()>();
     let mut core = app::Core::new(poll_tx);
+    core.set_events(tx.clone());
     // `--open VIEW`: the launcher started this tray and wants a window, too.
     if let Some(i) = args.iter().position(|a| a == "--open") {
         let v = match args.get(i + 1).map(String::as_str) {

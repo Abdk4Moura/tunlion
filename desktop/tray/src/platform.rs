@@ -35,8 +35,9 @@ pub fn reduced_motion() -> bool {
     false
 }
 
-/// A desktop notification, used where there is no tray icon (GNOME without
-/// the AppIndicator extension). Best effort: notify-send, else gdbus.
+/// A plain desktop notification, for the few lines that need no answer, and
+/// for asks where notifier.rs found no notification service. Best effort:
+/// notify-send, else gdbus.
 pub fn notify(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -51,7 +52,8 @@ pub fn notify(title: &str, body: &str) {
                     "call", "--session", "--dest", "org.freedesktop.Notifications",
                     "--object-path", "/org/freedesktop/Notifications",
                     "--method", "org.freedesktop.Notifications.Notify",
-                    "tunlion", "0", "", title, body, "[]", "{}", "-1",
+                    // A timeout of 8 s: gdbus reads "-1" as an option.
+                    "tunlion", "0", "", title, body, "[]", "{}", "8000",
                 ])
                 .stdout(std::process::Stdio::null())
                 .status();

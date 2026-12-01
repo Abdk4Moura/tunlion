@@ -29,6 +29,8 @@ pub enum Cmd {
     RestartOnBundled,
     CheckUpdate,
     Quit,
+    /// A notification's button or body was pressed (notice.rs).
+    Notice { key: String, act: crate::notice::Act },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
