@@ -49,9 +49,10 @@ pub fn exe_dir() -> PathBuf {
 
 /// The tray's helper app inside the macOS bundle, relative to `Contents`.
 /// It has its own Info.plist (`com.autumated.tunlion.tray`, LSUIElement)
-/// and its own signature. On macOS 26 a menu-bar item needs a process that
-/// is the main executable of its bundle: a second binary in
-/// `Contents/MacOS`, which is what the tray was, never gets one.
+/// and its own signature. The tray used to be a second binary in
+/// `Contents/MacOS` that the main app exec'd into; on macOS 26 such a
+/// process, still carrying the main app's LaunchServices identity, gets no
+/// menu-bar item (CI reproduces it: scripts/macos-tray-check.sh, run C2).
 pub const TRAY_HELPER: &str = "Helpers/tunlion-tray.app";
 
 /// `X.app/Contents/Helpers/Y.app/Contents/MacOS` -> `X.app/Contents/MacOS`.

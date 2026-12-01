@@ -5,11 +5,15 @@
 #
 # On macOS 26 a status item lives in a scene the menu bar (MenuBarAgent)
 # hands out. When it refuses one, AppKit asks again about once a second,
-# each time logging "Requesting scene ... com.apple.appkit.status-items" and
-# "Error creating ...", and the icon never appears. This script launches the
-# tray, watches the unified log for its process over about 12 s, and counts:
+# each time logging "Requesting scene", "Error creating <FBSScene ...>" and
+# "No scene exists", and the icon never appears. (The scene identity is
+# com.apple.appkit.status-items:<UUID> on some builds and
+# com.apple.controlcenter:<UUID> on others, so it is not matched.) This
+# script launches the tray, watches the unified log for its process over
+# about 12 s, and counts:
 # - status items the tray created (tray.log): exactly 1;
-# - scene requests: at most 2 (one is normal; the refusal loop is ~1/s);
+# - scene requests: at most 3 (2 on a healthy macOS 26.7 run; the refusal
+#   loop is about 1 a second);
 # - scene errors: 0.
 #
 # Gated (both are how the app starts the tray):
@@ -92,14 +96,14 @@ run() {
   req=$(grep -c 'Requesting scene' "$oslog" || true)
   err=$(grep -c 'Error creating' "$oslog" || true)
   none=$(grep -c 'No scene exists' "$oslog" || true)
-  seen=$(grep -c 'status-items' "$oslog" || true)
+  seen=$(grep -cE 'Requesting scene|Error creating|No scene exists' "$oslog" || true)
   created=$(grep -c 'status item created' "$state/tray.log" 2>/dev/null || true)
   failed=$(grep -c 'status item NOT created' "$state/tray.log" 2>/dev/null || true)
   at=$(grep 'tray icon: status item at\|no position' "$state/tray.log" 2>/dev/null | tail -1 | cut -d' ' -f2- || true)
   echo "== $name: pid ${pid:-none} ($path)"
-  echo "   created $created, build errors $failed, scene requests $req, scene errors $err, 'no scene' $none, status-items lines $seen"
+  echo "   created $created, build errors $failed, scene requests $req, scene errors $err, 'no scene' $none, scene lines $seen"
   echo "   $at"
-  grep -E 'status-items|Error creating|No scene' "$oslog" | head -6 | cut -c1-300
+  grep -E 'Requesting scene|Error creating|No scene' "$oslog" | head -6 | cut -c1-300
   echo "   tray.log:"; sed 's/^/     /' "$state/tray.log" 2>/dev/null | tail -8
   echo "| $name | ${gated} | ${created:-0} | ${req} | ${err} | ${at:-} |" >> "$summary"
   total_seen=$((total_seen + seen))
@@ -109,7 +113,7 @@ run() {
     [ "${created:-0}" -eq 1 ] || bad "$name: the tray created $created status items (tray.log), want exactly 1"
     [ "${failed:-0}" -eq 0 ] || bad "$name: TrayIconBuilder::build failed (tray.log)"
     [ "$err" -eq 0 ] || bad "$name: the menu bar refused the status item's scene $err times"
-    [ "$req" -le 2 ] || bad "$name: $req scene requests in 12 s; the status item is being re-requested"
+    [ "$req" -le 3 ] || bad "$name: $req scene requests in 12 s; the status item is being re-requested"
   fi
 }
 
@@ -179,7 +183,7 @@ codesign --force --sign - "$work/bare/tunlion-tray" 2>&1 | tail -1
 run C3-bare-binary "$work/c3" report isolated "$work/c3" "$work/bare/tunlion-tray"
 
 pkill -x tunlion 2>/dev/null || true
-[ "$total_seen" -gt 0 ] || bad "the unified log showed no status-item scene lines in any run: this check cannot see what it measures"
-echo "status-item scene lines seen across runs: $total_seen"
+[ "$total_seen" -gt 0 ] || bad "the unified log showed no scene lines in any run: this check cannot see what it measures"
+echo "scene lines seen across runs: $total_seen"
 rm -rf "$work"
 exit "$fail"
