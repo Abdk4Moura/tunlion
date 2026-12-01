@@ -227,7 +227,9 @@ fn show_as(app: &AppHandle, v: View, webview: bool) {
         }
     }
     *st.dash.lock().unwrap() = None;
+    common::log_to("ui.log", &format!("show: building {v:?}"));
     let r = build(app, &v);
+    common::log_to("ui.log", &format!("show: built ({})", if r.is_ok() { "ok" } else { "error" }));
     *st.switching.lock().unwrap() = false;
     if let Err(e) = r {
         let a = app.clone();
@@ -541,12 +543,32 @@ fn no_tray_now() -> bool {
 
 /// Close when the tray asks (UI_CLOSE_REQUEST): a normal exit, so the
 /// dashboard child ends through Drop and a pending code is cancelled.
+/// When the event loop last ran a closure posted to it (ms since the epoch).
+/// A heartbeat posts one every second; on a close request the log says how
+/// long ago the loop last answered, which tells a busy or stuck loop from a
+/// close path that does not work (#866).
+static LOOP_LAST_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn watch_close(app: AppHandle) {
     let req = common::state_file(common::UI_CLOSE_REQUEST);
     let _ = std::fs::remove_file(&req);
+    let hb = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = hb.run_on_main_thread(|| LOOP_LAST_ANSWER.store(now_ms(), std::sync::atomic::Ordering::Relaxed));
+    });
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if req.exists() {
+            let last = LOOP_LAST_ANSWER.load(std::sync::atomic::Ordering::Relaxed);
+            common::log_to("ui.log", &format!(
+                "event loop last answered {} ms before the close request",
+                if last == 0 { -1 } else { now_ms().saturating_sub(last) as i64 }
+            ));
             let _ = std::fs::remove_file(&req);
             common::log_to("ui.log", "close requested");
             // On the event loop's own thread: destroy the windows first (the
