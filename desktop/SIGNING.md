@@ -139,7 +139,11 @@ bundler downloads helper binaries at build time:
   AppImage plugin, and a GStreamer "asset" plugin. The bundler puts the
   GStreamer plugin into the .deb and .rpm as well, whether or not the app
   plays media. `bundleMediaFramework` is false here, which keeps it out of
-  the AppImage only.
+  the AppImage only. One more fetch happens out of the bundler's sight:
+  the appimagetool inside the AppImage plugin downloads the AppImage type2
+  runtime from upstream's moving "continuous" release on every build. It is
+  pinned to the tagged release 20251108 and handed over with
+  `LDAI_RUNTIME_FILE` (set by `scripts/tauri-build.sh`).
 - **Windows:** the NSIS toolchain (nsis-3.13.zip) and the nsis_tauri_utils
   0.6.1 plugin. The bundles are NSIS only, so WiX is never fetched, and
   WebView2 is fetched by the installer at install time
@@ -167,7 +171,11 @@ How each is pinned:
 - **Every build proves it.** `scripts/tauri-build.sh` wraps each
   `tauri build` in desktop-weight.yml and desktop-release.yml, logs
   "downloads during the build: N" on every OS, and fails the job if N is
-  not 0. A missing or stale pin cannot pass silently.
+  not 0. A missing or stale pin cannot pass silently. It counts the
+  bundler's fetches and appimagetool's. The Linux builds pass `--verbose`
+  because the Tauri CLI otherwise hides linuxdeploy's output, which holds
+  appimagetool's lines and the real cause when "failed to run linuxdeploy"
+  is all the CLI reports.
 - **The tools cache** (`~/.cache/tauri`, and `%LOCALAPPDATA%\tauri` on
   Windows) is kept with actions/cache. The key is the CLI version plus the
   pins file's hash, so a changed pin never reuses an old cache.

@@ -112,10 +112,11 @@ jobs:
         shell: bash
         run: bash desktop/scripts/build-tools.sh
       # tauri-build.sh logs "downloads during the build: N" and fails on N > 0.
+      # --verbose on Linux: without it the Tauri CLI hides linuxdeploy's output.
       - name: Build the app
         shell: bash
         working-directory: desktop/src-tauri
-        run: bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci
+        run: bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci ${{ runner.os == 'Linux' && '--verbose' || '' }}
       # The built bundles, for installing on a real machine (kept 7 days).
       # On macOS take the .dmg: an artifact zip drops the executable bits
       # inside a bare .app.

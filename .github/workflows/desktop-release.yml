@@ -150,7 +150,8 @@ jobs:
           fi
           conf=$(PUBKEY="$pubkey" python3 -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUBKEY"]}}}))')
           # tauri-build.sh logs "downloads during the build: N" and fails on N > 0.
-          bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf"
+          # --verbose on Linux: without it the Tauri CLI hides linuxdeploy's output.
+          bash ../scripts/tauri-build.sh npx --yes @tauri-apps/cli@${{ env.TAURI_CLI_VERSION }} build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf" ${{ runner.os == 'Linux' && '--verbose' || '' }}
       - name: Collect
         shell: bash
         run: |
