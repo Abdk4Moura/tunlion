@@ -145,9 +145,9 @@ pub fn build(c: &Ctx) -> Vec<Item> {
             Some(sup) => {
                 let stale = status.info.as_ref().is_some_and(|i| i.stale_binary);
                 m.push(Item::Label(if stale {
-                    format!("Restart the {sup} service to run its updated tunlion.")
+                    format!("Restart its {sup} service to update")
                 } else {
-                    format!("Update the tunlion the {sup} service runs. The app will not start a second one.")
+                    format!("Update the tunlion {sup} runs")
                 }));
             }
             None => m.push(Item::Action { label: "Restart it on this app's tunlion".into(), cmd: Cmd::RestartOnBundled }),
@@ -215,11 +215,11 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     }
     match c.path {
         PathState::Absent => m.push(Item::Action { label: "Add tunlion to the command line".into(), cmd: Cmd::AddToPath }),
-        PathState::Other { path, from } => m.push(Item::Label(match from {
-            Some(f) => format!("Another tunlion is on the command line: {path} ({f})"),
-            None => format!("Another tunlion is on the command line: {path}"),
-        })),
-        PathState::Ours | PathState::Packaged => {}
+        // Another tunlion on PATH means the command line already works, so
+        // there is nothing to do and nothing to show. A menu is as wide as
+        // its longest line, and a full path made the whole menu wide. The
+        // app logs where it is (cmdline::state) for anyone who asks.
+        PathState::Other { .. } | PathState::Ours | PathState::Packaged => {}
     }
     m.push(Item::Action {
         label: if c.mode == "app" { "Quit tunlion".into() } else { "Quit app (tunlion keeps running)".into() },
@@ -331,9 +331,28 @@ mod tests {
             supervised: Some("systemd".into()), version: "0.9.3".into() });
         let snap = Snapshot { status: Some(s), ..Default::default() };
         let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true }));
-        assert_eq!(l[1], "The tunlion running now (0.9.3) is older than this app.");
-        assert_eq!(l[2], "Update the tunlion the systemd service runs. The app will not start a second one.");
+        assert_eq!(l[1], "Running tunlion (0.9.3) is older than this app");
+        assert_eq!(l[2], "Update the tunlion systemd runs");
         assert!(!l.iter().any(|x| x.starts_with("Restart it")));
+    }
+
+    #[test]
+    fn no_fixed_line_widens_the_menu() {
+        // A menu is as wide as its longest line. Lines that carry a device
+        // name grow with it; every other line stays short.
+        let mut s = up();
+        s.info = Some(tunlion_desktop_common::api_types::DaemonInfo {
+            api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: true,
+            supervised: Some("launchd".into()), version: "0.9.3".into() });
+        let snap = Snapshot { status: Some(s), ..Default::default() };
+        let other = PathState::Other { path: "/Users/someone/.local/bin/tunlion".into(), from: Some("install.sh".into()) };
+        for mode in ["app", "cli"] {
+            let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, browser: true, updates: true }));
+            assert!(!l.iter().any(|x| x.contains("/Users/someone")), "{l:?}");
+            for x in &l {
+                assert!(x.chars().count() <= 56, "too wide for a menu: {x:?}");
+            }
+        }
     }
 
     #[test]

@@ -165,6 +165,9 @@ impl Core {
             updater: None,
         };
         c.autostart = crate::autostart::init();
+        if let PathState::Other { path, from } = &c.path {
+            log(&format!("command line: another tunlion at {path}{}, left alone", from.as_deref().map(|f| format!(" ({f})")).unwrap_or_default()));
+        }
         c.adopt_or_start();
         c
     }
