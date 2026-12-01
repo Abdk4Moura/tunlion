@@ -228,12 +228,33 @@ fn show_as(app: &AppHandle, v: View, webview: bool) {
     }
     *st.dash.lock().unwrap() = None;
     common::log_to("ui.log", &format!("show: building {v:?}"));
-    let r = build(app, &v);
-    common::log_to("ui.log", &format!("show: built ({})", if r.is_ok() { "ok" } else { "error" }));
-    *st.switching.lock().unwrap() = false;
-    if let Err(e) = r {
+    // On Windows, building a WebView2 window from inside an event-loop
+    // callback (a single-instance handover, or anything posted with
+    // run_on_main_thread) never returns. The window appears, but the call
+    // blocks the event loop for good, so a later close request is never
+    // handled (#866; CI ui.log showed "show: building Window" with no
+    // "show: built" after it). Tauri's documented rule: create windows off
+    // the event loop thread and let it dispatch. So on Windows the build
+    // runs on its own thread.
+    let finish = |app: &AppHandle, r: Result<(), String>| {
+        common::log_to("ui.log", &format!("show: built ({})", if r.is_ok() { "ok" } else { "error" }));
+        *app.state::<St>().switching.lock().unwrap() = false;
+        if let Err(e) = r {
+            let a = app.clone();
+            app.dialog().message(e).title("tunlion").kind(MessageDialogKind::Error).show(move |_| a.exit(1));
+        }
+    };
+    if cfg!(windows) {
         let a = app.clone();
-        app.dialog().message(e).title("tunlion").kind(MessageDialogKind::Error).show(move |_| a.exit(1));
+        std::thread::spawn(move || {
+            let r = build(&a, &v);
+            finish(&a, r);
+        });
+    } else {
+        // Elsewhere the build stays on this thread: on Linux the dashboard
+        // child's death signal follows the thread that spawned it.
+        let r = build(app, &v);
+        finish(app, r);
     }
 }
 
