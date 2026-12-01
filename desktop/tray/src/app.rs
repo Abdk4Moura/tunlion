@@ -19,6 +19,9 @@ const DEVICES_EVERY: u32 = 3;
 /// How long a browser-mode dashboard child lives. The app cannot see the
 /// tab close, so the child ends on the next open, on Quit, or after this.
 const BROWSER_TTL: Duration = Duration::from_secs(30 * 60);
+/// A popover process that fails this soon after its start could not run
+/// here; the tray opens the webview popover instead.
+const POPOVER_FAILED_WITHIN: Duration = Duration::from_secs(5);
 /// How often the updater runs while the app runs.
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -121,8 +124,9 @@ pub struct Core {
     owned: Option<Owned>,
     starting_since: Option<Instant>,
     ui: Vec<Child>,
-    /// The popover process (`tunlion-popover`, Slint), while it is open.
-    popover: Option<Child>,
+    /// The popover process (`tunlion-popover`, Slint) while it is open, when
+    /// it started, and what it shows.
+    popover: Option<(Child, Instant, View)>,
     pub no_tray: bool,
     pub reduced_motion: bool,
     pub frame: u64,
@@ -491,8 +495,19 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-        if self.popover.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
-            self.popover = None;
+        if let Some((c, started, v)) = self.popover.as_mut() {
+            match c.try_wait() {
+                Ok(None) => {}
+                // It could not run here (a missing system library, no
+                // display): the webview popover instead, this once.
+                Ok(Some(st)) if !st.success() && started.elapsed() < POPOVER_FAILED_WITHIN => {
+                    let v = v.clone();
+                    log(&format!("the popover failed at start ({st}); opening the webview popover"));
+                    self.popover = None;
+                    self.open_webview(&v);
+                }
+                _ => self.popover = None,
+            }
         }
         // The popover asks for a window (Details, Open tunlion, Send, Make a
         // code) through a request file, so the tray's own rules apply:
@@ -644,7 +659,7 @@ impl Core {
             let exe = common::popover_exe();
             match popover_choice(std::env::var("TUNLION_POPOVER").ok().as_deref(), exe.is_file()) {
                 PopoverKind::Slint => {
-                    if self.open_popover(&exe, ask, *at) {
+                    if self.open_popover(&exe, v, ask, *at) {
                         return;
                     }
                 }
@@ -669,7 +684,7 @@ impl Core {
     /// Start the Slint popover, after closing one already open (a second
     /// click opens it afresh, on the newest asks). False when it could not
     /// be started.
-    fn open_popover(&mut self, exe: &Path, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
+    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
         self.close_popover();
         let mut c = std::process::Command::new(exe);
         common::no_window(&mut c);
@@ -687,7 +702,7 @@ impl Core {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
                 }
-                self.popover = Some(child);
+                self.popover = Some((child, Instant::now(), v.clone()));
                 true
             }
             Err(e) => {
@@ -698,7 +713,7 @@ impl Core {
     }
 
     fn close_popover(&mut self) {
-        if let Some(mut c) = self.popover.take() {
+        if let Some((mut c, ..)) = self.popover.take() {
             let _ = c.kill();
             let _ = c.wait();
         }

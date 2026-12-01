@@ -342,7 +342,10 @@ python3 desktop/scripts/check-deps.py
 `stage.sh` builds the tray and the popover with `--locked`: every crate,
 Slint included, is pinned by `desktop/Cargo.lock` (Slint itself at an exact
 `=1.19.1`), and CI builds them offline after `cargo fetch --locked`. On
-Linux the popover needs the fontconfig headers (`libfontconfig1-dev`).
+Linux the popover needs the fontconfig headers (`libfontconfig1-dev`) to
+build, and `libxkbcommon-x11` to run (the .deb and .rpm depend on it; every
+X11 desktop has it). If the popover cannot start, the tray opens the webview
+popover instead.
 
 The popover on its own, for development:
 

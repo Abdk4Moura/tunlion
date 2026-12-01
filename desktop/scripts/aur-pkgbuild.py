@@ -33,7 +33,7 @@ arch=('x86_64')
 url="https://github.com/Abdk4Moura/tunlion"
 # The popover links Slint under its Royalty-free 2.0 licence (desktop/THIRD_PARTY.md).
 license=('MIT' 'LicenseRef-Slint-Royalty-free-2.0')
-depends=('webkit2gtk-4.1' 'gtk3')
+depends=('webkit2gtk-4.1' 'gtk3' 'libxkbcommon-x11')
 optdepends=('libayatana-appindicator: not needed; the tray speaks StatusNotifierItem directly')
 provides=('tunlion-cli' 'tunlion-desktop')
 conflicts=('tunlion' 'tunlion-bin' 'tunlion-desktop')

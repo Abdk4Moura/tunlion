@@ -29,7 +29,8 @@ start() { # start [stays]: the popover on ask 3, under a top-bar icon
   if [ "${1:-}" = stays ]; then export TUNLION_DESKTOP_POPOVER_STAYS=1; else unset TUNLION_DESKTOP_POPOVER_STAYS; fi
   "$pop" --ask 3 --at 900,40 --me bench >"$work/pop.log" 2>&1 &
   pid=$!
-  win=$(xdotool search --sync --onlyvisible --pid "$pid" | head -1)
+  win=$(timeout 20 xdotool search --sync --onlyvisible --pid "$pid" | head -1) || true
+  [ -n "$win" ] || { echo "FAIL: the popover showed no window:"; cat "$work/pop.log"; exit 1; }
   # Wait for the asks to load (the second `requests --json` would be a press).
   for _ in $(seq 50); do grep -q '^requests --json' "$calls" && break; sleep 0.1; done
   sleep 0.5
@@ -101,7 +102,7 @@ sleep 0.5
 first=$pid
 TUNLION_DESKTOP_POPOVER_STAYS=1 "$pop" --me other >/dev/null 2>&1 &
 other=$!
-owin=$(xdotool search --sync --onlyvisible --pid "$other" | head -1)
+owin=$(timeout 20 xdotool search --sync --onlyvisible --pid "$other" | head -1) || true
 xdotool windowfocus --sync "$owin" || true
 pid=$first
 gone "focus loss closes the popover"

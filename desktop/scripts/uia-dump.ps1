@@ -1,6 +1,6 @@
 # Dump the UI Automation tree of the top-level window whose title is
 # $Title (what NVDA and Narrator read), one line per element:
-# depth, control type, name. Used by the popover trial to check that ask
+# depth, control type, name. Used by desktop-weight.yml to check that the popover's ask
 # rows and buttons are announced.
 param([string]$Title = "tunlion", [int]$MaxDepth = 12)
 Add-Type -AssemblyName UIAutomationClient

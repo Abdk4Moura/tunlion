@@ -107,7 +107,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev patchelf rpm xvfb dbus-x11 xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libfontconfig1-dev libxkbcommon-x11-0 patchelf rpm xvfb dbus-x11 xdotool
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -267,7 +267,8 @@ jobs:
           $env:TUNLION_DESKTOP_POPOVER_STAYS = "1"
           $p = Start-Process "${{ steps.lay.outputs.popover }}" -ArgumentList "--ask","3","--at","1200,1040","--me","bench" -PassThru
           Start-Sleep 6
-          $tree = pwsh desktop/scripts/uia-dump.ps1 -Title tunlion
+          # Windows PowerShell: UIAutomationClient is a .NET Framework assembly.
+          $tree = powershell -NoProfile -ExecutionPolicy Bypass -File desktop/scripts/uia-dump.ps1 -Title tunlion
           Stop-Process $p -ErrorAction SilentlyContinue
           $tree | Set-Content uia-popover.txt
           $tree
