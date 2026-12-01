@@ -20,7 +20,8 @@ pub enum View {
 pub enum Cmd {
     StartDaemon,
     Open(View),
-    Accept { id: u64, capability: String },
+    /// Approve request `id` for `window` (a `--for` value).
+    Accept { id: u64, capability: String, window: String },
     Decline(u64),
     ToggleAutostart,
     ToggleBrowser,
@@ -157,10 +158,11 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         if !r.asks.is_empty() {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len())));
             for a in &r.asks {
+                let window = accept_window(a.wants.as_deref());
                 m.push(Item::Sub {
-                    label: format!("{} asks for {}", a.peer, a.capability),
+                    label: ask_label(&a.peer, &a.capability, a.wants.as_deref()),
                     items: vec![
-                        Item::Action { label: "Accept for a day".into(), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone() } },
+                        Item::Action { label: format!("Accept for {}", window_words(&window)), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone(), window } },
                         Item::Action { label: "Decline".into(), cmd: Cmd::Decline(a.id) },
                         Item::Sep,
                         Item::Action { label: "Details…".into(), cmd: Cmd::Open(View::Window("asks".into())) },
@@ -226,6 +228,39 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     m
 }
 
+/// A request row: who asks for what, and for how long when it said.
+pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
+    match wants {
+        Some("never") => format!("{peer} asks for {capability} with no end"),
+        Some(w) => format!("{peer} asks for {capability} for {}", window_words(w)),
+        None => format!("{peer} asks for {capability}"),
+    }
+}
+
+/// The window one click grants: what was asked, else 1 hour (the CLI's bare
+/// `requests approve`). An ask for no end is never granted in one click: the
+/// tray grants 1 hour and the dashboard confirms "no end".
+pub fn accept_window(wants: Option<&str>) -> String {
+    match wants {
+        Some(w) if w != "never" && !w.is_empty() => w.to_string(),
+        _ => "1h".to_string(),
+    }
+}
+
+/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
+pub fn window_words(w: &str) -> String {
+    let (n, unit) = w.split_at(w.len().saturating_sub(1));
+    let Ok(n) = n.parse::<u64>() else { return w.to_string() };
+    let word = match unit {
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        "w" => "week",
+        _ => return w.to_string(),
+    };
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +296,10 @@ mod tests {
                 stale_binary: false, supervised: None, version: "0.9.5".into() }), ..up() }),
             requests: Some(RequestsReport {
                 api_version: 1,
-                asks: vec![Ask { ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into() }],
+                asks: vec![
+                    Ask { ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
+                    Ask { ago: "2m ago".into(), capability: "mount".into(), id: 4, peer: "web".into(), wants: Some("never".into()) },
+                ],
                 devices: DeviceCounts { online: Some(1), total: 2 },
                 ending_soon: vec![EndingSoon { caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
                 ok: true,
@@ -274,8 +312,9 @@ mod tests {
         let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
         let l = labels(&m);
         assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
-        assert!(l.contains(&"Waiting on you (1)".to_string()));
+        assert!(l.contains(&"Waiting on you (2)".to_string()));
         assert!(l.contains(&"jane asks for shell".to_string()));
+        assert!(l.contains(&"web asks for mount with no end".to_string()), "{l:?}");
         assert!(l.contains(&"Ending soon".to_string()));
         assert!(l.contains(&"Send a file…".to_string()));
         assert_eq!(l.last().unwrap(), "Quit tunlion");
@@ -295,5 +334,15 @@ mod tests {
         assert_eq!(l[1], "The tunlion running now (0.9.3) is older than this app.");
         assert_eq!(l[2], "Update the tunlion the systemd service runs. The app will not start a second one.");
         assert!(!l.iter().any(|x| x.starts_with("Restart it")));
+    }
+
+    #[test]
+    fn one_click_grants_the_asked_window_never_no_end() {
+        assert_eq!(accept_window(None), "1h");
+        assert_eq!(accept_window(Some("3d")), "3d");
+        assert_eq!(accept_window(Some("never")), "1h");
+        assert_eq!(window_words("1h"), "1 hour");
+        assert_eq!(window_words("3d"), "3 days");
+        assert_eq!(ask_label("jane", "shell", Some("3d")), "jane asks for shell for 3 days");
     }
 }

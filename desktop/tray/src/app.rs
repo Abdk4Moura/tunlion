@@ -567,9 +567,9 @@ impl Core {
         match cmd {
             Cmd::StartDaemon => self.start_daemon(),
             Cmd::Open(v) => self.open(&v),
-            Cmd::Accept { id, capability } => {
+            Cmd::Accept { id, capability, window } => {
                 let id = id.to_string();
-                let r = common::run_cli(&["requests", "approve", &id, "--allow", &capability, "--for", "1d"], Duration::from_secs(20));
+                let r = common::run_cli(&["requests", "approve", &id, "--allow", &capability, "--for", &window], Duration::from_secs(20));
                 log(&format!("accept {id}: {:?}", r.map(|x| x.0)));
                 let _ = self.poll_now.send(());
             }
