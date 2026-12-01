@@ -12,6 +12,8 @@
 # util-linux `script`, so what the client wrote to it is checkable.
 #
 # Gates:
+#   H0  harness: the "remote is up" wait cannot be satisfied by `script`'s own
+#       header, which records the command line (and so the marker's text)
 #   T0  control: the remote really turned mouse reporting on (else T1-T3 prove nothing)
 #   T1  the remote shell exits normally: the client turns mouse reporting off after it
 #   T2  the client is terminated (SIGTERM): it still turns mouse reporting off
@@ -67,7 +69,16 @@ ON=$'\e[?1003h'
 OFF=$'\e[?1003l'
 # The remote program: mouse reporting and the alternate screen on, a marker,
 # then (for T2/T3) wait. It never switches either mode off.
-MOUSE_ON='printf "\033[?1049h\033[?1003hMOUSE-ON\n"'
+#
+# The marker is assembled when the remote runs ("MOUSE-%s" ON), and the wait
+# is for the mouse request and the marker together, as raw bytes. `script`
+# writes the command line into the recording's header and flushes it with the
+# client's first byte, so a marker spelled out in the command was "seen" as
+# soon as the client started: T2/T3 then killed a client that had not
+# connected yet, the remote never switched mouse reporting on, and the gate
+# blamed the client for leaving on a mode nobody had turned on.
+MOUSE_ON='printf "\033[?1049h\033[?1003hMOUSE-%s\n" ON'
+READY="${ON}MOUSE-ON"
 
 # Did the client switch mouse reporting off AFTER the remote last switched it on?
 off_after_on() {  # $1 = recorded terminal
@@ -80,11 +91,27 @@ sys.exit(0 if last_on >= 0 and data.find(off, last_on) > last_on else 1)
 PY
 }
 
+# ======================================================================== H0 ==
+# The wait T1-T3 rely on, run against a local program that starts writing at
+# once but sends the mouse request only after 3 s, the shape of a client that
+# is still connecting. The wait must not return before the request is there.
+say "H0"
+H0_CMD="printf 'H0-%s' GO; sleep 3; $MOUSE_ON"
+script -qfec "sh -c $(printf '%q' "$H0_CMD")" "$WORK/h0.tty" >/dev/null 2>&1 &
+FIX_PIDS+=($!)
+if ! wait_for 10 "$WORK/h0.tty" "H0-GO"; then
+  bad "H0: the local recording never started, the wait was not checked"
+elif wait_for 10 "$WORK/h0.tty" "$READY" && grep -qF "$ON" "$WORK/h0.tty"; then
+  ok "H0: the wait for the remote returns only once the mouse request was recorded"
+else
+  bad "H0: the wait for the remote returned before the mouse request was recorded"
+fi
+
 # ===================================================================== T0/T1 ==
 say "T0/T1"
 tty_shell "$WORK/t1.tty" "$MOUSE_ON; sleep 1"
 P1=$(cat "$WORK/t1.tty.pid")
-if ! wait_for 30 "$WORK/t1.tty" "MOUSE-ON"; then
+if ! wait_for 30 "$WORK/t1.tty" "$READY"; then
   bad "T0: the remote command never ran, the rest proves nothing"
   tail -c 600 "$WORK/t1.tty" | tr -d '\r'
   declare_known_red_summary; exit 1
@@ -104,7 +131,7 @@ fi
 say "T2"
 tty_shell "$WORK/t2.tty" "$MOUSE_ON; sleep 120"
 P2=$(cat "$WORK/t2.tty.pid")
-if wait_for 30 "$WORK/t2.tty" "MOUSE-ON"; then
+if wait_for 30 "$WORK/t2.tty" "$READY"; then
   kill -TERM "$P2" 2>/dev/null
   if wait_gone 20 "$P2" && off_after_on "$WORK/t2.tty"; then
     ok "T2: a terminated client switched mouse reporting off"
@@ -119,7 +146,7 @@ fi
 say "T3"
 tty_shell "$WORK/t3.tty" "$MOUSE_ON; sleep 120"
 P3=$(cat "$WORK/t3.tty.pid")
-if wait_for 30 "$WORK/t3.tty" "MOUSE-ON"; then
+if wait_for 30 "$WORK/t3.tty" "$READY"; then
   kill -KILL "$ACCEPTOR_PID" 2>/dev/null   # the link dies under the session
   sleep 3
   kill -HUP "$P3" 2>/dev/null               # then the terminal goes away

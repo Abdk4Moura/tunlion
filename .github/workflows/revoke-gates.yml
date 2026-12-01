@@ -211,9 +211,11 @@ jobs:
             # R1/R2 (a shell outlives its link, output intact), X1/X2 (a session
             # name never crosses devices), V1/V2 (revoke ends a DETACHED shell).
             [cli/tests/pty-resume-gates.sh]=6
-            # T0 control + T1 normal exit, T2 SIGTERM, T3 link lost then SIGHUP: the
-            # client switches off the mouse mode a remote program left on.
-            [cli/tests/term-restore-gates.sh]=4
+            # H0 (the harness's "remote is up" wait is not fooled by script's
+            # header) + T0 control + T1 normal exit, T2 SIGTERM, T3 link lost
+            # then SIGHUP: the client switches off the mouse mode a remote
+            # program left on.
+            [cli/tests/term-restore-gates.sh]=5
             # 11 = E0 warm-open control + E1-E3 (`exit` ends at once, no cold
             # attach, no diagnostics) + S0/S1 (a link that dies under a LIVE
             # daemon is resumed, never taken for an exit) + R0-R4 (the
