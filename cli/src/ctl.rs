@@ -271,6 +271,9 @@ mod imp {
         if !cmd.is_empty() {
             req["cmd"] = json!(cmd);
         }
+        if let Some(ask) = crate::access_ask::pty_ask() {
+            req["ask"] = ask.to_json();
+        }
         let mut line = serde_json::to_vec(&req).map_err(|_| None)?;
         line.push(b'\n');
         s.write_all(&line).await.map_err(|_| None)?;
@@ -756,9 +759,12 @@ mod imp {
     }
 
     /// Ask the daemon to approve a pending request by id.
-    pub async fn try_approve_request(id: u64, allow: &str, expires: u64) -> Option<Value> {
+    pub async fn try_approve_request(id: u64, allow: &str, expires: Option<u64>) -> Option<Value> {
         let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
-        let req = json!({ "op": "approve-request", "id": id, "allow": allow, "expires": expires });
+        let req = match expires {
+            Some(e) => json!({ "op": "approve-request", "id": id, "allow": allow, "expires": e }),
+            None => json!({ "op": "approve-request", "id": id, "allow": allow, "never": true }),
+        };
         let mut line = serde_json::to_vec(&req).ok()?;
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
@@ -868,7 +874,8 @@ mod imp {
                         let rows = v["rows"].as_u64().unwrap_or(24) as u16;
                         let term = v["term"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or("xterm-256color").to_string();
                         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd }
+                        let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };
@@ -911,7 +918,8 @@ mod imp {
                             return;
                         }
                         let tty = v["tty"].as_bool().unwrap_or(false);
-                        ReqKind::Exec { peer, argv, cwd, env, tty }
+                        let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
+                        ReqKind::Exec { peer, argv, cwd, env, tty, ask }
                     }
                     Some("send-link") => {
                         // Bounded like exec: a local 0600 socket, but a list
@@ -984,7 +992,14 @@ mod imp {
                     Some("approve-request") => {
                         let Some(id) = v["id"].as_u64() else { return };
                         let Some(allow) = v["allow"].as_str().map(str::to_string) else { return };
-                        let Some(expires) = v["expires"].as_u64() else { return };
+                        // A grant with no end is asked for by name, never
+                        // by a missing or malformed number.
+                        let expires = if v["never"].as_bool() == Some(true) {
+                            None
+                        } else {
+                            let Some(e) = v["expires"].as_u64() else { return };
+                            Some(e)
+                        };
                         ReqKind::ApproveRequest { id, allow, expires }
                     }
                     Some("deny-request") => {
@@ -1158,7 +1173,7 @@ mod imp {
             s.flush().await.unwrap();
             let req = rx.recv().await.expect("exec request reached the daemon");
             match &req.kind {
-                ReqKind::Exec { peer, argv, cwd, env, tty } => {
+                ReqKind::Exec { peer, argv, cwd, env, tty, .. } => {
                     assert_eq!(peer, "box");
                     assert_eq!(
                         argv.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1323,7 +1338,7 @@ mod stub {
     /// caller passes them. That is exactly how this drifted: the unix side
     /// gained `allow` and `expires` and this stub did not, so linux was green
     /// and windows failed to build.
-    pub async fn try_approve_request(_id: u64, _allow: &str, _expires: u64) -> Option<Value> {
+    pub async fn try_approve_request(_id: u64, _allow: &str, _expires: Option<u64>) -> Option<Value> {
         None
     }
 

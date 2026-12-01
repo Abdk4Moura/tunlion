@@ -31,11 +31,15 @@ use tokio::io::AsyncWriteExt;
 
 /// Built initiator options: argv already final (shell wrapping applied by the
 /// caller), env already validated into pairs.
+#[derive(Clone)]
 pub(crate) struct ExecOpts {
     pub(crate) argv: Vec<String>,
     pub(crate) tty: bool,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) env: Vec<(String, String)>,
+    /// Ask for access if refused (`--request`, the ask menu). Rides the
+    /// open as `ask`; without it a refusal files nothing on the peer.
+    pub(crate) ask: Option<filament_peerloop::consent::Ask>,
 }
 
 /// Bounded fd0 reader: the pty shared reader's shape (`spawn_stdin_reader`)
@@ -388,12 +392,16 @@ async fn exec_once(
         if opts.tty {
             f["tty"] = json!(true);
         }
+        if let Some(ask) = opts.ask {
+            f["ask"] = ask.to_json();
+        }
         f
     };
     t.send_control(&frame).await?;
     // Bounded ack wait with pty's four outcomes. A refusal surfaces the
     // RECEIVER's reason (dropping it here reported every refusal as a
     // confusing transport error); anything else names what actually happened.
+    let mut refused_frame: Option<Value> = None;
     let ack_wait = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let ev = match crate::l2::recv_selected_event(&mut rx, t.source_id()).await {
@@ -427,6 +435,7 @@ async fn exec_once(
                         // calls us, so the remedy names the right fix and the
                         // right device (a missing grant is not "serving is off").
                         // An expiry also carries the re-invite to print.
+                        refused_frame = Some(v.clone());
                         break Err(crate::refusal::explain_frame("exec", peer, &v, "err"));
                     }
                 }
@@ -452,7 +461,11 @@ async fn exec_once(
         Ok(v) => v,
         Err(reason) => match spawn_refusal_code(&reason) {
             Some(code) => return Ok(spawn_refused(peer, opts.argv.first().map(String::as_str).unwrap_or("?"), &reason, code)),
-            None => bail!("{reason}"),
+            None => match &refused_frame {
+                // A refusal an approval could lift goes back to the ask flow.
+                Some(v) => return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err")),
+                None => bail!("{reason}"),
+            },
         },
     };
     let _ = ack;
@@ -801,6 +814,7 @@ mod tests {
             tty: false,
             cwd: Some(PathBuf::from("/tmp")),
             env: vec![("K".to_string(), "V".to_string())],
+            ask: None,
         };
         assert_eq!(opts.argv, vec!["a b".to_string()]);
         assert!(!opts.tty);

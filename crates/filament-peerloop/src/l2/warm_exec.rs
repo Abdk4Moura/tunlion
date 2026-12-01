@@ -73,6 +73,7 @@ pub async fn handle_warm_exec(
         cwd,
         env,
         tty,
+        ask,
     } = req.kind.clone()
     else {
         return;
@@ -108,7 +109,7 @@ pub async fn handle_warm_exec(
                 .await;
             return;
         }
-        run_warm_exec(mux, t, pid, peer, argv, cwd, env, tty, tx, log, req).await;
+        run_warm_exec(mux, t, pid, peer, argv, cwd, env, tty, ask, tx, log, req).await;
     });
 }
 
@@ -152,6 +153,7 @@ async fn run_warm_exec(
     cwd: Option<String>,
     env: Vec<String>,
     tty: bool,
+    ask: Option<crate::consent::Ask>,
     tx: mpsc::UnboundedSender<filament_transport::net::Ev>,
     log: Arc<dyn crate::host::LogSink>,
     req: control::Req,
@@ -201,6 +203,9 @@ async fn run_warm_exec(
     }
     if tty {
         open["tty"] = json!(true);
+    }
+    if let Some(ask) = ask {
+        open["ask"] = ask.to_json();
     }
     // ATTEMPTED, NOT NECESSARILY SENT. `send_control` has no "nothing left the
     // box" guarantee: its bounded select can expire after the write was queued

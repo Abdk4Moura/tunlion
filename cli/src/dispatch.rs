@@ -330,37 +330,30 @@ pub(crate) async fn async_main() -> Result<()> {
         // Connect to signaling while the person reads the menu, so a pairing
         // code is ready the moment they ask for one (see preconnect.rs).
         crate::preconnect::start(crate::preconnect::default_server());
-        // "More…" opens a second short page in place; Esc there comes back here.
-        // The last interactive shell, if its device is still known, leads the
-        // home page: Enter repeats it.
+        // ONE list: everyday actions first, the rarer ones after; the picker
+        // scrolls it in place. The last interactive shell, if its device is
+        // still known, leads it: Enter repeats it.
         let recent = crate::first_screen::recent_action(&devices_load().into_iter().map(|(n, _)| n).collect::<Vec<_>>());
-        let mut on_more = false;
-        let chosen = loop {
-            let (title, mut actions): (String, Vec<(String, String)>) = if on_more {
-                ("MORE".to_string(), crate::first_screen::more_actions(owner).into_iter().map(|(l, v)| (l.to_string(), v.to_string())).collect())
-            } else {
-                (header.clone(), first_screen_actions(owner, joined, device_count).into_iter().map(|(l, v)| (l.to_string(), v.to_string())).collect())
-            };
-            if !on_more {
-                if let Some(recent) = &recent {
-                    actions.insert(0, recent.clone());
-                }
+        let chosen = {
+            let mut actions: Vec<(String, String)> = first_screen_actions(owner, joined, device_count)
+                .into_iter()
+                .map(|(l, v)| (l.to_string(), v.to_string()))
+                .collect();
+            if let Some(recent) = &recent {
+                actions.insert(0, recent.clone());
             }
             let labels = actions
                 .iter()
                 .map(|(label, _)| label.clone())
                 .collect::<Vec<_>>();
-            // The home page erases itself when it opens More, so the two pages
-            // replace each other instead of stacking.
             let collapse = Some(codeentry::Collapse::Erase);
-            match codeentry::pick_opts(&title, &labels, codeentry::PickOpts { collapse, ..Default::default() })? {
-                codeentry::Picked::Item(index) if actions[index].1 == crate::first_screen::MORE => on_more = true,
+            match codeentry::pick_opts(&header, &labels, codeentry::PickOpts { collapse, ..Default::default() })? {
                 codeentry::Picked::Item(index) => {
                     ui::say(&ui::paint(ui::Tone::Dim, &format!("  {}", codeentry::summary_line(&actions[index].0))));
-                    break Some(actions[index].1.clone());
+                    Some(actions[index].1.clone())
                 }
-                _ if on_more => on_more = false,
-                _ => break None,
+                // Esc / Ctrl-C: there is no submenu to go back to, so quit.
+                _ => None,
             }
         };
         match chosen {
@@ -1700,7 +1693,7 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Shell { peer, ssh, args } => {
+        Cmd::Shell { peer, ssh, request, for_, args } => {
             let opened_flow = ui_caps.interactive && (peer.is_none() || interactive_requested());
             let peer = match peer {
                 Some(peer) => peer,
@@ -1760,9 +1753,20 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             if ssh {
+                if request {
+                    crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
+                }
                 l2::ssh_cmd(&server, &peer, &args, relay).await
             } else {
-                l2::pty_cmd(&server, &peer, relay, args).await
+                let ctx = crate::access_ask::AskCtx {
+                    peer: peer.clone(),
+                    verb: "shell",
+                    ask_cmd: crate::access_ask::shell_ask_cmd(&peer, &args),
+                    request: request_window(request, for_.as_deref())?,
+                    interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                };
+                let (server, peer) = (server.as_str(), peer.as_str());
+                crate::access_ask::with_ask(&ctx, move |_ask| l2::pty_cmd(server, peer, relay, args.clone())).await
             }
         }
         Cmd::Exec {
@@ -1771,6 +1775,8 @@ pub(crate) async fn async_main() -> Result<()> {
             tty,
             cwd,
             env,
+            request,
+            for_,
             argv,
         } => {
             let peer = match peer {
@@ -1813,15 +1819,31 @@ pub(crate) async fn async_main() -> Result<()> {
             for e in &env {
                 pairs.push(crate::exec_send::parse_env_pair(e)?);
             }
+            let ctx = crate::access_ask::AskCtx {
+                peer: peer.clone(),
+                verb: "exec",
+                ask_cmd: crate::access_ask::exec_ask_cmd(&peer, &argv),
+                request: request_window(request, for_.as_deref())?,
+                interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            };
             let opts = crate::exec_send::ExecOpts {
                 argv: final_argv,
                 tty,
                 cwd,
                 env: pairs,
+                ask: None,
             };
             // The remote status becomes our own exit code (backup.rs precedent).
-            // Refusals and link failures bail with the reason instead.
-            match crate::exec_send::exec_cmd(&server, &peer, relay, opts).await? {
+            // Refusals and link failures bail with the reason instead; one an
+            // approval could lift offers to ask (access_ask).
+            let (server_s, peer_s) = (server.as_str(), peer.as_str());
+            let code = crate::access_ask::with_ask(&ctx, move |ask| {
+                let mut o = opts.clone();
+                o.ask = ask;
+                crate::exec_send::exec_cmd(server_s, peer_s, relay, o)
+            })
+            .await?;
+            match code {
                 0 => Ok(()),
                 code => std::process::exit(code),
             }
@@ -2712,4 +2734,17 @@ pub(crate) async fn revoke_cmd(
         }
     }
     Ok(())
+}
+
+/// The window `--request [--for W]` asks for (1h by default), or None.
+fn request_window(request: bool, for_: Option<&str>) -> Result<Option<filament_peerloop::consent::Ask>> {
+    if !request {
+        return Ok(None);
+    }
+    match for_ {
+        None => Ok(Some(filament_peerloop::consent::Ask::For(3600))),
+        Some(w) => crate::ask_window::parse_window(w, crate::capability::now_secs(), true)
+            .map(Some)
+            .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, format!("--for: {e}"))),
+    }
 }

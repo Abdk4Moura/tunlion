@@ -811,7 +811,7 @@ export class PeerLink {
   // `resumeFrom` is how many bytes of this session's output the terminal has
   // already shown. On a reattach it lets the CLI replay only what was missed
   // instead of the whole buffer again; omitted on the first open.
-  openPty(cols, rows, session, resumeFrom) {
+  openPty(cols, rows, session, resumeFrom, ask) {
     this._ptySid = highHalfSid(this._nextSid++)
     this._ptyOut = 0 // bytes sent on this sid: the frame offset (wire.js)
     this._ptySession = session || null
@@ -819,7 +819,7 @@ export class PeerLink {
     // stable session id (the persistence path); the ack ('pty-attach') tells us
     // which it was. Tagged shell:true since a PTY now exists on this link.
     linkdiag.record('pty', { what: 'open', session: this._ptySession }, this._diagMeta())
-    this._control(ptyOpenMsg(this._ptySid, cols, rows, this._ptySession, resumeFrom))
+    this._control(ptyOpenMsg(this._ptySid, cols, rows, this._ptySession, resumeFrom, ask))
     return this._ptySid
   }
   sendPtyInput(u8) {
@@ -879,7 +879,7 @@ export class PeerLink {
         // (`err`), its code and the CLI's name for this device (`as`): pass
         // them on so the terminal can say why instead of "session ended".
         if (msg.sid === this._ptySid) {
-          this.onPtyClose(msg.err ? { err: msg.err, code: msg.code || null, as: msg.as || null } : null)
+          this.onPtyClose(msg.err ? { err: msg.err, code: msg.code || null, as: msg.as || null, request: msg.request || null } : null)
           this._ptySid = null
         }
         return

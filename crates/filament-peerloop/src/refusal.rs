@@ -271,6 +271,66 @@ pub struct Refusal {
     pub as_name: Option<String>,
     /// For an expiry: what to re-invite with.
     pub reinvite: Option<Reinvite>,
+    /// The access request this device has filed here for the refused
+    /// capability, when it asked (`ask` on the open) or is waiting on one.
+    /// Never filed without an ask: a refusal alone queues nothing.
+    pub request: Option<crate::consent::AskState>,
+}
+
+/// Refusal codes an owner's approval can lift, so an ask is worth offering:
+/// serving off, no grant, or a grant the owner withdrew. A ceiling, an
+/// expiry, a revoked certificate or an unknown device cannot be approved
+/// away. Pure.
+pub fn askable(code: Code) -> bool {
+    matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
+}
+
+/// What an open frame asks for (`"ask": <seconds>` or `"ask": "never"`),
+/// when it asks. An open without it files nothing. Pure.
+pub fn ask_of(open: &Value) -> Option<crate::consent::Ask> {
+    crate::consent::Ask::from_json(open.get("ask")?)
+}
+
+fn status_word_ok(status: &str) -> bool {
+    !status.is_empty() && status.len() <= 16 && status.chars().all(|c| c.is_ascii_lowercase())
+}
+
+/// The suffix a refusal's reason carries for its request: ` [request 4:
+/// pending]`. Read back by [`request_from_reason`]. Pure.
+pub fn request_suffix(a: &crate::consent::AskState) -> String {
+    format!(" [request {}: {}]", a.id, a.status)
+}
+
+/// The request a reason names ([`request_suffix`]). Pure.
+pub fn request_from_reason(reason: &str) -> Option<crate::consent::AskState> {
+    let start = reason.rfind(" [request ")? + " [request ".len();
+    let body = reason[start..].strip_suffix(']')?;
+    let (id, status) = body.split_once(": ")?;
+    let id = id.parse().ok()?;
+    // Peer-supplied and printed: a status word only.
+    status_word_ok(status).then(|| crate::consent::AskState { id, status: status.to_string() })
+}
+
+/// The reason without its request suffix. Pure.
+pub fn strip_request_suffix(reason: &str) -> &str {
+    match (reason.rfind(" [request "), request_from_reason(reason)) {
+        (Some(i), Some(_)) => &reason[..i],
+        _ => reason,
+    }
+}
+
+/// The request a refusal frame reports (`"request": {"id", "status"}`, else
+/// the suffix on its `err`/`reason`). Pure.
+pub fn request_from_frame(v: &Value) -> Option<crate::consent::AskState> {
+    if let Some(r) = v.get("request") {
+        let id = r.get("id").and_then(Value::as_u64);
+        let status = r.get("status").and_then(Value::as_str).filter(|s| status_word_ok(s));
+        if let (Some(id), Some(status)) = (id, status) {
+            return Some(crate::consent::AskState { id, status: status.to_string() });
+        }
+        return None;
+    }
+    ["err", "reason"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).and_then(request_from_reason))
 }
 
 impl Refusal {
@@ -295,6 +355,7 @@ impl Refusal {
             reason,
             as_name,
             reinvite: None,
+            request: None,
         }
     }
 
@@ -305,6 +366,7 @@ impl Refusal {
             reason: expired_reason(at),
             as_name,
             reinvite,
+            request: None,
         }
     }
 
@@ -378,6 +440,9 @@ impl Refusal {
         if let Some(r) = &self.reinvite {
             frame["ceiling"] = json!(r.ceiling);
             frame["lifetime"] = json!(r.lifetime);
+        }
+        if let Some(r) = &self.request {
+            frame["request"] = json!({ "id": r.id, "status": r.status });
         }
     }
 
@@ -572,6 +637,38 @@ mod tests {
         // An explicit grant withdrawal is its own cause (`denied`).
         let denied = Refusal::from_shell_gate(false, false, true, None, name.clone());
         assert_eq!(denied.code, Code::Revoked);
+    }
+
+    #[test]
+    fn a_request_rides_the_close_frame_and_reads_back() {
+        let mut r = Refusal::new(Code::ShellOff, Some("dovm".into()));
+        assert!(r.close_frame(7).get("request").is_none(), "no ask, no request field");
+        r.request = Some(crate::consent::AskState { id: 4, status: "pending".into() });
+        let f = r.close_frame(7);
+        let back = request_from_frame(&f).unwrap();
+        assert_eq!((back.id, back.status.as_str()), (4, "pending"));
+        // A hostile status is not printed.
+        assert!(request_from_frame(&json!({"request": {"id": 1, "status": "x; rm -rf"}})).is_none());
+        assert_eq!(ask_of(&json!({"ask": 3600})), Some(crate::consent::Ask::For(3600)));
+        assert_eq!(ask_of(&json!({"ask": "never"})), Some(crate::consent::Ask::NoEnd));
+        assert_eq!(ask_of(&json!({"ask": 0})), None);
+        assert_eq!(ask_of(&json!({})), None);
+        // The reason carries it too, for paths that relay only the reason.
+        let a = crate::consent::AskState { id: 12, status: "denied".into() };
+        let reason = format!("{}{}", SHELL_OFF_REASON, request_suffix(&a));
+        assert_eq!(request_from_reason(&reason), Some(a));
+        assert_eq!(code_from_reason(&reason), Some(Code::ShellOff));
+        assert_eq!(strip_request_suffix(&reason), SHELL_OFF_REASON);
+        assert_eq!(request_from_frame(&json!({"err": reason})).unwrap().id, 12);
+        assert!(request_from_reason("shell not granted to 'x' here").is_none());
+    }
+
+    #[test]
+    fn only_causes_an_approval_lifts_are_askable() {
+        for c in ALL {
+            let want = matches!(c, Code::ShellOff | Code::NotGranted | Code::Revoked);
+            assert_eq!(askable(c), want, "{c:?}");
+        }
     }
 }
 

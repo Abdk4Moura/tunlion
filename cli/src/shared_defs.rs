@@ -337,6 +337,8 @@ mod tests {
                 timestamp: 0,
                 status: "pending".into(),
                 granted_at: None,
+                wants_secs: None,
+        wants_no_end: None,
             })
             .collect();
         // add_pending_request evicts while pending count >= MAX_PENDING

@@ -5,7 +5,8 @@
 //   1. the secret in the #fragment does not sign in, or is left in the address
 //      bar, or works a second time;
 //   2. an ask's Accept does not send approve with the request's id, capability
-//      and a duration;
+//      and the window asked for (1h when none), or grants an asked "no end"
+//      without a second, explicit click;
 //   3. Allow shell takes effect on the first click (it must confirm), or a
 //      narrowing (Remove) does not say it applied;
 //   4. Cut off on an online device does not confirm first;
@@ -83,7 +84,7 @@ function seed() {
       { id: '0123456789ab', name: 'ci', kind: 'device', allow: ['transfer'], uses: 1, maxUses: 20, usesLeft: 19, expires: NOW + 30 * 86400, created: NOW - 3600 },
       { id: 'abcdef012345', name: 'alice', kind: 'person', allow: ['transfer'], uses: 0, maxUses: 'forever', usesLeft: null, expires: NOW + 86400, created: NOW - 60 },
     ],
-    requests: [{ id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago' }],
+    requests: [{ id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago' }, { id: 8, peer: 'mac', capability: 'shell', ago: '1m ago', wants: 'never' }],
     history: ['2026-10-14 07:13:37 web-vps opened a shell', '2026-10-14 08:15:02 received notes.txt from jane-phone'],
   };
 }
@@ -145,8 +146,20 @@ function startServer() {
   await p.getByTestId('ask-accept').first().click();
   await p.waitForTimeout(300);
   const ap = state.acts.find((a) => a.verb === 'approve');
-  if (!ap || ap.id !== 7 || ap.cap !== 'shell' || ap.for !== '1d') fail(`approve sent ${JSON.stringify(ap)}`);
-  ok('Accept sends approve with id, capability and duration');
+  if (!ap || ap.id !== 7 || ap.cap !== 'shell' || ap.for !== '1h') fail(`approve sent ${JSON.stringify(ap)}`);
+  ok('Accept sends approve with id, capability and the default 1h (no window asked)');
+  // An ask for no end says so, and Accept needs a second, explicit click.
+  const never = p.getByTestId('ask').filter({ hasText: 'mac' });
+  if (!(await never.getByTestId('ask-window').getByText('with NO END').count())) fail('a no-end ask does not say NO END');
+  const beforeNever = state.acts.filter((a) => a.verb === 'approve').length;
+  await never.getByTestId('ask-accept').click();
+  await p.waitForTimeout(200);
+  if (state.acts.filter((a) => a.verb === 'approve').length !== beforeNever) fail('a no-end ask was granted on the first click');
+  await never.getByTestId('ask-accept').click();
+  await p.waitForTimeout(300);
+  const ap8 = state.acts.find((a) => a.verb === 'approve' && a.id === 8);
+  if (!ap8 || ap8.for !== 'never') fail(`no-end approve sent ${JSON.stringify(ap8)}`);
+  ok('a no-end ask shows NO END and is granted only on the second, explicit click');
 
   // 3. device page: Allow shell confirms; Remove says applied
   await p.getByRole('button', { name: 'Devices and people', exact: true }).click();

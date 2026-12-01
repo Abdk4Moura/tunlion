@@ -712,17 +712,19 @@ pub async fn handle_warm_pty(
         rows,
         term,
         cmd,
+        ask,
     } = &req.kind
     else {
         return;
     };
-    let (peer, session, cols, rows, term, cmd) = (
+    let (peer, session, cols, rows, term, cmd, ask) = (
         peer.clone(),
         session.clone(),
         *cols,
         *rows,
         term.clone(),
         cmd.clone(),
+        *ask,
     );
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
@@ -744,7 +746,7 @@ pub async fn handle_warm_pty(
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).
     tokio::spawn(async move {
-        match crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, verify)
+        match crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
             .await
         {
             crate::l2::WarmPtyVerdict::Opened(sid, first, rx_pipe) => {

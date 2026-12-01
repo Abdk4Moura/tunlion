@@ -116,8 +116,11 @@ export function decodeControl(s) {
 
 // The pty-open control frame. `resume_from` rides only on a reattach (a finite
 // byte count), so a first open looks exactly as it always did. Pure.
-export function ptyOpenMsg(sid, cols, rows, session, resumeFrom) {
+// `ask` (seconds, or 'never') rides only when the person chose to ask for
+// access if this open is refused; without it a refusal files nothing.
+export function ptyOpenMsg(sid, cols, rows, session, resumeFrom, ask) {
   const msg = { type: 'pty-open', sid, cols, rows, session }
   if (Number.isFinite(resumeFrom) && resumeFrom >= 0) msg.resume_from = Math.floor(resumeFrom)
+  if (ask === 'never' || (Number.isSafeInteger(ask) && ask > 0)) msg.ask = ask
   return msg
 }

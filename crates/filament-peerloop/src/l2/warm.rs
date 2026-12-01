@@ -161,6 +161,7 @@ async fn open_pty_stream(
     rows: u16,
     term: &str,
     cmd: &str,
+    ask: Option<crate::consent::Ask>,
 ) -> Result<(u32, mpsc::Receiver<PipeItem>)> {
     let sid = mux.alloc_sid();
     let rx = mux
@@ -172,6 +173,9 @@ async fn open_pty_stream(
     });
     if !cmd.is_empty() {
         ctl["cmd"] = json!(cmd);
+    }
+    if let Some(ask) = ask {
+        ctl["ask"] = ask.to_json();
     }
     mux.transport().send_control(&ctl).await?;
     Ok((sid, rx))
@@ -204,9 +208,10 @@ pub async fn open_pty_stream_verified(
     rows: u16,
     term: &str,
     cmd: &str,
+    ask: Option<crate::consent::Ask>,
     verify: std::time::Duration,
 ) -> WarmPtyVerdict {
-    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd).await {
+    let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask).await {
         Ok(v) => v,
         // Local open failure (sid collision is ours; a send failure means the
         // link is already gone): fall back rather than report a refusal the

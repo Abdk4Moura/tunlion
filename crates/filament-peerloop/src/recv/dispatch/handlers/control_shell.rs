@@ -168,7 +168,7 @@ impl RecvLoop<'_> {
         let conn = &mut **conn;
         if let (Some(t), Some(sid)) = (conn.transport_of(&pid), l2::wire_sid(&v)) {
             let refusal =
-                serving_off_refusal(&conn, &pid, crate::refusal::Code::TunnelOff);
+                serving_off_refusal(&conn, &pid, crate::refusal::Code::TunnelOff, None);
             let _ = t.send_control(&refusal.close_frame(sid)).await;
         }
         Ok(Step::NextPass)
@@ -179,6 +179,7 @@ impl RecvLoop<'_> {
     pub(in crate::recv::dispatch) async fn on_shell_bootstrap_unserved(
         &mut self,
         pid: String,
+        v: Value,
     ) -> Result<Step> {
         let RecvLoop {
             ref mut conn,
@@ -187,7 +188,7 @@ impl RecvLoop<'_> {
         let conn = &mut **conn;
         if let Some(t) = conn.transport_of(&pid) {
             let refusal =
-                serving_off_refusal(&conn, &pid, crate::refusal::Code::ShellOff);
+                serving_off_refusal(&conn, &pid, crate::refusal::Code::ShellOff, Some(&v));
             let mut f = json!({
                 "type": "shell-bootstrap-deny",
                 "reason": refusal.reason,
@@ -270,10 +271,9 @@ impl RecvLoop<'_> {
                 "l2: shell bootstrap refused: {who}: {}",
                 granted.deny_reason("no shell cap / untrusted")
             ));
-            host.enqueue_request_if_requestable(who, "shell");
             let cap_reason = granted.deny_reason("");
             let peer_dev = conn.link(&pid).and_then(|l| l.identity_device_pub);
-            let refusal = crate::refusal::Refusal::from_shell_gate(
+            let mut refusal = crate::refusal::Refusal::from_shell_gate(
                 host.cert_forgotten_for(peer_dev.as_ref()),
                 host.cert_revoked_for(peer_dev.as_ref()),
                 dev.as_deref()
@@ -282,6 +282,8 @@ impl RecvLoop<'_> {
                 (!cap_reason.is_empty()).then_some(cap_reason),
                 dev.clone(),
             );
+            // Filed only when this bootstrap asks; otherwise the newest is reported.
+            crate::shell::off::attach_request(host.as_ref(), &mut refusal, Some(&v), "shell");
             let mut f = json!({
                 "type": "shell-bootstrap-deny",
                 "reason": refusal.reason,

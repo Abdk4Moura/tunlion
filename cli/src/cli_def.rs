@@ -992,6 +992,14 @@ pub(crate) enum Cmd {
         /// PATH stays the daemon's search path unless overridden here.
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// If refused, ask the device's owner for shell access and wait up to
+        /// 2 minutes for the answer (a terminal offers this as a menu)
+        #[arg(long)]
+        request: bool,
+        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
+        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        for_: Option<String>,
         /// The command and its arguments, passed exactly (trailing)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
@@ -1040,6 +1048,14 @@ pub(crate) enum Cmd {
         /// Use real ssh (ProxyCommand over tunlion) instead of the native PTY
         #[arg(long, hide = true)]
         ssh: bool,
+        /// If refused, ask the device's owner for shell access and wait up to
+        /// 2 minutes for the answer (a terminal offers this as a menu)
+        #[arg(long)]
+        request: bool,
+        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
+        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        for_: Option<String>,
         /// Extra args passed through to ssh (only with --ssh)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -1215,15 +1231,21 @@ pub(crate) enum RequestsAction {
         all: bool,
     },
     /// Approve a pending request by id and grant the capability.
+    ///
+    /// With no flags it grants exactly what was asked, for the window the
+    /// asker asked for (1h when it named none), and says which window it
+    /// chose. An ask for NO END is never granted by a bare approve: a terminal
+    /// asks to confirm, and anything else needs `--for never`.
     Approve {
-        /// Request id
+        /// Request id (the number `tunlion requests` shows)
         id: u64,
-        /// Capability requested by the peer
+        /// Capability to grant (default: the one asked for; must match it)
         #[arg(long)]
-        allow: String,
-        /// Duration, for example 1h, 30m, or 1d
+        allow: Option<String>,
+        /// How long: 30m, 1h, 2d, 2w, never, "until fri 18:00" (default: what
+        /// was asked, else 1h)
         #[arg(long = "for")]
-        duration: String,
+        duration: Option<String>,
     },
     /// Deny a pending request by id.
     Deny {

@@ -97,8 +97,9 @@ pub(super) fn serving_off_refusal(
     conn: &Conn,
     pid: &str,
     off: crate::refusal::Code,
+    open: Option<&serde_json::Value>,
 ) -> crate::refusal::Refusal {
-    crate::shell::off::serving_off_refusal(conn, pid, off)
+    crate::shell::off::serving_off_refusal(conn, pid, off, open)
 }
 
 /// Whether an offer is accepted without asking, before the capability layer.

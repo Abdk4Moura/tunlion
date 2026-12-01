@@ -114,6 +114,9 @@ pub struct Ask {
     pub capability: String,
     pub id: u64,
     pub peer: String,
+    /// The window it asked for (`1h`, `3d`, `never`); absent when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wants: Option<String>,
 }
 
 /// Everything the dashboard shows, read from this machine. `D`, `P`, `L` and

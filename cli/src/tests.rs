@@ -1027,7 +1027,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         .unwrap(),
     )
     .unwrap();
-    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, args: vec![] }) {
+    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, request: false, for_: None, args: vec![] }) {
         Ok(Cmd::Shell { peer, .. }) => Ok(peer.unwrap()),
         Ok(_) => unreachable!(),
         Err(e) => Err(e),
@@ -3855,6 +3855,8 @@ fn consent_enqueue_dedup_same_peer_cap_pending() {
         timestamp: 0,
         status: "pending".into(),
         granted_at: None,
+        wants_secs: None,
+        wants_no_end: None,
     }];
     let dup = reqs
         .iter()
@@ -3880,6 +3882,8 @@ fn consent_expiry_is_terminal() {
         timestamp: old_ts,
         status: "pending".into(),
         granted_at: None,
+        wants_secs: None,
+        wants_no_end: None,
     }];
     expire_requests(&mut reqs);
     assert_eq!(
@@ -6326,4 +6330,35 @@ fn grant_for_moves_one_end_and_keeps_the_others() {
     // Running it again changes nothing that matters: same ends.
     run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();
     assert!(!mount_allowed(&dir, &cert, now + 61));
+}
+
+/// #209 after "More…" went away: the home screen is ONE scrolling list, and
+/// every action the two pages offered is still on it, once, in today's order
+/// (everyday first). No entry opens a page any more.
+#[test]
+fn the_home_list_keeps_every_action_the_more_page_had() {
+    let verbs = |owner, joined| -> Vec<&'static str> {
+        first_screen_actions(owner, joined, 1).into_iter().map(|(_, v)| v).collect()
+    };
+    let owner = verbs(true, false);
+    assert_eq!(
+        owner,
+        vec![
+            "send", "receive", "add", "mount", "devices", "promote", "add --for", "add --for runner",
+            "add --withdraw", "up --install", "set", "id",
+        ]
+    );
+    let joined = verbs(false, true);
+    assert_eq!(joined, vec!["send", "receive", "devices", "mount", "promote", "set", "id"]);
+    for list in [&owner, &joined] {
+        assert!(!list.contains(&"more"), "no page entry: {list:?}");
+        let mut seen = std::collections::HashSet::new();
+        assert!(list.iter().all(|v| seen.insert(*v)), "each action once: {list:?}");
+    }
+    for (owner, joined, count) in [(true, false, 0), (false, true, 0), (false, false, 0), (false, false, 3)] {
+        assert!(
+            !first_screen_actions(owner, joined, count).iter().any(|(l, _)| l.contains("More")),
+            "no More entry ({owner}, {joined}, {count})"
+        );
+    }
 }

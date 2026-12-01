@@ -35,7 +35,7 @@ pub enum ReqKind {
     /// Open a PTY shell on `peer` (the warm pty fast path). `session` keys the
     /// peer's persistent PTY so a later reconnect reattaches the same shell.
     /// `cmd` is non-empty for one-shot exec (mirrors the cold pty-open cmd field).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String },
+    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask> },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.
@@ -59,6 +59,9 @@ pub enum ReqKind {
         cwd: Option<String>,
         env: Vec<String>,
         tty: bool,
+        /// The asker chose to ask for access if it is refused (`--request`,
+        /// the ask line). Carried on the `exec-open` as `ask`.
+        ask: Option<crate::consent::Ask>,
     },
     /// Carry a one-shot `send` over the daemon's existing direct link to `peer`
     /// (see `l2::warm_send`). `ids` are the transfer ids the client will offer;
@@ -140,7 +143,9 @@ pub enum ReqKind {
     /// List pending consent requests.
     ListPending,
     /// Approve a pending request by id.
-    ApproveRequest { id: u64, allow: String, expires: u64 },
+    /// `expires: None` grants with NO END; only ever sent when the owner
+    /// confirmed it (`--for never`, or yes to the terminal question).
+    ApproveRequest { id: u64, allow: String, expires: Option<u64> },
     /// Deny a pending request by id.
     DenyRequest { id: u64 },
     /// `down` on an ephemeral device (joined with a runner invitation): send

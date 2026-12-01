@@ -20,6 +20,7 @@ import {
   SCROLL_APPLICATION, SCROLL_CURSOR_KEYS, SCROLL_HISTORY, applicationWheelActive,
   isMouseReport, latin1Bytes, pageLines, scrollModeKey, scrollRoute, wheelDeltaForDirection,
 } from '../lib/tui-scroll.js'
+import { ASKABLE, askWire, preview as askPreview, requestOf, shortWord } from '../lib/askWindow.js'
 import '@xterm/xterm/css/xterm.css'
 
 const enc = new TextEncoder()
@@ -74,6 +75,70 @@ function makeSessionId(instanceId) {
 // accessory bar by kbInset (that would double-count the keyboard, leaving a gap
 // and shrinking the terminal). We still listen to visualViewport so a keyboard
 // open/close triggers a refit, we just keep the bar margin at 0.
+const ASK_WAIT_MS = 120000
+const ASK_MENU = [['1 hour', 'h'], ['No end', 'n'], ['Custom…', 'c']]
+
+// The ask for access after a refusal: the CLI's three choices with the same
+// letters, the custom line with the same parser and the echoed end, then one
+// waiting line. Keyboard: h / n / c choose, arrows + enter, esc cancels.
+function AskPanel({ ask, peer, T, accent, font, onChoose, onCustom, onInput, onBack, onCancel }) {
+  const [sel, setSel] = useState(0)
+  const boxRef = useRef(null)
+  const inputRef = useRef(null)
+  useEffect(() => {
+    if (ask.stage === 'custom') inputRef.current?.focus()
+    else boxRef.current?.focus()
+  }, [ask.stage])
+  const pick = (i) => (i === 0 ? onChoose({ secs: 3600 }) : i === 1 ? onChoose({ never: true }) : onCustom())
+  const onKey = (e) => {
+    if (ask.stage !== 'menu') { if (e.key === 'Escape') onCancel(); return }
+    const k = e.key.toLowerCase()
+    const hot = ASK_MENU.findIndex(([, key]) => key === k)
+    if (hot >= 0) { e.preventDefault(); pick(hot) }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); setSel((sel + 1) % 3) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setSel((sel + 2) % 3) }
+    else if (e.key === 'Enter') { e.preventDefault(); pick(sel) }
+    else if (e.key === 'Escape') { e.preventDefault(); onCancel() }
+  }
+  const now = Math.floor(Date.now() / 1000)
+  const pv = ask.stage === 'custom' ? askPreview(ask.input, now) : null
+  const btn = { display: 'flex', justifyContent: 'space-between', gap: 24, width: '100%', minHeight: 40, padding: '0 12px', borderRadius: 7, cursor: 'pointer', font: `500 14px ${font}`, color: T.text, background: 'transparent', border: `1px solid ${T.line}`, textAlign: 'left', alignItems: 'center' }
+  return (
+    <div ref={boxRef} tabIndex={-1} onKeyDown={onKey} role="dialog" aria-label={`Ask ${peer} for shell access`} data-testid="ask-panel"
+      style={{ position: 'absolute', left: 12, right: 12, bottom: 12, maxWidth: 460, display: 'grid', gap: 8, padding: 14, borderRadius: 10, background: T.panel || T.bg, border: `1px solid ${T.line}`, color: T.text, font: `14px ${font}`, outline: 'none' }}>
+      {ask.stage === 'menu' && <>
+        <span>No shell on {peer}. Ask for:{ask.pending ? ` (request ${ask.pending} is already waiting there)` : ''}</span>
+        {ASK_MENU.map(([label, key], i) => (
+          <button key={key} type="button" data-testid={`ask-${key}`} onClick={() => pick(i)} onMouseEnter={() => setSel(i)}
+            style={{ ...btn, borderColor: i === sel ? accent : T.line }}>
+            <span>{i === sel ? '› ' : '  '}{label}</span><span style={{ color: T.sub || T.dim }}>{key}</span>
+          </button>
+        ))}
+        <span style={{ color: T.sub || T.dim, fontSize: 12.5 }}>esc cancel</span>
+      </>}
+      {ask.stage === 'custom' && <>
+        <label style={{ display: 'grid', gap: 6 }}>
+          <span>Ask for how long?</span>
+          <input ref={inputRef} data-testid="ask-custom" value={ask.input} placeholder="3d" maxLength={40}
+            onChange={(e) => onInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && pv.ok) { e.preventDefault(); onChoose(pv.window) } else if (e.key === 'Escape') { e.preventDefault(); onBack() } }}
+            style={{ font: `14px ${font}`, padding: '8px 10px', borderRadius: 7, border: `1px solid ${T.line}`, background: 'transparent', color: T.text }} />
+        </label>
+        <span data-testid="ask-echo" style={{ color: pv.ok ? T.text : (T.sub || T.dim), fontSize: 13 }}>{pv.text}</span>
+        <span style={{ color: T.sub || T.dim, fontSize: 12.5 }}>enter to ask, esc back</span>
+      </>}
+      {ask.stage === 'waiting' && <div style={{ display: 'flex', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+        <span data-testid="ask-waiting">Asked {peer} for shell ({ask.word}){ask.id ? ` · request ${ask.id}` : ''} · waiting…</span>
+        <button type="button" onClick={onCancel} style={{ ...btn, width: 'auto' }}>Stop</button>
+      </div>}
+      {ask.stage === 'end' && <div style={{ display: 'flex', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+        <span data-testid="ask-end">{ask.text}</span>
+        <button type="button" onClick={onCancel} style={{ ...btn, width: 'auto' }}>Close</button>
+      </div>}
+    </div>
+  )
+}
+
 export default function WebTerminal({ link, peerName, route, relation, relayExplainer, T, accent, font, uiFont, narrow, onClose, onBackground, hidden, instanceId, viewportPinned }) {
   const hostRef = useRef(null)
   const termRef = useRef(null)
@@ -90,6 +155,12 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
   const [ctrlOn, setCtrlOn] = useState(false) // mirror for the UI
   const [altOn, setAltOn] = useState(false)
   const [status, setStatus] = useState('connecting')
+  // Asking for access after a refusal (the CLI's `shell --request` flow):
+  // null, or { stage: 'menu' | 'custom' | 'waiting' | 'end', ... }.
+  const [ask, setAsk] = useState(null)
+  const askRef = useRef(null) // the wire `ask` the next open carries
+  const askFlowRef = useRef(null) // { sent, id, word, deadline, timer }
+  const beginRef = useRef(null)
   const [barOpen, setBarOpen] = useState(false) // the one-line bar, expanded to the full line
   const [kbInset, setKbInset] = useState(0) // visualViewport keyboard height
   // Touch starts in viewing mode. An explicit, synchronous user gesture opts
@@ -682,12 +753,15 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         // when it is a missing grant (the CLI's remedy for the same codes).
         const where = peerName ? `'${peerName}'` : 'that device'
         const me = refusal.as || 'this-browser'
+        if (ASKABLE[refusal.code] && !askOnRefusal(refusal)) return
         const grant = { 'shell-off': 1, 'not-granted': 1, 'tunnel-off': 1, revoked: 1 }[refusal.code]
-        term.write(`\r\n\x1b[31mshell refused: ${refusal.err}\x1b[0m\r\n`)
+        term.write(`\r\n\x1b[31mshell refused: ${String(refusal.err).replace(/ \[request [0-9]+: [a-z]+\]$/, '')}\x1b[0m\r\n`)
         if (grant) term.write(`\x1b[90mto allow it, run this on ${where}:\x1b[0m\r\n  tunlion grant ${me} shell\r\n`)
       }
       l.onPtyReady = () => {
         if (linkRef.current !== l) return
+        if (askFlowRef.current) { clearTimeout(askFlowRef.current.timer); askFlowRef.current = null }
+        setAsk(null)
         wasReadyRef.current = true
         ptyReadyLinkRef.current = l
         setStatus('ready')
@@ -722,12 +796,14 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         const rows = term.rows || 24
         // A reattach says how much it already has (resume_from); the first
         // open says nothing, so it looks exactly as it always did.
-        l.openPty(cols, rows, sessionIdRef.current, openedRef.current ? recvRef.current : undefined)
+        l.openPty(cols, rows, sessionIdRef.current, openedRef.current ? recvRef.current : undefined, askRef.current || undefined)
+        askRef.current = null
         ptyOpenLinkRef.current = l
         openedRef.current = true
         setStatus(wasReadyRef.current ? 'reconnecting' : 'connecting')
         return true
       }
+      beginRef.current = begin
       let poll = null
       if (!begin()) poll = setInterval(() => { if (begin()) clearInterval(poll) }, 200)
       // Cleanup: ONLY unbind this link's handlers (no-op them) and stop the poll.
@@ -1196,6 +1272,59 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [copySelection, pasteClipboard])
 
+  // One open, again, carrying `wire` as its ask (or none while waiting).
+  function reopen(wire) {
+    askRef.current = wire
+    openedRef.current = false
+    wasReadyRef.current = false
+    ptyOpenLinkRef.current = null
+    ptyReadyLinkRef.current = null
+    if (beginRef.current) beginRef.current()
+  }
+  function sendAsk(w) {
+    askFlowRef.current = { sent: true, id: null, word: shortWord(w), deadline: Date.now() + ASK_WAIT_MS, timer: null }
+    setAsk({ stage: 'waiting', word: shortWord(w) })
+    reopen(askWire(w))
+  }
+  function stopAsk() {
+    const f = askFlowRef.current
+    if (f) clearTimeout(f.timer)
+    askFlowRef.current = null
+    setAsk(f && f.id ? { stage: 'end', text: `Stopped waiting. Request ${f.id} is still waiting on ${peerName || 'that device'}.` } : null)
+  }
+  // A refused open while asking: keep waiting, or say how it ended. Returns
+  // true when the refusal should also be printed in the terminal.
+  function askOnRefusal(refusal) {
+    const peer = peerName || 'that device'
+    const req = requestOf(refusal)
+    const f = askFlowRef.current
+    if (!f) {
+      // Nothing asked yet: offer to. A request already waiting is named.
+      setAsk(req && req.status === 'pending' ? { stage: 'menu', pending: req.id } : { stage: 'menu' })
+      return true
+    }
+    if (f.id === null) {
+      if (!req || req.status !== 'pending') {
+        askFlowRef.current = null
+        setAsk({ stage: 'end', text: `${peer} did not record an access request (it may run an older tunlion).` })
+        return true
+      }
+      f.id = req.id
+    } else if (req && req.id === f.id && ['denied', 'expired', 'withdrawn'].includes(req.status)) {
+      askFlowRef.current = null
+      setAsk({ stage: 'end', text: req.status === 'denied' ? `${peer} denied request ${f.id}; nothing was granted.` : `Request ${f.id} ${req.status} on ${peer}.` })
+      return false
+    }
+    if (Date.now() >= f.deadline) {
+      askFlowRef.current = null
+      setAsk({ stage: 'end', text: `${peer} has not answered request ${f.id} in 2 minutes. It stays waiting there for up to an hour; open the shell again once it is approved.` })
+      return false
+    }
+    setAsk({ stage: 'waiting', word: f.word, id: f.id })
+    f.timer = setTimeout(() => { if (askFlowRef.current === f) reopen(null) }, 3000)
+    return false
+  }
+
   const sendKey = (label) => {
     haptic()
     const base = KEYS[label]
@@ -1306,6 +1435,10 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
       {/* terminal (position:relative anchors the scroll-to-bottom affordance) */}
       <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
         <div ref={hostRef} data-testid="term-host" style={{ position: 'absolute', inset: 0, padding: '8px 10px', touchAction: 'none' }} />
+        {ask && <AskPanel ask={ask} peer={peerName || 'that device'} T={T} accent={accent} font={uiFont || font}
+          onChoose={(w) => sendAsk(w)} onCustom={() => setAsk({ stage: 'custom', input: '' })}
+          onInput={(input) => setAsk({ stage: 'custom', input })} onBack={() => setAsk({ stage: 'menu' })}
+          onCancel={() => stopAsk()} />}
         {/* Custom scrollbar: a track + draggable thumb pinned to the right edge,
             ABOVE the xterm canvas (zIndex 4, under the modal-level toast/button).
             The track is a wide (28px) touch target so a finger can land it; the

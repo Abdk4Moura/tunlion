@@ -128,6 +128,9 @@ mod imp {
             "argv": opts.argv.clone(),
             "tty": opts.tty,
         });
+        if let Some(ask) = opts.ask {
+            req["ask"] = ask.to_json();
+        }
         if let Some(cwd) = &opts.cwd {
             req["cwd"] = json!(cwd.to_string_lossy());
         }
@@ -337,7 +340,7 @@ mod imp {
         }
         let (code, _) = crate::refusal::from_frame(v, "err");
         if code.is_some() {
-            bail!("{}", crate::refusal::explain_frame("exec", peer, v, "err"));
+            return Err(crate::access_ask::refused_from_frame("exec", peer, v, "err"));
         }
         bail!("'{peer}' closed the exec stream: {err}")
     }
@@ -429,6 +432,7 @@ mod tests {
             tty: false,
             cwd: None,
             env: Vec::new(),
+            ask: None,
         };
         let mut never: crate::exec_send::Interrupted =
             Box::pin(std::future::pending::<(crate::platform::TreeSignal, i32)>());

@@ -183,7 +183,7 @@ pub fn render_devices_for(
         lines.push(format!(
             "  {} {} · tunlion requests",
             ui::paint(Tone::Bold, &format!("{pending_requests}")),
-            ui::paint(Tone::Dim, "requests waiting")
+            ui::paint(Tone::Dim, if pending_requests == 1 { "request waiting" } else { "requests waiting" })
         ));
     }
 

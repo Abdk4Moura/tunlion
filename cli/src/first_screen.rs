@@ -18,16 +18,13 @@ use crate::regex_lite_code;
 /// asks once and tells a code from an invitation from a file itself.
 pub(crate) const ACCEPT_ENTRY: (&str, &str) = ("I have a code or an invitation", "join");
 
-/// The verb of the home screen's "More…" entry: opens [`more_actions`] instead
-/// of naming a command.
-pub(crate) const MORE: &str = "more";
-
 /// What the bare `tunlion` screen offers, given what this machine actually has.
 ///
-/// Start from an action, in plain words, and keep it short: the everyday
-/// actions on the screen, everything else one step away under "More…" (see
-/// [`more_actions`]). Nothing that used to be offered became unreachable; it
-/// moved. A nine-item list of verbs read as a command index, not a start.
+/// Start from an action, in plain words: the everyday actions first, the
+/// rarer ones after them in ONE list (see [`rarer_actions`]) that the picker
+/// scrolls into view. It used to stop at a "More…" entry that opened a second
+/// page; the owner asked why the list did not simply scroll on at its end.
+/// Nothing that was offered became unreachable (#209).
 ///
 /// Extracted so #194 can be pinned without driving a terminal: the bug was a
 /// menu that contradicted the header printed directly above it.
@@ -37,19 +34,21 @@ pub(crate) fn first_screen_actions(
     device_count: usize,
 ) -> Vec<(&'static str, &'static str)> {
     if owner {
-        vec![
+        let mut v = vec![
             ("Send something", "send"),
             ("Receive something", "receive"),
             ("Connect a device or share access", "add"),
-            ("More\u{2026}", MORE),
-        ]
+        ];
+        v.extend(rarer_actions(true));
+        v
     } else if joined {
-        vec![
+        let mut v = vec![
             ("Send something", "send"),
             ("Receive something", "receive"),
             ("See my devices", "devices"),
-            ("More\u{2026}", MORE),
-        ]
+        ];
+        v.extend(rarer_actions(false));
+        v
     } else if device_count == 0 {
         vec![
             ("Connect a device or share access", "add"),
@@ -76,10 +75,11 @@ pub(crate) fn first_screen_actions(
     }
 }
 
-/// The second page behind "More…": real, less frequent actions. Each one was on
-/// the first screen before and stays reachable without knowing a flag (#209:
-/// a path whose menu entry disappears is a path nobody finds).
-pub(crate) fn more_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
+/// The rarer actions, after the everyday ones on the same list: real, less
+/// frequent actions. Each one was on the first screen before and stays
+/// reachable without knowing a flag (#209: a path whose menu entry disappears
+/// is a path nobody finds).
+fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
     if owner {
         vec![
             ("Open files on another device", "mount"),

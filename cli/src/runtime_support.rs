@@ -186,6 +186,8 @@ pub(crate) fn add_pending_request(
         timestamp: now,
         status: "pending".to_string(),
         granted_at: None,
+        wants_secs: None,
+        wants_no_end: None,
     });
     // Fire notify hook if configured
     if let Ok(hook) = std::env::var("TUNLION_NOTIFY_HOOK") {
