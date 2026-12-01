@@ -441,10 +441,16 @@ pub async fn spawn_pty_session(
                     if cut.is_some() || ceiling_gone || lapsed || grant_gone {
                         let reason = match cut {
                             Some(c) => c.reason_for(idev.as_ref()),
+                            None if grant_gone => terminal_scope
+                                .as_ref()
+                                .map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
+                                .unwrap_or_else(|| crate::capability::REVOKED_REASON.to_string()),
                             None => crate::capability::REVOKED_REASON.to_string(),
                         };
                         if matches!(cut, Some(crate::identity_state::LiveCut::Expired(_))) {
                             crate::ui::critical("pty: peer access expired, closing the live session");
+                        } else if reason.starts_with("access ended at") {
+                            crate::ui::critical("pty: the owner's grant for this peer ended, closing the live session");
                         } else if matches!(cut, Some(crate::identity_state::LiveCut::Forgotten)) {
                             crate::ui::critical("pty: peer forgotten, closing the live session");
                         } else {

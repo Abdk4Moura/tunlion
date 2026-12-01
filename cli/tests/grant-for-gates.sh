@@ -44,8 +44,10 @@
 #       alive just before the end
 #   B3  after the end, bravo's exec on charlie is refused: the refused later
 #       end did NOT extend the access
-#   B4  the held exec on charlie was closed after the end, nonzero
-#   B5  the held shell on charlie was closed after the end, nonzero
+#   B4  the held exec on charlie was closed after the end, exit 4, saying
+#       the owner's grant ended (not "access revoked")
+#   B5  the held shell on charlie was closed after the end, exit 4, saying
+#       the same
 #
 # No forward is held in Part B: `forward` names a device this one has a
 # record for, and bravo knows charlie only as a sibling, so it refuses before
@@ -447,8 +449,9 @@ fi
 say "B4: the exec held on charlie was closed after the end"
 rcB4=$(cat "$WORK/bh-exec.rc" 2>/dev/null)
 echo "## held exec rc='$rcB4'"; tail -3 "$WORK/bh-exec.err" 2>/dev/null
-if [ -n "$rcB4" ] && [ "$rcB4" != 0 ] && [ "$rcB4" != 124 ]; then
-  ok "gateB4: the exec bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB4)"
+if [ "$rcB4" = 4 ] \
+   && grep -q "the owner's grant for shell on this device has ended" "$WORK/bh-exec.err"; then
+  ok "gateB4: the exec bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB4), saying the owner's grant ended"
 else
   bad "gateB4: the exec held on charlie outlived the end (rc='$rcB4')"
 fi
@@ -457,8 +460,9 @@ fi
 say "B5: the shell held on charlie was closed after the end"
 rcB5=$(cat "$WORK/bh-pty.rc" 2>/dev/null)
 echo "## held shell rc='$rcB5'"; tail -3 "$WORK/bh-pty.err" 2>/dev/null
-if [ -n "$rcB5" ] && [ "$rcB5" != 0 ] && [ "$rcB5" != 124 ]; then
-  ok "gateB5: the shell bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB5)"
+if [ "$rcB5" = 4 ] \
+   && cat "$WORK/bh-pty.err" "$WORK/bh-pty.out" | grep -q "the owner's grant for shell on this device has ended"; then
+  ok "gateB5: the shell bravo held on charlie was closed within ${BOUND}s of the end (rc=$rcB5), saying the owner's grant ended"
 else
   bad "gateB5: the shell held on charlie outlived the end (rc='$rcB5')"
 fi

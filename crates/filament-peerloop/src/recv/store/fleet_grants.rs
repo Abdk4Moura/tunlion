@@ -12,6 +12,10 @@ pub const FLEET_GRANTS_STATE_FILE: &str = "fleet-grants-state.json";
 /// Receiver side: the newest accepted set about THIS device, as received.
 /// Never merged into the capability store.
 pub const FLEET_GRANTS_HELD_FILE: &str = "fleet-grants-held.json";
+/// Receiver side: held owner grants that reached their own end and were then
+/// left out of a newer set, with that end. Read only to say why a live
+/// session closed; it grants nothing and denies nothing.
+pub const FLEET_GRANTS_ENDED_FILE: &str = "fleet-grants-ended.json";
 /// The `config` line key that holds `fleet.owner_grants` (the CLI's typed
 /// settings registry writes it; `cli/src/settings.rs` pins the same string).
 /// Written only by a local `tunlion set`; no network message reaches it.
@@ -191,6 +195,7 @@ impl DeviceStore {
         };
         let j = judge_grant_set_under(self.owner_grant_policy(), &h, sig_ok, my_owner, my_device, now, held);
         if j == GrantSetJudgement::Accept {
+            self.note_ended_fleet_grants(&set, now)?;
             let mut keep = set.to_json();
             keep["sig"] = blob["sig"].clone();
             keep["received_at"] = json!(now);
@@ -254,6 +259,69 @@ impl DeviceStore {
             .map(|g| HeldGrant { subject_pub: g.subject_pub, cap: g.cap.clone(), expires: g.expires })
             .collect();
         grant_set_allows(set.valid_until, &grants, subject, action, now)
+    }
+
+    /// Keep the end of every held grant that reached it and that a newer set
+    /// no longer carries, so the reason a session closed survives the set
+    /// that dropped it. A grant carried again is forgotten here.
+    fn note_ended_fleet_grants(&self, incoming: &filament_id::FleetGrantSet, now: u64) -> Result<()> {
+        let Some(held) = self.held_fleet_grants_raw().and_then(|r| filament_id::FleetGrantSet::from_json(&r)) else {
+            return Ok(());
+        };
+        let key = |s: &[u8; 32], c: &str| (hex::encode(s), c.to_ascii_lowercase());
+        let carried: Vec<(String, String)> = incoming.grants.iter().map(|g| key(&g.subject_pub, &g.cap)).collect();
+        let mut ended: Vec<Value> = self
+            .json_array_at(FLEET_GRANTS_ENDED_FILE)
+            .into_iter()
+            .filter(|e| {
+                let k = (e["subject_pub"].as_str().unwrap_or("").to_string(), e["cap"].as_str().unwrap_or("").to_string());
+                !carried.contains(&k)
+            })
+            .collect();
+        for g in &held.grants {
+            let k = key(&g.subject_pub, &g.cap);
+            if g.expires != 0 && g.expires <= now && !carried.contains(&k)
+                && !ended.iter().any(|e| e["subject_pub"].as_str() == Some(k.0.as_str()) && e["cap"].as_str() == Some(k.1.as_str()))
+            {
+                ended.push(json!({"subject_pub": k.0, "cap": k.1, "ended_at": g.expires}));
+            }
+        }
+        secret_write::SecretFile::write_str(
+            &self.root.join(FLEET_GRANTS_ENDED_FILE),
+            &serde_json::to_string_pretty(&ended)?,
+        )?;
+        Ok(())
+    }
+
+    /// Receiver side: the end of the held owner grant for `subject` and
+    /// `action` when that end has passed at `now` (the latest such end when
+    /// several are held); None while one lasts, or when none is held.
+    pub fn fleet_grant_ended_at(&self, subject: &[u8; 32], action: &str, now: u64) -> Option<u64> {
+        let ends: Vec<u64> = self
+            .held_fleet_grants_raw()
+            .and_then(|raw| filament_id::FleetGrantSet::from_json(&raw))
+            .map(|set| {
+                set.grants
+                    .iter()
+                    .filter(|g| g.subject_pub == *subject && g.cap.eq_ignore_ascii_case(action))
+                    .map(|g| g.expires)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ends.is_empty() {
+            if ends.iter().any(|&e| e == 0 || now < e) {
+                return None;
+            }
+            return ends.into_iter().max();
+        }
+        // Dropped by a newer set after it ended: the end it had.
+        let s = hex::encode(subject);
+        self.json_array_at(FLEET_GRANTS_ENDED_FILE)
+            .iter()
+            .filter(|e| e["subject_pub"].as_str() == Some(s.as_str()) && e["cap"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(action)))
+            .filter_map(|e| e["ended_at"].as_u64())
+            .filter(|&t| t <= now)
+            .max()
     }
 
     /// Receiver side, for display: the held, valid owner grants for `subject`,

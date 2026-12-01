@@ -314,6 +314,18 @@ impl TerminalSessionScope {
         }
     }
 
+    /// Why a withdrawn terminal closes: the owner's grant for shell held here
+    /// reached its end ([`refusal::owner_grant_ended_reason`]), or else the
+    /// revocation reason, as before.
+    pub fn withdrawn_reason(&self, host: &dyn HostServices) -> String {
+        if self.sibling {
+            if let Some(at) = self.device.as_ref().and_then(|k| host.owner_grant_ended_at(k, "shell")) {
+                return crate::refusal::owner_grant_ended_reason("shell", at);
+            }
+        }
+        filament_cap::capability::REVOKED_REASON.to_string()
+    }
+
     /// Re-run the same admission gate over fresh receiver facts. This is scoped
     /// to the terminal's proven identity; fleet grants cannot authorize a paired
     /// browser, and local denial overrides every grant source.

@@ -644,6 +644,13 @@ pub trait HostServices: Send + Sync + 'static {
     fn fleet_grant_applies(&self, _device_pub: &[u8; 32], _capability: &str) -> bool {
         false
     }
+    /// When the owner's grant held here for `device_pub` and `capability` has
+    /// reached its own end, that end; None while it lasts or when none is
+    /// held. Read by a live session's re-check to say why it closed. Inert
+    /// hosts hold no sets.
+    fn owner_grant_ended_at(&self, _device_pub: &[u8; 32], _capability: &str) -> Option<u64> {
+        None
+    }
     /// This device's local `fleet.owner_grants` (for logging what a held set
     /// does not apply). Inert hosts answer the default; they hold no sets.
     fn fleet_owner_grant_policy(&self) -> filament_cap::fleet_grants::OwnerGrantPolicy {

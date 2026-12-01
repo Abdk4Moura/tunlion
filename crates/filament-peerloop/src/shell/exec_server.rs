@@ -692,10 +692,16 @@ pub async fn serve_exec(
                     // a revocation the owner never made.
                     let reason = match &cut {
                         Some(c) => c.reason.clone(),
-                        None => filament_cap::capability::REVOKED_REASON.to_string(),
+                        None => authz
+                            .terminal_scope
+                            .as_ref()
+                            .map(|scope| scope.withdrawn_reason(host.as_ref()))
+                            .unwrap_or_else(|| filament_cap::capability::REVOKED_REASON.to_string()),
                     };
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
+                    } else if reason.starts_with("access ended at") {
+                        log.critical("exec: the owner's grant for this peer ended, closing live session");
                     } else if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
                         log.critical("exec: peer forgotten, closing live session");
                     } else {

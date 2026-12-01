@@ -355,6 +355,8 @@ pub(crate) fn classify_text(s: &str) -> ExitKind {
             // revoked. Either is a decision, never a broken link.
             "access expired",
             "access revoked",
+            // An owner grant held on the peer reached its end.
+            "access ended at",
             "already been used",
             "invitation has expired",
         ])
@@ -891,6 +893,7 @@ mod tests {
             ("lost the receiving peer after 3 attempts", ExitKind::Unreachable),
             ("tcp connect to 127.0.0.1:22: Connection refused (os error 111)", ExitKind::Unreachable),
             ("this invitation has expired", ExitKind::Denied),
+            ("access ended at 2026-01-01 00:00:00 UTC: the owner's grant for shell on this device has ended", ExitKind::Denied),
             ("something else entirely", ExitKind::Other),
         ];
         for (text, want) in cases {

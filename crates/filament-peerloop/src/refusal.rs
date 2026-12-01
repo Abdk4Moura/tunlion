@@ -63,6 +63,21 @@ pub fn expired_reason(at: u64) -> String {
     format!("{EXPIRED_PREFIX} at {when}: the invitation that admitted this device has ended")
 }
 
+/// What every [`owner_grant_ended_reason`] starts with.
+pub const OWNER_GRANT_ENDED_PREFIX: &str = "access ended at";
+
+/// Why a session held on this device closed when the owner's grant for it
+/// (`grant <subject> <cap> --on <this device> --for ...`) reached its end:
+/// the grant ended, nothing was revoked. Its own words, not the invitation
+/// expiry's, because the remedy differs: the owner grants it again, nobody
+/// is re-invited. Pure.
+pub fn owner_grant_ended_reason(action: &str, at: u64) -> String {
+    let when = chrono::DateTime::from_timestamp(at as i64, 0)
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| at.to_string());
+    format!("{OWNER_GRANT_ENDED_PREFIX} {when}: the owner's grant for {action} on this device has ended")
+}
+
 /// The expiry time named in an [`expired_reason`], when it parses. Pure.
 pub fn expired_at_from_reason(reason: &str) -> Option<u64> {
     let rest = reason.trim().strip_prefix(EXPIRED_PREFIX)?.trim_start().strip_prefix("at ")?;
@@ -392,6 +407,11 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     if r.starts_with(EXPIRED_PREFIX) {
         return Some(Code::Expired);
     }
+    // An owner grant held on the acceptor reached its end: the device holds
+    // no grant there now, and the remedy is the owner granting it again.
+    if r.starts_with(OWNER_GRANT_ENDED_PREFIX) {
+        return Some(Code::NotGranted);
+    }
     if r.starts_with("shell revoked for") {
         return Some(Code::Revoked);
     }
@@ -552,5 +572,22 @@ mod tests {
         // An explicit grant withdrawal is its own cause (`denied`).
         let denied = Refusal::from_shell_gate(false, false, true, None, name.clone());
         assert_eq!(denied.code, Code::Revoked);
+    }
+}
+
+
+#[cfg(test)]
+mod owner_grant_ended_tests {
+    use super::*;
+
+    /// The close for an owner grant that reached its end names the end and
+    /// the grant, and is not read as a revocation or an invitation expiry.
+    #[test]
+    fn an_ended_owner_grant_is_its_own_reason() {
+        let r = owner_grant_ended_reason("shell", 0);
+        assert_eq!(r, "access ended at 1970-01-01 00:00:00 UTC: the owner's grant for shell on this device has ended");
+        assert!(!r.starts_with(EXPIRED_PREFIX), "not the invitation's expiry, whose remedy is a re-invite");
+        assert_ne!(r, REVOKED_REASON);
+        assert_eq!(code_from_reason(&r), Some(Code::NotGranted), "a refusal (exit 4) whose remedy is a new grant");
     }
 }
