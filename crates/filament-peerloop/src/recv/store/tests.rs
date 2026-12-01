@@ -261,6 +261,131 @@ mod store_guards {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    const RACE_ROOT_ENV: &str = "TUNLION_DEVICES_RACE_CHILD_ROOT";
+    const RACE_ROLE_ENV: &str = "TUNLION_DEVICES_RACE_CHILD_ROLE";
+    const RACE_GATE_ENV: &str = "TUNLION_DEVICES_RACE_CHILD_GATE";
+    const RACE_READY_ENV: &str = "TUNLION_DEVICES_RACE_CHILD_READY";
+    const RACE_EACH: u64 = 25;
+
+    /// One writer process for [`liveness_stamps_and_verb_writes_lose_no_update`].
+    /// A `verb` adds one to bravo's counter through `with_devices_mut` (what
+    /// demote/promote do); a `stamp` writes charlie's lastSeen through
+    /// `devices_touch_at` (what the daemon's liveness sweep does).
+    #[test]
+    fn devices_race_child() {
+        let Some(root) = std::env::var_os(RACE_ROOT_ENV) else {
+            // Ordinary test runs only collect this helper.
+            return;
+        };
+        let role = std::env::var(RACE_ROLE_ENV).expect("child role env");
+        let gate = PathBuf::from(std::env::var_os(RACE_GATE_ENV).expect("child gate env"));
+        let ready = PathBuf::from(std::env::var_os(RACE_READY_ENV).expect("child ready env"));
+        std::fs::write(&ready, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !gate.exists() {
+            assert!(std::time::Instant::now() < deadline, "parent did not release the gate");
+            std::thread::yield_now();
+        }
+        let store = DeviceStore::open(PathBuf::from(root));
+        for i in 0..RACE_EACH {
+            if role == "verb" {
+                store
+                    .with_devices_mut(|arr| {
+                        let d = arr.iter_mut().find(|d| d["name"] == "bravo").unwrap();
+                        d["writes"] = json!(d["writes"].as_u64().unwrap() + 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                store.devices_touch_at("charlie", None, None, 1_000 + i).unwrap();
+            }
+        }
+    }
+
+    /// #238 at the layer the race lives in (#893). The daemon's liveness sweep
+    /// stamps a live device while a CLI verb rewrites another record; both
+    /// replace the WHOLE file, from different processes. Without the sidecar
+    /// lock a writer that read before another's rename writes its stale copy
+    /// back, and the other's update is gone though it reported success. The
+    /// shell gate (devices-write-race-gates.sh) reaches that few-millisecond
+    /// window only occasionally; this races independent processes directly.
+    /// Processes, not threads: the atomic write's temp file is named per pid,
+    /// so threads of one process would collide on it and fail for a reason
+    /// the product never meets.
+    #[test]
+    fn liveness_stamps_and_verb_writes_lose_no_update() {
+        let root = unique("sweep-race");
+        let store = DeviceStore::open(&root);
+        store
+            .with_devices_mut(|arr| {
+                arr.push(json!({"name": "bravo", "secret": "sb", "writes": 0}));
+                arr.push(json!({"name": "charlie", "secret": "sc"}));
+                Ok(())
+            })
+            .unwrap();
+        let gate = root.join("start.gate");
+        let exe = std::env::current_exe().unwrap();
+        let roles = ["verb", "verb", "verb", "verb", "stamp", "stamp", "stamp", "stamp"];
+        let mut children = Vec::new();
+        for (i, role) in roles.iter().enumerate() {
+            let ready = root.join(format!("child-{i}.ready"));
+            let mut command = std::process::Command::new(&exe);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .arg("--exact")
+                .arg("recv::store::tests::store_guards::devices_race_child")
+                .env(RACE_ROOT_ENV, &root)
+                .env(RACE_ROLE_ENV, role)
+                .env(RACE_GATE_ENV, &gate)
+                .env(RACE_READY_ENV, &ready);
+            match command.spawn() {
+                Ok(child) => children.push((i, child, ready)),
+                Err(e) => {
+                    let _ = std::fs::write(&gate, b"go");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    for (_, mut child, _) in children {
+                        let _ = wait_for_child(&mut child, deadline);
+                    }
+                    panic!("spawn race helper {i}: {e}");
+                }
+            }
+        }
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut failures = Vec::new();
+        for (i, _, ready) in &children {
+            if !wait_for_file(ready, ready_deadline) {
+                failures.push(format!("helper {i} never announced ready"));
+            }
+        }
+        std::fs::write(&gate, b"go").unwrap();
+        let run_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        for (i, mut child, _) in children {
+            let status = wait_for_child(&mut child, run_deadline);
+            if !status.as_ref().is_some_and(|s| s.success()) {
+                failures.push(format!("helper {i} ({}) did not exit cleanly: {status:?}", roles[i]));
+            }
+        }
+        assert!(failures.is_empty(), "the race did not run as built: {failures:?}");
+        let writes = store
+            .devices_records()
+            .iter()
+            .find(|d| d["name"] == "bravo")
+            .and_then(|d| d["writes"].as_u64());
+        assert_eq!(
+            writes,
+            Some(4 * RACE_EACH),
+            "every reported-successful verb write must persist under concurrent liveness stamps"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_corrupt_store_is_refused_and_never_overwritten() {
         let root = unique("corrupt");
