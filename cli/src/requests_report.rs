@@ -31,16 +31,19 @@ fn ago(now: u64, then: u64) -> String {
 /// A device that holds no devices of its own (paired by code only) counts what
 /// it has paired, temporary boxes still left out. Pure.
 pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a Value> {
+    // The row's own tier (`devices --json` `tier`), else the perms row's.
     let tier = |d: &Value| {
-        perms
-            .iter()
-            .find(|p| p["name"] == d["name"])
-            .and_then(|p| p["tier"].as_str())
+        d["tier"]
+            .as_str()
+            .or_else(|| perms.iter().find(|p| p["name"] == d["name"]).and_then(|p| p["tier"].as_str()))
             .unwrap_or("")
             .to_string()
     };
     let temporary = |d: &Value| d["ephemeral"].as_bool() == Some(true) || tier(d) == "EPHEMERAL";
-    let mine: Vec<&Value> = active.iter().copied().filter(|d| !temporary(d) && tier(d) == "FLEET").collect();
+    // MESH: one of your devices known from your owner's roster, not yet in
+    // contact here. Still yours.
+    let mine: Vec<&Value> =
+        active.iter().copied().filter(|d| !temporary(d) && matches!(tier(d).as_str(), "FLEET" | "MESH")).collect();
     if !mine.is_empty() {
         return mine;
     }
@@ -185,6 +188,22 @@ mod tests {
         ];
         let r = report(&[], None, &devices, &perms, NOW);
         assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
+    }
+
+    /// On a joined device (a Mac): the owner it paired with, a fleet sibling
+    /// indexed without a pair secret, and one known only from the owner's
+    /// roster are all yours. The rows carry their own tier; there are no
+    /// perms rows for the last one. It counted "1 of 1".
+    #[test]
+    fn a_joined_device_counts_its_siblings_and_roster_devices() {
+        let devices = vec![
+            json!({"name": "dovm", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
+            json!({"name": "pop-os", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
+            json!({"name": "dgmfa", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
+        ];
+        let r = report(&[], None, &devices, &[], NOW);
+        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 3 });
     }
 
     /// A device with none of its own counts what it paired, leases still out.

@@ -47,19 +47,23 @@ export function rows(state) {
     const ends = live.map((c) => c.valid_until).filter(Boolean)
     const until = d.accessUntil || (ends.length ? Math.min(...ends) : null)
     const gone = d.state && d.state !== 'active'
-    const temporary = d.ephemeral === true || p.tier === 'EPHEMERAL'
-    const group = gone ? 'gone' : temporary ? 'temporary' : p.tier === 'FLEET' ? 'mine' : 'remembered'
+    // The row's own tier (`devices --json`), else the perms row's. MESH is
+    // one of your devices known from your owner's roster, not yet in contact.
+    const tier = d.tier || p.tier
+    const temporary = d.ephemeral === true || tier === 'EPHEMERAL'
+    const group = gone ? 'gone' : temporary ? 'temporary' : tier === 'FLEET' || tier === 'MESH' ? 'mine' : 'remembered'
     const word = { mine: 'my device', temporary: 'temporary' }[group] || 'remembered'
     let line
     if (d.state === 'revoked') line = `cut off by ${me} · nothing allowed here`
     else if (gone) line = `ended${until ? ' ' + utc(until) : ''} · nothing allowed here`
+    else if (tier === 'MESH') line = `${word} · known from your owner, not in contact with ${me} yet`
     else line = `${word} · ${d.name} can use ${me} for: ${list(caps.map(capWord))} · ${until ? 'ends ' + utc(until) : 'no end time'}`
     // An invited device's access has one end, its invitation's, which
     // covers everything it allows (`devices --json` accessUntil, or caps that
     // come from its enrolment ceiling).
     const invited = !!d.accessUntil || live.some((c) => /ceiling/.test(c.source || ''))
     return {
-      name: d.name, group, line, caps, live, until, invited, tier: p.tier, caveats: p.caveats || [],
+      name: d.name, group, line, caps, live, until, invited, tier, caveats: p.caveats || [],
       state: d.state || 'active', online: d.online, status: d.status, lastSeen: d.lastSeen, route: d.route || null,
     }
   }).sort(byPresence)

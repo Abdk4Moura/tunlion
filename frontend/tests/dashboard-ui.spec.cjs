@@ -55,6 +55,7 @@ function seed() {
       { name: 'old-phone', state: 'revoked', online: false, status: 'offline', lastSeen: NOW - 40 * 86400, caps: [] },
       { name: 'pop-os', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] },
       { name: 'nas', state: 'active', online: false, status: 'offline', lastSeen: NOW - 7200, caps: ['transfer'] },
+      { name: 'sib', tier: 'MESH', state: 'active', online: null, status: null, lastSeen: 0, caps: [] },
       { name: 'ci-1', state: 'active', ephemeral: true, online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'], accessUntil: NOW + 3600 },
     ],
     perms: [
@@ -157,7 +158,7 @@ function startServer() {
   // 13. presence: your devices counted apart from temporary boxes, offline
   // said as offline with when it was last seen, online first, no repeats.
   const statText = (await p.getByTestId('stat-online').innerText()).replace(/\s+/g, ' ');
-  if (!/1 of 2 your devices online/.test(statText)) fail(`the Overview online stat says "${statText}", want 1 of 2 your devices online`);
+  if (!/1 of 3 your devices online/.test(statText)) fail(`the Overview online stat says "${statText}", want 1 of 3 your devices online`);
   if (!/1 of 1 temporary online/.test(statText)) fail(`the Overview does not count temporary boxes apart: "${statText}"`);
   await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
   await p.getByRole('heading', { name: 'Devices and people', exact: true }).waitFor();
@@ -172,6 +173,9 @@ function startServer() {
   if (!/offline/.test(nasRow) || !/last seen 2 h ago/.test(nasRow)) fail(`an offline row does not say offline and when it was last seen: ${nasRow}`);
   if (/last seen/.test(rowsText[iWeb])) fail(`an online row repeats a last-seen time: ${rowsText[iWeb]}`);
   if (!(await p.getByText(/^Temporary · 1$/i).count())) fail('temporary boxes are not a group of their own');
+  if (!(await p.getByText(/^My devices · 3$/i).count())) fail('a device known only from the owner roster is not listed under My devices');
+  const sibRow = rowsText[rowsText.findIndex((t) => t.includes('sib'))] || '';
+  if (/offline|online/.test(sibRow) || !/known from your owner/.test(sibRow)) fail(`a roster-only device claims a liveness or hides why: ${sibRow}`);
   ok('presence: offline with last seen, online first, no repeated capability, temporary boxes apart');
   await p.getByRole('button', { name: 'Overview', exact: true }).click();
   await p.getByRole('heading', { name: 'Overview', exact: true }).waitFor();

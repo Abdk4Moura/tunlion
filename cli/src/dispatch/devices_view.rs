@@ -50,19 +50,47 @@ pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
 /// address. Shared by `devices --json` and the dashboard so both say the same.
 pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     let warm = answering_links(ctl::try_list_warm().await).await;
+    let entries = device_entries(warm.as_ref());
     let online: std::collections::HashMap<String, Option<bool>> =
-        device_entries(warm.as_ref())
-            .into_iter()
-            .map(|e| (e.name, e.online))
-            .collect();
+        entries.iter().map(|e| (e.name.clone(), e.online)).collect();
     let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let now = identity::now_secs();
-    let arr: Vec<Value> = all
+    // Every device the human list shows, not only the ones holding a pair
+    // secret: a fleet sibling is indexed without one, and one known only from
+    // the owner's roster has no record here at all. Listing `all` alone made a
+    // Mac with four sibling devices count "1 of 1" (`requests --json`).
+    let rows: Vec<(String, Option<String>, crate::fleet_ui::devices::DeviceTier)> = entries
         .iter()
-        .map(|(n, s)| {
+        .map(|e| {
+            let secret = all.iter().find(|(n, _)| *n == e.name).map(|(_, s)| s.clone());
+            (e.name.clone(), secret, e.tier)
+        })
+        .collect();
+    let arr: Vec<Value> = rows
+        .iter()
+        .map(|(n, s, tier)| {
+            if *tier == crate::fleet_ui::devices::DeviceTier::MeshRoster {
+                // Known by name and key from the owner's roster, never in
+                // contact here: nothing is granted here and liveness is
+                // unknown (#217).
+                return json!({
+                    "name": n,
+                    "tier": tier_word(*tier),
+                    "ephemeral": false,
+                    "channel": Value::Null,
+                    "caps": [],
+                    "state": "active",
+                    "lastSeen": 0,
+                    "address": "",
+                    "mesh": format!("{n}.mesh"),
+                    "online": Value::Null,
+                    "route": Value::Null,
+                    "status": Value::Null,
+                });
+            }
             let (last_seen, v6, v4) =
                 devices_info(n).unwrap_or((0, None, None));
             let addr = v6.clone().or_else(|| v4.clone()).unwrap_or_default();
@@ -83,8 +111,10 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 .is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
             json!({
                 "name": n,
+                "tier": tier_word(*tier),
                 "ephemeral": ephemeral,
-                "channel": channel_of(s),
+                // A fleet sibling has no pair secret, so no pair channel.
+                "channel": s.as_deref().map_or(Value::Null, |s| json!(channel_of(s))),
                 "caps": caps,
                 "grantedCaps": access["grantedCaps"].clone(),
                 "state": access["state"].clone(),
@@ -113,6 +143,20 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
         })
         .collect();
     arr
+}
+
+/// The row's tier in the words `devices --caps` and the dashboard's perms
+/// use. `MESH` is one of your devices known only from your owner's roster.
+pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str {
+    use crate::fleet_ui::devices::DeviceTier as T;
+    match t {
+        T::Fleet => "FLEET",
+        T::External => "EXTERNAL",
+        T::NeedsReview => "NEEDS REVIEW",
+        T::MeshRoster => "MESH",
+        T::Paired => "PAIRED",
+        T::Ephemeral => "EPHEMERAL",
+    }
 }
 
 #[cfg(test)]
