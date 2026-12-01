@@ -49,17 +49,9 @@ fn press(tx: &Sender<Ev>, key: &str, act: crate::notice::Act) {
     let _ = tx.send(Ev::Cmd(crate::model::Cmd::Notice { key: key.to_string(), act }));
 }
 
-/// The local wall-clock time (`15:30`) at unix time `t`, from the OS's
-/// `date`, so the tray links no time-zone database. None on Windows.
+/// The local wall-clock time (`15:30`) at unix time `t`, from the local
+/// clock (chrono, which "Today" uses too). On every OS.
 pub fn clock(t: u64) -> Option<String> {
-    let args: Vec<String> = if cfg!(target_os = "macos") {
-        vec!["-r".into(), t.to_string(), "+%H:%M".into()]
-    } else if cfg!(target_os = "linux") {
-        vec!["-d".into(), format!("@{t}"), "+%H:%M".into()]
-    } else {
-        return None;
-    };
-    let out = std::process::Command::new("date").args(&args).stderr(std::process::Stdio::null()).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && s.len() == 5 && s.as_bytes()[2] == b':').then_some(s)
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(i64::try_from(t).ok()?, 0).single().map(|d| d.format("%H:%M").to_string())
 }

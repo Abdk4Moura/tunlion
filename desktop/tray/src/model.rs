@@ -39,9 +39,12 @@ pub enum Cmd {
     Notice { key: String, act: crate::notice::Act },
     /// A press was answered on a worker; show this in its place.
     NoticeDone { key: String, notice: crate::notice::Notice },
-    /// An answer the popover handed over was run on a worker: report it to
-    /// the popover that asked, or as a notification when it is gone.
-    PopoverDone(tunlion_desktop_common::answer::AnswerResult),
+    /// The popover started as `gen` handed over an answer, on its stdout:
+    /// only a popover this tray started can.
+    PopoverAnswer { launch: u64, req: tunlion_desktop_common::answer::AnswerRequest },
+    /// That answer was run on a worker: report it to the popover that
+    /// asked, or as a notification when it is gone.
+    PopoverDone { launch: u64, result: tunlion_desktop_common::answer::AnswerResult },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

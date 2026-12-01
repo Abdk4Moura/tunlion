@@ -22,9 +22,6 @@ const BROWSER_TTL: Duration = Duration::from_secs(30 * 60);
 /// A popover process that fails this soon after its start could not run
 /// here; the tray opens the webview popover instead.
 const POPOVER_FAILED_WITHIN: Duration = Duration::from_secs(5);
-/// How long a popover has to take an answer's result before the tray shows
-/// it as a notification.
-const RESULT_TAKE: Duration = Duration::from_secs(3);
 /// How often the updater runs while the app runs.
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -129,9 +126,12 @@ pub struct Core {
     ui: Vec<Child>,
     /// The popover process (`tunlion-popover`, Slint) while it is open, when
     /// it started, and what it shows.
-    popover: Option<(Child, Instant, View)>,
-    /// The last answer reported to a popover, until one takes it.
-    answer_wait: Option<(common::answer::AnswerResult, Instant)>,
+    popover: Option<Popover>,
+    /// The number of the last popover started (each start counts one).
+    popover_gen: u64,
+    /// The last answer's outcome, shown at the top of the menu for a while
+    /// where no notification service could show it.
+    pub said: Option<(String, Instant)>,
     pub no_tray: bool,
     pub reduced_motion: bool,
     pub frame: u64,
@@ -170,7 +170,8 @@ impl Core {
             starting_since: None,
             ui: Vec::new(),
             popover: None,
-            answer_wait: None,
+            popover_gen: 0,
+            said: None,
             no_tray: false,
             reduced_motion: crate::platform::reduced_motion(),
             frame: 0,
@@ -463,15 +464,20 @@ impl Core {
     }
 
     /// Run an answer the popover handed over, on a worker: a fresh read of
-    /// the asks, the same-ask check, the CLI, then Cmd::PopoverDone.
-    fn answer_for_popover(&mut self, req: common::answer::AnswerRequest) {
+    /// the asks, the same-ask check, the CLI, then Cmd::PopoverDone. It
+    /// came on the stdout pipe of popover `gen`, which only this tray holds.
+    fn answer_for_popover(&mut self, launch: u64, req: common::answer::AnswerRequest) {
+        if !from_our_popover(launch, self.popover_gen) {
+            log(&format!("popover answer {}: not from a popover this tray started; ignored", req.id));
+            return;
+        }
         let (tx, poll_now) = (self.events.clone(), self.poll_now.clone());
         std::thread::spawn(move || {
             use common::answer::{outcome, plan};
+            // "Today" runs to the local midnight after the press.
+            let today = today_minutes(req.at);
             let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
                 common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
-            // "Today" is worked out now, at the press, from the local clock.
-            let today = minutes_until_midnight(&chrono::Local::now());
             let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
                 Ok(args) => {
                     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -484,20 +490,25 @@ impl Core {
             };
             log(&format!("popover answer {}: {:?}", req.id, result.outcome));
             if let Some(tx) = tx {
-                let _ = tx.send(crate::Ev::Cmd(Cmd::PopoverDone(result)));
+                let _ = tx.send(crate::Ev::Cmd(Cmd::PopoverDone { launch, result }));
             }
         });
     }
 
-    /// Report an answer to the popover that asked: it takes the result file
-    /// (and removes it) while it is open. A result still there a moment
-    /// later found no popover, and is shown as a notification (`tick`).
-    fn popover_done(&mut self, result: common::answer::AnswerResult) {
-        if let Some((old, _)) = self.answer_wait.take() {
-            self.tell(&old);
+    /// Report an answer to the popover that asked, on its stdin, while it is
+    /// open; else as a notification.
+    fn popover_done(&mut self, launch: u64, result: common::answer::AnswerResult) {
+        if let Some(p) = self.popover.as_mut().filter(|p| p.launch == launch)
+            && matches!(p.child.try_wait(), Ok(None))
+            && let Some(stdin) = p.stdin.as_mut()
+        {
+            use std::io::Write;
+            let line = serde_json::to_string(&result).unwrap_or_default();
+            if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_ok() {
+                return;
+            }
         }
-        let _ = common::write_json(&common::state_file(common::answer::ANSWER_RESULT), &result);
-        self.answer_wait = Some((result, Instant::now()));
+        self.tell(&result);
     }
 
     /// Show an answer's outcome as a notification.
@@ -507,10 +518,14 @@ impl Core {
             self.notifier = self.events.clone().and_then(crate::notifier::backend);
         }
         let n = crate::notice::Notice { key: format!("popover-{}", result.id), title: result.text.clone(), body: String::new(), accept: None, decline: false };
-        match self.notifier.is_some() {
-            true => self.confirm(&n),
-            false => crate::platform::notify(&n.title, ""),
+        if self.notifier.is_some() {
+            self.confirm(&n);
+        } else {
+            crate::platform::notify(&n.title, "");
         }
+        // Where no notification service shows it (or it is missed), the
+        // menu says it too, at the top, for a few minutes.
+        self.said = Some((result.text.clone(), Instant::now()));
     }
 
     /// Accept or Decline from the menu: the same command a notification's
@@ -526,7 +541,7 @@ impl Core {
     }
 
     pub fn menu(&self) -> Vec<Item> {
-        crate::model::build(&Ctx {
+        let mut m = crate::model::build(&Ctx {
             snap: &self.snap,
             mode: self.mode(),
             autostart: self.autostart,
@@ -534,7 +549,12 @@ impl Core {
             starting: self.starting(),
             browser: self.browser,
             updates: common::updates_apply_here(),
-        })
+        });
+        if let Some((text, _)) = &self.said {
+            m.insert(0, Item::Label(text.clone()));
+            m.insert(1, Item::Sep);
+        }
+        m
     }
 
     pub fn busy(&self) -> bool {
@@ -552,13 +572,13 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
-        if let Some((c, started, v)) = self.popover.as_mut() {
-            match c.try_wait() {
+        if let Some(Popover { child, started, view, .. }) = self.popover.as_mut() {
+            match child.try_wait() {
                 Ok(None) => {}
                 // It could not run here (a missing system library, no
                 // display): the webview popover instead, this once.
                 Ok(Some(st)) if !st.success() && started.elapsed() < POPOVER_FAILED_WITHIN => {
-                    let v = v.clone();
+                    let v = view.clone();
                     log(&format!("the popover failed at start ({st}); opening the webview popover"));
                     self.popover = None;
                     self.open_webview(&v);
@@ -576,29 +596,8 @@ impl Core {
                 self.open(&v);
             }
         }
-        // A result no popover took (it closed, or another opened): say it
-        // in a notification instead.
-        if let Some((r, t)) = self.answer_wait.take() {
-            let f = common::state_file(common::answer::ANSWER_RESULT);
-            let still: Option<common::answer::AnswerResult> = common::read_json(&f);
-            match still {
-                Some(s) if s.nonce == r.nonce && t.elapsed() >= RESULT_TAKE => {
-                    let _ = std::fs::remove_file(&f);
-                    self.tell(&r);
-                }
-                Some(s) if s.nonce == r.nonce => self.answer_wait = Some((r, t)),
-                _ => {}
-            }
-        }
-        // An answer the popover handed over: the tray runs it, so closing
-        // the popover never loses it, and its outcome is always shown.
-        let a = common::state_file(common::answer::ANSWER_REQUEST);
-        if let Ok(req) = std::fs::read_to_string(&a) {
-            let _ = std::fs::remove_file(&a);
-            match serde_json::from_str::<common::answer::AnswerRequest>(&req) {
-                Ok(req) => self.answer_for_popover(req),
-                Err(e) => log(&format!("popover answer: unreadable request ({e})")),
-            }
+        if self.said.as_ref().is_some_and(|(_, t)| t.elapsed() > SAID_FOR) {
+            self.said = None;
         }
         if self.updater.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
             self.updater = None;
@@ -765,6 +764,9 @@ impl Core {
     /// Start the Slint popover, after closing one already open (a second
     /// click opens it afresh, on the newest asks). False when it could not
     /// be started.
+    /// Answers come back on the popover's stdout (one JSON line each, read by
+    /// a thread of this tray) and results go to its stdin: only a popover
+    /// this tray started can ask it to grant anything.
     fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
         self.close_popover();
         let mut c = std::process::Command::new(exe);
@@ -774,8 +776,8 @@ impl Core {
         // popover writes to TUNLION_POPOVER_TIMING (benchmarks only).
         let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         c.env("TUNLION_POPOVER_T0_NS", t0.to_string());
-        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            Ok(child) => {
+        match c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(mut child) => {
                 // Windows lets only the foreground process (the tray, which
                 // took the click) hand the foreground on; without it the
                 // popover would open behind and never get focus to lose.
@@ -783,7 +785,26 @@ impl Core {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
                 }
-                self.popover = Some((child, Instant::now(), v.clone()));
+                self.popover_gen += 1;
+                let launch = self.popover_gen;
+                if let (Some(out), Some(tx)) = (child.stdout.take(), self.events.clone()) {
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(out).lines() {
+                            let Ok(line) = line else { break };
+                            match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
+                                Ok(req) => {
+                                    if tx.send(crate::Ev::Cmd(Cmd::PopoverAnswer { launch, req })).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => log(&format!("popover {launch}: unreadable line ({e})")),
+                            }
+                        }
+                    });
+                }
+                let stdin = child.stdin.take();
+                self.popover = Some(Popover { child, started: Instant::now(), view: v.clone(), launch, stdin });
                 true
             }
             Err(e) => {
@@ -794,9 +815,10 @@ impl Core {
     }
 
     fn close_popover(&mut self) {
-        if let Some((mut c, ..)) = self.popover.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(mut p) = self.popover.take() {
+            drop(p.stdin.take());
+            let _ = p.child.kill();
+            let _ = p.child.wait();
         }
     }
 
@@ -914,7 +936,8 @@ impl Core {
             }
             Cmd::Notice { key, act } => self.on_notice(&key, act),
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
-            Cmd::PopoverDone(result) => self.popover_done(result),
+            Cmd::PopoverAnswer { launch, req } => self.answer_for_popover(launch, req),
+            Cmd::PopoverDone { launch, result } => self.popover_done(launch, result),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -989,6 +1012,36 @@ pub fn answer_cli(cmd: &Cmd) -> bool {
         _ => return false,
     };
     matches!(r, Some((0, _)))
+}
+
+/// A running popover: its process, when it started, what it shows, its
+/// number, and the pipe its answers' results go back on.
+struct Popover {
+    child: Child,
+    started: Instant,
+    view: View,
+    launch: u64,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+/// How long the menu shows the last answer's outcome.
+const SAID_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Is an answer from a popover this tray started? `launch` is the number
+/// its stdout reader was given (0: none, as for a file or another
+/// program, which have no way in), `last` the newest one started. A
+/// popover closed since still counts: its press came before the close.
+/// Pure.
+pub fn from_our_popover(launch: u64, last: u64) -> bool {
+    launch >= 1 && launch <= last
+}
+
+/// "Today" for a press at Unix time `at`: minutes to the local midnight
+/// after the press.
+fn today_minutes(at: u64) -> u64 {
+    use chrono::TimeZone;
+    let press = chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now);
+    minutes_until_midnight(&press)
 }
 
 /// Minutes from `now` to the next local midnight, for "Today": a real
@@ -1079,6 +1132,16 @@ pub fn home() -> PathBuf {
 mod tests {
     use super::{PopoverKind, popover_args, popover_choice, ui_dir, view_request};
     use crate::model::View;
+
+    #[test]
+    fn only_a_popover_this_tray_started_can_answer() {
+        use super::from_our_popover;
+        assert!(from_our_popover(1, 1));
+        assert!(from_our_popover(2, 3), "a popover closed since still counts");
+        assert!(!from_our_popover(0, 3), "no reader of ours");
+        assert!(!from_our_popover(4, 3), "never started");
+        assert!(!from_our_popover(1, 0));
+    }
 
     #[test]
     fn today_runs_to_the_real_local_midnight() {

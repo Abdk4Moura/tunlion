@@ -54,7 +54,7 @@ fn main() {
     };
     let _ = std::fs::remove_file(common::state_file(common::QUIT_REQUEST));
     // Requests left by a popover of an earlier run are never acted on.
-    for f in [common::OPEN_VIEW_REQUEST, common::answer::ANSWER_REQUEST, common::answer::ANSWER_RESULT] {
+    for f in [common::OPEN_VIEW_REQUEST, common::answer::OLD_FILES[0], common::answer::OLD_FILES[1]] {
         let _ = std::fs::remove_file(common::state_file(f));
     }
     app::log(&format!("tray {} starting; cli {}", env!("CARGO_PKG_VERSION"), common::cli_exe().display()));
@@ -70,6 +70,19 @@ fn main() {
             Some("tray") => core.open_launcher_tray(),
             Some("send") => core.open(&model::View::Send),
             Some("code") => core.open(&model::View::Code),
+            // The popover as a click opens it, optionally on an ask and at a
+            // point (`--ask ID --at X,Y`); scripts/popover-e2e.sh uses it.
+            Some("popover") => {
+                let val = |k: &str| args.iter().position(|a| a == k).and_then(|j| args.get(j + 1));
+                let at = val("--at").and_then(|s| {
+                    let (x, y) = s.split_once(',')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                });
+                match val("--ask").and_then(|s| s.parse().ok()) {
+                    Some(id) => core.open(&model::View::Ask { id, at }),
+                    None => core.open(&model::View::Tray { at }),
+                }
+            }
             _ => core.open(&model::View::Window(String::new())),
         }
     }

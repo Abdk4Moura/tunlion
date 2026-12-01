@@ -269,6 +269,29 @@ fn read_me() -> Option<String> {
 }
 
 thread_local! {
+    /// The tray's answers, read from stdin (one JSON line each).
+    static RESULTS: RefCell<Option<std::sync::mpsc::Receiver<common::answer::AnswerResult>>> = const { RefCell::new(None) };
+}
+
+/// Read the tray's answers from stdin, off the UI thread. Lines that are
+/// not an answer are skipped; stdin closing ends the reader.
+fn read_results() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    RESULTS.with(|r| *r.borrow_mut() = Some(rx));
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Ok(r) = serde_json::from_str::<common::answer::AnswerResult>(&line)
+                && tx.send(r).is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+thread_local! {
     /// Timers that wait for a worker or the tray; finished ones are dropped.
     static WAITERS: RefCell<Vec<Rc<slint::Timer>>> = const { RefCell::new(Vec::new()) };
 }
@@ -346,9 +369,15 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
             me: s.me.clone(),
         }
     };
-    let res = common::state_file(common::answer::ANSWER_RESULT);
-    let body = serde_json::to_vec(&req).unwrap_or_default();
-    if let Err(e) = common::write_atomic(&common::state_file(common::answer::ANSWER_REQUEST), &body) {
+    // One JSON line on stdout: a pipe only the tray that started this
+    // popover holds.
+    let sent = {
+        use std::io::Write;
+        let line = serde_json::to_string(&req).unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|_| out.flush())
+    };
+    if let Err(e) = sent {
         say(ui, st, 2, format!("Couldn't hand the answer to tunlion ({e}). Nothing changed."), false);
         return;
     }
@@ -363,15 +392,13 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
-        let got = std::fs::read_to_string(&res)
-            .ok()
-            .and_then(|b| serde_json::from_str::<common::answer::AnswerResult>(&b).ok())
-            .filter(|r| r.nonce == req.nonce);
+        let got = RESULTS.with(|rx| {
+            let rx = rx.borrow();
+            let rx = rx.as_ref()?;
+            std::iter::from_fn(|| rx.try_recv().ok()).find(|r| r.nonce == req.nonce)
+        });
         let result = match got {
-            Some(r) => {
-                let _ = std::fs::remove_file(&res);
-                r
-            }
+            Some(r) => r,
             None if started.elapsed() < ANSWER_WAIT => return,
             None => common::answer::AnswerResult {
                 nonce: req.nonce.clone(),
@@ -684,6 +711,7 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
         });
     }
     load(&ui, &st, o.me.is_none(), Some(timing.clone()));
+    read_results();
 
     match o.at {
         Some(at) if !framed => {

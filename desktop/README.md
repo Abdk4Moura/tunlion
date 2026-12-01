@@ -107,22 +107,28 @@ notifications do.
     length as "45 days (asked)". The choices are then 1 hour, Today, 7 days
     and 30 days. No end is only ever set in Details.
   - A press names its ask by id, never by its place in the list. It is
-    handed to the tray (`common/src/answer.rs`), which outlives the popover:
-    the tray reads the asks again and acts only on the same ask, still
-    pending; otherwise nothing changes and the popover says so.
+    handed to the tray (`common/src/answer.rs`), which outlives the popover,
+    as one line on the popover's stdout: a pipe only the tray that started
+    it holds, so no file or other program can ask the tray to grant. The
+    tray reads the asks again and acts only on the same ask, still pending,
+    and only with a length the popover offers for it; otherwise nothing
+    changes and the popover says so. The result comes back on the
+    popover's stdin.
   - Accept runs `requests approve <id> --allow <cap> --for <length>`
-    (Today: the minutes until the real local midnight, worked out at the
-    press), Decline runs `requests deny <id>`.
+    (Today: the minutes from the press to the real local midnight),
+    Decline runs `requests deny <id>`.
   - While an answer is out, every row waits, dimmed. An answered ask keeps
     its place, marked Accepted or Declined, so nothing moves under the
     pointer or the keyboard focus; presses are ignored for half a second
     after a row changed.
-  - The confirmation is the CLI's own words (also "already has it until
-    ...; nothing changed"). A command that timed out or failed says
+  - The confirmation is the CLI's result line (also "already has it until
+    ...; nothing changed"), without its warnings. A command that timed out or failed says
     "Couldn't confirm ...; check tunlion", never "Nothing changed". A read
     the service did not answer says so.
   - Closing the popover mid-answer loses nothing: the tray finishes the
-    answer and shows its outcome as a notification.
+    answer and shows its outcome as a notification, and at the top of its
+    menu for a few minutes (where no notification service is, too).
+  - The app's state dir is owner-only (0700, its files 0600).
 - **The footer:** Send a file…, Make a code… and Open tunlion. The popover
   asks the tray to open them (a request file holding only a screen name),
   so the tray's rules apply: browser mode, one webview at a time.

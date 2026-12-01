@@ -18,7 +18,12 @@
 //!   when the list refreshes.
 
 use tunlion_desktop_common::api_types::{Ask, RequestsReport};
-use tunlion_desktop_common::length::{accept_window, valid_duration, window_secs};
+// The lengths the select offers live in common::length, so the tray, which
+// runs the answer, refuses any length the popover would not offer.
+pub use tunlion_desktop_common::length::{default_pick, dur_words, lengths};
+#[cfg(test)]
+use tunlion_desktop_common::length::accept_window;
+use tunlion_desktop_common::length::valid_duration;
 
 /// One row of the popover: an ask, and what became of it while the popover
 /// was open (None: still waiting).
@@ -72,25 +77,6 @@ pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'
     }
 }
 
-/// The longest asked length the select offers as "(asked)": a year, the
-/// dashboard's own limit.
-const MAX_ASKED_SECS: u64 = 365 * 86400;
-
-/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
-pub fn dur_words(w: &str) -> String {
-    if !valid_duration(w) {
-        return w.to_string();
-    }
-    let (n, unit) = w.split_at(w.len() - 1);
-    let word = match unit {
-        "m" => "minute",
-        "h" => "hour",
-        "d" => "day",
-        _ => "week",
-    };
-    format!("{n} {word}{}", if n == "1" { "" } else { "s" })
-}
-
 /// The CLI's capability names in the words people use.
 pub fn cap_word(c: &str) -> String {
     match c {
@@ -100,32 +86,6 @@ pub fn cap_word(c: &str) -> String {
         _ if c.starts_with("route") => c.replacen(':', " ", 1),
         _ => c.into(),
     }
-}
-
-const USUAL: [(&str, &str); 4] = [("1h", "1 hour"), ("today", "Today"), ("7d", "7 days"), ("30d", "30 days")];
-
-/// (value, label) pairs for the length select.
-pub fn lengths(wants: Option<&str>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = USUAL.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
-    let first = match accept_window(wants) {
-        Some(w) => Some((w.clone(), dur_words(&w))),
-        // No one-click length: offer what was asked, when it is a length
-        // the CLI takes (never seconds, never past a year).
-        None => wants
-            .filter(|w| valid_duration(w) && window_secs(w).is_some_and(|s| s <= MAX_ASKED_SECS))
-            .map(|w| (w.to_string(), format!("{} (asked)", dur_words(w)))),
-    };
-    if let Some(f) = first.filter(|(v, _)| !out.iter().any(|(u, _)| u == v)) {
-        out.insert(0, f);
-    }
-    out
-}
-
-/// The index of the default pick in `lengths(wants)`: the rule's length,
-/// else 1 hour.
-pub fn default_pick(wants: Option<&str>) -> usize {
-    let start = accept_window(wants).unwrap_or_else(|| "1h".into());
-    lengths(wants).iter().position(|(v, _)| *v == start).unwrap_or(0)
 }
 
 /// The second line of a row: when it asked, and for how long.

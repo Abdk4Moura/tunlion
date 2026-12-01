@@ -53,9 +53,65 @@ pub fn window_words(w: &str) -> String {
     format!("about {}", unit(((s + size / 2) / size).max(1), word))
 }
 
+/// The longest asked length the select offers as "(asked)": a year, the
+/// dashboard's own limit.
+const MAX_ASKED_SECS: u64 = 365 * 86400;
+
+/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
+pub fn dur_words(w: &str) -> String {
+    if !valid_duration(w) {
+        return w.to_string();
+    }
+    let (n, unit) = w.split_at(w.len() - 1);
+    let word = match unit {
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        _ => "week",
+    };
+    format!("{n} {word}{}", if n == "1" { "" } else { "s" })
+}
+
+const USUAL: [(&str, &str); 4] = [("1h", "1 hour"), ("today", "Today"), ("7d", "7 days"), ("30d", "30 days")];
+
+/// (value, label) pairs for the length select.
+/// Every length the popover offers, and so the only lengths the tray grants
+/// for it: (value, label) pairs. Never "no end".
+pub fn lengths(wants: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = USUAL.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+    let first = match accept_window(wants) {
+        Some(w) => Some((w.clone(), dur_words(&w))),
+        // No one-click length: offer what was asked, when it is a length
+        // the CLI takes (never seconds, never past a year).
+        None => wants
+            .filter(|w| valid_duration(w) && window_secs(w).is_some_and(|s| s <= MAX_ASKED_SECS))
+            .map(|w| (w.to_string(), format!("{} (asked)", dur_words(w)))),
+    };
+    if let Some(f) = first.filter(|(v, _)| !out.iter().any(|(u, _)| u == v)) {
+        out.insert(0, f);
+    }
+    out
+}
+
+/// The index of the default pick in `lengths(wants)`: the rule's length,
+/// else 1 hour.
+pub fn default_pick(wants: Option<&str>) -> usize {
+    let start = accept_window(wants).unwrap_or_else(|| "1h".into());
+    lengths(wants).iter().position(|(v, _)| *v == start).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_offered_lengths_never_include_no_end_or_more_than_a_year() {
+        let v = |w| lengths(w).into_iter().map(|(v, _)| v).collect::<Vec<_>>();
+        assert_eq!(v(None), ["1h", "today", "7d", "30d"]);
+        assert_eq!(v(Some("never")), ["1h", "today", "7d", "30d"]);
+        assert_eq!(v(Some("45d")), ["45d", "1h", "today", "7d", "30d"]);
+        assert_eq!(v(Some("99999w")), ["1h", "today", "7d", "30d"]);
+    }
 
     #[test]
     fn one_click_is_what_was_asked_up_to_30_days_else_1_hour_or_none() {

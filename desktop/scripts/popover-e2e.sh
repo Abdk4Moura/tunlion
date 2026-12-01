@@ -11,7 +11,8 @@
 # - An ask gone at the press is not acted on (the stale-ask check).
 # - Closing the popover mid-answer loses nothing: the tray finishes it and
 #   reports it as a notification.
-# - A request left from an earlier run is never acted on.
+# - Only the popover the tray started can ask it to grant: a request file
+#   dropped in the state dir is never acted on.
 # - Details asks the tray for the dashboard's asks screen and closes;
 #   Escape and focus loss close it.
 #
@@ -32,21 +33,34 @@ calls=$work/cli/calls.log
 traylog=$TUNLION_DESKTOP_STATE/tray.log
 fails=0
 tray_pid=""
-trap '[ -z "$tray_pid" ] || kill "$tray_pid" 2>/dev/null || true; pkill -f "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+trap '[ -z "$tray_pid" ] || kill -CONT "$tray_pid" 2>/dev/null; [ -z "$tray_pid" ] || kill "$tray_pid" 2>/dev/null || true; pkill -f "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 fixture() { python3 "$here/popover_bench.py" --write-fake-cli "$work/cli" >/dev/null; rm -f "$work/cli/slow"; }
-start() { # start [stays]: the popover on ask 3, under a top-bar icon
+stop_tray() {
+  [ -n "$tray_pid" ] || return 0
+  kill -CONT "$tray_pid" 2>/dev/null || true
+  : > "$TUNLION_DESKTOP_STATE/quit.request"
+  for _ in $(seq 50); do kill -0 "$tray_pid" 2>/dev/null || break; sleep 0.1; done
+  kill "$tray_pid" 2>/dev/null || true
+  wait "$tray_pid" 2>/dev/null || true
+  tray_pid=""
+}
+start() { # start [stays]: the tray opens the popover on ask 3, under a top-bar icon
+  stop_tray
   : > "$calls"
   if [ "${1:-}" = stays ]; then export TUNLION_DESKTOP_POPOVER_STAYS=1; else unset TUNLION_DESKTOP_POPOVER_STAYS; fi
-  "$pop" --ask 3 --at 900,40 --me bench >"$work/pop.log" 2>&1 &
-  pid=$!
+  "$tray" --open popover --ask 3 --at 900,40 >"$work/tray.out" 2>&1 &
+  tray_pid=$!
+  pid=""
+  for _ in $(seq 100); do pid=$(pgrep -P "$tray_pid" -f tunlion-popover | head -1) && [ -n "$pid" ] && break; sleep 0.1; done
+  [ -n "$pid" ] || { echo "FAIL: the tray started no popover:"; cat "$traylog" 2>/dev/null; exit 1; }
   win=$(timeout 20 xdotool search --sync --onlyvisible --pid "$pid" | head -1) || true
-  [ -n "$win" ] || { echo "FAIL: the popover showed no window:"; cat "$work/pop.log"; exit 1; }
+  [ -n "$win" ] || { echo "FAIL: the popover showed no window"; exit 1; }
   for _ in $(seq 50); do grep -q '^requests --json' "$calls" && break; sleep 0.1; done
   sleep 0.7
   : > "$calls"
 }
-stop() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+stop() { kill "$pid" 2>/dev/null || true; }
 click() { xdotool mousemove --window "$win" "$1" "$2" click 1; }
 # Keys go to the focused window; Xvfb runs no window manager to focus it.
 keys() { xdotool windowfocus --sync "$win" || true; xdotool key "$@" || true; }
@@ -60,26 +74,27 @@ never() { # never PATTERN WHAT: no such call within 3 s
   if grep -qE "$1" "$calls"; then echo "FAIL: $2:"; cat "$calls"; fails=$((fails + 1)); else echo "ok: $2"; fi
 }
 gone() { # gone WHAT: the popover process ends within 3 s
-  for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || { echo "ok: $1"; return; }; sleep 0.1; done
+  # Exited: gone, or a zombie its parent (the tray) has not reaped yet.
+  for _ in $(seq 30); do st=$(ps -o stat= -p "$pid" 2>/dev/null || true); case "$st" in ""|Z*) echo "ok: $1"; return;; esac; sleep 0.1; done
   echo "FAIL: $1 (still running)"; kill "$pid"; fails=$((fails + 1))
 }
 settle() { # settle: the answer reported and the rows refreshed
-  for _ in $(seq 60); do [ ! -e "$TUNLION_DESKTOP_STATE/popover-answer.result" ] && [ ! -e "$TUNLION_DESKTOP_STATE/popover-answer.request" ] && break; sleep 0.1; done
-  sleep 1.2
+  sleep 1.5
 }
 
-# A request left by an earlier run, fresh enough to act on: the tray drops
-# it at start, so it never runs.
-python3 - "$TUNLION_DESKTOP_STATE/popover-answer.request" <<'EOF'
-import json, sys, time
-json.dump({"nonce": "old", "at": int(time.time()), "id": 3, "peer": "jane", "capability": "shell", "wants": None,
-           "accept": True, "pick": "1h", "me": "bench"}, open(sys.argv[1], "w"))
-EOF
+# A request file dropped in the state dir (the channel an earlier build
+# used), fresh and well formed: only the popover's own pipe can ask, so it
+# is never acted on.
 "$tray" >"$work/tray.out" 2>&1 &
 tray_pid=$!
-sleep 3
+sleep 2
+python3 - "$TUNLION_DESKTOP_STATE/popover-answer.request" <<'EOF'
+import json, sys, time
+json.dump({"nonce": "dropped", "at": int(time.time()), "id": 3, "peer": "jane", "capability": "shell", "wants": None,
+           "accept": True, "pick": "1h", "me": "bench"}, open(sys.argv[1], "w"))
+EOF
 : > "$calls"
-never '^requests approve' "a request left from an earlier run is not acted on"
+never '^requests approve' "a request that did not come from the tray's own popover is ignored"
 
 # Where the controls are, in logical px from the window's corner (the
 # headless render at scale 2, halved). Row 1 is the clicked ask (marked,
@@ -149,6 +164,7 @@ fixture
 start
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
 kill -STOP "$tray_pid"  # so the request file stays to be read here
+sleep 0.2
 click 303 189   # row 2: Details
 gone "Details closes the popover"
 if [ "$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)" = "window asks" ]; then echo "ok: Details asks the tray for the asks screen"; else echo "FAIL: open-view.request is '$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)'"; fails=$((fails + 1)); fi
@@ -174,5 +190,6 @@ pid=$first
 gone "focus loss closes the popover"
 kill "$other" 2>/dev/null || true
 
-[ "$fails" -eq 0 ] || { echo "popover-e2e: $fails failure(s)"; echo "--- popover log"; cat "$work/pop.log"; echo "--- tray log"; cat "$traylog" 2>/dev/null; exit 1; }
+stop_tray
+[ "$fails" -eq 0 ] || { echo "popover-e2e: $fails failure(s)"; echo "--- tray log"; cat "$traylog" 2>/dev/null; exit 1; }
 echo "popover-e2e: all passed"

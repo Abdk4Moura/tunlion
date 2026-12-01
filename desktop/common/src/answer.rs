@@ -1,11 +1,13 @@
 //! An answer the popover hands to the tray. The popover is short-lived: it
 //! closes on Escape, on focus loss, or when the tray opens it afresh. So it
 //! never runs `requests approve` or `requests deny` itself. It writes an
-//! [`AnswerRequest`] to ANSWER_REQUEST; the tray, which outlives it, reads
-//! the asks again, runs the CLI, and writes the [`AnswerResult`] to
-//! ANSWER_RESULT. The popover that asked takes it (removes the file); a
-//! result nobody took within a few seconds is shown as a notification.
-//! The outcome is always shown.
+//! [`AnswerRequest`] as one JSON line on its stdout, a pipe only the tray
+//! that started it holds, so nothing else (a file dropped in the state dir,
+//! another program) can ask the tray to grant. The tray, which outlives the
+//! popover, reads the asks again, runs the CLI, and writes the
+//! [`AnswerResult`] back as one JSON line on the popover's stdin; when that
+//! popover is gone, it shows the outcome as a notification instead. The
+//! outcome is always shown.
 //!
 //! The rules here are pure, so they are tested here:
 //! - act only on the same ask (id, peer, capability, asked length), still
@@ -16,11 +18,10 @@
 use crate::api_types::RequestsReport;
 use serde::{Deserialize, Serialize};
 
-/// The popover asks the tray to answer an ask by writing this file (JSON).
-pub const ANSWER_REQUEST: &str = "popover-answer.request";
-/// The tray's report of how it went (JSON), for the popover that asked.
-pub const ANSWER_RESULT: &str = "popover-answer.result";
-/// An older request is not acted on (a stale file, a clock jump).
+/// Files an earlier version used for this; the tray removes them at start
+/// and never reads them.
+pub const OLD_FILES: [&str; 2] = ["popover-answer.request", "popover-answer.result"];
+/// An older request is not acted on (a clock jump, a stuck pipe).
 pub const MAX_AGE_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,10 +72,10 @@ impl AnswerRequest {
     }
 }
 
-/// Is a pick a length the tray may grant: `today`, or a `--for` value the
-/// dashboard takes (1 to 5 digits, no leading zero, then m, h, d or w).
-pub fn pick_ok(pick: &str) -> bool {
-    pick == "today" || crate::length::valid_duration(pick)
+/// Is a pick one the popover offers for this ask (`length::lengths`): never
+/// more than it offers, never no end.
+pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
+    crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
 }
 
 /// What to run for `req`, given a fresh read of the asks (None: the CLI did
@@ -95,7 +96,7 @@ pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today
     if !req.accept {
         return Ok(vec!["requests".into(), "deny".into(), id]);
     }
-    if !pick_ok(&req.pick) {
+    if !pick_ok(req.wants.as_deref(), &req.pick) {
         return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
     }
     let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
@@ -107,9 +108,9 @@ pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today
 pub fn outcome(req: &AnswerRequest, cli: Option<(i32, String)>) -> AnswerResult {
     match cli {
         Some((0, said)) if req.accept => {
-            // The CLI's own words name the real end, also when the device
-            // already held it longer and nothing changed.
-            let said = reply_text(&said);
+            // The CLI's own result line names the real end, also when the
+            // device already held it longer and nothing changed.
+            let said = result_line(&said);
             let text = if said.is_empty() { applied_line(&req.me, &req.peer, &req.capability, &req.pick) } else { said };
             req.result(Outcome::Applied, text)
         }
@@ -121,9 +122,25 @@ pub fn outcome(req: &AnswerRequest, cli: Option<(i32, String)>) -> AnswerResult 
     }
 }
 
-/// The CLI's reply as one plain line: no colour codes, no leading check
-/// mark, lines joined.
-pub fn reply_text(out: &str) -> String {
+/// The result line of `requests approve` (`jane can ... until 2026-12-08
+/// 19:00.`, or `jane already has ... until ...; nothing changed`), without
+/// colour codes, its check mark, the dim reason after it, or any warning
+/// lines around it. Empty when there is none.
+pub fn result_line(out: &str) -> String {
+    plain(out)
+        .lines()
+        .map(|l| l.trim().trim_start_matches(|c: char| !c.is_alphanumeric()).trim())
+        .map(|l| l.strip_prefix("ok ").unwrap_or(l))
+        .find(|l| (l.contains(" can ") && l.contains(" until ")) || l.contains(" already has "))
+        .map(|l| match l.find(". (") {
+            Some(i) => l[..=i].to_string(),
+            None => l.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// `out` without terminal colour codes.
+fn plain(out: &str) -> String {
     let mut clean = String::with_capacity(out.len());
     let mut it = out.chars().peekable();
     while let Some(c) = it.next() {
@@ -141,10 +158,7 @@ pub fn reply_text(out: &str) -> String {
         }
         clean.push(c);
     }
-    let joined = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-    let t = joined.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
-    let t = t.strip_prefix("ok ").unwrap_or(t);
-    t.to_string()
+    clean
 }
 
 /// The capability in the words people use.
@@ -215,10 +229,14 @@ mod tests {
         assert!(e.text.contains("didn't answer"), "{}", e.text);
         // A stale press is not acted on.
         assert_eq!(plan(&req(true, "7d"), Some(&pending()), 1000 + MAX_AGE_SECS + 1, 60).unwrap_err().outcome, Outcome::Gone);
-        // Only lengths the CLI takes.
-        for bad in ["never", "90s", "0h", "1y", "--version", ""] {
-            assert!(plan(&req(true, bad), Some(&pending()), 1001, 60).is_err(), "{bad}");
+        // Only a length the popover offers for this ask: never more, never
+        // no end.
+        for bad in ["never", "90s", "0h", "1y", "--version", "", "99999w", "45d", "8w"] {
+            let e = plan(&req(true, bad), Some(&pending()), 1001, 60).unwrap_err();
+            assert!(e.text.contains("can't be granted"), "{bad}: {}", e.text);
         }
+        assert!(plan(&req(true, "3d"), Some(&pending()), 1001, 60).is_ok());
+        assert!(plan(&req(true, "30d"), Some(&pending()), 1001, 60).is_ok());
     }
 
     #[test]
@@ -230,8 +248,9 @@ mod tests {
     #[test]
     fn the_line_says_what_happened() {
         // The CLI's words, also when nothing changed.
-        let r = outcome(&req(true, "7d"), Some((0, "\u{1b}[32m✓\u{1b}[0m phone can transfer until 2026-12-08 19:00 (asked).\n".into())));
-        assert_eq!((r.outcome, r.text.as_str()), (Outcome::Applied, "phone can transfer until 2026-12-08 19:00 (asked)."));
+        let said = "warning: the daemon is older than this CLI\n\u{1b}[32m✓\u{1b}[0m phone can transfer until 2026-12-08 19:00. \u{1b}[2m(the length you picked)\u{1b}[0m\nnote: something else\n";
+        let r = outcome(&req(true, "7d"), Some((0, said.into())));
+        assert_eq!((r.outcome, r.text.as_str()), (Outcome::Applied, "phone can transfer until 2026-12-08 19:00."));
         let r = outcome(&req(true, "1h"), Some((0, "  phone already has transfer until 2026-12-30 10:00; nothing changed\n".into())));
         assert_eq!(r.text, "phone already has transfer until 2026-12-30 10:00; nothing changed");
         // Silent success: what was picked.

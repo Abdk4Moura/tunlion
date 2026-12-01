@@ -162,8 +162,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // Owner-only, like the state dir (private_state_dir).
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    {
+        use std::io::Write;
+        let mut f = o.open(&tmp)?;
+        f.write_all(bytes)?;
+    }
     std::fs::rename(&tmp, path)
+}
+
+/// Create the state dir and make it owner-only (0700 on Unix; on Windows
+/// it is under the user's own %LOCALAPPDATA%). The tray calls this at start.
+pub fn private_state_dir() -> std::io::Result<PathBuf> {
+    let d = state_dir();
+    std::fs::create_dir_all(&d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(d)
 }
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -851,7 +873,7 @@ pub fn tray_running() -> bool {
 /// Take the tray lock for the life of the process, or None if another tray
 /// holds it.
 pub fn take_tray_lock() -> Option<std::fs::File> {
-    let _ = std::fs::create_dir_all(state_dir());
+    let _ = private_state_dir();
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(state_file("tray.lock")).ok()?;
     f.try_lock().ok()?;
     Some(f)
@@ -872,6 +894,17 @@ pub fn is_system_package() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn state_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("tl-owner-only-{}", std::process::id()));
+        let f = d.join("x.request");
+        write_atomic(&f, b"x").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use serde_json::json;
 
     #[test]
