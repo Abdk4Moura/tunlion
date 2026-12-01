@@ -1,0 +1,285 @@
+# tunlion desktop: the boundary check and the weight gate.
+#
+# For each OS, it builds the app the way desktop-release.yml does (the
+# bundled tunlion from this same commit, release profile) and measures:
+# - installer size;
+# - installed size;
+# - RSS, idle and with a window open.
+# It fails when a number goes over desktop/weight-budget.json. It also records
+# an Electron hello-world on the same runner, for comparison. The numbers are
+# uploaded as an artifact and shown in the job summary.
+name: desktop-weight
+
+on:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "frontend/tray.html"
+      - "frontend/vite.tray.config.js"
+      - "frontend/src/tray/**"
+      - "frontend/src/dashboard/api.js"
+      - "frontend/src/dashboard/model.js"
+      - "cli/src/api_types.rs"
+      - ".github/workflows/desktop-weight.yml"
+      - ".github/workflows/desktop-release.yml"
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "frontend/src/tray/**"
+      - "cli/src/api_types.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-weight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: No path dependency leaves desktop/, one shared file, serde only
+        run: python3 desktop/scripts/check-deps.py
+      - name: Unit tests (common, tray model and icon)
+        working-directory: desktop
+        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray
+
+  weight:
+    needs: boundary
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            bundles: app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Linux build and measuring tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf rpm xvfb dbus-x11 xdotool
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            cli -> ../target
+            desktop -> target
+      - name: Build the bundled tunlion (same commit, release profile)
+        shell: bash
+        run: cargo build --release --locked -p tunlion --target ${{ matrix.triple }}
+      - name: Build the tray body
+        shell: bash
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
+      - name: Stage pages and sidecars
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          bash desktop/scripts/stage.sh "target/${{ matrix.triple }}/release/tunlion$ext" ${{ matrix.triple }}
+      - name: Build the app
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci
+      - name: Lay out the installed app
+        id: lay
+        shell: bash
+        run: |
+          set -euo pipefail
+          b=desktop/target/${{ matrix.triple }}/release/bundle
+          inst=$RUNNER_TEMP/installed
+          rm -rf "$inst"; mkdir -p "$inst"
+          case "${{ runner.os }}" in
+            Linux)
+              deb=$(ls $b/deb/*.deb | head -1)
+              rpmf=$(ls $b/rpm/*.rpm | head -1)
+              # The package is tunlion-desktop, never `tunlion` (the CLI
+              # package from #853): it provides tunlion-cli and conflicts
+              # with tunlion.
+              dpkg-deb -f "$deb" Package Provides Conflicts Replaces
+              rpm -qip "$rpmf" | grep -E '^(Name|Version)'
+              rpm -qp --provides --conflicts "$rpmf"
+              [ "$(dpkg-deb -f "$deb" Package)" = tunlion-desktop ] || { echo "::error::deb package is not tunlion-desktop"; exit 1; }
+              [ "$(rpm -qp --qf '%{NAME}' "$rpmf")" = tunlion-desktop ] || { echo "::error::rpm package is not tunlion-desktop"; exit 1; }
+              dpkg-deb -x "$deb" "$inst"
+              echo "bin=$inst/usr/bin" >> "$GITHUB_OUTPUT"
+              echo "installers=$(ls $b/deb/*.deb $b/rpm/*.rpm $b/appimage/*.AppImage | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
+            macOS)
+              cp -R $b/macos/*.app "$inst/"
+              app=$(ls -d "$inst"/*.app | head -1)
+              echo "bin=$app/Contents/MacOS" >> "$GITHUB_OUTPUT"
+              echo "installers=$(ls $b/dmg/*.dmg | tr '\n' ' ')" >> "$GITHUB_OUTPUT" ;;
+            Windows)
+              setup=$(ls $b/nsis/*-setup.exe | head -1)
+              "$setup" //S //D="$(cygpath -w "$inst")" || true
+              # A per-user NSIS install may ignore /D; fall back to its default.
+              if [ ! -f "$inst/tunlion-desktop.exe" ]; then inst="$LOCALAPPDATA/tunlion"; fi
+              echo "bin=$inst" >> "$GITHUB_OUTPUT"
+              echo "installers=$setup" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "dir=$inst" >> "$GITHUB_OUTPUT"
+          ls -la "$inst"
+      - name: Weigh (and compare with Electron)
+        shell: bash
+        run: |
+          pip install psutil
+          args=()
+          for i in ${{ steps.lay.outputs.installers }}; do args+=(--installer "$i"); done
+          run="python3 desktop/scripts/weight.py --bin-dir ${{ steps.lay.outputs.bin }} --installed-dir ${{ steps.lay.outputs.dir }} ${args[*]} --electron --budget desktop/weight-budget.json --out weight-${{ runner.os }}.json"
+          if [ "${{ runner.os }}" = Linux ]; then
+            xvfb-run -a dbus-run-session -- $run
+          else
+            $run
+          fi
+      - name: MSIX prototype (unsigned; the Store signs on submission)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path desktop/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          pwsh desktop/packaging/msix/build-msix.ps1 -BinDir "${{ steps.lay.outputs.bin }}" -Version $v -Out tunlion-unsigned.msix
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: msix-prototype
+          path: tunlion-unsigned.msix
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          [ -f weight-${{ runner.os }}.json ] || exit 0
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, glob
+          for f in glob.glob("weight-*.json"):
+              r = json.load(open(f))
+              e = r.get("electron", {})
+              print(f"### {r['os']} {r['machine']}")
+              print("| | RSS MB | PSS MB | private MB (USS / footprint) |\n|---|---|---|---|")
+              for k in ("idle", "open_tray", "open_window", "closed", "open_browser", "daemon"):
+                  print(f"| {k} | {r[k]['rss_mb']} | {r[k].get('pss_mb') or ''} | {r[k].get('uss_mb') or ''} |")
+              ed = r.get("electron_dashboard", {})
+              print(f"| Electron, same dashboard page | {ed.get('rss_mb', ed.get('error', ''))} | {ed.get('pss_mb') or ''} | {ed.get('uss_mb') or ''} |")
+              print(f"| Electron hello | {e.get('rss_mb', e.get('error', ''))} | {e.get('pss_mb') or ''} | {e.get('uss_mb') or ''} |")
+              v = r.get("window_vs_electron_same_page")
+              if v:
+                  print(f"\nWindow open {v['app']} MB vs Electron on the same page {v['electron']} MB ({v['metric']}).")
+              print(f"\nInstalled: {r.get('installed_mb')} MB. Installers: {r['installers']}. Binaries: {r['binaries_mb']}")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weight-${{ runner.os }}
+          path: weight-${{ runner.os }}.json
+
+  # The Windows update path end to end, with a throwaway key: install the
+  # app, start it, then let its own updater install an "update" (the same
+  # build, announced as 9.9.9 from a local manifest). Passing means the tray
+  # stepped aside, so no app file was running when NSIS replaced the files,
+  # and the app came back.
+  update-windows:
+    needs: boundary
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            cli -> ../target
+            desktop -> target
+      - name: Build the bundled tunlion
+        shell: bash
+        run: cargo build --release --locked -p tunlion --target x86_64-pc-windows-msvc
+      - name: Build the tray body
+        working-directory: frontend
+        shell: bash
+        run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
+      - name: Stage
+        shell: bash
+        run: bash desktop/scripts/stage.sh target/x86_64-pc-windows-msvc/release/tunlion.exe x86_64-pc-windows-msvc
+      - name: Build with a throwaway updater key and a local endpoint (test only)
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 signer generate --ci -p test -w "$RUNNER_TEMP/test.key" -f
+          export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/test.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test
+          conf=$(PUB="$(cat "$RUNNER_TEMP/test.key.pub")" python -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUB"],"endpoints":["http://127.0.0.1:8123/latest.json"],"dangerousInsecureTransportProtocol":True,"windows":{"installMode":"quiet"}}}}))')
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf"
+          # The installed version, kept aside before the update build.
+          mkdir -p "$RUNNER_TEMP/v1"
+          cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/v1/"
+          # The update: the same code built as 9.9.9. The updater refuses an
+          # installer signed for a version other than the one announced.
+          conf2=$(CONF="$conf" python -c 'import json,os; c=json.loads(os.environ["CONF"]); c["version"]="9.9.9"; print(json.dumps(c))')
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --ci --config "$conf2"
+          mkdir -p "$RUNNER_TEMP/v2"
+          cp ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe ../target/x86_64-pc-windows-msvc/release/bundle/nsis/*9.9.9*-setup.exe.sig "$RUNNER_TEMP/v2/"
+          ls -la "$RUNNER_TEMP/v1" "$RUNNER_TEMP/v2"
+      - name: Install, start, update, check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem "$env:RUNNER_TEMP/v1/*-setup.exe" | Select-Object -First 1
+          $upd = Get-ChildItem "$env:RUNNER_TEMP/v2/*-setup.exe" | Select-Object -First 1
+          $sig = Get-Content "$($upd.FullName).sig" -Raw
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $inst = Join-Path $env:LOCALAPPDATA "tunlion-desktop"
+          if (-not (Test-Path "$inst/tunlion-desktop.exe")) { $inst = Join-Path $env:LOCALAPPDATA "tunlion" }
+          Get-ChildItem $inst | Format-Table Name, Length, LastWriteTime
+          & "$inst/tunlion.exe" init --json --yes --name ci-update --recovery-file "$env:RUNNER_TEMP/recovery.txt" | Out-Null
+          # NSIS keeps each file's build timestamp, so the version the
+          # installed main binary reports is the proof, not a file time.
+          $before = (Get-Item "$inst/tunlion-desktop.exe").VersionInfo.ProductVersion
+          $env:TUNLION_DESKTOP_NO_AUTOSTART = "1"
+          Start-Process "$inst/tunlion-tray.exe"
+          Start-Sleep 20
+          $tray1 = Get-Process tunlion-tray -ErrorAction SilentlyContinue
+          if (-not $tray1) { throw "the tray did not start" }
+          & "$inst/tunlion.exe" status --json
+          # The manifest: the 9.9.9 installer, signed for 9.9.9.
+          $dir = Join-Path $env:RUNNER_TEMP "manifest"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item $upd.FullName "$dir/setup.exe"
+          @{ version = "9.9.9"; notes = "test"; pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
+             platforms = @{ "windows-x86_64" = @{ signature = $sig.Trim(); url = "http://127.0.0.1:8123/setup.exe" } } } |
+            ConvertTo-Json -Depth 5 | Set-Content "$dir/latest.json"
+          $srv = Start-Process python -ArgumentList "-m","http.server","8123","--bind","127.0.0.1","--directory",$dir -PassThru
+          Start-Sleep 2
+          $up = Start-Process "$inst/tunlion-desktop.exe" -ArgumentList "--check-update","--manual" -PassThru
+          $up | Wait-Process -Timeout 240 -ErrorAction SilentlyContinue
+          # Wait for the installer to finish and the tray to come back.
+          $tray2 = $null
+          for ($i = 0; $i -lt 60 -and -not $tray2; $i++) { Start-Sleep 3; $tray2 = Get-Process tunlion-tray -ErrorAction SilentlyContinue }
+          $after = (Get-Item "$inst/tunlion-desktop.exe").VersionInfo.ProductVersion
+          Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/tray.log") -ErrorAction SilentlyContinue
+          "--- updater.log"
+          Get-Content (Join-Path $env:LOCALAPPDATA "tunlion-desktop/updater.log") -ErrorAction SilentlyContinue
+          Stop-Process $srv -ErrorAction SilentlyContinue
+          "installed version: $before -> $after"
+          "tray before: $($tray1.Id)  after: $($tray2.Id)"
+          if (-not ("$after" -like "9.9.9*")) { throw "the installer did not replace the files (still $after)" }
+          if (-not $tray2) { throw "the app did not come back after the update" }

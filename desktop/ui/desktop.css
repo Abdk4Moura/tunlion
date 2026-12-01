@@ -1,0 +1,37 @@
+/* The small windows (Send a file, Make a code). Tokens follow the tray body
+   (frontend/src/tray/Tray.jsx): system fonts, no CDN. */
+:root {
+  --bg: #ffffff; --ink: #1d1c1a; --sub: #5d5a53; --rule: #dedad0; --soft: #efede6;
+  --acc: #d55c13; --ok: #137738; --bad: #af3b43; --inv: #ffffff;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1d1c1a; --ink: #f2efe6; --sub: #a29e94; --rule: #33312d; --soft: #26251f; --acc: #e36927; --ok: #73c385; --bad: #f58a8b; --inv: #141412; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); }
+body { font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; padding: 18px; display: grid; gap: 12px; align-content: start; }
+h1 { font-size: 15px; margin: 0; font-weight: 650; }
+p { margin: 0; color: var(--sub); }
+button { font: inherit; border: 1px solid var(--rule); background: var(--soft); color: var(--ink); border-radius: 7px; padding: 7px 12px; cursor: pointer; }
+button.pri { background: var(--acc); border-color: var(--acc); color: var(--inv); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+input { font: inherit; width: 100%; padding: 7px 9px; border: 1px solid var(--rule); border-radius: 7px; background: var(--bg); color: var(--ink); }
+.row { display: flex; gap: 8px; align-items: center; }
+.list { display: grid; border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; max-height: 220px; overflow-y: auto; }
+.list button { border: 0; border-radius: 0; background: transparent; text-align: left; display: flex; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+.list button[aria-pressed="true"] { background: var(--soft); font-weight: 600; }
+.mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; overflow-wrap: anywhere; }
+.file { padding: 8px 10px; border: 1px dashed var(--rule); border-radius: 8px; }
+.bar { height: 6px; border-radius: 3px; background: var(--soft); overflow: hidden; }
+.bar > i { display: block; height: 100%; width: 0; background: var(--acc); transition: width .2s; }
+@media (prefers-reduced-motion: reduce) { .bar > i { transition: none; } }
+.ok { color: var(--ok); } .bad { color: var(--bad); }
+.words { font: 600 21px ui-monospace, Menlo, Consolas, monospace; letter-spacing: .02em; overflow-wrap: anywhere; }
+.qr { display: grid; width: 168px; height: 168px; background: #fff; padding: 8px; border-radius: 6px; }
+.qr i { display: block; }
+.qr i.on { background: #000; }
+.seg { display: flex; border: 1px solid var(--rule); border-radius: 7px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; flex: 1; background: transparent; }
+.seg button[aria-pressed="true"] { background: var(--soft); font-weight: 600; }
+[hidden] { display: none !important; }

@@ -1,0 +1,28 @@
+# The window process: Tauri v2, one webview at a time, alive only while a
+# window is open.
+[package]
+name = "tunlion-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+description = "tunlion desktop: the tray and window for tunlion"
+
+[[bin]]
+name = "tunlion-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tunlion-desktop-common = { path = "../common" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"

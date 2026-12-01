@@ -1,0 +1,107 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "tunlion",
+  "mainBinaryName": "tunlion-desktop",
+  "identifier": "com.autumated.tunlion.desktop",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "capabilities": [
+        "local-windows"
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage",
+      "nsis",
+      "app",
+      "dmg"
+    ],
+    "category": "Utility",
+    "shortDescription": "Your devices, files and shells, from the tray",
+    "longDescription": "tunlion desktop: a tray icon and window for tunlion. It runs the tunlion daemon (or attaches to one already running), answers asks, sends files and makes pairing codes.",
+    "publisher": "Abdk4Moura",
+    "license": "MIT",
+    "homepage": "https://tunlion.autumated.com",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/tunlion",
+      "binaries/tunlion-tray"
+    ],
+    "resources": {
+      "../packaging/install.json": "install.json"
+    },
+    "createUpdaterArtifacts": false,
+    "linux": {
+      "deb": {
+        "provides": [
+          "tunlion-cli"
+        ],
+        "conflicts": [
+          "tunlion"
+        ],
+        "replaces": [
+          "tunlion"
+        ],
+        "files": {
+          "/usr/share/tunlion/install.json": "../packaging/install.json",
+          "/usr/share/applications/tunlion-send.desktop": "../packaging/tunlion-send.desktop"
+        }
+      },
+      "rpm": {
+        "provides": [
+          "tunlion-cli"
+        ],
+        "conflicts": [
+          "tunlion"
+        ],
+        "files": {
+          "/usr/share/tunlion/install.json": "../packaging/install.json",
+          "/usr/share/applications/tunlion-send.desktop": "../packaging/tunlion-send.desktop"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "../packaging/nsis-hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/Abdk4Moura/tunlion/releases/download/desktop-updater/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

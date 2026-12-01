@@ -1,0 +1,299 @@
+//! The tray menu as data: built from the last poll, rendered by the platform
+//! backend (ksni on Linux, muda on Windows and macOS). Text items and
+//! submenus only, so the same menu works on every Linux indicator host.
+//! Send and Make a code open a small window. Pure, so it is tested here.
+
+use tunlion_desktop_common::DaemonStatus;
+use tunlion_desktop_common::api_types::RequestsReport;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    /// The popover body (tray.html). On Linux it is a small normal window.
+    Tray { at: Option<(i32, i32)> },
+    /// The dashboard window, on a screen (`asks`, `device=<name>`, ...).
+    Window(String),
+    Send,
+    Code,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    StartDaemon,
+    Open(View),
+    Accept { id: u64, capability: String },
+    Decline(u64),
+    ToggleAutostart,
+    ToggleBrowser,
+    AddToPath,
+    RestartOnBundled,
+    CheckUpdate,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Label(String),
+    Action { label: String, cmd: Cmd },
+    Check { label: String, checked: bool, cmd: Cmd },
+    Sub { label: String, items: Vec<Item> },
+    Sep,
+}
+
+/// A device row for the Devices submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dev {
+    pub name: String,
+    pub online: bool,
+    pub route: Option<String>,
+    pub last_seen: Option<u64>,
+}
+
+/// How `tunlion` is reachable on the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathState {
+    /// A .deb or .rpm put /usr/bin/tunlion in place, and that is this app's.
+    Packaged,
+    /// This app's tunlion is on PATH (a symlink, shim or PATH entry).
+    Ours,
+    /// Another copy is on PATH (`from` names what installed it, when known).
+    Other { path: String, from: Option<String> },
+    /// Nothing on PATH yet.
+    Absent,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    /// None when `tunlion status --json` did not answer at all.
+    pub status: Option<DaemonStatus>,
+    pub requests: Option<RequestsReport>,
+    pub devices: Vec<Dev>,
+    pub me: Option<String>,
+    pub now: u64,
+}
+
+pub struct Ctx<'a> {
+    pub snap: &'a Snapshot,
+    /// "app" (the daemon is this app's), "cli" (attached) or "stopped".
+    pub mode: &'a str,
+    pub autostart: Option<bool>,
+    pub path: &'a PathState,
+    pub starting: bool,
+    /// "Open the dashboard in my browser".
+    pub browser: bool,
+    /// The app updates itself here (not a .deb or .rpm).
+    pub updates: bool,
+}
+
+fn seen(now: u64, t: Option<u64>) -> String {
+    let Some(t) = t else { return "offline".into() };
+    let d = now.saturating_sub(t);
+    if d < 3600 {
+        format!("seen {}m ago", (d / 60).max(1))
+    } else if d < 86400 {
+        format!("seen {}h ago", d / 3600)
+    } else {
+        format!("seen {}d ago", d / 86400)
+    }
+}
+
+fn route_word(r: &Option<String>) -> &'static str {
+    match r.as_deref() {
+        Some("lan") | Some("local") => "local network",
+        Some("relay") => "online, relayed",
+        _ => "online",
+    }
+}
+
+fn ends_word(now: u64, ends: u64) -> String {
+    let d = ends.saturating_sub(now);
+    if d < 86400 { format!("ends in {}h", (d / 3600).max(1)) } else { format!("ends in {}d", d / 86400) }
+}
+
+pub fn build(c: &Ctx) -> Vec<Item> {
+    let mut m = Vec::new();
+    let up = c.snap.status.as_ref().is_some_and(|s| s.up());
+    if !up {
+        if c.starting {
+            m.push(Item::Label("Starting tunlion…".into()));
+        } else {
+            m.push(Item::Label("tunlion isn't running".into()));
+            m.push(Item::Sep);
+            m.push(Item::Action { label: "Start tunlion".into(), cmd: Cmd::StartDaemon });
+        }
+        m.push(Item::Sep);
+        m.push(Item::Action { label: "Open tunlion".into(), cmd: Cmd::Open(View::Window(String::new())) });
+        m.push(Item::Action { label: "Quit app".into(), cmd: Cmd::Quit });
+        return m;
+    }
+    let status = c.snap.status.as_ref().unwrap();
+    let who = c.snap.me.clone().unwrap_or_else(|| "this device".into());
+    let line = match c.snap.requests.as_ref().map(|r| &r.devices) {
+        Some(d) => match d.online {
+            Some(on) => format!("tunlion on {who} · {on} of {} online", d.total),
+            None => format!("tunlion on {who} · {} devices", d.total),
+        },
+        None => format!("tunlion on {who}"),
+    };
+    m.push(Item::Label(line));
+    if let Some(why) = status.outdated() {
+        m.push(Item::Label(why));
+        match status.info.as_ref().and_then(|i| i.supervised.clone()) {
+            // A supervised daemon is the supervisor's. The app never stops
+            // it, never installs a second service beside it, and never
+            // changes its flags: it says what to change, in plain words.
+            Some(sup) => {
+                let stale = status.info.as_ref().is_some_and(|i| i.stale_binary);
+                m.push(Item::Label(if stale {
+                    format!("Restart the {sup} service to run its updated tunlion.")
+                } else {
+                    format!("Update the tunlion the {sup} service runs. The app will not start a second one.")
+                }));
+            }
+            None => m.push(Item::Action { label: "Restart it on this app's tunlion".into(), cmd: Cmd::RestartOnBundled }),
+        }
+    }
+    m.push(Item::Sep);
+    if let Some(r) = &c.snap.requests {
+        if !r.asks.is_empty() {
+            m.push(Item::Label(format!("Waiting on you ({})", r.asks.len())));
+            for a in &r.asks {
+                m.push(Item::Sub {
+                    label: format!("{} asks for {}", a.peer, a.capability),
+                    items: vec![
+                        Item::Action { label: "Accept for a day".into(), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone() } },
+                        Item::Action { label: "Decline".into(), cmd: Cmd::Decline(a.id) },
+                        Item::Sep,
+                        Item::Action { label: "Details…".into(), cmd: Cmd::Open(View::Window("asks".into())) },
+                    ],
+                });
+            }
+            m.push(Item::Sep);
+        }
+    }
+    let devs: Vec<Item> = c
+        .snap
+        .devices
+        .iter()
+        .map(|d| Item::Action {
+            label: format!("{} · {}", d.name, if d.online { route_word(&d.route).to_string() } else { seen(c.snap.now, d.last_seen) }),
+            cmd: Cmd::Open(View::Window(format!("device={}", d.name))),
+        })
+        .collect();
+    if !devs.is_empty() {
+        m.push(Item::Sub { label: "Devices".into(), items: devs });
+    }
+    if let Some(r) = &c.snap.requests {
+        if !r.ending_soon.is_empty() {
+            m.push(Item::Sub {
+                label: "Ending soon".into(),
+                items: r
+                    .ending_soon
+                    .iter()
+                    .map(|e| Item::Action {
+                        label: format!("{} · {}", e.name, ends_word(c.snap.now, e.ends)),
+                        cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    m.push(Item::Sep);
+    m.push(Item::Action { label: "Send a file…".into(), cmd: Cmd::Open(View::Send) });
+    m.push(Item::Action { label: "Make a code to share…".into(), cmd: Cmd::Open(View::Code) });
+    m.push(Item::Sep);
+    m.push(Item::Action { label: "Open tunlion".into(), cmd: Cmd::Open(View::Window(String::new())) });
+    if let Some(on) = c.autostart {
+        m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
+    }
+    {
+        m.push(Item::Check { label: "Open the dashboard in my browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
+    }
+    if c.updates {
+        m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });
+    }
+    match c.path {
+        PathState::Absent => m.push(Item::Action { label: "Add tunlion to the command line".into(), cmd: Cmd::AddToPath }),
+        PathState::Other { path, from } => m.push(Item::Label(match from {
+            Some(f) => format!("Another tunlion is on the command line: {path} ({f})"),
+            None => format!("Another tunlion is on the command line: {path}"),
+        })),
+        PathState::Ours | PathState::Packaged => {}
+    }
+    m.push(Item::Action {
+        label: if c.mode == "app" { "Quit tunlion".into() } else { "Quit app (tunlion keeps running)".into() },
+        cmd: Cmd::Quit,
+    });
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tunlion_desktop_common::api_types::{Ask, DeviceCounts, EndingSoon};
+
+    fn up() -> DaemonStatus {
+        DaemonStatus { running: true, responding: true, pid: Some(7), info: None }
+    }
+
+    fn labels(items: &[Item]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| match i {
+                Item::Label(l) => l.clone(),
+                Item::Action { label, .. } | Item::Check { label, .. } | Item::Sub { label, .. } => label.clone(),
+                Item::Sep => "-".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stopped_offers_start() {
+        let snap = Snapshot::default();
+        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
+        assert_eq!(labels(&m)[..3], ["tunlion isn't running", "-", "Start tunlion"]);
+    }
+
+    #[test]
+    fn running_menu_follows_the_design() {
+        let snap = Snapshot {
+            status: Some(DaemonStatus { info: Some(tunlion_desktop_common::api_types::DaemonInfo {
+                api_version: tunlion_desktop_common::API_VERSION, installed_version: None, pid: 7, sha: "s".into(),
+                stale_binary: false, supervised: None, version: "0.9.5".into() }), ..up() }),
+            requests: Some(RequestsReport {
+                api_version: 1,
+                asks: vec![Ask { ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into() }],
+                devices: DeviceCounts { online: Some(1), total: 2 },
+                ending_soon: vec![EndingSoon { caps: vec![], ends: 100 + 2 * 86400, name: "dana".into() }],
+                ok: true,
+                verb: "requests".into(),
+            }),
+            devices: vec![Dev { name: "phone".into(), online: true, route: Some("lan".into()), last_seen: None }],
+            me: Some("laptop".into()),
+            now: 100,
+        };
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
+        let l = labels(&m);
+        assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
+        assert!(l.contains(&"Waiting on you (1)".to_string()));
+        assert!(l.contains(&"jane asks for shell".to_string()));
+        assert!(l.contains(&"Ending soon".to_string()));
+        assert!(l.contains(&"Send a file…".to_string()));
+        assert_eq!(l.last().unwrap(), "Quit tunlion");
+        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true });
+        assert_eq!(labels(&attached).last().unwrap(), "Quit app (tunlion keeps running)");
+        assert!(!labels(&attached).contains(&"Add tunlion to the command line".to_string()));
+    }
+
+    #[test]
+    fn an_outdated_daemon_gets_one_plain_line_and_never_a_fight_with_its_supervisor() {
+        let mut s = up();
+        s.info = Some(tunlion_desktop_common::api_types::DaemonInfo {
+            api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: false,
+            supervised: Some("systemd".into()), version: "0.9.3".into() });
+        let snap = Snapshot { status: Some(s), ..Default::default() };
+        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true }));
+        assert_eq!(l[1], "The tunlion running now (0.9.3) is older than this app.");
+        assert_eq!(l[2], "Update the tunlion the systemd service runs. The app will not start a second one.");
+        assert!(!l.iter().any(|x| x.starts_with("Restart it")));
+    }
+}

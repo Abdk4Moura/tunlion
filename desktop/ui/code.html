@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Make a code to share</title>
+  <link rel="stylesheet" href="desktop.css">
+</head>
+<body data-testid="code-window">
+  <h1>Make a code to share</h1>
+  <div id="form" style="display:grid;gap:10px">
+    <p>Who is it for?</p>
+    <div class="seg"><button id="k-device" data-testid="kind-device" aria-pressed="true">A device of mine</button><button id="k-person" data-testid="kind-person" aria-pressed="false">A person</button></div>
+    <input id="name" data-testid="code-name" placeholder="phone" autocomplete="off" spellcheck="false" maxlength="40">
+    <div><button class="pri" id="make" data-testid="make-code" disabled>Make the code</button></div>
+  </div>
+  <div id="shown" hidden style="display:grid;gap:10px">
+    <p id="for"></p>
+    <div class="words" id="words" data-testid="code-words"></div>
+    <div class="qr" id="qr" data-testid="code-qr"></div>
+    <p id="wait">Waiting for them to enter it. Closing this window cancels the code.</p>
+    <div class="row"><button id="copy" data-testid="copy-code">Copy</button><button id="cancel" data-testid="cancel-code">Cancel code</button></div>
+  </div>
+  <p id="msg" role="status" data-testid="code-status"></p>
+  <script src="code.js"></script>
+</body>
+</html>

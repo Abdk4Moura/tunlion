@@ -1,0 +1,191 @@
+# tunlion desktop release. Trigger: push a tag like desktop-v0.1.0.
+# - cli-release and publish-registries listen to cli-v* only, so a desktop
+#   tag never fires them.
+# - Each OS builds the bundled `tunlion` from THIS commit with the release
+#   profile, then the app around it.
+# - The Tauri updater signs every update artifact with the minisign key in
+#   TAURI_SIGNING_PRIVATE_KEY (and its _PASSWORD). The key exists only as a
+#   repo secret; see desktop/OWNER-SETUP.md.
+# - After the release, the fixed `desktop-updater` release gets a new
+#   latest.json, which installed apps poll. GitHub's "latest" release is a
+#   cli-v* release, so the updater cannot use that.
+# - Windows ships unsigned and macOS ad-hoc signed (desktop/SIGNING.md).
+name: desktop-release
+
+on:
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing desktop-v* tag to (re)build. Empty with dry_run: the dispatched ref"
+        required: false
+        default: ""
+      dry_run:
+        description: "Check the keys and build, but publish nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  # Fails before anything is built when the updater keys are incomplete. The
+  # owner runs a dry run with the pubkey variable unset before the first real
+  # tag, and it MUST fail here (desktop/OWNER-SETUP.md).
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Both halves of the updater key are set
+        env:
+          HAS_PRIVATE: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          committed=$(python3 -c 'import json; print(json.load(open("desktop/src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"])')
+          pubkey="${TAURI_UPDATER_PUBKEY:-$committed}"
+          if [ "$HAS_PRIVATE" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          if [ -z "$pubkey" ]; then
+            echo "::error::The updater public key is empty: set the TAURI_UPDATER_PUBKEY variable or commit plugins.updater.pubkey. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          echo "updater keys: private set, public set"
+
+  build:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-latest
+            triple: aarch64-apple-darwin
+            bundles: app,dmg
+          - os: macos-latest
+            triple: x86_64-apple-darwin
+            bundles: app,dmg
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: The tag matches the app version
+        if: ${{ !inputs.dry_run || inputs.tag != '' }}
+        shell: bash
+        run: |
+          want="${TAG#desktop-v}"
+          have=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
+          [ "$want" = "$have" ] || { echo "tag $TAG but desktop/Cargo.toml says $have"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf rpm
+      - name: Build the bundled tunlion (same commit, release profile)
+        shell: bash
+        run: cargo build --release --locked -p tunlion --target ${{ matrix.triple }}
+      - name: Build the tray body
+        shell: bash
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
+      - name: Stage pages and sidecars
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          bash desktop/scripts/stage.sh "target/${{ matrix.triple }}/release/tunlion$ext" ${{ matrix.triple }}
+      - name: Build, with signed updater artifacts
+        shell: bash
+        working-directory: desktop/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          # A release ships a working updater or it does not ship. It needs
+          # both halves of the key: the private key (secret) to sign, and
+          # the public key (repo variable, or committed in tauri.conf.json)
+          # that installed apps verify with. An empty pubkey fails here.
+          committed=$(python3 -c 'import json; print(json.load(open("tauri.conf.json"))["plugins"]["updater"]["pubkey"])')
+          pubkey="${TAURI_UPDATER_PUBKEY:-$committed}"
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          if [ -z "$pubkey" ]; then
+            echo "::error::The updater public key is empty: set the TAURI_UPDATER_PUBKEY variable or commit plugins.updater.pubkey. See desktop/OWNER-SETUP.md."; exit 1
+          fi
+          conf=$(PUBKEY="$pubkey" python3 -c 'import json,os; print(json.dumps({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["PUBKEY"]}}}))')
+          npx --yes @tauri-apps/cli@2 build --target ${{ matrix.triple }} --bundles ${{ matrix.bundles }} --ci --config "$conf"
+      - name: Collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          b=desktop/target/${{ matrix.triple }}/release/bundle
+          mkdir -p out
+          find "$b" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.sig' \
+            -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*-setup.exe' -o -name '*-setup.exe.sig' \) \
+            -exec cp {} out/ \;
+          # A universal name per arch for the macOS updater archive.
+          for f in out/*.app.tar.gz out/*.app.tar.gz.sig; do
+            [ -e "$f" ] || continue
+            mv "$f" "${f/.app.tar.gz/_${{ matrix.triple }}.app.tar.gz}"
+          done
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.triple }}
+          path: out/*
+
+  publish:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: AUR PKGBUILD (tier 2, generated from this release)
+        run: python3 desktop/scripts/aur-pkgbuild.py --tag "$TAG" --sums dist/SHA256SUMS --out dist/PKGBUILD
+      - name: Release
+        run: |
+          set -euo pipefail
+          notes=$(sed -n '/^## Install/,$p' desktop/README.md)
+          gh release create "$TAG" dist/* --title "tunlion desktop ${TAG#desktop-v}" --notes "$notes" \
+            $( [[ "$TAG" == *-* ]] && echo --prerelease ) || gh release upload "$TAG" dist/* --clobber
+      - name: Point the updater at this release
+        run: |
+          set -euo pipefail
+          python3 desktop/scripts/updater-manifest.py --tag "$TAG" --dir dist --out latest.json
+          gh release view desktop-updater >/dev/null 2>&1 || \
+            gh release create desktop-updater --title "tunlion desktop updater" --notes "The update manifest installed apps read. Not a download." --latest=false
+          gh release upload desktop-updater latest.json --clobber

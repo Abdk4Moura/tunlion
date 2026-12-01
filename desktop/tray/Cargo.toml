@@ -1,0 +1,35 @@
+# The idle process: the tray icon and its native menu, nothing else.
+# - It links no webview at all.
+# - On Linux it links no GUI toolkit either: ksni speaks the
+#   StatusNotifierItem D-Bus protocol directly.
+# So an idle tunlion costs a few MB. The Tauri process (tunlion-desktop) runs
+# only while one of its windows is open.
+[package]
+name = "tunlion-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "tunlion-tray"
+path = "src/main.rs"
+
+[dependencies]
+tunlion-desktop-common = { path = "../common" }
+serde.workspace = true
+serde_json.workspace = true
+# The same OS mechanisms tauri-plugin-autostart wraps (it is built on this
+# crate): a LaunchAgent on macOS, the HKCU Run key on Windows, and an XDG
+# autostart entry on Linux. It is used directly because the process that must
+# start at login is this tray, not the Tauri process.
+auto-launch = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+tao = "0.34"

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Guard the desktop app's boundary with the rest of the repo.
+
+The rules:
+1. No crate path dependency leaves desktop/. Every path package in the
+   desktop workspace's `cargo metadata` lives under desktop/.
+2. Exactly one source file is shared with the repo: cli/src/api_types.rs,
+   brought in by one `#[path]` include in desktop/common/src/lib.rs. No other
+   `#[path]`, `include!`, `include_str!` or `include_bytes!` reaches outside
+   desktop/.
+3. That file depends only on serde: outside its test module it may `use`
+   only serde, std and core, and never `crate::` or `super::`.
+
+    python3 desktop/scripts/check-deps.py            # runs cargo metadata
+    python3 desktop/scripts/check-deps.py --no-cargo # only rules 2 and 3
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DESKTOP = os.path.join(ROOT, "desktop")
+SHARED = os.path.join(ROOT, "cli", "src", "api_types.rs")
+INCLUDER = os.path.join(DESKTOP, "common", "src", "lib.rs")
+
+errors = []
+
+
+def inside(path, root):
+    return os.path.commonpath([os.path.abspath(path), root]) == root
+
+
+def rule1():
+    out = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", os.path.join(DESKTOP, "Cargo.toml")],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    meta = json.loads(out)
+    for p in meta["packages"]:
+        if p.get("source") is None and not inside(p["manifest_path"], DESKTOP):
+            errors.append(f"path dependency outside desktop/: {p['name']} at {p['manifest_path']}")
+
+
+def rule2():
+    found = []
+    for d, dirs, files in os.walk(DESKTOP):
+        dirs[:] = [x for x in dirs if x not in ("target", "node_modules", "gen", "dist")]
+        for f in files:
+            if not f.endswith(".rs"):
+                continue
+            p = os.path.join(d, f)
+            src = open(p, encoding="utf-8").read()
+            for m in re.finditer(r'#\[path\s*=\s*"([^"]+)"\]', src):
+                found.append((p, os.path.normpath(os.path.join(os.path.dirname(p), m.group(1)))))
+            for m in re.finditer(r'include(?:_str|_bytes)?!\s*\(\s*"([^"]+)"', src):
+                tgt = os.path.normpath(os.path.join(os.path.dirname(p), m.group(1)))
+                if not inside(tgt, DESKTOP):
+                    errors.append(f"{p}: include reaches outside desktop/: {m.group(1)}")
+    outside = [(p, t) for p, t in found if not inside(t, DESKTOP)]
+    if outside != [(INCLUDER, SHARED)]:
+        errors.append(f"expected exactly one outside #[path] include, {INCLUDER} -> {SHARED}; found {outside}")
+
+
+def rule3():
+    if not os.path.isfile(SHARED):
+        errors.append(f"{SHARED} is missing")
+        return
+    src = open(SHARED, encoding="utf-8").read()
+    body = re.split(r"#\[cfg\(test\)\]\s*mod tests", src)[0]
+    # Comments may mention what the file must not do; only code counts.
+    body = "\n".join(line.split("//", 1)[0] for line in body.splitlines())
+    for m in re.finditer(r"^\s*(?:pub\s+)?use\s+([\w:]+)", body, re.M):
+        root = m.group(1).split("::")[0]
+        if root not in ("serde", "std", "core"):
+            errors.append(f"api_types.rs uses `{m.group(1)}`; only serde, std and core are allowed")
+    for bad in ("crate::", "super::"):
+        if bad in body:
+            errors.append(f"api_types.rs refers to `{bad}`; it must stand alone")
+    if re.search(r"\b(mod|extern crate)\s+\w+\s*;", body):
+        errors.append("api_types.rs declares a module or crate; it must stand alone")
+
+
+if "--no-cargo" not in sys.argv:
+    rule1()
+rule2()
+rule3()
+for e in errors:
+    print("check-deps:", e)
+if errors:
+    sys.exit(1)
+print("check-deps: ok (no path dependency leaves desktop/; one shared file, serde only)")
