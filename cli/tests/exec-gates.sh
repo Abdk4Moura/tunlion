@@ -161,7 +161,7 @@ OUTQ1=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_B
 rcQ1=$?
 cat "$WORK/AQ1.err"
 if [ "$rcQ1" = "4" ] && [ "$(pending_from_a)" = "0" ] \
-   && grep -q "tunlion exec boxb --request -- " "$WORK/AQ1.err" \
+   && grep -q "tunlion exec boxb --request -- " "$WORK/AQ1.err" && ! grep -q SHOULD-NOT-RUN "$WORK/AQ1.err" \
    && ! grep -q "Request [0-9]* is waiting" "$WORK/AQ1.err"; then
   ok "gateAQ1: a plain refused exec (non-TTY) asks nothing, exits 4, and prints the command that asks"
 else

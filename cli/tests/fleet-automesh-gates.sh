@@ -200,8 +200,16 @@ fi
 
 say "S: shell is the target's own grant decision"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-PRE; rc=$(fs_rc)
-if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE; then ok "gateS1: ungranted exec refused (rc=$rc)"
-else bad "gateS1: ungranted exec was not refused (rc=$rc): $(fs_out | tail -3)"; fi
+# Refused: exit 4, the command never ran, the refusal names the command that
+# asks, and nothing was asked on charlie's side (a refusal files no request).
+S1_PENDING=$(python3 -c "
+import json,sys
+try: r=json.load(open(sys.argv[1]))
+except Exception: r=[]
+print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending'))" "$WORK/charlie/requests.json")
+if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
+  ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
+else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
 as_node charlie grant bravo shell >/dev/null 2>&1 || bad "gateS-setup: charlie could not grant bravo shell"
 as_node charlie grant bravo transfer >/dev/null 2>&1 || bad "gateT-setup: charlie could not grant bravo transfer"
 sleep 2

@@ -135,18 +135,22 @@ pub(crate) struct AskCtx {
     pub interactive: bool,
 }
 
-/// `tunlion exec <peer> --request [--for W] -- <argv>`, quoted to paste. Pure.
+/// The command that asks, for a refused `exec`: `tunlion exec <peer>
+/// --request -- <command>`. The remote command is named, never repeated: a
+/// refusal written to stderr must not contain the command's own words, or a
+/// script that reads both streams for the command's output (`exec box -- echo
+/// DONE 2>&1 | grep DONE`) sees them in the refusal and takes the command for
+/// having run. The fleet gates did exactly that. Pure.
 pub(crate) fn exec_ask_cmd(peer: &str, argv: &[String]) -> String {
-    let words: Vec<String> = argv.iter().map(|a| crate::refusal::word(a)).collect();
-    format!("tunlion exec {} --request -- {}", crate::refusal::word(peer), words.join(" "))
+    let _ = argv;
+    format!("tunlion exec {} --request -- <command>", crate::refusal::word(peer))
 }
 
-/// `tunlion shell <peer> --request [-- <cmd>]`, quoted to paste. Pure.
+/// `tunlion shell <peer> --request [-- <command>]`, on the same rule. Pure.
 pub(crate) fn shell_ask_cmd(peer: &str, args: &[String]) -> String {
     let mut s = format!("tunlion shell {} --request", crate::refusal::word(peer));
     if !args.is_empty() {
-        let words: Vec<String> = args.iter().map(|a| crate::refusal::word(a)).collect();
-        s.push_str(&format!(" -- {}", words.join(" ")));
+        s.push_str(" -- <command>");
     }
     s
 }
@@ -423,8 +427,11 @@ mod tests {
     fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
         let r = e.downcast::<Refused>().expect("serving off is askable");
-        let t = not_asked_text(&r, &exec_ask_cmd("mac", &["uname".into(), "-a b".into()]));
-        assert!(t.contains("tunlion exec mac --request -- uname '-a b'"), "{t}");
+        let t = not_asked_text(&r, &exec_ask_cmd("mac", &["echo".into(), "EXEC-MARK".into()]));
+        assert!(t.contains("tunlion exec mac --request -- <command>"), "{t}");
+        // The refused command's own words never appear: a script reading both
+        // streams for its output must not find them in the refusal.
+        assert!(!t.contains("EXEC-MARK") && !t.contains("echo"), "{t}");
         // A queued one names the request instead.
         let reason = format!(
             "{}{}",
@@ -440,5 +447,6 @@ mod tests {
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
         assert!(e.downcast_ref::<Refused>().is_none());
         assert_eq!(shell_ask_cmd("mac", &[]), "tunlion shell mac --request");
+        assert_eq!(shell_ask_cmd("mac", &["uptime".into()]), "tunlion shell mac --request -- <command>");
     }
 }
