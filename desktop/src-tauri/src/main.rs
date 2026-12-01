@@ -549,9 +549,19 @@ fn watch_close(app: AppHandle) {
         if req.exists() {
             let _ = std::fs::remove_file(&req);
             common::log_to("ui.log", "close requested");
-            // Exit from the event loop's own thread.
+            // On the event loop's own thread: destroy the windows first (the
+            // same path as a person closing the last window), then exit.
             let a = app.clone();
-            let _ = app.run_on_main_thread(move || a.exit(0));
+            let _ = app.run_on_main_thread(move || {
+                common::log_to("ui.log", "close: on the event loop");
+                let mut n = 0;
+                for (_, w) in a.webview_windows() {
+                    let _ = w.destroy();
+                    n += 1;
+                }
+                common::log_to("ui.log", &format!("close: destroyed {n} window(s)"));
+                a.exit(0);
+            });
             // If the loop does not get there (seen on the first Windows CI
             // runs), end the dashboard child here and leave anyway.
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -628,7 +638,19 @@ fn main() {
             // A second launch hands its view to this process.
             let v = parse_view(&argv.iter().skip(1).cloned().collect::<Vec<_>>()).unwrap_or(View::Window(String::new()));
             let webview = argv.iter().any(|a| a == "--webview");
-            show_as(app, v, webview);
+            // The callback runs inside the single-instance plugin's own
+            // message handling. Building a WebView2 window right there
+            // nests a window and its webview inside that handler. So the
+            // view is posted to the event loop and built from there.
+            // TUNLION_DESKTOP_SI_INLINE keeps the old inline call: the
+            // weight harness uses it to show the difference (#866).
+            if std::env::var_os("TUNLION_DESKTOP_SI_INLINE").is_some() {
+                common::log_to("ui.log", "single-instance: showing inline");
+                show_as(app, v, webview);
+            } else {
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || show_as(&a, v, webview));
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -661,8 +683,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("tauri");
     app.run(move |app, e| match e {
-        RunEvent::ExitRequested { code: None, api, .. } => {
-            if *app.state::<St>().switching.lock().unwrap() {
+        RunEvent::ExitRequested { code, api, .. } => {
+            let switching = *app.state::<St>().switching.lock().unwrap();
+            common::log_to("ui.log", &format!("exit requested (code {code:?}, switching {switching})"));
+            if code.is_none() && switching {
                 api.prevent_exit();
             }
         }
