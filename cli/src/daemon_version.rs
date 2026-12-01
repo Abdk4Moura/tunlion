@@ -39,8 +39,9 @@ pub(crate) fn exe_id(path: &Path) -> Option<api::ExeId> {
     let m = std::fs::metadata(path).ok()?;
     let secs = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
     // A file renamed over the path by an installer or `update` is a new file:
-    // a new inode on unix (platform::fs_at::file_dev_ino), and its own
-    // creation time where the filesystem keeps one, mtime and size otherwise.
+    // a new inode on unix, a new file index on Windows
+    // (platform::fs_at::file_dev_ino), and its own creation time where the
+    // filesystem keeps one, mtime and size otherwise.
     let (dev, ino) = crate::platform::fs_at::file_dev_ino(path).unzip();
     Some(api::ExeId { created: secs(m.created()), dev, ino, len: m.len(), mtime: secs(m.modified()).unwrap_or(0) })
 }
