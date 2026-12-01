@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": [
+      "binaries/tunlion"
+    ],
+    "macOS": {
+      "files": {
+        "Helpers/tunlion-tray.app": "binaries/tunlion-tray.app"
+      }
+    }
+  }
+}
