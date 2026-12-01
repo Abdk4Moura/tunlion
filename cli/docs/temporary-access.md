@@ -90,7 +90,9 @@ and safe existing-user account adapters are ready.
 
 Use the approved worker wrapper and exact committed source, never local CPU jobs.
 On a replacement worker, first create a **job-local** Python venv from
-`backend/requirements.txt`, then point `TUNLION_TEST_VENV` to `.venv/bin/python`:
+`backend/requirements.txt`, then point `TUNLION_TEST_VENV` to `.venv/bin/python`.
+Without `CI` or `TUNLION_PTY_REQUIRE_BACKEND=1` a backend cell that cannot start
+its backend prints `SKIPPED (not run)` and passes; with either set it fails:
 
 ```sh
 cargo test -p tunlion --bin tunlion access_ui::tests
