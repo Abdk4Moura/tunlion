@@ -54,7 +54,10 @@ fn up_over_a_running_daemon_exits_16_and_does_not_follow_its_log() {
     assert_eq!(c, Some(0), "up --detach failed: {e}");
 
     let t0 = Instant::now();
-    let (code, out, err) = run(&dir, &["--server", server, "up"], Duration::from_secs(30));
+    // A plain second `up`, no flags: nothing to compare with the running
+    // daemon's settings. (With flags given, a platform that cannot read the
+    // daemon's settings, Windows, answers 10, "flags not applied".)
+    let (code, out, err) = run(&dir, &["up"], Duration::from_secs(30));
     let took = t0.elapsed();
     let _ = run(&dir, &["down", "--yes"], Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(&dir);
