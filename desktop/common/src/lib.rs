@@ -251,15 +251,12 @@ impl DaemonStatus {
     /// in one plain line, or None when it is current.
     pub fn outdated(&self) -> Option<String> {
         match &self.info {
-            None if self.up() => Some("The tunlion running now is older than this app.".into()),
+            None if self.up() => Some("Running tunlion is older than this app".into()),
             None => None,
             Some(i) if i.api_version < API_VERSION => {
-                Some(format!("The tunlion running now ({}) is older than this app.", i.version))
+                Some(format!("Running tunlion ({}) is older than this app", i.version))
             }
-            Some(i) if i.stale_binary => Some(format!(
-                "The tunlion running now ({}) was updated on disk and needs a restart.",
-                i.version
-            )),
+            Some(i) if i.stale_binary => Some(format!("Running tunlion ({}) needs a restart", i.version)),
             Some(_) => None,
         }
     }
