@@ -287,9 +287,12 @@ fn composer_add_service(host: &mut Term, target: &str, existing: usize) {
         host.send(&(existing + 1).to_string());
     }
     assert!(host.wait_for_from(at, "port to share, e.g. 3000:", 20), "{}", tail(&host.text()));
+    // Mark the offset BEFORE the keys go out. Taken after the send, a loaded
+    // runner can deschedule this thread until the redrawn SERVICES list has
+    // already arrived, and the wait below then looks past it and times out.
+    let back = host.text().len();
     host.send(&format!("{target}\r"));
     if existing > 0 {
-        let back = host.text().len();
         assert!(host.wait_for_from(back, "Add another port", 20), "{}", tail(&host.text()));
         host.settle(200, 3);
         host.send(&(existing + 3).to_string()); // Done: after the ports and "Add another port".
@@ -514,8 +517,9 @@ fn temporary_access_cancel_and_failed_connect_do_not_remember_device() {
 //
 // These run against a real signaling backend (../backend, the one every gate
 // uses). CI installs its Python deps for this job; elsewhere, without them,
-// the cells say so and skip, but under CI a missing backend is a failure, so
-// a green run cannot mean "never ran".
+// the cells print SKIPPED on stderr and pass, but under CI (or with
+// TUNLION_PTY_REQUIRE_BACKEND=1, for a lease) a missing backend is a failure,
+// so a green run cannot mean "never ran".
 // ---------------------------------------------------------------------------
 
 /// A local signaling backend, killed on drop.
@@ -546,8 +550,32 @@ fn health_ok(port: u16) -> bool {
     String::from_utf8_lossy(&buf).contains(" 200 ")
 }
 
-/// Start ../backend on a free port, or None (skipped) when it cannot run
-/// here. Under CI (the `CI` variable GitHub sets) it must run.
+/// True where a backend cell must run rather than skip: under CI (GitHub
+/// sets `CI=true`) or when `TUNLION_PTY_REQUIRE_BACKEND` is set, for a lease or
+/// a local run that wants the same guarantee.
+#[cfg(unix)]
+fn backend_required() -> bool {
+    ["CI", "TUNLION_PTY_REQUIRE_BACKEND"].iter().any(|name| {
+        std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false"))
+    })
+}
+
+/// The backend cannot run here. Where it is required that is a failure, so a
+/// green run cannot mean "never ran". Elsewhere the cell skips and says so on
+/// the real stderr: libtest captures `eprintln!` from a passing test, which is
+/// how a missing venv turned every backend cell into a silent 0.2 s pass (#894).
+#[cfg(unix)]
+fn backend_unavailable(why: &str) -> Option<Backend> {
+    let fix = "install backend/requirements.txt into a venv and set TUNLION_TEST_VENV to its python";
+    assert!(!backend_required(), "{why}\nthis backend pty cell must run under CI or TUNLION_PTY_REQUIRE_BACKEND: {fix}");
+    let cell = thread::current().name().unwrap_or("a pty_flows cell").to_string();
+    let first = why.lines().next().unwrap_or(why);
+    let _ = writeln!(std::io::stderr(), "SKIPPED (not run) {cell}: {first}; {fix}");
+    None
+}
+
+/// Start ../backend on a free port, or None (skipped, loudly) when it cannot
+/// run here. Where `backend_required`, it must run.
 #[cfg(unix)]
 fn backend() -> Option<Backend> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -574,11 +602,7 @@ fn backend() -> Option<Backend> {
         .spawn();
     let mut child = match spawned {
         Ok(c) => c,
-        Err(e) => {
-            assert!(std::env::var_os("CI").is_none(), "CI must run the backend for the receive pty cells: {e}");
-            eprintln!("SKIP: cannot start the backend ({e})");
-            return None;
-        }
+        Err(e) => return backend_unavailable(&format!("cannot start the backend with {python} ({e})")),
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -587,9 +611,7 @@ fn backend() -> Option<Backend> {
         }
         if let Ok(Some(st)) = child.try_wait() {
             let diagnostic = std::fs::read_to_string(&log_path).unwrap_or_default();
-            assert!(std::env::var_os("CI").is_none(), "the backend exited ({st}); CI must run it for the receive pty cells\n{}\n{diagnostic}", log_path.display());
-            eprintln!("SKIP: the backend exited ({st}); install its Python deps to run these cells");
-            return None;
+            return backend_unavailable(&format!("the backend exited ({st}) under {python}\n{}\n{diagnostic}", log_path.display()));
         }
         thread::sleep(Duration::from_millis(200));
     }
