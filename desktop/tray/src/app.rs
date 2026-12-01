@@ -362,6 +362,7 @@ impl Core {
         for k in &up.withdraw {
             if let Some(n) = self.notifier.as_mut() {
                 n.withdraw(k);
+                log(&format!("notifications: withdrew {k} (answered elsewhere)"));
             }
         }
         if let Some(n) = &up.show {
