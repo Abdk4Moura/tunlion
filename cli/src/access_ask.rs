@@ -198,9 +198,11 @@ fn choose(peer: &str) -> Result<Option<Ask>> {
     let labels: Vec<String> = MENU.iter().map(|(l, _)| l.to_string()).collect();
     let keys: Vec<char> = MENU.iter().map(|(_, k)| *k).collect();
     loop {
-        eprintln!("  No shell on {peer}. Ask for:");
+        // The question is the picker's own header: drawn, erased and kept off
+        // a raw terminal by the one menu component.
+        let title = format!("No shell on {peer}. Ask for:");
         let picked = crate::codeentry::pick_opts(
-            "",
+            &title,
             &labels,
             crate::codeentry::PickOpts {
                 collapse: Some(crate::codeentry::Collapse::Erase),
@@ -208,8 +210,6 @@ fn choose(peer: &str) -> Result<Option<Ask>> {
                 ..Default::default()
             },
         )?;
-        // The title line goes with the menu.
-        eprint!("\x1b[1A\r\x1b[2K");
         match picked {
             crate::codeentry::Picked::Item(0) => return Ok(Some(Ask::For(3600))),
             crate::codeentry::Picked::Item(1) => return Ok(Some(Ask::NoEnd)),
@@ -243,12 +243,11 @@ fn custom() -> Result<Option<Ask>> {
     let mut input = String::new();
     let outcome = loop {
         let (_, preview) = custom_preview(&input, crate::capability::now_secs());
-        eprint!(
+        crate::codeentry::write_frame(&format!(
             "\r\x1b[2K  > {input}  {}  {}",
             ui::paint(ui::Tone::Dim, &preview),
             ui::paint(ui::Tone::Dim, "(enter to ask, esc back)")
-        );
-        let _ = std::io::Write::flush(&mut std::io::stderr());
+        ));
         let Event::Key(k) = event::read()? else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
@@ -270,7 +269,7 @@ fn custom() -> Result<Option<Ask>> {
             _ => {}
         }
     };
-    eprint!("\r\x1b[2K");
+    crate::codeentry::write_frame("\r\x1b[2K");
     Ok(outcome)
 }
 
