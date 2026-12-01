@@ -94,19 +94,19 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 "lastSeen": last_seen,
                 "address": addr,
                 "mesh": mesh,
-                // Live, not remembered: the daemon holds a
-                // link to it AND the device answered a
-                // liveness ping on that link just now.
+                // Live, not remembered: the daemon's link
+                // to it answered a liveness ping just now,
+                // or a link from any process here saw it
+                // within PRESENCE_FRESH_SECS
+                // (device_view::presence).
                 "online": online.get(n).copied().flatten(),
                 // `lan` when the held link met by local discovery.
                 "route": crate::warm_device_route(warm.as_ref(), n),
                 // The human row's word for the same
-                // value: "idle" is online:false (no
-                // answering link right now), not a
-                // second opinion.
+                // value, not a second opinion.
                 "status": match online.get(n).copied().flatten() {
                     Some(true) => json!("online"),
-                    Some(false) => json!("idle"),
+                    Some(false) => json!("offline"),
                     None => Value::Null,
                 },
             })

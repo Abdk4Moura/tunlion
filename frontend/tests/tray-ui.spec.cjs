@@ -51,8 +51,8 @@ function ok(msg) { console.log('[tray-ui] ok:', msg); }
 function seed(extra = 0) {
   const devices = [
     { name: 'web-vps', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['shell', 'transfer'], route: null },
-    { name: 'jane-phone', state: 'active', online: false, status: 'idle', lastSeen: NOW - 3600, caps: ['transfer'] },
-    { name: 'old-phone', state: 'revoked', online: false, status: 'idle', lastSeen: NOW - 40 * 86400, caps: [] },
+    { name: 'jane-phone', state: 'active', online: false, status: 'offline', lastSeen: NOW - 3600, caps: ['transfer'] },
+    { name: 'old-phone', state: 'revoked', online: false, status: 'offline', lastSeen: NOW - 40 * 86400, caps: [] },
     { name: 'nas', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'], route: 'lan' },
   ];
   const perms = [
@@ -62,7 +62,7 @@ function seed(extra = 0) {
     { name: 'nas', tier: 'FLEET', caveats: [], caps: [{ action: 'transfer', resource: 'self', source: 'fleet default', valid_until: null, effective: true }] },
   ];
   for (let i = 0; i < extra; i++) {
-    devices.push({ name: `box-${i}`, state: 'active', online: false, status: 'idle', lastSeen: NOW - (i + 2) * 86400, caps: ['transfer'] });
+    devices.push({ name: `box-${i}`, state: 'active', online: false, status: 'offline', lastSeen: NOW - (i + 2) * 86400, caps: ['transfer'] });
     perms.push({ name: `box-${i}`, tier: 'FLEET', caveats: [], caps: [{ action: 'transfer', resource: 'self', source: 'fleet default', valid_until: null, effective: true }] });
   }
   return {
@@ -168,14 +168,15 @@ function startServer() {
 
   // 2. header and devices
   const count = await p.getByTestId('online-count').innerText();
-  if (count !== '2 of 3 online') fail(`online count "${count}"`);
+  // Your own devices only (web-vps and nas): jane-phone is someone else's.
+  if (count !== '2 of 2 online') fail(`online count "${count}"`);
   if ((await p.getByTestId('tray-device').count()) !== 3) fail('devices list wrong length');
   if (await p.getByTestId('tray-all-devices').count()) fail('"All devices" row with only 3 devices');
   const firstDev = await p.getByTestId('tray-device').first().innerText();
   if (!/web-vps|nas/.test(firstDev)) fail(`online devices are not listed first: ${firstDev}`);
   if (!(await p.getByTestId('tray-device').filter({ hasText: 'nas' }).getByText('local network').count())) fail('a LAN route is not shown');
   await shot('main-light'); await clean('main');
-  ok('header counts 2 of 3 online; online first; LAN route shown');
+  ok('header counts 2 of 2 of your devices online; online first; LAN route shown');
 
   // 5. ending soon, extend
   const soon = p.getByTestId('ending-soon');

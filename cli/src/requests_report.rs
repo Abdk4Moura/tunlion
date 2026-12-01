@@ -25,6 +25,28 @@ fn ago(now: u64, then: u64) -> String {
     }
 }
 
+/// The devices the counts are about: your own (tier FLEET), never a
+/// temporary box (a CI lease, a borrowed machine). "3 devices online" counted
+/// three CI leases and read on the owner's Mac as "it only finds one device".
+/// A device that holds no devices of its own (paired by code only) counts what
+/// it has paired, temporary boxes still left out. Pure.
+pub(crate) fn own_devices<'a>(active: &[&'a Value], perms: &[Value]) -> Vec<&'a Value> {
+    let tier = |d: &Value| {
+        perms
+            .iter()
+            .find(|p| p["name"] == d["name"])
+            .and_then(|p| p["tier"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let temporary = |d: &Value| d["ephemeral"].as_bool() == Some(true) || tier(d) == "EPHEMERAL";
+    let mine: Vec<&Value> = active.iter().copied().filter(|d| !temporary(d) && tier(d) == "FLEET").collect();
+    if !mine.is_empty() {
+        return mine;
+    }
+    active.iter().copied().filter(|d| !temporary(d)).collect()
+}
+
 /// The report from already-read stores. Pure, so it is tested with no files.
 ///
 /// - `requests`: requests.json as stored.
@@ -49,9 +71,10 @@ pub(crate) fn report(
         .collect();
 
     let active: Vec<&Value> = devices.iter().filter(|d| d["state"].as_str().unwrap_or("active") == "active").collect();
+    let counted = own_devices(&active, perms);
     // Online is known only when the daemon answered for at least one device.
-    let known = active.iter().any(|d| d["online"].is_boolean());
-    let online = known.then(|| active.iter().filter(|d| d["online"].as_bool() == Some(true)).count() as u32);
+    let known = counted.iter().any(|d| d["online"].is_boolean());
+    let online = known.then(|| counted.iter().filter(|d| d["online"].as_bool() == Some(true)).count() as u32);
 
     let mut ending_soon: Vec<api::EndingSoon> = active
         .iter()
@@ -79,7 +102,7 @@ pub(crate) fn report(
     api::RequestsReport {
         api_version: api::API_VERSION,
         asks,
-        devices: api::DeviceCounts { online, total: active.len() as u32 },
+        devices: api::DeviceCounts { online, total: counted.len() as u32 },
         ending_soon,
         ok: true,
         verb: "requests".to_string(),
@@ -138,6 +161,42 @@ mod tests {
                 NOW + 2 * 86400
             )
         );
+    }
+
+    /// The counts are your own devices: three online CI leases and a
+    /// remembered peer do not make "4 of 6 online".
+    #[test]
+    fn counts_your_devices_not_temporary_boxes() {
+        let devices = vec![
+            json!({"name": "mac", "state": "active", "online": true, "ephemeral": false, "caps": []}),
+            json!({"name": "pop-os", "state": "active", "online": false, "ephemeral": false, "caps": []}),
+            json!({"name": "ci-1", "state": "active", "online": true, "ephemeral": true, "caps": []}),
+            json!({"name": "ci-2", "state": "active", "online": true, "ephemeral": false, "caps": []}),
+            json!({"name": "devbox", "state": "active", "online": true, "ephemeral": false, "caps": []}),
+            json!({"name": "old", "state": "expired", "online": false, "ephemeral": false, "caps": []}),
+        ];
+        let perms = vec![
+            json!({"name": "mac", "tier": "FLEET", "caps": []}),
+            json!({"name": "pop-os", "tier": "FLEET", "caps": []}),
+            json!({"name": "ci-1", "tier": "EPHEMERAL", "caps": []}),
+            json!({"name": "ci-2", "tier": "EPHEMERAL", "caps": []}),
+            json!({"name": "devbox", "tier": "NEEDS REVIEW", "caps": []}),
+            json!({"name": "old", "tier": "FLEET", "caps": []}),
+        ];
+        let r = report(&[], None, &devices, &perms, NOW);
+        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
+    }
+
+    /// A device with none of its own counts what it paired, leases still out.
+    #[test]
+    fn with_no_devices_of_its_own_counts_what_it_paired() {
+        let devices = vec![
+            json!({"name": "a", "state": "active", "online": true, "caps": []}),
+            json!({"name": "b", "state": "active", "online": false, "caps": []}),
+            json!({"name": "ci", "state": "active", "online": true, "ephemeral": true, "caps": []}),
+        ];
+        let r = report(&[], None, &devices, &[], NOW);
+        assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
     }
 
     #[test]

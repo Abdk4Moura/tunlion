@@ -41,12 +41,15 @@ export function rows(state) {
     const stored = new Set(d.caps || [])
     const live = (p.caps || []).filter((c) => c.resource === 'self' && (c.effective === true || (c.effective == null && stored.has(c.action))))
     for (const a of stored) if (!live.some((c) => c.action === a)) live.push({ action: a, resource: 'self', source: 'grant', valid_until: null, effective: null })
-    const caps = live.map((c) => c.action)
+    // One capability can hold from two sources (pairing and a grant): it is
+    // one thing the device may do, so it is named once.
+    const caps = [...new Set(live.map((c) => c.action))]
     const ends = live.map((c) => c.valid_until).filter(Boolean)
     const until = d.accessUntil || (ends.length ? Math.min(...ends) : null)
     const gone = d.state && d.state !== 'active'
-    const group = gone ? 'gone' : p.tier === 'FLEET' ? 'mine' : 'remembered'
-    const word = group === 'mine' ? 'my device' : 'remembered'
+    const temporary = d.ephemeral === true || p.tier === 'EPHEMERAL'
+    const group = gone ? 'gone' : temporary ? 'temporary' : p.tier === 'FLEET' ? 'mine' : 'remembered'
+    const word = { mine: 'my device', temporary: 'temporary' }[group] || 'remembered'
     let line
     if (d.state === 'revoked') line = `cut off by ${me} · nothing allowed here`
     else if (gone) line = `ended${until ? ' ' + utc(until) : ''} · nothing allowed here`
@@ -59,7 +62,40 @@ export function rows(state) {
       name: d.name, group, line, caps, live, until, invited, tier: p.tier, caveats: p.caveats || [],
       state: d.state || 'active', online: d.online, status: d.status, lastSeen: d.lastSeen, route: d.route || null,
     }
-  })
+  }).sort(byPresence)
+}
+
+// Online first, then the most recently seen, then by name. Unknown (null,
+// no daemon answer) sorts with offline: nothing says it is there.
+export function byPresence(a, b) {
+  return (b.online === true) - (a.online === true) || (b.lastSeen || 0) - (a.lastSeen || 0) || a.name.localeCompare(b.name)
+}
+
+// Online, offline, or unknown (no daemon answered, #217): the one word a
+// row shows, and whether to show the last-seen time beside it.
+export function presence(r, now) {
+  if (r.online === true) return { word: 'online', tone: 'ok', seen: null }
+  if (r.online === false) return { word: 'offline', tone: 'n', seen: 'last seen ' + ago(now, r.lastSeen) }
+  return { word: null, tone: 'n', seen: r.lastSeen ? 'last seen ' + ago(now, r.lastSeen) : null }
+}
+
+// How many of your own devices are online, and the temporary boxes (CI
+// leases, borrowed machines) counted apart. A device with none of its own
+// counts what it paired, as `requests --json` does. `online` is null when
+// no daemon answered.
+export function counts(rs) {
+  const active = rs.filter((r) => r.group !== 'gone')
+  const mine = active.filter((r) => r.group === 'mine')
+  const own = mine.length ? mine : active.filter((r) => r.group !== 'temporary')
+  const temp = active.filter((r) => r.group === 'temporary')
+  const known = own.some((r) => typeof r.online === 'boolean')
+  return {
+    yours: mine.length > 0,
+    online: known ? own.filter((r) => r.online === true).length : null,
+    total: own.length,
+    tempOnline: temp.filter((r) => r.online === true).length,
+    temp: temp.length,
+  }
 }
 
 // What can reach this device, riskiest first. Each item has one fix.

@@ -1551,10 +1551,13 @@ pub(crate) async fn async_main() -> Result<()> {
                         ui::json_out(&envelope);
                     } else {
                         // "online" on this screen means what it means in
-                        // --json: the device answered a liveness ping on the
-                        // held link just now. A held link alone showed a
-                        // SIGSTOPped, stopped or wiped peer as "online (last
-                        // seen just now)" while every send to it failed.
+                        // --json (device_view::presence): the device answered
+                        // a liveness ping on the held link just now, or a
+                        // present link from any process here saw it lately.
+                        // A held link alone showed a SIGSTOPped, stopped or
+                        // wiped peer as "online (last seen just now)" while
+                        // every send to it failed; `lastSeen` is stamped only
+                        // for a link whose peer is present (peer_present).
                         let warm = answering_links(ctl::try_list_warm().await).await;
                         let pending = ctl::try_list_pending().await;
                         let now = identity::now_secs();

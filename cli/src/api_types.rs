@@ -260,9 +260,10 @@ pub struct DashboardLine {
 // ---------------------------------------------------------------------------
 // `tunlion requests --json`
 
-/// How many devices this one knows (active, not cut off or ended), and how
-/// many are online. `online` is null when no daemon answered, so nobody can
-/// say: never a guessed zero.
+/// How many of your own devices this one knows (active, not cut off or
+/// ended, and not a temporary box such as a CI lease), and how many are
+/// online. A device with none of its own counts the ones it paired. `online`
+/// is null when no daemon answered, so nobody can say: never a guessed zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCounts {
     pub online: Option<u32>,

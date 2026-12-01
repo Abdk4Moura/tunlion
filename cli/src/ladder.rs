@@ -487,7 +487,7 @@ pub(crate) fn render_ladder(f: &Facts, online: Option<bool>) -> String {
     let at = current(f);
     let state = match online {
         Some(true) => format!("  \u{b7}  {}", ui::paint(Tone::Ok, "online")),
-        Some(false) => format!("  \u{b7}  {}", ui::paint(Tone::Dim, "idle")),
+        Some(false) => format!("  \u{b7}  {}", ui::paint(Tone::Dim, "offline")),
         None => String::new(),
     };
     let mut lines = vec![format!(
@@ -639,7 +639,7 @@ fn say_result(f: &Facts, from: Rung, to: Rung) {
 pub(crate) fn picker_row(f: &Facts, online: Option<bool>) -> String {
     let on = match online {
         Some(true) => " \u{b7} online",
-        Some(false) => " \u{b7} idle",
+        Some(false) => " \u{b7} offline",
         None => "",
     };
     format!("{:<18} {}{on}", f.name, label(f.kind, current(f)))
@@ -658,8 +658,12 @@ fn interrupted() -> ! {
 /// Esc goes back one screen; Ctrl-C exits 130.
 async fn interactive(ui_caps: &UiCapability, server: &str, relay: bool) -> Result<()> {
     let warm = crate::dispatch::answering_links_now().await;
+    // The same rule as `devices` and the dashboard (device_view::presence).
+    let now = crate::identity::now_secs();
+    let answering = warm.as_ref().map(|w| crate::warm_device_names(Some(w)));
     let online = |n: &str| -> Option<bool> {
-        warm.as_ref().map(|w| crate::warm_device_names(Some(w)).iter().any(|x| x == n))
+        let seen = crate::devices_info(n).map(|(t, _, _)| t).unwrap_or(0);
+        crate::device_view::presence(answering.as_ref(), n, seen, now)
     };
     'device: loop {
         let all = all_facts();

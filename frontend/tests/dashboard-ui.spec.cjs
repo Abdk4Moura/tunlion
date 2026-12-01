@@ -17,6 +17,11 @@
 //   9. any screen shows an em dash;
 //  11. the device ladder does not mark the current rung, offers an illegal
 //      move, skips the confirm for a cut off, or omits the undo;
+//  13. the device list does not tell the truth about who is reachable: a
+//      device not reachable now is not called "offline" with its last-seen
+//      time, online ones do not sort first in their group, a capability held
+//      twice is named twice, or the Overview counts temporary boxes (CI
+//      leases) as your devices online;
 //  12. an open invitation is not listed with its uses left, or Withdraw
 //      takes effect without a confirm, or sends anything but its id;
 //  10. a paired-but-uncertified device is not named "paired, not yet one of
@@ -46,14 +51,21 @@ function seed() {
     daemon: { running: true, answering: true },
     devices: [
       { name: 'web-vps', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['shell', 'transfer'] },
-      { name: 'jane-phone', state: 'active', online: false, status: 'idle', lastSeen: NOW - 3600, caps: ['transfer'] },
-      { name: 'old-phone', state: 'revoked', online: false, status: 'idle', lastSeen: NOW - 40 * 86400, caps: [] },
+      { name: 'jane-phone', state: 'active', online: false, status: 'offline', lastSeen: NOW - 3600, caps: ['transfer'] },
+      { name: 'old-phone', state: 'revoked', online: false, status: 'offline', lastSeen: NOW - 40 * 86400, caps: [] },
       { name: 'pop-os', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] },
+      { name: 'nas', state: 'active', online: false, status: 'offline', lastSeen: NOW - 7200, caps: ['transfer'] },
+      { name: 'ci-1', state: 'active', ephemeral: true, online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'], accessUntil: NOW + 3600 },
     ],
     perms: [
       { name: 'web-vps', tier: 'FLEET', caveats: [], caps: [
         { action: 'shell', resource: 'self', source: 'grant', valid_until: null, effective: true },
+        { action: 'shell', resource: 'self', source: 'pairing', valid_until: null, effective: true },
         { action: 'transfer', resource: 'self', source: 'fleet default', valid_until: null, effective: true }] },
+      { name: 'nas', tier: 'FLEET', caveats: [], caps: [
+        { action: 'transfer', resource: 'self', source: 'fleet default', valid_until: null, effective: true }] },
+      { name: 'ci-1', tier: 'EPHEMERAL', caveats: [], caps: [
+        { action: 'transfer', resource: 'self', source: 'enrolment ceiling', valid_until: NOW + 3600, effective: true }] },
       { name: 'jane-phone', tier: 'EXTERNAL', caveats: [], caps: [
         { action: 'transfer', resource: 'self', source: 'enrolment ceiling', valid_until: NOW + 2 * 86400, effective: true }] },
       { name: 'old-phone', tier: 'EXTERNAL', caveats: [], caps: [] },
@@ -141,6 +153,28 @@ function startServer() {
   if (p.url().includes('#')) fail(`the secret is still in the address bar: ${p.url()}`);
   ok('signed in with the fragment secret; address bar cleared');
   await shot('overview'); await noEmDash('overview');
+
+  // 13. presence: your devices counted apart from temporary boxes, offline
+  // said as offline with when it was last seen, online first, no repeats.
+  const statText = (await p.getByTestId('stat-online').innerText()).replace(/\s+/g, ' ');
+  if (!/1 of 2 your devices online/.test(statText)) fail(`the Overview online stat says "${statText}", want 1 of 2 your devices online`);
+  if (!/1 of 1 temporary online/.test(statText)) fail(`the Overview does not count temporary boxes apart: "${statText}"`);
+  await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
+  await p.getByRole('heading', { name: 'Devices and people', exact: true }).waitFor();
+  const listText = await p.evaluate(() => document.querySelector('main').innerText);
+  if (/\bidle\b/i.test(listText)) fail('a device is still called idle');
+  if (/shell, shell/.test(listText)) fail('a capability held from two sources is named twice');
+  const rowsText = await p.getByTestId('device-row').allInnerTexts();
+  const iWeb = rowsText.findIndex((t) => t.includes('web-vps'));
+  const iNas = rowsText.findIndex((t) => t.includes('nas'));
+  if (!(iWeb >= 0 && iNas > iWeb)) fail(`online web-vps is not listed before offline nas: ${iWeb} ${iNas}`);
+  const nasRow = rowsText[iNas];
+  if (!/offline/.test(nasRow) || !/last seen 2 h ago/.test(nasRow)) fail(`an offline row does not say offline and when it was last seen: ${nasRow}`);
+  if (/last seen/.test(rowsText[iWeb])) fail(`an online row repeats a last-seen time: ${rowsText[iWeb]}`);
+  if (!(await p.getByText(/^Temporary · 1$/i).count())) fail('temporary boxes are not a group of their own');
+  ok('presence: offline with last seen, online first, no repeated capability, temporary boxes apart');
+  await p.getByRole('button', { name: 'Overview', exact: true }).click();
+  await p.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
 
   // 2. accept an ask
   await p.getByTestId('ask-accept').first().click();
