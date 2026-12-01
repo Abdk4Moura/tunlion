@@ -227,8 +227,24 @@ pub(crate) fn cap_ended_at_in(
     let target = cert.as_ref().map(|c| hex::encode(c.device_pub));
     let names_key = |e: &Value| target.as_deref().is_some_and(|t| e["targetKind"].as_u64() == Some(0x01) && e["target"].as_str() == Some(t));
     let carries = |e: &Value| e["permissions"].as_array().is_some_and(|p| p.iter().any(|c| c.as_str() == Some(cap)));
-    // A revoke of a signed grant for this key: a decision, not an end.
-    if store.iter().any(|e| e.get("type").and_then(|v| v.as_str()) == Some(crate::capability::CAP_TOMBSTONE_TYPE) && names_key(e)) {
+    // A revoke of a signed grant of `cap` for this key (or of all it held:
+    // a tombstone with no permissions) that is NEWER than every grant of
+    // `cap` for it: a decision, not an end. An older revoke, followed by a
+    // newer grant that then lapsed, is an end (tombstones stay beside later
+    // grants).
+    let version = |e: &Value| e["version"].as_u64().unwrap_or(0);
+    let newest_grant = store
+        .iter()
+        .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("cap_grant") && names_key(e) && carries(e))
+        .map(version)
+        .max();
+    let covers = |e: &Value| carries(e) || e["permissions"].as_array().is_none_or(|p| p.is_empty());
+    if store.iter().any(|e| {
+        e.get("type").and_then(|v| v.as_str()) == Some(crate::capability::CAP_TOMBSTONE_TYPE)
+            && names_key(e)
+            && covers(e)
+            && newest_grant.is_none_or(|g| version(e) > g)
+    }) {
         return None;
     }
     if cert.as_ref().is_some_and(|c| other_source(&c.device_pub)) {
@@ -683,7 +699,10 @@ mod ended_tests {
         json!({"devicePub": hex::encode(KEY), "userPub": hex::encode([0x22u8; 32]), "expires": NOW + 86400, "issued": 1u64, "sig": hex::encode([0u8; 64])})
     }
     fn signed(kind: &str, perms: &[&str], expires: Option<u64>) -> Value {
-        json!({"type": kind, "targetKind": 1, "target": hex::encode(KEY), "permissions": perms, "expires": expires})
+        signed_v(kind, perms, expires, 1)
+    }
+    fn signed_v(kind: &str, perms: &[&str], expires: Option<u64>, version: u64) -> Value {
+        json!({"type": kind, "targetKind": 1, "target": hex::encode(KEY), "permissions": perms, "expires": expires, "version": version})
     }
 
     /// #881: a bounded grant whose end passed is "ended at", one still
@@ -727,6 +746,26 @@ mod ended_tests {
         // The signed grant written WITH the approval ends with it: still an end.
         let same = vec![signed("cap_grant", &["shell"], Some(week))];
         assert_eq!(cap_ended_at_in(&records, &same, "dovm", "shell", NOW, NONE), Some(week));
+    }
+
+    /// #881 re-review: a revoke counts only when it carries this capability
+    /// (or all of the key's) and is NEWER than the newest grant of it.
+    /// Tombstones stay beside later grants: an old `revoke dovm shell`, then
+    /// an approved hour that lapsed, is an end, not a revoke.
+    #[test]
+    fn only_a_revoke_newer_than_the_grant_is_a_revoke() {
+        let end = NOW - 60;
+        let records = vec![json!({"name": "dovm", "caps": ["shell"], "capExpires": {"shell": end}, "deviceCert": cert()})];
+        let at = |store: Vec<Value>| cap_ended_at_in(&records, &store, "dovm", "shell", NOW, NONE);
+        let old_revoke = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["shell"], None, 3);
+        let grant = signed_v("cap_grant", &["shell"], Some(end), 4);
+        assert_eq!(at(vec![old_revoke.clone(), grant.clone()]), Some(end), "an old revoke, then a newer grant that lapsed: ended");
+        let new_revoke = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["shell"], None, 5);
+        assert_eq!(at(vec![grant.clone(), new_revoke]), None, "a revoke newer than the grant: revoked");
+        let whole_key = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &[], None, 5);
+        assert_eq!(at(vec![grant.clone(), whole_key]), None, "a newer revoke of all the key held");
+        let other_cap = signed_v(crate::capability::CAP_TOMBSTONE_TYPE, &["mount"], None, 5);
+        assert_eq!(at(vec![grant, other_cap]), Some(end), "a revoke of another capability is not this one");
     }
 
     /// The daemon log's "dovm shell ended" comes from the ends that fall

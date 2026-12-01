@@ -356,7 +356,13 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
         // once and decides whether a later one needs consent.
         "extend" => {
             let (d, c, dur) = (device()?, cap()?, opt(&a.for_));
-            if !(valid_duration(&dur) || dur == "never") {
+            // `never` (no end) only with the page's explicit confirm, as
+            // for approve.
+            if dur == "never" {
+                if a.confirm != Some(true) {
+                    return Err("No end needs confirming: confirm it on the page.".to_string());
+                }
+            } else if !valid_duration(&dur) {
                 return Err("Pick when it ends: for example 1d or 7d, or never.".to_string());
             }
             [v(&["grant"]), vec![d, c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
@@ -1349,8 +1355,10 @@ mod tests {
             act(json!({"device": "laptop", "cap": "shell", "for": "7d"}), "extend", &known).unwrap(),
             ["grant", "laptop", "shell", "--for", "7d", "-y"]
         );
+        // No end needs the page's explicit confirm here too, as for approve.
+        assert!(act(json!({"device": "laptop", "cap": "shell", "for": "never"}), "extend", &known).is_err());
         assert_eq!(
-            act(json!({"device": "laptop", "cap": "shell", "for": "never"}), "extend", &known).unwrap(),
+            act(json!({"device": "laptop", "cap": "shell", "for": "never", "confirm": true}), "extend", &known).unwrap(),
             ["grant", "laptop", "shell", "--for", "never", "-y"]
         );
         for bad in [
