@@ -24,6 +24,7 @@ pub mod api_types;
 
 pub use api_types::API_VERSION;
 
+pub mod answer;
 pub mod length;
 
 /// The binaries ship side by side in one directory, on every platform:
@@ -232,6 +233,37 @@ pub fn run_cli(args: &[&str], limit: Duration) -> Option<(i32, String)> {
         }
     };
     Some((code, reader.join().unwrap_or_default()))
+}
+
+/// Like [`run_cli`], with what it said on stderr after its stdout: the
+/// CLI's human replies (`requests approve`: what was granted, until when, or
+/// that the device already held it) go to stderr.
+pub fn run_cli_said(args: &[&str], limit: Duration) -> Option<(i32, String)> {
+    let mut child = cli_command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let read = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = r.read_to_string(&mut s);
+            s
+        })
+    };
+    let out = read(Box::new(child.stdout.take()?));
+    let err = read(Box::new(child.stderr.take()?));
+    let start = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut said = out.join().unwrap_or_default();
+    said.push_str(&err.join().unwrap_or_default());
+    Some((code, said))
 }
 
 /// The last JSON object `tunlion ARGS --json` printed on stdout. That is its

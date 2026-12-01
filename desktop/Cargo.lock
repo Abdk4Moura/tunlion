@@ -7555,7 +7555,6 @@ dependencies = [
 name = "tunlion-popover"
 version = "0.1.0"
 dependencies = [
- "libc",
  "objc2 0.6.5",
  "png 0.18.1",
  "serde",
@@ -7572,6 +7571,7 @@ version = "0.1.0"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
+ "chrono",
  "ksni",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",

@@ -91,8 +91,9 @@ the child ends with the window:
 
 A click on the tray icon (Windows, Linux) or on a notification's body opens
 the popover: `tunlion-popover`, a small native process drawn with Slint. It
-holds no secret and speaks no HTTP: it reads `tunlion requests --json` and
-answers through the CLI, as the menu and the notifications do.
+holds no secret and speaks no HTTP: it reads `tunlion requests --json`, and
+hands each answer to the tray, which runs the CLI as the menu and the
+notifications do.
 
 - **What it shows:** this device and how many are online, then the asks,
   with the one a notification was clicked for marked in the accent and
@@ -105,15 +106,30 @@ answers through the CLI, as the menu and the notifications do.
     hour. An ask for more than 30 days starts at 1 hour and offers its own
     length as "45 days (asked)". The choices are then 1 hour, Today, 7 days
     and 30 days. No end is only ever set in Details.
-  - A press reads the asks again and acts only on the same ask, still
+  - A press names its ask by id, never by its place in the list. It is
+    handed to the tray (`common/src/answer.rs`), which outlives the popover:
+    the tray reads the asks again and acts only on the same ask, still
     pending; otherwise nothing changes and the popover says so.
   - Accept runs `requests approve <id> --allow <cap> --for <length>`
-    (Today: the minutes until midnight), Decline runs `requests deny <id>`.
-    A short line confirms it, then goes away.
+    (Today: the minutes until the real local midnight, worked out at the
+    press), Decline runs `requests deny <id>`.
+  - While an answer is out, every row waits, dimmed. An answered ask keeps
+    its place, marked Accepted or Declined, so nothing moves under the
+    pointer or the keyboard focus; presses are ignored for half a second
+    after a row changed.
+  - The confirmation is the CLI's own words (also "already has it until
+    ...; nothing changed"). A command that timed out or failed says
+    "Couldn't confirm ...; check tunlion", never "Nothing changed". A read
+    the service did not answer says so.
+  - Closing the popover mid-answer loses nothing: the tray finishes the
+    answer and shows its outcome as a notification.
 - **The footer:** Send a file…, Make a code… and Open tunlion. The popover
   asks the tray to open them (a request file holding only a screen name),
   so the tray's rules apply: browser mode, one webview at a time.
 - **Closing:** Escape, a click elsewhere (focus loss), or opening a window.
+  A popover the OS never focused stops floating on top after 3 seconds and
+  closes after a minute unless it was used. One that cannot be shown exits
+  non-zero, and the tray opens the webview popover instead.
 - **Look:** light or dark with the OS, tunlion's tokens and components from
   `desktop/ui-slint` (shared with the native window to come). On macOS
   AppKit cuts the corners and draws the shadow; Windows 11 rounds it; Linux

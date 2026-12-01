@@ -66,8 +66,9 @@ FIXTURE = {
 
 
 def write_fake_cli(d, asks=3):
-    """A `tunlion` that answers from fixture files, changes nothing, and
-    appends each call's arguments to calls.log beside it."""
+    """A `tunlion` that answers from fixture files, drops an ask once it is
+    approved or denied (nothing real changes), and appends each call's
+    arguments to calls.log beside it."""
     j = lambda name, v: open(os.path.join(d, name), "w").write(json.dumps(v))
     fx = dict(FIXTURE)
     fx["asks"] = FIXTURE["asks"][:asks]
@@ -93,6 +94,15 @@ def write_fake_cli(d, asks=3):
                 "  'set '*) cat \"$D/name.json\";;\n"
                 "  'devices '*) cat \"$D/devices.json\";;\n"
                 "  'requests --json') cat \"$D/requests.json\";;\n"
+                # An answered ask leaves the list, as with the real daemon.
+                # A file `slow` beside it (seconds) makes answers that slow.
+                "  'requests approve'|'requests deny')\n"
+                "    [ ! -f \"$D/slow\" ] || sleep \"$(cat \"$D/slow\")\"\n"
+                "    python3 -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); "
+                "r[\"asks\"]=[a for a in r[\"asks\"] if str(a[\"id\"])!=sys.argv[2]]; json.dump(r,open(p,\"w\"))' "
+                "\"$D/requests.json\" \"$3\"\n"
+                "    [ \"$2\" = approve ] && echo \"ok ask $3 granted for $7.\" >&2\n"
+                "    cat \"$D/ok.json\";;\n"
                 "  *) cat \"$D/ok.json\";;\nesac\n")
     os.chmod(p, 0o755)
     return p

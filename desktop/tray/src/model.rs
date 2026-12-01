@@ -39,6 +39,9 @@ pub enum Cmd {
     Notice { key: String, act: crate::notice::Act },
     /// A press was answered on a worker; show this in its place.
     NoticeDone { key: String, notice: crate::notice::Notice },
+    /// An answer the popover handed over was run on a worker: report it to
+    /// the popover that asked, or as a notification when it is gone.
+    PopoverDone(tunlion_desktop_common::answer::AnswerResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +275,7 @@ pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
 // reached through desktop/common/src/length.rs, which delegates to the CLI's
 // api_types, so the popover process uses the very same function as the
 // menu and the notifications.
-pub use tunlion_desktop_common::length::{accept_window, window_secs};
+pub use tunlion_desktop_common::length::{accept_window, window_secs, window_words};
 
 /// The heads-up row for an end within the next 15 minutes. Pure.
 pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {
@@ -288,24 +291,6 @@ pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon
             cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
         },
     }
-}
-
-/// A window in words: `1h` -> `1 hour`, `3d` -> `3 days`; a length that is
-/// not a whole number of a unit is rounded and says "about"
-/// (`31535999s` -> `about 365 days`). Never raw seconds.
-pub fn window_words(w: &str) -> String {
-    let Some(s) = window_secs(w).filter(|s| *s > 0) else { return "a length it named".to_string() };
-    let unit = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    if s % (7 * 86400) == 0 && w.ends_with('w') {
-        return unit(s / (7 * 86400), "week");
-    }
-    for (size, word) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
-        if s % size == 0 {
-            return unit(s / size, word);
-        }
-    }
-    let (size, word) = if s >= 86400 { (86400, "day") } else if s >= 3600 { (3600, "hour") } else { (60, "minute") };
-    format!("about {}", unit(((s + size / 2) / size).max(1), word))
 }
 
 #[cfg(test)]

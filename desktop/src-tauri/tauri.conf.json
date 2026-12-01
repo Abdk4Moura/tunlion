@@ -70,7 +70,7 @@
       },
       "rpm": {
         "depends": [
-          "libxkbcommon-x11"
+          "(libxkbcommon-x11 or libxkbcommon-x11-0)"
         ],
         "provides": [
           "tunlion-cli"

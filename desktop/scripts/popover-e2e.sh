@@ -1,29 +1,40 @@
 #!/usr/bin/env bash
-# Drive the real Slint popover on X11 (Xvfb in CI) and check what it runs,
-# through a fake `tunlion` that logs every call (popover_bench.py's):
-# - Accept runs `requests approve <id> --allow <cap> --for <length>`, after
-#   a fresh `requests --json`;
-# - Decline runs `requests deny <id>`;
-# - a length picked from the keyboard is the one granted;
-# - an ask that is gone at the press is not acted on (the stale-ask check);
+# Drive the real Slint popover on X11 (Xvfb in CI), beside a real tray that
+# runs its answers, and check what reaches the CLI. The CLI is a fake
+# `tunlion` (popover_bench.py's) that logs every call and drops an ask once
+# it is answered, as the daemon does.
+# - Accept runs `requests approve <id> --allow <cap> --for <length>` after a
+#   fresh `requests --json`; Decline runs `requests deny <id>`; a length
+#   picked from the keyboard is the one granted.
+# - Rows A, B, C: Decline A, then a click on B while A's answer is out and
+#   the list refreshes, then B again: B is granted, never C.
+# - An ask gone at the press is not acted on (the stale-ask check).
+# - Closing the popover mid-answer loses nothing: the tray finishes it and
+#   reports it as a notification.
+# - A request left from an earlier run is never acted on.
 # - Details asks the tray for the dashboard's asks screen and closes;
-# - Escape and focus loss close it.
+#   Escape and focus loss close it.
 #
-#   desktop/scripts/popover-e2e.sh path/to/tunlion-popover
+#   desktop/scripts/popover-e2e.sh path/to/tunlion-popover path/to/tunlion-tray
 #
 # Needs an X display and xdotool. The clicks are at logical points of the
 # 340 px wide popover laid out with the fixture's three asks (scale 1).
 set -euo pipefail
-pop=${1:?usage: popover-e2e.sh TUNLION_POPOVER}
+pop=${1:?usage: popover-e2e.sh TUNLION_POPOVER TUNLION_TRAY}
+tray=${2:?usage: popover-e2e.sh TUNLION_POPOVER TUNLION_TRAY}
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-trap 'pkill -f "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 cli=$(python3 "$here/popover_bench.py" --write-fake-cli "$work/cli")
 export TUNLION_DESKTOP_CLI=$cli TUNLION_DESKTOP_STATE=$work/state SLINT_SCALE_FACTOR=1
+export TUNLION_DESKTOP_NO_AUTOSTART=1 TUNLION_DESKTOP_NO_UPDATE_CHECK=1 TUNLION_DESKTOP_NO_NOTICES=1
 mkdir -p "$TUNLION_DESKTOP_STATE"
 calls=$work/cli/calls.log
+traylog=$TUNLION_DESKTOP_STATE/tray.log
 fails=0
+tray_pid=""
+trap '[ -z "$tray_pid" ] || kill "$tray_pid" 2>/dev/null || true; pkill -f "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
+fixture() { python3 "$here/popover_bench.py" --write-fake-cli "$work/cli" >/dev/null; rm -f "$work/cli/slow"; }
 start() { # start [stays]: the popover on ask 3, under a top-bar icon
   : > "$calls"
   if [ "${1:-}" = stays ]; then export TUNLION_DESKTOP_POPOVER_STAYS=1; else unset TUNLION_DESKTOP_POPOVER_STAYS; fi
@@ -31,16 +42,18 @@ start() { # start [stays]: the popover on ask 3, under a top-bar icon
   pid=$!
   win=$(timeout 20 xdotool search --sync --onlyvisible --pid "$pid" | head -1) || true
   [ -n "$win" ] || { echo "FAIL: the popover showed no window:"; cat "$work/pop.log"; exit 1; }
-  # Wait for the asks to load (the second `requests --json` would be a press).
   for _ in $(seq 50); do grep -q '^requests --json' "$calls" && break; sleep 0.1; done
-  sleep 0.5
+  sleep 0.7
+  : > "$calls"
 }
+stop() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
 click() { xdotool mousemove --window "$win" "$1" "$2" click 1; }
 # Keys go to the focused window; Xvfb runs no window manager to focus it.
 keys() { xdotool windowfocus --sync "$win" || true; xdotool key "$@" || true; }
-want() { # want PATTERN WHAT: the call log gets a line matching PATTERN
-  for _ in $(seq 50); do grep -qE "$1" "$calls" && { echo "ok: $2"; return; }; sleep 0.1; done
-  echo "FAIL: $2 (no call matching '$1'):"; cat "$calls"; fails=$((fails + 1))
+want() { # want PATTERN WHAT [FILE]: a line matching PATTERN shows up
+  local f=${3:-$calls}
+  for _ in $(seq 100); do grep -qE "$1" "$f" 2>/dev/null && { echo "ok: $2"; return; }; sleep 0.1; done
+  echo "FAIL: $2 (no line matching '$1' in $(basename "$f")):"; cat "$f" 2>/dev/null; fails=$((fails + 1))
 }
 never() { # never PATTERN WHAT: no such call within 3 s
   sleep 3
@@ -50,28 +63,67 @@ gone() { # gone WHAT: the popover process ends within 3 s
   for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || { echo "ok: $1"; return; }; sleep 0.1; done
   echo "FAIL: $1 (still running)"; kill "$pid"; fails=$((fails + 1))
 }
+settle() { # settle: the answer reported and the rows refreshed
+  for _ in $(seq 60); do [ ! -e "$TUNLION_DESKTOP_STATE/popover-answer.result" ] && [ ! -e "$TUNLION_DESKTOP_STATE/popover-answer.request" ] && break; sleep 0.1; done
+  sleep 1.2
+}
+
+# A request left by an earlier run, fresh enough to act on: the tray drops
+# it at start, so it never runs.
+python3 - "$TUNLION_DESKTOP_STATE/popover-answer.request" <<'EOF'
+import json, sys, time
+json.dump({"nonce": "old", "at": int(time.time()), "id": 3, "peer": "jane", "capability": "shell", "wants": None,
+           "accept": True, "pick": "1h", "me": "bench"}, open(sys.argv[1], "w"))
+EOF
+"$tray" >"$work/tray.out" 2>&1 &
+tray_pid=$!
+sleep 3
+: > "$calls"
+never '^requests approve' "a request left from an earlier run is not acted on"
 
 # Where the controls are, in logical px from the window's corner (the
 # headless render at scale 2, halved). Row 1 is the clicked ask (marked,
-# 8 px inset), rows 2 and 3 follow, 90 px apart.
+# 8 px inset), rows 2 and 3 follow, 90 px apart. Answered rows keep their
+# place and height.
 start stays
-geo=$(xdotool getwindowgeometry "$win" | sed -n 's/.*Geometry: //p')
-echo "popover window: $geo"
+echo "popover window: $(xdotool getwindowgeometry "$win" | sed -n 's/.*Geometry: //p')"
 click 242 145   # row 1 (jane, shell, asked nothing): Accept
 want '^requests approve 3 --allow shell --for 1h$' "Accept grants the default, 1 hour"
-grep -B1 '^requests approve 3' "$calls" | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the press" || { echo "FAIL: no fresh read before approve"; fails=$((fails + 1)); }
-sleep 1
+grep -B1 '^requests approve 3' "$calls" | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the command" || { echo "FAIL: no fresh read before approve"; fails=$((fails + 1)); }
+settle
 click 152 235   # row 2 (phone, files, asked 3 days): Decline
 want '^requests deny 4$' "Decline runs requests deny"
 never '^requests approve 4' "Decline grants nothing"
+settle
 click 62 325    # row 3 (web, folders, asked no end): the length field
 keys Down Down Escape
 sleep 0.3
 click 234 325   # row 3: Accept
 want '^requests approve 5 --allow mount --for 7d$' "the length picked from the keyboard (7 days) is granted"
-kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+stop
+
+# Rows A, B, C. Decline A; while its answer is out (slowed to 2 s) and the
+# list refreshes, click Accept on B; then Accept on B once it settled. B is
+# granted, by its id; C never is.
+fixture
+echo 2 > "$work/cli/slow"
+start stays
+click 152 145   # row 1 (A, jane): Decline
+sleep 0.4
+click 234 235   # row 2 (B, phone): Accept, while A is out
+sleep 0.2
+click 234 235
+want '^requests deny 3$' "A is declined"
+settle
+sleep 0.6
+click 234 235   # row 2 (B): Accept, after the refresh
+want '^requests approve 4 --allow transfer --for 3d$' "B is granted after the refresh"
+never '^requests approve 5' "C is never granted by a click meant for B"
+[ "$(grep -c '^requests approve 4' "$calls")" = 1 ] && echo "ok: B is granted once" || { echo "FAIL: B granted $(grep -c '^requests approve 4' "$calls") times"; fails=$((fails + 1)); }
+stop
 
 # The stale-ask check: ask 3 is answered elsewhere after the popover read it.
+fixture
 start stays
 python3 - "$work/cli/requests.json" <<'EOF'
 import json, sys
@@ -79,15 +131,29 @@ p = sys.argv[1]; r = json.load(open(p)); r["asks"] = [a for a in r["asks"] if a[
 EOF
 click 242 145
 never '^requests approve 3' "an ask gone at the press is not acted on"
-kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
-python3 "$here/popover_bench.py" --write-fake-cli "$work/cli" >/dev/null
+stop
+
+# Closing mid-answer: the tray finishes it and says so in a notification.
+fixture
+echo 2 > "$work/cli/slow"
+start stays
+click 242 145   # row 1: Accept
+sleep 0.3
+keys Escape
+gone "Escape closes the popover mid-answer"
+want '^requests approve 3 --allow shell --for 1h$' "the answer still lands after the popover closed"
+want 'popover answer 3: reported by notification' "and its outcome is shown as a notification" "$traylog"
+fixture
 
 # Details: the tray is asked for the asks screen, and the popover closes.
 start
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
+kill -STOP "$tray_pid"  # so the request file stays to be read here
 click 303 189   # row 2: Details
 gone "Details closes the popover"
 if [ "$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)" = "window asks" ]; then echo "ok: Details asks the tray for the asks screen"; else echo "FAIL: open-view.request is '$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)'"; fails=$((fails + 1)); fi
+rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
+kill -CONT "$tray_pid"
 
 # Escape closes it (kept open on focus loss, so only Escape can close it).
 start stays
@@ -108,5 +174,5 @@ pid=$first
 gone "focus loss closes the popover"
 kill "$other" 2>/dev/null || true
 
-[ "$fails" -eq 0 ] || { echo "popover-e2e: $fails failure(s)"; cat "$work/pop.log"; exit 1; }
+[ "$fails" -eq 0 ] || { echo "popover-e2e: $fails failure(s)"; echo "--- popover log"; cat "$work/pop.log"; echo "--- tray log"; cat "$traylog" 2>/dev/null; exit 1; }
 echo "popover-e2e: all passed"

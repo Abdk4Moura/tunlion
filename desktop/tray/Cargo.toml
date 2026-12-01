@@ -26,6 +26,9 @@ serde_json.workspace = true
 # autostart entry on Linux. It is used directly because the process that must
 # start at login is this tray, not the Tauri process.
 auto-launch = "0.5"
+# The local clock for "Today" (until the real local midnight, whatever the
+# offset that day). Already in the lock through the popover's Slint.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }

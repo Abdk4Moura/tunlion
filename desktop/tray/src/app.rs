@@ -22,6 +22,9 @@ const BROWSER_TTL: Duration = Duration::from_secs(30 * 60);
 /// A popover process that fails this soon after its start could not run
 /// here; the tray opens the webview popover instead.
 const POPOVER_FAILED_WITHIN: Duration = Duration::from_secs(5);
+/// How long a popover has to take an answer's result before the tray shows
+/// it as a notification.
+const RESULT_TAKE: Duration = Duration::from_secs(3);
 /// How often the updater runs while the app runs.
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -127,6 +130,8 @@ pub struct Core {
     /// The popover process (`tunlion-popover`, Slint) while it is open, when
     /// it started, and what it shows.
     popover: Option<(Child, Instant, View)>,
+    /// The last answer reported to a popover, until one takes it.
+    answer_wait: Option<(common::answer::AnswerResult, Instant)>,
     pub no_tray: bool,
     pub reduced_motion: bool,
     pub frame: u64,
@@ -165,6 +170,7 @@ impl Core {
             starting_since: None,
             ui: Vec::new(),
             popover: None,
+            answer_wait: None,
             no_tray: false,
             reduced_motion: crate::platform::reduced_motion(),
             frame: 0,
@@ -456,6 +462,57 @@ impl Core {
         }
     }
 
+    /// Run an answer the popover handed over, on a worker: a fresh read of
+    /// the asks, the same-ask check, the CLI, then Cmd::PopoverDone.
+    fn answer_for_popover(&mut self, req: common::answer::AnswerRequest) {
+        let (tx, poll_now) = (self.events.clone(), self.poll_now.clone());
+        std::thread::spawn(move || {
+            use common::answer::{outcome, plan};
+            let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
+                common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+            // "Today" is worked out now, at the press, from the local clock.
+            let today = minutes_until_midnight(&chrono::Local::now());
+            let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
+                Ok(args) => {
+                    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let cli = common::run_cli_said(&argv, Duration::from_secs(20));
+                    log(&format!("popover answer {}: {} {}: exit {:?}", req.id, args[1], args.get(5).map(String::as_str).unwrap_or(""), cli.as_ref().map(|c| c.0)));
+                    let _ = poll_now.send(());
+                    outcome(&req, cli)
+                }
+                Err(r) => r,
+            };
+            log(&format!("popover answer {}: {:?}", req.id, result.outcome));
+            if let Some(tx) = tx {
+                let _ = tx.send(crate::Ev::Cmd(Cmd::PopoverDone(result)));
+            }
+        });
+    }
+
+    /// Report an answer to the popover that asked: it takes the result file
+    /// (and removes it) while it is open. A result still there a moment
+    /// later found no popover, and is shown as a notification (`tick`).
+    fn popover_done(&mut self, result: common::answer::AnswerResult) {
+        if let Some((old, _)) = self.answer_wait.take() {
+            self.tell(&old);
+        }
+        let _ = common::write_json(&common::state_file(common::answer::ANSWER_RESULT), &result);
+        self.answer_wait = Some((result, Instant::now()));
+    }
+
+    /// Show an answer's outcome as a notification.
+    fn tell(&mut self, result: &common::answer::AnswerResult) {
+        log(&format!("popover answer {}: reported by notification", result.id));
+        if self.notifier.is_none() {
+            self.notifier = self.events.clone().and_then(crate::notifier::backend);
+        }
+        let n = crate::notice::Notice { key: format!("popover-{}", result.id), title: result.text.clone(), body: String::new(), accept: None, decline: false };
+        match self.notifier.is_some() {
+            true => self.confirm(&n),
+            false => crate::platform::notify(&n.title, ""),
+        }
+    }
+
     /// Accept or Decline from the menu: the same command a notification's
     /// buttons run (`answer_cli`).
     fn answer(&mut self, cmd: &Cmd) -> bool {
@@ -517,6 +574,30 @@ impl Core {
             let _ = std::fs::remove_file(&o);
             if let Some(v) = view_request(&req) {
                 self.open(&v);
+            }
+        }
+        // A result no popover took (it closed, or another opened): say it
+        // in a notification instead.
+        if let Some((r, t)) = self.answer_wait.take() {
+            let f = common::state_file(common::answer::ANSWER_RESULT);
+            let still: Option<common::answer::AnswerResult> = common::read_json(&f);
+            match still {
+                Some(s) if s.nonce == r.nonce && t.elapsed() >= RESULT_TAKE => {
+                    let _ = std::fs::remove_file(&f);
+                    self.tell(&r);
+                }
+                Some(s) if s.nonce == r.nonce => self.answer_wait = Some((r, t)),
+                _ => {}
+            }
+        }
+        // An answer the popover handed over: the tray runs it, so closing
+        // the popover never loses it, and its outcome is always shown.
+        let a = common::state_file(common::answer::ANSWER_REQUEST);
+        if let Ok(req) = std::fs::read_to_string(&a) {
+            let _ = std::fs::remove_file(&a);
+            match serde_json::from_str::<common::answer::AnswerRequest>(&req) {
+                Ok(req) => self.answer_for_popover(req),
+                Err(e) => log(&format!("popover answer: unreadable request ({e})")),
             }
         }
         if self.updater.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
@@ -833,6 +914,7 @@ impl Core {
             }
             Cmd::Notice { key, act } => self.on_notice(&key, act),
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
+            Cmd::PopoverDone(result) => self.popover_done(result),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -909,6 +991,20 @@ pub fn answer_cli(cmd: &Cmd) -> bool {
     matches!(r, Some((0, _)))
 }
 
+/// Minutes from `now` to the next local midnight, for "Today": a real
+/// local midnight (a day with a clock change is 23 or 25 hours), at least
+/// 1 minute and at most 25 hours. Pure.
+pub fn minutes_until_midnight<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> u64 {
+    let tz = now.timezone();
+    let end = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|m| {
+        // Where midnight itself is skipped by a clock change, the first
+        // moment of the day.
+        tz.from_local_datetime(&m).earliest().or_else(|| tz.from_local_datetime(&(m + chrono::TimeDelta::hours(1))).earliest())
+    });
+    let secs = end.map(|e| (e.timestamp() - now.timestamp()).max(0) as u64).unwrap_or(0);
+    secs.div_ceil(60).clamp(1, 25 * 60)
+}
+
 /// Which popover a click opens.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -983,6 +1079,20 @@ pub fn home() -> PathBuf {
 mod tests {
     use super::{PopoverKind, popover_args, popover_choice, ui_dir, view_request};
     use crate::model::View;
+
+    #[test]
+    fn today_runs_to_the_real_local_midnight() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::east_opt(3600).unwrap();
+        let at = |h, m, s| tz.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
+        assert_eq!(super::minutes_until_midnight(&at(23, 58, 30)), 2);
+        assert_eq!(super::minutes_until_midnight(&at(23, 59, 59)), 1);
+        assert_eq!(super::minutes_until_midnight(&at(12, 0, 0)), 720);
+        assert_eq!(super::minutes_until_midnight(&at(0, 0, 0)), 1440);
+        // Local time works the same way, whatever its offset today.
+        let m = super::minutes_until_midnight(&chrono::Local::now());
+        assert!((1..=25 * 60).contains(&m), "{m}");
+    }
 
     #[test]
     fn the_slint_popover_is_the_default_and_webview_the_fallback() {

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunlion_desktop_common as common;
-use tunlion_desktop_common::api_types::{Ask, RequestsReport};
+use tunlion_desktop_common::api_types::RequestsReport;
 
 /// The popover's width, logical px. Its height follows its content, from
 /// MIN_H to MAX_H.
@@ -84,6 +84,38 @@ pub fn wayland() -> bool {
     cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+/// The command line, read flag by flag, so a value (a device named
+/// `--version`) is never taken for a flag. Pure.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    pub version: bool,
+    pub values: HashMap<String, String>,
+}
+
+/// The flags that take a value.
+const VALUE_FLAGS: [&str; 9] = ["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status"];
+
+pub fn parse_args(args: &[String]) -> Args {
+    let mut out = Args::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--version" {
+            out.version = true;
+        } else if VALUE_FLAGS.contains(&a.as_str())
+            && let Some(v) = it.next()
+        {
+            out.values.insert(a.clone(), v.clone());
+        }
+    }
+    out
+}
+
+impl Args {
+    pub fn get(&self, k: &str) -> Option<String> {
+        self.values.get(k).cloned()
+    }
+}
+
 /// A normal framed window instead of a popover: under Wayland (a window
 /// cannot place itself there), or when the tray knows no point to open at.
 /// Pure.
@@ -94,55 +126,61 @@ pub fn framed(at: Option<(i32, i32)>, wayland: bool) -> bool {
 struct State {
     me: String,
     focus: Option<u64>,
-    asks: Vec<Ask>,
+    /// Every ask shown since the popover opened, in place (model::merge).
+    rows: Vec<model::RowState>,
     picked: HashMap<u64, usize>,
-    busy: Option<u64>,
+    /// The answer handed to the tray and not yet reported: its nonce and
+    /// ask id. Every row is locked meanwhile.
+    in_flight: Option<(String, u64)>,
+    /// Presses are ignored until then: just after a row changed under the
+    /// pointer, a click meant for what was there must not act on what is.
+    guard_until: Instant,
     report: Option<RequestsReport>,
     status_gen: u64,
+    /// The rows as Slint sees them, updated in place so their items (and
+    /// the keyboard focus) survive a refresh.
+    model: Rc<VecModel<AskRow>>,
 }
+
+/// How long presses are ignored after the rows changed.
+const GUARD: Duration = Duration::from_millis(500);
+/// How long the popover waits for the tray to report an answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(40);
 
 impl State {
     fn new(me: Option<String>, focus: Option<u64>) -> State {
-        State { me: me.unwrap_or_else(|| "this device".into()), focus, asks: vec![], picked: HashMap::new(), busy: None, report: None, status_gen: 0 }
+        State {
+            me: me.unwrap_or_else(|| "this device".into()),
+            focus,
+            rows: vec![],
+            picked: HashMap::new(),
+            in_flight: None,
+            guard_until: Instant::now(),
+            report: None,
+            status_gen: 0,
+            model: Rc::new(VecModel::default()),
+        }
     }
-}
 
-fn secs_into_local_day() -> u64 {
-    #[cfg(unix)]
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + tm.tm_sec as u64
+    fn row(&self, r: &model::RowState) -> AskRow {
+        let a = &r.ask;
+        let lens = model::lengths(a.wants.as_deref());
+        let picked = self.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
+        let focused = self.focus == Some(a.id);
+        AskRow {
+            id: a.id as i32,
+            peer: a.peer.clone().into(),
+            what: model::cap_word(&a.capability).into(),
+            sub: model::sub_line(a).into(),
+            focused,
+            lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
+            picked: picked.min(model::lengths(a.wants.as_deref()).len() - 1) as i32,
+            busy: self.in_flight.as_ref().is_some_and(|(_, id)| *id == a.id),
+            locked: self.in_flight.is_some(),
+            done: r.done.clone().unwrap_or_default().into(),
+            spoken: model::spoken(a, &self.me, focused).into(),
+        }
     }
-    #[cfg(windows)]
-    unsafe {
-        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
-        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-        (st.wHour as u64) * 3600 + (st.wMinute as u64) * 60 + st.wSecond as u64
-    }
-}
-
-fn rows(s: &State) -> Vec<AskRow> {
-    s.asks
-        .iter()
-        .map(|a| {
-            let lens = model::lengths(a.wants.as_deref());
-            let picked = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-            let focused = s.focus == Some(a.id);
-            AskRow {
-                id: a.id as i32,
-                peer: a.peer.clone().into(),
-                what: model::cap_word(&a.capability).into(),
-                sub: model::sub_line(a).into(),
-                focused,
-                lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
-                picked: picked as i32,
-                busy: s.busy == Some(a.id),
-                spoken: model::spoken(a, &s.me, focused).into(),
-            }
-        })
-        .collect()
 }
 
 /// How far to scroll so the clicked ask shows: about 96 px per row under a
@@ -151,14 +189,24 @@ pub fn focus_scroll(index: usize) -> f32 {
     if index > 1 { (76.0 + index as f32 * 96.0 - 120.0).max(0.0) } else { 0.0 }
 }
 
+/// Bring the Slint rows up to date, in place: rows only ever change or join
+/// at the end while the popover is open.
 fn render(ui: &Popover, s: &State) {
     ui.set_me(s.me.clone().into());
     if let Some(r) = &s.report {
         ui.set_online(model::online_line(r).into());
     }
-    let idx = s.asks.iter().position(|a| Some(a.id) == s.focus).unwrap_or(0);
-    ui.set_focus_y(focus_scroll(idx));
-    ui.set_asks(ModelRc::new(VecModel::from(rows(s))));
+    ui.set_waiting(s.rows.iter().filter(|r| r.done.is_none()).count() as i32);
+    for (i, r) in s.rows.iter().enumerate() {
+        let row = s.row(r);
+        if i < s.model.row_count() {
+            if s.model.row_data(i).as_ref() != Some(&row) {
+                s.model.set_row_data(i, row);
+            }
+        } else {
+            s.model.push(row);
+        }
+    }
 }
 
 /// Apply a fresh `requests --json` (None: the CLI did not answer).
@@ -167,21 +215,28 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
     if let Some(me) = me {
         s.me = me;
     }
+    let first = s.report.is_none();
     match rep {
         Some(r) => {
-            s.asks = r.asks.clone();
+            if model::merge(&mut s.rows, &r.asks) && !first {
+                s.guard_until = Instant::now() + GUARD;
+            }
             s.report = Some(r);
             ui.set_note("".into());
         }
         None => ui.set_note("The background service is not answering, so asks can't be shown.".into()),
     }
     ui.set_phase("ok".into());
+    if first {
+        let idx = s.rows.iter().position(|r| Some(r.ask.id) == s.focus).unwrap_or(0);
+        ui.set_focus_y(focus_scroll(idx));
+    }
     render(ui, &s);
 }
 
 /// Show the confirmation line; it goes away by itself after a few seconds,
-/// unless a newer one replaced it.
-fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String) {
+/// unless a newer one replaced it. `stay`: until replaced.
+fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: bool) {
     ui.set_status(kind);
     ui.set_status_text(text.into());
     let seq = {
@@ -189,9 +244,12 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String) {
         s.status_gen += 1;
         s.status_gen
     };
+    if stay {
+        return;
+    }
     let w = ui.as_weak();
     let st = st.clone();
-    slint::Timer::single_shot(Duration::from_secs(6), move || {
+    slint::Timer::single_shot(Duration::from_secs(8), move || {
         if st.borrow().status_gen == seq
             && let Some(ui) = w.upgrade()
         {
@@ -211,8 +269,16 @@ fn read_me() -> Option<String> {
 }
 
 thread_local! {
-    /// Timers that wait for a worker's answer; finished ones are dropped.
+    /// Timers that wait for a worker or the tray; finished ones are dropped.
     static WAITERS: RefCell<Vec<Rc<slint::Timer>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn keep(t: Rc<slint::Timer>) {
+    WAITERS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.retain(|t| t.running());
+        l.push(t);
+    });
 }
 
 /// Run `work` on a thread and `done` with its result on the UI thread. The
@@ -224,22 +290,18 @@ fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done
         let _ = tx.send(work());
     });
     let t = Rc::new(slint::Timer::default());
-    let keep = t.clone();
+    let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
         if let Ok(v) = rx.try_recv() {
-            keep.stop();
+            k.stop();
             done(v);
         }
     });
-    WAITERS.with(|l| {
-        let mut l = l.borrow_mut();
-        l.retain(|t| t.running());
-        l.push(t);
-    });
+    keep(t);
 }
 
 /// Load the asks off the UI thread; the window shows "Loading" meanwhile.
-fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Rc<Timing>) {
+fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<Timing>>) {
     let w = ui.as_weak();
     let st = st.clone();
     off_thread(
@@ -250,57 +312,96 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Rc<Timing>
         move |(rep, me)| {
             if let Some(ui) = w.upgrade() {
                 apply(&ui, &st, rep, me);
-                timing.data();
+                if let Some(t) = &timing {
+                    t.data();
+                }
             }
         },
     );
 }
 
-/// Accept or Decline ask `i`: a fresh read first, then the CLI, then reload.
-fn answer(ui: &Popover, st: &Rc<RefCell<State>>, i: usize, accept: bool) {
-    let (a, pick, me) = {
+/// Accept or Decline the ask with this id (never a row index: rows can
+/// change between a press and its handling). The tray runs it
+/// (common::answer), so closing the popover never loses the answer and its
+/// outcome is always shown, here or as a notification.
+fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
+    let req = {
         let s = st.borrow();
-        let Some(a) = s.asks.get(i).cloned() else { return };
-        if s.busy.is_some() {
+        if s.in_flight.is_some() || Instant::now() < s.guard_until {
             return;
         }
+        let Some(r) = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none()) else { return };
+        let a = &r.ask;
         let lens = model::lengths(a.wants.as_deref());
         let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        (a, lens[p.min(lens.len() - 1)].0.clone(), s.me.clone())
+        common::answer::AnswerRequest {
+            nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
+            at: common::now_secs(),
+            id: a.id,
+            peer: a.peer.clone(),
+            capability: a.capability.clone(),
+            wants: a.wants.clone(),
+            accept,
+            pick: lens[p.min(lens.len() - 1)].0.clone(),
+            me: s.me.clone(),
+        }
     };
-    st.borrow_mut().busy = Some(a.id);
+    let res = common::state_file(common::answer::ANSWER_RESULT);
+    let body = serde_json::to_vec(&req).unwrap_or_default();
+    if let Err(e) = common::write_atomic(&common::state_file(common::answer::ANSWER_REQUEST), &body) {
+        say(ui, st, 2, format!("Couldn't hand the answer to tunlion ({e}). Nothing changed."), false);
+        return;
+    }
+    note(&format!("answer {} {}", req.id, if accept { "accept" } else { "decline" }));
+    st.borrow_mut().in_flight = Some((req.nonce.clone(), req.id));
     render(ui, &st.borrow());
+    say(ui, st, 3, if accept { format!("Accepting {}…", req.peer) } else { format!("Declining {}…", req.peer) }, true);
+    // Wait for the tray's report of this press.
+    let started = Instant::now();
     let w = ui.as_weak();
     let st = st.clone();
-    off_thread(
-        move || {
-            let fresh = read_requests();
-            let r = if !model::still_pending(fresh.as_ref(), &a) {
-                (2, model::gone_line(&a.peer))
-            } else {
-                let id = a.id.to_string();
-                let out = if accept {
-                    let (dur, how) = model::grant_for(&pick, secs_into_local_day());
-                    common::run_cli(&["requests", "approve", &id, "--allow", &a.capability, "--for", &dur], Duration::from_secs(20)).map(|(c, _)| (c, how))
-                } else {
-                    common::run_cli(&["requests", "deny", &id], Duration::from_secs(20)).map(|(c, _)| (c, String::new()))
-                };
-                match out {
-                    Some((0, how)) if accept => (1, model::accepted_line(&me, &a.peer, &a.capability, &how)),
-                    Some((0, _)) => (3, model::DECLINED_LINE.to_string()),
-                    _ => (2, model::failed_line(&a.peer, accept)),
-                }
-            };
-            (r.0, r.1, read_requests())
-        },
-        move |(kind, text, rep)| {
-            st.borrow_mut().busy = None;
-            if let Some(ui) = w.upgrade() {
-                apply(&ui, &st, rep, None);
-                say(&ui, &st, kind, text);
+    let t = Rc::new(slint::Timer::default());
+    let k = t.clone();
+    t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+        let got = std::fs::read_to_string(&res)
+            .ok()
+            .and_then(|b| serde_json::from_str::<common::answer::AnswerResult>(&b).ok())
+            .filter(|r| r.nonce == req.nonce);
+        let result = match got {
+            Some(r) => {
+                let _ = std::fs::remove_file(&res);
+                r
             }
-        },
-    );
+            None if started.elapsed() < ANSWER_WAIT => return,
+            None => common::answer::AnswerResult {
+                nonce: req.nonce.clone(),
+                id: req.id,
+                outcome: common::answer::Outcome::Unconfirmed,
+                text: format!("Couldn't confirm that {}'s ask was {}; check tunlion.", req.peer, if req.accept { "accepted" } else { "declined" }),
+            },
+        };
+        k.stop();
+        note(&format!("answer {}: {:?}", result.id, result.outcome));
+        let Some(ui) = w.upgrade() else { return };
+        {
+            let mut s = st.borrow_mut();
+            s.in_flight = None;
+            if let Some(label) = model::done_label(result.outcome)
+                && let Some(r) = s.rows.iter_mut().find(|r| r.ask.id == result.id)
+            {
+                r.done = Some(label.into());
+            }
+        }
+        render(&ui, &st.borrow());
+        let kind = match result.outcome {
+            common::answer::Outcome::Applied => 1,
+            common::answer::Outcome::Declined => 3,
+            _ => 2,
+        };
+        say(&ui, &st, kind, result.text, false);
+        load(&ui, &st, false, None);
+    });
+    keep(t);
 }
 
 /// Click-to-first-frame and click-to-data, written as one JSON line to the
@@ -429,6 +530,29 @@ thread_local! {
     static PENDING: RefCell<Option<(Popover, (i32, i32))>> = const { RefCell::new(None) };
 }
 
+/// A popover not focused this long after it opened stops floating on top.
+const UNFOCUSED_FLOAT: Duration = Duration::from_secs(3);
+/// A popover never focused nor used closes after this long.
+const UNUSED_CLOSE: Duration = Duration::from_secs(60);
+
+thread_local! {
+    static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The popover could not be shown: say why, end the event loop, and make
+/// the process exit non-zero, so the tray opens the webview popover.
+fn fail(why: &str) {
+    eprintln!("tunlion-popover: {why}");
+    note(why);
+    FAILED.with(|f| f.set(true));
+    let _ = slint::quit_event_loop();
+}
+
+/// Did showing the popover fail (see `fail`)?
+pub fn failed() -> bool {
+    FAILED.with(|f| f.get())
+}
+
 /// Build the popover, place it and show it. Must run on the event-loop
 /// thread with the loop running (from a Timer or an event).
 pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::PlatformError> {
@@ -444,32 +568,24 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_os_rounds(cfg!(target_os = "macos") && !framed);
     ui.set_rounded(cfg!(target_os = "macos") && !framed);
     ui.set_framed(framed);
+    ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     render(&ui, &st.borrow());
     {
         let st2 = st.clone();
         let w = ui.as_weak();
-        ui.on_pick(move |i, k| {
-            let mut s = st2.borrow_mut();
-            if let Some(a) = s.asks.get(i as usize) {
-                let id = a.id;
-                s.picked.insert(id, k.max(0) as usize);
-            }
+        ui.on_pick(move |id, k| {
+            st2.borrow_mut().picked.insert(id as u64, k.max(0) as usize);
             if let Some(ui) = w.upgrade() {
-                // Only the one row's pick changes: set that row.
-                let m = ui.get_asks();
-                if let Some(mut r) = m.row_data(i as usize) {
-                    r.picked = k;
-                    m.set_row_data(i as usize, r);
-                }
+                render(&ui, &st2.borrow());
             }
         });
     }
     for accept in [true, false] {
         let st2 = st.clone();
         let w = ui.as_weak();
-        let f = move |i: i32| {
+        let f = move |id: i32| {
             if let Some(ui) = w.upgrade() {
-                answer(&ui, &st2, i as usize, accept);
+                answer(&ui, &st2, id as u64, accept);
             }
         };
         if accept {
@@ -500,13 +616,42 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     {
         let h = hooks.clone();
         let t = timing.clone();
-        let had_focus = std::cell::Cell::new(false);
+        let had_focus = Rc::new(std::cell::Cell::new(false));
+        let engaged = Rc::new(std::cell::Cell::new(false));
         let stays = framed || std::env::var_os("TUNLION_DESKTOP_POPOVER_STAYS").is_some();
+        // A popover the OS never focused (focus-stealing prevention, a
+        // click the tray could not hand on) has no focus to lose. It stops
+        // floating over everything after a few seconds, and closes after a
+        // minute unless it was used.
+        if !stays {
+            let (w, hf) = (ui.as_weak(), had_focus.clone());
+            slint::Timer::single_shot(UNFOCUSED_FLOAT, move || {
+                if !hf.get()
+                    && let Some(ui) = w.upgrade()
+                {
+                    note("never focused: no longer on top");
+                    ui.set_demoted(true);
+                }
+            });
+            let (h, e) = (hooks.clone(), engaged.clone());
+            slint::Timer::single_shot(UNUSED_CLOSE, move || {
+                if !e.get() {
+                    note("never focused or used: closing");
+                    (h.closed)();
+                }
+            });
+        }
         let painted = std::cell::Cell::new(false);
         let debug = std::env::var_os("TUNLION_POPOVER_DEBUG").is_some();
         ui.window().on_winit_window_event(move |w, ev| {
             if debug && !matches!(ev, winit::event::WindowEvent::RedrawRequested) {
                 note(&format!("{ev:?}"));
+            }
+            if matches!(
+                ev,
+                winit::event::WindowEvent::Focused(true) | winit::event::WindowEvent::MouseInput { .. } | winit::event::WindowEvent::KeyboardInput { .. }
+            ) {
+                engaged.set(true);
             }
             match ev {
                 // The window grows when the asks arrive: place it again for
@@ -538,14 +683,14 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
             EventResult::Propagate
         });
     }
-    load(&ui, &st, o.me.is_none(), timing.clone());
+    load(&ui, &st, o.me.is_none(), Some(timing.clone()));
 
     match o.at {
         Some(at) if !framed => {
             // Place, then show. The monitor list needs winit's
             // ActiveEventLoop.
             PENDING.with(|p| *p.borrow_mut() = Some((ui.clone_strong(), at)));
-            let _ = slint::winit_030::invoke_from_active_event_loop(move |ael| {
+            let placed = slint::winit_030::invoke_from_active_event_loop(move |ael| {
                 let mons: Vec<(i32, i32, i32, i32, f64)> = ael
                     .available_monitors()
                     .map(|m| (m.position().x, m.position().y, m.size().width as i32, m.size().height as i32, m.scale_factor()))
@@ -566,11 +711,17 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
                         let (px, py) = pl.pos((WIDTH * sf) as i32, (h * sf) as i32);
                         ui.window().set_position(slint::PhysicalPosition::new(px, py));
                         PLACE.with(|c| *c.borrow_mut() = Some(pl));
-                        let _ = ui.show();
+                        if let Err(e) = ui.show() {
+                            fail(&format!("could not show the popover: {e}"));
+                            return;
+                        }
                         after_show(&ui);
                     }
                 });
             });
+            if let Err(e) = placed {
+                return Err(slint::PlatformError::Other(format!("could not place the popover: {e}")));
+            }
         }
         _ => {
             ui.show()?;
@@ -653,6 +804,7 @@ pub fn ask_tray(what: &str) {
 /// ask and a confirmation line.
 pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, ui: &Popover) {
     let st = Rc::new(RefCell::new(State::new(Some(me.into()), focus)));
+    ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     apply(ui, &st, Some(rep), None);
     if let Some((k, t)) = status {
         ui.set_status(k);
@@ -697,6 +849,17 @@ mod tests {
     #[test]
     fn taller_than_the_area_is_pinned_to_its_top() {
         assert_eq!(place(500, 700, 340, 900, (0, 0, 1024, 728)).1, 4);
+    }
+
+    #[test]
+    fn a_value_is_never_a_flag() {
+        let v = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let a = v(&["--ask", "3", "--me", "--version", "--at", "900,40"]);
+        assert!(!a.version);
+        assert_eq!(a.get("--me").as_deref(), Some("--version"));
+        assert_eq!(a.get("--at").as_deref(), Some("900,40"));
+        assert!(v(&["--version"]).version);
+        assert_eq!(v(&["--me", "--png", "x"]).get("--png"), None);
     }
 
     #[test]

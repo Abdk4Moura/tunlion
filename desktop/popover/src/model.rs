@@ -10,11 +10,67 @@
 //!   marked "(asked)", as the dashboard does.
 //! - The lengths: that default or asked length first when it is not one of
 //!   the usual four, then 1 hour, Today, 7 days, 30 days.
-//! - A press reads the asks again and acts only on the same ask, still
-//!   pending.
+//! - A press is handed to the tray (common::answer), which reads the asks
+//!   again and acts only on the same ask, still pending.
+//! - The rows stay where they are while the popover is open: an answered
+//!   ask stays in its place, marked done, and new asks join at the end. So
+//!   a press, a pointer or the keyboard focus never lands on another ask
+//!   when the list refreshes.
 
 use tunlion_desktop_common::api_types::{Ask, RequestsReport};
 use tunlion_desktop_common::length::{accept_window, valid_duration, window_secs};
+
+/// One row of the popover: an ask, and what became of it while the popover
+/// was open (None: still waiting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowState {
+    pub ask: Ask,
+    pub done: Option<String>,
+}
+
+pub const DONE_ELSEWHERE: &str = "No longer waiting";
+
+/// Fold a fresh read into the rows, keeping every row in its place:
+/// - an ask still waiting keeps its row (its details updated if they
+///   changed under the same id);
+/// - an ask that is gone is marked done, not removed;
+/// - a new ask joins at the end.
+///
+/// True when a row a press could land on changed. Pure.
+pub fn merge(rows: &mut Vec<RowState>, fresh: &[Ask]) -> bool {
+    let mut changed = false;
+    for r in rows.iter_mut().filter(|r| r.done.is_none()) {
+        match fresh.iter().find(|a| a.id == r.ask.id) {
+            Some(a) => {
+                // What a press acts on; "asked 2m ago" ticking is not a change.
+                changed |= (&a.peer, &a.capability, &a.wants) != (&r.ask.peer, &r.ask.capability, &r.ask.wants);
+                r.ask = a.clone();
+            }
+            None => {
+                r.done = Some(DONE_ELSEWHERE.into());
+                changed = true;
+            }
+        }
+    }
+    for a in fresh {
+        if !rows.iter().any(|r| r.ask.id == a.id) {
+            rows.push(RowState { ask: a.clone(), done: None });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// What a row says once its answer came back.
+pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'static str> {
+    use tunlion_desktop_common::answer::Outcome::*;
+    match outcome {
+        Applied => Some("Accepted"),
+        Declined => Some("Declined"),
+        Gone => Some(DONE_ELSEWHERE),
+        NoAnswer | Unconfirmed => None,
+    }
+}
 
 /// The longest asked length the select offers as "(asked)": a year, the
 /// dashboard's own limit.
@@ -72,37 +128,6 @@ pub fn default_pick(wants: Option<&str>) -> usize {
     lengths(wants).iter().position(|(v, _)| *v == start).unwrap_or(0)
 }
 
-/// `today` as a `--for` value: minutes left until local midnight (at least
-/// 1m). `secs_into_day` is the local time of day in seconds.
-pub fn until_midnight(secs_into_day: u64) -> String {
-    let left = 86_400u64.saturating_sub(secs_into_day);
-    format!("{}m", left.div_ceil(60).max(1))
-}
-
-/// The `--for` value for a pick, and the words for it in the confirmation.
-pub fn grant_for(pick: &str, secs_into_day: u64) -> (String, String) {
-    if pick == "today" {
-        (until_midnight(secs_into_day), "until midnight".into())
-    } else {
-        (pick.to_string(), format!("for {}", dur_words(pick)))
-    }
-}
-
-/// The line under the asks after Accept.
-pub fn accepted_line(me: &str, peer: &str, cap: &str, how: &str) -> String {
-    format!("Applied on {me}. {peer} can use {} {how}.", cap_word(cap))
-}
-
-pub const DECLINED_LINE: &str = "Declined. Nothing changed.";
-
-pub fn gone_line(peer: &str) -> String {
-    format!("{peer}'s ask is no longer waiting. Nothing changed.")
-}
-
-pub fn failed_line(peer: &str, accept: bool) -> String {
-    format!("Couldn't {} {peer}'s ask. Nothing changed.", if accept { "accept" } else { "decline" })
-}
-
 /// The second line of a row: when it asked, and for how long.
 pub fn sub_line(a: &Ask) -> String {
     let ago = if a.ago.is_empty() { String::new() } else { format!("asked {}", a.ago) };
@@ -138,12 +163,6 @@ pub fn online_line(r: &RequestsReport) -> String {
         None if r.devices.total > 0 => format!("{} devices", r.devices.total),
         None => String::new(),
     }
-}
-
-/// The stale-ask re-check: act only when ask `want` is still pending,
-/// unchanged (same id, peer, capability and window), in a fresh read.
-pub fn still_pending(fresh: Option<&RequestsReport>, want: &Ask) -> bool {
-    fresh.is_some_and(|r| r.asks.iter().any(|a| a.id == want.id && a.peer == want.peer && a.capability == want.capability && a.wants == want.wants))
 }
 
 #[cfg(test)]
@@ -206,26 +225,40 @@ mod tests {
     }
 
     #[test]
-    fn grants_and_lines() {
-        assert_eq!(grant_for("today", 86_400 - 90), ("2m".to_string(), "until midnight".to_string()));
-        assert_eq!(grant_for("today", 86_399).0, "1m");
-        assert_eq!(grant_for("today", 0).0, "1440m");
-        assert_eq!(grant_for("7d", 0), ("7d".to_string(), "for 7 days".to_string()));
-        assert_eq!(accepted_line("dovm", "jane", "transfer", "for 1 hour"), "Applied on dovm. jane can use files for 1 hour.");
+    fn lines() {
         assert_eq!(cap_word("route:10.0.0.0/8"), "route 10.0.0.0/8");
         assert_eq!(sub_line(&ask(1, Some("never"))), "asked 2m ago · wants no end");
         assert_eq!(sub_line(&ask(1, Some("31535999s"))), "asked 2m ago · wants a length it named");
         assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks for shell on bench, asked 2m ago, wants 3 days, from the notification");
+        assert_eq!(online_line(&report(vec![])), "1 of 2 online");
     }
 
+    /// Rows A, B, C; A is answered and the refresh drops it: B and C keep
+    /// their places (and their indices), A stays marked done, a new ask
+    /// joins at the end.
     #[test]
-    fn a_changed_or_gone_ask_is_not_acted_on() {
-        let a = ask(3, Some("1h"));
-        assert!(still_pending(Some(&report(vec![a.clone()])), &a));
-        assert!(!still_pending(Some(&report(vec![ask(3, Some("7d"))])), &a));
-        assert!(!still_pending(Some(&report(vec![ask(4, Some("1h"))])), &a));
-        assert!(!still_pending(Some(&report(vec![])), &a));
-        assert!(!still_pending(None, &a));
-        assert_eq!(online_line(&report(vec![])), "1 of 2 online");
+    fn rows_keep_their_places_across_a_refresh() {
+        let mut rows = Vec::new();
+        assert!(merge(&mut rows, &[ask(3, None), ask(4, Some("3d")), ask(5, Some("never"))]));
+        assert!(!merge(&mut rows, &[ask(3, None), ask(4, Some("3d")), ask(5, Some("never"))]));
+        rows[0].done = done_label(tunlion_desktop_common::answer::Outcome::Declined).map(str::to_string);
+        assert!(!merge(&mut rows, &[ask(4, Some("3d")), ask(5, Some("never"))]));
+        let ids: Vec<u64> = rows.iter().map(|r| r.ask.id).collect();
+        assert_eq!(ids, [3, 4, 5]);
+        assert_eq!(rows[0].done.as_deref(), Some("Declined"));
+        // Answered elsewhere: marked, not removed. A new ask: at the end.
+        assert!(merge(&mut rows, &[ask(5, Some("never")), ask(9, None)]));
+        let ids: Vec<u64> = rows.iter().map(|r| r.ask.id).collect();
+        assert_eq!(ids, [3, 4, 5, 9]);
+        assert_eq!(rows[1].done.as_deref(), Some(DONE_ELSEWHERE));
+        assert_eq!(rows[2].done, None);
+        // A new "asked ... ago" alone is no change.
+        let mut later = ask(9, None);
+        later.ago = "3m ago".into();
+        assert!(!merge(&mut rows, &[ask(5, Some("never")), later]));
+        assert_eq!(rows[3].ask.ago, "3m ago");
+        // Changed under the same id: updated in place, and reported.
+        assert!(merge(&mut rows, &[ask(5, Some("7d")), ask(9, None)]));
+        assert_eq!(rows[2].ask.wants.as_deref(), Some("7d"));
     }
 }

@@ -183,6 +183,9 @@ jobs:
               dpkg-deb -f "$deb" Package Provides Conflicts Replaces
               rpm -qip "$rpmf" | grep -E '^(Name|Version)'
               rpm -qp --provides --conflicts "$rpmf"
+              # The popover's run-time library, under its Fedora or openSUSE name.
+              rpm -qpR "$rpmf" | grep -F "(libxkbcommon-x11 or libxkbcommon-x11-0)"
+              dpkg-deb -f "$deb" Depends | grep -q libxkbcommon-x11-0
               [ "$(dpkg-deb -f "$deb" Package)" = tunlion-desktop ] || { echo "::error::deb package is not tunlion-desktop"; exit 1; }
               [ "$(rpm -qp --qf '%{NAME}' "$rpmf")" = tunlion-desktop ] || { echo "::error::rpm package is not tunlion-desktop"; exit 1; }
               dpkg-deb -x "$deb" "$inst"
@@ -250,7 +253,7 @@ jobs:
       - name: Popover end to end (Linux, xdotool)
         if: runner.os == 'Linux'
         shell: bash
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" bash desktop/scripts/popover-e2e.sh ${{ steps.lay.outputs.popover }}
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" bash desktop/scripts/popover-e2e.sh ${{ steps.lay.outputs.popover }} ${{ steps.lay.outputs.tray }}
       # What a screen reader gets (UI Automation, read by NVDA and
       # Narrator): the asks as list items, the length as a combobox with its
       # value, and buttons that say whose ask they answer.

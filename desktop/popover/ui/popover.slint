@@ -19,7 +19,13 @@ export struct AskRow {
     focused: bool,
     lengths: [Choice],
     picked: int,
+    // This row's answer is with the tray.
     busy: bool,
+    // Some answer is with the tray: every row waits.
+    locked: bool,
+    // Answered while the popover was open ("Accepted", "Declined", "No
+    // longer waiting"): the row stays in its place, without controls.
+    done: string,
     // What a screen reader says for the row.
     spoken: string,
 }
@@ -33,7 +39,7 @@ component AskCard inherits Rectangle {
     callback details();
     property <bool> choosing;
     border-radius: Radius.control;
-    border-width: ask.focused ? 1px : 0px;
+    border-width: ask.focused && ask.done == "" ? 1px : 0px;
     // The one accent: the ask the notification was clicked for.
     border-color: Theme.acc;
     accessible-role: list-item;
@@ -67,7 +73,7 @@ component AskCard inherits Rectangle {
                     overflow: elide;
                 }
             }
-            VerticalLayout {
+            if root.ask.done == "": VerticalLayout {
                 alignment: start;
                 Button {
                     kind: ButtonKind.quiet;
@@ -80,13 +86,14 @@ component AskCard inherits Rectangle {
                 }
             }
         }
-        // Decline before Accept: the first button grants nothing.
-        HorizontalLayout {
+        // Decline before Accept: the first button grants nothing. While an
+        // answer is with the tray, every row's controls wait, dimmed.
+        if root.ask.done == "": HorizontalLayout {
             spacing: Space.s8;
             SelectField {
                 choices: root.ask.lengths;
                 picked: root.ask.picked;
-                enabled: !root.ask.busy;
+                enabled: !root.ask.locked;
                 spoken: "How long " + root.ask.peer + " gets " + root.ask.what;
                 open <=> root.choosing;
                 pick(i) => {
@@ -96,7 +103,7 @@ component AskCard inherits Rectangle {
             Button {
                 text: "Decline";
                 spoken: "Decline " + root.ask.peer + "'s ask for " + root.ask.what;
-                enabled: !root.ask.busy;
+                enabled: !root.ask.locked;
                 clicked => {
                     root.decline-ask();
                 }
@@ -105,7 +112,7 @@ component AskCard inherits Rectangle {
                 text: "Accept";
                 spoken: "Accept " + root.ask.peer + " for " + root.ask.lengths[root.ask.picked].label;
                 kind: ButtonKind.primary;
-                enabled: !root.ask.busy;
+                enabled: !root.ask.locked;
                 clicked => {
                     root.accept-ask();
                 }
@@ -115,7 +122,23 @@ component AskCard inherits Rectangle {
                 accessible-role: none;
             }
         }
-        if root.choosing: SelectList {
+        // Answered: the row keeps its height, so nothing below it moves
+        // under the pointer.
+        if root.ask.done != "": Rectangle {
+            height: 32px;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.done;
+            Text {
+                x: 0px;
+                text: root.ask.done;
+                font-size: TypeSize.body;
+                font-weight: 600;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.choosing && root.ask.done == "": SelectList {
             choices: root.ask.lengths;
             picked: root.ask.picked;
             spoken: "Lengths";
@@ -126,7 +149,7 @@ component AskCard inherits Rectangle {
         }
     }
     // The rule under an unmarked ask.
-    if !ask.focused: Rectangle {
+    if !ask.focused || ask.done != "": Rectangle {
         y: parent.height - 1px;
         height: 1px;
         background: Theme.rule;
@@ -138,6 +161,8 @@ export component Popover inherits Window {
     in property <string> me: "this device";
     in property <string> online: "";
     in property <[AskRow]> asks;
+    // How many of them still wait (answered rows stay in place).
+    in property <int> waiting;
     // "loading" or "ok": what the body shows.
     in property <string> phase: "loading";
     in property <string> note: "";
@@ -154,10 +179,13 @@ export component Popover inherits Window {
     in property <bool> os-rounds: false;
     // A normal window with a frame (Wayland, or no point to open at).
     in property <bool> framed: false;
+    // Never focused by the OS: no longer floating over everything.
+    in property <bool> demoted: false;
     // The scroll position that brings the clicked ask into view.
     in property <length> focus-y: 0px;
     out property <length> content-height: body.preferred-height;
 
+    // By ask id, never by row index.
     callback pick(int, int);
     callback accept-ask(int);
     callback decline-ask(int);
@@ -167,7 +195,7 @@ export component Popover inherits Window {
 
     title: "tunlion";
     no-frame: !framed;
-    always-on-top: !framed;
+    always-on-top: !framed && !demoted;
     width: 340px;
     height: min(max(body.preferred-height, 120px), 560px);
     background: rounded && !os-rounds ? transparent : Theme.surf;
@@ -262,23 +290,23 @@ export component Popover inherits Window {
                     }
                     if root.asks.length > 0: VerticalLayout {
                         SectionLabel {
-                            text: "WAITING ON YOU · " + root.asks.length;
-                            spoken: "Waiting on you, " + root.asks.length;
+                            text: "WAITING ON YOU · " + root.waiting;
+                            spoken: "Waiting on you, " + root.waiting;
                         }
                         VerticalLayout {
                             accessible-role: list;
-                            accessible-label: "Waiting on you, " + root.asks.length;
+                            accessible-label: "Waiting on you, " + root.waiting;
                             for a[i] in root.asks: AskCard {
                                 ask: a;
                                 me: root.me;
                                 pick(k) => {
-                                    root.pick(i, k);
+                                    root.pick(a.id, k);
                                 }
                                 accept-ask => {
-                                    root.accept-ask(i);
+                                    root.accept-ask(a.id);
                                 }
                                 decline-ask => {
-                                    root.decline-ask(i);
+                                    root.decline-ask(a.id);
                                 }
                                 details => {
                                     root.open-view("window asks");
