@@ -651,6 +651,10 @@ pub(crate) enum Cmd {
     },
     // ── Identity ────────────────────────────────────────────────────
     /// Manage your user identity (key + device certs)
+    ///
+    /// `tunlion id --json` reports this device's `name`, its identity
+    /// `fingerprint` and `role` (owner or joined device), and on the owner
+    /// the devices it certified.
     #[command(next_help_heading = "Identity")]
     Id {
         #[command(subcommand)]

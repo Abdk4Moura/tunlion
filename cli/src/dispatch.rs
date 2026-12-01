@@ -932,6 +932,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                                 serde_json::to_string_pretty(&json!({
                                                     "ok": true,
                                                     "verb": "id",
+                                                    // This device's own name, as `tunlion devices` on another
+                                                    // device and the dashboard call it.
+                                                    "name": crate::display_name(),
                                                     "configured": true,
                                                     "identity": fingerprint,
                                                     "fingerprint": fingerprint,
@@ -974,6 +977,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                         serde_json::to_string_pretty(&json!({
                                             "ok": true,
                                             "verb": "id",
+                                            // This device's own name, as `tunlion devices` on another
+                                            // device and the dashboard call it.
+                                            "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
                                             "role": "joined-device",
@@ -1007,6 +1013,9 @@ pub(crate) async fn async_main() -> Result<()> {
                                     serde_json::to_string_pretty(&json!({
                                         "ok": true,
                                         "verb": "id",
+                                        // This device's own name, as `tunlion devices` on another
+                                        // device and the dashboard call it.
+                                        "name": crate::display_name(),
                                         "configured": true,
                                         "identity": uk.fingerprint(),
                                         "fingerprint": uk.fingerprint(),
