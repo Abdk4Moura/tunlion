@@ -2975,9 +2975,19 @@ fn start_panel(
                 panel_term::SUSPENDING.store(true, std::sync::atomic::Ordering::SeqCst);
                 v.panel_off(panel_term::foreground(2));
                 panel_term::keys_off();
+                // The erase is queued: let it reach the terminal before the
+                // stop, so the panel is gone when the shell takes over. Bounded:
+                // a paused terminal must not keep Ctrl-Z from stopping us.
+                crate::ui::flush_stderr(Duration::from_millis(500));
                 // SAFETY: stopping this process; the shell resumes it with SIGCONT.
                 unsafe {
                     libc::kill(libc::getpid(), libc::SIGSTOP);
+                }
+                if !panel_term::foreground(2) {
+                    // Resumed in the background (`bg`) with the erase still
+                    // queued (the flush timed out): the screen is the shell's
+                    // now, so the rewind must never be written.
+                    crate::ui::block_forget();
                 }
                 // Resumed (fg or bg): the ticker decides whether to draw again.
                 panel_term::SUSPENDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2990,6 +3000,7 @@ fn start_panel(
             if quit.recv().await.is_some() {
                 panel_term::keys_off();
                 crate::ui::block_forget();
+                crate::ui::flush_stderr(Duration::from_millis(300));
                 // SAFETY: restore the default disposition and re-raise.
                 unsafe {
                     libc::signal(libc::SIGQUIT, libc::SIG_DFL);
@@ -3089,6 +3100,12 @@ mod panel_term {
             if libc::tcsetattr(0, libc::TCSANOW, &n) != 0 {
                 return false;
             }
+            if TEARING_DOWN.load(Ordering::SeqCst) {
+                // Teardown began while this was switching keys on: undo it,
+                // or the exit would leave the terminal without echo.
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+                return false;
+            }
             // Keep the FIRST settings seen: after a stop and `fg` the shell
             // may hand back this process's own changed settings, and those
             // are not what the user's terminal had.
@@ -3183,7 +3200,7 @@ mod panel_term {
                 if n < 0 {
                     continue;
                 }
-                for b in parser.feed(&buf[..n as usize]) {
+                for b in parser.feed(&buf[..n as usize], std::time::Instant::now()) {
                     let key = match b {
                         b'q' | b'Q' => super::PanelKey::Quit,
                         b'c' | b'C' => super::PanelKey::Copy,

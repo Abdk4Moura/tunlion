@@ -246,13 +246,25 @@ impl PingMisses {
 pub(crate) struct KeyParser {
     in_paste: bool,
     esc: Vec<u8>,
+    /// When the pending escape began: a lone Esc press is dropped after
+    /// `ESC_TIMEOUT` instead of swallowing the next key.
+    esc_at: Option<Instant>,
 }
 
+/// How long the bytes of one escape sequence may take to arrive.
+pub(crate) const ESC_TIMEOUT: Duration = Duration::from_millis(50);
+
 impl KeyParser {
-    pub(crate) fn feed(&mut self, buf: &[u8]) -> Vec<u8> {
+    pub(crate) fn feed(&mut self, buf: &[u8], now: Instant) -> Vec<u8> {
+        if !self.esc.is_empty() && self.esc_at.is_some_and(|t| now.saturating_duration_since(t) > ESC_TIMEOUT) {
+            self.esc.clear();
+        }
         let mut keys = Vec::new();
         for &b in buf {
             if !self.esc.is_empty() || b == 0x1b {
+                if self.esc.is_empty() {
+                    self.esc_at = Some(now);
+                }
                 self.esc.push(b);
                 if self.esc.len() == 2 && self.esc[1] != b'[' {
                     // ESC + key (Alt+key): neither is a key press.
@@ -285,7 +297,9 @@ impl KeyParser {
 /// (the forward runs there); one in a runtime worker only ends its task, so
 /// the terminal must be left as the live panel needs it. Pure.
 pub(crate) fn panic_ends_process(thread: Option<&str>) -> bool {
-    thread == Some("main")
+    // `tunlion-main` is the thread `main` runs the command on (main.rs, for
+    // its larger stack); a plain `main` covers a build that does not.
+    matches!(thread, Some("main") | Some("tunlion-main"))
 }
 
 // --------------------------------------------------------------- panel --
@@ -309,6 +323,8 @@ pub(crate) enum PortState {
     Unknown,
     /// A connection or probe got through.
     Answering,
+    /// The link dropped and came back with no fresh answer from the port.
+    Unchecked,
     /// The peer answered and said no (the raw reason).
     Refused(String),
     /// A connection waited out the bound with no answer.
@@ -366,6 +382,8 @@ pub(crate) fn status_of(link: &LinkState, port: &PortState) -> (crate::ui::Tone,
             (Tone::Warn, "trying", d)
         }
         (PortState::Refused(r), _) => (Tone::Err, "refused", refusal_short(r)),
+        // Neither green nor red: nothing has answered since the link came back.
+        (PortState::Unchecked, _) => (Tone::Bold, "link back", "not checked".to_string()),
         _ => (Tone::Ok, "reachable", String::new()),
     }
 }
@@ -775,6 +793,10 @@ impl ForwardView {
         let (peer, _) = self.peer();
         let note = self.with(|i| {
             let was_up = i.panel.link == LinkState::Up;
+            if was_up && matches!(i.panel.port, PortState::Answering | PortState::Unknown) {
+                // What the port said was said over the old link.
+                i.panel.port = PortState::Unchecked;
+            }
             i.panel.link = match i.panel.link {
                 LinkState::Starting if attempt == 0 => LinkState::Starting,
                 _ => LinkState::Trying { attempt, next_in },
@@ -1252,30 +1274,59 @@ mod tests {
 
     #[test]
     fn a_bracketed_paste_is_never_a_key_whatever_the_reads() {
+        let t0 = Instant::now();
         let mut k = KeyParser::default();
-        assert_eq!(k.feed(b"q"), b"q".to_vec());
-        assert_eq!(k.feed(b"c"), b"c".to_vec());
+        assert_eq!(k.feed(b"q", t0), b"q".to_vec());
+        assert_eq!(k.feed(b"c", t0), b"c".to_vec());
         // A paste split over reads, with a lone q in the middle of it.
-        assert!(k.feed(b"\x1b[20").is_empty());
-        assert!(k.feed(b"0~").is_empty());
-        assert!(k.feed(b"q").is_empty(), "a q inside a paste");
-        assert!(k.feed(b"some text").is_empty());
-        assert!(k.feed(b"\x1b[201~").is_empty());
-        assert_eq!(k.feed(b"q"), b"q".to_vec(), "after the paste, keys again");
+        assert!(k.feed(b"\x1b[20", t0).is_empty());
+        assert!(k.feed(b"0~", t0).is_empty());
+        assert!(k.feed(b"q", t0).is_empty(), "a q inside a paste");
+        assert!(k.feed(b"some text", t0).is_empty());
+        assert!(k.feed(b"\x1b[201~", t0).is_empty());
+        assert_eq!(k.feed(b"q", t0), b"q".to_vec(), "after the paste, keys again");
     }
 
     #[test]
     fn escape_sequences_and_bursts_are_not_keys() {
+        let t0 = Instant::now();
         let mut k = KeyParser::default();
-        assert!(k.feed(b"\x1b[A").is_empty(), "an arrow");
-        assert!(k.feed(b"\x1bq").is_empty(), "Alt+q");
-        assert!(k.feed(b"qc").is_empty(), "an unbracketed burst");
-        assert_eq!(k.feed(b"c"), b"c".to_vec());
+        assert!(k.feed(b"\x1b[A", t0).is_empty(), "an arrow");
+        assert!(k.feed(b"\x1bq", t0).is_empty(), "Alt+q");
+        assert!(k.feed(b"qc", t0).is_empty(), "an unbracketed burst");
+        assert_eq!(k.feed(b"c", t0), b"c".to_vec());
+    }
+
+    #[test]
+    fn a_lone_esc_does_not_swallow_the_next_key() {
+        let t0 = Instant::now();
+        let mut k = KeyParser::default();
+        assert!(k.feed(b"\x1b", t0).is_empty(), "Esc alone");
+        assert_eq!(k.feed(b"q", t0 + Duration::from_millis(500)), b"q".to_vec(), "q after a pause");
+        // Within the timeout it is still Alt+q.
+        assert!(k.feed(b"\x1b", t0).is_empty());
+        assert!(k.feed(b"q", t0 + Duration::from_millis(10)).is_empty());
+    }
+
+    #[test]
+    fn a_link_that_comes_back_is_not_called_reachable_without_an_answer() {
+        let v = ForwardView::new(1, "d", 2, Mode::Lines);
+        v.link_up(Some("direct"));
+        v.answered(true);
+        v.link_down(1, None);
+        v.link_up(Some("direct"));
+        let (link, port) = v.with(|i| (i.panel.link.clone(), i.panel.port.clone()));
+        assert_eq!(port, PortState::Unchecked);
+        assert_eq!(status_of(&link, &port).1, "link back");
+        v.answered(false);
+        let port = v.with(|i| i.panel.port.clone());
+        assert_eq!(status_of(&link, &port).1, "reachable");
     }
 
     #[test]
     fn only_a_main_thread_panic_restores_the_terminal() {
         assert!(panic_ends_process(Some("main")));
+        assert!(panic_ends_process(Some("tunlion-main")), "main.rs names its thread");
         assert!(!panic_ends_process(Some("tokio-runtime-worker")));
         assert!(!panic_ends_process(None));
     }
