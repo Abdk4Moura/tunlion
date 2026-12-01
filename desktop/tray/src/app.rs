@@ -366,7 +366,12 @@ impl Core {
             }
         }
         if let Some(n) = &up.show {
-            log(&format!("notifications: {} ({})", n.key, if n.accept.is_some() { "with buttons" } else { "no buttons" }));
+            let buttons = match (&n.accept, n.decline) {
+                (Some(_), _) => "with buttons",
+                (None, true) => "Decline only",
+                (None, false) => "no buttons",
+            };
+            log(&format!("notifications: {} ({buttons})", n.key));
             match self.notifier.as_mut() {
                 Some(b) => b.show(n),
                 // No notification service: say it the old way.
@@ -394,61 +399,57 @@ impl Core {
         // (and its buttons) where it is; anything else is done with it.
         let shown = if act == Act::Open { None } else { self.notices.take(key) };
         let first = self.notices.first_ask(key).or(shown.as_ref().and_then(|s| s.asks.first().map(|a| a.id)));
-        let fresh = if matches!(act, Act::Accept | Act::Decline) {
-            common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
-        } else {
-            None
-        };
-        let r = resolve(key, shown.as_ref(), act, fresh.as_ref());
-        log(&format!("notifications: {key} {act:?}: {}", match &r {
-            Resolution::Answer(..) => "answering",
-            Resolution::Open => "opening the asks",
-            Resolution::Refuse(_) => "not acted on: the ask is gone, changed or unknown",
-            Resolution::Nothing => "nothing to do",
-        }));
-        match r {
-            Resolution::Answer(cmd, p) => {
-                let ok = self.answer(&cmd);
-                let clock = match &cmd {
-                    Cmd::Accept { window, .. } => {
-                        crate::notice::window_secs(window).and_then(|s| crate::notifier::clock(common::now_secs() + s))
+        if matches!(act, Act::Accept | Act::Decline) {
+            // Reading the asks again and answering take seconds: a worker
+            // does both, and the result comes back as Cmd::NoticeDone. The
+            // tray's event loop (AppKit's main thread on macOS) never waits.
+            let (key, tx, poll_now) = (key.to_string(), self.events.clone(), self.poll_now.clone());
+            std::thread::spawn(move || {
+                let fresh = common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+                let r = resolve(&key, shown.as_ref(), act, fresh.as_ref());
+                let n = match r {
+                    Resolution::Answer(cmd, p) => {
+                        log(&format!("notifications: {key} {act:?}: answering"));
+                        let ok = answer_cli(&cmd);
+                        let _ = poll_now.send(());
+                        let clock = match &cmd {
+                            Cmd::Accept { window, .. } => {
+                                crate::notice::window_secs(window).and_then(|s| crate::notifier::clock(common::now_secs() + s))
+                            }
+                            _ => None,
+                        };
+                        crate::notice::answered(&key, &cmd, &p, ok, clock.as_deref())
                     }
-                    _ => None,
+                    Resolution::Refuse(n) => {
+                        log(&format!("notifications: {key} {act:?}: not acted on: the ask is gone, changed or unknown"));
+                        n
+                    }
+                    Resolution::Open | Resolution::Nothing => return,
                 };
-                let n = crate::notice::answered(key, &cmd, &p, ok, clock.as_deref());
-                self.confirm(&n);
-            }
+                if let Some(tx) = tx {
+                    let _ = tx.send(crate::Ev::Cmd(Cmd::NoticeDone { key, notice: n }));
+                }
+            });
+            return;
+        }
+        let r = resolve(key, shown.as_ref(), act, None);
+        log(&format!("notifications: {key} {act:?}: {}", if r == Resolution::Open { "opening the asks" } else { "nothing to do" }));
+        if r == Resolution::Open {
             // The popover, on that ask, under the icon: Decline, Accept and
             // a length, without the whole dashboard.
-            Resolution::Open => match first {
+            match first {
                 Some(id) => self.open(&View::Ask { id, at: self.anchor }),
                 None => self.open(&View::Tray { at: self.anchor }),
-            },
-            Resolution::Refuse(n) => self.confirm(&n),
-            Resolution::Nothing => {}
+            }
         }
     }
 
-    /// Accept or Decline an ask: the one path the menu and the
-    /// notifications share. True when the CLI said it was done.
+    /// Accept or Decline from the menu: the same command a notification's
+    /// buttons run (`answer_cli`).
     fn answer(&mut self, cmd: &Cmd) -> bool {
-        let r = match cmd {
-            Cmd::Accept { id, capability, window } => {
-                let id = id.to_string();
-                let r = common::run_cli(&["requests", "approve", &id, "--allow", capability, "--for", window], Duration::from_secs(20));
-                log(&format!("accept {id}: {:?}", r.as_ref().map(|x| x.0)));
-                r
-            }
-            Cmd::Decline(id) => {
-                let id = id.to_string();
-                let r = common::run_cli(&["requests", "deny", &id], Duration::from_secs(20));
-                log(&format!("decline {id}: {:?}", r.as_ref().map(|x| x.0)));
-                r
-            }
-            _ => return false,
-        };
+        let ok = answer_cli(cmd);
         let _ = self.poll_now.send(());
-        matches!(r, Some((0, _)))
+        ok
     }
 
     pub fn starting(&self) -> bool {
@@ -610,6 +611,10 @@ impl Core {
     }
 
     pub fn open(&mut self, v: &View) {
+        // The menu's "Choose how long…" names no place: under the icon.
+        if let View::Ask { id, at: None } = v {
+            return self.open_webview(&View::Ask { id: *id, at: self.anchor });
+        }
         if let (View::Window(route), true) = (v, self.browser) {
             let route = route.clone();
             return self.open_in_browser(&route);
@@ -710,6 +715,7 @@ impl Core {
                 self.answer(&cmd);
             }
             Cmd::Notice { key, act } => self.on_notice(&key, act),
+            Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -762,6 +768,28 @@ fn terminate(pid: u32) {
     c.args(&args);
     common::no_window(&mut c);
     let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Accept or Decline an ask: the one command the menu and the
+/// notifications share. True when the CLI said it was done. Blocks for up
+/// to 20 s.
+pub fn answer_cli(cmd: &Cmd) -> bool {
+    let r = match cmd {
+        Cmd::Accept { id, capability, window } => {
+            let id = id.to_string();
+            let r = common::run_cli(&["requests", "approve", &id, "--allow", capability, "--for", window], Duration::from_secs(20));
+            log(&format!("accept {id}: {:?}", r.as_ref().map(|x| x.0)));
+            r
+        }
+        Cmd::Decline(id) => {
+            let id = id.to_string();
+            let r = common::run_cli(&["requests", "deny", &id], Duration::from_secs(20));
+            log(&format!("decline {id}: {:?}", r.as_ref().map(|x| x.0)));
+            r
+        }
+        _ => return false,
+    };
+    matches!(r, Some((0, _)))
 }
 
 /// The directory the window process runs in: `$APPDIR/usr` under an

@@ -10,7 +10,8 @@
 //!   and only for an ask that is still pending, unchanged, when it is pressed.
 
 use crate::model::{Cmd, accept_window, window_words};
-use std::collections::BTreeSet;
+pub use crate::model::window_secs;
+use std::collections::{BTreeMap, BTreeSet};
 use tunlion_desktop_common::api_types::{Ask, RequestsReport};
 
 /// Where the asks are answered, in words.
@@ -21,10 +22,6 @@ pub const HERE: &str = if cfg!(target_os = "macos") {
 } else {
     "this computer"
 };
-
-/// The dashboard route a notification body opens. A route only: the
-/// dashboard link and its key are made when it opens, never put here.
-pub const ASKS_ROUTE: &str = "asks";
 
 /// One ask as it was when it was announced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +44,16 @@ pub struct Notice {
     pub key: String,
     pub title: String,
     pub body: String,
-    /// The Accept button's label. Some only for a single ask, which then
-    /// also has Decline.
+    /// The Accept button's label: only for a single ask whose window one
+    /// click may grant (`accept_window`).
     pub accept: Option<String>,
+    /// A Decline button: every single ask has one.
+    pub decline: bool,
 }
 
 impl Notice {
     fn info(key: &str, title: String, body: &str) -> Notice {
-        Notice { key: key.to_string(), title, body: body.to_string(), accept: None }
+        Notice { key: key.to_string(), title, body: body.to_string(), accept: None, decline: false }
     }
 }
 
@@ -86,8 +85,10 @@ pub struct Update {
 
 #[derive(Debug, Default)]
 pub struct Tracker {
-    /// Ask ids already announced. Pruned to the asks still pending.
-    seen: BTreeSet<u64>,
+    /// The asks already announced, by id, as they were announced. Pruned
+    /// to the asks still pending. An ask re-filed under the same id with
+    /// another peer, capability or window is announced again.
+    seen: BTreeMap<u64, Pending>,
     shown: Vec<Shown>,
 }
 
@@ -98,8 +99,8 @@ impl Tracker {
         let Some(r) = report else { return Update::default() };
         let mut up = Update::default();
         let ids: BTreeSet<u64> = r.asks.iter().map(|a| a.id).collect();
-        let new: Vec<Pending> = r.asks.iter().filter(|a| !self.seen.contains(&a.id)).map(Pending::from).collect();
-        self.seen = ids.clone();
+        let new: Vec<Pending> = r.asks.iter().map(Pending::from).filter(|p| self.seen.get(&p.id) != Some(p)).collect();
+        self.seen = r.asks.iter().map(|a| (a.id, Pending::from(a))).collect();
         // Answered elsewhere: take the notification down.
         self.shown.retain(|s| {
             let live = s.asks.iter().any(|a| ids.contains(&a.id));
@@ -138,7 +139,8 @@ impl Tracker {
     }
 }
 
-/// The notification for one ask: who, what, how long, and two buttons.
+/// The notification for one ask: who, what, how long, Decline, and Accept
+/// when one click may grant what was asked.
 pub fn one(p: &Pending) -> Notice {
     let window = accept_window(p.wants.as_deref());
     let body = match p.wants.as_deref() {
@@ -148,8 +150,8 @@ pub fn one(p: &Pending) -> Notice {
     };
     // The button says how long whenever that is not what was asked: an ask
     // for no end, or one that named no time, is granted 1 hour.
-    let accept = if p.wants.as_deref() == Some(window.as_str()) { "Accept".to_string() } else { format!("Accept for {}", window_words(&window)) };
-    Notice { key: format!("ask-{}", p.id), title: format!("{} asks for {}", p.peer, p.capability), body, accept: Some(accept) }
+    let accept = window.map(|w| if p.wants.as_deref() == Some(w.as_str()) { "Accept".to_string() } else { format!("Accept for {}", window_words(&w)) });
+    Notice { key: format!("ask-{}", p.id), title: format!("{} asks for {}", p.peer, p.capability), body, accept, decline: true }
 }
 
 /// One notification for a burst. No buttons: each ask is answered on its own.
@@ -167,7 +169,7 @@ pub fn many(asks: &[Pending]) -> Notice {
         format!("{} devices ask for access", peers.len())
     };
     let body = if peers.len() == 1 { format!("On {HERE}") } else { and_list(&peers) };
-    Notice { key: format!("asks-{}", asks[0].id), title, body, accept: None }
+    Notice { key: format!("asks-{}", asks[0].id), title, body, accept: None, decline: false }
 }
 
 /// `a`, `a and b`, `a, b and c`, `a, b, c and 2 more`.
@@ -213,26 +215,17 @@ pub fn resolve(key: &str, shown: Option<&Shown>, act: Act, fresh: Option<&Reques
     };
     match r.asks.iter().find(|a| a.id == p.id) {
         Some(a) if Pending::from(a) == *p => {}
-        _ => return Resolution::Refuse(Notice::info(key, format!("{}'s ask is no longer waiting", p.peer), "Nothing was changed")),
+        Some(_) => return Resolution::Refuse(Notice::info(key, format!("{}'s ask has changed", p.peer), "Nothing was changed")),
+        None => return Resolution::Refuse(Notice::info(key, format!("{}'s ask is no longer waiting", p.peer), "Nothing was changed")),
     }
     let cmd = match act {
-        Act::Accept => Cmd::Accept { id: p.id, capability: p.capability.clone(), window: accept_window(p.wants.as_deref()) },
+        Act::Accept => match accept_window(p.wants.as_deref()) {
+            Some(window) => Cmd::Accept { id: p.id, capability: p.capability.clone(), window },
+            None => return Resolution::Refuse(Notice::info(key, "Choose how long in tunlion".into(), "Nothing was changed")),
+        },
         _ => Cmd::Decline(p.id),
     };
     Resolution::Answer(cmd, p.clone())
-}
-
-/// `30m`, `1h`, `3d`, `2w` in seconds.
-pub fn window_secs(w: &str) -> Option<u64> {
-    let (n, unit) = w.split_at(w.len().checked_sub(1)?);
-    let n: u64 = n.parse().ok()?;
-    Some(n * match unit {
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        "w" => 7 * 86400,
-        _ => return None,
-    })
 }
 
 /// The line after a press. `clock` is the local time the grant ends
@@ -334,7 +327,7 @@ mod tests {
             match resolve("ask-7", Some(&s), Act::Accept, Some(&r)) {
                 Resolution::Answer(Cmd::Accept { id, capability, window: w }, _) => {
                     assert_eq!((id, capability.as_str(), w.as_str()), (7, "shell", window));
-                    assert_eq!(w, accept_window(wants), "the menu's window");
+                    assert_eq!(Some(w), accept_window(wants), "the menu's window");
                 }
                 other => panic!("{other:?}"),
             }
@@ -363,6 +356,37 @@ mod tests {
             assert_eq!(n.accept, None);
         }
         assert_eq!(resolve("ask-7", None, Act::Closed, None), Resolution::Nothing);
+    }
+
+    #[test]
+    fn a_refiled_ask_is_announced_again_and_a_press_on_the_old_one_says_changed() {
+        let mut t = Tracker::default();
+        let first = ask(7, "pop-os", "shell", Some("1h"));
+        assert!(t.observe(Some(&report(vec![first]))).show.is_some());
+        let shown = t.take("ask-7");
+        // The same id, re-filed for no end.
+        let again = ask(7, "pop-os", "shell", Some("never"));
+        let u = t.observe(Some(&report(vec![again.clone()])));
+        assert_eq!(u.show.as_ref().map(|n| n.body.clone()), Some(format!("With no end on {HERE}")));
+        match resolve("ask-7", shown.as_ref(), Act::Accept, Some(&report(vec![again]))) {
+            Resolution::Refuse(n) => assert_eq!(n.title, "pop-os's ask has changed"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_or_odd_window_has_decline_but_no_accept_button() {
+        for w in ["31535999s", "31d", "1y"] {
+            let a = ask(9, "pop-os", "shell", Some(w));
+            let n = one(&Pending::from(&a));
+            assert_eq!(n.accept, None, "{w}");
+            assert!(n.decline);
+            assert!(!n.body.contains(w), "raw window in {:?}", n.body);
+            let s = Shown { key: "ask-9".into(), asks: vec![Pending::from(&a)] };
+            assert!(matches!(resolve("ask-9", Some(&s), Act::Accept, Some(&report(vec![a.clone()]))), Resolution::Refuse(_)));
+            assert!(matches!(resolve("ask-9", Some(&s), Act::Decline, Some(&report(vec![a]))), Resolution::Answer(Cmd::Decline(9), _)));
+        }
+        assert_eq!(one(&Pending::from(&ask(9, "p", "shell", Some("31535999s")))).body, format!("For about 365 days on {HERE}"));
     }
 
     #[test]
@@ -422,6 +446,5 @@ mod tests {
                 assert!(!s.contains("#k=") && !s.contains("http"), "{s}");
             }
         }
-        assert_eq!(ASKS_ROUTE, "asks");
     }
 }

@@ -351,6 +351,8 @@ function startServer() {
       ...[20, 21, 22, 23, 24].map((id) => ({ id, peer: `box-${id}`, capability: 'transfer', ago: '1m ago' })),
       { id: 25, peer: 'web-vps', capability: 'shell', ago: 'now', wants: 'never' },
       { id: 26, peer: 'nas', capability: 'mount', ago: 'now', wants: '2h' },
+      { id: 27, peer: 'odd-box', capability: 'shell', ago: 'now', wants: '31535999s' },
+      { id: 28, peer: 'long-box', capability: 'shell', ago: 'now', wants: '60d' },
     ];
     await f.goto(`${base}/tray.html`);
     const focused = f.locator('[data-testid=tray-ask][data-focused=true]');
@@ -370,6 +372,23 @@ function startServer() {
     if ((await nas.getByTestId('tray-length').inputValue()) !== '2h') fail('an asked window is not the default');
     if ((await nas.getByTestId('tray-length').locator('option').first().innerText()) !== '2 hours') fail('the asked window is not offered first');
     if (!(await f.getByText('Accept allows the length picked. No end is set in Details.').count())) fail('the footer does not say what Accept grants');
+    // An odd or over-30-day asked window is not offered: the select starts
+    // at 1 hour, and that is what Accept sends.
+    for (const peer of ['odd-box', 'long-box']) {
+      const row = f.getByTestId('tray-ask').filter({ hasText: `${peer} asks` });
+      const v = await row.getByTestId('tray-length').inputValue();
+      const shown = await row.getByTestId('tray-length').evaluate((e) => e.options[e.selectedIndex].text);
+      const all = await row.getByTestId('tray-length').locator('option').allInnerTexts();
+      if (v !== '1h' || shown !== '1 hour' || all.length !== 4) fail(`${peer}: select ${v} / ${shown} / ${JSON.stringify(all)}`);
+    }
+    if (mode === 'dark') {
+      const odd = f.getByTestId('tray-ask').filter({ hasText: 'odd-box asks' });
+      const n0 = state.acts.length;
+      await odd.getByTestId('tray-accept').click();
+      await f.getByTestId('tray-status').waitFor();
+      const ap = state.acts.slice(n0).find((a) => a.verb === 'approve');
+      if (!ap || ap.id !== 27 || ap.for !== '1h') fail(`an odd asked window sent ${JSON.stringify(ap)}`);
+    }
     if (await f.getByText(/for 1 day/).count()) fail('the old "1 day" copy is still there');
     await shot(`focus-${mode}-${width}`, f); await clean(`focused ask (${mode}, ${width} px)`, f);
     const before = state.acts.length;
@@ -384,10 +403,10 @@ function startServer() {
     } else {
       await sel.selectOption('30d');
       await focused.getByTestId('tray-accept').click();
-      await f.getByTestId('tray-status').waitFor();
+      await f.getByTestId('tray-status').getByText(/web-vps can use/).waitFor({ timeout: 5000 });
       const ap = state.acts.slice(before).find((a) => a.verb === 'approve');
       if (!ap || ap.id !== 25 || ap.for !== '30d') fail(`30 days sent ${JSON.stringify(ap)}`);
-      if (!(await f.getByTestId('tray-status').getByText(/for 30 days/).count())) fail('30 days did not say so');
+      await f.getByTestId('tray-status').getByText(/for 30 days/).waitFor({ timeout: 5000 }).catch(() => fail('30 days did not say so'));
     }
     await shot(`focus-${mode}-${width}-accepted`, f);
     await fctx.close();

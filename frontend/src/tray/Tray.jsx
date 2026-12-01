@@ -37,12 +37,22 @@ export function untilMidnight(now = new Date()) {
   const end = new Date(now); end.setHours(24, 0, 0, 0)
   return `${Math.max(1, Math.ceil((end - now) / 60000))}m`
 }
+const SECS = { m: 60, h: 3600, d: 86400, w: 7 * 86400 }
+const MAX_SECS = 30 * 86400
 // The lengths Accept can grant for ask `a`: the asked window first when it
-// is not one of the usual four, then 1 hour, today, 7 days, 30 days.
+// is a plain window of at most 30 days and not one of the usual four, then
+// 1 hour, today, 7 days, 30 days.
 export function lengths(a) {
   const usual = [{ v: '1h', label: '1 hour' }, { v: 'today', label: 'Today' }, { v: '7d', label: '7 days' }, { v: '30d', label: '30 days' }]
   const asked = trayFor(a)
-  return usual.some((x) => x.v === asked) || !DUR_RE.test(asked) ? usual : [{ v: asked, label: durWords(asked) }, ...usual]
+  const ok = DUR_RE.test(asked) && parseInt(asked, 10) * SECS[asked.slice(-1)] <= MAX_SECS
+  return usual.some((x) => x.v === asked) || !ok ? usual : [{ v: asked, label: durWords(asked) }, ...usual]
+}
+// Where the select starts: what was asked when it is offered, else 1 hour.
+// What the select shows is always what Accept sends.
+export function startLength(a) {
+  const asked = trayFor(a)
+  return lengths(a).some((o) => o.v === asked) ? asked : '1h'
 }
 // The ask a notification was clicked for (set by the desktop shell).
 const focusAsk = () => {
@@ -184,7 +194,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const asks = state.requests || []
   const [busy, setBusy] = React.useState(null)
-  // The length picked per ask id; unset means trayFor(a).
+  // The length picked per ask id; unset means startLength(a).
   const [len, setLen] = React.useState({})
   const focus = React.useMemo(focusAsk, [])
   const focusRef = React.useRef(null)
@@ -216,7 +226,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   }
   const answer = async (a, yes) => {
     setBusy(a.id)
-    const pick = len[a.id] || trayFor(a)
+    const pick = len[a.id] || startLength(a)
     const dur = pick === 'today' ? untilMidnight() : pick
     const how = pick === 'today' ? 'until midnight' : `for ${durWords(pick)}`
     const r = yes
@@ -250,7 +260,7 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
                 <span style={{ fontSize: 13.5, lineHeight: 1.4 }}><b>{a.peer}</b> asks for {capWord(a.capability)} on {me}</span>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <select className="tl-focus" data-testid="tray-length" aria-label={`How long ${a.peer} gets ${capWord(a.capability)}`} disabled={busy === a.id}
-                    value={len[a.id] || trayFor(a)} onChange={(e) => setLen({ ...len, [a.id]: e.target.value })}
+                    value={len[a.id] || startLength(a)} onChange={(e) => setLen({ ...len, [a.id]: e.target.value })}
                     style={{ font: `500 13px ${SANS}`, minHeight: 32, padding: '0 6px', borderRadius: 6, border: '1px solid ' + T.rule, background: T.surf, color: T.ink }}>
                     {lengths(a).map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}
                   </select>

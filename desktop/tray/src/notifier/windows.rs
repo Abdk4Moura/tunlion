@@ -58,7 +58,7 @@ impl Toasts {
             xml.push_str(&format!("<text>{}</text>", esc(&n.body)));
         }
         xml.push_str("</binding></visual>");
-        if n.accept.is_none() && !n.key.starts_with("asks-") {
+        if !n.decline && !n.key.starts_with("asks-") {
             xml.push_str("<audio silent=\"true\"/>");
         }
         xml.push_str("</toast>");

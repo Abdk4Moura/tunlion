@@ -92,8 +92,26 @@ fn category_id(label: &str) -> String {
     format!("ask:{label}")
 }
 
+/// The category of an ask with Decline only (no one-click Accept).
+const DECLINE_ONLY: &str = "ask-decline";
+
 fn set_categories(labels: &[String]) {
-    let cats: Vec<Retained<UNNotificationCategory>> = labels
+    let decline = || {
+        UNNotificationAction::actionWithIdentifier_title_options(
+            &NSString::from_str("decline"),
+            &NSString::from_str("Decline"),
+            UNNotificationActionOptions::empty(),
+        )
+    };
+    let category = |id: &str, actions: &[Retained<UNNotificationAction>]| {
+        UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str(id),
+            &NSArray::from_retained_slice(actions),
+            &NSArray::new(),
+            UNNotificationCategoryOptions::empty(),
+        )
+    };
+    let mut cats: Vec<Retained<UNNotificationCategory>> = labels
         .iter()
         .map(|l| {
             let accept = UNNotificationAction::actionWithIdentifier_title_options(
@@ -101,20 +119,11 @@ fn set_categories(labels: &[String]) {
                 &NSString::from_str(l),
                 UNNotificationActionOptions::AuthenticationRequired,
             );
-            let decline = UNNotificationAction::actionWithIdentifier_title_options(
-                &NSString::from_str("decline"),
-                &NSString::from_str("Decline"),
-                UNNotificationActionOptions::empty(),
-            );
-            UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
-                &NSString::from_str(&category_id(l)),
-                // Decline first: the first item is the one that grants nothing.
-                &NSArray::from_retained_slice(&[decline, accept]),
-                &NSArray::new(),
-                UNNotificationCategoryOptions::empty(),
-            )
+            // Decline first: the first item is the one that grants nothing.
+            category(&category_id(l), &[decline(), accept])
         })
         .collect();
+    cats.push(category(DECLINE_ONLY, &[decline()]));
     center().setNotificationCategories(&NSSet::from_retained_slice(&cats));
 }
 
@@ -125,10 +134,12 @@ fn post(n: &Notice) {
         content.setBody(&NSString::from_str(&n.body));
     }
     content.setThreadIdentifier(&NSString::from_str("asks"));
-    if let Some(l) = &n.accept {
-        content.setCategoryIdentifier(&NSString::from_str(&category_id(l)));
+    match (&n.accept, n.decline) {
+        (Some(l), _) => content.setCategoryIdentifier(&NSString::from_str(&category_id(l))),
+        (None, true) => content.setCategoryIdentifier(&NSString::from_str(DECLINE_ONLY)),
+        (None, false) => {}
     }
-    if n.accept.is_some() || n.key.starts_with("asks-") {
+    if n.decline || n.key.starts_with("asks-") {
         content.setSound(Some(&UNNotificationSound::defaultSound()));
     }
     let req = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&n.key), &content, None);

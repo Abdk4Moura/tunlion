@@ -34,6 +34,8 @@ pub enum Cmd {
     Quit,
     /// A notification's button or body was pressed (notice.rs).
     Notice { key: String, act: crate::notice::Act },
+    /// A press was answered on a worker; show this in its place.
+    NoticeDone { key: String, notice: crate::notice::Notice },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,11 +166,17 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         if !r.asks.is_empty() {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len())));
             for a in &r.asks {
-                let window = accept_window(a.wants.as_deref());
+                // One-click Accept only for a window that passes the
+                // dashboard's own check and is at most 30 days; otherwise
+                // the popover asks how long.
+                let accept = match accept_window(a.wants.as_deref()) {
+                    Some(window) => Item::Action { label: format!("Accept for {}", window_words(&window)), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone(), window } },
+                    None => Item::Action { label: "Choose how long…".into(), cmd: Cmd::Open(View::Ask { id: a.id, at: None }) },
+                };
                 m.push(Item::Sub {
                     label: ask_label(&a.peer, &a.capability, a.wants.as_deref()),
                     items: vec![
-                        Item::Action { label: format!("Accept for {}", window_words(&window)), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone(), window } },
+                        accept,
                         Item::Action { label: "Decline".into(), cmd: Cmd::Decline(a.id) },
                         Item::Sep,
                         Item::Action { label: "Details…".into(), cmd: Cmd::Open(View::Window("asks".into())) },
@@ -243,28 +251,60 @@ pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
     }
 }
 
+/// The longest one click grants (menu, notification): 30 days.
+pub const MAX_ONE_CLICK_SECS: u64 = 30 * 86400;
+
+/// A window in the CLI's short form (`90s`, `30m`, `3h`, `2d`, `2w`), in
+/// seconds; None for anything else.
+pub fn window_secs(w: &str) -> Option<u64> {
+    let (n, unit) = w.split_at(w.len().checked_sub(1)?);
+    let n: u64 = n.parse().ok()?;
+    n.checked_mul(match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 7 * 86400,
+        _ => return None,
+    })
+}
+
+/// The dashboard's check for a `--for` value (cli/src/dashboard.rs
+/// `valid_duration`): 1 to 5 digits, no leading zero, then m, h, d or w.
+pub fn valid_duration(w: &str) -> bool {
+    let (num, unit) = w.split_at(w.len().saturating_sub(1));
+    !num.is_empty() && num.len() <= 5 && !num.starts_with('0') && num.bytes().all(|b| b.is_ascii_digit()) && matches!(unit, "m" | "h" | "d" | "w")
+}
+
 /// The window one click grants: what was asked, else 1 hour (the CLI's bare
 /// `requests approve`). An ask for no end is never granted in one click: the
-/// tray grants 1 hour and the dashboard confirms "no end".
-pub fn accept_window(wants: Option<&str>) -> String {
+/// tray grants 1 hour and the dashboard confirms "no end". None when what
+/// was asked is not a plain window of at most 30 days: then there is no
+/// one-click Accept, and the popover asks how long.
+pub fn accept_window(wants: Option<&str>) -> Option<String> {
     match wants {
-        Some(w) if w != "never" && !w.is_empty() => w.to_string(),
-        _ => "1h".to_string(),
+        None | Some("never") | Some("") => Some("1h".to_string()),
+        Some(w) if valid_duration(w) && window_secs(w).is_some_and(|s| s <= MAX_ONE_CLICK_SECS) => Some(w.to_string()),
+        _ => None,
     }
 }
 
-/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
+/// A window in words: `1h` -> `1 hour`, `3d` -> `3 days`; a length that is
+/// not a whole number of a unit is rounded and says "about"
+/// (`31535999s` -> `about 365 days`). Never raw seconds.
 pub fn window_words(w: &str) -> String {
-    let (n, unit) = w.split_at(w.len().saturating_sub(1));
-    let Ok(n) = n.parse::<u64>() else { return w.to_string() };
-    let word = match unit {
-        "m" => "minute",
-        "h" => "hour",
-        "d" => "day",
-        "w" => "week",
-        _ => return w.to_string(),
-    };
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+    let Some(s) = window_secs(w).filter(|s| *s > 0) else { return "a length it named".to_string() };
+    let unit = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    if s % (7 * 86400) == 0 && w.ends_with('w') {
+        return unit(s / (7 * 86400), "week");
+    }
+    for (size, word) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
+        if s % size == 0 {
+            return unit(s / size, word);
+        }
+    }
+    let (size, word) = if s >= 86400 { (86400, "day") } else if s >= 3600 { (3600, "hour") } else { (60, "minute") };
+    format!("about {}", unit(((s + size / 2) / size).max(1), word))
 }
 
 #[cfg(test)]
@@ -363,11 +403,13 @@ mod tests {
 
     #[test]
     fn one_click_grants_the_asked_window_never_no_end() {
-        assert_eq!(accept_window(None), "1h");
-        assert_eq!(accept_window(Some("3d")), "3d");
-        assert_eq!(accept_window(Some("never")), "1h");
+        assert_eq!(accept_window(None).as_deref(), Some("1h"));
+        assert_eq!(accept_window(Some("3d")).as_deref(), Some("3d"));
+        assert_eq!(accept_window(Some("30d")).as_deref(), Some("30d"));
+        assert_eq!(accept_window(Some("never")).as_deref(), Some("1h"));
         assert_eq!(window_words("1h"), "1 hour");
         assert_eq!(window_words("3d"), "3 days");
+        assert_eq!(window_words("2w"), "2 weeks");
         assert_eq!(ask_label("jane", "shell", Some("3d")), "jane asks for shell for 3 days");
     }
 
@@ -378,5 +420,35 @@ mod tests {
         assert_eq!(seen(1_800_000_000, Some(0)), "offline");
         assert_eq!(seen(1_800_000_000, None), "offline");
         assert_eq!(seen(1_800_000_000, Some(1_800_000_000 - 120)), "seen 2m ago");
+    }
+
+    #[test]
+    fn a_long_or_odd_window_gets_no_one_click_accept_and_is_said_in_words() {
+        // What the dashboard would refuse, or longer than 30 days.
+        for w in ["31535999s", "90s", "31d", "5w", "100000m", "0h", "01h", "1y", "h"] {
+            assert_eq!(accept_window(Some(w)), None, "{w}");
+        }
+        assert_eq!(window_words("31535999s"), "about 365 days");
+        assert_eq!(window_words("90s"), "about 2 minutes");
+        assert_eq!(window_words("5400s"), "90 minutes");
+        assert_eq!(window_words("junk"), "a length it named");
+        assert_eq!(ask_label("jane", "shell", Some("31535999s")), "jane asks for shell for about 365 days");
+        // The menu then offers the popover instead of an Accept.
+        let snap = Snapshot {
+            status: Some(up()),
+            requests: Some(RequestsReport {
+                api_version: 1,
+                asks: vec![Ask { ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
+                devices: DeviceCounts { online: Some(1), total: 1 },
+                ending_soon: vec![],
+                ok: true,
+                verb: "requests".into(),
+            }),
+            ..Default::default()
+        };
+        let m = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: true, updates: true });
+        let sub = m.iter().find_map(|i| match i { Item::Sub { label, items } if label.starts_with("jane asks") => Some(items.clone()), _ => None }).unwrap();
+        assert!(!sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Accept { .. }, .. })), "{sub:?}");
+        assert!(sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Open(View::Ask { id: 5, .. }), .. })));
     }
 }
