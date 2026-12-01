@@ -268,41 +268,11 @@ pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
     }
 }
 
-/// The longest one click grants (menu, notification): 30 days. The rule
-/// lives in `api_types`, shared with the CLI and the dashboard.
-pub use tunlion_desktop_common::api_types::MAX_ONE_CLICK_SECS;
-
-/// A window in the CLI's short form (`90s`, `30m`, `3h`, `2d`, `2w`), in
-/// seconds; None for anything else.
-pub fn window_secs(w: &str) -> Option<u64> {
-    let (n, unit) = w.split_at(w.len().checked_sub(1)?);
-    let n: u64 = n.parse().ok()?;
-    n.checked_mul(match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        "w" => 7 * 86400,
-        _ => return None,
-    })
-}
-
-/// The dashboard's check for a `--for` value (`api_types::valid_duration`,
-/// which cli/src/dashboard.rs uses too): 1 to 5 digits, no leading zero,
-/// then m, h, d or w.
-pub fn valid_duration(w: &str) -> bool {
-    tunlion_desktop_common::api_types::valid_duration(w)
-}
-
-/// The window one click grants: the one rule every surface uses
-/// (`api_types::accept_window`, shared with the CLI and the dashboard): what
-/// was asked, else 1 hour. An ask for no end is never granted in one click:
-/// the tray grants 1 hour and the dashboard confirms "no end". None when what
-/// was asked is not a plain window of at most 30 days: then there is no
-/// one-click Accept, and the popover asks how long.
-pub fn accept_window(wants: Option<&str>) -> Option<String> {
-    tunlion_desktop_common::api_types::accept_window(wants)
-}
+// The length rule (accept_window, window_secs and the 30-day cap) is
+// reached through desktop/common/src/length.rs, which delegates to the CLI's
+// api_types, so the popover process uses the very same function as the
+// menu and the notifications.
+pub use tunlion_desktop_common::length::{accept_window, window_secs};
 
 /// The heads-up row for an end within the next 15 minutes. Pure.
 pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {

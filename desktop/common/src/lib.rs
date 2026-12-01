@@ -24,6 +24,8 @@ pub mod api_types;
 
 pub use api_types::API_VERSION;
 
+pub mod length;
+
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
 /// - macOS: `tunlion.app/Contents/MacOS` (only the tray runs from its own
@@ -116,6 +118,19 @@ pub fn tray_exe() -> PathBuf {
         }
     }
     dir.join(exe_name("tunlion-tray"))
+}
+
+/// The popover (`tunlion-popover`, Slint): beside the running tray's own
+/// binary. On macOS that is inside the tray's helper app
+/// (`Helpers/tunlion-tray.app/Contents/MacOS`), so the popover runs under
+/// the helper's LSUIElement identity, never the main app's.
+pub fn popover_exe() -> PathBuf {
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    own.join(exe_name("tunlion-popover"))
 }
 
 /// Per-user state for the app (never the CLI's config dir, which belongs to
@@ -681,6 +696,12 @@ pub fn prefs() -> Prefs {
 pub fn save_prefs(p: &Prefs) {
     let _ = write_json(&state_file("prefs.json"), p);
 }
+
+/// The popover asks the tray to open something by writing this file, one
+/// line: `window ROUTE` (the dashboard on a screen, in the browser or the
+/// app's window as the person chose), `send` or `code`. Never a link or a
+/// secret: the tray owns the dashboard child.
+pub const OPEN_VIEW_REQUEST: &str = "open-view.request";
 
 /// The window process asks the tray to quit the whole app by creating this.
 pub const QUIT_REQUEST: &str = "quit.request";
