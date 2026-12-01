@@ -803,7 +803,8 @@ pub(crate) enum Cmd {
     /// file transfer; pairing alone never yields a shell.
     ///
     /// `tunlion grant <device> <capability>`, or `tunlion grant --tag <tag>
-    /// <capability>` to grant every device carrying that tag.
+    /// <capability>` to grant every device carrying that tag. `--for 7d` sets
+    /// when it ends (`--for never` for no end).
     Grant {
         /// Known device (petname). Omit it when --tag is given.
         #[arg(value_name = "DEVICE")]
@@ -824,6 +825,15 @@ pub(crate) enum Cmd {
         /// that device still wins. `tunlion grant laptop shell --on server`.
         #[arg(long, value_name = "DEVICE", conflicts_with_all = ["tag", "user"])]
         on: Option<String>,
+        /// When this access ends: a duration from now (30m, 1h, 7d) or
+        /// `never`. An earlier end applies at once. A later end, or never,
+        /// applies when the access is to this device; with --on it is that
+        /// device's to give, so it is refused and nothing changes. On an
+        /// invited device this moves its invitation end. Known limit: a
+        /// daemon run with blanket `up --shell` admits every device to shell
+        /// whatever end is set (#244); give shell per device instead.
+        #[arg(long = "for", value_name = "DURATION", conflicts_with_all = ["tag", "user"])]
+        for_: Option<String>,
     },
     /// Revoke one capability from a known device. To move a device a whole
     /// step (cut off, paired, your device, your device + shell), use

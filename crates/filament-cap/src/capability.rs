@@ -2318,13 +2318,10 @@ pub fn device_grant_ended(store: &[Value], device_pub: &[u8; 32], cap: &str, now
     held
 }
 
-/// Apply a verified capability op to the store.
-pub fn apply_cap_op(
-    store: &mut Vec<Value>,
-    header: &CapHeader,
-    op: &CapOp,
-    now: u64,
-) -> Result<()> {
+/// The checks every stored op passes, whichever way it is placed: signature
+/// against the header owner, the header present, the version floor, and a
+/// version above EVERY entry for the same key. Returns those entries' indexes.
+fn check_cap_op(store: &[Value], header: &CapHeader, op: &CapOp, now: u64) -> Result<Vec<usize>> {
     op.verify(&header.owner_pub, now)?;
 
     if find_header_idx(store, &header.resource).is_none() {
@@ -2367,6 +2364,39 @@ pub fn apply_cap_op(
             );
         }
     }
+    Ok(matching)
+}
+
+/// [`apply_cap_op`] for a GRANT that must sit beside the key's current grant
+/// instead of replacing it: the same checks, then the op is added. Used when
+/// one device holds capabilities with different ends, which one op (one
+/// `expires`) cannot express.
+pub fn apply_cap_op_alongside(
+    store: &mut Vec<Value>,
+    header: &CapHeader,
+    op: &CapOp,
+    now: u64,
+) -> Result<()> {
+    if op.op != CapOpKind::Grant || op.permissions.is_empty() {
+        bail!("only a grant with permissions can be placed alongside another");
+    }
+    check_cap_op(store, header, op, now)?;
+    let mut json_entry = op.to_json();
+    json_entry["type"] = Value::from("cap_grant");
+    json_entry["max_issued_at"] = Value::from(op.issued_at);
+    store.push(json_entry);
+    update_ratchet(store, &op.grantor, op.issued_at)?;
+    Ok(())
+}
+
+/// Apply a verified capability op to the store.
+pub fn apply_cap_op(
+    store: &mut Vec<Value>,
+    header: &CapHeader,
+    op: &CapOp,
+    now: u64,
+) -> Result<()> {
+    let matching = check_cap_op(store, header, op, now)?;
     let found_idx = matching.first().copied();
 
     if op.op == CapOpKind::Revoke || op.permissions.is_empty() {

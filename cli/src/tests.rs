@@ -6218,3 +6218,112 @@ fn a_same_size_rewrite_is_seen_by_both_caches() {
     let second = crate::capability::load_cap_store(&dir);
     assert_ne!(first, second, "the cap store cache missed a same-size rewrite");
 }
+
+// ---------------------------------------------------------------------------
+// `grant --for`, driven through the command against real stores on disk.
+// The peer is certified by ANOTHER owner key, so `mount` is an ordinary
+// granted capability here (not a scoped default of my own devices), and no
+// test below touches `shell` (which would arm the ssh CA).
+
+/// An owner key in the config dir, and `laptop` certified by someone else.
+fn grant_end_fixture(tag: &str, record: serde_json::Value) -> (std::path::PathBuf, identity::UserKey, identity::DeviceCert) {
+    end_fixture(tag, record)
+}
+
+fn file_bytes(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(dir.join("devices.json")).unwrap_or_default(),
+        std::fs::read(dir.join("caps.json")).unwrap_or_default(),
+    )
+}
+
+fn run_grant_end(cap: &str, end: crate::grant_end::End) -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(crate::grant_end::grant_end_cmd("laptop", cap, end))
+}
+
+fn mount_allowed(dir: &std::path::Path, c: &identity::DeviceCert, at: u64) -> bool {
+    let store = crate::capability::load_cap_store(dir);
+    crate::capability::fleet_inputs_in(&store, "self", "mount", Some(&c.device_pub), Some(&c.user_pub), None, at).1
+}
+
+/// A revoke is a decision: `--for` (and the dashboard's extend) must not
+/// undo it, and must not grant what is not there. Nothing is written.
+#[test]
+fn grant_for_never_undoes_a_deny_or_grants_new_access() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let (dir, _uk, _c) = grant_end_fixture("gfor-deny", json!({"caps": ["transfer"], "deniedCaps": ["mount"]}));
+    crate::capability::save_and_list_revoked(&crate::capability::load_cap_store(&dir), &dir).unwrap();
+    let before = file_bytes(&dir);
+    for end in [crate::grant_end::End::At(now + 1800), crate::grant_end::End::Never] {
+        let e = run_grant_end("mount", end).unwrap_err().to_string();
+        assert!(e.contains("laptop has no mount access to extend; grant it first"), "{e}");
+    }
+    assert_eq!(file_bytes(&dir), before, "a refused end wrote something");
+    assert!(crate::device_caps::device_capability_denied("laptop", "mount"), "the deny must stand");
+
+    // Not denied, just never granted: the same refusal.
+    let (dir, _uk, _c) = grant_end_fixture("gfor-none", json!({"caps": ["transfer"]}));
+    let before = file_bytes(&dir);
+    let e = run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap_err().to_string();
+    assert!(e.contains("laptop has no mount access to extend; grant it first"), "{e}");
+    assert_eq!(file_bytes(&dir), before);
+}
+
+/// An earlier end that a user-wide grant would outlive is refused, and both
+/// stores are left byte for byte as they were.
+#[test]
+fn grant_for_refused_by_a_user_wide_grant_changes_neither_store() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let (dir, uk, cert) = grant_end_fixture("gfor-userwide", json!({"caps": ["transfer", "mount"]}));
+    let mut store = crate::capability::load_cap_store(&dir);
+    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
+    for scope in [crate::device_caps::GrantScope::Device, crate::device_caps::GrantScope::User] {
+        let op = crate::device_caps::sign_next_cap_op(
+            &store, &uk, crate::capability::CapOpKind::Grant, scope.target(&cert), "self", vec!["mount".into()], now + 90 * 86400,
+        );
+        crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
+    }
+    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
+    let before = file_bytes(&dir);
+    let e = run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap_err().to_string();
+    assert!(e.contains("another grant"), "{e}");
+    assert_eq!(file_bytes(&dir), before, "a refused end changed a store");
+}
+
+/// The signed re-issue: the capability set gets the new end in both stores,
+/// and another capability the device holds keeps its own end.
+#[test]
+fn grant_for_moves_one_end_and_keeps_the_others() {
+    let _guard = lock_test_config();
+    let now = identity::now_secs();
+    let (dir, _uk, cert) = grant_end_fixture(
+        "gfor-keep",
+        json!({"caps": ["transfer", "mount", "shell"], "capExpires": {"shell": now + 1000}, "deniedCaps": []}),
+    );
+    // Two signed entries for the device: mount for 90 days, and shell bounded
+    // (the approve writer appends its own entry). Only mount is ended,
+    // so nothing arms the ssh CA.
+    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", now + 90 * 86400).unwrap());
+    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", now + 1000).unwrap());
+    run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();
+    assert!(mount_allowed(&dir, &cert, now + 30));
+    assert!(!mount_allowed(&dir, &cert, now + 61), "the 90-day signed mount outlived the new end");
+    let store = crate::capability::load_cap_store(&dir);
+    let shell_at = |at| crate::capability::fleet_inputs_in(&store, "self", "shell", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1;
+    assert!(shell_at(now + 500), "shell lost its own end");
+    assert!(!shell_at(now + 1001));
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("devices.json")).unwrap()).unwrap();
+    assert_eq!(arr[0]["capExpires"]["mount"].as_u64(), Some(now + 60));
+    assert_eq!(arr[0]["capExpires"]["shell"].as_u64(), Some(now + 1000));
+    assert_eq!(arr[0]["capSources"]["mount"].as_str(), Some("signed"));
+    assert_eq!(arr[0]["deniedCaps"], json!([]), "the deny list is never written");
+    // Running it again changes nothing that matters: same ends.
+    run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();
+    assert!(!mount_allowed(&dir, &cert, now + 61));
+}

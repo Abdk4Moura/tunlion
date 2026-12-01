@@ -132,9 +132,12 @@ pub fn approval_unchanged_line(peer: &str, cap: &str, end: Option<u64>) -> Strin
 }
 
 /// The absolute time an invitation or grant ends, as the CLI prints it. Pure.
-/// `expires.to_string()` on an out-of-range timestamp, exactly as before.
+/// An end past the last representable time prints as that time: a plain cast
+/// wrapped a huge `u64` negative and printed a date in 1969.
 pub fn format_approval_expiry(expires: u64) -> String {
-    chrono::DateTime::from_timestamp(expires as i64, 0)
+    let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp();
+    let secs = i64::try_from(expires).unwrap_or(i64::MAX).min(last);
+    chrono::DateTime::from_timestamp(secs, 0)
         .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| expires.to_string())
 }
@@ -217,6 +220,17 @@ mod tests {
         assert_eq!(approval_end(Some(Some(50)), 100), ApprovalEnd::Write(100), "a shorter end is extended");
         assert_eq!(approval_unchanged_line("laptop", "shell", None), "laptop already has shell with no end; nothing changed");
         assert!(approval_unchanged_line("laptop", "shell", Some(0)).ends_with("until 1970-01-01 00:00 UTC; nothing changed"));
+    }
+
+    /// An end too large for a date never prints as a date in the past.
+    #[test]
+    fn a_huge_end_never_prints_as_the_past() {
+        for e in [u64::MAX, i64::MAX as u64, (i64::MAX as u64) + 1] {
+            let s = format_approval_expiry(e);
+            assert!(!s.starts_with("1969") && !s.starts_with("1970"), "{e}: {s}");
+            assert!(s.ends_with("UTC"), "{e}: {s}");
+        }
+        assert_eq!(format_approval_expiry(0), "1970-01-01 00:00 UTC");
     }
 
     /// A petname with a space or a quote becomes one shell word with every

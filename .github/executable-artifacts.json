@@ -349,6 +349,17 @@
       ]
     },
     {
+      "path": "cli/tests/grant-for-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/grant-for-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/invite-expiry-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/invite-expiry-gates.sh",
@@ -586,6 +597,7 @@
         "cli/tests/fleet-trust-gates.sh",
         "cli/tests/forward-refusal-gates.sh",
         "cli/tests/approve-widen-gates.sh",
+        "cli/tests/grant-for-gates.sh",
         "cli/tests/invite-expiry-gates.sh",
         "cli/tests/invite-withdraw-gates.sh",
         "cli/tests/l2-revoke-gates.sh",

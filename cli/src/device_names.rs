@@ -204,12 +204,12 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
         Cmd::Doctor { device, watch, repeat, timeout, json } => {
             Cmd::Doctor { device: opt(device, &mut known)?, watch, repeat, timeout, json }
         }
-        Cmd::Grant { device, capability, tag, user, on } => {
+        Cmd::Grant { device, capability, tag, user, on, for_ } => {
             // With --tag the single positional is the capability, not a device.
             let device = if tag.is_some() { device } else { opt(device, &mut known)? };
             // `--on <target>` names a device too (the owner grants ON it).
             let on = opt(on, &mut known)?;
-            Cmd::Grant { device, capability, tag, user, on }
+            Cmd::Grant { device, capability, tag, user, on, for_ }
         }
         Cmd::Revoke { device, capability, user, on } => {
             let on = opt(on, &mut known)?;

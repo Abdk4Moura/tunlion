@@ -42,6 +42,10 @@
 # a real two-machine run, where renewal and a proof re-drive carried a guest
 # minutes past its invitation and forward ignored the end entirely.
 #
+# Also carries grant-for-gates: `grant <device> <cap> --for` sets the end of
+# access that already exists. The same held-session proof as invite-expiry
+# for an earlier end, and a later end through --on must not extend access.
+#
 # Also carries invite-withdraw-gates: `tunlion add --withdraw` disarms an
 # outstanding invitation. A claim with the withdrawn key is refused by the
 # RUNNING owner daemon, again after a restart, and from a 0.9.1 joiner, while
@@ -73,6 +77,7 @@ on:
       - 'cli/tests/forward-refusal-gates.sh'
       - 'cli/tests/revocation-live-gates.sh'
       - 'cli/tests/invite-expiry-gates.sh'
+      - 'cli/tests/grant-for-gates.sh'
       - 'cli/tests/approve-widen-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
@@ -237,6 +242,16 @@ jobs:
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).
             [cli/tests/invite-expiry-gates.sh]=17
+            # 21 = L0/L1 (a later end on this device's own access applies, and
+            # the guest works past its original end) + N1 (never is refused for
+            # an invited device) + D1 (a revoke stands) + E0 + the C0 alive
+            # control + E1..E7 (an earlier end cuts held exec and forward and
+            # refuses every new entry point; a later end cannot revive it) +
+            # B0..B3 (through --on a later end needs the target's consent and
+            # does not extend the access) + O1 (a local end cannot shorten an
+            # owner grant) + BC0 and B4/B5 (an exec and a shell held on the
+            # target are closed after the end).
+            [cli/tests/grant-for-gates.sh]=21
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
             # one changes nothing).
@@ -274,6 +289,7 @@ jobs:
                 cli/tests/forward-refusal-gates.sh
                 cli/tests/revocation-live-gates.sh
                 cli/tests/invite-expiry-gates.sh
+                cli/tests/grant-for-gates.sh
                 cli/tests/approve-widen-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
