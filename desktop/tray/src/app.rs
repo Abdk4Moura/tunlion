@@ -650,6 +650,12 @@ impl Core {
         }
         let mut c = std::process::Command::new(common::ui_exe());
         common::no_window(&mut c);
+        // Under an AppImage, the bundled WebKit finds its helper processes
+        // relative to $APPDIR/usr, where the AppImage's runner works from.
+        // Set it here rather than trust the tray's own directory.
+        if let Some(d) = ui_dir(std::env::var_os("APPDIR")).filter(|d| d.is_dir()) {
+            c.current_dir(d);
+        }
         match c.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             Ok(child) => self.ui.push(child),
             Err(e) => log(&format!("could not open the window: {e}")),
@@ -758,6 +764,13 @@ fn terminate(pid: u32) {
     let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
+/// The directory the window process runs in: `$APPDIR/usr` under an
+/// AppImage (Linux), else the tray's own. Pure.
+pub fn ui_dir(appdir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let a = appdir.filter(|a| !a.is_empty())?;
+    cfg!(target_os = "linux").then(|| PathBuf::from(a).join("usr"))
+}
+
 /// Is `p` this app's bundled tunlion (the same file, through any symlink)?
 pub fn is_ours(p: &Path) -> bool {
     let a = p.canonicalize().ok();
@@ -767,4 +780,21 @@ pub fn is_ours(p: &Path) -> bool {
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ui_dir;
+
+    #[test]
+    fn under_an_appimage_the_window_runs_in_appdir_usr() {
+        let d = ui_dir(Some("/tmp/.mount_tunXYZ".into()));
+        if cfg!(target_os = "linux") {
+            assert_eq!(d, Some(std::path::PathBuf::from("/tmp/.mount_tunXYZ/usr")));
+        } else {
+            assert_eq!(d, None);
+        }
+        assert_eq!(ui_dir(None), None);
+        assert_eq!(ui_dir(Some("".into())), None);
+    }
 }
