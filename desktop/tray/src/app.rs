@@ -128,8 +128,17 @@ pub struct Core {
     last_asks: usize,
     pub path: PathState,
     pub autostart: Option<bool>,
-    /// Asks a notification was already shown for (no-icon mode).
-    notified: Vec<u64>,
+    /// Ask notifications: which asks were announced, and what is on screen.
+    notices: crate::notice::Tracker,
+    /// The OS notification service, made at the first ask.
+    notifier: Option<Box<dyn crate::notifier::Backend>>,
+    /// Where the notifier reports presses (the platform loop's channel).
+    events: Option<mpsc::Sender<crate::Ev>>,
+    /// Confirmations on screen, taken down a few seconds after they show.
+    confirmations: Vec<(String, Instant)>,
+    /// Under the tray icon, where a popover opened from a notification
+    /// goes (set by the platform backend once the icon is placed).
+    pub anchor: Option<(i32, i32)>,
     /// "Open the dashboard in my browser".
     pub browser: bool,
     /// The dashboard child serving a browser tab, and when it was started.
@@ -156,7 +165,11 @@ impl Core {
             last_asks: 0,
             path: crate::cmdline::state(),
             autostart: None,
-            notified: Vec::new(),
+            notices: Default::default(),
+            notifier: None,
+            events: None,
+            confirmations: Vec::new(),
+            anchor: None,
             browser: common::browser_mode(),
             browser_dash: None,
             poll_now,
@@ -321,10 +334,8 @@ impl Core {
         let asks = snap.requests.as_ref().map(|r| r.asks.len()).unwrap_or(0);
         if asks > self.last_asks {
             self.knock_left = 8;
-            if self.no_tray {
-                self.notify_new_asks(&snap);
-            }
         }
+        self.notify_asks(&snap);
         self.last_asks = asks;
         self.snap = snap;
         let _ = common::write_json(
@@ -333,15 +344,112 @@ impl Core {
         );
     }
 
-    fn notify_new_asks(&mut self, snap: &Snapshot) {
-        let Some(r) = &snap.requests else { return };
-        for a in &r.asks {
-            if self.notified.contains(&a.id) {
-                continue;
-            }
-            self.notified.push(a.id);
-            crate::platform::notify("tunlion", &format!("{} asks for {}. Open tunlion to answer.", a.peer, a.capability));
+    /// The channel the notifier reports presses on.
+    pub fn set_events(&mut self, tx: mpsc::Sender<crate::Ev>) {
+        self.events = Some(tx);
+    }
+
+    /// Announce new asks and take down the ones answered elsewhere, with or
+    /// without a tray icon.
+    fn notify_asks(&mut self, snap: &Snapshot) {
+        let up = self.notices.observe(snap.requests.as_ref());
+        if up.show.is_none() && up.withdraw.is_empty() {
+            return;
         }
+        if self.notifier.is_none() && up.show.is_some() {
+            self.notifier = self.events.clone().and_then(crate::notifier::backend);
+        }
+        for k in &up.withdraw {
+            if let Some(n) = self.notifier.as_mut() {
+                n.withdraw(k);
+                log(&format!("notifications: withdrew {k} (answered elsewhere)"));
+            }
+        }
+        if let Some(n) = &up.show {
+            let buttons = match (&n.accept, n.decline) {
+                (Some(_), _) => "with buttons",
+                (None, true) => "Decline only",
+                (None, false) => "no buttons",
+            };
+            log(&format!("notifications: {} ({buttons})", n.key));
+            match self.notifier.as_mut() {
+                Some(b) => b.show(n),
+                // No notification service: say it the old way.
+                None => crate::platform::notify(&n.title, &n.body),
+            }
+        }
+    }
+
+    /// Show a short line in place of the notification `key`, then take it
+    /// down after a few seconds.
+    fn confirm(&mut self, n: &crate::notice::Notice) {
+        if let Some(b) = self.notifier.as_mut() {
+            b.show(n);
+            self.confirmations.retain(|(k, _)| *k != n.key);
+            self.confirmations.push((n.key.clone(), Instant::now()));
+        }
+    }
+
+    /// A notification was pressed. Accept and Decline read the asks again
+    /// and act only on the same ask, still pending, through the menu's own
+    /// command (`answer`).
+    fn on_notice(&mut self, key: &str, act: crate::notice::Act) {
+        use crate::notice::{Act, Resolution, resolve};
+        // A click on the body opens the asks and leaves the notification
+        // (and its buttons) where it is; anything else is done with it.
+        let shown = if act == Act::Open { None } else { self.notices.take(key) };
+        let first = self.notices.first_ask(key).or(shown.as_ref().and_then(|s| s.asks.first().map(|a| a.id)));
+        if matches!(act, Act::Accept | Act::Decline) {
+            // Reading the asks again and answering take seconds: a worker
+            // does both, and the result comes back as Cmd::NoticeDone. The
+            // tray's event loop (AppKit's main thread on macOS) never waits.
+            let (key, tx, poll_now) = (key.to_string(), self.events.clone(), self.poll_now.clone());
+            std::thread::spawn(move || {
+                let fresh = common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+                let r = resolve(&key, shown.as_ref(), act, fresh.as_ref());
+                let n = match r {
+                    Resolution::Answer(cmd, p) => {
+                        log(&format!("notifications: {key} {act:?}: answering"));
+                        let ok = answer_cli(&cmd);
+                        let _ = poll_now.send(());
+                        let clock = match &cmd {
+                            Cmd::Accept { window, .. } => {
+                                crate::notice::window_secs(window).and_then(|s| crate::notifier::clock(common::now_secs() + s))
+                            }
+                            _ => None,
+                        };
+                        crate::notice::answered(&key, &cmd, &p, ok, clock.as_deref())
+                    }
+                    Resolution::Refuse(n) => {
+                        log(&format!("notifications: {key} {act:?}: not acted on: the ask is gone, changed or unknown"));
+                        n
+                    }
+                    Resolution::Open | Resolution::Nothing => return,
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(crate::Ev::Cmd(Cmd::NoticeDone { key, notice: n }));
+                }
+            });
+            return;
+        }
+        let r = resolve(key, shown.as_ref(), act, None);
+        log(&format!("notifications: {key} {act:?}: {}", if r == Resolution::Open { "opening the asks" } else { "nothing to do" }));
+        if r == Resolution::Open {
+            // The popover, on that ask, under the icon: Decline, Accept and
+            // a length, without the whole dashboard.
+            match first {
+                Some(id) => self.open(&View::Ask { id, at: self.anchor }),
+                None => self.open(&View::Tray { at: self.anchor }),
+            }
+        }
+    }
+
+    /// Accept or Decline from the menu: the same command a notification's
+    /// buttons run (`answer_cli`).
+    fn answer(&mut self, cmd: &Cmd) -> bool {
+        let ok = answer_cli(cmd);
+        let _ = self.poll_now.send(());
+        ok
     }
 
     pub fn starting(&self) -> bool {
@@ -408,6 +516,16 @@ impl Core {
             return false;
         }
         self.maybe_check_update();
+        if !self.confirmations.is_empty() && self.frame % 4 == 0 {
+            let done: Vec<String> =
+                self.confirmations.iter().filter(|(_, t)| t.elapsed() > Duration::from_secs(8)).map(|(k, _)| k.clone()).collect();
+            self.confirmations.retain(|(_, t)| t.elapsed() <= Duration::from_secs(8));
+            for k in done {
+                if let Some(b) = self.notifier.as_mut() {
+                    b.withdraw(&k);
+                }
+            }
+        }
         true
     }
 
@@ -493,6 +611,10 @@ impl Core {
     }
 
     pub fn open(&mut self, v: &View) {
+        // The menu's "Choose how long…" names no place: under the icon.
+        if let View::Ask { id, at: None } = v {
+            return self.open_webview(&View::Ask { id: *id, at: self.anchor });
+        }
         if let (View::Window(route), true) = (v, self.browser) {
             let route = route.clone();
             return self.open_in_browser(&route);
@@ -521,11 +643,24 @@ impl Core {
                     args.push(route.clone());
                 }
             }
+            View::Ask { id, at } => {
+                args.extend(["--view".into(), "tray".into(), "--ask".into(), id.to_string()]);
+                if let Some((x, y)) = at {
+                    args.push("--at".into());
+                    args.push(format!("{x},{y}"));
+                }
+            }
             View::Send => args.extend(["--view".into(), "send".into()]),
             View::Code => args.extend(["--view".into(), "code".into()]),
         }
         let mut c = std::process::Command::new(common::ui_exe());
         common::no_window(&mut c);
+        // Under an AppImage, the bundled WebKit finds its helper processes
+        // relative to $APPDIR/usr, where the AppImage's runner works from.
+        // Set it here rather than trust the tray's own directory.
+        if let Some(d) = ui_dir(std::env::var_os("APPDIR")).filter(|d| d.is_dir()) {
+            c.current_dir(d);
+        }
         match c.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             Ok(child) => self.ui.push(child),
             Err(e) => log(&format!("could not open the window: {e}")),
@@ -557,6 +692,12 @@ impl Core {
     }
 
     pub fn quit(&mut self) {
+        // No notification outlives the app that would act on it.
+        if let Some(b) = self.notifier.as_mut() {
+            for k in self.notices.keys().into_iter().chain(self.confirmations.drain(..).map(|(k, _)| k)) {
+                b.withdraw(&k);
+            }
+        }
         self.close_ui();
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
@@ -570,18 +711,11 @@ impl Core {
         match cmd {
             Cmd::StartDaemon => self.start_daemon(),
             Cmd::Open(v) => self.open(&v),
-            Cmd::Accept { id, capability, window } => {
-                let id = id.to_string();
-                let r = common::run_cli(&["requests", "approve", &id, "--allow", &capability, "--for", &window], Duration::from_secs(20));
-                log(&format!("accept {id}: {:?}", r.map(|x| x.0)));
-                let _ = self.poll_now.send(());
+            Cmd::Accept { .. } | Cmd::Decline(_) => {
+                self.answer(&cmd);
             }
-            Cmd::Decline(id) => {
-                let id = id.to_string();
-                let r = common::run_cli(&["requests", "deny", &id], Duration::from_secs(20));
-                log(&format!("decline {id}: {:?}", r.map(|x| x.0)));
-                let _ = self.poll_now.send(());
-            }
+            Cmd::Notice { key, act } => self.on_notice(&key, act),
+            Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -636,6 +770,35 @@ fn terminate(pid: u32) {
     let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
+/// Accept or Decline an ask: the one command the menu and the
+/// notifications share. True when the CLI said it was done. Blocks for up
+/// to 20 s.
+pub fn answer_cli(cmd: &Cmd) -> bool {
+    let r = match cmd {
+        Cmd::Accept { id, capability, window } => {
+            let id = id.to_string();
+            let r = common::run_cli(&["requests", "approve", &id, "--allow", capability, "--for", window], Duration::from_secs(20));
+            log(&format!("accept {id}: {:?}", r.as_ref().map(|x| x.0)));
+            r
+        }
+        Cmd::Decline(id) => {
+            let id = id.to_string();
+            let r = common::run_cli(&["requests", "deny", &id], Duration::from_secs(20));
+            log(&format!("decline {id}: {:?}", r.as_ref().map(|x| x.0)));
+            r
+        }
+        _ => return false,
+    };
+    matches!(r, Some((0, _)))
+}
+
+/// The directory the window process runs in: `$APPDIR/usr` under an
+/// AppImage (Linux), else the tray's own. Pure.
+pub fn ui_dir(appdir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let a = appdir.filter(|a| !a.is_empty())?;
+    cfg!(target_os = "linux").then(|| PathBuf::from(a).join("usr"))
+}
+
 /// Is `p` this app's bundled tunlion (the same file, through any symlink)?
 pub fn is_ours(p: &Path) -> bool {
     let a = p.canonicalize().ok();
@@ -645,4 +808,21 @@ pub fn is_ours(p: &Path) -> bool {
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ui_dir;
+
+    #[test]
+    fn under_an_appimage_the_window_runs_in_appdir_usr() {
+        let d = ui_dir(Some("/tmp/.mount_tunXYZ".into()));
+        if cfg!(target_os = "linux") {
+            assert_eq!(d, Some(std::path::PathBuf::from("/tmp/.mount_tunXYZ/usr")));
+        } else {
+            assert_eq!(d, None);
+        }
+        assert_eq!(ui_dir(None), None);
+        assert_eq!(ui_dir(Some("".into())), None);
+    }
 }

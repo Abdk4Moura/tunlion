@@ -2730,6 +2730,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags 2.13.2",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]
@@ -4936,12 +4938,18 @@ name = "tunlion-tray"
 version = "0.1.0"
 dependencies = [
  "auto-launch",
+ "block2",
  "ksni",
+ "objc2",
+ "objc2-foundation",
+ "objc2-user-notifications",
  "serde",
  "serde_json",
  "tao 0.34.8",
  "tray-icon 0.21.3",
  "tunlion-desktop-common",
+ "windows 0.61.3",
+ "zbus 5.19.0",
 ]
 
 [[package]]

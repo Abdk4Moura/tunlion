@@ -148,6 +148,47 @@ The tray icon has three states:
 Neither animation runs under reduced motion (GNOME `enable-animations`, macOS
 Reduce Motion, Windows animations off).
 
+### Ask notifications
+
+Every new ask gets a notification, with or without a tray icon, once per ask.
+Several at once give one: "3 devices ask for access". One ask says who, what
+and how long ("pop-os asks for shell", "For 1 hour on this Mac"), and has two
+buttons, Decline first and Accept second, so the first button grants nothing.
+Clicking the body opens the tray popover under the icon, on that ask: Decline,
+Accept and a length (1 hour, today, 7 days, 30 days; it starts at what was
+asked, else 1 hour). "No end" is only ever confirmed in the dashboard.
+Notifications are banners by default. To keep the buttons on screen until
+answered, pick Alerts in System Settings > Notifications > tunlion.
+
+- **What Accept grants:** exactly what the menu's Accept grants (the
+  `requests approve` it runs, with `accept_window`). An ask for no end, or one
+  that named no time, gets 1 hour, and the button says "Accept for 1 hour".
+- **Only a pending ask:** the asks are read again at the press. If that ask
+  is gone or changed, nothing happens, and the notification says so.
+- **Afterwards:** a short line replaces it ("pop-os has shell until 15:30")
+  and goes away by itself.
+- **Answered elsewhere:** an ask answered from the menu, the dashboard or
+  the CLI takes its notification down.
+- **No secrets:** no notification holds the dashboard link or its key. The
+  body passes only the ask's id to the popover.
+
+Per platform (`tray/src/notifier/`):
+- **macOS:** UNUserNotificationCenter, from the tray helper app. Permission
+  is asked at the first ask, not at launch; if it is refused, the menu-bar
+  icon's knock remains. Accept requires authentication, so it cannot be
+  pressed on a locked Mac. Decline needs no unlock.
+- **Linux:** org.freedesktop.Notifications over D-Bus (zbus, already linked
+  through ksni). Accept and Decline are notification actions when the server
+  lists the "actions" capability; otherwise the notification is plain. Only
+  signals from the notification server itself are acted on.
+- **Windows:** a toast under the installer's AppUserModelID. Clicking it
+  opens Asks. It has no buttons yet: a button that works from the Action
+  Center needs a COM activator registered by the installer, and keeping a
+  toast's buttons off the lock screen is not verified yet.
+
+The notifier is made at the first ask, so an idle tray with no asks loads
+none of it.
+
 The first time the dashboard window closes while tunlion keeps running, a
 desktop notification (not a dialog) says: "tunlion is still running. Find it
 in the menu bar / notification area / top bar. Quit from there." Only where

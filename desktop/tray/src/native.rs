@@ -188,10 +188,17 @@ fn run_loop(event_loop: tao::event_loop::EventLoop<User>, mut core: Core, rx: Re
             if !placed_logged && started.elapsed() > Duration::from_secs(3) {
                 placed_logged = true;
                 match t.rect() {
-                    Some(r) => crate::app::log(&format!(
-                        "tray icon: status item at {:.0},{:.0} size {}x{}",
-                        r.position.x, r.position.y, r.size.width, r.size.height
-                    )),
+                    Some(r) => {
+                        crate::app::log(&format!(
+                            "tray icon: status item at {:.0},{:.0} size {}x{}",
+                            r.position.x, r.position.y, r.size.width, r.size.height
+                        ));
+                        // Where a popover opened from a notification goes:
+                        // the same point a click on the icon would give.
+                        let x = r.position.x as i32 + r.size.width as i32 / 2;
+                        let y = if cfg!(target_os = "macos") { r.position.y as i32 + r.size.height as i32 } else { r.position.y as i32 };
+                        core.anchor = Some((x, y));
+                    }
                     None => crate::app::log("tray icon: status item has no position (not placed)"),
                 }
             }

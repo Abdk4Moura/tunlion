@@ -17,13 +17,47 @@ const THEMES = {
   light: { mode: 'light', bg: '#f7f6f2', surf: '#ffffff', ink: '#1d1c1a', sub: '#5d5a53', rule: '#dedad0', soft: '#efede6', acc: '#d55c13', ok: '#137738', bad: '#af3b43', inv: '#ffffff' },
   dark: { mode: 'dark', bg: '#141412', surf: '#1d1c1a', ink: '#f2efe6', sub: '#a29e94', rule: '#33312d', soft: '#26251f', acc: '#e36927', ok: '#73c385', bad: '#f58a8b', inv: '#141412' },
 }
-// An ask accepted from the tray is allowed for one day. Details opens
-// the window, where the other lengths are.
-// The tray's one-click Accept grants what the device asked for, else 1 hour
-// (the CLI's bare `requests approve`). An ask for no end is never granted in
-// one click: the tray grants 1 hour, and the dashboard confirms "no end".
+// How long Accept grants. It starts at what the device asked for, else 1
+// hour (the CLI's bare `requests approve`), and the length select next to it
+// offers 1 hour, today, 7 days and 30 days. An ask for no end is never
+// granted here: "no end" is confirmed in the dashboard (Details).
 export function trayFor(a) {
   return a && a.wants && a.wants !== 'never' ? a.wants : '1h'
+}
+const DUR_RE = /^[1-9]\d{0,4}[mhdw]$/
+const UNIT = { m: 'minute', h: 'hour', d: 'day', w: 'week' }
+// `3d` -> `3 days`; anything else as given.
+export function durWords(d) {
+  const m = /^(\d+)([mhdw])$/.exec(d || '')
+  if (!m) return d
+  return `${m[1]} ${UNIT[m[2]]}${m[1] === '1' ? '' : 's'}`
+}
+// Minutes left until local midnight, as a `--for` value (at least 1m).
+export function untilMidnight(now = new Date()) {
+  const end = new Date(now); end.setHours(24, 0, 0, 0)
+  return `${Math.max(1, Math.ceil((end - now) / 60000))}m`
+}
+const SECS = { m: 60, h: 3600, d: 86400, w: 7 * 86400 }
+const MAX_SECS = 30 * 86400
+// The lengths Accept can grant for ask `a`: the asked window first when it
+// is a plain window of at most 30 days and not one of the usual four, then
+// 1 hour, today, 7 days, 30 days.
+export function lengths(a) {
+  const usual = [{ v: '1h', label: '1 hour' }, { v: 'today', label: 'Today' }, { v: '7d', label: '7 days' }, { v: '30d', label: '30 days' }]
+  const asked = trayFor(a)
+  const ok = DUR_RE.test(asked) && parseInt(asked, 10) * SECS[asked.slice(-1)] <= MAX_SECS
+  return usual.some((x) => x.v === asked) || !ok ? usual : [{ v: asked, label: durWords(asked) }, ...usual]
+}
+// Where the select starts: what was asked when it is offered, else 1 hour.
+// What the select shows is always what Accept sends.
+export function startLength(a) {
+  const asked = trayFor(a)
+  return lengths(a).some((o) => o.v === asked) ? asked : '1h'
+}
+// The ask a notification was clicked for (set by the desktop shell).
+const focusAsk = () => {
+  const v = typeof window !== 'undefined' ? window.__TUNLION_FOCUS_ASK__ : undefined
+  return Number.isInteger(v) ? v : null
 }
 const EXTEND_DAYS = 7
 const ENDED_TEXT = 'This invitation has ended; send a new code.'
@@ -160,6 +194,13 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   const soon = live.filter((r) => r.until && r.until - state.now < 7 * 86400)
   const asks = state.requests || []
   const [busy, setBusy] = React.useState(null)
+  // The length picked per ask id; unset means startLength(a).
+  const [len, setLen] = React.useState({})
+  const focus = React.useMemo(focusAsk, [])
+  const focusRef = React.useRef(null)
+  React.useEffect(() => {
+    if (focusRef.current) focusRef.current.scrollIntoView({ block: 'center' })
+  }, [asks.length])
   const [confirming, setConfirming] = React.useState(null)
   // Extend 7 days: 7 days past the current end, sent as minutes from now
   // through the dashboard's `extend` (`grant <device> <cap> --for`).
@@ -185,13 +226,16 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   }
   const answer = async (a, yes) => {
     setBusy(a.id)
+    const pick = len[a.id] || startLength(a)
+    const dur = pick === 'today' ? untilMidnight() : pick
+    const how = pick === 'today' ? 'until midnight' : `for ${durWords(pick)}`
     const r = yes
-      ? await act('approve', { id: a.id, cap: a.capability, for: trayFor(a) })
+      ? await act('approve', { id: a.id, cap: a.capability, for: dur })
       : await act('deny', { id: a.id })
     setBusy(null)
     await S.refresh()
     if (!r.ok) say({ bad: true, text: r.error || r.message || 'That did not work.' })
-    else say(yes ? { ok: true, text: `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} for ${trayFor(a)}.` } : { text: 'Declined. Nothing changed.' })
+    else say(yes ? { ok: true, text: `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} ${how}.` } : { text: 'Declined. Nothing changed.' })
   }
   return (
     <div data-testid="tray-main">
@@ -208,17 +252,26 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
       {asks.length > 0 && (
         <div data-testid="asks">
           <Head right={<Mark size={13} anim="knock" />}>Waiting on you · {asks.length}</Head>
-          {asks.map((a) => (
-            <div key={a.id} data-testid="tray-ask" style={{ display: 'grid', gap: 7, padding: '7px 0 9px', borderBottom: '1px solid ' + T.rule }}>
-              <span style={{ fontSize: 13.5, lineHeight: 1.4 }}><b>{a.peer}</b> asks for {capWord(a.capability)} on {me}</span>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <Btn pri testid="tray-accept" disabled={busy === a.id} onClick={() => answer(a, true)}>Accept</Btn>
-                <Btn testid="tray-decline" disabled={busy === a.id} onClick={() => answer(a, false)}>Decline</Btn>
-                <Link testid="tray-details" onClick={() => openWindow('asks')} style={{ marginLeft: 'auto', fontSize: 12.5 }}>Details</Link>
+          {asks.map((a) => {
+            const here = a.id === focus
+            return (
+              <div key={a.id} ref={here ? focusRef : undefined} data-testid="tray-ask" data-focused={here ? 'true' : undefined}
+                style={{ display: 'grid', gap: 7, padding: here ? '7px 8px 9px' : '7px 0 9px', margin: here ? '4px -8px' : 0, borderBottom: '1px solid ' + T.rule, ...(here ? { border: '1px solid ' + T.acc, borderRadius: 6 } : {}) }}>
+                <span style={{ fontSize: 13.5, lineHeight: 1.4 }}><b>{a.peer}</b> asks for {capWord(a.capability)} on {me}</span>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select className="tl-focus" data-testid="tray-length" aria-label={`How long ${a.peer} gets ${capWord(a.capability)}`} disabled={busy === a.id}
+                    value={len[a.id] || startLength(a)} onChange={(e) => setLen({ ...len, [a.id]: e.target.value })}
+                    style={{ font: `500 13px ${SANS}`, minHeight: 32, padding: '0 6px', borderRadius: 6, border: '1px solid ' + T.rule, background: T.surf, color: T.ink }}>
+                    {lengths(a).map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}
+                  </select>
+                  <Btn testid="tray-decline" disabled={busy === a.id} onClick={() => answer(a, false)}>Decline</Btn>
+                  <Btn pri testid="tray-accept" disabled={busy === a.id} onClick={() => answer(a, true)}>Accept</Btn>
+                  <Link testid="tray-details" onClick={() => openWindow('asks')} style={{ marginLeft: 'auto', fontSize: 12.5 }}>Details</Link>
+                </div>
               </div>
-            </div>
-          ))}
-          <div style={{ fontSize: 12, color: T.sub, paddingTop: 6 }}>Accept allows it for 1 day. Details has other lengths.</div>
+            )
+          })}
+          <div style={{ fontSize: 12, color: T.sub, paddingTop: 6 }}>Accept allows the length picked. No end is set in Details.</div>
         </div>
       )}
       <Status msg={msg} />

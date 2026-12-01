@@ -28,7 +28,8 @@ use tunlion_desktop_common as common;
 
 #[derive(Debug, Clone, PartialEq)]
 enum View {
-    Tray { at: Option<(i32, i32)> },
+    /// `ask`: the ask a notification was clicked for, focused in the popover.
+    Tray { at: Option<(i32, i32)>, ask: Option<u64> },
     Window(String),
     Send(Option<String>),
     Code,
@@ -44,7 +45,7 @@ fn parse_view(args: &[String]) -> Option<View> {
         Some((x.parse().ok()?, y.parse().ok()?))
     });
     match get("--view").as_deref() {
-        Some("tray") => Some(View::Tray { at }),
+        Some("tray") => Some(View::Tray { at, ask: get("--ask").and_then(|s| s.parse().ok()) }),
         Some("window") => Some(View::Window(get("--route").unwrap_or_default())),
         Some("send") => Some(View::Send(None)),
         Some("code") => Some(View::Code),
@@ -268,12 +269,16 @@ fn local<'a>(app: &'a AppHandle, label: &str, page: &str, title: &str, w: f64, h
 
 fn build(app: &AppHandle, v: &View) -> Result<(), String> {
     match v {
-        View::Tray { at } => {
+        View::Tray { at, ask } => {
             *app.state::<St>().dash.lock().unwrap() = Some(Arc::new(dash::start()?));
             let popover = !cfg!(target_os = "linux");
             let mut b = local(app, "tray", "tray.html", "tunlion", 340.0, 640.0).resizable(false).focused(true);
             if no_tray_now() {
                 b = b.initialization_script(HINT);
+            }
+            if let Some(id) = ask {
+                // A number only, so nothing but an id reaches the page.
+                b = b.initialization_script(format!("window.__TUNLION_FOCUS_ASK__ = {id};"));
             }
             if popover {
                 b = b.decorations(false).always_on_top(true).skip_taskbar(true).visible(false);
@@ -675,7 +680,7 @@ fn main() {
             if !common::tray_running() {
                 become_tray(Some(want));
             }
-            if shared.no_tray { View::Tray { at: None } } else { View::Window(String::new()) }
+            if shared.no_tray { View::Tray { at: None, ask: None } } else { View::Window(String::new()) }
         }
     };
     if let View::Window(route) = &view {
@@ -773,7 +778,9 @@ mod tests {
 
     #[test]
     fn views_parse() {
-        assert_eq!(v(&["--view", "tray", "--at", "10,20"]), Some(View::Tray { at: Some((10, 20)) }));
+        assert_eq!(v(&["--view", "tray", "--at", "10,20"]), Some(View::Tray { at: Some((10, 20)), ask: None }));
+        assert_eq!(v(&["--view", "tray", "--ask", "7"]), Some(View::Tray { at: None, ask: Some(7) }));
+        assert_eq!(v(&["--view", "tray", "--ask", "7;alert(1)"]), Some(View::Tray { at: None, ask: None }));
         assert_eq!(v(&["--view", "window", "--route", "asks"]), Some(View::Window("asks".into())));
         assert_eq!(v(&["--send", "/tmp/a b"]), Some(View::Send(Some("/tmp/a b".into()))));
         assert_eq!(v(&[]), None);
