@@ -191,10 +191,10 @@ jobs:
           set -euo pipefail
           ( cd cli && cargo build --bin tunlion --features test-hooks )
           cp target/debug/tunlion "$RUNNER_TEMP/tunlion-hooks-df"
-          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 400 bash cli/tests/direct-flap-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 600 bash cli/tests/direct-flap-gates.sh 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
-          [ "$got" -eq 5 ] || { echo "::error::direct-flap-gates passed $got of 5"; exit 1; }
+          [ "$got" -eq 7 ] || { echo "::error::direct-flap-gates passed $got of 7"; exit 1; }
 
       - name: Loop budget verdict
         if: ${{ !cancelled() }}

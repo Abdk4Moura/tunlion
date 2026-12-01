@@ -636,8 +636,22 @@ impl LinkPetname for Link {
 }
 
 /// How long a sid the retry ladder gave up on stays retired from the
-/// re-announce paths (`Conn::sid_retired`).
-pub const RETIRED_SID_TTL: Duration = Duration::from_secs(30 * 60);
+/// re-announce paths (`Conn::sid_retired`) the first time: 2 minutes,
+/// doubling each time the same sid is retired again, up to
+/// [`RETIRED_SID_TTL_CAP`]. Short at first on purpose (CONTRACT.md I-GAP): a
+/// UDP/TURN outage of a couple of minutes exhausts both ends' ladders and
+/// retires each end's sid on the other, and the re-adoption that follows the
+/// TTL is the recovery; a sid that never answers backs off to one ladder per
+/// half hour.
+pub const RETIRED_SID_TTL: Duration = Duration::from_secs(2 * 60);
+pub const RETIRED_SID_TTL_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// The retirement window for a sid retired `level` times before. Pure.
+pub fn retired_sid_ttl(level: u32) -> Duration {
+    RETIRED_SID_TTL
+        .saturating_mul(1u32 << level.min(16))
+        .min(RETIRED_SID_TTL_CAP)
+}
 
 /// How long a command waits on a known device with NO presence before saying
 /// it may simply be offline (it keeps waiting until its own timeout).
@@ -1209,6 +1223,8 @@ impl Conn {
                 in_flight_since: SimHashMap::default(),
                 direct_flap: SimHashMap::default(),
                 flap_params: stall::direct_flap_params(),
+                flap_committed: SimHashSet::default(),
+                departed: SimHashSet::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -1447,9 +1463,6 @@ impl Conn {
     }
 
     fn adoption_allowed(&mut self, peer_id: &str, source: AdoptSource) -> bool {
-        if source == AdoptSource::Contact {
-            self.digest.retired_at.remove(peer_id);
-        }
         match_adoption_source(&mut self.digest.suppressed_digest_adoptions, peer_id, source)
     }
 
@@ -1778,25 +1791,48 @@ impl Conn {
     /// comes back only when that sid itself signals us (`note_sid_contact`); a
     /// device that really returns does so on a NEW sid, which is not retired.
     ///
-    /// The re-announce paths honour the retirement for `RETIRED_SID_TTL`, not
-    /// forever: a sid that stays on signaling while its transport is broken
-    /// both ways (both ends exhausted, neither signals) would otherwise never
-    /// be dialled again until one end's signaling reconnects. One ladder per
-    /// TTL is the bound, against one per ~105 s before. Digest adoption keeps
-    /// its own, unbounded suppression (`match_adoption_source`).
+    /// The re-announce paths honour the retirement for `retired_sid_ttl`
+    /// (2 minutes, doubling per re-retirement of the same sid, capped at 30),
+    /// not forever: a sid that stays on signaling while its transport is
+    /// broken both ways (both ends exhausted, neither signals) would
+    /// otherwise never be dialled again until one end's signaling reconnects
+    /// (I-GAP). After the window the roster re-adoption runs as before and is
+    /// the recovery. Digest adoption keeps its own suppression
+    /// (`match_adoption_source`).
     pub fn sid_retired(&self, pid: &str) -> bool {
         self.digest.suppressed_digest_adoptions.contains(pid)
             && self
                 .digest
                 .retired_at
                 .get(pid)
-                .is_none_or(|at| at.elapsed() < RETIRED_SID_TTL)
+                .is_none_or(|(at, level)| at.elapsed() < retired_sid_ttl(*level))
     }
 
-    /// The retry ladder (or the link cap) gave up on `pid`: retire it.
+    /// The retry ladder (or the link cap) gave up on `pid`: retire it, for
+    /// longer each time the same sid is given up on again. The level survives
+    /// the re-adoption a lapsed window allows (that is a re-announce, not the
+    /// sid answering); only `note_sid_contact` or the sid leaving resets it.
     pub(super) fn retire_sid(&mut self, pid: &str) {
         self.digest.suppressed_digest_adoptions.insert(pid.to_string());
-        self.digest.retired_at.insert(pid.to_string(), Instant::now());
+        let level = self
+            .digest
+            .retired_at
+            .get(pid)
+            .map_or(0, |(_, level)| level.saturating_add(1));
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
+    /// File a presence entry (`{id, name, uid, channel}`) in the roster
+    /// before dialling it, as the adoption that follows would. A dial that
+    /// builds its WebRTC link at once (a #892 cooldown's relay-committed
+    /// branch) builds it from this entry, and the pair-proof MAC is keyed on
+    /// the peer's uid in it: from a bare `{id, name}` the proof fails on both
+    /// ends. Not for our own id or an empty one.
+    pub fn file_roster_entry(&mut self, v: &Value) {
+        let Some(pid) = v["id"].as_str().filter(|p| !p.is_empty() && *p != self.my_id) else {
+            return;
+        };
+        self.roster.insert(pid.to_string(), v.clone());
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
@@ -2351,6 +2387,12 @@ impl Conn {
             return false;
         };
         self.digest.roster_absent.remove(pid);
+        // The sid is gone from signaling for good: its retirement level is
+        // moot, and a direct link to it ends by its departure, not its path.
+        self.digest.retired_at.remove(pid);
+        let pid_owned = pid.to_string();
+        self.note_sid_departed(&pid_owned);
+        let pid = pid_owned.as_str();
         // Only a link that carries traffic keeps the entry. An attempt still
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
@@ -2473,6 +2515,9 @@ impl Conn {
         let Some(pid_val) = v["id"].as_str() else {
             return false;
         };
+        // #892: a direct link to a sid that left ends by the departure, not
+        // by its path (a restarted daemon sends no QUIC close).
+        self.note_sid_departed(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
         // be swallowed by a hand-over already in flight: clear BOTH once-only
         // markers first, so the queued barrier and the controls it carried can

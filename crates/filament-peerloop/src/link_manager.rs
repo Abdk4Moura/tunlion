@@ -564,16 +564,22 @@ pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
     state.cooled_until_ms.is_some_and(|until| now_ms < until)
 }
 
-/// The key a device's flap record lives under: its petname when known (the
-/// one name every path to a paired device carries: the dial in
-/// `start_direct_inner`, a proven link, a reconnect on a new sid), else the
-/// peer's install uid (a fleet sibling before its petname is proven). `None`
-/// when neither is known.
-pub fn flap_key(uid: Option<&str>, petname: Option<&str>) -> Option<String> {
+/// Every key a device's flap record is kept under: its petname when known
+/// (what a paired dial in `start_direct_inner` carries) and the peer's
+/// install uid when known (what a fleet sibling's dial carries before its
+/// petname is proven, and what its daemon and commands share across sids).
+/// An end is folded into the record under EACH key and a dial is cooled if
+/// ANY key is, so a death seen under one identity still counts when the
+/// device is next dialled under the other. Empty when neither is known.
+pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
     if let Some(n) = petname.filter(|n| !n.is_empty()) {
-        return Some(format!("name:{}", n.to_ascii_lowercase()));
+        keys.push(format!("name:{}", n.to_ascii_lowercase()));
     }
-    uid.filter(|u| !u.is_empty()).map(|u| format!("uid:{u}"))
+    if let Some(u) = uid.filter(|u| !u.is_empty()) {
+        keys.push(format!("uid:{u}"));
+    }
+    keys
 }
 
 // ============================================================================
@@ -959,12 +965,92 @@ mod tests {
     }
 
     #[test]
-    fn flap_key_prefers_the_petname() {
-        assert_eq!(flap_key(Some("u1"), Some("Mac")), Some("name:mac".into()));
-        assert_eq!(flap_key(Some("u1"), None), Some("uid:u1".into()));
-        assert_eq!(flap_key(None, Some("Mac")), Some("name:mac".into()));
-        assert_eq!(flap_key(Some(""), Some("")), None);
-        assert_eq!(flap_key(None, None), None);
+    fn flap_keys_cover_both_identities() {
+        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string(), "uid:u1".to_string()]);
+        assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
+        assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
+        assert!(flap_keys(Some(""), Some("")).is_empty());
+        assert!(flap_keys(None, None).is_empty());
+    }
+
+    /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
+    /// against these functions, so the properties the model proves are
+    /// properties of the code that runs. Read at run time from the repo (a
+    /// packaged crate has no `proofs/`, and then the test says so and stops).
+    #[test]
+    fn model_vectors() {
+        use serde_json::Value;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join("proofs/link_manager_vectors.json");
+        if !root.join("proofs").is_dir() {
+            eprintln!("no proofs/ beside this crate (a packaged build): vectors not checked");
+            return;
+        }
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("vectors file"))
+            .expect("vectors json");
+        let opt = |v: &Value| v.as_u64();
+        let mut steps = 0usize;
+        for seq in doc["flap"].as_array().unwrap() {
+            let mut st = DirectFlap::default();
+            let mut now = doc["start_ms"].as_u64().unwrap();
+            for step in seq.as_array().unwrap() {
+                let s = step.as_array().unwrap();
+                now += s[0].as_u64().unwrap();
+                let end = classify_direct_end(s[1].as_u64().unwrap(), s[2] == 1, s[3] == 1, &P);
+                let want_end = match s[4].as_str().unwrap() {
+                    "early" => DirectEnd::EarlyLoss,
+                    "proven" => DirectEnd::Proven,
+                    _ => DirectEnd::Neutral,
+                };
+                assert_eq!(end, want_end, "classify differs from the model at {step}");
+                let (next, entered) = note_direct_end(st, end, now, &P);
+                st = next;
+                assert_eq!(entered, opt(&s[5]), "cooldown entered differs at {step}");
+                assert_eq!(
+                    (st.strikes as u64, st.last_strike_ms, st.level as u64, st.cooled_until_ms),
+                    (s[6].as_u64().unwrap(), opt(&s[7]), s[8].as_u64().unwrap(), opt(&s[9])),
+                    "state differs from the model at {step}"
+                );
+                assert_eq!(prefers_webrtc(&st, now), s[10] == 1, "prefers_webrtc differs at {step}");
+                steps += 1;
+            }
+        }
+        let mut cases = 0usize;
+        for case in doc["warm"].as_array().unwrap() {
+            let c = case.as_array().unwrap();
+            let specs: Vec<Vec<String>> = c[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l.as_str().unwrap().split('/').map(String::from).collect())
+                .collect();
+            let links: Vec<WarmLinkView<'_>> = specs
+                .iter()
+                .map(|f| WarmLinkView {
+                    pid: &f[0],
+                    petname: Some(&f[1]),
+                    name: &f[1],
+                    live: f[2] == "1",
+                    held: f[3] == "1",
+                })
+                .collect();
+            let roster_ids: Vec<&str> = c[1].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let roster: Vec<WarmRosterView<'_>> = roster_ids
+                .iter()
+                .map(|pid| WarmRosterView { pid, name: Some("user@mac"), channel: Some("ch") })
+                .collect();
+            let got = warm_decide("mac", Some("ch"), &links, &roster, c[2].as_u64().unwrap() as usize);
+            let want = match (c[3].as_str().unwrap(), c[4].as_str()) {
+                ("skip", Some(p)) => WarmDecision::Skip { pid: p.into() },
+                ("wait", Some(p)) => WarmDecision::Wait { pid: p.into() },
+                ("establish", Some(p)) => WarmDecision::Establish { pid: p.into() },
+                ("absent", None) => WarmDecision::Absent,
+                other => panic!("bad vector {other:?}"),
+            };
+            assert_eq!(got, want, "warm_decide differs from the model for {case}");
+            cases += 1;
+        }
+        assert!(steps > 1000 && cases > 1000, "vectors too few to mean anything: {steps} steps, {cases} cases");
     }
 
     fn wl<'a>(pid: &'a str, live: bool, held: bool) -> WarmLinkView<'a> {

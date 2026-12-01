@@ -140,8 +140,9 @@ pub struct DigestTracker {
     /// clears these; digest reconciliation skips them.
     pub(super) suppressed_digest_adoptions: SimHashSet<String>,
     /// When each sid in `suppressed_digest_adoptions` was retired by the
-    /// ladder or the link cap (`Conn::retire_sid`), for `RETIRED_SID_TTL`.
-    pub(super) retired_at: SimHashMap<String, Instant>,
+    /// ladder or the link cap (`Conn::retire_sid`), and how many times it was
+    /// retired before (the window doubles, `conn::retired_sid_ttl`).
+    pub(super) retired_at: SimHashMap<String, (Instant, u32)>,
     /// Owner-only roster push bookkeeping: the (epoch, valid_until) last pushed
     /// and the live links it reached, so a re-push fires only on a membership
     /// change (new epoch), a validity refresh (new valid_until), or a new link.

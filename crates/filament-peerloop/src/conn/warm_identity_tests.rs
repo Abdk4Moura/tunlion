@@ -8111,8 +8111,9 @@ async fn after_the_cooldown_direct_returns_only_through_the_verify_window() {
     );
 
     // The cooldown ends: the prober fires a probe beside the WebRTC link.
-    conn.resil.direct_flap.get_mut(MAC_KEY).unwrap().cooled_until_ms =
-        Some(filament_transport::clock::now_ms());
+    for st in conn.resil.direct_flap.values_mut() {
+        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
+    }
     conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
     conn.tick_upgrade_prober().await;
     let attempt = match conn.direct_pending.get(pid) {
@@ -8196,11 +8197,23 @@ async fn an_exhausted_sid_stays_retired_until_it_signals() {
     assert!(!conn.sid_retired("sid-g"), "a signal from the sid did not lift its retirement");
     assert!(conn.warm_dialable("sid-g"));
 
+    // The window starts at 2 minutes and doubles per re-retirement of the
+    // same sid, to a 30-minute cap; a lapsed window's re-adoption does not
+    // reset it, a signal from the sid does.
+    assert_eq!(retired_sid_ttl(0), Duration::from_secs(120));
+    assert_eq!(retired_sid_ttl(1), Duration::from_secs(240));
+    assert_eq!(retired_sid_ttl(3), Duration::from_secs(960));
+    assert_eq!(retired_sid_ttl(4), RETIRED_SID_TTL_CAP);
+    assert_eq!(retired_sid_ttl(u32::MAX), RETIRED_SID_TTL_CAP);
     conn.retire_sid("sid-g");
-    match Instant::now().checked_sub(RETIRED_SID_TTL + Duration::from_secs(1)) {
+    assert_eq!(conn.digest.retired_at["sid-g"].1, 0);
+    assert!(conn.maybe_adopt(&json!({ "id": "sid-g", "name": "g" }), false).await.is_ok());
+    conn.retire_sid("sid-g");
+    assert_eq!(conn.digest.retired_at["sid-g"].1, 1, "re-retirement did not back off");
+    match Instant::now().checked_sub(retired_sid_ttl(1) + Duration::from_secs(1)) {
         Some(long_ago) => {
-            conn.digest.retired_at.insert("sid-g".into(), long_ago);
-            assert!(!conn.sid_retired("sid-g"), "the retirement outlived its TTL");
+            conn.digest.retired_at.insert("sid-g".into(), (long_ago, 1));
+            assert!(!conn.sid_retired("sid-g"), "the retirement outlived its window");
             assert!(
                 !crate::match_adoption_source(
                     &mut conn.digest.suppressed_digest_adoptions,
@@ -8287,4 +8300,149 @@ async fn the_follower_end_defers_its_upgrade_probe_once() {
             assert!(conn.direct_pending.contains_key(pid), "the follower never probed");
         }
     }
+}
+
+// --- #892 review: liveness of the cooldown ---------------------------------
+
+/// Review 1: a session that cannot run the upgrade prober (here: not a
+/// warm-standby session) never commits a cooling device to WebRTC, since
+/// nothing could bring it back: the dial stays direct-first.
+#[tokio::test]
+async fn no_prober_no_cooldown_commitment() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    conn.resil.warm_standby = false;
+    two_early_deaths(&mut conn);
+    assert!(conn.direct_cooldown_for("sid-x", Some("mac")).is_some(), "the device should be cooling");
+    conn.roster.insert("sid-x".into(), mac_entry("sid-x"));
+    conn.start_direct("sid-x", "mac", "s-mac").await;
+    assert!(conn.direct_pending.contains_key("sid-x"), "direct was withheld with no way back");
+    assert!(!conn.resil.relay_committed.contains("sid-x"));
+    assert!(!conn.resil.flap_committed.contains("sid-x"));
+}
+
+/// Review 1: a cooldown commitment with no prober left is lifted once the
+/// cooldown has passed; an escalation commitment is never lifted by it.
+#[tokio::test]
+async fn an_expired_cooldown_commitment_without_a_prober_is_lifted() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    conn.roster.insert("sid-c".into(), mac_entry("sid-c"));
+    conn.start_direct("sid-c", "mac", "s-mac").await;
+    assert!(conn.resil.flap_committed.contains("sid-c"));
+    conn.resil.relay_committed.insert("sid-esc".into());
+    // Inside the cooldown nothing is lifted, prober or not.
+    conn.resil.upgrade_probe.remove("sid-c");
+    conn.tick_upgrade_prober().await;
+    assert!(conn.resil.relay_committed.contains("sid-c"), "lifted inside the cooldown");
+    // The cooldown passes with no prober: lifted, and the next dial is direct.
+    for st in conn.resil.direct_flap.values_mut() {
+        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
+    }
+    conn.resil.upgrade_probe.remove("sid-c");
+    conn.tick_upgrade_prober().await;
+    assert!(!conn.resil.relay_committed.contains("sid-c"), "a cooldown commitment outlived its cooldown");
+    assert!(!conn.resil.flap_committed.contains("sid-c"));
+    assert!(conn.resil.relay_committed.contains("sid-esc"), "an escalation was lifted");
+    conn.links.remove("sid-c");
+    conn.start_direct("sid-c", "mac", "s-mac").await;
+    assert!(conn.direct_pending.contains_key("sid-c"), "the device did not go back to direct-first");
+}
+
+/// Review 2: a WebRTC link dropped and re-dialled during the cooldown gets
+/// its prober back (the tick dropped it with the old link), held to the
+/// cooldown's end; after the cooldown the prober fires.
+#[tokio::test]
+async fn a_link_rebuilt_during_the_cooldown_gets_its_prober_back() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn);
+    let pid = "sid-r";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    conn.start_direct(pid, "mac", "s-mac").await;
+    assert!(conn.resil.upgrade_probe.contains_key(pid));
+    // The WebRTC link dies; the tick finds no link and no build and drops
+    // the prober.
+    conn.drop_link(pid);
+    conn.builds.builds.remove(pid);
+    conn.tick_upgrade_prober().await;
+    assert!(!conn.resil.upgrade_probe.contains_key(pid), "precondition: the tick dropped the prober");
+    // Re-dialled during the cooldown.
+    conn.start_direct(pid, "mac", "s-mac").await;
+    let until = conn.direct_cooldown_for(pid, Some("mac")).expect("still cooling");
+    let next_at = conn.resil.upgrade_probe.get(pid).and_then(|u| u.next_at);
+    assert!(
+        next_at.is_some_and(|at| at + Duration::from_secs(1) >= until),
+        "the rebuilt link has no prober held to the cooldown's end"
+    );
+    // The rebuilt link serves; the cooldown ends; the prober fires.
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.uid = Some("uid-mac".into());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.links.insert(pid.into(), l);
+    for st in conn.resil.direct_flap.values_mut() {
+        st.cooled_until_ms = Some(filament_transport::clock::now_ms());
+    }
+    conn.resil.upgrade_probe.get_mut(pid).unwrap().next_at = Some(Instant::now());
+    conn.tick_upgrade_prober().await;
+    assert!(
+        conn.direct_pending.get(pid).is_some_and(|p| p.probe),
+        "no probe after the cooldown on the rebuilt link"
+    );
+}
+
+/// Review 3: a fleet dial honours the cooldown, and a fleet link that dies
+/// before fleet-hello (uid known, no petname yet) still counts for the
+/// device when it is next dialled by name.
+#[tokio::test]
+async fn fleet_dials_and_pre_hello_deaths_share_the_device_record() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    for (pid, lived) in [("sid-f1", 23_000), ("sid-f2", 26_000)] {
+        let mut l = mac_direct(pid, FlapQuic::lost_after(lived));
+        l.verified_name = None;
+        l.expected_secret = None;
+        conn.links.insert(pid.into(), l);
+        conn.drop_link(pid);
+    }
+    assert!(conn.resil.direct_flap.contains_key("uid:uid-mac"));
+    // Dialled by name next (a paired dial): cooled through the uid key.
+    conn.roster.insert("sid-p".into(), mac_entry("sid-p"));
+    conn.start_direct("sid-p", "mac", "s-mac").await;
+    assert!(!conn.direct_pending.contains_key("sid-p"), "a pre-hello death was lost to the name key");
+    assert!(conn.resil.relay_committed.contains("sid-p"));
+    // A fleet dial of the same device: cooled too.
+    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
+    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
+    assert!(!conn.direct_pending.contains_key("sid-fl"), "a fleet dial bypassed the cooldown");
+    assert!(conn.resil.relay_committed.contains("sid-fl"));
+}
+
+/// Review 5: a direct link whose sid left signaling first (a restart, a
+/// crash the server saw) ends by the departure, not by its path.
+#[tokio::test]
+async fn a_departed_peer_is_not_a_strike() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    for pid in ["sid-a1", "sid-a2", "sid-a3"] {
+        conn.links.insert(pid.into(), mac_direct(pid, FlapQuic::lost_after(20_000)));
+        conn.on_known_peer_left(&json!({ "id": pid, "channel": "channel-of-s-mac" }));
+        conn.drop_link(pid);
+    }
+    assert!(conn.resil.direct_flap.is_empty(), "a departure counted as a strike");
+    assert!(conn.resil.departed.is_empty(), "departure marks leaked");
+}
+
+/// Review 8: an end that committed only to answer the peer's probe
+/// (UPGRADE-JOIN) un-commits when that upgrade fails.
+#[tokio::test]
+async fn a_failed_joined_upgrade_uncommits() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    let pid = "sid-j";
+    conn.roster.insert(pid.into(), mac_entry(pid));
+    let mut l = relay_link(pid, "mac", "user@mac", FlapQuic::healthy());
+    l.expected_secret = Some(("mac".into(), "s-mac".into()));
+    conn.links.insert(pid.into(), l);
+    conn.answer_upgrade_probe(pid).await;
+    assert!(conn.resil.relay_committed.contains(pid), "the probe was not joined");
+    assert!(conn.resil.upgrade_probe.get(pid).is_some_and(|u| u.joined));
+    conn.mark_probe_failed(pid);
+    assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
+    assert!(!conn.resil.upgrade_probe.contains_key(pid));
 }

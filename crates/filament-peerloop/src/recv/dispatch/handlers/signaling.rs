@@ -78,7 +78,11 @@ impl RecvLoop<'_> {
                 continue;
             }
             // #892: a sid the retry ladder gave up on is not re-adopted
-            // because the server's digest still lists it.
+            // because the server's digest still lists it, for its retirement
+            // window only (`Conn::sid_retired`: 2 minutes, doubling per
+            // re-retirement to 30). After it, this channel-digest recovery runs
+            // as before and is what re-links a device whose transport broke
+            // both ways while its signaling session held (CONTRACT.md I-GAP).
             if conn.sid_retired(p["id"].as_str().unwrap_or_default()) {
                 continue;
             }
@@ -87,9 +91,11 @@ impl RecvLoop<'_> {
             }) {
                 let pid = p["id"].as_str().unwrap_or_default().to_string();
                 let (name, secret) = (name.clone(), secret.clone());
+                conn.file_roster_entry(p);
                 conn.start_direct(&pid, &name, &secret).await;
-                // Channel-digest recovery remains intentionally outside
-                // the room give-up suppression scope.
+                // Channel-digest recovery stays outside the room give-up
+                // suppression (`match_adoption_source`); only the bounded
+                // retirement window above holds it back.
                 let r = conn.maybe_adopt(p, true).await;
                 peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
                 if let Some(l) = conn.link_mut(&pid) {
@@ -622,6 +628,7 @@ impl RecvLoop<'_> {
             }
             // rung-1: known device = both CLIs; try direct QUIC first.
             let (n, sec) = (n.clone(), sec.clone());
+            conn.file_roster_entry(&v);
             conn.start_direct(&pid, &n, &sec).await;
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
@@ -728,6 +735,7 @@ impl RecvLoop<'_> {
                         FLEET_ARM_COOLDOWN,
                     ) {
                         fleet_arm_at.insert(pid.clone(), now);
+                        conn.file_roster_entry(&v);
                         conn.start_direct_fleet(&pid, &rv).await;
                     } else {
                         log.debug(&format!(

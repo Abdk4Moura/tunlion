@@ -59,7 +59,8 @@ Structure guards (the model must describe the code that runs)
       link end, `start_direct_inner` consults the cooldown for a Normal dial
       before the relay commitment, the prober will not fire inside a
       cooldown, warm-hold fills `held` from verified + daemon + carries, and
-      the known-peer arrival honours a retired sid before adopting.
+      the known-peer arrival honours a retired sid before adopting; a Normal
+      and a Fleet dial both consult the cooldown.
 
 Each new rule is also run against a mutant of itself that must go red, so a
 green run cannot be a model that checks nothing.
@@ -450,7 +451,7 @@ def check_structure():
     body = inner.group(0)
     cool = body.find("self.direct_cooldown_for(pid, Some(name))")
     commit = body.find("if !probe && self.resil.relay_committed.contains(pid)")
-    if cool < 0 or commit < 0 or cool > commit or "intent == DirectIntent::Normal" not in body[:cool + 200]:
+    if cool < 0 or commit < 0 or cool > commit or "DirectIntent::Normal | DirectIntent::Fleet" not in body[:cool + 200]:
         raise SystemExit("S5: a Normal dial no longer consults the flap cooldown before the relay commitment")
     stall_src = open(os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn", "stall.rs"), encoding="utf-8").read()
     prober = re.search(r"pub async fn tick_upgrade_prober\(.*?\n    }\n", stall_src, re.S)
@@ -465,7 +466,51 @@ def check_structure():
         raise SystemExit("S5: the known-peer arrival can re-adopt a retired sid")
 
 
+VECTORS = os.path.join(ROOT, "proofs", "link_manager_vectors.json")
+
+
+def vectors():
+    """Expected outputs of the model's flap and warm-hold rules, for the Rust
+    test `link_manager::tests::model_vectors` to replay against the real
+    functions: the model proves properties of THESE answers, and the vectors
+    prove the code gives the same ones."""
+    import json
+    steps = list(product(GAPS, END_SHAPES))
+    flap = []
+    seqs = [list(seq) for n in (1, 2) for seq in product(steps, repeat=n)]
+    # Plus every third length-3 sequence (deterministic), for probation paths.
+    seqs += [list(seq) for k, seq in enumerate(product(steps, repeat=3)) if k % 29 == 0]
+    for seq in seqs:
+        out = []
+        # One step: [gap, lived, lost, to_daemon, end, entered, strikes,
+        # last_strike, level, cooled_until, prefers_webrtc]; null = None.
+        for (gap, (lived, lost, daemon)), (now, _before, end, st, entered) in zip(seq, run_flap(seq)):
+            out.append([gap, lived, int(lost), int(daemon), end, entered,
+                        st[0], st[1], st[2], st[3], int(prefers_webrtc(st, now))])
+        flap.append(out)
+    warm = []
+    pids = ["a", "b", "c"]
+    shapes = [None, (True, False), (True, True), (False, False)]
+    for roster_mask in range(1 << len(pids)):
+        roster = [p for i, p in enumerate(pids) if roster_mask >> i & 1]
+        for link_shapes in product(shapes, repeat=len(pids)):
+            for petname in ("mac", "other"):
+                links = [dict(pid=p, petname=petname, live=sh[0], held=sh[1])
+                         for p, sh in zip(pids, link_shapes) if sh is not None]
+                for rotation in range(2):
+                    kind, pid = warm_decide("mac", links, roster, rotation)
+                    # One case: [links as "pid/petname/live/held", roster
+                    # sids, rotation, decision kind, decision pid].
+                    warm.append([[f"{l['pid']}/{l['petname']}/{int(l['live'])}/{int(l['held'])}" for l in links],
+                                 roster, rotation, kind, pid])
+    doc = {"start_ms": 10_000, "flap": flap, "warm": warm}
+    return json.dumps(doc, separators=(",", ":"), sort_keys=True) + "\n"
+
+
 def main():
+    if "--vectors" in sys.argv:
+        sys.stdout.write(vectors())
+        return 0
     check_structure()
     p = check_placement()
     v = check_verify()
@@ -481,6 +526,11 @@ def main():
     print(f"  direct flap memory: {f} end sequences, C1-C6 hold (4 mutants caught)")
     print(f"  warm-hold: {w} link/roster shapes, W1-W4 hold")
     print("  structure: S1-S5 hold")
+    # The vectors the Rust test replays must be the model's current answers.
+    if not os.path.exists(VECTORS) or open(VECTORS, encoding="utf-8").read() != vectors():
+        raise SystemExit("vectors: proofs/link_manager_vectors.json is stale; regenerate with "
+                         "python3 proofs/link_manager_model.py --vectors > proofs/link_manager_vectors.json")
+    print("  vectors: proofs/link_manager_vectors.json matches the model")
     return 0
 
 

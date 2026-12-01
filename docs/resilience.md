@@ -406,17 +406,40 @@ lost the path). Only a link to the device's daemon counts (a killed command
 leaves the same idle timeout), and only the path `start_direct_inner` chooses
 (not a LAN link). A loss within 60 s of setup is a strike; two within 10
 minutes start a cooldown of 30 minutes, doubling per cooldown up to 4 hours; a
-path that lives 10 minutes resets it all. While a device cools, a Normal dial
-takes the relay-committed branch (WebRTC with the normal ICE policy, never
-forced to TURN) and arms the upgrade prober for the cooldown's end; the prober
-will not fire inside it, and the way back is the existing verify window. A
-device on probation (after any cooldown) re-cools on one early death.
+path that lives 10 minutes resets it all. A record is kept under the device's
+petname and its install uid both, so a fleet sibling's death before
+fleet-hello (uid only) counts when it is next dialled by name. A link whose
+sid left signaling first (a restart, a crash the server saw) is not a strike.
+
+While a device cools, a Normal or Fleet dial takes the relay-committed branch
+(WebRTC with the normal ICE policy, never forced to TURN; fleet-hello verifies
+on WebRTC through the DTLS link binding) and arms the upgrade prober for the
+cooldown's end; the prober will not fire inside it, and the way back is the
+existing verify window. A device on probation (after any cooldown) re-cools on
+one early death. Liveness of the cooldown itself:
+
+- a session that cannot run the prober (`relay never`,
+  `TUNLION_UPGRADE_PROBE=0`, a one-shot command) does not apply the cooldown
+  at all, since nothing could bring the link back: it stays direct-first;
+- cooldown commitments are tracked apart from escalations
+  (`flap_committed`) and lifted once the cooldown is over with no prober
+  left; escalations are never lifted by it;
+- a WebRTC link rebuilt for a committed pid (a drop and re-dial during the
+  cooldown) gets its prober back, held to the cooldown's end;
+- an end that committed only to answer the peer's probe (UPGRADE-JOIN)
+  un-commits when that upgrade fails.
+
+`TUNLION_DIRECT_COOLDOWN_MS` and `TUNLION_DIRECT_EARLY_DEATH_MS` shorten the
+clock for the gate and exist only in a `--features test-hooks` build.
 
 Warm-hold now skips only a HELD link (proven, carrying, `peer_daemon`); a sid
 with any live link is never re-dialled (#246), and a live-but-not-held link
 does not stop dialling another present sid of the device. A sid whose ladder
 was exhausted is retired from the known-peer and channel-digest arrivals until
-it signals us, or for 30 minutes.
+it signals us, or for its window: 2 minutes, doubling each time the same sid is
+retired again, to 30. The window is short at first because the re-adoption
+that follows it is the recovery (CONTRACT.md I-GAP): a two-minute outage that
+exhausts both ends' ladders re-links within one window.
 
 Making the upgrade path hold between two daemons needed five fixes it never
 had: the relay-committed WebRTC link now carries its pair binding (it was born
@@ -424,13 +447,16 @@ untrusted); the prober is not disarmed while that link is still building; the
 end with the larger signaling id defers its probe so two probes do not race
 two QUIC connections; a probe is not re-armed while a standby is being
 verified; and the peer's verify heartbeats are not buffered on the unadopted
-standby (they filled its 64-event bound in half a second and closed it).
+standby (they filled its 64-event bound in half a second and closed it). A
+peer that probes while this end never committed is joined.
 
 *Files:* `crates/filament-peerloop/src/link_manager.rs`, `conn/stall.rs`,
 `conn/direct.rs`, `conn.rs`, `conn/source_routing.rs`,
 `recv/dispatch/handlers/signaling.rs`, `crates/filament-transport/src/direct.rs`.
 *Gates:* `cli/tests/direct-flap-gates.sh` (test-hooks path drop),
-`proofs/link_manager_model.py` (C1-C6, W1-W4, S4-S5).
+`proofs/link_manager_model.py` (C1-C6, W1-W4, S4-S5), whose answers are
+replayed against the Rust rules from `proofs/link_manager_vectors.json`
+(`link_manager::tests::model_vectors`).
 
 ## Testing
 

@@ -36,6 +36,15 @@
 #                 held the verify window (UPGRADE-VERIFY .. upgraded back)
 #   F5  holds     the upgraded direct link to boxb is still the link 20 s later,
 #                 and no second cooldown started
+#   F6  re-dial   B's daemon restarts 8 s into the cooldown (a new sid): A's
+#                 link to it is rebuilt on WebRTC, keeps its prober, and still
+#                 returns to direct after the cooldown
+#   N1  control   first, the same pair WITHOUT the drop hook, with B restarted
+#                 twice inside the early window: no strike, no cooldown, and
+#                 A back on direct (a restart is not a flapping path)
+#
+# Every control-socket sample that fails is "err" and fails F3/N1; it is
+# never read as "no direct link".
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -77,13 +86,6 @@ backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \
 for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
-DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" set auto-warm on >"$WORK/set.log" 2>&1 || true
-env TUNLION_CONFIG_DIR="$DB" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
-
 # Every daemon line gets a wall-clock stamp, so the gate can measure the
 # cooldown and the verify window from the log itself.
 cat >"$WORK/stamp.py" <<'PY'
@@ -92,24 +94,48 @@ for line in sys.stdin:
     sys.stdout.write(f"{time.time():.3f} {line}")
     sys.stdout.flush()
 PY
-start_daemon() {  # $1 config dir, $2 name, $3 drop dir, $4 log
+# $1 config dir, $2 name, $3 drop dir, $4 log, $5 "hook" to drop direct paths.
+start_daemon() {
+  local hook=()
+  if [ "${5:-}" = hook ]; then
+    hook=(TUNLION_TEST_DIRECT_DIE_AFTER_MS=$DIE_AFTER_MS TUNLION_TEST_DIRECT_DIE_UNTIL_MS=$DIE_UNTIL_MS)
+  fi
   env TUNLION_LOG=debug TUNLION_CONFIG_DIR="$1" TUNLION_NAME="$2" \
-    TUNLION_TEST_DIRECT_DIE_AFTER_MS=$DIE_AFTER_MS \
-    TUNLION_TEST_DIRECT_DIE_UNTIL_MS=$DIE_UNTIL_MS \
+    "${hook[@]}" \
     TUNLION_DIRECT_COOLDOWN_MS=$COOLDOWN_MS \
     TUNLION_TRANSPORTS=direct,relay \
-    "$BIN" up --dir "$3" --server "$SERVER" 2>&1 | python3 -u "$WORK/stamp.py" >"$4" &
+    "$BIN" up --dir "$3" --server "$SERVER" 2>&1 | python3 -u "$WORK/stamp.py" >>"$4" &
   pids+=($!)
+  local i
+  for i in $(seq 1 20); do
+    [ -S "$1/control.sock" ] && break
+    sleep 0.5
+  done
+  for p in $(pgrep -f "$BIN up --dir $3" 2>/dev/null); do pids+=("$p"); done
 }
-start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log"
-start_daemon "$DA" boxa "$WORK/Adrop" "$WORK/upA.log"
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  for p in $(pgrep -f "$BIN up --dir $WORK" 2>/dev/null); do pids+=("$p"); done
-  [ -S "$DA/control.sock" ] && [ -S "$DB/control.sock" ] && break
-  sleep 0.5
-done
+# Gracefully stop the daemon serving drop dir $1 (SIGTERM, as a restart does).
+stop_daemon() {
+  local p i
+  for p in $(pgrep -f "$BIN up --dir $1" 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
+  for i in $(seq 1 20); do
+    pgrep -f "$BIN up --dir $1" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+}
+# $1 = phase dir: two paired config dirs under it.
+pair_dirs() {
+  mkdir -p "$1/A" "$1/B" "$1/Adrop" "$1/Bdrop"
+  local secret
+  secret=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  printf '[{"name":"boxb","secret":"%s"}]\n' "$secret" > "$1/A/devices.json"
+  printf '[{"name":"boxa","secret":"%s"}]\n' "$secret" > "$1/B/devices.json"
+  env TUNLION_CONFIG_DIR="$1/A" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
+  env TUNLION_CONFIG_DIR="$1/B" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
+}
 
-# A's links to boxb, sampled every 0.5 s: "<epoch> <direct-flags>".
+# A's links to boxb, sampled every 0.5 s: "<epoch> <direct-flags>", where a
+# control-socket failure is "err" (and counts against the gate, never as "no
+# direct link").
 cat >"$WORK/links.py" <<'PY'
 import json, socket, sys, time
 sock_path, out_path, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
@@ -129,20 +155,65 @@ with open(out_path, "w") as out:
                     break
                 buf += chunk
             s.close()
-            links = [l for l in json.loads(buf.decode() or "{}").get("links", [])
+            links = [l for l in json.loads(buf.decode()).get("links", [])
                      if l.get("name", "").lower() == "boxb"]
             flags = ",".join("d" if l.get("direct") else "w" for l in links) or "-"
         except Exception:
-            pass
+            flags = "err"
         out.write(f"{time.time():.3f} {flags}\n")
         out.flush()
         time.sleep(0.5)
 PY
-WINDOW_SECS=150
+
+# ============================================================ negative control
+# Same pair, same binary, NO drop hook: the direct path holds, and B's daemon
+# is restarted twice (SIGTERM, as an update or `down`/`up` does) inside the
+# early-death window of A's link to it. None of that may count as a strike.
+say "negative control: no drop hook, B restarted twice inside the early window"
+N="$WORK/neg"; pair_dirs "$N"
+start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
+start_daemon "$N/A" boxa "$N/Adrop" "$N/upA.log"
+python3 "$WORK/links.py" "$N/A/control.sock" "$N/linksA.txt" 75 &
+PN=$!; pids+=($PN)
+direct_up() {  # wait (bounded) for a direct link on A's samples file $1
+  local i
+  for i in $(seq 1 40); do
+    tail -1 "$1" 2>/dev/null | grep -q ' .*d' && return 0
+    sleep 0.5
+  done
+  return 1
+}
+direct_up "$N/linksA.txt"; sleep 8
+stop_daemon "$N/Bdrop"; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
+sleep 2; direct_up "$N/linksA.txt"; sleep 8
+stop_daemon "$N/Bdrop"; start_daemon "$N/B" boxb "$N/Bdrop" "$N/upB.log"
+wait "$PN"
+stop_daemon "$N/Adrop"; stop_daemon "$N/Bdrop"
+
+# ============================================================ the flapping path
+say "flapping direct for ${DIE_UNTIL_MS} ms, cooldown ${COOLDOWN_MS} ms; B restarts inside the cooldown"
+pair_dirs "$WORK"
+DA="$WORK/A"; DB="$WORK/B"
+start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log" hook
+start_daemon "$DA" boxa "$WORK/Adrop" "$WORK/upA.log" hook
+WINDOW_SECS=200
 python3 "$WORK/links.py" "$DA/control.sock" "$WORK/linksA.txt" "$WINDOW_SECS" &
 PL=$!
 pids+=($PL)
-say "flapping direct for ${DIE_UNTIL_MS} ms, cooldown ${COOLDOWN_MS} ms; watching ${WINDOW_SECS}s"
+# Restart B (without the hook: a fresh process, a new sid, no flap memory)
+# 8 s into A's cooldown. A's link to the new sid must be built on WebRTC
+# again, with its prober, and still come back to direct after the cooldown.
+T_RESTART=""
+for _ in $(seq 1 120); do
+  if grep -q "DIRECT-COOLDOWN peer=.* level=1 " "$WORK/upA.log" 2>/dev/null; then
+    sleep 8
+    stop_daemon "$WORK/Bdrop"
+    T_RESTART=$(date +%s.%N)
+    start_daemon "$DB" boxb "$WORK/Bdrop" "$WORK/upB.log"
+    break
+  fi
+  sleep 0.5
+done
 wait "$PL"
 
 first_at() { grep -m1 -E "$2" "$1" | cut -d' ' -f1; }
@@ -156,11 +227,27 @@ if [ "$drops" -lt 1 ]; then
   exit 3
 fi
 
+# --- N1: the negative control ------------------------------------------------------
+n_strikes=$(grep -cE "direct-flap strike|DIRECT-COOLDOWN" "$N/upA.log" || true)
+n_errs=$(awk '$2 == "err"' "$N/linksA.txt" | wc -l)
+n_last=$(tail -1 "$N/linksA.txt" | cut -d' ' -f2)
+n_drops=$(cat "$N/upA.log" "$N/upB.log" | grep -c '\[test\] direct path drop' || true)
+n_restarts=$(grep -c "tunlion up" "$N/upB.log" || true)
+if [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -ge 3 ] \
+   && printf '%s' "$n_last" | grep -q d; then
+  ok "N1 control: without the drop hook, B restarted twice inside the early window: no strike, no cooldown, A back on direct"
+else
+  grep -E "direct-flap|DIRECT-COOLDOWN" "$N/upA.log" | head -10
+  bad "N1 control: strikes/cooldowns $n_strikes, sample errors $n_errs, hook drops $n_drops, B starts $n_restarts, last sample '$n_last'"
+fi
+
 # --- F1: one strike, then the cooldown on the second ---------------------------
+# Each end is folded under every key of the device (petname and uid), so one
+# death logs a line per key: count the petname key's.
 T_COOL=$(first_at "$A" "DIRECT-COOLDOWN peer=.* level=1 ")
 strikes_before=0
 if [ -n "$T_COOL" ]; then
-  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike/' "$A" | wc -l)
+  strikes_before=$(awk -v t="$T_COOL" '$1 <= t && /direct-flap strike .*device=name:/' "$A" | wc -l)
 fi
 if [ -n "$T_COOL" ] && [ "$strikes_before" -eq 1 ]; then
   ok "F1 strike: one strike on the first early death, the cooldown on the second ($(grep -m1 'DIRECT-COOLDOWN peer' "$A" | cut -d' ' -f2-))"
@@ -185,11 +272,12 @@ fi
 # A link that was already up when the cooldown started is still being torn
 # down for the first two seconds; judge from then to just before the end.
 direct_in=$(awk -v s="$T_COOL" -v e="$T_END" '$1 >= s + 2 && $1 < e - 1 && $2 ~ /d/' "$WORK/linksA.txt" | wc -l)
+errs_in=$(awk -v s="$T_COOL" -v e="$T_END" '$1 >= s + 2 && $1 < e - 1 && $2 == "err"' "$WORK/linksA.txt" | wc -l)
 samples_in=$(awk -v s="$T_COOL" -v e="$T_END" '$1 >= s + 2 && $1 < e - 1' "$WORK/linksA.txt" | wc -l)
-if [ "$T_COOL" != "0" ] && [ "$samples_in" -ge 40 ] && [ "$direct_in" -eq 0 ]; then
-  ok "F3 no-direct: $samples_in samples inside the cooldown, none with a direct link to boxb"
+if [ "$T_COOL" != "0" ] && [ "$samples_in" -ge 40 ] && [ "$direct_in" -eq 0 ] && [ "$errs_in" -eq 0 ]; then
+  ok "F3 no-direct: $samples_in samples inside the cooldown, none with a direct link to boxb, no control-socket error"
 else
-  bad "F3 no-direct: $direct_in of $samples_in samples inside the cooldown had a direct link to boxb"
+  bad "F3 no-direct: $direct_in of $samples_in samples inside the cooldown had a direct link to boxb, $errs_in control-socket errors"
 fi
 
 # --- F4: back to direct only after the cooldown, through the verify window ------
@@ -227,6 +315,23 @@ if [ -n "$T_UP" ]; then
   fi
 else
   bad "F5 holds: never upgraded back to direct"
+fi
+
+# --- F6: a re-dial during the cooldown keeps WebRTC and its way back -----------
+# B restarted inside the cooldown, so A's link to boxb was rebuilt for a NEW
+# sid during it: that link must again be WebRTC, and the return to direct
+# (F4) must come on it.
+if [ -n "$T_RESTART" ] && [ -n "$T_UP" ]; then
+  rebuilt=$(awk -v r="$T_RESTART" -v e="$T_END" '$1 > r + 1 && $1 < e && $2 ~ /w/ {print $1; exit}' "$WORK/linksA.txt")
+  direct_after=$(awk -v r="$T_RESTART" -v e="$T_END" '$1 > r && $1 < e - 1 && $2 ~ /d/' "$WORK/linksA.txt" | wc -l)
+  up_after=$(python3 -c "print(1 if $T_UP > $T_RESTART else 0)")
+  if [ -n "$rebuilt" ] && [ "$direct_after" -eq 0 ] && [ "$up_after" = 1 ]; then
+    ok "F6 re-dial: B restarted inside the cooldown, A rebuilt its link on WebRTC and still came back to direct after the cooldown"
+  else
+    bad "F6 re-dial: WebRTC after the restart at '${rebuilt:-never}', direct samples before the cooldown ended $direct_after, upgrade after the restart $up_after"
+  fi
+else
+  bad "F6 re-dial: restart at '${T_RESTART:-never}', upgrade at '${T_UP:-never}'"
 fi
 
 echo
