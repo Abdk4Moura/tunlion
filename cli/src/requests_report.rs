@@ -45,7 +45,7 @@ pub(crate) fn report(
         .filter(|r| r.status == "pending")
         .filter(|r| now.saturating_sub(r.timestamp) <= crate::REQUEST_TTL_SECS)
         .filter(|r| store.and_then(|s| crate::request_bar_in(s, &r.peer, now)).is_none())
-        .map(|r| api::Ask { ago: ago(now, r.timestamp), capability: r.capability.clone(), id: r.id, peer: r.peer.clone() })
+        .map(|r| api::Ask { ago: ago(now, r.timestamp), capability: r.capability.clone(), id: r.id, peer: r.peer.clone(), wants: r.ask().map(crate::ask_window::wire_word) })
         .collect();
 
     let active: Vec<&Value> = devices.iter().filter(|d| d["state"].as_str().unwrap_or("active") == "active").collect();
@@ -92,7 +92,11 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
     let perms: Vec<Value> = crate::device_perms::all_device_perms(now).iter().map(crate::device_perms::to_json).collect();
-    let r = report(&crate::load_requests(), crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    // An ask the device's access already covers is settled, not waiting
+    // (read-only here: left in the store, out of the answer).
+    let requests: Vec<crate::PendingRequest> =
+        crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
+    let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
 }
@@ -105,7 +109,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn req(id: u64, peer: &str, cap: &str, at: u64, status: &str) -> crate::PendingRequest {
-        crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None }
+        crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None, wants_secs: None, wants_no_end: None }
     }
 
     #[test]

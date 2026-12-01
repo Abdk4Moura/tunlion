@@ -103,6 +103,18 @@ pub fn verbosity() -> Level {
     }
 }
 
+/// Hush everything below Critical for a stretch (the ask flow's repeated
+/// retries, whose connect chatter would bury its one waiting line). Returns
+/// the level to hand back to [`restore_verbosity`].
+pub fn hush() -> u8 {
+    VERBOSITY.swap(Level::Critical as u8, Ordering::Relaxed)
+}
+
+/// Undo [`hush`].
+pub fn restore_verbosity(level: u8) {
+    VERBOSITY.store(level, Ordering::Relaxed);
+}
+
 /// True iff a line at `lvl` should print under the configured verbosity.
 pub fn enabled(lvl: Level) -> bool {
     (lvl as u8) <= VERBOSITY.load(Ordering::Relaxed)

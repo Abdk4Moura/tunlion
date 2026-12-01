@@ -9,6 +9,10 @@
 # Gates:
 #   A  NEGATIVE no-grant -- acceptor serving, initiator NOT granted: refused,
 #      nonzero, reason names the capability (exercises authorize_exec live).
+#   AQ1-AQ4 ASKING -- a plain refusal files nothing and prints the command
+#      that asks; --request files one (with its window), names it and the
+#      approve command, waits; deny ends it (exit 4); a bare approve grants
+#      the asked window and the waiting command runs.
 #   B  SPACES -- an argument with spaces arrives as ONE argv element.
 #   S  STATUS THROUGH EXEC -- `exec boxB -- tunlion status` sees boxB's daemon
 #      (the served child keeps the daemon's TUNLION_CONFIG_DIR).
@@ -131,6 +135,98 @@ else
   echo "-- A.err --"; cat "$WORK/A.err"; tail -5 "$WORK/up.log"
   bad "gateA: ungranted exec NOT refused cleanly (rc=$rcA)"
 fi
+
+# =================================================================== GATE AQ ==
+# ASKING FOR ACCESS. A refused exec files NOTHING on the acceptor unless the
+# person asks (owner, 2026-12-01: "No silent requests"). Non-TTY: exit 4 with
+# the exact command that asks. `--request [--for W]` asks, says which request
+# is waiting and the command that answers it, and waits; a bare `requests
+# approve <id>` on the acceptor grants the window asked for and the command
+# then runs. A denial ends the wait with exit 4.
+pending_from_a() { # count of pending asks from boxa on B
+  python3 -c "
+import json,sys
+try: r=json.load(open(sys.argv[1]))
+except Exception: r=[]
+print(sum(1 for x in r if x.get('peer')=='boxa' and x.get('status')=='pending'))" "$DB/requests.json"
+}
+req_id_from_a() { # the newest pending ask id from boxa
+  python3 -c "
+import json,sys
+r=[x for x in json.load(open(sys.argv[1])) if x.get('peer')=='boxa' and x.get('status')=='pending']
+print(max(r,key=lambda x:x['id'])['id'] if r else '')" "$DB/requests.json" 2>/dev/null
+}
+say AQ1
+OUTQ1=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/AQ1.err" </dev/null)
+rcQ1=$?
+cat "$WORK/AQ1.err"
+if [ "$rcQ1" = "4" ] && [ "$(pending_from_a)" = "0" ] \
+   && grep -q "tunlion exec boxb --request -- " "$WORK/AQ1.err" \
+   && ! grep -q "Request [0-9]* is waiting" "$WORK/AQ1.err"; then
+  ok "gateAQ1: a plain refused exec (non-TTY) asks nothing, exits 4, and prints the command that asks"
+else
+  bad "gateAQ1: refused exec filed a request or did not name --request (rc=$rcQ1, pending=$(pending_from_a))"
+fi
+
+say AQ2
+# Ask for 2h and give up after 4 s: the wording names the queued request and
+# the command that answers it, never `tunlion grant`.
+OUTQ2=$(TUNLION_ASK_WAIT_SECS=4 timeout 60 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb --request --for 2h -- "$ECHO_BIN" SHOULD-NOT-RUN 2>"$WORK/AQ2.err" </dev/null)
+rcQ2=$?
+cat "$WORK/AQ2.err"
+QID=$(req_id_from_a)
+WANTS=$(python3 -c "
+import json,sys
+r=[x for x in json.load(open(sys.argv[1])) if x.get('id')==int(sys.argv[2] or 0)]
+print(r[0].get('wants_secs') if r else '')" "$DB/requests.json" "$QID" 2>/dev/null)
+if [ "$rcQ2" = "4" ] && [ -n "$QID" ] && [ "$WANTS" = "7200" ] \
+   && grep -q "Request $QID is waiting on 'boxb'. On 'boxb':  tunlion requests approve $QID" "$WORK/AQ2.err" \
+   && grep -q "has not answered request $QID" "$WORK/AQ2.err" \
+   && ! grep -q "tunlion grant" "$WORK/AQ2.err"; then
+  ok "gateAQ2: --request --for 2h filed request $QID for 2h, named it and its approve command, and timed out with exit 4"
+else
+  bad "gateAQ2: the asked request was not filed or not worded as queued (rc=$rcQ2 id='$QID' wants='$WANTS')"
+fi
+
+say AQ3
+# Deny: the waiting asker hears it and exits 4.
+( TUNLION_ASK_WAIT_SECS=60 timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb --request -- "$ECHO_BIN" SHOULD-NOT-RUN >"$WORK/AQ3.out" 2>"$WORK/AQ3.err" </dev/null; echo $? >"$WORK/AQ3.rc" ) &
+QPID=$!
+for _ in $(seq 1 40); do grep -q "is waiting on" "$WORK/AQ3.err" 2>/dev/null && break; sleep 0.5; done
+QID3=$(req_id_from_a)
+env TUNLION_CONFIG_DIR="$DB" "$BIN" requests deny "$QID3" >"$WORK/AQ3-deny.out" 2>&1
+wait "$QPID"
+cat "$WORK/AQ3.err"
+if [ "$(cat "$WORK/AQ3.rc")" = "4" ] && grep -q "denied request $QID3" "$WORK/AQ3.err" && ! grep -q SHOULD-NOT-RUN "$WORK/AQ3.out"; then
+  ok "gateAQ3: a denied ask ends the wait with exit 4 and says so"
+else
+  bad "gateAQ3: the deny did not reach the waiting asker (rc=$(cat "$WORK/AQ3.rc") id=$QID3)"
+fi
+
+say AQ4
+# Approve with NO flags: the window asked for (1d here), and the command runs.
+( TUNLION_ASK_WAIT_SECS=60 timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb --request --for 1d -- "$ECHO_BIN" ASKED-AND-RAN >"$WORK/AQ4.out" 2>"$WORK/AQ4.err" </dev/null; echo $? >"$WORK/AQ4.rc" ) &
+QPID=$!
+for _ in $(seq 1 40); do grep -q "is waiting on" "$WORK/AQ4.err" 2>/dev/null && break; sleep 0.5; done
+QID4=$(req_id_from_a)
+T4=$(date +%s)
+env TUNLION_CONFIG_DIR="$DB" "$BIN" requests approve "$QID4" >"$WORK/AQ4-approve.out" 2>&1 </dev/null
+rcA4=$?
+wait "$QPID"
+cat "$WORK/AQ4-approve.out" "$WORK/AQ4.err"
+END4=$(python3 -c "
+import json,sys
+r=[d for d in json.load(open(sys.argv[1])) if d.get('name')=='boxa'][0]
+print((r.get('capExpires') or {}).get('shell','none'))" "$DB/devices.json" 2>/dev/null)
+if [ "$rcA4" = "0" ] && [ "$(cat "$WORK/AQ4.rc")" = "0" ] && grep -qx "ASKED-AND-RAN" "$WORK/AQ4.out" \
+   && grep -q "1d, the window it asked for" "$WORK/AQ4-approve.out" \
+   && [ "$END4" != none ] && [ "$END4" -ge $((T4 + 86400 - 10)) ] && [ "$END4" -le $((T4 + 86400 + 10)) ]; then
+  ok "gateAQ4: bare approve granted the asked 1d window (ends $END4) and the waiting exec ran"
+else
+  bad "gateAQ4: bare approve or the waiting exec failed (approve rc=$rcA4 exec rc=$(cat "$WORK/AQ4.rc") end=$END4)"
+fi
+# Back to no grant for the gates below, which grant it themselves.
+env TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell --yes >/dev/null 2>&1
 
 # =================================================================== grant ====
 env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grant.log" 2>&1

@@ -13,6 +13,26 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- Asking for shell access is a choice now, and approving it takes one
+  command. A refused `exec` or `shell` no longer files a request on the other
+  device by itself. On a terminal it offers to ask (1 hour, no end, or a
+  custom window such as `3d` or `until fri 18:00`, with the end time shown
+  before anything is sent), then waits up to 2 minutes and connects once the
+  owner approves. Scripts ask with `--request [--for <window>]`; without it a
+  refusal exits 4 and prints the command that asks. The browser terminal
+  offers the same three choices.
+- `tunlion requests approve <id>` with no flags grants what was asked, for
+  the window asked (1 hour when none was named), and says which window it
+  chose. An ask for no end is never granted by a bare approve: a terminal
+  asks to confirm, anything else needs `--for never`. `--allow` and `--for`
+  still override. `tunlion requests` labels each row with the id the
+  commands take, shows the asked window, and drops an ask once a `grant`
+  (or any other route) already covers it. Durations take `2w` and the error
+  for a mistyped one lists the forms that work.
+- The home screen is one scrolling list instead of a short page and a
+  "More..." page. Every list menu scrolls in place (5 rows, fewer on a short
+  terminal), shows how many rows are above and below, and takes PgUp/PgDn;
+  rows past the ninth get a letter key.
 - `tunlion exec` now streams a large output to a slow reader to completion.
   Piping a big `base64` or `tar` stream into a slower local consumer used to
   stop partway with "the warm link died" (or "exec stream ended without an

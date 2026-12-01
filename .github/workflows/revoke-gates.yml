@@ -79,6 +79,7 @@ on:
       - 'cli/tests/invite-expiry-gates.sh'
       - 'cli/tests/grant-for-gates.sh'
       - 'cli/tests/approve-widen-gates.sh'
+      - 'cli/tests/ask-tty-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
@@ -147,7 +148,7 @@ jobs:
       # and mold+clang accelerate linking the test binary.
       - name: Install FUSE and fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 mold clang
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 mold clang tmux
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry
@@ -202,7 +203,9 @@ jobs:
             # (`tunlion status` run through exec sees the serving daemon).
             # 30: X (the child's own uid's XDG_RUNTIME_DIR/session bus, or
             # neither when that uid has no session).
-            [cli/tests/exec-gates.sh]=30
+            # 34: AQ1-AQ4 (a refusal asks nothing; --request asks, names the
+            # request, waits; deny and a bare approve end the wait).
+            [cli/tests/exec-gates.sh]=34
             [cli/tests/sync-gates.sh]=18
             # 26 gate slots: 23 (FORGET-REFUSED, from #385, is the 23rd) plus one
             # `exercised` verdict per impostor variant (I1-I3). This was 24 while gateRECON existed, but RECON read
@@ -256,8 +259,15 @@ jobs:
             [cli/tests/grant-for-gates.sh]=21
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
-            # one changes nothing).
-            [cli/tests/approve-widen-gates.sh]=4
+            # one changes nothing). 12: A5-A11 + A7b (bare approve grants the
+            # asked window or 1h; no end only on purpose; --for overrides; a
+            # grant settles what it covers; one id everywhere; forms on typos).
+            [cli/tests/approve-widen-gates.sh]=12
+            # 8 = T1-T6 (the ask menu on a real terminal: cancel, approve opens
+            # the shell, deny, timeout, custom echo, the approver's no-end
+            # confirm) + T7 at 10 and 30 rows (the home list scrolls to an entry
+            # once under More... and runs it).
+            [cli/tests/ask-tty-gates.sh]=8
             # 11 = W0 positive + W1/W2 listed + W3 withdraw report + W4 unlisted
             # + W5 refused by the RUNNING daemon + W6 joined device unaffected
             # + W7 refused after restart + W8 a 0.9.1 joiner refused + W9 the
@@ -293,6 +303,7 @@ jobs:
                 cli/tests/invite-expiry-gates.sh
                 cli/tests/grant-for-gates.sh
                 cli/tests/approve-widen-gates.sh
+                cli/tests/ask-tty-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
               )

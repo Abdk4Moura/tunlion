@@ -287,7 +287,7 @@ fn valid_duration(d: &str) -> bool {
         && num.len() <= 5
         && !num.starts_with('0')
         && num.bytes().all(|b| b.is_ascii_digit())
-        && matches!(unit, "m" | "h" | "d")
+        && matches!(unit, "m" | "h" | "d" | "w")
 }
 
 fn valid_new_name(n: &str) -> bool {
@@ -341,8 +341,10 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
         "forget" => [v(&["devices", "forget"]), vec![device()?], v(&["-y"])].concat(),
         "approve" => {
             let (i, c, dur) = (id()?, cap()?, opt(&a.for_));
-            if !valid_duration(&dur) {
-                return Err("Pick how long: for example 1h, 1d or 7d.".to_string());
+            // `never` is the page's explicit, confirmed "no end"; it is
+            // passed as typed, never defaulted.
+            if !(valid_duration(&dur) || dur == "never") {
+                return Err("Pick how long: for example 1h, 1d or 7d, or never.".to_string());
             }
             [v(&["requests", "approve"]), vec![i], v(&["--allow"]), vec![c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
         }
@@ -491,7 +493,7 @@ async fn state_json() -> api::State<Value, Value, Value, Value> {
         .map(|v| {
             crate::request_entries(v, false)
                 .into_iter()
-                .map(|r| api::Ask { ago: r.ago, capability: r.capability, id: r.id, peer: r.peer })
+                .map(|r| api::Ask { ago: r.ago, capability: r.capability, id: r.id, peer: r.peer, wants: r.wants.map(crate::ask_window::wire_word) })
                 .collect()
         })
         .unwrap_or_default();
@@ -1330,6 +1332,10 @@ mod tests {
         let a = act(json!({"id": 3, "cap": "shell", "for": "1d"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "1d", "-y"]);
         assert!(act(json!({"id": 3, "cap": "shell", "for": "forever"}), "approve", &known).is_err());
+        let a = act(json!({"id": 3, "cap": "shell", "for": "never"}), "approve", &known).unwrap();
+        assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "never", "-y"]);
+        let a = act(json!({"id": 3, "cap": "shell", "for": "2w"}), "approve", &known).unwrap();
+        assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "2w", "-y"]);
         assert!(act(json!({"id": "3", "cap": "shell", "for": "1d"}), "approve", &known).is_err());
         assert_eq!(
             act(json!({"device": "laptop", "cap": "shell", "for": "7d"}), "extend", &known).unwrap(),

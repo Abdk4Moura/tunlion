@@ -14,6 +14,16 @@
 #   A3  mount approved again for 1d: the end moves out to 1d
 #   A4  mount approved for 30m: "already has mount until ...; nothing
 #       changed", and the 1d end stands
+#   A5  a bare `approve <id>` of an ask with no window grants 1h and says so
+#   A6  a bare approve grants the window the ask named (1d)
+#   A7  an ask for NO END: a bare approve off a terminal refuses (exit 2)
+#       and grants nothing; A7b `--for never` grants it with no end
+#   A8  `--for 2h` overrides an asked 1d
+#   A9  a 1h hold leaves a 1d ask waiting (shown as partly held); a 2d
+#       `grant` settles it (granted, off the list)
+#   A10 the row label, the suggested commands and `requests --json` all use
+#       the request's id
+#   A11 a mistyped `--for` is refused (exit 2) with the valid forms
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -98,6 +108,128 @@ if [ "$rc" = 0 ] && grep -q "vouched already has mount until .*; nothing changed
   ok "gateA4: approving 30m under a 1d end changed nothing, and said so"
 else
   bad "gateA4: the shorter approval shortened the end (rc=$rc, mount end '$E', was '$E3')"
+fi
+
+# ---- bare approve, the asked window, no end, overrides, settling, ids ----
+# (2026-12-01: `requests approve 1 --allow shell` failed asking for --for; the
+# owner wants a bare approve to grant exactly what was asked, bounded.)
+askw() { # askw ID CAP [wants_secs|never]: file a pending request with a window
+  python3 - "$DA/requests.json" "$1" "$2" "${3:-}" <<'PY'
+import json,sys,time
+p,i,c,w=sys.argv[1],int(sys.argv[2]),sys.argv[3],sys.argv[4]
+try: reqs=json.load(open(p))
+except Exception: reqs=[]
+r={"id":i,"peer":"vouched","capability":c,"timestamp":int(time.time()),"status":"pending","granted_at":None}
+if w=="never": r["wants_no_end"]=True
+elif w: r["wants_secs"]=int(w)
+reqs.append(r)
+json.dump(reqs,open(p,"w"))
+PY
+}
+has_cap() { # has_cap CAP -> yes/no
+  python3 -c "
+import json,sys
+r=[d for d in json.load(open(sys.argv[1])) if d.get('name')=='vouched'][0]
+print('yes' if sys.argv[2] in (r.get('caps') or []) else 'no')" "$DA/devices.json" "$1" 2>/dev/null
+}
+req_status() {
+  python3 -c "
+import json,sys
+r=[x for x in json.load(open(sys.argv[1])) if x.get('id')==int(sys.argv[2])]
+print(r[0]['status'] if r else 'gone')" "$DA/requests.json" "$1" 2>/dev/null
+}
+bare() { # bare ID [args...] -> $WORK/b-ID.out, rc in $rc
+  local id=$1; shift
+  timeout 60 "${O_ENV[@]}" "$BIN" requests approve "$id" "$@" >"$WORK/b-$id.out" 2>&1 </dev/null
+  rc=$?
+  cat "$WORK/b-$id.out"
+}
+unmount() { "${O_ENV[@]}" "$BIN" revoke vouched mount --yes >/dev/null 2>&1 </dev/null; }
+
+say "A5: a bare approve of an ask with no window grants 1h, and says so"
+unmount; askw 505 mount
+T=$(now); bare 505
+E=$(cap_end mount)
+if [ "$rc" = 0 ] && near "$E" $((T + 3600)) && grep -q "(1h, the default; --for changes it)" "$WORK/b-505.out"; then
+  ok "gateA5: bare approve granted the 1h default and named it"
+else
+  bad "gateA5: bare approve did not grant 1h (rc=$rc, mount end '$E')"
+fi
+
+say "A6: a bare approve grants the window the ask named"
+unmount; askw 506 mount 86400
+T=$(now); bare 506
+E=$(cap_end mount)
+if [ "$rc" = 0 ] && near "$E" $((T + 86400)) && grep -q "(1d, the window it asked for" "$WORK/b-506.out"; then
+  ok "gateA6: bare approve granted the asked 1d"
+else
+  bad "gateA6: bare approve did not grant the asked window (rc=$rc, mount end '$E')"
+fi
+
+say "A7: an ask for no end is never granted by a bare approve off a terminal"
+unmount; askw 507 mount never
+bare 507
+H=$(has_cap mount)
+if [ "$rc" = 2 ] && grep -q -- "--for never" "$WORK/b-507.out" && [ "$H" = no ] && [ "$(req_status 507)" = pending ]; then
+  ok "gateA7: bare approve of a no-end ask refused (exit 2), named --for never, granted nothing"
+else
+  bad "gateA7: a no-end ask was granted or misreported by a bare approve (rc=$rc, has mount=$H)"
+fi
+bare 507 --for never
+E=$(cap_end mount); H=$(has_cap mount)
+if [ "$rc" = 0 ] && [ "$H" = yes ] && [ "$E" = none ] && grep -q "NO END" "$WORK/b-507.out"; then
+  ok "gateA7b: --for never granted it with no end, on purpose"
+else
+  bad "gateA7b: --for never did not grant with no end (rc=$rc, has=$H, end=$E)"
+fi
+
+say "A8: --for overrides the asked window"
+unmount; askw 508 mount 86400
+T=$(now); bare 508 --for 2h
+E=$(cap_end mount)
+if [ "$rc" = 0 ] && near "$E" $((T + 7200)) && grep -q "(2h, as you chose with --for)" "$WORK/b-508.out"; then
+  ok "gateA8: --for 2h overrode the asked 1d"
+else
+  bad "gateA8: --for did not override (rc=$rc, mount end '$E')"
+fi
+
+say "A9: a grant by another route settles the ask it covers, and only that"
+# A 1h hold first (through an approval), then a 1d ask: partly covered.
+unmount; askw 5090 mount; bare 5090 --for 1h >/dev/null
+askw 509 mount 86400
+"${O_ENV[@]}" "$BIN" requests >"$WORK/A9-l1.out" 2>&1 </dev/null
+S1=$(req_status 509)
+"${O_ENV[@]}" "$BIN" grant vouched mount --for 2d --yes >"$WORK/A9-g2.out" 2>&1 </dev/null
+"${O_ENV[@]}" "$BIN" requests >"$WORK/A9-l2.out" 2>&1 </dev/null
+S2=$(req_status 509)
+cat "$WORK/A9-l1.out" "$WORK/A9-g2.out" "$WORK/A9-l2.out"
+if [ "$S1" = pending ] && grep -q "already has it until" "$WORK/A9-l1.out" \
+   && [ "$S2" = granted ] && ! grep -q "509" "$WORK/A9-l2.out"; then
+  ok "gateA9: a 1h hold left the 1d ask waiting (showing what it holds); a 2d grant settled it (granted)"
+else
+  bad "gateA9: settling by grant was wrong (after 1h: $S1, after 2d: $S2)"
+fi
+
+say "A10: the row label, the suggested command and --json all use the request id"
+# A 7d ask the 2d hold covers only in part, so it waits.
+askw 910 mount 604800
+"${O_ENV[@]}" "$BIN" requests >"$WORK/A10.out" 2>&1 </dev/null
+"${O_ENV[@]}" "$BIN" requests --json >"$WORK/A10.json" 2>/dev/null </dev/null
+JID=$(python3 -c "import json,sys; print([a['id'] for a in json.load(open(sys.argv[1]))['asks']])" "$WORK/A10.json" 2>/dev/null)
+cat "$WORK/A10.out"
+if grep -qE "^  910   " "$WORK/A10.out" && grep -q "tunlion requests approve 910 " "$WORK/A10.out" \
+   && grep -q "tunlion requests deny 910" "$WORK/A10.out" && [ "$JID" = "[910]" ]; then
+  ok "gateA10: row 910, approve 910, deny 910, and --json id 910 agree"
+else
+  bad "gateA10: the row label, the command and --json disagree (json ids $JID)"
+fi
+
+say "A11: a mistyped window names the valid forms"
+bare 910 --for 1hr
+if [ "$rc" = 2 ] && grep -q "until fri 18:00" "$WORK/b-910.out" && grep -q "2w" "$WORK/b-910.out" && [ "$(req_status 910)" = pending ]; then
+  ok "gateA11: --for 1hr refused (exit 2) with the valid forms, nothing granted"
+else
+  bad "gateA11: a mistyped window was not answered with the forms (rc=$rc)"
 fi
 
 declare_known_red_summary

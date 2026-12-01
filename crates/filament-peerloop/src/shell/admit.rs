@@ -163,7 +163,7 @@ pub async fn admit_pty_open(
     // no TUNLION_L2). Say so, so the initiator errors instead of waiting.
     if !cfg.serving {
         let sid = wire_sid(v).unwrap_or(0);
-        let refusal = serving_off_refusal(conn, pid, Code::ShellOff);
+        let refusal = serving_off_refusal(conn, pid, Code::ShellOff, Some(v));
         let _ = t.send_control(&refusal.close_frame(sid)).await;
         return ShellAdmission::Ignored;
     }
@@ -267,7 +267,7 @@ pub async fn admit_exec_open(
     // stayed silent when either was absent; preserve that exactly.
     if !cfg.serving {
         if let (Some(t), Some(sid)) = (conn.transport_of(pid), wire_sid(v)) {
-            let refusal = serving_off_refusal(conn, pid, Code::ShellOff);
+            let refusal = serving_off_refusal(conn, pid, Code::ShellOff, Some(v));
             let _ = t.send_control(&refusal.close_frame(sid)).await;
         }
         return ShellAdmission::Ignored;
@@ -736,9 +736,34 @@ mod tests {
             })]
         );
         assert_eq!(host.gates(), 0, "the guard precedes the gate");
-        assert_eq!(
-            host.enqueues(),
-            vec![("phone".to_string(), "shell".to_string())]
+        // A refused open that did not ASK files nothing: the asker chooses.
+        assert!(host.enqueues().is_empty(), "no silent request: {:?}", host.enqueues());
+    }
+
+    #[tokio::test]
+    async fn serving_off_pty_that_asks_files_a_request_and_says_which() {
+        let host = TestHost::new(Verdict::Allow);
+        let t = Arc::new(CaptureTransport::default());
+        let (mut conn, _far) = connection(host.clone(), t.clone(), Some("phone")).await;
+        let policy = ShellPolicy::Granted;
+        let out = admit_pty_open(
+            &mut conn,
+            PID,
+            &json!({"type": "pty-open", "session": "s", "ask": 3600}),
+            &cfg(&policy, false),
+            || panic!("user-drop must not be reached"),
+        )
+        .await;
+        assert!(matches!(out, ShellAdmission::Ignored));
+        let sent = t.controls.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["code"], "shell-off");
+        assert_eq!(sent[0]["request"]["status"], "pending", "{sent:?}");
+        assert!(sent[0]["request"]["id"].as_u64().is_some(), "{sent:?}");
+        assert!(
+            sent[0]["err"].as_str().unwrap().starts_with(SHELL_OFF_REASON)
+                && sent[0]["err"].as_str().unwrap().contains("[request "),
+            "{sent:?}"
         );
     }
 

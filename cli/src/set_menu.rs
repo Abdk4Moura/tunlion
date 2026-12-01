@@ -597,7 +597,7 @@ fn render_checklist(c: &Checklist, prev: usize) -> usize {
     }
     let mut drawn = 0;
     if above > 0 {
-        frame.push_str(&format!("\r\x1b[2K  {dim}\u{2191} {above} more{reset}\r\n"));
+        frame.push_str(&format!("\r\x1b[2K  {dim}\u{2191} {above} above{reset}\r\n"));
         drawn += 1;
     }
     for i in first..first + view {

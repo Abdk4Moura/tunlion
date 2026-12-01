@@ -27,6 +27,181 @@ pub struct PendingRequest {
     /// `pending`, `approved`, `denied`, `expired` or `withdrawn`.
     pub status: String,
     pub granted_at: Option<u64>,
+    /// How long the asker asked for, in seconds, when it named a window
+    /// (`exec --request --for 1d`, the "Ask for 1 day" choice). Absent on
+    /// requests filed before asks carried one; a bare `requests approve`
+    /// then grants [`DEFAULT_APPROVAL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wants_secs: Option<u64>,
+    /// The asker asked for access with NO END. A bare approve never grants
+    /// that: the owner confirms it on a terminal or types `--for never`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wants_no_end: Option<bool>,
+}
+
+/// The window a bare `requests approve <id>` grants when the request names
+/// none: one hour. Bounded on purpose; a longer one is always asked or typed.
+pub const DEFAULT_APPROVAL_SECS: u64 = 3600;
+
+/// How many asks may wait at once; the oldest is evicted past it (the CLI's
+/// `MAX_PENDING`).
+pub const MAX_PENDING_ASKS: usize = 100;
+
+/// The longest bounded window an ask may carry (365 days). "No end" is its
+/// own choice ([`Ask::NoEnd`]), never a large number.
+pub const MAX_ASK_SECS: u64 = 365 * 86400;
+
+/// What an asker asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// Access for this many seconds from the approval.
+    For(u64),
+    /// Access until the owner revokes it.
+    NoEnd,
+}
+
+impl Ask {
+    /// The wire/JSON value: seconds, or the word `never`.
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            Ask::For(s) => serde_json::json!(s),
+            Ask::NoEnd => serde_json::json!("never"),
+        }
+    }
+    /// Read the wire value; zero, negative or anything else is no ask. Pure.
+    pub fn from_json(v: &serde_json::Value) -> Option<Ask> {
+        if v.as_str() == Some("never") {
+            return Some(Ask::NoEnd);
+        }
+        v.as_u64().filter(|s| *s > 0).map(|s| Ask::For(s.min(MAX_ASK_SECS)))
+    }
+}
+
+impl PendingRequest {
+    /// What this request asked for, if it named anything.
+    pub fn ask(&self) -> Option<Ask> {
+        if self.wants_no_end == Some(true) {
+            return Some(Ask::NoEnd);
+        }
+        self.wants_secs.filter(|s| *s > 0).map(|s| Ask::For(s.min(MAX_ASK_SECS)))
+    }
+}
+
+/// The window a bare approval grants for an ask: what it asked for (clamped
+/// to [`MAX_ASK_SECS`]), else [`DEFAULT_APPROVAL_SECS`]. `None` only for an
+/// asked "no end", which a bare approval must not grant silently. Pure.
+pub fn default_approval_secs(wants: Option<Ask>) -> Option<u64> {
+    match wants {
+        Some(Ask::For(s)) => Some(s.clamp(1, MAX_ASK_SECS)),
+        Some(Ask::NoEnd) => None,
+        None => Some(DEFAULT_APPROVAL_SECS),
+    }
+}
+
+/// Does access the device already holds settle `r`? `held` is the
+/// capability's end in force (`None`: not held; `Some(None)`: no end). An ask
+/// that named no window is settled by any live grant; one for a window by a
+/// grant lasting at least that long from when it ASKED (so the answer does
+/// not drift as time passes); one for no end only by a no-end grant. A grant
+/// that covers part of it leaves it waiting. Pure.
+pub fn ask_covered(r: &PendingRequest, held: Option<Option<u64>>, now: u64) -> bool {
+    match held {
+        None => false,
+        Some(None) => true,
+        Some(Some(t)) => match r.ask() {
+            None => t > now,
+            Some(Ask::NoEnd) => false,
+            Some(Ask::For(s)) => t >= r.timestamp.saturating_add(s),
+        },
+    }
+}
+
+/// Where an ask stands, as the asker is told it on a refusal frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskState {
+    pub id: u64,
+    /// `pending`, `approved`, `denied`, `expired` or `withdrawn`.
+    pub status: String,
+}
+
+/// Capabilities a device may ask for over the wire.
+pub fn askable_capability(cap: &str) -> bool {
+    matches!(cap, "shell" | "mount" | "transfer")
+}
+
+/// File (or refresh) `peer`'s ask for `cap` in `requests`: a pending one for
+/// the same capability is reused, its window updated to the latest ask, so
+/// asking twice never queues twice. Bounded at `max_pending` pending asks
+/// (the oldest is evicted). Returns the request's id. Pure over the list.
+pub fn file_ask(
+    requests: &mut Vec<PendingRequest>,
+    peer: &str,
+    cap: &str,
+    wants: Option<Ask>,
+    now: u64,
+    max_pending: usize,
+) -> u64 {
+    let set = |r: &mut PendingRequest| match wants {
+        Some(Ask::For(s)) => {
+            r.wants_secs = Some(s.clamp(1, MAX_ASK_SECS));
+            r.wants_no_end = None;
+        }
+        Some(Ask::NoEnd) => {
+            r.wants_secs = None;
+            r.wants_no_end = Some(true);
+        }
+        None => {}
+    };
+    if let Some(r) = requests
+        .iter_mut()
+        .find(|r| r.peer == peer && r.capability == cap && r.status == "pending")
+    {
+        set(r);
+        return r.id;
+    }
+    while requests.iter().filter(|r| r.status == "pending").count() >= max_pending.max(1) {
+        match requests.iter().position(|r| r.status == "pending") {
+            Some(pos) => {
+                requests.remove(pos);
+            }
+            None => break,
+        }
+    }
+    let id = requests.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    let mut r = PendingRequest {
+        id,
+        peer: peer.to_string(),
+        capability: cap.to_string(),
+        timestamp: now,
+        status: "pending".to_string(),
+        granted_at: None,
+        wants_secs: None,
+        wants_no_end: None,
+    };
+    set(&mut r);
+    requests.push(r);
+    id
+}
+
+/// The newest ask from `peer` for `cap` that the asker may still be waiting
+/// on: pending, or decided (approved/denied) or lapsed since. None when it
+/// never asked. Pure.
+pub fn latest_ask(requests: &[PendingRequest], peer: &str, cap: &str) -> Option<AskState> {
+    requests
+        .iter()
+        .filter(|r| r.peer == peer && r.capability == cap)
+        .max_by_key(|r| (r.timestamp, r.id))
+        .map(|r| AskState { id: r.id, status: r.status.clone() })
+}
+
+/// Status of a request settled by access that arrived another way (a
+/// `grant`, a dashboard extend, fleet policy): not waiting, and an approval of
+/// it still applies (it can only widen).
+pub const REQUEST_GRANTED: &str = "granted";
+
+/// May `requests approve` act on a request in this status? Pure.
+pub fn approvable_status(status: &str) -> bool {
+    status == "pending" || status == REQUEST_GRANTED
 }
 
 /// Status of a request withdrawn because its device can no longer be let in.
@@ -121,6 +296,28 @@ pub fn approval_end(existing: Option<Option<u64>>, approval: u64) -> ApprovalEnd
         Some(Some(t)) if t >= approval => ApprovalEnd::Unchanged(Some(t)),
         _ => ApprovalEnd::Write(approval),
     }
+}
+
+/// [`approval_end`] for an approval that may have NO END (`None`): no end
+/// widens anything but an existing no-end grant. Pure.
+pub fn approval_end_opt(existing: Option<Option<u64>>, approval: Option<u64>) -> ApprovalEnd2 {
+    match approval {
+        Some(a) => match approval_end(existing, a) {
+            ApprovalEnd::Write(t) => ApprovalEnd2::Write(Some(t)),
+            ApprovalEnd::Unchanged(h) => ApprovalEnd2::Unchanged(h),
+        },
+        None => match existing {
+            Some(None) => ApprovalEnd2::Unchanged(None),
+            _ => ApprovalEnd2::Write(None),
+        },
+    }
+}
+
+/// What [`approval_end_opt`] writes: an end, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalEnd2 {
+    Write(Option<u64>),
+    Unchanged(Option<u64>),
 }
 
 /// The line an approval that changed nothing prints. Pure.
@@ -268,8 +465,14 @@ mod tests {
             timestamp: 10,
             status: "pending".into(),
             granted_at: None,
+            wants_secs: None,
+            wants_no_end: None,
         };
         let v = serde_json::to_value(&req).unwrap();
+        // Absent, not null: the stored bytes of an ask with no window are
+        // exactly what they always were.
+        assert!(v.get("wants_secs").is_none(), "{v}");
+        assert!(v.get("wants_no_end").is_none(), "{v}");
         assert_eq!(v["id"], 1);
         assert_eq!(v["peer"], "alpha");
         assert_eq!(v["capability"], "shell");
@@ -279,5 +482,86 @@ mod tests {
         let back: PendingRequest = serde_json::from_value(v).unwrap();
         assert_eq!(back.id, 1);
         assert_eq!(back.status, "pending");
+    }
+
+    #[test]
+    fn a_bare_approval_grants_what_was_asked_or_one_hour_never_unbounded() {
+        assert_eq!(default_approval_secs(None), Some(3600));
+        assert_eq!(default_approval_secs(Some(Ask::For(86400))), Some(86400));
+        assert_eq!(default_approval_secs(Some(Ask::For(u64::MAX))), Some(MAX_ASK_SECS));
+        // An asked "no end" has no silent default: the owner must confirm it.
+        assert_eq!(default_approval_secs(Some(Ask::NoEnd)), None);
+        assert_eq!(Ask::from_json(&serde_json::json!("never")), Some(Ask::NoEnd));
+        assert_eq!(Ask::from_json(&serde_json::json!(0)), None);
+        assert_eq!(Ask::from_json(&serde_json::json!("forever")), None);
+        assert_eq!(Ask::from_json(&Ask::For(60).to_json()), Some(Ask::For(60)));
+    }
+
+    #[test]
+    fn asking_twice_files_once_and_keeps_the_latest_window() {
+        let mut reqs = Vec::new();
+        let a = file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(3600)), 10, 100);
+        let b = file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(86400)), 20, 100);
+        assert_eq!(a, b);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].ask(), Some(Ask::For(86400)));
+        file_ask(&mut reqs, "dovm", "shell", Some(Ask::NoEnd), 25, 100);
+        assert_eq!(reqs[0].ask(), Some(Ask::NoEnd));
+        file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(86400)), 26, 100);
+        // A status poll (no window) leaves the window alone.
+        file_ask(&mut reqs, "dovm", "shell", None, 30, 100);
+        assert_eq!(reqs[0].wants_secs, Some(86400));
+        // A decided request is not reused: a new ask is a new request.
+        reqs[0].status = "denied".into();
+        let c = file_ask(&mut reqs, "dovm", "shell", None, 40, 100);
+        assert_ne!(c, a);
+        assert_eq!(latest_ask(&reqs, "dovm", "shell").unwrap(), AskState { id: c, status: "pending".into() });
+        assert!(latest_ask(&reqs, "other", "shell").is_none());
+    }
+
+    #[test]
+    fn the_queue_stays_bounded() {
+        let mut reqs = Vec::new();
+        for i in 0..5 {
+            file_ask(&mut reqs, &format!("p{i}"), "shell", None, i, 3);
+        }
+        assert_eq!(reqs.iter().filter(|r| r.status == "pending").count(), 3);
+        assert!(reqs.iter().any(|r| r.peer == "p4"));
+    }
+
+    #[test]
+    fn an_old_stored_request_without_a_window_still_reads() {
+        let r: PendingRequest = serde_json::from_str(
+            r#"{"id":1,"peer":"a","capability":"shell","timestamp":1,"status":"pending","granted_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(r.ask(), None);
+    }
+
+    #[test]
+    fn a_grant_settles_what_it_covers_and_leaves_the_rest_waiting() {
+        let mut r: PendingRequest = serde_json::from_str(
+            r#"{"id":3,"peer":"mac","capability":"shell","timestamp":1000,"status":"pending","granted_at":null}"#,
+        )
+        .unwrap();
+        let now = 2000;
+        // Not held: waits.
+        assert!(!ask_covered(&r, None, now));
+        // No window named: any live grant settles it; a lapsed one does not.
+        assert!(ask_covered(&r, Some(Some(now + 1)), now));
+        assert!(!ask_covered(&r, Some(Some(now)), now));
+        assert!(ask_covered(&r, Some(None), now));
+        // Asked for a day: a grant to the end of that day settles it, a
+        // shorter one leaves it waiting (and that does not drift with time).
+        r.wants_secs = Some(86400);
+        assert!(ask_covered(&r, Some(Some(1000 + 86400)), now));
+        assert!(ask_covered(&r, Some(Some(1000 + 86400)), 50_000));
+        assert!(!ask_covered(&r, Some(Some(1000 + 3600)), now));
+        assert!(ask_covered(&r, Some(None), now));
+        // Asked for no end: only a no-end grant settles it.
+        r.wants_secs = None;
+        r.wants_no_end = Some(true);
+        assert!(!ask_covered(&r, Some(Some(u64::MAX)), now));
+        assert!(ask_covered(&r, Some(None), now));
     }
 }

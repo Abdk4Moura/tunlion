@@ -20,6 +20,8 @@
 mod build_profile;
 mod codeentry;
 mod armed;
+mod ask_window;
+mod access_ask;
 mod authkey;
 mod ctl;
 mod lan_doctor;
@@ -1259,6 +1261,13 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
         if now.saturating_sub(r.timestamp) > REQUEST_TTL_SECS {
             r.status = "expired".to_string();
             changed = true;
+        } else if request_covered(r, now) {
+            // The access arrived by another route (`grant`, a dashboard
+            // extend, fleet policy): the ask is settled ("granted directly"),
+            // not waiting. Approving it still works and only widens.
+            r.status = filament_peerloop::consent::REQUEST_GRANTED.to_string();
+            r.granted_at = Some(now);
+            changed = true;
         } else if store
             .as_deref()
             .and_then(|arr| request_bar_in(arr, &r.peer, now))
@@ -1274,6 +1283,12 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
     if changed {
         save_requests(requests);
     }
+}
+
+/// Does what `r.peer` already holds here settle the ask? Reads the device
+/// store (any route a grant arrived by is in it).
+pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
+    filament_peerloop::consent::ask_covered(r, crate::device_caps::existing_cap_end(&r.peer, &r.capability, now), now)
 }
 
 // The withdrawn status, the bar vocabulary and the refusal sentence moved to
@@ -1384,6 +1399,15 @@ fn request_entry(value: &Value) -> Option<fleet_ui::requests::RequestEntry> {
         via: None,
         fingerprint: None,
         is_deliberate: fleet_ui::is_deliberate_capability(capability),
+        wants: serde_json::from_value::<PendingRequest>(value.clone()).ok().and_then(|r| r.ask()),
+        asked_at: value["timestamp"].as_u64().unwrap_or(0),
+        // Part of the ask already held (a shorter grant): say until when.
+        holds_until: value["peer"].as_str().and_then(|peer| {
+            match crate::device_caps::existing_cap_end(peer, capability, crate::capability::now_secs()) {
+                Some(Some(t)) => Some(t),
+                _ => None,
+            }
+        }),
     })
 }
 

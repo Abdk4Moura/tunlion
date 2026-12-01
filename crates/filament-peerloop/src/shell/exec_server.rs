@@ -919,12 +919,11 @@ pub async fn handle_exec_open(
                 return;
             }
             conn.log.say(&format!("l2: exec refused: {reason}"));
-            // Enqueue under the verified petname (like pty-open's `who`), never
-            // the raw pid: the queue is keyed by name, and "<unverified>" is a
-            // no-op by design.
-            let who = d.device.clone();
-            conn.host
-                .enqueue_request_if_requestable(who.as_deref().unwrap_or("<unverified>"), "shell");
+            // An access request is filed only when this open ASKS (the asker
+            // chose to); a plain refusal reports the newest one, if any. Keyed
+            // by the verified petname, never the raw pid.
+            let mut d = d;
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
             let refusal = match d.refusal.code {
                 Code::Expired => {
                     let mut r = d.refusal;

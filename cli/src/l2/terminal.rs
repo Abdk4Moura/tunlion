@@ -413,6 +413,25 @@ enum PtyOutcome {
 /// of one scheduler delay remains. The caller stores `false` only after
 /// `enable_raw_mode`, which makes a chunk read during the switch over-normalize
 /// (only a deliberate raw Ctrl-J can differ) rather than under-normalize.
+/// The invocation's ONE stdin reader, started on first use: only once a shell
+/// actually opened. A refused open must leave fd0 untouched, because the
+/// reader thread cannot be stopped and would swallow the keys of the ask
+/// menu (and of the retried attempt) that follows a refusal.
+pub(crate) struct LazyStdin {
+    cooked: Arc<AtomicBool>,
+    rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+impl LazyStdin {
+    pub(crate) fn new(cooked: Arc<AtomicBool>) -> Self {
+        LazyStdin { cooked, rx: None }
+    }
+    pub(crate) fn get(&mut self) -> &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+        let cooked = self.cooked.clone();
+        self.rx.get_or_insert_with(|| spawn_stdin_reader(cooked))
+    }
+}
+
 pub(crate) fn spawn_stdin_reader(
     cooked: Arc<AtomicBool>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
@@ -479,7 +498,7 @@ async fn pty_attach_once(
     interactive: bool,
     resume: bool,
     raw: &mut Option<RawGuard>,
-    stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    stdin_rx: &mut LazyStdin,
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
     cooked: &Arc<AtomicBool>,
@@ -557,6 +576,10 @@ async fn pty_attach_once(
             if !cmd.is_empty() {
                 ctl["cmd"] = json!(cmd);
             }
+            // The person chose to ask for access if this is refused.
+            if let Some(ask) = crate::access_ask::pty_ask().filter(|_| !resume) {
+                ctl["ask"] = ask.to_json();
+            }
             ctl
         })
         .await?;
@@ -605,7 +628,7 @@ async fn pty_attach_once(
     // On a reconnect raw is already on; the acceptor's buffer replay redraws the
     // screen cleanly anyway.
     if interactive && raw.is_none() {
-        scrub_typeahead(stdin_rx, pending);
+        scrub_typeahead(stdin_rx.get(), pending);
         *raw = Some(RawGuard::enable()?);
         // Only now is new input raw. The reader samples the flag after each
         // blocking read, so clearing it here narrows (but does not close) the
@@ -681,7 +704,7 @@ async fn pty_attach_once(
                     break;
                 }
             },
-            chunk = stdin_rx.recv(), if !stdin_done => match chunk {
+            chunk = stdin_rx.get().recv(), if !stdin_done => match chunk {
                 // Empty Vec = fd0 EOF: send the FIN once, then stop reading stdin but
                 // keep draining remote output until the shell actually closes.
                 Some(c) if c.is_empty() => { let _ = t_in.send_frame(sid, 0, &[]).await; stdin_done = true; }
@@ -792,7 +815,7 @@ async fn try_warm_pty(
     cmd: &str,
     interactive: bool,
     raw: &mut Option<RawGuard>,
-    stdin_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    stdin_rx: &mut LazyStdin,
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
     cooked: &Arc<AtomicBool>,
@@ -807,10 +830,7 @@ async fn try_warm_pty(
         Ok(sock) => sock,
         Err(Some(reason)) if reason.starts_with("refused:") => {
             let why = reason.trim_start_matches("refused:").trim();
-            return Some(Err(anyhow!(
-                "{}",
-                crate::refusal::explain("a shell", peer, why, None, None)
-            )));
+            return Some(Err(crate::access_ask::refused_from_reason("a shell", peer, why)));
         }
         Err(_) => return None, // no warm path; the cold path is the right answer
     };
@@ -819,7 +839,7 @@ async fn try_warm_pty(
             "tunlion: reusing warm link to '{peer}' for pty (no establish)"
         ));
         if raw.is_none() {
-            scrub_typeahead(stdin_rx, pending);
+            scrub_typeahead(stdin_rx.get(), pending);
             match RawGuard::enable() {
                 Ok(g) => *raw = Some(g),
                 Err(e) => return Some(Err(e)),
@@ -840,7 +860,7 @@ async fn try_warm_pty(
                 }
             }
         });
-        let r = pump_warm_pty_stdio(sock, stdin_rx, pending, received).await;
+        let r = pump_warm_pty_stdio(sock, stdin_rx.get(), pending, received).await;
         winch.abort();
         let r = match r {
             Ok(()) => warm_end_from(crate::ctl::warm_pty_end_reason(session).await),
@@ -856,7 +876,7 @@ async fn try_warm_pty(
         // the daemon bridge even though the socket itself just reaches EOF.
         // Ask for it so a one-shot exits nonzero with the reason instead of
         // reporting a clean shell exit.
-        let result = pump_warm_pty_one_shot(sock, stdin_rx, pending).await;
+        let result = pump_warm_pty_one_shot(sock, stdin_rx.get(), pending).await;
         match result {
             Ok(()) => match crate::ctl::warm_pty_end_reason(session).await {
                 Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Some(Err(anyhow::anyhow!("{reason}"))),
@@ -929,7 +949,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // stdin (non-interactive) is never normalized: its LF is the script's own
     // line ending.
     let cooked = Arc::new(AtomicBool::new(stdin_is_tty));
-    let mut stdin_rx = spawn_stdin_reader(cooked.clone());
+    let mut stdin_rx = LazyStdin::new(cooked.clone());
     let mut pending: Option<Vec<u8>> = None;
 
     // WARM FAST PATH: if the local `up` daemon already holds a (verified, direct)
@@ -1033,6 +1053,13 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // Cooked mode first: the message must not stair-step, and the
                 // exit below skips the guard's Drop.
                 drop(raw.take());
+                // An approval could lift it: hand it to the ask flow (which
+                // offers to ask on a terminal, or fails with the command that
+                // asks). Only before anything opened: a refusal of a REattach
+                // is the session ending, not a question to ask.
+                if !ever_connected && !warm_ended && crate::access_ask::is_askable_reason(&reason) {
+                    return Err(crate::access_ask::refused_from_reason("a shell", peer, &reason));
+                }
                 // The peer is up and said no. Nonzero with the reason; never a
                 // false success that would carry a `&&` pipeline forward.
                 // The remedy depends on WHICH refusal, and the acceptor's reason
@@ -1117,17 +1144,19 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         // printed_hints_name_verbs_that_exist gate caught it on
                         // merge, which is exactly what that gate is for.
                         //
-                        // The real shape: the attempt already queues a consent
-                        // request on the PEER, so there is nothing to type here.
-                        // What helps is knowing it was queued and how the other
-                        // side answers it.
+                        // A refused open queues nothing: asking is the person's
+                        // choice. Name the command that asks, and the one that
+                        // answers an ask on the other side.
                         crate::ui::problem(
                             &format!("tunlion shell: '{peer}' refused the shell"),
                             &reason,
                             &[
                                 format!(
-                                    "on {peer}, approve it: {}",
-                                    crate::ui::paint(crate::ui::Tone::Brand, "tunlion requests")
+                                    "to ask its owner for shell: {}",
+                                    crate::ui::paint(
+                                        crate::ui::Tone::Brand,
+                                        &format!("tunlion shell {} --request", crate::refusal::word(peer))
+                                    )
                                 ),
                                 format!(
                                     "or on {peer}, grant it outright: {}",

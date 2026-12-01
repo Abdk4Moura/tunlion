@@ -291,7 +291,7 @@ impl RecvLoop<'_> {
                     let expires = *expires;
                     let mut requests = host.requests_load();
                     host.requests_expire(&mut requests);
-                    if let Some(r) = requests.iter_mut().find(|r| r.id == id && r.status == "pending") {
+                    if let Some(r) = requests.iter_mut().find(|r| r.id == id && crate::consent::approvable_status(&r.status)) {
                         let peer = r.peer.clone();
                         let cap = r.capability.clone();
                         if let Some(bar) = host.request_bar(&peer) {
@@ -302,10 +302,10 @@ impl RecvLoop<'_> {
                             req.reject(&crate::consent::request_bar_refusal(id, &peer, bar)).await;
                         } else if cap != allow {
                             req.reject(&format!("request {id} is for '{cap}', not '{allow}'")).await;
-                        } else if !cap::grant_active(expires, cap::now_secs()) {
+                        } else if expires.is_some_and(|e| !cap::grant_active(e, cap::now_secs())) {
                             req.reject("grant expiry must be in the future").await;
-                        } else if let crate::consent::ApprovalEnd::Unchanged(held) =
-                            crate::consent::approval_end(host.existing_cap_end(&peer, &cap), expires)
+                        } else if let crate::consent::ApprovalEnd2::Unchanged(held) =
+                            crate::consent::approval_end_opt(host.existing_cap_end(&peer, &cap), expires)
                         {
                             // An approval only widens: what the device holds
                             // already lasts at least as long. Nothing is written.
@@ -313,11 +313,11 @@ impl RecvLoop<'_> {
                             r.granted_at = Some(cap::now_secs());
                             host.requests_save(&requests);
                             req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
-                        } else if let Err(e) = host.device_set_cap(&peer, &cap, true, Some(expires)) {
+                        } else if let Err(e) = host.device_set_cap(&peer, &cap, true, expires) {
                             req.reject(&format!("grant failed: {e}")).await;
-                        } else if let Err(e) = host.issue_signed_bounded_grant(&peer, &cap, expires).and_then(|signed| {
+                        } else if let Err(e) = expires.map_or(Ok(()), |expires| host.issue_signed_bounded_grant(&peer, &cap, expires).and_then(|signed| {
                             if signed { ports.store.mark_bounded_cap_source(&peer, &cap, "signed").map_err(|e| e.to_string()) } else { Ok(()) }
-                        }) {
+                        })) {
                             req.reject(&format!("signed grant failed: {e}")).await;
                         } else {
                             r.status = "approved".to_string();

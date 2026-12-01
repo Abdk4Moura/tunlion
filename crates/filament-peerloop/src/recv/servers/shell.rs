@@ -471,7 +471,9 @@ pub async fn open_pty(
             let who = d.device.as_deref().unwrap_or("<unverified>");
             conn.log
                 .say(&format!("l2: pty refused: {who}: {}", d.reason));
-            conn.host.enqueue_request_if_requestable(who, "shell");
+            // Filed only when this open asks; otherwise the newest is reported.
+            let mut d = d;
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
             let refusal = ports
                 .identity
                 .reinvite_refusal(d.refusal, d.device_pub.as_ref());

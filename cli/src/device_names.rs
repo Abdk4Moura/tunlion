@@ -177,9 +177,9 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
         v.map(|d| resolve_arg_in(&d, &known())).transpose()
     };
     Ok(match cmd {
-        Cmd::Shell { peer, ssh, args } => Cmd::Shell { peer: opt(peer, &mut known)?, ssh, args },
-        Cmd::Exec { peer, shell, tty, cwd, env, argv } => {
-            Cmd::Exec { peer: opt(peer, &mut known)?, shell, tty, cwd, env, argv }
+        Cmd::Shell { peer, ssh, request, for_, args } => Cmd::Shell { peer: opt(peer, &mut known)?, ssh, request, for_, args },
+        Cmd::Exec { peer, shell, tty, cwd, env, request, for_, argv } => {
+            Cmd::Exec { peer: opt(peer, &mut known)?, shell, tty, cwd, env, request, for_, argv }
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {
             // `reach dev:port` is refused by the verb itself with a pointer to

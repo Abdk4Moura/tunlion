@@ -347,7 +347,44 @@ pub(crate) fn viewport_window(sel: usize, len: usize, max: usize) -> (usize, usi
 }
 
 /// How many list rows a picker shows at once before it starts scrolling.
-pub(crate) const VIEWPORT: usize = 7;
+pub(crate) const VIEWPORT: usize = 5;
+
+/// The window after a move, scrolling only when the selection leaves it: ↓ on
+/// the last visible row moves the window by one, ↑ on a middle row moves
+/// nothing. `prev_first` is the window's first row before the move. Returns
+/// `(first, view, above, below)`. Pure.
+pub(crate) fn viewport_follow(prev_first: usize, sel: usize, len: usize, max: usize) -> (usize, usize, usize, usize) {
+    let view = max.max(1).min(len);
+    if view == 0 {
+        return (0, 0, 0, 0);
+    }
+    let sel = sel.min(len - 1);
+    let mut first = prev_first.min(len - view);
+    if sel < first {
+        first = sel;
+    } else if sel >= first + view {
+        first = sel + 1 - view;
+    }
+    (first, view, first, len - first - view)
+}
+
+/// Rows a picker shows: [`VIEWPORT`], or fewer on a short terminal (the
+/// header, the two scroll hints and the footer need their lines too).
+pub(crate) fn viewport_rows() -> usize {
+    viewport_rows_for(crossterm::terminal::size().ok().map(|(_, h)| h as usize))
+}
+
+/// [`viewport_rows`] for a terminal of `height` rows (None: unknown). Pure.
+pub(crate) fn viewport_rows_for(height: Option<usize>) -> usize {
+    match height {
+        Some(h) => h.saturating_sub(5).clamp(1, VIEWPORT),
+        None => VIEWPORT,
+    }
+}
+
+/// Letters for rows past the ninth, in order. j, k and q are the picker's own
+/// keys and are never handed out.
+const ROW_LETTERS: &str = "abcdefghilmnoprstuvwxyz";
 
 // --------------------------------------------------------------------------
 // The one picker. Every interactive choice in the CLI draws through here, so a
@@ -383,6 +420,10 @@ pub struct PickOpts<'a> {
     /// Which row starts selected (clamped), e.g. the finish row of a composer
     /// once something is chosen, so Enter alone completes the common path.
     pub initial: usize,
+    /// One letter per row (same order as the items): pressing it chooses that
+    /// row at once, and it is shown dim at the row's right as its hint. When
+    /// set, rows carry no digits and the hint line is only `esc cancel`.
+    pub item_keys: &'a [char],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,11 +439,27 @@ pub enum Picked {
 /// The digit that answers item `i` directly, when the list is short enough for
 /// one keystroke per item and the digit is not already a hint key. Pure.
 pub(crate) fn digit_for(i: usize, len: usize, hints: &[(char, &str)]) -> Option<char> {
-    if len > 9 || i >= len {
+    if i >= len {
         return None;
     }
-    let d = char::from(b'1' + i as u8);
-    (!hints.iter().any(|(h, _)| *h == d)).then_some(d)
+    if i < 9 {
+        let d = char::from(b'1' + i as u8);
+        return (!hints.iter().any(|(h, _)| *h == d)).then_some(d);
+    }
+    // Past nine rows a letter, never a two-key number: one keystroke each.
+    ROW_LETTERS.chars().filter(|c| !hints.iter().any(|(h, _)| h == c)).nth(i - 9)
+}
+
+/// A row of a lettered menu: the label padded to `width`, then its letter.
+/// Pure (no color), so tests pin the layout.
+pub(crate) fn keyed_label(label: &str, key: char, width: usize) -> String {
+    let pad = width.saturating_sub(label.chars().count());
+    format!("{label}{}  {key}", " ".repeat(pad))
+}
+
+/// The row a letter chooses in a lettered menu, if any. Case-insensitive. Pure.
+pub(crate) fn row_for_key(keys: &[char], c: char) -> Option<usize> {
+    keys.iter().position(|k| k.eq_ignore_ascii_case(&c))
 }
 
 /// The hint line under a list, as plain text. Pure, so tests pin the wording.
@@ -411,6 +468,11 @@ pub(crate) fn hint_line(len: usize, hints: &[(char, &str)]) -> String {
     if digit_for(0, len, hints).is_some() {
         let last = len.min(9);
         line.push_str(&if last == 1 { " \u{b7} 1 picks".to_string() } else { format!(" \u{b7} 1-{last} pick") });
+    }
+    if len > 9 {
+        if let (Some(a), Some(z)) = (digit_for(9, len, hints), digit_for(len - 1, len, hints)) {
+            line.push_str(&if a == z { format!(" \u{b7} {a} picks row 10") } else { format!(" \u{b7} {a}-{z} pick") });
+        }
     }
     for (k, label) in hints {
         line.push_str(&format!(" \u{b7} {k} {label}"));
@@ -443,9 +505,9 @@ pub(crate) fn term_width() -> usize {
 /// and on a Windows console that is slow enough to watch the menu paint itself
 /// top to bottom on every arrow press: the redraw, not the layout, is what read
 /// as heavy.
-fn render_picker(header: &str, items: &[String], sel: usize, prev: usize, hints: &[(char, &str)]) -> usize {
+fn render_picker(header: &str, items: &[String], sel: usize, prev: usize, hints: &[(char, &str)], keys: &[char], first: usize) -> usize {
     let width = term_width().saturating_sub(4);
-    let (first, view, above, below) = viewport_window(sel, items.len(), VIEWPORT);
+    let (first, view, above, below) = viewport_follow(first, sel, items.len(), viewport_rows());
     let dim = ui::tone_code(ui::Tone::Dim);
     let reset = ui::tone_reset();
     let mut frame = String::with_capacity(256 + items.len() * 64);
@@ -458,14 +520,26 @@ fn render_picker(header: &str, items: &[String], sel: usize, prev: usize, hints:
         drawn += 1;
     }
     if above > 0 {
-        frame.push_str(&format!("\r\x1b[2K  {dim}\u{2191} {above} more{reset}\r\n"));
+        frame.push_str(&format!("\r\x1b[2K  {dim}\u{2191} {above} above{reset}\r\n"));
         drawn += 1;
     }
+    let label_w = items.iter().map(|s| s.chars().count()).max().unwrap_or(0);
     for (i, it) in items.iter().enumerate().skip(first).take(view) {
-        let digit = digit_for(i, items.len(), hints)
-            .map(|d| format!("{dim}{d}{reset} "))
-            .unwrap_or_default();
-        let text = fit(it, width.saturating_sub(4));
+        let digit = if keys.is_empty() {
+            digit_for(i, items.len(), hints)
+                .map(|d| format!("{dim}{d}{reset} "))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text = match keys.get(i) {
+            Some(k) => {
+                let row = keyed_label(&fit(it, width.saturating_sub(8)), *k, label_w);
+                let (label, key) = row.split_at(row.len() - k.len_utf8());
+                format!("{label}{dim}{key}{reset}")
+            }
+            None => fit(it, width.saturating_sub(4)),
+        };
         if i == sel {
             let c = ui::tone_code(ui::Tone::Brand);
             frame.push_str(&format!("\r\x1b[2K  {c}\u{276f}{reset} {digit}{c}{text}{reset}\r\n"));
@@ -478,8 +552,12 @@ fn render_picker(header: &str, items: &[String], sel: usize, prev: usize, hints:
         frame.push_str(&format!("\r\x1b[2K  {dim}\u{2193} {below} more{reset}\r\n"));
         drawn += 1;
     }
-    frame.push_str(&format!("\r\x1b[2K  {dim}{}{reset}\r\n", fit(&hint_line(items.len(), hints), width)));
+    let hint = if keys.is_empty() { hint_line(items.len(), hints) } else { "esc cancel".to_string() };
+    frame.push_str(&format!("\r\x1b[2K  {dim}{}{reset}\r\n", fit(&hint, width)));
     drawn += 1;
+    // The scroll hints come and go as the window moves: clear what the last,
+    // taller frame left under this one.
+    frame.push_str("\x1b[J");
     write_frame(&frame);
     drawn
 }
@@ -530,12 +608,16 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
     let _guard = RawGuard::enable_inline()?;
     let mut sel = opts.initial.min(items.len() - 1);
     let mut drawn = 0usize;
+    // The window's first row, carried between frames so it scrolls by one at
+    // its edges instead of re-centring.
+    let mut first = viewport_follow(0, sel, items.len(), viewport_rows()).0;
     let outcome = loop {
         if stopped() {
             break Picked::Cancelled;
         }
         let first_paint = drawn == 0;
-        drawn = render_picker(header, items, sel, drawn, opts.hints);
+        first = viewport_follow(first, sel, items.len(), viewport_rows()).0;
+        drawn = render_picker(header, items, sel, drawn, opts.hints, opts.item_keys, first);
         if first_paint {
             ui::timing(&format!("menu drawn: {}", if header.is_empty() { items[0].as_str() } else { header }));
         }
@@ -560,10 +642,19 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
         match k.code {
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Picked::Interrupted,
             KeyCode::Char('\u{3}') => break Picked::Interrupted,
+            KeyCode::Char(c)
+                if (k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT)
+                    && row_for_key(opts.item_keys, c).is_some_and(|i| i < items.len()) =>
+            {
+                let i = row_for_key(opts.item_keys, c).unwrap_or(0);
+                break Picked::Item(i);
+            }
             KeyCode::Up | KeyCode::Char('k') => sel = if sel == 0 { items.len() - 1 } else { sel - 1 },
             KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1) % items.len(),
             KeyCode::Home => sel = 0,
             KeyCode::End => sel = items.len() - 1,
+            KeyCode::PageUp => sel = sel.saturating_sub(viewport_rows()),
+            KeyCode::PageDown => sel = (sel + viewport_rows()).min(items.len() - 1),
             KeyCode::Enter => break Picked::Item(sel),
             KeyCode::Esc | KeyCode::Char('q') => break Picked::Cancelled,
             KeyCode::Char(c) if k.modifiers.is_empty() && opts.hints.iter().any(|(h, _)| *h == c) => {
@@ -571,7 +662,10 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
             }
             KeyCode::Char(c) if k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT => {
                 if let Some(i) = (0..items.len()).find(|&i| digit_for(i, items.len(), opts.hints) == Some(c)) {
+                    // Show the choice (scrolled into view) before running it.
                     sel = i;
+                    first = viewport_follow(first, sel, items.len(), viewport_rows()).0;
+                    drawn = render_picker(header, items, sel, drawn, opts.hints, opts.item_keys, first);
                     break Picked::Item(i);
                 }
             }
@@ -1152,5 +1246,54 @@ mod viewport_tests {
     #[test]
     fn an_empty_list_is_not_a_panic() {
         assert_eq!(viewport_window(0, 0, 7), (0, 0, 0, 0));
+        assert_eq!(super::viewport_follow(3, 0, 0, 5), (0, 0, 0, 0));
+    }
+
+    use super::{digit_for, hint_line, viewport_follow, viewport_rows_for};
+
+    #[test]
+    fn down_on_the_last_visible_row_scrolls_by_one_and_up_inside_does_not() {
+        // 12 rows, 5 visible, sitting on the last visible row (4).
+        assert_eq!(viewport_follow(0, 4, 12, 5), (0, 5, 0, 7));
+        // Down: the window moves by one, in place.
+        assert_eq!(viewport_follow(0, 5, 12, 5), (1, 5, 1, 6));
+        // Up to a row still visible: the window stays.
+        assert_eq!(viewport_follow(1, 4, 12, 5), (1, 5, 1, 6));
+        // Up past the top edge: by one again.
+        assert_eq!(viewport_follow(1, 0, 12, 5), (0, 5, 0, 7));
+        // End, and the wrap from the last row to the first.
+        assert_eq!(viewport_follow(0, 11, 12, 5), (7, 5, 7, 0));
+        assert_eq!(viewport_follow(7, 0, 12, 5), (0, 5, 0, 7));
+    }
+
+    #[test]
+    fn a_number_or_letter_jumps_to_a_hidden_row_and_scrolls_it_into_view() {
+        // Row 9 (key '9') and row 11 (the second letter) are out of sight.
+        assert_eq!(digit_for(8, 12, &[]), Some('9'));
+        assert_eq!(digit_for(9, 12, &[]), Some('a'));
+        assert_eq!(digit_for(11, 12, &[]), Some('c'));
+        assert_eq!(viewport_follow(0, 11, 12, 5).0, 7);
+        assert_eq!(viewport_follow(0, 8, 12, 5), (4, 5, 4, 3));
+        // A letter a menu already uses is skipped, never shared.
+        assert_eq!(digit_for(9, 12, &[('a', "all")]), Some('b'));
+        // The picker's own keys are never handed out.
+        for i in 9..32 {
+            assert!(!matches!(digit_for(i, 32, &[]), Some('j' | 'k' | 'q')), "row {i}");
+        }
+    }
+
+    #[test]
+    fn the_footer_names_the_keys_that_work() {
+        assert_eq!(hint_line(4, &[]), "\u{2191}\u{2193} move \u{b7} \u{23ce} choose \u{b7} 1-4 pick \u{b7} esc back");
+        assert_eq!(hint_line(12, &[]), "\u{2191}\u{2193} move \u{b7} \u{23ce} choose \u{b7} 1-9 pick \u{b7} a-c pick \u{b7} esc back");
+    }
+
+    #[test]
+    fn a_short_terminal_shows_fewer_rows() {
+        assert_eq!(viewport_rows_for(None), 5);
+        assert_eq!(viewport_rows_for(Some(40)), 5);
+        assert_eq!(viewport_rows_for(Some(10)), 5);
+        assert_eq!(viewport_rows_for(Some(8)), 3);
+        assert_eq!(viewport_rows_for(Some(3)), 1);
     }
 }

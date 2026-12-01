@@ -299,7 +299,7 @@ impl RecvLoop<'_> {
             // exists; only this path failed to send it. Measured across three
             // machines, not inferred.
             #[cfg(unix)]
-            Some("shell-bootstrap") if !self.l2_enabled => self.on_shell_bootstrap_unserved(pid).await?,
+            Some("shell-bootstrap") if !self.l2_enabled => self.on_shell_bootstrap_unserved(pid, v).await?,
             #[cfg(feature = "ssh-bootstrap")]
             Some("shell-bootstrap") if self.l2_enabled => self.on_shell_bootstrap(pid, v, event_source).await?,
             #[cfg(not(feature = "ssh-bootstrap"))]

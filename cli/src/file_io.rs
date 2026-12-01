@@ -175,24 +175,16 @@ pub(crate) fn read_owner_only_fd(_fd: i32) -> Result<String> {
 }
 
 pub(crate) fn parse_duration_secs(input: &str) -> Result<u64> {
-    let (number, unit) = input.trim().split_at(input.trim().len().saturating_sub(1));
-    let value: u64 = number
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid duration '{input}'"))?;
-    let multiplier = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        _ => bail!("invalid duration '{input}', use e.g. 30m, 1h, or 1d"),
-    };
-    let seconds = value
-        .checked_mul(multiplier)
-        .ok_or_else(|| anyhow::anyhow!("duration too large"))?;
-    if seconds == 0 {
-        bail!("duration must be greater than zero");
+    // One parser for every duration flag: the same forms everywhere, and a
+    // mistyped one is answered with the forms that work (it said only
+    // "invalid duration '1hr'").
+    match crate::ask_window::duration_secs(input) {
+        Some(s) => Ok(s),
+        None if input.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0" => {
+            bail!("duration must be greater than zero (for example 30m, 1h, 2d or 2w)")
+        }
+        None => bail!("invalid duration '{}': use a number and a unit, for example 30s, 30m, 1h, 2d or 2w", input.trim()),
     }
-    Ok(seconds)
 }
 
 /// CLI handler for `tunlion ephemeral`

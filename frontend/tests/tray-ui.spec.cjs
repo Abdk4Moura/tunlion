@@ -5,7 +5,8 @@
 //   1. the secret in the #fragment does not sign in or stays in the address bar;
 //   2. the header does not count online devices, or more than 6 devices are
 //      listed without the "All N devices and people" row;
-//   3. Accept does not send approve with the ask's id, capability and 1d, or
+//   3. Accept does not send approve with the ask's id, capability and the
+//      window it asked for (1h when it named none), or
 //      Decline does not send deny with its id;
 //   4. Details does not open the window on Asks, or a device row does not
 //      open that device's page;
@@ -69,7 +70,7 @@ function seed(extra = 0) {
     me: { name: 'laptop', owner: true, identity: true },
     daemon: { running: true, answering: true },
     devices, perms, ladder: [], invitations: [],
-    requests: [{ id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago' }, { id: 9, peer: 'web-vps', capability: 'mount', ago: '1h ago' }],
+    requests: [{ id: 7, peer: 'jane-phone', capability: 'shell', ago: '3m ago', wants: '3d' }, { id: 9, peer: 'web-vps', capability: 'mount', ago: '1h ago' }],
     history: [],
   };
 }
@@ -185,7 +186,7 @@ function startServer() {
   await p.getByTestId('tray-accept').first().click();
   await p.getByTestId('tray-status').waitFor();
   const ap = state.acts.find((a) => a.verb === 'approve');
-  if (!ap || ap.id !== 7 || ap.cap !== 'shell' || ap.for !== '1d') fail(`approve sent ${JSON.stringify(ap)}`);
+  if (!ap || ap.id !== 7 || ap.cap !== 'shell' || ap.for !== '3d') fail(`approve sent ${JSON.stringify(ap)}`);
   if (!(await p.getByTestId('tray-status').getByText(/Applied on laptop/).count())) fail('Accept did not say it applied');
   await shot('accepted');
   await p.getByTestId('tray-decline').first().click();
@@ -194,7 +195,7 @@ function startServer() {
   if (!dn || dn.id !== 9 || Object.keys(dn).length !== 2) fail(`deny sent ${JSON.stringify(dn)}`);
   if (!(await p.getByText('Declined. Nothing changed.').count())) fail('Decline did not say nothing changed');
   if (await p.getByTestId('asks').count()) fail('answered asks are still listed');
-  ok('Accept sends approve {id, cap, 1d}; Decline sends deny {id}');
+  ok('Accept sends approve {id, cap, the asked 3d}; Decline sends deny {id}');
 
   // 5b. extend (after the asks, so its status line is not mistaken for theirs)
   const ext = p.getByTestId('tray-extend').first();

@@ -158,20 +158,45 @@ export default function Dashboard() {
   )
 }
 
+// The window an Accept grants by default: what the device asked for, else
+// 1 hour (the CLI's bare `requests approve`). An ask for no end is shown as
+// such and needs a second, explicit confirm; it is never the silent default.
+export function askDefault(a) {
+  return a && a.wants ? a.wants : '1h'
+}
+
+const ASK_FOR = [['1h', '1 hour'], ['1d', '1 day'], ['7d', '7 days'], ['30d', '30 days']]
+
+function askOptions(a) {
+  const opts = ASK_FOR.slice()
+  if (a.wants && a.wants !== 'never' && !opts.some(([v]) => v === a.wants)) opts.unshift([a.wants, a.wants + ' (asked)'])
+  if (a.wants === 'never') opts.push(['never', 'No end'])
+  return opts
+}
+
 function AskCard({ a, A }) {
   const { T } = useT()
-  const [dur, setDur] = React.useState('1d')
+  const [dur, setDur] = React.useState(askDefault(a))
+  const [sure, setSure] = React.useState(false)
   const me = A.state.me.name
+  const asked = a.wants === 'never' ? 'with NO END' : a.wants ? `for ${a.wants}` : ''
+  const accept = () => {
+    if (dur === 'never' && !sure) { setSure(true); return }
+    setSure(false)
+    A.run('approve', { id: a.id, cap: a.capability, for: dur }, dur === 'never'
+      ? `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} here until you revoke it.`
+      : `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} here for ${dur}.`)
+  }
   return (
     <div data-testid="ask" style={{ display: 'grid', gap: 10, padding: '14px 0', borderBottom: '1px solid ' + T.rule }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         <Mark size={18} anim="knock" />
-        <span style={{ fontSize: 15, flex: 1, minWidth: 200 }}><b>{a.peer}</b> asks for {capWord(a.capability)} on {me}</span>
+        <span style={{ fontSize: 15, flex: 1, minWidth: 200 }}><b>{a.peer}</b> asks for {capWord(a.capability)} on {me}{asked && <span data-testid="ask-window" style={{ color: a.wants === 'never' ? T.warn : T.sub }}> {asked}</span>}</span>
         <span style={{ fontSize: 12.5, color: T.sub }}>{a.ago}</span>
       </div>
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <div style={{ minWidth: 240 }}><Seg label="For how long" value={dur} onChange={setDur} options={[['1h', '1 hour'], ['1d', '1 day'], ['7d', '7 days'], ['30d', '30 days']]} /></div>
-        <Btn kind="pri" small testid="ask-accept" onClick={() => A.run('approve', { id: a.id, cap: a.capability, for: dur }, `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} here for ${dur}.`)}>Accept</Btn>
+        <div style={{ minWidth: 240 }}><Seg label="For how long" value={dur} onChange={(v) => { setDur(v); setSure(false) }} options={askOptions(a)} /></div>
+        <Btn kind="pri" small testid="ask-accept" onClick={accept}>{dur === 'never' ? (sure ? 'Yes, no end' : 'Accept with no end') : 'Accept'}</Btn>
         <Btn small onClick={() => A.run('deny', { id: a.id }, 'Declined. Nothing changed.')}>Decline</Btn>
       </div>
       <span style={{ fontSize: 12.5, color: T.sub }}>{me} is the device being reached, so Accept applies here at once.</span>

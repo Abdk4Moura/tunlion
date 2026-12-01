@@ -19,7 +19,12 @@ const THEMES = {
 }
 // An ask accepted from the tray is allowed for one day. Details opens
 // the window, where the other lengths are.
-const ACCEPT_FOR = '1d'
+// The tray's one-click Accept grants what the device asked for, else 1 hour
+// (the CLI's bare `requests approve`). An ask for no end is never granted in
+// one click: the tray grants 1 hour, and the dashboard confirms "no end".
+export function trayFor(a) {
+  return a && a.wants && a.wants !== 'never' ? a.wants : '1h'
+}
 const EXTEND_DAYS = 7
 const ENDED_TEXT = 'This invitation has ended; send a new code.'
 const ENDED_RE = /invitation has ended/
@@ -180,12 +185,12 @@ function Main({ S, go, codeWaiting, onQuit, say, msg }) {
   const answer = async (a, yes) => {
     setBusy(a.id)
     const r = yes
-      ? await act('approve', { id: a.id, cap: a.capability, for: ACCEPT_FOR })
+      ? await act('approve', { id: a.id, cap: a.capability, for: trayFor(a) })
       : await act('deny', { id: a.id })
     setBusy(null)
     await S.refresh()
     if (!r.ok) say({ bad: true, text: r.error || r.message || 'That did not work.' })
-    else say(yes ? { ok: true, text: `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} for 1 day.` } : { text: 'Declined. Nothing changed.' })
+    else say(yes ? { ok: true, text: `Applied on ${me}. ${a.peer} can use ${capWord(a.capability)} for ${trayFor(a)}.` } : { text: 'Declined. Nothing changed.' })
   }
   return (
     <div data-testid="tray-main">

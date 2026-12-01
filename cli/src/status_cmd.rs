@@ -22,7 +22,6 @@ use crate::format_approval_expiry;
 use crate::identity;
 use crate::identity_flow::local_device_cert;
 use crate::local_request;
-use crate::parse_duration_secs;
 use crate::pidfile;
 use crate::request_entries;
 use crate::ui;
@@ -625,12 +624,41 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             allow,
             duration,
         }) => {
-            let expires =
-                crate::capability::now_secs().saturating_add(parse_duration_secs(&duration)?);
+            let now = crate::capability::now_secs();
+            let req = local_request(id);
+            // What to grant: the capability asked for, unless --allow names
+            // one (which must still match it; the daemon checks).
+            let allow = match (allow, req.as_ref()) {
+                (Some(a), _) => a,
+                (None, Some(r)) => r.capability.clone(),
+                (None, None) => return Err(request_reply_missing(id, "approve")),
+            };
+            let asked = req.as_ref().and_then(|r| r.ask());
+            let plan = approve_window(duration.as_deref(), asked, now, approve_can_confirm())
+                .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e))?;
+            let window = match plan {
+                ApprovePlan::Grant(w) => w,
+                ApprovePlan::ConfirmNoEnd => {
+                    let peer = req.as_ref().map(|r| r.peer.as_str()).unwrap_or("the device");
+                    if confirm_no_end(peer, &allow)? {
+                        filament_peerloop::consent::Ask::NoEnd
+                    } else {
+                        return Err(crate::exit_codes::err(
+                            crate::exit_codes::ExitKind::Denied,
+                            format!("Nothing granted. To grant a bounded window instead: tunlion requests approve {id} --for 1d"),
+                        ));
+                    }
+                }
+            };
+            let expires = match window {
+                filament_peerloop::consent::Ask::For(s) => Some(now.saturating_add(s)),
+                filament_peerloop::consent::Ask::NoEnd => None,
+            };
+            let why_window = window_reason(duration.is_some(), asked, window);
             // A revoked, forgotten or expired device cannot be let in by a
             // grant: the gate refuses it first. Approving used to exit 0 with
             // "ok ... can act as you" while every open was still refused.
-            if let Some(req) = local_request(id) {
+            if let Some(req) = req {
                 if let Some(bar) = crate::request_bar(&req.peer) {
                     crate::withdraw_requests_for(&req.peer);
                     return Err(crate::exit_codes::err(
@@ -654,12 +682,23 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 Some(v) => {
                     let peer = v.get("peer").and_then(|v| v.as_str());
                     let cap = v.get("capability").and_then(|v| v.as_str());
-                    let granted = v.get("expires").and_then(|v| v.as_u64());
+                    // `expires: null` is a grant with no end (only after the
+                    // owner confirmed it); absent is a malformed reply.
+                    let granted = match v.get("expires") {
+                        Some(Value::Null) if expires.is_none() => Some(None),
+                        Some(e) => e.as_u64().map(Some),
+                        None => None,
+                    };
                     match (peer, cap, granted) {
                         (Some(peer), Some(cap), Some(granted_expires)) => {
-                            let expiry = format_approval_expiry(granted_expires);
-                            ui::say(&fleet_ui::requests::render_approve_success(
-                                peer, cap, &expiry,
+                            let expiry = match granted_expires {
+                                Some(t) => format_approval_expiry(t),
+                                None => "you revoke it (NO END)".to_string(),
+                            };
+                            ui::say(&format!(
+                                "{} {}",
+                                fleet_ui::requests::render_approve_success(peer, cap, &expiry),
+                                ui::paint(ui::Tone::Dim, &format!("({why_window})"))
                             ));
                         }
                         // The daemon said ok but the reply does not say what
@@ -701,6 +740,85 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a `requests approve` grants. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovePlan {
+    Grant(filament_peerloop::consent::Ask),
+    /// The ask was for NO END and no `--for` was given: a person must
+    /// confirm it at a terminal. Never granted silently.
+    ConfirmNoEnd,
+}
+
+/// The window for an approval: `--for` when given (which overrides the ask
+/// either way); else what was asked; else one hour. An asked "no end" with
+/// no `--for` needs confirming at a terminal (`can_confirm`), and without
+/// one it is refused with the command that grants it on purpose. Pure.
+pub(crate) fn approve_window(
+    for_: Option<&str>,
+    asked: Option<filament_peerloop::consent::Ask>,
+    now: u64,
+    can_confirm: bool,
+) -> Result<ApprovePlan, String> {
+    if let Some(w) = for_ {
+        return crate::ask_window::parse_window(w, now, true).map(ApprovePlan::Grant).map_err(|e| format!("--for: {e}"));
+    }
+    match filament_peerloop::consent::default_approval_secs(asked) {
+        Some(s) => Ok(ApprovePlan::Grant(filament_peerloop::consent::Ask::For(s))),
+        None if can_confirm => Ok(ApprovePlan::ConfirmNoEnd),
+        None => Err(
+            "this request asks for access with NO END, which is never granted without saying so. \
+             Grant it on purpose with `--for never`, or bound it, e.g. `--for 1d`"
+                .to_string(),
+        ),
+    }
+}
+
+/// The parenthetical after a successful approve: which window, and why. Pure.
+pub(crate) fn window_reason(
+    typed: bool,
+    asked: Option<filament_peerloop::consent::Ask>,
+    window: filament_peerloop::consent::Ask,
+) -> String {
+    let w = crate::ask_window::short(window);
+    if typed {
+        format!("{w}, as you chose with --for")
+    } else if asked.is_some() {
+        format!("{w}, the window it asked for; --for changes it")
+    } else {
+        format!("{w}, the default; --for changes it")
+    }
+}
+
+/// May `requests approve` ask a person to confirm? A terminal on both ends,
+/// and not `--no-interactive` / TUNLION_NONINTERACTIVE. `--yes` does NOT
+/// count: "no end" is only ever granted by a person or by `--for never`.
+fn approve_can_confirm() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+        && !crate::NO_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var_os("TUNLION_NONINTERACTIVE").is_none()
+}
+
+/// The two-choice confirm for an asked "no end": y grants it, n (the default)
+/// grants nothing.
+fn confirm_no_end(peer: &str, cap: &str) -> Result<bool> {
+    let what = if cap == "shell" { "OWNER-EQUIVALENT shell" } else { cap };
+    ui::say(&format!("  {peer} asks for {what} with NO END (until you revoke it). Grant with no end?"));
+    let items = ["Grant with no end".to_string(), "Don't grant".to_string()];
+    let picked = crate::codeentry::pick_opts(
+        "",
+        &items,
+        crate::codeentry::PickOpts {
+            collapse: Some(crate::codeentry::Collapse::Summary),
+            item_keys: &['y', 'n'],
+            initial: 1,
+            ..Default::default()
+        },
+    )?;
+    Ok(picked == crate::codeentry::Picked::Item(0))
 }
 
 /// Why an approve/deny got no ok reply, as an error (nonzero exit). The two
@@ -998,5 +1116,43 @@ pub(crate) fn detach_failure_kind(tail: &[String]) -> crate::exit_codes::ExitKin
         crate::exit_codes::ExitKind::Network => crate::exit_codes::ExitKind::Network,
         crate::exit_codes::ExitKind::TlsCertificate => crate::exit_codes::ExitKind::TlsCertificate,
         _ => crate::exit_codes::ExitKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod approve_window_tests {
+    use super::{ApprovePlan, approve_window, window_reason};
+    use filament_peerloop::consent::Ask;
+
+    const NOW: u64 = 1_796_032_800;
+
+    #[test]
+    fn a_bare_approve_grants_the_asked_window_or_one_hour() {
+        assert_eq!(approve_window(None, None, NOW, false), Ok(ApprovePlan::Grant(Ask::For(3600))));
+        assert_eq!(approve_window(None, Some(Ask::For(3 * 86400)), NOW, false), Ok(ApprovePlan::Grant(Ask::For(3 * 86400))));
+    }
+
+    #[test]
+    fn an_asked_no_end_is_confirmed_on_a_terminal_and_refused_off_one() {
+        assert_eq!(approve_window(None, Some(Ask::NoEnd), NOW, true), Ok(ApprovePlan::ConfirmNoEnd));
+        let e = approve_window(None, Some(Ask::NoEnd), NOW, false).unwrap_err();
+        assert!(e.contains("--for never"), "{e}");
+        // Typed on purpose, it is granted either way.
+        assert_eq!(approve_window(Some("never"), Some(Ask::NoEnd), NOW, false), Ok(ApprovePlan::Grant(Ask::NoEnd)));
+    }
+
+    #[test]
+    fn the_approver_overrides_the_window() {
+        assert_eq!(approve_window(Some("2h"), Some(Ask::For(86400)), NOW, false), Ok(ApprovePlan::Grant(Ask::For(7200))));
+        assert_eq!(approve_window(Some("1h"), Some(Ask::NoEnd), NOW, true), Ok(ApprovePlan::Grant(Ask::For(3600))));
+        let e = approve_window(Some("1hr"), None, NOW, false).unwrap_err();
+        assert!(e.contains(crate::ask_window::FORMS), "{e}");
+    }
+
+    #[test]
+    fn the_success_line_says_which_window_and_why() {
+        assert_eq!(window_reason(false, None, Ask::For(3600)), "1h, the default; --for changes it");
+        assert_eq!(window_reason(false, Some(Ask::For(86400)), Ask::For(86400)), "1d, the window it asked for; --for changes it");
+        assert_eq!(window_reason(true, Some(Ask::For(86400)), Ask::For(7200)), "2h, as you chose with --for");
     }
 }

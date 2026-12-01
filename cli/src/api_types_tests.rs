@@ -64,7 +64,7 @@ fn state() {
         now: 1792000000,
         ok: true,
         perms: vec!["p".into()],
-        requests: vec![Ask { ago: "3m ago".into(), capability: "shell".into(), id: 7, peer: "jane-phone".into() }],
+        requests: vec![Ask { ago: "3m ago".into(), capability: "shell".into(), id: 7, peer: "jane-phone".into(), wants: None }],
     };
     pin(
         &s,
@@ -125,7 +125,7 @@ fn requests_report() {
     pin(
         &RequestsReport {
             api_version: API_VERSION,
-            asks: vec![Ask { ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into() }],
+            asks: vec![Ask { ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts { online: Some(1), total: 3 },
             ending_soon: vec![EndingSoon { caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
             ok: true,

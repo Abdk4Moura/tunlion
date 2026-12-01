@@ -14,6 +14,31 @@ pub struct RequestEntry {
     pub via: Option<String>,   // omitted when request provenance is unavailable
     pub fingerprint: Option<String>,
     pub is_deliberate: bool,
+    /// What it asked for, and the time it asked (the asked window is shown
+    /// from then: "for 3 days, until Thu 4 Dec 04:15 UTC").
+    pub wants: Option<filament_peerloop::consent::Ask>,
+    pub asked_at: u64,
+    /// The access the device already holds for this capability, when some
+    /// but not all of the ask is covered: `Some(end)`.
+    pub holds_until: Option<u64>,
+}
+
+/// The approve command a row suggests: the bare form, which grants what was
+/// asked. An ask for no end needs `--for never` (or a terminal) on purpose,
+/// so that row names it. Pure.
+pub fn approve_command(r: &RequestEntry) -> String {
+    match r.wants {
+        Some(filament_peerloop::consent::Ask::NoEnd) => format!("tunlion requests approve {} --for never", r.id),
+        _ => format!("tunlion requests approve {}", r.id),
+    }
+}
+
+/// The asked window in words. Pure.
+pub fn asked_window(r: &RequestEntry) -> String {
+    match r.wants {
+        Some(ask) => crate::ask_window::window_phrase(ask, r.asked_at),
+        None => "no window named (approve grants 1 hour)".to_string(),
+    }
 }
 
 /// Render the full requests list.
@@ -27,14 +52,17 @@ pub fn render_requests(requests: &[RequestEntry]) -> String {
         format!(
             "  {} {}",
             ui::paint(Tone::Bold, &format!("{count}")),
-            ui::paint(Tone::Dim, if count == 1 { "waiting" } else { "waiting" }),
+            ui::paint(Tone::Dim, "waiting"),
         ),
         format!("  {}", ui::paint(Tone::Dim, "updated just now")),
         String::new(),
     ];
 
-    for (i, r) in requests.iter().enumerate() {
-        let idx = i + 1;
+    for r in requests.iter() {
+        // The row is labelled with the request's own id: the number every
+        // command takes. A list position changes as asks come and go; the id
+        // the owner reads must be the id the command acts on.
+        let idx = r.id;
         let cap_display = if r.is_deliberate {
             format!("{} {}", capability_label(&r.capability), ui::paint(Tone::Warn, ui::glyph_warn()))
         } else {
@@ -51,6 +79,21 @@ pub fn render_requests(requests: &[RequestEntry]) -> String {
         } else {
             lines.push(format!("         asked {}", r.ago));
         }
+        let window = asked_window(r);
+        lines.push(format!(
+            "         {}",
+            if matches!(r.wants, Some(filament_peerloop::consent::Ask::NoEnd)) {
+                ui::paint(Tone::Warn, &window)
+            } else {
+                window
+            }
+        ));
+        if let Some(t) = r.holds_until {
+            lines.push(format!(
+                "         {}",
+                ui::paint(Tone::Dim, &format!("already has it until {}; approving extends it", crate::ask_window::end_text(t)))
+            ));
+        }
 
         if let Some(ref fp) = r.fingerprint {
             lines.push(format!("         fingerprint {fp} [compare]"));
@@ -64,13 +107,13 @@ pub fn render_requests(requests: &[RequestEntry]) -> String {
             ));
             lines.push(format!(
                 "         [ {} ]   [ {} ]",
-                ui::paint(Tone::Bold, &format!("tunlion requests approve {} --allow {} --for 1h", r.id, r.capability)),
+                ui::paint(Tone::Bold, &approve_command(r)),
                 ui::paint(Tone::Dim, &format!("tunlion requests deny {}", r.id)),
             ));
         } else {
             lines.push(format!(
                 "         [ {} ]   [ {} ]",
-                ui::paint(Tone::Bold, &format!("tunlion requests approve {} --allow {} --for 1h", r.id, r.capability)),
+                ui::paint(Tone::Bold, &approve_command(r)),
                 ui::paint(Tone::Dim, &format!("tunlion requests deny {}", r.id)),
             ));
         }
@@ -166,6 +209,9 @@ mod tests {
                 via: Some("via one-time word \"amber-lantern-ferry\"".into()),
                 fingerprint: Some("7f3a 9c21...".into()),
                 is_deliberate: false,
+                wants: None,
+                asked_at: 0,
+                holds_until: None,
             },
             RequestEntry {
                 id: 2,
@@ -175,6 +221,9 @@ mod tests {
                 via: Some("introduced by carol".into()),
                 fingerprint: None,
                 is_deliberate: true,
+                wants: None,
+                asked_at: 0,
+                holds_until: None,
             },
         ];
         let s = render_requests(&requests);
@@ -197,6 +246,9 @@ mod tests {
                 via: None,
                 fingerprint: Some("7f3a 9c21...".into()),
                 is_deliberate: false,
+                wants: None,
+                asked_at: 0,
+                holds_until: None,
             },
         ];
         let s = render_requests(&requests);
@@ -215,6 +267,9 @@ mod tests {
                 via: Some("introduced by carol".into()),
                 fingerprint: None,
                 is_deliberate: true,
+                wants: None,
+                asked_at: 0,
+                holds_until: None,
             },
         ];
         let s = render_requests(&requests);
@@ -233,6 +288,9 @@ mod tests {
             via: None,
             fingerprint: None,
             is_deliberate: false,
+            wants: None,
+            asked_at: 0,
+            holds_until: None,
         }];
         let s = render_requests(&requests);
         assert!(!s.contains("deliberate access"), "transfer must not render deliberate warning");
@@ -275,5 +333,46 @@ mod tests {
         for s in all {
             assert!(!s.contains('\u{2014}'), "em dash in user-facing text: {s}");
         }
+    }
+
+    fn entry(id: u64, wants: Option<filament_peerloop::consent::Ask>) -> RequestEntry {
+        RequestEntry {
+            id,
+            peer: "macs-macbook-pro".into(),
+            capability: "shell".into(),
+            ago: "12m ago".into(),
+            via: None,
+            fingerprint: None,
+            is_deliberate: true,
+            wants,
+            asked_at: 1_796_032_800,
+            holds_until: None,
+        }
+    }
+
+    /// The owner saw row "1" and a command for request 3. The label, the
+    /// command and the id are one number now.
+    #[test]
+    fn the_row_label_is_the_id_the_commands_take() {
+        let s = render_requests(&[entry(3, None)]);
+        assert!(s.contains("  3   "), "{s}");
+        assert!(!s.contains("  1   "), "{s}");
+        assert!(s.contains("tunlion requests approve 3"), "{s}");
+        assert!(s.contains("tunlion requests deny 3"), "{s}");
+        assert!(!s.contains("--for 1h"), "the bare approve is suggested: {s}");
+    }
+
+    #[test]
+    fn a_row_shows_the_asked_window() {
+        use filament_peerloop::consent::Ask;
+        let s = render_requests(&[entry(4, Some(Ask::For(3 * 86400)))]);
+        assert!(s.contains("for 3 days, until Thu 3 Dec 10:00 UTC"), "{s}");
+        let s = render_requests(&[entry(5, Some(Ask::NoEnd))]);
+        assert!(s.contains("NO END"), "{s}");
+        assert!(s.contains("tunlion requests approve 5 --for never"), "{s}");
+        let mut partly = entry(6, Some(Ask::For(7 * 86400)));
+        partly.holds_until = Some(1_796_032_800 + 3600);
+        let s = render_requests(&[partly]);
+        assert!(s.contains("already has it until Mon 30 Nov 11:00 UTC"), "{s}");
     }
 }

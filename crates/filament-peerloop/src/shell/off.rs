@@ -10,8 +10,11 @@
 //! link's, and the refusal vocabulary is [`crate::refusal`].
 
 use crate::conn::Conn;
-use crate::refusal::{Code, Refusal};
+use crate::consent::{AskState, MAX_PENDING_ASKS, askable_capability, file_ask, latest_ask};
+use crate::host::HostServices;
+use crate::refusal::{Code, Refusal, ask_of, askable};
 use filament_cap::capability::CAP_SHELL;
+use serde_json::Value;
 
 /// Does an enrolment ceiling EXCLUDE `capability`?
 ///
@@ -29,50 +32,85 @@ pub fn ceiling_excludes(ceiling: Option<&[String]>, capability: &str) -> bool {
 /// delegated device whose invitation ceiling excludes shell: `grant` refuses
 /// exactly that, so the device was handed a command that would fail. Such a
 /// device gets the ceiling refusal instead, whose remedy is the re-enrolment.
-pub fn serving_off_refusal(conn: &Conn, pid: &str, off: Code) -> Refusal {
+///
+/// `open` is the refused frame. A shell refusal files an access request only
+/// when that frame ASKS (`"ask": <seconds>`): the asker chose to ask. A plain
+/// refused open used to queue one silently (launch matrix D06), so the owner
+/// saw asks nobody had decided to send.
+pub fn serving_off_refusal(conn: &Conn, pid: &str, off: Code, open: Option<&Value>) -> Refusal {
     let who = conn.link(pid).and_then(|l| l.verified_name.clone());
     let outside = who
         .as_deref()
         .and_then(|n| conn.host.principal_ceiling_for(n))
         .is_some_and(|c| ceiling_excludes(Some(c.as_slice()), CAP_SHELL));
     let code = if outside { Code::Ceiling } else { off };
-    // A proven device asking for a shell on a machine that serves none is
-    // exactly what the owner's Asks list is for. Only the gate path used to
-    // record it, and that path is not reached while serving is off (plain
-    // `tunlion up`, the default), so the ask was refused and forgotten: the
-    // owner never saw it (launch matrix D06).
-    if let Some(peer) = serving_off_ask(&code, who.as_deref()) {
-        conn.host.enqueue_request_if_requestable(peer, "shell");
+    let mut r = Refusal::new(code, who);
+    if code == Code::ShellOff {
+        attach_request(conn.host.as_ref(), &mut r, open, CAP_SHELL);
     }
-    Refusal::new(code, who)
+    r
 }
 
-/// The device whose refused shell open becomes an ask, if any. Pure. Only a
-/// proven device, and only when granting could change the answer: a ceiling
-/// refusal cannot be lifted by a grant, so it asks nothing.
-pub fn serving_off_ask<'a>(code: &Code, who: Option<&'a str>) -> Option<&'a str> {
-    match code {
-        Code::ShellOff => who.filter(|w| !w.is_empty()),
-        _ => None,
+/// The device a refusal may file or report an ask for, if any. Pure. Only a
+/// proven device, and only when an approval could change the answer: a
+/// ceiling, an expiry or a revoked certificate cannot be approved away.
+pub fn ask_subject(refusal: &Refusal) -> Option<&str> {
+    if !askable(refusal.code) {
+        return None;
+    }
+    refusal.as_name.as_deref().filter(|w| !w.is_empty() && *w != "<unverified>")
+}
+
+/// Attach the asker's access request to `refusal`. When `open` asks
+/// (`"ask": <seconds>`), file one (or refresh the pending one) for that
+/// window; otherwise only REPORT the newest one, so an asker waiting on its
+/// request learns it was approved or denied. Never files without an ask, and
+/// never for a barred device (revoked, forgotten, expired).
+pub fn attach_request(host: &dyn HostServices, refusal: &mut Refusal, open: Option<&Value>, cap: &str) {
+    let Some(peer) = ask_subject(refusal).map(str::to_string) else { return };
+    if host.request_bar(&peer).is_some() {
+        return;
+    }
+    let mut requests = host.requests_load();
+    host.requests_expire(&mut requests);
+    match open.and_then(ask_of) {
+        Some(ask) if askable_capability(cap) => {
+            let id = file_ask(&mut requests, &peer, cap, Some(ask), host.now_secs(), MAX_PENDING_ASKS);
+            host.requests_save(&requests);
+            refusal.request = Some(AskState { id, status: "pending".to_string() });
+        }
+        _ => refusal.request = latest_ask(&requests, &peer, cap),
+    }
+    // Carried in the reason as well, so a path that relays only the reason
+    // string (a warm PTY, a bootstrap deny) still tells the asker.
+    if let Some(a) = &refusal.request {
+        refusal.reason.push_str(&crate::refusal::request_suffix(a));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ceiling_excludes, serving_off_ask};
+    use super::{ask_subject, ceiling_excludes};
+    use crate::refusal::Refusal;
     use crate::refusal::Code;
 
     #[test]
-    fn a_proven_device_refused_while_serving_is_off_becomes_an_ask() {
-        assert_eq!(
-            serving_off_ask(&Code::ShellOff, Some("dcode")),
-            Some("dcode")
-        );
+    fn only_a_proven_device_refused_for_an_approvable_cause_may_ask() {
+        let s = |c: Code, w: Option<&str>| {
+            let r = Refusal::new(c, w.map(str::to_string));
+            ask_subject(&r).map(str::to_string)
+        };
+        assert_eq!(s(Code::ShellOff, Some("dcode")).as_deref(), Some("dcode"));
+        assert_eq!(s(Code::NotGranted, Some("dcode")).as_deref(), Some("dcode"));
+        assert_eq!(s(Code::Revoked, Some("dcode")).as_deref(), Some("dcode"));
         // Unproven: nobody to ask on behalf of.
-        assert_eq!(serving_off_ask(&Code::ShellOff, None), None);
-        // A ceiling refusal cannot be granted away, so it is not an ask.
-        assert_eq!(serving_off_ask(&Code::Ceiling, Some("dinv")), None);
-        assert_eq!(serving_off_ask(&Code::ShellOff, Some("")), None);
+        assert_eq!(s(Code::ShellOff, None), None);
+        assert_eq!(s(Code::ShellOff, Some("")), None);
+        assert_eq!(s(Code::ShellOff, Some("<unverified>")), None);
+        // A ceiling, an expiry or a revoked certificate cannot be approved away.
+        assert_eq!(s(Code::Ceiling, Some("dinv")), None);
+        assert_eq!(s(Code::Expired, Some("dinv")), None);
+        assert_eq!(s(Code::CertRevoked, Some("dinv")), None);
     }
 
     #[test]
