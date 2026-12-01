@@ -562,9 +562,187 @@ fn clear_live() {
 /// (`send f --to b 2>&1 | head -1`) must not end the work. The write error is
 /// dropped; the command finishes and exits with its real result.
 fn err_write(s: &str) {
+    // A process that redraws a live block hands every stderr write to one
+    // writer thread (`queue_stderr`): a paused terminal (Ctrl-S, a stalled
+    // ssh) then blocks that thread only, never a caller holding a lock that a
+    // signal path needs. Order is kept: one queue, one writer.
+    if out_push(Out::Raw(s.to_string())) {
+        return;
+    }
     let mut e = std::io::stderr().lock();
     let _ = e.write_all(s.as_bytes());
     let _ = e.flush();
+}
+
+/// Write `s` to stderr as is (a terminal mode escape), in order with every
+/// other line this process prints.
+pub fn write_raw(s: &str) {
+    err_write(s);
+}
+
+/// One queued piece of stderr output. The live block's operations are kept
+/// as operations (not bytes) so the writer, which alone knows what is on the
+/// screen, turns them into bytes: a frame can then be replaced by a newer
+/// one while the terminal is paused, and the rewind always matches the rows
+/// actually drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    /// Bytes as they are.
+    Raw(String),
+    /// A line to print above the live block (or plainly when none is drawn).
+    Line(String),
+    /// Draw the block with these rows, replacing what is drawn.
+    Frame(Vec<String>),
+    /// Erase the block.
+    End,
+    /// Stop tracking the block without touching the screen.
+    Forget,
+    /// Clear the screen (the block with it).
+    Clear,
+}
+
+/// Queue `op`, keeping at most one pending frame at the tail: while the
+/// terminal is paused, frames replace each other instead of piling up (about
+/// 7 MB an hour at two frames a second), and on resume only the latest is
+/// drawn. Lines and every other operation are never dropped. Pure.
+pub fn out_coalesce(q: &mut std::collections::VecDeque<Out>, op: Out) {
+    if matches!(op, Out::Frame(_)) && matches!(q.back(), Some(Out::Frame(_))) {
+        q.pop_back();
+    }
+    q.push_back(op);
+}
+
+/// Drop the block operations still waiting (frames, erases, clears) and put
+/// a Forget first, so nothing queued touches a screen that is no longer
+/// ours. Lines stay, and print plainly. Pure.
+pub fn out_abandon_block(q: &mut std::collections::VecDeque<Out>) {
+    q.retain(|o| !matches!(o, Out::Frame(_) | Out::End | Out::Clear));
+    q.push_front(Out::Forget);
+}
+
+/// The writer's view of the screen: the rows of the block it last drew.
+#[derive(Debug, Default)]
+pub struct Screen {
+    drawn: Vec<String>,
+}
+
+impl Screen {
+    /// The bytes for `op`, given what is on the screen. Pure.
+    pub fn apply(&mut self, op: Out, raw: bool) -> String {
+        match op {
+            Out::Raw(s) => s,
+            Out::Line(l) => {
+                if self.drawn.is_empty() {
+                    terminal_line(&l, raw)
+                } else {
+                    let mut s = block_rewind(self.drawn.len());
+                    s.push_str(&terminal_line(&l, true));
+                    s.push_str(&block_frame(&self.drawn));
+                    s
+                }
+            }
+            Out::Frame(rows) => {
+                let mut s = block_rewind(self.drawn.len());
+                s.push_str(&block_frame(&rows));
+                self.drawn = rows;
+                s
+            }
+            Out::End => block_rewind(std::mem::take(&mut self.drawn).len()),
+            Out::Forget => {
+                self.drawn.clear();
+                String::new()
+            }
+            Out::Clear => {
+                self.drawn.clear();
+                "\x1b[H\x1b[2J".to_string()
+            }
+        }
+    }
+}
+
+struct OutQueue {
+    q: std::collections::VecDeque<Out>,
+    /// The writer is in the middle of a write.
+    busy: bool,
+}
+
+static OUTQ: OnceLock<(std::sync::Mutex<OutQueue>, std::sync::Condvar)> = OnceLock::new();
+
+/// Queue `op` when the writer runs; false when it does not (write directly).
+fn out_push(op: Out) -> bool {
+    let Some((m, cv)) = OUTQ.get() else { return false };
+    let Ok(mut g) = m.lock() else { return false };
+    out_coalesce(&mut g.q, op);
+    cv.notify_one();
+    true
+}
+
+fn out_queued() -> bool {
+    OUTQ.get().is_some()
+}
+
+/// From now on, this process writes stderr through one writer thread. For a
+/// command that redraws a live block: no caller ever blocks on the terminal.
+pub fn queue_stderr() {
+    let mut first = false;
+    OUTQ.get_or_init(|| {
+        first = true;
+        (
+            std::sync::Mutex::new(OutQueue { q: std::collections::VecDeque::new(), busy: false }),
+            std::sync::Condvar::new(),
+        )
+    });
+    if first {
+        std::thread::spawn(|| {
+            let mut screen = Screen::default();
+            loop {
+                let Some((m, cv)) = OUTQ.get() else { return };
+                let op = {
+                    let Ok(mut g) = m.lock() else { return };
+                    loop {
+                        if let Some(op) = g.q.pop_front() {
+                            g.busy = true;
+                            break op;
+                        }
+                        g.busy = false;
+                        g = match cv.wait(g) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                };
+                let bytes = screen.apply(op, RAW.load(Ordering::Acquire));
+                if !bytes.is_empty() {
+                    let mut e = std::io::stderr().lock();
+                    let _ = e.write_all(bytes.as_bytes());
+                    let _ = e.flush();
+                }
+                if let Ok(mut g) = m.lock() {
+                    g.busy = !g.q.is_empty();
+                }
+            }
+        });
+    }
+}
+
+/// Wait, at most `limit`, for queued stderr to reach the terminal. Called
+/// before an exit or a stop so the last output is not lost or delayed;
+/// bounded so a paused terminal cannot hold either forever. True when
+/// everything was written.
+pub fn flush_stderr(limit: Duration) -> bool {
+    let Some((m, _)) = OUTQ.get() else { return true };
+    let until = Instant::now() + limit;
+    loop {
+        if let Ok(g) = m.lock() {
+            if g.q.is_empty() && !g.busy {
+                return true;
+            }
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // Sticky status (C22): an open question or countdown survives interleaved
@@ -577,6 +755,113 @@ fn paint_live(line: &str) {
     clear_live();
     err_write(line);
     LIVE.store(true, Ordering::Relaxed);
+}
+
+// ------------------------------------------------------------ live block --
+// A multi-row panel redrawn in place at the bottom of the terminal (the
+// running `forward`). Other lines print ABOVE it: `emit` erases the block,
+// writes its line, and draws the block again, so nothing scrolls through it.
+
+/// The rows on screen now (how many to rewind) and the rows to redraw.
+static BLOCK: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// The bytes that rewind and erase a block of `rows` rows drawn with no
+/// trailing newline, leaving the cursor at column 0 of its first row. Pure.
+pub fn block_rewind(rows: usize) -> String {
+    if rows == 0 {
+        return String::new();
+    }
+    let mut s = String::from("\r\x1b[2K");
+    for _ in 1..rows {
+        s.push_str("\x1b[1A\x1b[2K");
+    }
+    // Then everything below: a row the terminal wrapped (a resize) left a
+    // tail under the block that the per-row erase never reaches.
+    s.push_str("\x1b[J");
+    s
+}
+
+/// The frame for `rows`: each row erased before it is written (a shorter
+/// row leaves nothing of the longer one), joined with CR LF so the block
+/// draws the same in raw and cooked mode. Pure.
+pub fn block_frame(rows: &[String]) -> String {
+    let mut s = String::new();
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            s.push_str("\r\n");
+        }
+        s.push_str("\x1b[2K");
+        s.push_str(r);
+    }
+    s
+}
+
+/// Draw (or redraw) the live block. Live terminals only; a no-op elsewhere.
+pub fn block_show(rows: &[String]) {
+    if !caps().live || PTY_OWNED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut b) = BLOCK.lock() else { return };
+    clear_live();
+    if out_queued() {
+        // The writer knows what is drawn; it rewinds exactly that.
+        out_push(Out::Frame(rows.to_vec()));
+        *b = Some(rows.to_vec());
+        return;
+    }
+    let prev = b.as_ref().map(|r| r.len()).unwrap_or(0);
+    // One write per frame, so the redraw never flickers row by row.
+    let mut out = block_rewind(prev);
+    out.push_str(&block_frame(rows));
+    err_write(&out);
+    *b = Some(rows.to_vec());
+}
+
+/// Erase the live block and stop redrawing it.
+pub fn block_end() {
+    let Ok(mut b) = BLOCK.lock() else { return };
+    if let Some(rows) = b.take() {
+        if out_queued() {
+            out_push(Out::End);
+        } else {
+            err_write(&block_rewind(rows.len()));
+        }
+    }
+}
+
+/// Stop tracking the live block WITHOUT touching the screen: the terminal
+/// belongs to someone else now (the process was backgrounded or suspended),
+/// so writing a rewind there would erase the shell's prompt. The next
+/// `block_show` draws a fresh block at the cursor.
+pub fn block_forget() {
+    if let Ok(mut b) = BLOCK.lock() {
+        b.take();
+        // Block output still waiting (a terminal paused, or a stop that came
+        // before the writer caught up) must not land on a screen that is no
+        // longer ours: drop it, keep the lines.
+        if let Some((m, _)) = OUTQ.get() {
+            if let Ok(mut g) = m.lock() {
+                out_abandon_block(&mut g.q);
+            }
+        }
+    }
+}
+
+/// Clear the whole screen and forget the block. After a resize the terminal
+/// may have rewrapped the block's rows, so the rows to rewind are no longer
+/// known; a clean screen is the one state that is.
+pub fn block_clear_screen() {
+    if let Ok(mut b) = BLOCK.lock() {
+        b.take();
+        if !out_push(Out::Clear) {
+            err_write("\x1b[H\x1b[2J");
+        }
+    }
+}
+
+/// Whether a live block owns the bottom of the terminal.
+pub fn block_active() -> bool {
+    BLOCK.lock().map(|b| b.is_some()).unwrap_or(false)
 }
 
 // ------------------------------------------------------------- broken pipe --
@@ -686,6 +971,20 @@ fn emit(line: &str) {
         return;
     }
     clear_live();
+    // A live block (the forward panel) stays at the bottom: rewind it, print
+    // this line where it was, and draw it again below.
+    if let Ok(b) = BLOCK.lock() {
+        if b.is_some() && out_push(Out::Line(line.clone())) {
+            return;
+        }
+        if let Some(rows) = b.as_ref() {
+            let mut out = block_rewind(rows.len());
+            out.push_str(&terminal_line(&line, true));
+            out.push_str(&block_frame(rows));
+            err_write(&out);
+            return;
+        }
+    }
     err_write(&terminal_line(&line, RAW.load(Ordering::Acquire)));
     if let Ok(s) = STICKY.lock() {
         if let Some(st) = s.as_ref() {
@@ -794,9 +1093,33 @@ fn pty_log(line: &str) {
 /// ✓ peer / route, transfer started/complete, pairing success. Printed at the
 /// default verbosity and above; suppressed under `-q`.
 pub fn say(line: &str) {
+    if demoted(line) {
+        debug(line);
+        return;
+    }
     if enabled(Level::Info) {
         emit(line);
     }
+}
+
+/// Line prefixes this process shows only at `-v`, whatever level their
+/// sender chose. A command that reports a state its own way (the forward's
+/// status view) demotes the internal lines that would repeat it, without
+/// changing what the daemon and the log hosts print.
+static DEMOTED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Show lines starting with `prefix` only at `-v` in this process.
+pub fn demote_to_debug(prefix: &'static str) {
+    if let Ok(mut d) = DEMOTED.lock() {
+        if !d.contains(&prefix) {
+            d.push(prefix);
+        }
+    }
+}
+
+fn demoted(line: &str) -> bool {
+    let l = line.trim_start_matches('\r');
+    DEMOTED.lock().map(|d| d.iter().any(|p| l.starts_with(p))).unwrap_or(false)
 }
 
 /// One machine-readable JSON document on STDOUT, a line of its own. The
@@ -895,7 +1218,7 @@ pub fn trace(line: &str) {
 /// keypress) outranks transients, progress bars wait their turn rather than
 /// hiding the question (C23: users answered questions they couldn't see).
 pub fn status(line: &str) {
-    if !caps().live || PTY_OWNED.load(Ordering::Acquire) {
+    if !caps().live || PTY_OWNED.load(Ordering::Acquire) || block_active() {
         return;
     }
     if let Ok(s) = STICKY.lock() {
@@ -1308,6 +1631,90 @@ pub fn qr_too_tall_note(url: &str, rows_used: usize) -> Option<String> {
     (rows_used + rows > height).then(|| {
         format!("(the QR needs {rows} rows and this window has {height}; the top would be cut off)")
     })
+}
+
+#[cfg(test)]
+mod live_block_tests {
+    use super::{block_frame, block_rewind, demote_to_debug, demoted, out_abandon_block, out_coalesce, Out, Screen};
+    use std::collections::VecDeque;
+
+    /// While the terminal is paused, frames replace each other; lines and
+    /// erases are never dropped.
+    #[test]
+    fn frames_coalesce_and_lines_never_drop() {
+        let mut q = VecDeque::new();
+        out_coalesce(&mut q, Out::Frame(vec!["a".into()]));
+        out_coalesce(&mut q, Out::Frame(vec!["b".into()]));
+        out_coalesce(&mut q, Out::Line("hello".into()));
+        out_coalesce(&mut q, Out::Frame(vec!["c".into()]));
+        out_coalesce(&mut q, Out::Frame(vec!["d".into()]));
+        assert_eq!(
+            Vec::from(q),
+            vec![Out::Frame(vec!["b".into()]), Out::Line("hello".into()), Out::Frame(vec!["d".into()])]
+        );
+        let mut q = VecDeque::new();
+        for i in 0..10_000 {
+            out_coalesce(&mut q, Out::Frame(vec![format!("{i}")]));
+        }
+        assert_eq!(q.len(), 1, "an hour of paused frames is one frame");
+    }
+
+    /// The writer rewinds exactly the rows it drew, whatever was queued.
+    #[test]
+    fn the_screen_rewinds_what_it_drew() {
+        let mut s = Screen::default();
+        let f = s.apply(Out::Frame(vec!["x".into(), "y".into()]), false);
+        assert_eq!(f, "\x1b[2Kx\r\n\x1b[2Ky");
+        let l = s.apply(Out::Line("hi".into()), false);
+        assert!(l.starts_with(&block_rewind(2)) && l.contains("hi") && l.ends_with("\x1b[2Ky"), "{l:?}");
+        assert_eq!(s.apply(Out::End, false), block_rewind(2));
+        assert_eq!(s.apply(Out::Line("plain".into()), false), "plain\n", "no block, a plain line");
+        s.apply(Out::Frame(vec!["z".into()]), false);
+        assert_eq!(s.apply(Out::Forget, false), "");
+        assert_eq!(s.apply(Out::End, false), "", "forgotten: nothing to erase");
+    }
+
+    /// Abandoning drops pending block output and keeps lines, Forget first.
+    #[test]
+    fn abandoning_the_block_keeps_the_lines() {
+        let mut q = VecDeque::from(vec![
+            Out::Frame(vec!["a".into()]),
+            Out::Line("kept".into()),
+            Out::End,
+            Out::Clear,
+        ]);
+        out_abandon_block(&mut q);
+        assert_eq!(Vec::from(q), vec![Out::Forget, Out::Line("kept".into())]);
+    }
+
+    /// A demoted prefix is recognised (also behind a CR); other lines are not.
+    #[test]
+    fn demoted_prefixes_match_only_their_lines() {
+        demote_to_debug("l2: link reader exited");
+        assert!(demoted("l2: link reader exited peer=x primary=true"));
+        assert!(demoted("\rl2: link reader exited peer=x"));
+        assert!(!demoted("l2: peer revoked, closing the live stream"));
+    }
+
+    /// Rewinding N rows clears the row the cursor is on, climbs N-1 more, and
+    /// erases to the end of the screen (a wrapped tail), so a redraw starts
+    /// exactly where the block began.
+    #[test]
+    fn rewind_climbs_one_less_than_the_rows_drawn() {
+        assert_eq!(block_rewind(0), "");
+        assert_eq!(block_rewind(1), "\r\x1b[2K\x1b[J");
+        assert_eq!(block_rewind(3), "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[J");
+    }
+
+    /// Rows are joined with CR LF (correct in raw and cooked mode), each is
+    /// erased before it is written, and there is no trailing newline, which
+    /// is what `block_rewind` assumes.
+    #[test]
+    fn a_frame_erases_each_row_and_ends_on_the_last() {
+        let f = block_frame(&["a".to_string(), "bb".to_string()]);
+        assert_eq!(f, "\x1b[2Ka\r\n\x1b[2Kbb");
+        assert!(!f.ends_with('\n'));
+    }
 }
 
 #[cfg(test)]

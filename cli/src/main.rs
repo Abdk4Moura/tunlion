@@ -64,6 +64,9 @@ mod holepunch;
 pub(crate) use filament_id as identity;
 mod interact;
 mod l2;
+/// What a running `forward` shows: the live status panel at a terminal,
+/// collapsed plain lines elsewhere.
+mod forward_view;
 mod proxy_state;
 mod mount;
 mod mount_proto;

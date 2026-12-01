@@ -238,7 +238,9 @@ jobs:
             # depend on was never checked and in fact fails for the vouched
             # record; the slot reports it (KNOWN-RED today, counted here).
             [cli/tests/shell-posture-gates.sh]=4
-            [cli/tests/forward-refusal-gates.sh]=6
+            # 7 = A-D2 + E (one explanation, every refused connection counted) +
+            # F (a daemon with no link to the peer does not claim ready).
+            [cli/tests/forward-refusal-gates.sh]=7
             # 15 = 3 enrolment + 8 live-forget (S1: forget applied by the
             # RUNNING daemon, no restart) + 4 invitation-burn (S2: a used
             # invitation stays used across forget and restart, new key or same).
