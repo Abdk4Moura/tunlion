@@ -417,12 +417,31 @@ fn notifications_available() -> bool {
 /// (unix) or leave it running (Windows). On an AppImage the process must
 /// stay alive, or the image unmounts under the tray. So on unix the
 /// launcher execs into the tray instead of spawning it.
+///
+/// macOS is the exception: the tray is the main executable of its own helper
+/// app (common::TRAY_HELPER), and is started as a process of its own. An
+/// exec would keep this process's identity (the main app, launched by
+/// LaunchServices as tunlion-desktop) under a different executable, and on
+/// macOS 26 the menu bar then refuses the tray's status item. Its own
+/// process group keeps it alive when this process exits, even under launchd.
 fn become_tray(open: Option<&str>) -> ! {
     let mut c = std::process::Command::new(common::tray_exe());
     if let Some(v) = open {
         c.args(["--open", v]);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        match c.spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("tunlion: could not start the tray: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
         let e = c.exec();

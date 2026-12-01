@@ -26,15 +26,64 @@ pub use api_types::API_VERSION;
 
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
-/// - macOS: `tunlion.app/Contents/MacOS`;
+/// - macOS: `tunlion.app/Contents/MacOS` (only the tray runs from its own
+///   helper app, see [`TRAY_HELPER`]);
 /// - .deb and .rpm: `/usr/bin`;
 /// - AppImage: its `usr/bin`.
+///
+/// Called from the tray's helper app on macOS, this is still the main
+/// bundle's `Contents/MacOS`, where `tunlion` and `tunlion-desktop` are.
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
+    let own = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") {
+        if let Some(main) = main_dir_from_helper(&own) {
+            return main;
+        }
+    }
+    own
+}
+
+/// The tray's helper app inside the macOS bundle, relative to `Contents`.
+/// It has its own Info.plist (`com.autumated.tunlion.tray`, LSUIElement)
+/// and its own signature. On macOS 26 a menu-bar item needs a process that
+/// is the main executable of its bundle: a second binary in
+/// `Contents/MacOS`, which is what the tray was, never gets one.
+pub const TRAY_HELPER: &str = "Helpers/tunlion-tray.app";
+
+/// `X.app/Contents/Helpers/Y.app/Contents/MacOS` -> `X.app/Contents/MacOS`.
+/// None for any other directory.
+pub fn main_dir_from_helper(dir: &Path) -> Option<PathBuf> {
+    if dir.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = dir.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let helper = contents.parent()?;
+    if helper.extension()? != "app" {
+        return None;
+    }
+    let helpers = helper.parent()?;
+    if helpers.file_name()? != "Helpers" {
+        return None;
+    }
+    let outer = helpers.parent()?;
+    if outer.file_name()? != "Contents" {
+        return None;
+    }
+    Some(outer.join("MacOS"))
+}
+
+/// macOS: the tray's executable inside its helper app, for the main
+/// bundle's `Contents/MacOS` directory `main_dir`.
+pub fn helper_tray_exe(main_dir: &Path) -> Option<PathBuf> {
+    let contents = main_dir.parent()?;
+    Some(contents.join(TRAY_HELPER).join("Contents").join("MacOS").join("tunlion-tray"))
 }
 
 fn exe_name(base: &str) -> String {
@@ -55,9 +104,17 @@ pub fn ui_exe() -> PathBuf {
     exe_dir().join(exe_name("tunlion-desktop"))
 }
 
-/// The tray process.
+/// The tray process. On macOS it is the main executable of the helper app
+/// (TRAY_HELPER) when the app is bundled; a development build, with no
+/// bundle around it, runs the one next to this binary.
 pub fn tray_exe() -> PathBuf {
-    exe_dir().join(exe_name("tunlion-tray"))
+    let dir = exe_dir();
+    if cfg!(target_os = "macos") {
+        if let Some(p) = helper_tray_exe(&dir).filter(|p| p.is_file()) {
+            return p;
+        }
+    }
+    dir.join(exe_name("tunlion-tray"))
 }
 
 /// Per-user state for the app (never the CLI's config dir, which belongs to
@@ -765,6 +822,19 @@ pub fn is_system_package() -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_tray_helper_app_finds_the_main_bundle_binaries() {
+        let main = Path::new("/Applications/tunlion.app/Contents/MacOS");
+        let tray = helper_tray_exe(main).unwrap();
+        assert_eq!(tray, Path::new("/Applications/tunlion.app/Contents/Helpers/tunlion-tray.app/Contents/MacOS/tunlion-tray"));
+        // From the helper's own directory back to the main one.
+        assert_eq!(main_dir_from_helper(tray.parent().unwrap()).as_deref(), Some(main));
+        // Any other directory is left alone.
+        assert_eq!(main_dir_from_helper(main), None);
+        assert_eq!(main_dir_from_helper(Path::new("/usr/bin")), None);
+        assert_eq!(main_dir_from_helper(Path::new("/x/Contents/Other/y.app/Contents/MacOS")), None);
+    }
 
     #[test]
     fn the_redirect_file_is_owner_only_and_the_opener_never_sees_the_secret() {

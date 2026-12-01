@@ -32,7 +32,30 @@ locked=""; [ -f "$here/Cargo.lock" ] && locked=--locked
 (cd "$here" && cargo build --release $locked -p tunlion-tray --target "$triple")
 bins="$here/src-tauri/binaries"
 mkdir -p "$bins"
-cp "${CARGO_TARGET_DIR:-$here/target}/$triple/release/tunlion-tray$ext" "$bins/tunlion-tray-$triple$ext"
+tray_bin="${CARGO_TARGET_DIR:-$here/target}/$triple/release/tunlion-tray$ext"
+cp "$tray_bin" "$bins/tunlion-tray-$triple$ext"
 cp "$cli" "$bins/tunlion-$triple$ext"
 chmod +x "$bins"/* 2>/dev/null || true
+
+# macOS: the tray is the main executable of its own helper app,
+# tunlion.app/Contents/Helpers/tunlion-tray.app (tauri.macos.conf.json puts
+# it there and leaves the tray out of Contents/MacOS). macOS 26 gives no
+# menu-bar item to a second binary in the main app's Contents/MacOS. The
+# helper is signed here, inside out, before the bundler signs the app.
+case "$triple" in
+  *apple-darwin)
+    helper="$bins/tunlion-tray.app"
+    rm -rf "$helper"
+    mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -1)
+    sed "s/@VERSION@/$version/g" "$here/packaging/macos/tray-Info.plist" > "$helper/Contents/Info.plist"
+    plutil -lint "$helper/Contents/Info.plist"
+    cp "$tray_bin" "$helper/Contents/MacOS/tunlion-tray"
+    cp "$here/src-tauri/icons/icon.icns" "$helper/Contents/Resources/icon.icns"
+    chmod +x "$helper/Contents/MacOS/tunlion-tray"
+    codesign --force --sign - --options runtime --identifier com.autumated.tunlion.tray "$helper"
+    codesign --verify --strict --verbose=2 "$helper"
+    codesign -dv "$helper" 2>&1 | grep -E '^(Identifier|Format|CodeDirectory|Info.plist)'
+    ;;
+esac
 ls -la "$dist" "$bins"

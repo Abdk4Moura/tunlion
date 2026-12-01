@@ -300,6 +300,11 @@ def main():
            "ram_gb": round(psutil.virtual_memory().total / 1024 ** 3, 1)}
     res["installers"] = {os.path.basename(i): round(os.path.getsize(i) / MB, 2) for i in a.installer}
     bins = {n: os.path.join(a.bin_dir, n + EXE) for n in ("tunlion-desktop", "tunlion-tray", "tunlion")}
+    # macOS: the tray is the main executable of its helper app inside the
+    # bundle (desktop/packaging/macos/tray-Info.plist), not in Contents/MacOS.
+    helper = os.path.join(a.bin_dir, "..", "Helpers", "tunlion-tray.app", "Contents", "MacOS", "tunlion-tray")
+    if SYS == "darwin" and os.path.isfile(helper):
+        bins["tunlion-tray"] = os.path.normpath(helper)
     res["binaries_mb"] = {n: round(os.path.getsize(p) / MB, 2) for n, p in bins.items()}
     if a.installed_dir:
         res["installed_mb"] = round(dir_size(a.installed_dir) / MB, 1)

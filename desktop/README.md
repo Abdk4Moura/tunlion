@@ -179,7 +179,22 @@ one before the app can show them.
   right-click menu (the installer registers it), because Windows does not let
   files drop on tray icons.
 - **macOS**: menu-bar item with no Dock icon. The icon is a template image.
-  Drop-on-icon is not built yet (see Known gaps).
+  A click (left or right) opens the menu, as with other menu-bar items;
+  "Open tunlion" in it opens the window. Drop-on-icon is not built yet (see
+  Known gaps).
+  - **The tray is its own helper app:**
+    `tunlion.app/Contents/Helpers/tunlion-tray.app`, with its own bundle id
+    (`com.autumated.tunlion.tray`) and `LSUIElement`. As a second binary in
+    the main app's `Contents/MacOS`, started by an exec from the main app,
+    it got no menu-bar item on macOS 26: the menu bar refused its
+    status-item scene and AppKit asked again every second. It shows as
+    "tunlion" in System Settings > Menu Bar.
+  - **Start at login** is the LaunchAgent
+    `~/Library/LaunchAgents/com.autumated.tunlion.desktop.plist`, which runs
+    the tray helper. The agent from earlier versions (label `tunlion`) is
+    replaced on the first start after an upgrade.
+  - CI checks the item on the runner's real menu bar
+    (`scripts/macos-tray-check.sh`): created once, and no scene errors.
 - **Linux**: an indicator menu with text items and submenus only. Send and
   Make a code open a small window.
   - **No tray host:** where no StatusNotifierWatcher is on the session bus

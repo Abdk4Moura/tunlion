@@ -183,6 +183,13 @@ jobs:
           else
             $run
           fi
+      # macOS: the tray's menu-bar item is created exactly once and the menu
+      # bar accepts it (no status-item scene errors in the unified log), when
+      # started the way people and the login item start it.
+      - name: macOS menu-bar item
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash desktop/scripts/macos-tray-check.sh "$(ls -d "${{ steps.lay.outputs.dir }}"/*.app | head -1)"
       - name: MSIX prototype (unsigned; the Store signs on submission)
         if: runner.os == 'Windows'
         shell: pwsh

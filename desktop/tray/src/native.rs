@@ -1,8 +1,13 @@
 //! Windows and macOS: a native tray icon and menu (tray-icon and muda on a
 //! tao event loop), with no webview linked.
-//! - A left click opens the popover next to the icon.
-//! - The menu opens on a right click (Windows) or from the popover's
-//!   neighbour items (macOS).
+//! - Windows: a left click opens the popover next to the icon, a right click
+//!   opens the menu.
+//! - macOS: any click opens the menu, as a menu-bar item does. "Open
+//!   tunlion" in it opens the window.
+//!
+//! The status item is created exactly once, at start. Later changes (the
+//! menu after a poll, the icon's frames) only update that item. tray.log
+//! records the creation, or why it failed, and where the item landed.
 
 use crate::app::Core;
 use crate::icon;
@@ -24,6 +29,35 @@ enum User {
 
 const TEMPLATE: bool = cfg!(target_os = "macos");
 const SIZE: u32 = if cfg!(target_os = "macos") { 36 } else { 32 };
+/// A left click opens the menu on macOS and the popover on Windows.
+const MENU_ON_LEFT_CLICK: bool = cfg!(target_os = "macos");
+
+/// Create the one status item. Called once; a failure is logged, never
+/// retried in a loop (re-creating a status item churns the menu bar).
+fn create_tray(items: &[Item], ids: &mut HashMap<String, Cmd>, look: icon::Look) -> Option<TrayIcon> {
+    let menu = build_menu(items, ids);
+    let Some(ic) = tray_icon(look) else {
+        crate::app::log("tray icon: the icon image could not be made; no status item");
+        return None;
+    };
+    match TrayIconBuilder::new()
+        .with_tooltip("tunlion")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(MENU_ON_LEFT_CLICK)
+        .with_icon(ic)
+        .with_icon_as_template(TEMPLATE)
+        .build()
+    {
+        Ok(t) => {
+            crate::app::log(&format!("tray icon: status item created (pid {})", std::process::id()));
+            Some(t)
+        }
+        Err(e) => {
+            crate::app::log(&format!("tray icon: status item NOT created: {e}"));
+            None
+        }
+    }
+}
 
 fn tray_icon(look: icon::Look) -> Option<tray_icon::Icon> {
     tray_icon::Icon::from_rgba(icon::rgba(SIZE, look), SIZE, SIZE).ok()
@@ -101,6 +135,9 @@ fn run_loop(event_loop: tao::event_loop::EventLoop<User>, mut core: Core, rx: Re
         }
     });
     let mut tray: Option<TrayIcon> = None;
+    let mut created = false;
+    let mut placed_logged = false;
+    let started = Instant::now();
     let mut ids: HashMap<String, Cmd> = HashMap::new();
     let mut items: Vec<Item> = Vec::new();
     let mut look = icon::Look::plain(TEMPLATE);
@@ -109,19 +146,14 @@ fn run_loop(event_loop: tao::event_loop::EventLoop<User>, mut core: Core, rx: Re
         *flow = ControlFlow::WaitUntil(next_tick);
         let mut cmd: Option<Cmd> = None;
         match event {
-            Event::NewEvents(StartCause::Init) => {
+            Event::NewEvents(StartCause::Init) if !created => {
+                created = true;
                 items = core.menu();
-                let menu = build_menu(&items, &mut ids);
-                tray = TrayIconBuilder::new()
-                    .with_tooltip("tunlion")
-                    .with_menu(Box::new(menu))
-                    .with_menu_on_left_click(false)
-                    .with_icon(tray_icon(look).expect("icon"))
-                    .with_icon_as_template(TEMPLATE)
-                    .build()
-                    .ok();
+                tray = create_tray(&items, &mut ids, look);
             }
-            Event::UserEvent(User::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) => {
+            Event::UserEvent(User::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. }))
+                if !MENU_ON_LEFT_CLICK =>
+            {
                 // Anchor the popover under the icon (macOS, top bar) or above it
                 // (Windows, taskbar at the bottom); the window process clamps it
                 // to the screen.
@@ -151,6 +183,18 @@ fn run_loop(event_loop: tao::event_loop::EventLoop<User>, mut core: Core, rx: Re
             }
         }
         if let Some(t) = &tray {
+            // Where the item landed, once, a few seconds in. An item the
+            // menu bar never placed shows up here (no rect, or off screen).
+            if !placed_logged && started.elapsed() > Duration::from_secs(3) {
+                placed_logged = true;
+                match t.rect() {
+                    Some(r) => crate::app::log(&format!(
+                        "tray icon: status item at {:.0},{:.0} size {}x{}",
+                        r.position.x, r.position.y, r.size.width, r.size.height
+                    )),
+                    None => crate::app::log("tray icon: status item has no position (not placed)"),
+                }
+            }
             let new_items = core.menu();
             if new_items != items {
                 items = new_items;
