@@ -270,6 +270,7 @@ test holds to the help text.
 | 13 | `tls_certificate` | the tunlion server answered, but its TLS certificate was not trusted here: a proxy that inspects TLS and re-signs with its own CA, or a missing CA. Set `SSL_CERT_FILE` (or `SSL_CERT_DIR`) to your CA bundle. Also a set `SSL_CERT_FILE` / `SSL_CERT_DIR` that loads no certificate |
 | 14 | | the daemon (`up`) exited on its own because its event loop stalled for `LOOP_STALL_EXIT_SECS` (120 s): a wedged await it could not recover from. A service manager restarts it; otherwise `tunlion up` starts a fresh one (`DAEMON_LOOP_STALLED`) |
 | 15 | | `up`: a daemon holds this config directory but does not answer its control socket, so it may be stalled; nothing was started or applied. `tunlion down` stops it (it forces the stop after a bounded wait). Distinct from 10, a daemon that answered with other settings (`DAEMON_NOT_RESPONDING`) |
+| 16 | | `up` (foreground): a daemon already serves this config directory with the settings asked for; nothing was started. It names `tunlion status`, `tunlion down --yes` and `tunlion logs -f`. It used to follow that daemon's log until ctrl-c. `up --detach` over such a daemon is still 0 (`DAEMON_ALREADY_RUNNING`) |
 | 126 | | `exec`: the remote command was found but cannot be executed there |
 | 127 | | `exec`: the remote command is not on the remote daemon's PATH |
 | 130 | `interrupted` | interrupted (SIGINT) |
