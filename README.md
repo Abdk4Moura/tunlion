@@ -41,6 +41,14 @@ Or via a package manager:
 | **Cargo** (crates.io, builds from source) | `cargo install --locked tunlion` |
 | **npm** (Node) | `npm i -g tunlion` |
 
+Homebrew and npm install `tl` too. Homebrew reports a link conflict and leaves
+an existing `tl` in its bin directory in place; npm writes both shims into its
+global prefix and can replace an existing `tl` there. Only the curl/PowerShell
+installers check your `PATH` and leave a pre-existing `tl` untouched. Cargo and
+winget expose only `tunlion`: winget can carry several portable aliases, but a
+`.cmd` cannot be a portable nested file, so `tl` comes from the Windows release
+ZIP or PowerShell installer instead.
+
 Prebuilt binaries for `cli-v0.9.4` (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases/tag/cli-v0.9.4) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
 
 ## Common commands
