@@ -267,7 +267,7 @@ jobs:
           # `rest` takes everything else, so no crate can fall between them.
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
-                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-objects; do
+                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-access tunlion-objects; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -392,7 +392,7 @@ jobs:
           # `rest` takes everything else, so no crate can fall between them.
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
-                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-objects; do
+                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-access tunlion-objects; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;

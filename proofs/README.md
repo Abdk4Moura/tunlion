@@ -518,7 +518,17 @@ history chains and the stateful per-peer inbound filter. Every mutant must fail.
 `access_vectors.json` samples every decision reason for the Rust replay.
 
 ```
-python3 access_model.py               # all checks, vector drift check
-python3 access_model.py --self-test   # also: every mutant must fail (CI gate)
+python3 access_model.py                      # all checks, vector drift check
+python3 access_model.py --self-test          # also: every mutant must fail (nightly)
+python3 access_model.py --fast --self-test   # the pull-request tier (seconds)
 python3 access_model.py --vectors > access_vectors.json
 ```
+
+Two tiers, like the establishment model's GoodNet and Degraded. The fast tier
+(every pull request) runs 40 random scenarios instead of 300, every exhaustive
+and adversarial check, decides every vector row again, regenerates the filter
+cases exactly, and requires every mutant to fail except the few listed in
+`NIGHTLY_ONLY`, which only the full sample catches. The full tier runs nightly
+and on demand (`access-model-full` in `.github/workflows/proof.yml`) and
+regenerates the whole vectors file byte for byte. The Rust replay is
+`crates/tunlion-access/tests/vectors.rs`.

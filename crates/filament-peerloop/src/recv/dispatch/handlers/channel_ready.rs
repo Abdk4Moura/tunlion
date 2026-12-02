@@ -420,8 +420,12 @@ impl RecvLoop<'_> {
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let who =
                                 conn.link(&pid).map(|l| l.shown()).unwrap_or_default();
+                            let relation = conn
+                                .link(&pid)
+                                .map(|l| l.l3_relation())
+                                .unwrap_or(crate::conn::PeerRelation::Paired);
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), t.clone())
+                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, t.clone())
                                 .await;
                             // Store overlay addresses for `tunlion addr <device>`
                             let store = ports.store.clone();
