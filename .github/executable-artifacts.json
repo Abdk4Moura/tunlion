@@ -144,6 +144,17 @@
       ]
     },
     {
+      "path": "runner/sim/relay_upgrade_test.sh",
+      "disposition": "required",
+      "entrypoint": "FILJOB_BIN=target/release/tunlion TUNLION_REQUIRE_TURN=1 bash runner/sim/relay_upgrade_test.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/direct-flap-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",

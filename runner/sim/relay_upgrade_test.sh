@@ -117,7 +117,15 @@ if [ -z "${FILJOB_BIN:-}" ]; then
   ( cd "$CLI_DIR" && cargo build --release --features test-hooks ) || { echo "build failed"; exit 2; }
 fi
 [ -x "$BIN" ] || { echo "build first: (cd cli && cargo build --release --features test-hooks)"; exit 2; }
-command -v turnserver >/dev/null || { echo "turnserver (coturn) not installed — skipping upgrade gate"; exit 2; }
+if ! command -v turnserver >/dev/null; then
+  # In CI (TUNLION_REQUIRE_TURN=1) a missing relay is a failure, never a skip:
+  # without TURN the gate measures nothing.
+  if [ "${TUNLION_REQUIRE_TURN:-0}" = "1" ]; then
+    echo "::error::turnserver (coturn) is not installed; the relay upgrade gate cannot run"
+    exit 1
+  fi
+  echo "turnserver (coturn) not installed, skipping upgrade gate"; exit 2
+fi
 
 # ---- local coturn (real TURN relay on loopback) -----------------------------
 say "setup: local coturn (static-auth-secret) on 127.0.0.1:$TURN_PORT"
@@ -130,9 +138,16 @@ turnserver -n --no-tls --no-dtls --no-cli \
   >"$WORK/turn.log" 2>&1 &
 OWN_TURN=$!
 sleep 2
-if kill -0 "$OWN_TURN" 2>/dev/null; then
-  ok "coturn up (relay candidates available on 127.0.0.1)"
+# Alive AND listening on the UDP port: a turnserver that started but could not
+# bind (port taken, a distro service holding it) leaves no relay at all, and
+# every later "fell to relay" check would then be measuring nothing.
+turn_listening() {
+  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)$TURN_PORT\$"
+}
+if kill -0 "$OWN_TURN" 2>/dev/null && turn_listening; then
+  ok "coturn up and listening on udp 127.0.0.1:$TURN_PORT (relay candidates available)"
 else
+  echo "::error::coturn did not start or is not listening on udp $TURN_PORT"
   bad "coturn failed to start"; tail -n 20 "$WORK/turn.log"
   echo "RESULT: $PASS passed, $FAIL failed"; exit 1
 fi
