@@ -33,6 +33,8 @@ pub enum Cmd {
     ToggleBrowser,
     AddToPath,
     RestartOnBundled,
+    /// macOS: open System Settings at Notifications (#903).
+    NotificationSettings,
     CheckUpdate,
     Quit,
     /// A notification's button or body was pressed (notice.rs).
@@ -86,6 +88,12 @@ pub struct Snapshot {
     pub devices: Vec<Dev>,
     pub me: Option<String>,
     pub now: u64,
+    /// #899: the app's own tunlion is older than the running daemon and the
+    /// daemon's binary cannot be used: one menu line.
+    pub cli_skew: Option<String>,
+    /// #899: the attached daemon's binary commands run with (None: the
+    /// app's own).
+    pub cli: Option<std::path::PathBuf>,
 }
 
 pub struct Ctx<'a> {
@@ -99,7 +107,15 @@ pub struct Ctx<'a> {
     pub browser: bool,
     /// The app updates itself here (not a .deb or .rpm).
     pub updates: bool,
+    /// macOS: notifications are denied, or were asked for and never
+    /// allowed (#903). The menu says so, since the icon's knock alone is
+    /// easy to miss.
+    pub notifications_off: bool,
 }
+
+/// #903, in two lines: a menu is as wide as its longest line.
+pub const NOTIFICATIONS_OFF: &str = "Notifications are off for tunlion";
+pub const NOTIFICATIONS_TURN_ON: &str = "Turn them on in System Settings…";
 
 fn seen(now: u64, t: Option<u64>) -> String {
     // 0 is "never seen" (an older `devices --json` wrote 0), not 1970.
@@ -169,6 +185,13 @@ pub fn build(c: &Ctx) -> Vec<Item> {
             }
             None => m.push(Item::Action { label: "Restart it on this app's tunlion".into(), cmd: Cmd::RestartOnBundled }),
         }
+    }
+    if let Some(skew) = &c.snap.cli_skew {
+        m.push(Item::Label(skew.clone()));
+    }
+    if c.notifications_off {
+        m.push(Item::Label(NOTIFICATIONS_OFF.into()));
+        m.push(Item::Action { label: NOTIFICATIONS_TURN_ON.into(), cmd: Cmd::NotificationSettings });
     }
     m.push(Item::Sep);
     if let Some(r) = &c.snap.requests {
@@ -319,7 +342,7 @@ mod tests {
     #[test]
     fn stopped_offers_start() {
         let snap = Snapshot::default();
-        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
+        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true, notifications_off: false });
         assert_eq!(labels(&m)[..3], ["tunlion isn't running", "-", "Start tunlion"]);
     }
 
@@ -343,8 +366,9 @@ mod tests {
             devices: vec![Dev { name: "phone".into(), online: true, route: Some("lan".into()), last_seen: None }],
             me: Some("laptop".into()),
             now: 100,
+            ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true });
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true, notifications_off: false });
         let l = labels(&m);
         assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
         assert!(l.contains(&"Waiting on you (2)".to_string()));
@@ -353,7 +377,7 @@ mod tests {
         assert!(l.contains(&"Ending soon".to_string()));
         assert!(l.contains(&"Send a file…".to_string()));
         assert_eq!(l.last().unwrap(), "Quit tunlion");
-        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true });
+        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: false });
         assert_eq!(labels(&attached).last().unwrap(), "Quit app (tunlion keeps running)");
         assert!(!labels(&attached).contains(&"Add tunlion to the command line".to_string()));
     }
@@ -365,7 +389,7 @@ mod tests {
             api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: false,
             supervised: Some("systemd".into()), version: "0.9.3".into() });
         let snap = Snapshot { status: Some(s), ..Default::default() };
-        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true }));
+        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: false }));
         assert_eq!(l[1], "Running tunlion (0.9.3) is older than this app");
         assert_eq!(l[2], "Update the tunlion systemd runs");
         assert!(!l.iter().any(|x| x.starts_with("Restart it")));
@@ -379,15 +403,47 @@ mod tests {
         s.info = Some(tunlion_desktop_common::api_types::DaemonInfo {
             api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: true,
             supervised: Some("launchd".into()), version: "0.9.3".into() });
-        let snap = Snapshot { status: Some(s), ..Default::default() };
+        // Every optional line on at once: the skew line (#899) and the
+        // notifications line (#903) too.
+        let snap = Snapshot { status: Some(s), cli_skew: Some(tunlion_desktop_common::which_cli::SKEW_LINE.into()), ..Default::default() };
         let other = PathState::Other { path: "/Users/someone/.local/bin/tunlion".into(), from: Some("install.sh".into()) };
         for mode in ["app", "cli"] {
-            let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, browser: true, updates: true }));
+            let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, browser: true, updates: true, notifications_off: true }));
+            assert!(l.contains(&NOTIFICATIONS_OFF.to_string()) && l.contains(&tunlion_desktop_common::which_cli::SKEW_LINE.to_string()), "{l:?}");
             assert!(!l.iter().any(|x| x.contains("/Users/someone")), "{l:?}");
             for x in &l {
                 assert!(x.chars().count() <= 56, "too wide for a menu: {x:?}");
             }
         }
+    }
+
+    /// #899 and #903: the app's own tunlion behind the daemon, and
+    /// notifications turned off, are each said in the menu; neither shows
+    /// when it is not so.
+    #[test]
+    fn skew_and_notifications_off_are_said_in_the_menu() {
+        use tunlion_desktop_common::which_cli::SKEW_LINE;
+        let current = DaemonStatus {
+            info: Some(tunlion_desktop_common::api_types::DaemonInfo {
+                api_version: tunlion_desktop_common::API_VERSION, installed_version: None, pid: 7, sha: "s".into(),
+                stale_binary: false, supervised: None, version: "0.9.5".into() }),
+            ..up()
+        };
+        let ctx = |snap, off| labels(&build(&Ctx { snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: off }));
+        let said = |l: &[String]| l.iter().any(|x| x == SKEW_LINE || x == NOTIFICATIONS_OFF || x == NOTIFICATIONS_TURN_ON);
+        let plain = Snapshot { status: Some(current.clone()), ..Default::default() };
+        let l = ctx(&plain, false);
+        assert!(!said(&l), "{l:?}");
+        let skewed = Snapshot { status: Some(current), cli_skew: Some(SKEW_LINE.into()), ..Default::default() };
+        let l = ctx(&skewed, true);
+        assert_eq!(l[1], "This app's tunlion is older than the running one");
+        assert_eq!(l[2], "Notifications are off for tunlion");
+        assert_eq!(l[3], "Turn them on in System Settings…");
+        let m = build(&Ctx { snap: &skewed, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: true });
+        assert!(m.contains(&Item::Action { label: NOTIFICATIONS_TURN_ON.into(), cmd: Cmd::NotificationSettings }));
+        // Not running: neither line (nothing to read, no asks to miss).
+        let l = ctx(&Snapshot { cli_skew: skewed.cli_skew.clone(), ..Default::default() }, true);
+        assert!(!said(&l), "{l:?}");
     }
 
     #[test]
@@ -422,7 +478,7 @@ mod tests {
             now,
             ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: false });
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: false, notifications_off: false });
         let l = labels(&m);
         assert!(l.contains(&"dovm's shell ends in 10 min · Extend 1 hour".to_string()), "{l:?}");
         assert!(!l.iter().any(|x| x.starts_with("pop-os's")), "{l:?}");
@@ -473,7 +529,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: true, updates: true });
+        let m = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: true, updates: true, notifications_off: false });
         let sub = m.iter().find_map(|i| match i { Item::Sub { label, items } if label.starts_with("jane asks") => Some(items.clone()), _ => None }).unwrap();
         assert!(!sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Accept { .. }, .. })), "{sub:?}");
         assert!(sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Open(View::Ask { id: 5, .. }), .. })));

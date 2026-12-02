@@ -439,7 +439,7 @@ mod tests {
             }
         }
         let mut lines = Vec::new();
-        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, browser: true, updates: true }), &mut lines);
+        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, browser: true, updates: true, notifications_off: false }), &mut lines);
         for x in a.iter().map(Pending::from).map(|p| one(&p)) {
             lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
         }

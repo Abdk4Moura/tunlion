@@ -3,14 +3,16 @@
 //! a development build run outside one shows no notifications.
 //!
 //! - Permission is asked at the first ask, not at launch. If it is refused,
-//!   nothing is shown and the menu-bar icon's knock remains.
+//!   nothing is shown, the menu-bar icon's knock remains, and the menu says
+//!   notifications are off (#903). While they are off, the tray asks the OS
+//!   again now and then (`recheck`), so the line goes once they are on.
 //! - A single ask's category has two actions. Accept requires
 //!   authentication, so it cannot be pressed on a locked Mac without
 //!   unlocking it. Decline needs no unlock.
 //! - Posting a request with the same identifier replaces the notification,
 //!   which is how a confirmation takes the place of its ask.
 
-use super::{Backend, press};
+use super::{ASKING, Backend, NOT_ASKED, Permission, after_check, after_request, press, set_off};
 use crate::Ev;
 use crate::app::log;
 use crate::notice::{Act, Notice};
@@ -20,7 +22,7 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction, UNNotificationActionOptions,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNNotificationSettings, UNMutableNotificationContent, UNNotification, UNNotificationAction, UNNotificationActionOptions,
     UNNotificationCategory, UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
     UNNotificationRequest, UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
@@ -30,8 +32,8 @@ use std::sync::{Mutex, OnceLock};
 
 /// Where presses go. Set once, by `Mac::new`.
 static TX: OnceLock<Mutex<Sender<Ev>>> = OnceLock::new();
-/// Permission: 0 not asked yet, 1 asking, 2 granted, 3 refused.
-static AUTH: AtomicU8 = AtomicU8::new(0);
+/// The tray's request: notifier::{NOT_ASKED, ASKING, GRANTED, REFUSED}.
+static AUTH: AtomicU8 = AtomicU8::new(NOT_ASKED);
 /// Notifications waiting for the permission answer.
 static QUEUE: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
 
@@ -167,12 +169,14 @@ impl Mac {
     }
 
     fn ask_permission() {
-        if AUTH.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if AUTH.compare_exchange(NOT_ASKED, ASKING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
         let done = RcBlock::new(|granted: Bool, err: *mut NSError| {
             let ok = granted.as_bool();
-            AUTH.store(if ok { 2 } else { 3 }, Ordering::SeqCst);
+            let (off, auth) = after_request(ok);
+            AUTH.store(auth, Ordering::SeqCst);
+            set_off(off);
             let queued: Vec<Notice> = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
             if ok {
                 log("notifications: allowed");
@@ -188,6 +192,40 @@ impl Mac {
     }
 }
 
+/// Ask the OS for the current permission (getNotificationSettings, which
+/// never prompts) and update the menu line and the request state from it.
+pub fn recheck() {
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+    let done = RcBlock::new(|s: std::ptr::NonNull<UNNotificationSettings>| {
+        // SAFETY: the center hands a valid settings object for the call.
+        let status = unsafe { s.as_ref() }.authorizationStatus();
+        let p = if status == UNAuthorizationStatus::Denied {
+            Permission::Denied
+        } else if status == UNAuthorizationStatus::NotDetermined {
+            Permission::NotDetermined
+        } else {
+            Permission::Allowed
+        };
+        // A request answered meanwhile changes AUTH: decide again from it.
+        let off = loop {
+            let a = AUTH.load(Ordering::SeqCst);
+            let (o, next) = after_check(p, a);
+            if AUTH.compare_exchange(a, next, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                break o;
+            }
+        };
+        if let Some(o) = off {
+            set_off(o);
+            if !o {
+                log("notifications: allowed again");
+            }
+        }
+    });
+    center().getNotificationSettingsWithCompletionHandler(&done);
+}
+
 impl Backend for Mac {
     fn show(&mut self, n: &Notice) {
         if let Some(l) = &n.accept {
@@ -197,8 +235,8 @@ impl Backend for Mac {
             }
         }
         match AUTH.load(Ordering::SeqCst) {
-            2 => post(n),
-            3 => {}
+            super::GRANTED => post(n),
+            super::REFUSED => {}
             _ => {
                 {
                     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
