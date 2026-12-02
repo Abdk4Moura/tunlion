@@ -268,6 +268,7 @@ impl HostServices for CliHost {
             signaling_addrs: crate::exit_route::signaling_addrs(),
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
+            access: Arc::new(crate::l3::access_inputs),
         };
         let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
             .map_err(|e| e.to_string())?;

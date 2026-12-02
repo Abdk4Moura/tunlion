@@ -1393,32 +1393,74 @@ def fixture_rows():
     return rows
 
 
+def filter_vectors_text():
+    """The filter half of the vectors file. Cheap: no random scenarios."""
+    fcases = []
+    filter_check(collect=fcases)
+    fbody = ",\n".join("  " + json.dumps(r) for r in fcases)
+    states = {}
+    for explicit in (False, True):
+        for paired in (False, True):
+            o, loc = filter_state(explicit, paired)
+            states[f"{int(explicit)}{int(paired)}"] = {"objects": enc(o), "local": enc_local(loc), "now": 30}
+    head = json.dumps({"conntrack": [["dovm"] + list(FLOW)], "fields": [
+        "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"],
+        "me": "pop", "states": states})
+    return '"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (head, fbody)
+
+
 def vectors():
     rows = {}
     err = run_scenarios(collect=rows)
     assert err is None, err
     flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows()
-    fcases = []
-    filter_check(collect=fcases)
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
-    fbody = ",\n".join("  " + json.dumps(r) for r in fcases)
-    head = json.dumps({"conntrack": [["dovm"] + list(FLOW)], "fields": [
-        "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"]})
-    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (
-        body, head, fbody)
+    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body + filter_vectors_text()
+
+
+def _tup(x):
+    return tuple(_tup(i) for i in x) if isinstance(x, list) else x
+
+
+def replay_rows():
+    """Every decision row in the vectors file, decided again by the engine as
+    it stands (with MUTANT applied). The fast tier's drift check, and a cheap
+    detector for engine mutants."""
+    with open(VECTORS, encoding="utf-8") as f:
+        rows = json.load(f)["rows"]
+    for r in rows:
+        local = {d: {k: (set(v) if k == "never" else v) for k, v in x.items()} for d, x in r["local"].items()}
+        q = r["query"]
+        got = Engine([_tup(o) for o in r["objects"]], local, r["now"]).decide(*q)
+        if [got[0], got[1]] != [r["allow"], r["reason"]]:
+            return f"VECTOR differs: {q} gives {got}, the file says {r['allow']}, {r['reason']}"
+    return None
+
+
+# The fast tier (pull requests) samples FAST_SCENARIOS random scenarios. An
+# engine mutant counts as caught there by the vector rows or by that sample;
+# these few are caught only by the full sample and are left to the nightly
+# run. Each mutant marked * also has a cheap dedicated check that runs in both
+# tiers (adversarial or auth-key mutants).
+FAST_SCENARIOS = 40
+NIGHTLY_ONLY = {"key-lan", "key-in-everyone", "key-no-expiry", "adder-not-followed*", "any-recorder*"}
 
 
 def main(argv):
     global MUTANT
     out = sys.stderr if "--vectors" in argv else sys.stdout
+    fast = "--fast" in argv
+    n = FAST_SCENARIOS if fast else 300
     MUTANT = None
-    print("Access model (reference engine; invariants; adversarial and exhaustive checks)", file=out)
-    err = run_scenarios()
+    tier = "fast tier" if fast else "full"
+    print(f"Access model (reference engine; invariants; adversarial and exhaustive checks; {tier})", file=out)
+    err = run_scenarios(n=n)
     if err:
         print(f"  scenarios  FAILED: {err}", file=out)
         return 1
-    print(f"  scenarios  PROVEN  300 x 25 steps x {len(QUERIES)} decisions hold every invariant", file=out)
+    print(f"  scenarios  PROVEN  {n} x 25 steps x {len(QUERIES)} decisions hold every invariant", file=out)
     if "--vectors" in argv:
+        assert not fast, "--vectors needs the full sample"
         sys.stdout.write(vectors())
         return 0
     checks = [("adversary", adversarial_check), ("stolen", lambda: (0, stolen_check())),
@@ -1426,15 +1468,26 @@ def main(argv):
               ("requests", request_check), ("history", lambda: (0, history_check())),
               ("filter", filter_check)]
     for name, fn in checks:
-        n, e = fn()
+        n_cases, e = fn()
         if e:
             print(f"  {name:<10} FAILED: {e}")
             return 1
-        print(f"  {name:<10} PROVEN" + (f"  {n} cases" if n else ""))
-    if not os.path.exists(VECTORS) or open(VECTORS, encoding="utf-8").read() != vectors():
-        print("  vectors: proofs/access_vectors.json is stale; regenerate with --vectors")
-        return 1
-    print("  vectors: proofs/access_vectors.json matches the model")
+        print(f"  {name:<10} PROVEN" + (f"  {n_cases} cases" if n_cases else ""))
+    text = open(VECTORS, encoding="utf-8").read() if os.path.exists(VECTORS) else ""
+    if fast:
+        # The rows are a sample of the full run, so only the nightly tier can
+        # regenerate them; here every row is decided again, and the filter
+        # half (exhaustive, cheap) is regenerated exactly.
+        err = replay_rows() if text else "missing"
+        if err or not text.endswith(filter_vectors_text()):
+            print(f"  vectors: proofs/access_vectors.json is stale ({err or 'filter cases'}); regenerate with --vectors")
+            return 1
+        print("  vectors: every row decides as recorded; the filter cases match the model")
+    else:
+        if text != vectors():
+            print("  vectors: proofs/access_vectors.json is stale; regenerate with --vectors")
+            return 1
+        print("  vectors: proofs/access_vectors.json matches the model")
     ok = True
     if "--self-test" in argv:
         print("Mutation controls: each mutant MUST fail.")
@@ -1451,8 +1504,17 @@ def main(argv):
                 return fn()
             finally:
                 MUTANT = None
+        nightly = {m.rstrip("*") for m in NIGHTLY_ONLY}
         for m, expect, what in ENGINE_MUTANTS:
-            ok &= report(m, expect, what, with_mutant(m, run_scenarios))
+            if fast:
+                err = with_mutant(m, replay_rows)
+                if err:
+                    ok &= report(m, "VECTOR", what, err)
+                    continue
+                if m in nightly:
+                    print(f"  {m:<27} nightly     {expect}: {what}; caught only by the full sample")
+                    continue
+            ok &= report(m, expect, what, with_mutant(m, lambda: run_scenarios(n=n)))
         for m, expect, what in ADVERSARIAL_MUTANTS:
             ok &= report(m + " (adversary)", expect, what, with_mutant(m, adversarial_check)[1])
         for m, what in AUTHKEY_MUTANTS:

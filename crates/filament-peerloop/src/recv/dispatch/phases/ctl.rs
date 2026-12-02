@@ -129,11 +129,18 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::L3State) {
                     // `addr`/`devices --json`/`expose`: report the LIVE
                     // endpoint, never a derived address that cannot bind.
-                    req.reply(&json!({ "ok": true, "l3": l3_status_json.clone() })).await;
+                    // With the inbound gate's drops per peer and reason.
+                    let mut state = l3_status_json.clone();
+                    if let (Some(o), Some(m)) = (state.as_object_mut(), l3.as_ref()) {
+                        o.insert("access".into(), m.access_report());
+                    }
+                    req.reply(&json!({ "ok": true, "l3": state })).await;
                 } else if matches!(&req.kind, ReqKind::ReloadExpose) {
                     // `tunlion expose`/`unexpose`: reconcile overlay
                     // listeners from expose.json. live:true only if L3 is up.
-                    let (live, count): (bool, usize) = if l3.is_some() {
+                    let (live, count): (bool, usize) = if let Some(m) = l3.as_ref() {
+                        // The gate first: an exposed port is a published service.
+                        m.refresh_access().await;
                         (true, ports.servers.reload_expose().await)
                     } else {
                         (false, 0)

@@ -470,9 +470,14 @@ impl RecvLoop<'_> {
                         // Re-announce our overlay address: an announce
                         // that arrived while this link was unverified
                         // was DROPPED (below), so without this the
-                        // route would never form.
+                        // route would never form. A route installed
+                        // before this admission learns that the peer is
+                        // a fleet device now.
                         #[cfg(feature = "mesh")]
                         if let Some(l3) = l3.as_ref() {
+                            if let Some(l) = conn.link(&pid) {
+                                l3.set_peer_relation(&pid, l.l3_relation());
+                            }
                             if let Some(t) = conn.transport_of(&pid) {
                                 if let Some(sign_cb) = signing_binding(
                                     &t,
@@ -1023,11 +1028,16 @@ impl RecvLoop<'_> {
                                     l3.set_peer_subnets(&pid, &t, &[]).await;
                                     return Ok(Step::NextPass);
                                 }
+                                let relation = conn
+                                    .link(&pid)
+                                    .map(|l| l.l3_relation())
+                                    .unwrap_or(crate::conn::PeerRelation::Paired);
                                 l3.add_peer(
                                     &pid,
                                     &who,
                                     ip.into(),
                                     Some(v4.into()),
+                                    relation,
                                     t.clone(),
                                 )
                                 .await;
