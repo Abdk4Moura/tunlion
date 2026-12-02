@@ -19,6 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const Module = require('module');
+const { startLocalIce } = require('./local-ice.cjs');
 
 const CLI_TESTS_NM = path.resolve(__dirname, '..', '..', 'cli', 'tests', 'node_modules');
 if (fs.existsSync(CLI_TESTS_NM) && !Module.globalPaths.includes(CLI_TESTS_NM)) {
@@ -39,12 +40,15 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 let backend = null;
 let backendLogFd = null;
+let ice = null; // local STUN + TURN (local-ice.cjs), owned by the parent
 let logs = '';
 const LOG_FILE = process.env.PEER_RELOAD_LOG_FILE || path.join(os.tmpdir(), 'tunlion-peer-reload.log');
 function fail(msg) { console.error('[peer-reload] FAIL:', msg); cleanup(); process.exit(1); }
 function ok(msg) { console.log('[peer-reload] OK:', msg); }
 function cleanup() {
   try { backend && backend.kill('SIGKILL'); } catch {}
+  try { ice && ice.stop(); } catch {}
+  ice = null;
   try { if (backendLogFd != null) fs.closeSync(backendLogFd); } catch {}
   backendLogFd = null;
 }
@@ -61,6 +65,9 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'peer-reload-test-secret',
+      // Production's ICE shape (STUN + TURN) on this machine, not the
+      // internet STUN default: see local-ice.cjs and #895.
+      FIL_ICE_SERVERS: JSON.stringify(ice.iceServers),
       // Same-origin only for the close beacon; the cross-origin test below
       // proves the endpoint refuses an otherwise-valid token from elsewhere.
       FIL_CORS_ORIGINS: BASE,
@@ -233,8 +240,22 @@ async function runEngine(engine, browser, contextOptions) {
     await waitOnline(dev);
   }
   const g1 = await identity(dev);
+  // Which ICE pair carries the link, so a log says whether this run exercised
+  // a direct path or the TURN relay.
+  const route = full ? await dev.evaluate(async (wanted) => {
+    for (const l of (window.__tunlionTestLinks || new Map()).values()) {
+      if (l?.name !== wanted || !l.pc) continue;
+      const by = new Map(); (await l.pc.getStats()).forEach((r) => by.set(r.id, r));
+      for (const r of by.values()) {
+        if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) {
+          return `${by.get(r.localCandidateId)?.candidateType}->${by.get(r.remoteCandidateId)?.candidateType}`;
+        }
+      }
+    }
+    return 'unknown';
+  }, peerName).catch(() => 'unknown') : null;
   if (!g1.gen) fail(`${tag} page has no session generation marker`);
-  ok(`${tag} local name visible "${devName}"${peerName ? `, connected peer "${peerName}"` : ' and relay online'} (gen ${g1.gen.slice(0, 8)})`);
+  ok(`${tag} local name visible "${devName}"${peerName ? `, connected peer "${peerName}"` : ' and relay online'} (gen ${g1.gen.slice(0, 8)})${route ? `, ICE pair ${route}` : ''}`);
 
   // 1. A normal reload reconnects by itself and keeps the SAME device name/uid.
   await dev.reload({ waitUntil: 'domcontentloaded' });
@@ -517,6 +538,16 @@ async function runOne(engine) {
     process.exit(0);
   }
 
+  try {
+    ice = await startLocalIce('peer-reload');
+  } catch (e) {
+    // A refusal, not a result: without a local STUN/TURN server the WebKit
+    // pass would depend on the runner's NAT again (#895).
+    console.error('[peer-reload] REFUSED:', e.message);
+    cleanup();
+    process.exit(3);
+  }
+  console.log(`[peer-reload] local STUN+TURN on ${ice.ip}:3478 (${ice.how})`);
   startBackend();
   if (!await waitHealth(30000)) fail('backend did not come up at ' + BASE);
 

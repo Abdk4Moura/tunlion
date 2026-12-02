@@ -18,6 +18,7 @@ const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
+const { startLocalIce } = require('./local-ice.cjs');
 
 const playwright = require(require.resolve('playwright', { paths: [path.join(__dirname, '..')] }));
 const { chromium, webkit, devices } = playwright;
@@ -32,9 +33,14 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const KEY = 'filament-known-devices';
 
 let backend = null;
+let ice = null; // local STUN + TURN (local-ice.cjs), owned by the parent
 function fail(msg) { console.error('[known-dedupe] FAIL:', msg); cleanup(); process.exit(1); }
 function ok(msg) { console.log('[known-dedupe] OK:', msg); }
-function cleanup() { try { backend && backend.kill('SIGKILL'); } catch {} }
+function cleanup() {
+  try { backend && backend.kill('SIGKILL'); } catch {}
+  try { ice && ice.stop(); } catch {}
+  ice = null;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function startBackend() {
@@ -44,6 +50,10 @@ function startBackend() {
       ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading',
       FIL_CLAIM_LIMIT: '1000000', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25',
       FIL_SECRET: 'known-dedupe-test-secret',
+      // Production's ICE shape on this machine, not the internet STUN
+      // default: WebKit's data channel otherwise depends on the runner's NAT
+      // hairpinning (local-ice.cjs, #895).
+      FIL_ICE_SERVERS: JSON.stringify(ice.iceServers),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -264,6 +274,14 @@ async function runOne(engine) {
     process.exit(0);
   }
 
+  try {
+    ice = await startLocalIce('known-dedupe');
+  } catch (e) {
+    console.error('[known-dedupe] REFUSED:', e.message);
+    cleanup();
+    process.exit(3);
+  }
+  console.log(`[known-dedupe] local STUN+TURN on ${ice.ip}:3478 (${ice.how})`);
   startBackend();
   if (!await waitHealth(30000)) fail('backend did not come up at ' + BASE);
 
