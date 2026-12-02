@@ -21,7 +21,7 @@ use tunlion_owner_proof::webauthn::{
     next_sign_count, parse_authenticator_data, sec1_from_cose_xy, verify_assertion, verify_passkey, Assertion,
     RelyingParty, UserCheck, TUNLION_RP_ID,
 };
-use tunlion_owner_proof::{challenge, Error};
+use tunlion_owner_proof::{challenge, Error, OwnerVerifier};
 
 fn hx(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap()
@@ -137,8 +137,21 @@ fn w3c_none_es256_verifies_with_presence() {
 }
 
 #[test]
+fn w3c_none_es256_without_uv_verifies_under_the_default_owner_check() {
+    // Touch is enough by default (the owner's decision, design section 4).
+    let v = OwnerVerifier::new(example_org());
+    assert_eq!(v.check, UserCheck::Presence);
+    let d = verify(&v.rp, &w3c_none(), v.check).unwrap();
+    assert!(!d.user_verified());
+}
+
+#[test]
 fn w3c_none_es256_without_uv_is_refused_when_verification_is_required() {
-    assert_eq!(verify(&example_org(), &w3c_none(), UserCheck::Verification), Err(Error::UserNotVerified));
+    let v = OwnerVerifier::requiring_verification(example_org());
+    assert_eq!(verify(&v.rp, &w3c_none(), v.check), Err(Error::UserNotVerified));
+    // A UV assertion (16.4's flags carry UV) passes the UV check itself; it
+    // is refused for being cross-origin, which is a different check.
+    assert_eq!(verify(&v.rp, &w3c_cross_origin(), v.check), Err(Error::CrossOrigin));
 }
 
 #[test]

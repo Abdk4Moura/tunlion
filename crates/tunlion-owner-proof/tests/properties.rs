@@ -11,7 +11,7 @@ use tunlion_objects::{
 };
 use tunlion_owner_proof::batch::{batch, batchable, needs_review};
 use tunlion_owner_proof::phrase::RecoveryPhrase;
-use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck};
+use tunlion_owner_proof::webauthn::{Assertion, RelyingParty};
 use tunlion_owner_proof::{challenge, Error, OwnerVerifier};
 
 const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -166,9 +166,11 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     let by_phrase = |o: Object| Signed::sign(o, phrase.public_key(), |m| phrase.sign(m).to_vec()).encode();
 
     let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
-    store.insert(&by_phrase(Object::Genesis { cred: cred(CredKind::Phrase, phrase.public_key()) }), &v).unwrap();
+    let genesis = by_phrase(Object::Genesis { cred: cred(CredKind::Phrase, phrase.public_key()) });
+    store.insert(&genesis, &v).unwrap();
     let pk = Passkey::new();
-    store.insert(&by_phrase(Object::CredAdd { cred: cred(CredKind::Passkey, pk.public()) }), &v).unwrap();
+    let add = by_phrase(Object::CredAdd { cred: cred(CredKind::Passkey, pk.public()) });
+    store.insert(&add, &v).unwrap();
 
     // The confirming device builds the batch, computes the challenge from the
     // signed bytes itself, and the passkey signs it.
@@ -176,10 +178,17 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     store.insert(&signed.encode(), &v).unwrap();
     assert_eq!(store.of_kind(Kind::Batch).count(), 1);
 
-    // Without UV, or with another batch's assertion, the store refuses it.
+    // A touch without UV is enough by default; without UP it is refused; an
+    // assertion for another batch is refused.
     let other = batch(&pending()[..1]).unwrap();
     let no_uv = Signed::sign(other.clone(), pk.public(), |m| pk.assert(m, 0x01));
-    assert_eq!(store.insert(&no_uv.encode(), &v), Err(Refusal::Signature));
+    let strict = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
+    let mut strict_store = Store::new(*store.root());
+    strict_store.insert(&genesis, &strict).unwrap();
+    strict_store.insert(&add, &strict).unwrap();
+    assert_eq!(strict_store.insert(&no_uv.encode(), &strict), Err(Refusal::Signature));
+    let uv_only = Signed::sign(batch(&pending()[1..]).unwrap(), pk.public(), |m| pk.assert(m, 0x04));
+    assert_eq!(store.insert(&uv_only.encode(), &v), Err(Refusal::Signature));
     let mut swapped = Signed::sign(other, pk.public(), |m| pk.assert(m, 0x05));
     swapped.sig = signed.sig.clone();
     assert_eq!(store.insert(&swapped.encode(), &v), Err(Refusal::Signature));
@@ -193,7 +202,5 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     // The confirming screen reads the queuers from the decoded, signed object.
     let Object::Batch { items } = Signed::decode(&signed.encode()).unwrap().object else { panic!("not a batch") };
     assert!(needs_review(&items, &MAC));
-    // A verifier that allows presence only takes the no-UV one.
-    let lax = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
-    store.insert(&no_uv.encode(), &lax).unwrap();
+    store.insert(&no_uv.encode(), &v).unwrap();
 }

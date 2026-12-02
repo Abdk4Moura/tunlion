@@ -87,9 +87,9 @@ impl RelyingParty {
 /// What the authenticator must have checked about the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserCheck {
-    /// A touch (UP).
+    /// A touch (UP); UV may be present. What owner proof asks for by default.
     Presence,
-    /// A fingerprint, face or PIN (UP and UV). What owner proof asks for.
+    /// A fingerprint, face or PIN as well (UP and UV). Opt-in.
     Verification,
 }
 

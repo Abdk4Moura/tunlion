@@ -105,9 +105,22 @@ pub struct OwnerVerifier {
 }
 
 impl OwnerVerifier {
-    /// The hosted RP ID, with user verification required.
+    /// Assertions for `rp` with a touch: user presence (UP) is required, user
+    /// verification (UV, a PIN or biometric) is accepted but not required.
+    /// The owner's decision: physical access is the boundary (design section 4).
+    pub fn new(rp: webauthn::RelyingParty) -> OwnerVerifier {
+        OwnerVerifier { rp, check: webauthn::UserCheck::Presence }
+    }
+
+    /// The hosted RP ID, with a touch.
     pub fn tunlion() -> OwnerVerifier {
-        OwnerVerifier { rp: webauthn::RelyingParty::tunlion(), check: webauthn::UserCheck::Verification }
+        OwnerVerifier::new(webauthn::RelyingParty::tunlion())
+    }
+
+    /// Assertions for `rp` that must also carry UV, for a self-hoster who
+    /// wants a PIN or biometric on every owner action.
+    pub fn requiring_verification(rp: webauthn::RelyingParty) -> OwnerVerifier {
+        OwnerVerifier { rp, check: webauthn::UserCheck::Verification }
     }
 }
 
