@@ -10,7 +10,7 @@ Tunlion started as the file transfer nothing else does: the **receiving end need
 
 Files and streams travel **peer to peer** (WebRTC data channel in the browser, direct QUIC between terminals). The server only helps the two ends find each other. It sees who paired with whom and when, never file contents.
 
-![tunlion demo: send with a speakable code + QR, receive in another terminal, remembered devices](docs/launch/demo.gif)
+![tunlion demo: send with a speakable code + QR, receive in another terminal, remembered devices](docs/assets/demo.gif)
 
 ## Install
 
