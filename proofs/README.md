@@ -492,7 +492,7 @@ a tenth of a second.
 sections 6, 14 and 18) what `card_vectors.py` does for the card: a second,
 pure-Python encoder for the object envelope and every body, the store's verify
 path, the history hash chain and the gossip set fingerprint. It writes
-`object_vectors.json`: one signed object per kind (35 in all), 18 refusals each
+`object_vectors.json`: one signed object per kind (35 in all), 20 refusals each
 with its specific reason (malformed, noncanonical, version, signature,
 unknown-signer, signer-not-allowed, unknown-authkey, redeem-proof,
 batch-credential), the history heads, and the set and bucket fingerprints.

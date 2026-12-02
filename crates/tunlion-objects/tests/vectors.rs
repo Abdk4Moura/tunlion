@@ -129,13 +129,16 @@ fn objects_built_here_match_the_reference_bytes() {
     let x1 = key(13).1;
     let batch = Object::Batch {
         items: vec![
-            Object::Freeze { device: x1 },
-            Object::Grant(Grant {
-                from: Grantee::Group("laptops".into()),
-                verb: GrantVerb::Use(Verb::Files),
-                target: Target::Device(pop),
-                until: None,
-            }),
+            BatchItem { queued_by: mac, object: Object::Freeze { device: x1 } },
+            BatchItem {
+                queued_by: pop,
+                object: Object::Grant(Grant {
+                    from: Grantee::Group("laptops".into()),
+                    verb: GrantVerb::Use(Verb::Files),
+                    target: Target::Device(pop),
+                    until: None,
+                }),
+            },
         ],
     };
     assert_eq!(sign(batch, 1).encode(), by_name("batch"));
@@ -194,7 +197,7 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 18);
+    assert_eq!(refusals.len(), 20);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();

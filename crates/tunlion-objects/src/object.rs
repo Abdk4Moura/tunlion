@@ -86,8 +86,14 @@ impl Prefix {
             IpAddr::V4(a) => (u32::from(a) as u128, 32),
             IpAddr::V6(a) => (u128::from(a), 128),
         };
-        let host = if len >= width { 0 } else { (1u128 << (width - len)) - 1 };
-        (len <= width && bits & host == 0).then_some(Prefix { addr, len })
+        if len > width {
+            return None;
+        }
+        // The host mask has `width - len` low bits set. A v6 /0 needs all 128,
+        // which `1 << 128` cannot express: it overflows (a panic in debug, a
+        // masked shift accepting host bits in release).
+        let host = 1u128.checked_shl((width - len) as u32).map_or(u128::MAX, |b| b - 1);
+        (bits & host == 0).then_some(Prefix { addr, len })
     }
     pub fn addr(&self) -> IpAddr {
         self.addr
@@ -136,6 +142,13 @@ pub struct Grant {
     pub until: Option<Time>,
 }
 
+/// One item of a batch: an owner-proof object and the device that queued it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BatchItem {
+    pub queued_by: DeviceKey,
+    pub object: Object,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Object {
     /// The first credential, signed by itself; its fingerprint is the mesh ID.
@@ -179,8 +192,11 @@ pub enum Object {
     KeyRevoke { key_id: KeyId, at: Time },
     /// An ephemeral device's departure, signed by the member that saw it go.
     Left { device: DeviceKey, at: Time },
-    /// Items signed together by one confirmation; never credentials.
-    Batch { items: Vec<Object> },
+    /// Items signed together by one confirmation; never credentials. Each
+    /// item names the device that queued it, so the confirming screen renders
+    /// exactly what is signed (section 4: "each item shows the device that
+    /// queued it").
+    Batch { items: Vec<BatchItem> },
     /// A proposed grant, signed by the asker.
     Request { grant: Grant, at: Time, note: Option<String> },
     /// The answer to a request: the shown scope it grants, or `None` to decline.
@@ -324,7 +340,12 @@ impl Object {
             Object::Left { device, at } => m.put("device", bytes(device)).put("at", uint(*at)),
             Object::Batch { items } => m.put(
                 "items",
-                Value::Array(items.iter().map(|i| Value::Array(vec![text(i.kind().name()), i.body()])).collect()),
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|i| Value::Array(vec![text(i.object.kind().name()), bytes(&i.queued_by), i.object.body()]))
+                        .collect(),
+                ),
             ),
             Object::Request { grant, at, note } => {
                 m.put("grant", grant_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
@@ -638,9 +659,9 @@ fn grant(v: &Value) -> Result<Grant, Refusal> {
     Ok(g)
 }
 
-/// Batch items: `[kind, body]` pairs of owner-proof kinds. A credential change
+/// Batch items: `[kind, queued_by, body]` triples of owner-proof kinds. A credential change
 /// in a batch is refused by name (A11); a nested batch is malformed.
-fn batch_items(v: &Value) -> Result<Vec<Object>, Refusal> {
+fn batch_items(v: &Value) -> Result<Vec<BatchItem>, Refusal> {
     let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
     if xs.is_empty() {
         return Err(Refusal::Malformed);
@@ -648,7 +669,7 @@ fn batch_items(v: &Value) -> Result<Vec<Object>, Refusal> {
     xs.iter()
         .map(|x| {
             let Value::Array(pair) = x else { return Err(Refusal::Malformed) };
-            let [Value::Text(k), body] = pair.as_slice() else { return Err(Refusal::Malformed) };
+            let [Value::Text(k), queued_by, body] = pair.as_slice() else { return Err(Refusal::Malformed) };
             let kind = Kind::parse(k).ok_or(Refusal::Malformed)?;
             if matches!(kind, Kind::Genesis | Kind::CredAdd | Kind::CredRm) {
                 return Err(Refusal::BatchCredential);
@@ -656,7 +677,29 @@ fn batch_items(v: &Value) -> Result<Vec<Object>, Refusal> {
             if kind == Kind::Batch || !matches!(kind.signed_by(), SignedBy::Owner | SignedBy::Either) {
                 return Err(Refusal::Malformed);
             }
-            Object::from_body(kind, body)
+            Ok(BatchItem { queued_by: arr(queued_by)?, object: Object::from_body(kind, body)? })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn prefixes_refuse_host_bits_at_every_length() {
+        for len in 0..=32u8 {
+            assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), len).is_some(), "v4 /{len}");
+            let host = Ipv4Addr::from(u32::MAX);
+            assert_eq!(Prefix::new(host.into(), len).is_some(), len == 32, "v4 host bits /{len}");
+        }
+        for len in 0..=128u8 {
+            assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), len).is_some(), "v6 /{len}");
+            let low = Ipv6Addr::from(1u128);
+            assert_eq!(Prefix::new(low.into(), len).is_some(), len == 128, "v6 ::1/{len}");
+        }
+        assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 33).is_none());
+        assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), 129).is_none());
+    }
 }

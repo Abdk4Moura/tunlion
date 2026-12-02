@@ -229,7 +229,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::AuthKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]
         }
-        Object::Batch { items } => items.iter().flat_map(|i| refs(i, signer)).collect(),
+        Object::Batch { items } => items.iter().flat_map(|i| refs(&i.object, signer)).collect(),
         Object::Mesh { .. } | Object::Link { .. } => vec![],
     }
 }

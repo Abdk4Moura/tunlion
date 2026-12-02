@@ -102,7 +102,7 @@ fn signers_by_kind() {
     // device-layer objects take any device key, and only a device key
     assert!(st.insert(&device.raw(Object::Publish { service: "web".into(), port: 80 }), &Ed25519).is_ok());
     // a batch is owner proof
-    let batch = Object::Batch { items: vec![Object::Remove { device: [5; 32] }] };
+    let batch = Object::Batch { items: vec![BatchItem { queued_by: device.public, object: Object::Remove { device: [5; 32] } }] };
     assert_eq!(st.insert(&device.raw(batch.clone()), &Ed25519), Err(Refusal::UnknownSigner));
     assert!(st.insert(&phrase.raw(batch), &Ed25519).is_ok());
 }

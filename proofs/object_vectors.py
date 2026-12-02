@@ -304,13 +304,16 @@ def check_type(v, ty):
         if not isinstance(v, list) or not v:
             raise Refused("malformed")
         for it in v:
-            if not (isinstance(it, list) and len(it) == 2 and it[0] in SCHEMA):
+            # [kind, queued_by, body]: each item signs the device that queued
+            # it, so the confirming screen renders exactly what is signed
+            if not (isinstance(it, list) and len(it) == 3 and it[0] in SCHEMA):
                 raise Refused("malformed")
             if it[0] in CRED_KINDS:
                 raise Refused("batch-credential")
             if it[0] not in OWNER | EITHER or it[0] == "batch":
                 raise Refused("malformed")
-            check_fields(it[1], SCHEMA[it[0]])
+            check_type(it[1], "dev")
+            check_fields(it[2], SCHEMA[it[0]])
     else:
         raise AssertionError(ty)
     if not ok:
@@ -467,9 +470,9 @@ def samples():
         (DOVM, DOVM_PUB))
     add("keyrevoke", "keyrevoke", {"key_id": KEY_ID, "at": NOW + DAY}, P)
     add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DOVM, DOVM_PUB))
-    add("batch", "batch", {"items": [["freeze", {"device": X1_PUB}],
-                                     ["grant", {"from": ["group", "laptops"], "verb": ["files"],
-                                                "target": ["device", POP_PUB]}]]}, P)
+    add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
+                                     ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
+                                                         "target": ["device", POP_PUB]}]]}, P)
     rq = add("request", "request", {"grant": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                               "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 4 * DAY},
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
@@ -532,8 +535,11 @@ def refusals():
                                     DOVM, DOVM_PUB), "redeem-proof")
     bad("redeem-unknown-key", make("redeem", {"key_id": bytes(8), "device": X1_PUB, "nonce": 1, "at": NOW,
                                               "proof": bytes(64)}, DOVM, DOVM_PUB), "unknown-authkey")
-    bad("batch-carries-credential", make("batch", {"items": [["cred_add", {"cred": {
+    bad("batch-carries-credential", make("batch", {"items": [["cred_add", MAC_PUB, {"cred": {
         "kind": "passkey", "key": ed(ANA_PUB), "label": "x"}}]]}, *P), "batch-credential")
+    bad("batch-item-without-queuer", make("batch", {"items": [["freeze", {"device": X1_PUB}]]}, *P), "malformed")
+    bad("route-v6-zero-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes(15) + b"\x01", 0],
+                                                  "target": ["all"]}, *P), "malformed")
     return out
 
 
