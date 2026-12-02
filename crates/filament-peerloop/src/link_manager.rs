@@ -564,22 +564,21 @@ pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
     state.cooled_until_ms.is_some_and(|until| now_ms < until)
 }
 
-/// Every key a device's flap record is kept under: its petname when known
-/// (what a paired dial in `start_direct_inner` carries) and the peer's
-/// install uid when known (what a fleet sibling's dial carries before its
-/// petname is proven, and what its daemon and commands share across sids).
-/// An end is folded into the record under EACH key and a dial is cooled if
-/// ANY key is, so a death seen under one identity still counts when the
-/// device is next dialled under the other. Empty when neither is known.
+/// The key a device's flap record is kept under: its petname when one is
+/// known (what a paired dial in `start_direct_inner` carries, or the name a
+/// link proved), else the peer's install uid. Never both: the uid is the
+/// peer's own presence claim and no authority (CONTRACT.md "Generation-safe
+/// reload": a uid alone is never authority), so a peer announcing another
+/// device's uid cannot cool dials to that device. The uid key only ever cools
+/// a dial that has no petname either (a fleet sibling's dial before
+/// fleet-hello). Empty when neither is known.
 pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
-    let mut keys = Vec::with_capacity(2);
     if let Some(n) = petname.filter(|n| !n.is_empty()) {
-        keys.push(format!("name:{}", n.to_ascii_lowercase()));
+        return vec![format!("name:{}", n.to_ascii_lowercase())];
     }
-    if let Some(u) = uid.filter(|u| !u.is_empty()) {
-        keys.push(format!("uid:{u}"));
-    }
-    keys
+    uid.filter(|u| !u.is_empty())
+        .map(|u| vec![format!("uid:{u}")])
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -965,8 +964,8 @@ mod tests {
     }
 
     #[test]
-    fn flap_keys_cover_both_identities() {
-        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string(), "uid:u1".to_string()]);
+    fn a_petname_always_wins_over_the_claimed_uid() {
+        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string()]);
         assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
         assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
         assert!(flap_keys(Some(""), Some("")).is_empty());

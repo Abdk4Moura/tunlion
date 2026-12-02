@@ -2401,6 +2401,7 @@ impl Conn {
             return false;
         }
         self.direct.webrtc_only.remove(pid);
+        self.direct.cooldown_hinted.remove(pid);
         let removed = self.roster.remove(pid).is_some();
         if removed {
             self.log.debug(&format!("roster: forgot {pid} (known-peer-left)"));
@@ -2582,6 +2583,7 @@ impl Conn {
         let pid = pid_val.to_string();
         self.roster.remove(&pid);
         self.direct.webrtc_only.remove(&pid);
+        self.direct.cooldown_hinted.remove(&pid);
         if let Some(_state) = self.builds.builds.get(&pid) {
             #[cfg(feature = "test-hooks")]
             let generation = format!(" gen={}", _state.generation);

@@ -1416,10 +1416,10 @@ impl Conn {
 // existing relay commitment and upgrade prober.
 // ============================================================================
 impl Conn {
-    /// The flap-memory keys of the device behind `pid` (`link_manager::flap_keys`):
-    /// its petname (the link's proven or dialled one, else `name`) and the
-    /// peer's install uid (from its link, else its roster entry). A fleet
-    /// link's placeholder name is never a petname.
+    /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
+    /// its petname (the link's proven or dialled one, else `name`), else the
+    /// peer's install uid (from its link, else its roster entry), never both.
+    /// A fleet link's placeholder name is never a petname.
     pub(super) fn flap_keys_for(&self, pid: &str, name: Option<&str>) -> Vec<String> {
         let link = self.links.get(pid);
         let uid = link
@@ -1556,7 +1556,12 @@ impl Conn {
     /// still answers our later upgrade probe (`start_direct_inner`). Bounded:
     /// the event loop never waits on signaling.
     pub(super) async fn send_cooldown_hint(&mut self, pid: &str) {
-        let hint = json!({ "type": "transport-hint", "v": 1, "direct": false, "uid": self.my_uid });
+        // `cooldown: true` tells the peer this end will probe for direct
+        // later, so its own `direct:false` handling still lets that upgrade
+        // probe through (unlike a browser's hint). Advisory, like the hint.
+        let hint = json!({
+            "type": "transport-hint", "v": 1, "direct": false, "cooldown": true, "uid": self.my_uid
+        });
         let _ = tokio::time::timeout(
             CONTROL_PROBE_BUDGET,
             self.sio.emit("signal", json!({ "to": pid, "data": hint })),

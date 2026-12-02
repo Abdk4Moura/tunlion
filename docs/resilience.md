@@ -407,9 +407,12 @@ leaves the same idle timeout), and only the path `start_direct_inner` chooses
 (not a LAN link). A loss within 60 s of setup is a strike; two within 10
 minutes start a cooldown of 30 minutes, doubling per cooldown up to 4 hours; a
 path that lives 10 minutes resets it all. A record is kept under the device's
-petname and its install uid both, so a fleet sibling's death before
-fleet-hello (uid only) counts when it is next dialled by name. A link whose
-sid left signaling first (a restart, a crash the server saw) is not a strike.
+petname, or under the peer's install uid only while no petname is known (a
+fleet sibling before fleet-hello): the uid is the peer's own claim, so it is
+never a key for a named device. A link whose sid left signaling first (a
+graceful restart, a crash the server saw) is not a strike; a crash, OOM kill
+or lid close that signaling does not see within the 21 s idle timeout still
+is.
 
 While a device cools, a Normal or Fleet dial takes the relay-committed branch
 (WebRTC with the normal ICE policy, never forced to TURN; fleet-hello verifies
@@ -427,7 +430,11 @@ one early death. Liveness of the cooldown itself:
 - a WebRTC link rebuilt for a committed pid (a drop and re-dial during the
   cooldown) gets its prober back, held to the cooldown's end;
 - an end that committed only to answer the peer's probe (UPGRADE-JOIN)
-  un-commits when that upgrade fails.
+  un-commits when that upgrade fails, and joins only over a pair-proven link;
+- every dial of a committed sid tells the peer `transport-hint {direct:false,
+  cooldown:true}`, so a peer that is not cooling goes straight to WebRTC; only
+  a hint tagged `cooldown` lets our later upgrade probe through the peer's
+  `webrtc_only`, so a browser's hint is honoured in full.
 
 `TUNLION_DIRECT_COOLDOWN_MS` and `TUNLION_DIRECT_EARLY_DEATH_MS` shorten the
 clock for the gate and exist only in a `--features test-hooks` build.

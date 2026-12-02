@@ -31,6 +31,12 @@ pub struct DirectRaceState {
     /// entries; this fact must survive every KnownPeer/sync refresh for the
     /// lifetime of the peer's sid.
     pub webrtc_only: SimHashSet<String>,
+    /// The subset of `webrtc_only` whose hint said `cooldown: true`: a native
+    /// peer in its #892 flap cooldown, which will probe for direct again when
+    /// the cooldown ends. Only these may race an upgrade probe despite the
+    /// hint; a browser's (or any plain) `direct:false` is honoured in full.
+    /// Kept per sid like the hint, dropped when the sid leaves.
+    pub cooldown_hinted: SimHashSet<String>,
     /// Bug 2: transport-offers that arrived before the receiver's DirectPending
     /// was created (peer's re-dial after a mid-transfer death).
     pub buffered_offers: SimHashMap<String, StagedOffer>,
@@ -54,6 +60,7 @@ impl Default for DirectRaceState {
         Self {
             retired_attempts: SimHashMap::default(),
             webrtc_only: SimHashSet::default(),
+            cooldown_hinted: SimHashSet::default(),
             buffered_offers: SimHashMap::default(),
             held_signals: SimHashMap::default(),
             direct_endpoint: None,
@@ -1125,6 +1132,11 @@ impl Conn {
         // The hint must be visible to the build's prepare step even though the
         // build starts before the old post-await bookkeeping would run.
         self.direct.webrtc_only.insert(pid.to_string());
+        if data["cooldown"].as_bool() == Some(true) {
+            self.direct.cooldown_hinted.insert(pid.to_string());
+        } else {
+            self.direct.cooldown_hinted.remove(pid);
+        }
         if !self.note_transport_hint(pid, data) {
             return false;
         }
@@ -1277,10 +1289,13 @@ impl Conn {
         // QUIC stack on the other end, so arming the ladder would buy nothing
         // and cost the whole DIRECT_BUDGET before WebRTC is offered. CLI peers
         // carry no hint and keep direct-first unchanged. A native peer in its
-        // #892 flap cooldown sends the same hint (`send_cooldown_hint`), and
-        // its own upgrade prober later probes for direct: an upgrade probe is
-        // that peer asking for direct again, so it is not held back here.
-        if !probe && self.direct.webrtc_only.contains(pid) {
+        // #892 flap cooldown sends the same hint tagged `cooldown: true`
+        // (`send_cooldown_hint`), and its own upgrade prober later probes for
+        // direct: only for such a peer is an upgrade probe let through. A
+        // browser's hint, or any untagged one, holds back every dial.
+        if self.direct.webrtc_only.contains(pid)
+            && !(probe && self.direct.cooldown_hinted.contains(pid))
+        {
             return;
         }
         // #892: direct to this device kept dying within a minute of setup.
@@ -1297,9 +1312,9 @@ impl Conn {
             if let Some(until) = self.direct_cooldown_for(pid, Some(name)) {
                 // Returns false (no commitment, direct stays first) when this
                 // session cannot run the prober that is the only way back.
-                if self.commit_flap_cooldown(pid, until) {
-                    self.send_cooldown_hint(pid).await;
-                }
+                // The hint to the peer goes out from the relay-committed
+                // branch below, which every dial of a committed sid takes.
+                self.commit_flap_cooldown(pid, until);
             }
         }
         if !probe && self.resil.relay_committed.contains(pid) {
@@ -1335,6 +1350,15 @@ impl Conn {
                     .unwrap_or_else(|| json!({ "id": pid, "name": name }));
                 if let Err(e) = self.establish_as(info, None).await {
                     self.log.debug(&format!("  re-establish for {pid} failed: {e}"));
+                }
+                // A re-dial of a sid already committed by a running cooldown:
+                // tell the peer again, so a peer that is not cooling (a fresh
+                // daemon) goes straight to WebRTC instead of paying its direct
+                // budget on every re-dial.
+                if self.resil.flap_committed.contains(pid)
+                    && self.direct_cooldown_for(pid, Some(name)).is_some()
+                {
+                    self.send_cooldown_hint(pid).await;
                 }
                 // The link is rebuilt for a committed pid: give it its
                 // prober back (the tick dropped the entry with the old link),
@@ -1627,7 +1651,8 @@ impl Conn {
         // later replace the WebRTC link the hint asked us to build. Our own
         // upgrade probe's race is the exception (see `start_direct_inner`).
         if self.direct.webrtc_only.contains(pid)
-            && !self.direct_pending.get(pid).is_some_and(|p| p.probe)
+            && !(self.direct_pending.get(pid).is_some_and(|p| p.probe)
+                && self.direct.cooldown_hinted.contains(pid))
         {
             return;
         }
@@ -1834,9 +1859,15 @@ impl Conn {
             // never committed. Join its upgrade: without our transport-offer
             // the simultaneous-open race cannot complete, and the peer would
             // probe forever. Same commitment and verify window as our own.
+            // Only over a link whose pair-proof verified (`verified_name`):
+            // a binding alone is a hypothesis, and a peer that never proved
+            // it must not be able to commit us, again and again, by probing.
             let joinable = self.upgrade_eligible()
                 && self.links.get(pid).is_some_and(|l| {
-                    !l.direct && l.expected_secret.is_some() && l.transport.as_ref().is_some_and(|t| !t.is_dead())
+                    !l.direct
+                        && l.expected_secret.is_some()
+                        && l.verified_name.is_some()
+                        && l.transport.as_ref().is_some_and(|t| !t.is_dead())
                 });
             if !joinable {
                 return;
