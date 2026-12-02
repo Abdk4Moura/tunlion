@@ -1079,6 +1079,7 @@ export default function Tunlion(props) {
       <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, color: T.sub }}>
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>About</a>
         <a className="tl-focus" href="/faq" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>FAQ</a>
+        <a className="tl-focus" href="/pricing" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>Pricing</a>
         <a className="tl-focus" href="https://github.com/Abdk4Moura/tunlion" target="_blank" rel="noreferrer" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>GitHub (MIT)</a>
       </div>
     </section>
