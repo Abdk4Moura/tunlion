@@ -26,6 +26,7 @@ pub use api_types::API_VERSION;
 
 pub mod answer;
 pub mod length;
+pub mod which_cli;
 
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
@@ -94,8 +95,10 @@ fn exe_name(base: &str) -> String {
     if cfg!(windows) { format!("{base}.exe") } else { base.to_string() }
 }
 
-/// The bundled `tunlion`. `TUNLION_DESKTOP_CLI` overrides it, for development
-/// and for the weight measurements.
+/// The bundled `tunlion` (the sidecar). `TUNLION_DESKTOP_CLI` overrides it,
+/// for development and for the weight measurements. Commands run through
+/// [`which_cli::command_exe`], which may be the attached daemon's own,
+/// newer binary instead (#899); `up` always runs this one.
 pub fn cli_exe() -> PathBuf {
     if let Some(p) = std::env::var_os("TUNLION_DESKTOP_CLI") {
         return PathBuf::from(p);
@@ -205,8 +208,21 @@ pub fn write_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
 /// - no console window on Windows.
 ///
 /// HOME and the user are inherited unchanged: the app never elevates.
+///
+/// It runs [`which_cli::command_exe`]: the attached daemon's own binary when
+/// the tray checked it and it is newer than the sidecar, else the sidecar.
 pub fn cli_command(args: &[&str]) -> Command {
-    let mut c = Command::new(cli_exe());
+    command_with(&which_cli::command_exe(), args)
+}
+
+/// `tunlion ARGS` with the bundled binary, whatever the attached daemon
+/// runs: for `up`, which starts the daemon this app owns.
+pub fn sidecar_command(args: &[&str]) -> Command {
+    command_with(&cli_exe(), args)
+}
+
+fn command_with(exe: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(exe);
     c.args(args)
         .env("TUNLION_NONINTERACTIVE", "1")
         .env("TUNLION_COLOR", "never")
@@ -235,7 +251,16 @@ pub fn no_window(c: &mut Command) {
 /// stdout. A command that overruns is killed: a hung CLI must never hang the
 /// tray.
 pub fn run_cli(args: &[&str], limit: Duration) -> Option<(i32, String)> {
-    let mut child = cli_command(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    run_cmd(cli_command(args), limit)
+}
+
+/// [`run_cli`] with a given binary (`--version` of a candidate).
+pub fn run_exe(exe: &Path, args: &[&str], limit: Duration) -> Option<(i32, String)> {
+    run_cmd(command_with(exe, args), limit)
+}
+
+fn run_cmd(mut cmd: Command, limit: Duration) -> Option<(i32, String)> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -344,7 +369,15 @@ pub fn parse_status(v: &serde_json::Value) -> DaemonStatus {
 }
 
 pub fn daemon_status() -> Option<DaemonStatus> {
-    run_json(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v))
+    let st = run_json(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
+    if st.is_none() && which_cli::chosen().is_some() {
+        // The daemon's binary did not answer (removed, replaced by
+        // something else): back to the sidecar, which the next decision
+        // starts from.
+        which_cli::set_chosen(None);
+        return run_json(&["status", "--json"], Duration::from_secs(8)).map(|v| parse_status(&v));
+    }
+    st
 }
 
 // ---------------------------------------------------------------------------
@@ -360,6 +393,11 @@ pub struct Shared {
     /// True when no StatusNotifierWatcher is on the session bus (vanilla
     /// GNOME), so the app has no icon and works through its window.
     pub no_tray: bool,
+    /// The attached daemon's binary the tray runs commands with (#899), so
+    /// the popover and the window process run the same one (each checks the
+    /// file again first). None: the bundled one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
 }
 
 /// Preferences that outlive a run.

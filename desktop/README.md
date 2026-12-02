@@ -60,6 +60,18 @@ by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
 - If an attached daemon reports an older `api_version`, or `stale_binary`,
   the menu says so in one line and offers to restart it on the app's
   tunlion.
+- An attached daemon may be a newer build than the app's own `tunlion`
+  (another install on PATH, updated separately). Then the app runs its
+  commands (`requests`, `devices`, Accept, Decline, the dashboard) through
+  the daemon's own binary, so it never shows an older view than the daemon
+  has (#899). That binary is used only when the OS names it for the pid
+  `status --json` reports, the process runs as you, the file and its
+  directory are owned by you or root and not world-writable, and its
+  `--version` is newer than the app's. Otherwise the app's own runs
+  everything, and if that is older than the daemon the menu says "This
+  app's tunlion is older than the running one". `tunlion up` always runs the
+  app's own. Linux and macOS; on Windows the app's own always runs.
+  (common/src/which_cli.rs)
 - A `supervised` daemon (systemd, launchd, a Windows logon entry) belongs to
   its supervisor. The app never stops it, never installs a second service
   beside it and never changes its flags. The menu says in one line what to
@@ -244,7 +256,13 @@ answered, pick Alerts in System Settings > Notifications > tunlion.
 Per platform (`tray/src/notifier/`):
 - **macOS:** UNUserNotificationCenter, from the tray helper app. Permission
   is asked at the first ask, not at launch; if it is refused, the menu-bar
-  icon's knock remains. Accept requires authentication, so it cannot be
+  icon's knock remains and the menu says "Notifications are off for
+  tunlion", with "Turn them on in System Settings…" under it. The same
+  happens when the permission is denied, or is still undetermined after
+  the tray asked: an ad hoc signature changes with every build, so an
+  update can drop the permission without a new prompt (#903). While they
+  are off the tray asks the OS again every 30 s, and the lines go once they
+  are on. Accept requires authentication, so it cannot be
   pressed on a locked Mac. Decline needs no unlock.
 - **Linux:** org.freedesktop.Notifications over D-Bus (zbus, already linked
   through ksni). Accept and Decline are notification actions when the server

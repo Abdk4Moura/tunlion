@@ -54,20 +54,27 @@ pub fn log(line: &str) {
 
 /// One poll of the CLI: `status --json`, `requests --json`, and now and then
 /// `devices --json` and `id --json`. Each is its own short-lived process.
+/// After `status`, the resolver decides which binary runs the rest: the
+/// attached daemon's own when it is newer than the app's (#899).
 pub struct Poller {
     n: u32,
     devices: Vec<Dev>,
     me: Option<String>,
+    cli: common::which_cli::Resolver,
 }
 
 impl Poller {
     pub fn new() -> Self {
-        Poller { n: 0, devices: Vec::new(), me: None }
+        Poller { n: 0, devices: Vec::new(), me: None, cli: common::which_cli::Resolver::new() }
     }
 
     pub fn poll(&mut self) -> Snapshot {
         let t = Duration::from_secs(8);
         let status = common::daemon_status();
+        let (choice, why) = self.cli.update(status.as_ref());
+        if let Some(why) = why {
+            log(&format!("cli: {why}"));
+        }
         let requests = common::run_json(&["requests", "--json"], t).and_then(|v| serde_json::from_value(v).ok());
         let up = status.as_ref().is_some_and(DaemonStatus::up);
         if self.n % DEVICES_EVERY == 0 || (up && self.devices.is_empty()) {
@@ -83,7 +90,15 @@ impl Poller {
             }
         }
         self.n += 1;
-        Snapshot { status, requests, devices: self.devices.clone(), me: self.me.clone(), now: common::now_secs() }
+        Snapshot {
+            status,
+            requests,
+            devices: self.devices.clone(),
+            me: self.me.clone(),
+            now: common::now_secs(),
+            cli_skew: choice.skew,
+            cli: choice.cli,
+        }
     }
 }
 
@@ -164,6 +179,9 @@ pub struct Core {
 
 impl Core {
     pub fn new(poll_now: mpsc::Sender<()>) -> Self {
+        // The tray decides which tunlion runs commands; until its first poll
+        // that is the app's own (never a choice left in state.json).
+        common::which_cli::set_chosen(None);
         let mut c = Core {
             snap: Snapshot::default(),
             owned: None,
@@ -249,7 +267,8 @@ impl Core {
             return;
         }
         let logf = std::fs::OpenOptions::new().create(true).append(true).open(common::state_file("daemon.log"));
-        let mut cmd = common::cli_command(&["up"]);
+        // Always the app's own binary: this is the daemon the app owns.
+        let mut cmd = common::sidecar_command(&["up"]);
         match logf {
             Ok(f) => {
                 let f2 = f.try_clone().ok();
@@ -354,7 +373,11 @@ impl Core {
         self.snap = snap;
         let _ = common::write_json(
             &common::state_file("state.json"),
-            &Shared { mode: self.mode().to_string(), no_tray: self.no_tray },
+            &Shared {
+                mode: self.mode().to_string(),
+                no_tray: self.no_tray,
+                cli: self.snap.cli.as_ref().map(|p| p.display().to_string()),
+            },
         );
     }
 
@@ -549,6 +572,7 @@ impl Core {
             starting: self.starting(),
             browser: self.browser,
             updates: common::updates_apply_here(),
+            notifications_off: crate::notifier::off(),
         });
         if let Some((text, _)) = &self.said {
             m.insert(0, Item::Label(text.clone()));
@@ -632,6 +656,11 @@ impl Core {
             return false;
         }
         self.maybe_check_update();
+        // Notifications off (#903): ask the OS again every 30 s, so the menu
+        // line goes once they are turned on. Never while they are on.
+        if self.frame % 120 == 0 && crate::notifier::off() {
+            crate::notifier::recheck();
+        }
         if !self.confirmations.is_empty() && self.frame % 4 == 0 {
             let done: Vec<String> =
                 self.confirmations.iter().filter(|(_, t)| t.elapsed() > Duration::from_secs(8)).map(|(k, _)| k.clone()).collect();
@@ -903,7 +932,7 @@ impl Core {
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
         self.stop_owned();
-        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray });
+        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray, cli: None });
         log("quit");
     }
 
@@ -965,6 +994,7 @@ impl Core {
                 }
                 self.start_daemon();
             }
+            Cmd::NotificationSettings => open_notification_settings(),
             Cmd::CheckUpdate => {
                 self.update_checked = Some(Instant::now());
                 self.check_update(true);
@@ -975,6 +1005,26 @@ impl Core {
             }
         }
         true
+    }
+}
+
+/// macOS: System Settings, at Notifications, where the person turns them
+/// on for tunlion. The menu offers it only on macOS.
+fn open_notification_settings() {
+    #[cfg(target_os = "macos")]
+    match std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut c) => {
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+        Err(e) => log(&format!("could not open System Settings: {e}")),
     }
 }
 
