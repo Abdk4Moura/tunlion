@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>About Tunlion — peer-to-peer file sharing in the browser</title>
-<meta name="description" content="How Tunlion works: WebRTC peer-to-peer transfer, no upload, no account. Send files between Android, iPhone, Mac, Windows and Linux from a browser tab. Open source and self-hostable." />
+<title>About Tunlion: machine access and file transfer by spoken code</title>
+<meta name="description" content="Give anyone access to your machine by saying a code. They need a browser, not an account. Access expires when you say. No company in the middle holds the keys." />
 <link rel="canonical" href="https://tunlion.autumated.com/about" />
 <style>
   body{background:#0A0B0C;color:#D9DEE3;font:15px/1.7 ui-monospace,'JetBrains Mono',monospace;max-width:680px;margin:0 auto;padding:40px 20px}
@@ -15,20 +15,24 @@
 </head>
 <body>
 <h1><span></span>tunlion</h1>
-<p><strong>Tunlion sends files directly between two devices</strong> — phone to phone, Android to iPhone, laptop to phone — from a normal browser tab. There is no app to install, no account to create, and <strong>your files are never uploaded to a server</strong>: they travel peer-to-peer over an encrypted WebRTC connection.</p>
-<a class="cta" href="/">Open Tunlion →</a>
+<p><strong>Give anyone access to your machine by saying a code.</strong> They need a browser, not an account. Access expires when you say, and no company in the middle holds the keys.</p>
+<p>Tunlion connects your devices peer to peer: WebRTC in the browser, direct QUIC between terminals. Send files, open a live shell, forward a port, or mount a folder without opening inbound firewall ports or handing trust to a central coordinator.</p>
+<a class="cta" href="/">Open Tunlion</a>
 <h2>How it works</h2>
-<p>Devices on the same WiFi find each other automatically — like AirDrop, but it works across every platform. Devices on different networks pair with a one-time spoken code (say <span class="pill">clever-lynx-63</span> across the table) or a shared link. The file then streams directly between the two browsers; a tiny signaling server only performs the introduction. A route badge shows you exactly how the bytes travel: <span class="pill">LAN</span> straight across your WiFi, <span class="pill">P2P</span> direct over the internet, or <span class="pill">RELAY</span> through our relay when networks are strict — encrypted in every case.</p>
-<h2>Why people use it</h2>
+<p>Run <code>tunlion add</code> on your machine (or open the web app) to get a one-time spoken code like <span class="pill">clever-lynx-63</span>. The two sides run a password-authenticated key exchange (PAKE). The signaling server watches the exchange, learns nothing from it, and cannot man-in-the-middle the connection.</p>
+<p>Once paired, devices talk directly whenever networks allow it. A route badge shows how bytes actually travel: <span class="pill">LAN</span> on your local network, <span class="pill">P2P</span> direct over the internet, or <span class="pill">RELAY</span> through an encrypted TURN relay when both NATs block direct links.</p>
+<h2>What is shipped today</h2>
 <ul>
-<li><strong>AirDrop alternative for Android ↔ iPhone</strong> — no ecosystem walls.</li>
-<li><strong>No size limit, no compression</strong> — send the original video, not the WhatsApp-crushed copy.</li>
-<li><strong>Private by architecture</strong> — there is no server copy to leak, expire, or be subpoenaed.</li>
-<li><strong>Resumes interrupted transfers</strong> — a dropped connection pauses and continues, instead of starting over.</li>
-<li><strong>Open source & self-hostable</strong> — run your own instance: <a href="https://github.com/Abdk4Moura/tunlion">github.com/Abdk4Moura/tunlion</a>.</li>
+<li><strong>Browser peer with no account:</strong> send and receive files, or open a live WebTerminal shell into a paired CLI machine.</li>
+<li><strong>CLI and L3 mesh:</strong> <code>tunlion send</code>, <code>tunlion shell</code>, <code>tunlion expose</code>, <code>tunlion forward</code>, and <code>tunlion mount</code> across Linux, macOS, and Windows.</li>
+<li><strong>Expiring guest grants:</strong> scope access to files or shell with <code>--expires</code>, or revoke a device immediately.</li>
+<li><strong>Open source and self-hostable:</strong> Flask signaling, Redis, and coturn in Docker Compose: <a href="https://github.com/Abdk4Moura/tunlion">github.com/Abdk4Moura/tunlion</a>.</li>
 </ul>
-<h2>Compared to the alternatives</h2>
-<p><strong>WeTransfer / email / Drive</strong> upload your file to someone else's storage first. <strong>WhatsApp</strong> recompresses media. <strong>AirDrop / Quick Share</strong> only work inside one vendor's ecosystem. <strong>Snapdrop-style sites</strong> inspired Tunlion — we added cross-network pairing codes, transfer resume, visible routing, and a self-hostable relay.</p>
-<p><a href="/faq">Frequently asked questions →</a></p>
+<h2>Coming in the access redesign</h2>
+<ul>
+<li><strong>Passkey-backed owner proof:</strong> approve fleet-wide rules, freeze a lost laptop, and manage keys from your phone.</li>
+<li><strong>Access requests and mesh bridges:</strong> ask for temporary shell or service access in-band, and link meshes by fingerprint.</li>
+</ul>
+<p><a href="/faq">Frequently asked questions</a></p>
 </body>
 </html>

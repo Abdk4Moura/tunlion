@@ -1053,6 +1053,37 @@ export default function Tunlion(props) {
     </div>
   )
 
+  const pillarsBlock = (
+    <section aria-label="How tunlion works" style={{ display: 'grid', gap: 14, paddingTop: 12, borderTop: '1px solid ' + T.rule }}>
+      <Section T={T}>How it works</Section>
+      <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
+        <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>A browser, not an account</b>
+          <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
+            Open this page, say a one-time code, and connect. Send files or open a live shell from any browser, with nothing installed on the other side.
+          </span>
+        </div>
+        <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Access expires when you say</b>
+          <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
+            Grant file, shell, or port access with an expiry in the CLI or revoke it anytime. Coming: passkey fleet rules, access requests, and mesh bridges.
+          </span>
+        </div>
+        <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>No central keys</b>
+          <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
+            Signaling only introduces your devices and cannot read your traffic. Keys stay on your hardware, and the whole stack self-hosts.
+          </span>
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, color: T.sub }}>
+        <a href="/about" style={{ color: T.sub, textDecoration: 'underline' }}>About</a>
+        <a href="/faq" style={{ color: T.sub, textDecoration: 'underline' }}>FAQ</a>
+        <a href="https://github.com/Abdk4Moura/tunlion" target="_blank" rel="noreferrer" style={{ color: T.sub, textDecoration: 'underline' }}>GitHub (MIT)</a>
+      </div>
+    </section>
+  )
+
   const page = (children) => (
     <div style={{ padding: narrow ? '18px 16px 28px' : '32px 40px 40px', maxWidth: 720, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 18 }}>{children}</div>
   )
@@ -1061,9 +1092,11 @@ export default function Tunlion(props) {
     <>
       <div style={{ display: 'grid', gap: 6 }}>
         <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600, textWrap: 'balance' }}>
-          {knownDevices.length ? 'Welcome back' : 'Connect to a device'}
+          {knownDevices.length ? 'Welcome back' : 'Give anyone access to your machine by saying a code.'}
         </h1>
-        <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>Enter a code from another device, or drop a file to send. Nothing to install, nothing uploaded.</p>
+        <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>
+          They need a browser, not an account. Send files, open a shell, or forward ports peer to peer. Access expires when you say, and no company in the middle holds the keys.
+        </p>
       </div>
       <DeviceNameField name={localName} onRename={onRenameSelf} T={T} narrow={narrow} />
       {keepBanners}
@@ -1083,11 +1116,12 @@ export default function Tunlion(props) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Btn T={T} narrow={narrow} onClick={() => onGenerateCode && onGenerateCode()} testid="create-code">Create a code</Btn>
             <Btn kind="ghost" T={T} narrow={narrow} onClick={() => setCustomizing(true)}>Choose your own words</Btn>
-            <span style={{ fontSize: 13.5, color: T.sub, flexBasis: narrow ? '100%' : 'auto' }}>so someone in another browser can connect to this one and swap files</span>
+            <span style={{ fontSize: 13.5, color: T.sub, flexBasis: narrow ? '100%' : 'auto' }}>so someone in another browser can connect to this one for files or a shell</span>
           </div>
         ))}
       {roomBlock}
       {transfersBlock}
+      {pillarsBlock}
     </>,
   )
 
