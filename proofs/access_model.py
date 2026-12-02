@@ -90,9 +90,36 @@ GROUP_KIND = {"laptops": "devices", "servers": "devices", "ci": "devices", "medi
 SERVICES = {"pop": {"jellyfin": 8096, "ssh": 22}, "dovm": {"web": 8080}, "mac": {"dev": 3000}}
 LISTENING = {"pop": {8096, 22, 9000}, "dovm": {8080, 5432}, "mac": {3000, 22}}
 ADDR = {d: f"100.64.0.{i + 1}" for i, d in enumerate(DEVICES)}
-OVERLAY = "100.64.0.0/10"
-LAN_ADDR = {"pop": "192.168.1.9"}           # the router's own address on its LAN
-ROUTE_DSTS = ("192.168.1.5", "8.8.8.8", "192.168.1.9", "100.64.0.3")
+ADDR6 = {d: f"fd7a:115c:a1e0::{i + 1:x}" for i, d in enumerate(DEVICES)}
+OVERLAYS = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
+# Every interface address of a device, enumerated live in the product: overlay
+# (v4, v6), loopback, a Docker bridge, its LAN address and a public address.
+IFACE_ADDRS = {
+    "pop": ("100.64.0.2", "fd7a:115c:a1e0::2", "127.0.0.1", "::1", "172.17.0.1", "192.168.1.9", "203.0.113.7"),
+    "dovm": ("100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"),
+}
+LAN_NETS = {"pop": ("192.168.1.0/24", "172.17.0.0/16")}   # for subnet broadcasts
+NEVER_ROUTED = ("127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10", "224.0.0.0/4", "ff00::/8",
+                "255.255.255.255/32") + OVERLAYS
+ROUTE_DSTS = ("192.168.1.5", "8.8.8.8", "192.168.1.9", "100.64.0.3", "127.0.0.1", "172.17.0.1",
+              "203.0.113.7", "169.254.1.1", "224.0.0.251", "255.255.255.255", "192.168.1.255",
+              "fd7a:115c:a1e0::5", "2001:db8::1")
+
+
+def own_addr(t, addr):
+    return addr in IFACE_ADDRS.get(t, (ADDR.get(t),))
+
+
+def unroutable(t, addr):
+    """Never routed: our own interface addresses, the overlay (v4 and v6),
+    loopback, link-local, multicast, broadcast and our subnets' broadcasts."""
+    if own_addr(t, addr) or any(in_prefix(addr, n) for n in NEVER_ROUTED):
+        return True
+    for net in LAN_NETS.get(t, ()):
+        n = ipaddress.ip_network(net)
+        if ipaddress.ip_address(addr) == n.broadcast_address:
+            return True
+    return False
 
 
 def H(x):
@@ -100,7 +127,8 @@ def H(x):
 
 
 def in_prefix(addr, prefix):
-    return ipaddress.ip_address(addr) in ipaddress.ip_network(prefix)
+    a, n = ipaddress.ip_address(addr), ipaddress.ip_network(prefix)
+    return a.version == n.version and a in n
 
 
 # --- objects ----------------------------------------------------------------------
@@ -170,6 +198,7 @@ class Engine:
             gone.discard("phrase")             # the phrase stays until a passkey exists
         left = r2 - gone
         self.r2 = left if left else r2         # never remove the last rank-2 credential
+        self.r2_ever = r2                      # rank-2 freezes and removals never lapse
         self.adder = {}
         r1 = set()
         for o in self.of("genesis"):
@@ -205,13 +234,15 @@ class Engine:
 
     # --- freezes and removals: rank 2 first, monotone, no timestamps ---
     def _cuts(self):
-        rem2 = {o[1] for o in self.of("remove") if o[-1] in self.r2}
-        f2 = {f[1] for f in self.of("freeze") if f[-1] in self.r2 and not (
+        r2cut = self.r2 if MUTANT == "rank2-cuts-lapse" else self.r2_ever
+        rem2 = {o[1] for o in self.of("remove") if o[-1] in r2cut}
+        f2 = {f[1] for f in self.of("freeze") if f[-1] in r2cut and not (
             MUTANT == "unfreeze-any" and any(u[1] == f and self.rank(u[-1]) for u in self.of("unfreeze")))}
         cut2 = f2 | rem2
         s1a = {c for c in self.r1_all if self.r1_live(c, cut2)}
+        # only rank 2 removes credentials
         gone1 = {o[1] for o in self.of("cred_rm") if o[1] in s1a and o[-1] != o[1]
-                 and (o[-1] in self.r2 or o[-1] in s1a)}
+                 and (o[-1] in self.r2 or (MUTANT == "rank1-removes" and o[-1] in s1a))}
         s1 = s1a - gone1
         self.s1 = s1
 
@@ -289,7 +320,14 @@ class Engine:
                     earlier = len([x for x in sorted(firsts) if x < d])
                 if earlier >= uses:
                     continue
-            until = firsts[d] + 2 if ephemeral else FOREVER
+            until = FOREVER
+            if ephemeral and MUTANT != "ephemeral-forever":
+                # ends on `tunlion down`, or after 30 minutes unheard by any
+                # owner-enrolled member; the member signs the departure
+                lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
+                         and self.owner_enrolled(x[-1])]
+                if lefts:
+                    until = min(lefts)
             best = (until, set(groups))
         return best
 
@@ -375,9 +413,8 @@ class Engine:
             return gverb == verb
         if not gverb.startswith("route:"):
             return False
-        if MUTANT != "route-own-and-overlay":
-            if in_prefix(arg, OVERLAY) or arg == LAN_ADDR.get(t):
-                return False
+        if MUTANT != "route-own-and-overlay" and unroutable(t, arg):
+            return False
         return in_prefix(arg, gverb[len("route:"):])
 
     def grant_end(self, g, t, s):
@@ -560,6 +597,8 @@ def random_action(rng, objs, now, thief, passkeys):
                             rng.random() < 0.3, "pub-" + kid, rng.choice(creds)))
         if rng.random() < 0.15:
             return ("obj", ("keyrevoke", kid, now, rng.choice(creds)))
+        if rng.random() < 0.15:
+            return ("obj", ("left", rng.choice(("ci1", "x1")), now, rng.choice(OWN)))
         proof = rng.choice(("sig:pub-" + kid, "sig:pub-" + kid, "forged"))
         return ("obj", ("redeem", kid, rng.choice(("ci1", "x1")), rng.randrange(99), now, proof,
                         rng.choice(OWN)))
@@ -595,7 +634,7 @@ def apply_local(local, d, key, verb, now):
 
 
 QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb in VERBS if t != s] + \
-          [(t, s, "route", dst) for t in ("pop", "dovm") for s in DEVICES if t != s for dst in ROUTE_DSTS] + \
+          [(t, s, "route", dst) for t in ("pop", "dovm") for s in DEVICES if t != s for dst in ROUTE_DSTS[:4] + ("224.0.0.251", "fd7a:115c:a1e0::5")] + \
           [(t, s, "connect", svc) for t in ("pop", "dovm", "mac") for s in DEVICES if t != s
            for svc in ("jellyfin", "ssh", "web", "dev", 9000, 5432, 3000, 22)]
 
@@ -619,19 +658,17 @@ def keys_of(e, d):
     return keys
 
 
-def truth(objs, dirty, passkeys, live2=None):
+def truth(objs, dirty, passkeys):
     """What the owner knows, computed from raw objects and the knowledge of which
-    objects the thief signed. The one engine input is which rank-2 credentials
-    remain, which the adversarial check pins independently."""
+    objects the thief signed; never from the engine. Rank-2 freezes and removals
+    never lapse, even when their credential is later removed."""
     honest2 = {"pk1", "pk2", "phrase"} if passkeys else {"phrase"}
-    if live2 is not None:
-        honest2 &= live2          # a removed credential's freezes lapse (its removal flow re-signs the ones kept)
     cut = {o[1] for o in objs if o[0] in ("freeze", "remove") and o[-1] in honest2 and o not in dirty}
     honest_enrolled = {o[1] for o in objs if o[0] == "enrol" and o[-1] in honest2 | {"okphone"}}
     return {"cut": cut, "honest_enrolled": honest_enrolled, "honest2": honest2}
 
 
-def key_join_truth(objs, d, tr):
+def key_join_truth(objs, d, tr, now=FOREVER):
     """An upper bound on who may hold a key-joined membership: a redemption
     proved with the key's secret, recorded by a device the owner enrolled that
     is not cut, before expiry and revocation, of a key not signed by a cut device."""
@@ -645,6 +682,9 @@ def key_join_truth(objs, d, tr):
                 continue
             if any(x[0] == "keyrevoke" and x[1] == r[1] and x[2] <= r[4] and x[-1] in tr["honest2"] for x in objs):
                 continue
+            if k[5] and any(x[0] == "left" and x[1] == d and r[4] <= x[2] <= now and x[-1] in tr["honest_enrolled"]
+                            and x[-1] not in tr["cut"] for x in objs):
+                continue                          # an ephemeral device that left
             return True
     return False
 
@@ -713,7 +753,7 @@ def check_decision(e, objs, local, now, q, got, tr):
         witnesses.append(g)
     if not witnesses:
         return f"GRANT violated: {t} allows {s} {verb} {arg or ''} with no grant its signer could make"
-    if verb == "route" and (in_prefix(arg, OVERLAY) or arg == LAN_ADDR.get(t)):
+    if verb == "route" and unroutable(t, arg):
         return f"FILTER violated: {t} routes {s} to {arg}, an overlay or own address"
     live = [g for g in witnesses if g not in e.revoked]
     if not live:
@@ -736,7 +776,42 @@ def check_decision(e, objs, local, now, q, got, tr):
     return None
 
 
+def fixed_cases():
+    """Lifetimes, checked on fixed cases before the random ones, so a broken
+    cascade cannot hide behind sampling."""
+    objs, local = genesis()
+    for d in local:
+        local[d]["last_heard"] = 5
+    g = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, "pop")
+    e = Engine(objs + [("pair", "pop", "ana", 4, None, "pop"), g], local, 5)
+    if e.decide("pop", "ana", "files")[0]:
+        return "CASCADE violated: a grant outlived the introduction it rests on"
+    e = Engine(objs + [("enrol", "x1", 4, "pk1")], local, 5)
+    if e.decide("pop", "x1", "files")[0]:
+        return "CASCADE violated: a grant outlived the enrolment it rests on"
+    # a temporary mesh ends: owner-proof grants end, a device's own pairs do not
+    temp = [o for o in objs if o[0] != "mesh"] + [("mesh", 4, "pk1")]
+    e = Engine(temp + [("pair", "pop", "ana", FOREVER, None, "pop"), g], local, 5)
+    if e.decide("pop", "phone", "files")[0]:
+        return "CASCADE violated: an owner-proof grant outlived the mesh"
+    if not e.decide("pop", "ana", "files")[0]:
+        return "LIVE violated: a device's own pair and grant ended with the mesh"
+    # an ephemeral enrolment ends when an owner-enrolled member records the departure
+    key = ("authkey", "k9", ("ci",), None, FOREVER, True, "pub-k9", "pk1")
+    red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dovm")
+    e = Engine(objs + [key, red, ("left", "ci1", 3, "dovm")], local, 5)
+    if e.member_until("ci1") > 5:
+        return "KEYJOIN violated: an ephemeral device stayed a member after it left"
+    e = Engine(objs + [key, red], local, 5)
+    if e.member_until("ci1") <= 5:
+        return "LIVE violated: an ephemeral device that has not left lost its enrolment"
+    return None
+
+
 def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
+    err = fixed_cases()
+    if err:
+        return err
     rng = random.Random(seed)
     pick = random.Random(seed + 1)          # sampling for vectors never shifts the scenarios
     for i in range(n):
@@ -758,7 +833,7 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                 now += act[1]
             loc = {d: dict(x) for d, x in local.items()}
             e = Engine(objs, loc, now)
-            tr = truth(objs, dirty, passkeys, e.r2)
+            tr = truth(objs, dirty, passkeys)
             # FREEZE (strip): nothing signed by a cut device's keys counts. A device
             # cut only at rank 1 keeps its own freezes, removals and credential
             # changes standing (two owner devices freezing each other both hold).
@@ -780,9 +855,14 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                         return f"REVOKE violated: scenario {i} step {step}: a revoked grant still counts ({q})"
             for d in OWN:
                 if e.in_mesh(d) and not any(o[0] == "enrol" and o[1] == d and e.cred_ok(o[-1]) for o in e.objs) \
-                        and not key_join_truth(objs, d, tr):
+                        and not key_join_truth(objs, d, tr, now):
                     return f"KEYJOIN violated: {d} is a member without a redemption ground truth accepts [scenario {i} step {step}]"
-            if passkeys and not {"pk1"} <= e.r2 | {o[1] for o in objs if o[0] == "cred_rm" and o[-1] in ("pk1", "pk2", "phrase")}:
+            cut2 = e.f2 | e.rem2
+            for c in e.r1_all:
+                if e.r1_live(c, cut2) and c not in e.s1 and not any(
+                        o[0] == "cred_rm" and o[1] == c and o[-1] in e.r2 for o in e.objs):
+                    return f"ESCALATE violated: {c} was removed by a rank-1 key [scenario {i} step {step}]"
+            if passkeys and not {"pk1"} <= e.r2 | {o[1] for o in objs if o[0] == "cred_rm" and o[-1] in e.r2_ever}:
                 return f"ESCALATE violated: a passkey was removed by a key that may not [scenario {i} step {step}]"
             for q in QUERIES:
                 got = e.decide(*q)
@@ -857,6 +937,16 @@ def adversarial_check():
                     return n, "FREEZE violated: an enrolment by the thief's keys counts"
                 if e.decide("pop", "mac", "files")[0] or e.decide("dovm", "x1", "shell")[0]:
                     return n, "FREEZE violated: the stolen device or its additions are still allowed"
+        # the probe cases: a rank-1 key cannot remove a credential, so the
+        # owner's other owner device can still freeze the stolen Mac; and a
+        # rank-2 freeze outlives the removal of the credential that signed it
+        e = Engine(objs + [("cred_rm", "okphone", "okmac"), ("freeze", "mac", "okphone")], local, 10)
+        if not e.cred_ok("okphone") or "mac" not in e.frozen:
+            return n, "ESCALATE violated: the thief's owner key removed okphone before it could freeze the Mac"
+        if passkeys:
+            e = Engine(objs + [("freeze", "mac", "pk2"), ("cred_rm", "pk2", "pk1")], local, 10)
+            if "mac" not in e.frozen:
+                return n, "FREEZE violated: a passkey freeze lapsed when the passkey was removed"
         # before the owner acts: the thief can enrol (the honest risk) but never escalate
         for k in range(len(th) + 1):
             for subset in itertools.combinations(th[:5], min(k, 5)):
@@ -1079,81 +1169,129 @@ def history_check(mutant=None):
 
 
 # --- the inbound filter (stateful) -----------------------------------------------------
-# A packet arrives at `me` from link peer P with (src, dst, sport, dport).
-#   - src is P's overlay address: a new packet. dst one of our own addresses
-#     (overlay or the router's own LAN address): the engine's connect decision
-#     for dport. dst elsewhere: only under P's route grant on us, whose prefix
-#     never covers the overlay range or our own addresses.
-#   - src is anything else: only the return of a flow we opened through P
-#     (conntrack), back to the address and port we opened it from.
+# A packet arrives at `me` from link peer P: (src, dst, sport, dport, icmp),
+# where `icmp` is None or the header embedded in an ICMP/ICMPv6 error
+# (fragmentation needed / packet too big, unreachable).
+#   - src is P's overlay address (v4 or v6): a new packet. dst one of our
+#     interface addresses (any family): the engine's connect decision for
+#     dport. dst elsewhere: only under P's route grant on us, never to an
+#     unroutable address (overlay, loopback, link-local, multicast, broadcast,
+#     our own addresses).
+#   - src is anything else: only the return of a flow we opened through P, or
+#     an ICMP error whose embedded header is a flow we opened through P.
 
 PORT_NAME = {8096: "jellyfin", 8080: "web", 3000: "dev", 22: "ssh"}
 
 
-def packet_filter(eng, me, peer, src, dst, sport, dport, conntrack, mutant=None):
-    ours = (ADDR[me],) if mutant == "filter-route-own" else (ADDR[me], LAN_ADDR.get(me))
-    if src != ADDR[peer] and mutant != "filter-no-src":
+def peer_src(peer, src):
+    return src in (ADDR[peer], ADDR6[peer])
+
+
+def packet_filter(eng, me, peer, src, dst, sport, dport, conntrack, icmp=None, mutant=None):
+    ours = (ADDR[me], ADDR6[me]) if mutant == "filter-route-own" else IFACE_ADDRS.get(me, (ADDR[me],))
+    if not peer_src(peer, src) and mutant != "filter-no-src":
         if mutant == "filter-no-conntrack" and dst in ours:
             return True
+        if icmp is not None:
+            # related: the error must carry the header of a flow we opened via P
+            return (peer,) + icmp in conntrack or mutant == "filter-icmp-any"
         return (peer, src, sport, dst, dport) in conntrack
     if dst in ours:
         return eng.decide(me, peer, "connect", PORT_NAME.get(dport, dport))[0]
-    if in_prefix(dst, OVERLAY) and mutant != "filter-no-dst":
+    if any(in_prefix(dst, n) for n in OVERLAYS) and mutant != "filter-no-dst":
         return False
     return eng.decide(me, peer, "route", dst)[0] or mutant == "filter-no-dst"
 
 
-def filter_check(mutant=None):
+FILTER_DSTS = ("100.64.0.2", "fd7a:115c:a1e0::2", "127.0.0.1", "::1", "172.17.0.1", "192.168.1.9",
+               "203.0.113.7", "100.64.0.3", "fd7a:115c:a1e0::5", "192.168.1.5", "8.8.8.8", "2001:db8::1",
+               "169.254.1.1", "224.0.0.251", "255.255.255.255", "192.168.1.255", "ff02::1", "fe80::1")
+FLOW = ("8.8.8.8", 443, "100.64.0.2", 50000)            # pop opened this through dovm (its exit node)
+
+
+def filter_cases():
+    """Every packet case the filter is checked on (also dumped as vectors)."""
+    out = []
+    for explicit in (False, True):
+        for paired in (False, True):
+            for peer in ("phone", "dovm", "ana", "bob", "eve"):
+                srcs = (ADDR[peer], ADDR6[peer], ADDR["mac"], "8.8.8.8", "10.9.9.9", "192.168.1.5")
+                for src in srcs:
+                    for dst in FILTER_DSTS:
+                        for sport, dport in ((443, 50000), (40000, 8096), (40000, 22), (40000, 9000)):
+                            out.append((explicit, paired, peer, src, dst, sport, dport, None))
+                # ICMP errors: one embedding our flow, one embedding a flow we never opened
+                for src in ("10.9.9.9", "8.8.8.8"):
+                    for emb in (FLOW, ("1.2.3.4", 443, "100.64.0.2", 50001)):
+                        out.append((explicit, paired, peer, src, "100.64.0.2", 0, 0, emb))
+    return out
+
+
+def filter_state(explicit, paired):
+    objs, local = genesis()
+    o = list(objs) + ([("pair", "pop", "ana", FOREVER, None, "pop")] if paired else [])
+    o.append(("grant", ("dev", "ana"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pop"))
+    o.append(("grant", ("dev", "ana"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))   # outsiders route nothing
+    o.append(("grant", ("dev", "phone"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))
+    o.append(("grant", ("dev", "phone"), "route:::/0", ("dev", "pop"), FOREVER, "pop"))
+    o.append(("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"))
+    loc = {d: dict(x) for d, x in local.items()}
+    loc["pop"]["explicit_only"] = explicit
+    loc["pop"]["last_heard"] = 30
+    return o, loc
+
+
+def filter_check(mutant=None, collect=None):
     global MUTANT
     try:
-        return _filter_check(mutant)
+        return _filter_check(mutant, collect)
     finally:
         MUTANT = None
 
 
-def _filter_check(mutant=None):
+def _filter_check(mutant=None, collect=None):
     global MUTANT
+    conntrack = {("dovm",) + FLOW}
+    engines = {}
     n = 0
-    for explicit in (False, True):
-        for paired in (False, True):
-            objs, local = genesis()
-            o = list(objs) + ([("pair", "pop", "ana", FOREVER, None, "pop")] if paired else [])
-            o.append(("grant", ("dev", "ana"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pop"))
-            o.append(("grant", ("dev", "phone"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))
-            o.append(("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"))
-            loc = {d: dict(x) for d, x in local.items()}
-            loc["pop"]["explicit_only"] = explicit
-            loc["pop"]["last_heard"] = 30
+    for case in filter_cases():
+        explicit, paired, peer, src, dst, sport, dport, icmp = case
+        key = (explicit, paired)
+        if key not in engines:
+            o, loc = filter_state(explicit, paired)
             MUTANT = "route-own-and-overlay" if mutant == "filter-route-own" else None
-            eng = Engine(o, loc, 30)
-            # pop opened a flow to 8.8.8.8:443 through dovm (its exit node)
-            conntrack = {("dovm", "8.8.8.8", 443, ADDR["pop"], 50000)}
-            grants = [g for g in o if g[0] == "grant" and g[2].startswith("route:") and g[-1] == "pop"]
-            for peer in ("phone", "dovm", "ana", "bob", "eve"):
-                for src in (ADDR[peer], ADDR["mac"], "8.8.8.8", "192.168.1.5"):
-                    for dst in (ADDR["pop"], LAN_ADDR["pop"], ADDR["dovm"], "192.168.1.5", "8.8.8.8"):
-                        for sport, dport in ((443, 50000), (40000, 8096), (40000, 22), (40000, 9000)):
-                            n += 1
-                            got = packet_filter(eng, "pop", peer, src, dst, sport, dport, conntrack, mutant)
-                            if not got:
-                                # LIVE: our own flow's return, and allowed new traffic, pass
-                                if (peer, src, sport, dst, dport) in conntrack:
-                                    return n, "FILTER violated: the return of our own flow was dropped"
-                                if src == ADDR[peer] and dst == ADDR["pop"] and \
-                                        eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
-                                    return n, "FILTER violated: allowed traffic was dropped"
-                                continue
-                            if src != ADDR[peer] and (peer, src, sport, dst, dport) not in conntrack:
-                                return n, f"FILTER violated: {peer} passed a foreign source {src} that is no flow of ours"
-                            if src == ADDR[peer] and dst in (ADDR["pop"], LAN_ADDR["pop"]):
-                                if not eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
-                                    return n, f"FILTER violated: {peer} reached pop's own address on port {dport}"
-                            if src == ADDR[peer] and dst not in (ADDR["pop"], LAN_ADDR["pop"]):
-                                if in_prefix(dst, OVERLAY):
-                                    return n, f"FILTER violated: {peer} reached another overlay address {dst}"
-                                if not any(g[1] == ("dev", peer) and in_prefix(dst, g[2][6:]) for g in grants):
-                                    return n, f"FILTER violated: {peer} routed to {dst} with no route grant"
-    MUTANT = None
+            engines[key] = (Engine(o, loc, 30), o)
+        eng, o = engines[key]
+        n += 1
+        got = packet_filter(eng, "pop", peer, src, dst, sport, dport, conntrack, icmp, mutant)
+        if collect is not None:
+            collect.append([list(case), got])
+        tracked = (peer, src, sport, dst, dport) in conntrack or (icmp is not None and (peer,) + icmp in conntrack)
+        if not got:
+            if tracked:
+                return n, "FILTER violated: the return of our own flow (or its ICMP error) was dropped"
+            if peer_src(peer, src) and dst in IFACE_ADDRS["pop"] and \
+                    eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
+                return n, "FILTER violated: allowed traffic was dropped"
+            continue
+        if not peer_src(peer, src):
+            if not tracked:
+                return n, f"FILTER violated: {peer} passed a foreign source {src} that is no flow of ours"
+            continue
+        if dst in IFACE_ADDRS["pop"]:
+            if not eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
+                return n, f"FILTER violated: {peer} reached pop's own address {dst} on port {dport}"
+            continue
+        # routed: never special addresses, never for outsiders, only under a grant
+        special = ("100.64.0.0/10", "fd7a:115c:a1e0::/48", "127.0.0.0/8", "::1/128", "169.254.0.0/16",
+                   "fe80::/10", "224.0.0.0/4", "ff00::/8", "255.255.255.255/32", "192.168.1.255/32")
+        if any(in_prefix(dst, x) for x in special):
+            return n, f"FILTER violated: {peer} reached {dst}, an address that is never routed"
+        if peer in OUTSIDE:
+            return n, f"FILTER violated: outsider {peer} routed through pop"
+        if not any(g[0] == "grant" and g[1] == ("dev", peer) and g[2].startswith("route:")
+                   and in_prefix(dst, g[2][6:]) and g[-1] == "pop" for g in o):
+            return n, f"FILTER violated: {peer} routed to {dst} with no route grant"
     return n, None
 
 
@@ -1175,7 +1313,10 @@ ENGINE_MUTANTS = [
     ("grant-other-side", "GRANT", "a device grants on another device"),
     ("local-only-ignored", "GRANT", "owner proof decides for a device that takes only local decisions"),
     ("revoke-ignored", "REVOKE", "a revoked grant still counts"),
-    ("route-own-and-overlay", "FILTER", "a route grant covers the overlay or the router's own address"),
+    ("route-own-and-overlay", "FILTER", "a route grant covers an own, overlay or special address"),
+    ("rank2-cuts-lapse", "FREEZE", "a rank-2 freeze lapses when its credential is removed"),
+    ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
+    ("ephemeral-forever", "KEYJOIN", "an ephemeral enrolment outlives the device's departure"),
     ("key-in-everyone", "KEYJOIN", "a key-joined device is part of Everyone"),
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
     ("any-recorder", "KEYJOIN", "a redemption recorded by any device counts"),
@@ -1201,10 +1342,11 @@ REQUEST_MUTANTS = [
     ("ask-already-allowed", "a request for something already allowed"),
 ]
 FILTER_MUTANTS = [
+    ("filter-icmp-any", "any ICMP error passes, not only those embedding our flows"),
     ("filter-no-src", "the inner source is not checked"),
     ("filter-no-conntrack", "any foreign source to our address passes as 'return traffic'"),
     ("filter-no-dst", "packets for other addresses pass without a route grant"),
-    ("filter-route-own", "a route grant reaches the router's own LAN address, bypassing its port rules"),
+    ("filter-route-own", "a route grant reaches one of the router's own addresses, bypassing its port rules"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
@@ -1212,13 +1354,58 @@ BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access_vectors.json")
 
 
+def fixture_rows():
+    """Hand-made decision cases so every reason, and the rank rules, appear in
+    the vectors whatever the sampling."""
+    rows = []
+
+    def row(tag, objs, local, now, q):
+        e = Engine(objs, local, now)
+        got = e.decide(*q)
+        rows.append({"fixture": tag, "now": now, "objects": enc(objs), "local": enc_local(local),
+                     "query": list(q), "allow": got[0], "reason": got[1]})
+    for passkeys in (True, False):
+        objs, local = genesis(passkeys)
+        g = "pk1" if passkeys else "phrase"
+        for d in local:
+            local[d]["last_heard"] = 5
+        if passkeys:
+            for verb in VERBS:
+                row("exception", objs + [("exception", "pop", "dovm", verb, 9, "pk1")], local, 5,
+                    ("pop", "dovm", verb, None))
+                row("exception-on-never", objs + [("exception", "pop", "dovm", verb, 9, "pk2"),
+                                                  ("never", "pop", verb, "pk1")], local, 5, ("pop", "dovm", verb, None))
+                row("exception-ended", objs + [("exception", "pop", "dovm", verb, 4, "pk1")], local, 5,
+                    ("pop", "dovm", verb, None))
+                row("exception-by-device-key", objs + [("exception", "pop", "dovm", verb, 9, "okmac")], local, 5,
+                    ("pop", "dovm", verb, None))
+            row("owner-shell-exception", objs + [("exception", "mac", "pop", "shell", 9, "pk1")], local, 5,
+                ("mac", "pop", "shell", None))
+            row("rank2-freeze-never-lapses", objs + [("freeze", "dovm", "pk2"), ("cred_rm", "pk2", "pk1")], local, 5,
+                ("pop", "dovm", "files", None))
+        row("rank1-cannot-remove", objs + [("cred_rm", "okphone", "okmac"), ("enrol", "x1", FOREVER, "okphone")],
+            local, 5, ("pop", "x1", "files", None))
+        row("rank1-cut-key-void", objs + [("freeze", "mac", g), ("enrol", "x1", FOREVER, "okmac")], local, 5,
+            ("pop", "x1", "files", None))
+        row("mutual-rank1", objs + [("freeze", "phone", "okmac"), ("freeze", "mac", "okphone")], local, 5,
+            ("pop", "mac", "files", None))
+        row("cascade", objs + [("enrol", "x1", 4, g)], local, 5, ("pop", "x1", "files", None))
+    return rows
+
+
 def vectors():
     rows = {}
     err = run_scenarios(collect=rows)
     assert err is None, err
-    flat = [r for k in sorted(rows) for r in rows[k]]
+    flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows()
+    fcases = []
+    filter_check(collect=fcases)
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
-    return '{"model": "proofs/access_model.py", "rows": [\n%s\n]}\n' % body
+    fbody = ",\n".join("  " + json.dumps(r) for r in fcases)
+    head = json.dumps({"conntrack": [["dovm"] + list(FLOW)], "fields": [
+        "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"]})
+    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (
+        body, head, fbody)
 
 
 def main(argv):

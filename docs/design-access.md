@@ -87,7 +87,7 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
      it for one subject for an hour.
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
-   verbs), see nothing else, and route only what a route grant allows. Inside
+   verbs), see nothing else, and **route nothing**. Inside
    your mesh it works like a home LAN: anything listening on `tunlion0` is
    reachable by a device you **enrolled with owner proof**. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
@@ -96,15 +96,20 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
    `tl share 22`).
    - **Enforcement point: the per-peer inbound filter**, part of the access
      engine, stateful. For a packet arriving from peer P:
-     - a source that is not P's overlay address passes only as the return of
-       a flow we opened through P (connection tracking: the reverse of a flow
-       we opened, to the address and port we opened it from);
-     - a packet to one of our own addresses (overlay, or a router's own LAN
-       address) is decided by the engine for that port;
+     - a source that is not P's overlay address (v4 or v6) passes only as the
+       return of a flow we opened through P (connection tracking), or as a
+       related ICMP/ICMPv6 error (fragmentation needed, packet too big,
+       unreachable) whose embedded header is such a flow, so path-MTU discovery
+       works through exit nodes;
+     - a packet to any of our own interface addresses (enumerated live, both
+       families: overlay, loopback, Docker bridges, LAN, public) is decided by
+       the engine for that port;
      - a packet to another overlay address is dropped;
-     - a packet to anything else passes only if P holds a route grant on us
-       whose prefix contains it. Route prefixes never cover the overlay range
-       or the router's own addresses, so routing cannot bypass port rules.
+     - a packet to anything else passes only if P is one of our devices and
+       holds a route grant on us whose prefix contains it. Nothing is ever
+       routed to our own addresses, the overlay (IPv4 and IPv6), loopback,
+       link-local, multicast, broadcast or a subnet broadcast, so routing
+       cannot bypass port rules.
 
      IPv4 and IPv6 are parsed strictly (malformed packets are dropped), and
      drops are counted per peer and reason.
@@ -130,8 +135,8 @@ Any one of these is enough:
 2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
    an owner key, protected by their login.
 3. **Recovery phrase**, on paper. It is **required until at least one passkey
-   exists**, and optional with two or more independent keys. Never typed on a
-   server such as dovm. If it is stolen, the clean exit is a new identity.
+   exists**. Never typed on a server such as dovm. If it is stolen, the clean
+   exit is a new identity.
 
 **Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
 
@@ -139,17 +144,20 @@ Any one of these is enough:
   phrase is required until a passkey exists, a fleet of owner devices alone
   always has the phrase to settle disputes between them.
 - **Adding and removing.** A credential's rank is capped at its adder's. Only
-  rank-2 credentials add or remove passkeys and the phrase. The phrase can be
-  removed only while another passkey remains.
+  rank-2 credentials add passkeys and the phrase, and **only rank-2
+  credentials remove any credential**; a rank-1 key may add rank-1 keys but
+  never remove one. The phrase can be removed only while another passkey
+  remains.
 - **Evaluation.** Ranks are evaluated one at a time (rank 2, then rank 1), so
   nothing is circular.
 - **Liveness follows cuts.** A rank-1 key is cut when its device is cut, or when
   its adder (or the adder's device) is cut, all the way back to rank 2. A cut
-  key's signatures count for nothing, including its freezes, removals and
-  credential changes; see section 5 for the one exception between rank-1 keys.
-- **Removing a credential.** Its freezes and removals lapse with it. The
-  removal screen lists them, pre-ticked, and re-signs the ones you keep with the
-  confirming credential.
+  key's signatures count for nothing, including its freezes and removals; see
+  section 5 for the one exception between rank-1 keys.
+- **Freezes and removals signed at rank 2 never lapse**, even when that passkey
+  is later removed. A rank-1 key's freezes and removals lapse when the key is
+  cut or removed; the removal screen lists them, pre-ticked, and re-signs the
+  ones you keep at rank 2.
 - **Never batched.** Credential additions and removals are each confirmed on
   their own.
 
@@ -380,8 +388,8 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
-    `tunlion down`, or after 30 minutes in which no member has heard from it.
-    The recording member signs the departure.
+    `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
+    That member signs the departure, and the enrolment ends at its time.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
   Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
   never count as "heard from the mesh", and get no history gossip. A key never
@@ -400,9 +408,14 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   - Only a device enrolled with owner proof, and not cut, may record a
     redemption. Its membership is checked, not assumed. Records from a recorder
     that is later cut stop counting.
+  - The model stands in a string for the signature; PR 3's tests use real
+    signatures and real verification for every redemption case.
 - **Use counts** are settled by recorder time, never by an order an attacker
   can grind: a device is admitted when fewer than the key's count of devices
   redeemed before it (equal times are both admitted).
+  - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
+    one-use token can game recorder time (backdate its own record) until that
+    recorder is cut. Freezing it ends this.
   - **Surplus.** During a partition two members may each admit the last use.
     When their records meet, the later device's enrolment lapses: it is told
     "this key was used up" and its sessions end.
@@ -610,7 +623,7 @@ engine never sees (which objects a thief signed), not a second copy of the
 engine:
 
 - **Randomized:** 300 seeded scenarios of 25 steps, half with passkeys and half
-  passkey-less (phrase as genesis). After every step, every decision (477 a
+  passkey-less (phrase as genesis). After every step, every decision (513 a
   step) is checked against per-decision invariants. These cover:
   - freeze, including a strip check: deleting what a cut device's keys, and keys
     they added, signed changes nothing;
@@ -635,11 +648,17 @@ engine:
   - batches;
   - requests (3,656 states);
   - history chains;
-  - the stateful inbound filter (1,600 packets: foreign sources and connection
-    tracking, our own and routed addresses, ports).
-- **Mutants:** 41, each of which must fail.
+  - the stateful inbound filter (8,720 packets, both address families: foreign
+    sources, connection tracking and related ICMP errors; every interface
+    address, including loopback, a Docker bridge and a public address;
+    link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
+    never routing).
+- **Mutants:** 45, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
-  weighted towards allows, never and cascade cases.
+  weighted towards allows, never and cascade cases, plus fixtures so every
+  reason appears whatever the sampling (passkey exceptions, rank-2 freezes that
+  never lapse, rank-1 keys that cannot remove a credential), and every filter
+  packet case.
 
 ## 16. Migration (one guided step)
 

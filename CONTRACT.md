@@ -1701,10 +1701,11 @@ device's local settings or switches.
 - A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
   keys rank 1. The phrase is required until a passkey exists; genesis is the
   phrase, else the first passkey. A credential's rank is capped at its adder's;
-  only rank 2 adds or removes rank 2; ranks are evaluated rank 2 first; the
-  phrase is removable only while another passkey remains. A rank-1 key is cut
-  when its device, or its adder or the adder's device, is cut, back to rank 2.
-  A removed credential's freezes and removals lapse unless re-signed.
+  only rank 2 adds rank 2, and only rank 2 removes any credential; ranks are
+  evaluated rank 2 first; the phrase is removable only while another passkey
+  remains. A rank-1 key is cut when its device, or its adder or the adder's
+  device, is cut, back to rank 2. Rank-2 freezes and removals never lapse; a
+  rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
   Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
   removals stand first; a rank-1 key's freezes, removals and unfreezes count
@@ -1728,15 +1729,17 @@ device's local settings or switches.
   shell unless admin opens it there. A passkey's temporary exception (same
   mesh) lets one subject through for its lifetime and never changes the switch.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
-  and route only granted prefixes. Inside the mesh any listening port is
+  and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
   "only what I expose", the default on owner devices; key-joined devices reach
   only what grants name. The stateful per-peer inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
-  peer; our own addresses get the engine's port decision; other overlay
-  addresses are dropped; anything else needs that peer's route grant, whose
-  prefix never covers the overlay range or our own addresses; strict parsing;
-  drops counted.
+  peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
+  addresses (enumerated live, both families) get the engine's port decision;
+  other overlay addresses are dropped; anything else needs a route grant held
+  by one of our devices, and nothing is routed to our own addresses, the
+  overlay (v4, v6), loopback, link-local, multicast or broadcast; strict
+  parsing; drops counted.
 - A9 **Fail closed for outsiders.** A mesh device that has not heard from its
   mesh (a verified object or gossip exchange from a current member enrolled
   with owner proof) within the
