@@ -1,0 +1,263 @@
+//! The signed objects the engine decides from (design section 14), the local
+//! settings of a device, and the facts about the world the engine is asked
+//! about.
+//!
+//! Every object here has ALREADY been verified by the caller: its signature
+//! checked against the key it names, a batch's digest against the bytes its
+//! confirmation screen signed. The engine never sees an unverified object, so
+//! signatures appear only as the identity of the signer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use crate::net::Prefix;
+
+/// A device or credential name. Opaque to the engine.
+pub type Id = String;
+
+/// Time in the caller's unit. The engine only compares and subtracts it.
+pub type Time = i64;
+
+/// "Until revoked".
+pub const FOREVER: Time = Time::MAX;
+
+/// Who signed an object: a device with its own device key, or a credential
+/// (passkey, the recovery phrase, an owner-device key).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Signer {
+    Device(Id),
+    Credential(Id),
+}
+
+impl Signer {
+    pub fn device(d: &str) -> Signer {
+        Signer::Device(d.to_string())
+    }
+    pub fn credential(c: &str) -> Signer {
+        Signer::Credential(c.to_string())
+    }
+}
+
+/// A device-layer verb that a never switch or an exception can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Verb {
+    Files,
+    Folders,
+    Shell,
+}
+
+/// What a grant allows. A route grant carries its prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GrantVerb {
+    Use(Verb),
+    Connect,
+    Route(Prefix),
+}
+
+/// Who a grant is from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Grantee {
+    Device(Id),
+    Group(Id),
+    /// Everyone: the devices enrolled with owner proof.
+    All,
+    /// A mesh by id: our own (the same as `All`) or a linked one.
+    Mesh(Id),
+}
+
+/// What a grant is on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Device(Id),
+    All,
+    Group(Id),
+    Service(Id, Id),
+    ServiceGroup(Id),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Grant {
+    pub from: Grantee,
+    pub verb: GrantVerb,
+    pub target: Target,
+    pub until: Time,
+    pub signer: Signer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Freeze {
+    pub device: Id,
+    pub signer: Signer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Object {
+    /// The first credential(s) of an identity; signed by nobody.
+    Genesis { cred: Id, rank: u8, phrase: bool },
+    CredAdd { cred: Id, rank: u8, phrase: bool, signer: Signer },
+    CredRm { cred: Id, signer: Signer },
+    Mesh { until: Time, signer: Signer },
+    Enrol { device: Id, until: Time, signer: Signer },
+    Remove { device: Id, signer: Signer },
+    Freeze(Freeze),
+    /// Names the freeze it undoes.
+    Unfreeze { freeze: Freeze, signer: Signer },
+    Tag { device: Id, group: Id, signer: Signer },
+    SvcTag { device: Id, service: Id, group: Id, signer: Signer },
+    /// A link to another mesh, made with owner proof.
+    Link { mesh: Id, until: Time, signer: Signer },
+    /// `device` is a member of the linked mesh `mesh` (verified against that
+    /// mesh's owner).
+    LinkMember { device: Id, mesh: Id },
+    /// Our `device` is itself enrolled in the linked mesh `mesh`.
+    LinkEnrol { device: Id, mesh: Id },
+    /// An introduction, device layer: `target` paired `subject`.
+    Pair { target: Id, subject: Id, until: Time, introduced_by: Option<Id>, signer: Signer },
+    Publish { device: Id, service: Id, port: u16, signer: Signer },
+    Grant(Grant),
+    /// Names the grant it revokes.
+    Revoke { grant: Grant, signer: Signer },
+    Never { device: Id, verb: Verb, signer: Signer },
+    Exception { device: Id, subject: Id, verb: Verb, until: Time, signer: Signer },
+    AuthKey {
+        key_id: Id,
+        groups: Vec<Id>,
+        uses: Option<u32>,
+        expires: Time,
+        ephemeral: bool,
+        /// The public key derived from the key's secret.
+        public: Id,
+        signer: Signer,
+    },
+    /// A redemption. `signed_by` is the public key the joiner's signature
+    /// verified against, `None` when it verified against nothing.
+    Redeem { key_id: Id, device: Id, nonce: u64, at: Time, signed_by: Option<Id>, recorder: Id },
+    KeyRevoke { key_id: Id, at: Time, signer: Signer },
+    /// An ephemeral device's departure, signed by the member that saw it go.
+    Left { device: Id, at: Time, signer: Id },
+    /// Items signed together with one confirmation; they count whole or not at
+    /// all, and never carry credential changes.
+    Batch { items: Vec<Object>, signer: Signer },
+}
+
+impl Object {
+    /// The same object signed by `s` (a batch's items take the batch signer).
+    pub fn signed_by(&self, s: &Signer) -> Object {
+        let s = s.clone();
+        let mut o = self.clone();
+        match &mut o {
+            Object::CredAdd { signer, .. }
+            | Object::CredRm { signer, .. }
+            | Object::Mesh { signer, .. }
+            | Object::Enrol { signer, .. }
+            | Object::Remove { signer, .. }
+            | Object::Unfreeze { signer, .. }
+            | Object::Tag { signer, .. }
+            | Object::SvcTag { signer, .. }
+            | Object::Link { signer, .. }
+            | Object::Pair { signer, .. }
+            | Object::Publish { signer, .. }
+            | Object::Revoke { signer, .. }
+            | Object::Never { signer, .. }
+            | Object::Exception { signer, .. }
+            | Object::AuthKey { signer, .. }
+            | Object::KeyRevoke { signer, .. }
+            | Object::Batch { signer, .. } => *signer = s,
+            Object::Freeze(f) => f.signer = s,
+            Object::Grant(g) => g.signer = s,
+            Object::Genesis { .. } | Object::LinkMember { .. } | Object::LinkEnrol { .. } => {}
+            Object::Left { signer, .. } => {
+                if let Signer::Device(d) = s {
+                    *signer = d;
+                }
+            }
+            Object::Redeem { .. } => {}
+        }
+        o
+    }
+
+    fn is_credential_change(&self) -> bool {
+        matches!(self, Object::CredAdd { .. } | Object::CredRm { .. })
+    }
+
+    /// A batch replaced by its items, signed by the batch signer; a batch that
+    /// carries a credential change counts for nothing.
+    pub fn expand(objects: &[Object]) -> Vec<Object> {
+        let mut out = Vec::with_capacity(objects.len());
+        for o in objects {
+            match o {
+                Object::Batch { items, signer } => {
+                    if items.iter().any(Object::is_credential_change) {
+                        continue;
+                    }
+                    out.extend(items.iter().map(|i| i.signed_by(signer)));
+                }
+                _ => out.push(o.clone()),
+            }
+        }
+        out
+    }
+}
+
+/// A device's own settings. Nothing received over the network changes them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Local {
+    /// When this device last heard from its mesh (fail-closed window).
+    pub last_heard: Time,
+    /// The device's own never switches.
+    pub never: BTreeSet<Verb>,
+    /// "Only what I explicitly expose". `None` takes the default: on for owner
+    /// devices, off otherwise.
+    pub explicit_only: Option<bool>,
+    /// Admin rights on this device opened it to shell (owner devices).
+    pub admin_shell_open: bool,
+    /// "Only accept decisions made on this device".
+    pub local_only: bool,
+}
+
+/// Which ports are listening on a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ports {
+    /// Unknown here: the host's network stack answers for itself.
+    Any,
+    Only(BTreeSet<u16>),
+}
+
+impl Ports {
+    pub fn has(&self, port: u16) -> bool {
+        match self {
+            Ports::Any => true,
+            Ports::Only(s) => s.contains(&port),
+        }
+    }
+}
+
+/// A device's interface addresses (enumerated live in the product: overlay,
+/// loopback, bridges, LAN, public) and the subnets they sit on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interfaces {
+    pub addrs: Vec<IpAddr>,
+    pub subnets: Vec<Prefix>,
+}
+
+/// Facts the engine is asked about that are not signed objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct World {
+    /// Our own mesh's id (`Grantee::Mesh` of it means Everyone).
+    pub own_mesh: Id,
+    /// Devices holding an owner key: closed to shell and explicit-only by default.
+    pub owner_devices: BTreeSet<Id>,
+    /// Which device holds each device-held credential.
+    pub held_on: BTreeMap<Id, Id>,
+    /// Groups whose members are devices (a service group never matches a device).
+    pub device_groups: BTreeSet<Id>,
+    /// Listening ports per device; a device not listed listens on nothing.
+    pub listening: BTreeMap<Id, Ports>,
+    /// Interface addresses per device, for "never routed to our own addresses".
+    pub interfaces: BTreeMap<Id, Interfaces>,
+    /// The overlay ranges, IPv4 and IPv6. Never routed.
+    pub overlays: Vec<Prefix>,
+    /// How long a mesh device may go without hearing from its mesh before it
+    /// refuses outsiders.
+    pub window: Time,
+}

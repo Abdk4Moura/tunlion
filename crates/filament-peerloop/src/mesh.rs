@@ -274,8 +274,18 @@ pub trait MeshTunnel: Send + Sync + 'static {
         who: &str,
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
+        relation: crate::conn::PeerRelation,
         t: Arc<dyn Transport>,
     );
+    /// Correct how a peer stands with us (its fleet admission settled after
+    /// its route was installed).
+    fn set_peer_relation(&self, _pid: &str, _relation: crate::conn::PeerRelation) {}
+    /// The inbound gate's drop counters and tracked flows (`status --json`).
+    fn access_report(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Re-read the host's access inputs now (after `expose` changed them).
+    async fn refresh_access(&self) {}
     /// Install (or withdraw, with an empty list) the prefixes a peer carries.
     async fn set_peer_subnets(&self, pid: &str, t: &Arc<dyn Transport>, cidrs: &[String]);
     /// The overlay address recorded for a link id.
@@ -288,8 +298,6 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind(&self, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
-    /// The petname recorded for a verified overlay address.
-    async fn petname_of(&self, addr: IpAddr) -> Option<String>;
 }
 
 #[cfg(test)]

@@ -1252,8 +1252,8 @@ a required gate in `.github/workflows/proof.yml`.
 
 A bootstrap card is a short self-describing string that says "this key,
 reachable maybe at these addresses, until this instant", signed by the
-key it names. It is what `tunlion addr --card` prints, what an
-invitation carries, what a pair QR encodes, and what a DNS TXT record
+key it names. It is what `tunlion addr --card` prints, what an auth key
+or code exchange carries, what a pair QR encodes, and what a DNS TXT record
 publishes. It exists so a peer can be reached when the signaling server
 is unreachable, untrusted, or unwanted. It is also the ONLY artifact in
 tunlion a stranger may hand you before any link exists, which is why
