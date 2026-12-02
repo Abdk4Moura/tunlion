@@ -493,8 +493,9 @@ a tenth of a second.
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen owner device can
-sign, and exhaustive checks of stolen-key enrolments, batches, requests,
-history chains and the per-peer inbound filter. Every mutant must fail.
+sign, and exhaustive checks of stolen-key enrolments, auth-key redemptions,
+batches, requests,
+history chains and the stateful per-peer inbound filter. Every mutant must fail.
 `access_vectors.json` samples every decision reason for the Rust replay.
 
 ```

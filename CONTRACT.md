@@ -1695,14 +1695,17 @@ uid alone is never authority; nothing received over the network changes a
 device's local settings or switches.
 
 - A1 **Two layers.** A device grants access to itself from itself (device
-  layer), including pairing people by code or by a device-signed pair token.
+  layer), including pairing people by a short or long code.
   Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
 - A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
-  keys rank 1. Genesis: the phrase, else the first passkey, else the first
-  owner device. A credential's rank is capped at its adder's; only rank 2 adds
-  or removes rank 2; ranks are evaluated rank 2 first; the phrase is removable
-  only while another passkey remains. Credential changes are never batched.
+  keys rank 1. The phrase is required until a passkey exists; genesis is the
+  phrase, else the first passkey. A credential's rank is capped at its adder's;
+  only rank 2 adds or removes rank 2; ranks are evaluated rank 2 first; the
+  phrase is removable only while another passkey remains. A rank-1 key is cut
+  when its device, or its adder or the adder's device, is cut, back to rank 2.
+  A removed credential's freezes and removals lapse unless re-signed.
+  Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
   removals stand first; a rank-1 key's freezes, removals and unfreezes count
   unless its device was cut at rank 2. An unfreeze names the freeze's hash and
@@ -1726,20 +1729,28 @@ device's local settings or switches.
   mesh) lets one subject through for its lifetime and never changes the switch.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route only granted prefixes. Inside the mesh any listening port is
-  reachable unless the device chose "only what I expose", which is the default
-  on owner devices. The per-peer inbound filter enforces this: source = the
-  peer's overlay address or a prefix we route via it; destination = ours or a
-  prefix it may route through us; port allowed by the engine; strict parsing;
+  reachable by devices enrolled with owner proof, unless the device chose
+  "only what I expose", the default on owner devices; key-joined devices reach
+  only what grants name. The stateful per-peer inbound filter enforces this: a
+  foreign source passes only as the return of a flow we opened through that
+  peer; our own addresses get the engine's port decision; other overlay
+  addresses are dropped; anything else needs that peer's route grant, whose
+  prefix never covers the overlay range or our own addresses; strict parsing;
   drops counted.
 - A9 **Fail closed for outsiders.** A mesh device that has not heard from its
-  mesh (a verified object or gossip exchange from a current member) within the
+  mesh (a verified object or gossip exchange from a current member enrolled
+  with owner proof) within the
   window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
   exempt. A device without a real-time clock uses the latest signed time it
   holds as a floor.
 - A10 **Auth keys** enrol a presenting device into the key's groups only (not
-  Everyone), within uses and expiry, through a redemption recorded by a mesh
-  member after the joiner signed a fresh challenge with its reconstructed ECQV
-  key. Only a validated key can be stored. A key never carries owner powers.
+  Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
+  signed record lives in the mesh. A redemption is the joiner's signature, with
+  the key derived from the secret, over (key ID, its device key, the admitting
+  member's nonce, time), re-verified by every receiver, and recorded by a device
+  enrolled with owner proof that is not cut. Use counts are settled by recorder
+  time. Key-joined devices are explicit-only peers and never count as hearing
+  from the mesh. A key never carries owner powers.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

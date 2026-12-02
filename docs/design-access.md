@@ -39,13 +39,12 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
     mismatched rule is refused when it is made, with a plain sentence.
 - **Introductions** (who we know). An introduction grants nothing by itself.
   There are exactly two ways to make one:
-  1. **A code** (live): spoken or typed, a PAKE between the two devices.
-  2. **An auth key** (pasted; section 9): one-use or reusable, created with
-     owner proof, it **enrols** whoever presents it into the key's groups.
-     A device with no owner proof may mint a **pair token** instead: the same
-     format, signed by the device's own key, one use, short-lived (default
-     1 day), and it only pairs the redeemer with that one device. That covers
-     delayed or remote guests without owner proof.
+  1. **A code**: a PAKE between the two devices. A short code is for live
+     use (spoken or typed). For a delayed or remote guest, a device without
+     owner proof makes a **long code** (the same mechanism, more words, a
+     longer life and one use). It pairs the guest with that device only.
+  2. **An auth key** (section 9): pasted, one-use or reusable, created with
+     owner proof. It **enrols** whoever presents it into the key's groups.
 
   Pairing a person or guest is device layer (the device signs it). Enrolling
   into the mesh needs owner proof. Linking another mesh (verified by
@@ -54,16 +53,16 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
   ordinary direct A-C pair that names B and survives B. It is the only chaining.
 - **Grant:** **from** (device, group or mesh) **may** (send files, open folders,
   open a shell, route a prefix, connect) **on** (target) **until** (lifetime).
-  A route grant carries a CIDR scope (`192.168.1.0/24`, or `0.0.0.0/0` for an
-  exit node).
+  A route grant carries its CIDR prefix (`192.168.1.0/24`, or `0.0.0.0/0` for
+  an exit node).
 - **Revoke:** names a grant by its hash; signed by the grant's signer, by the
   target device, or with owner proof.
 - **Lifetimes are first-class.** Every introduction, grant, mesh, service and
   key has one: a duration, an absolute date and time (stored absolutely, shown
   in local time), or "until revoked". When something ends, what rests on it
-  ends: a grant ends with its introduction or enrolment; anything signed with
-  owner proof ends with the mesh. A mesh ending does not end a device's own
-  pairs and grants (device layer).
+  ends. A grant ends with the introduction or enrolment it rests on. Anything
+  signed with owner proof ends with the mesh. A mesh ending does not end a
+  device's own pairs and grants (device layer).
 
 ```
 from  laptops        may  open a shell  on  servers   until  revoked
@@ -81,32 +80,45 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
    introduction.
 5. Rules only allow. The only "no" is a device's **never** switch, and it wins
    over every rule. Owner proof may switch a remote never **on** (that only
-   narrows); only the device itself switches it off, or a passkey grants a
+   narrows). Only the device itself switches it off, or a passkey grants a
    temporary exception (section 10).
    - Owner devices are closed to shell unless admin rights on that device open
-     it.
+     it. That closure behaves like a never switch: a passkey exception can open
+     it for one subject for an hour.
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and route only what a route grant allows. Inside
    your mesh it works like a home LAN: anything listening on `tunlion0` is
-   reachable. Each device can switch to "only what I explicitly expose", and
-   **owner devices default to it** (so even ssh to an owner device over the
-   mesh needs `tl share 22`).
+   reachable by a device you **enrolled with owner proof**. A key-joined device
+   (section 9) is an explicit-only peer: it reaches only what grants name. Each
+   device can switch to "only what I explicitly expose", and **owner devices
+   default to it** (so even ssh to an owner device over the mesh needs
+   `tl share 22`).
    - **Enforcement point: the per-peer inbound filter**, part of the access
-     engine. A packet from peer P is accepted only if its inner source is P's
-     overlay address or inside a prefix we accepted P routing for us (return
-     traffic, WireGuard allowed-IPs style); its destination is ours, or inside
-     a prefix P holds a route grant for; and its port is one the engine allows
-     P. IPv4 and IPv6 are parsed strictly (malformed packets are dropped); drops
-     are counted per peer and reason.
+     engine, stateful. For a packet arriving from peer P:
+     - a source that is not P's overlay address passes only as the return of
+       a flow we opened through P (connection tracking: the reverse of a flow
+       we opened, to the address and port we opened it from);
+     - a packet to one of our own addresses (overlay, or a router's own LAN
+       address) is decided by the engine for that port;
+     - a packet to another overlay address is dropped;
+     - a packet to anything else passes only if P holds a route grant on us
+       whose prefix contains it. Route prefixes never cover the overlay range
+       or the router's own addresses, so routing cannot bypass port rules.
+
+     IPv4 and IPv6 are parsed strictly (malformed packets are dropped), and
+     drops are counted per peer and reason.
 7. **Fail closed for outsiders, open for your own devices.** A device that
    belongs to a mesh accepts outside parties only if it has **heard from the
-   mesh** within the window (default 24 hours, set per mesh). "Heard from the
-   mesh" means: received, and verified against the owner key, an object or a
-   gossip exchange from a current member of that mesh. Devices in no mesh and
-   one-shot users are exempt. A device with no real-time clock uses a time
-   floor: the latest signed time it holds. The device view shows "Outsiders
-   paused since 14:02 (not heard from your devices)".
+   mesh** within the window (default 24 hours, set per mesh).
+   - "Heard from the mesh" means received, and verified against the owner key,
+     an object or a gossip exchange from a current member that was **enrolled
+     with owner proof**. Key-joined devices do not count.
+   - Devices in no mesh and one-shot users are exempt.
+   - A device with no real-time clock uses a time floor: the latest signed time
+     it holds.
+   - The device view shows "Outsiders paused since 14:02 (not heard from your
+     devices)".
 
 ## 4. Owner proof
 
@@ -117,21 +129,29 @@ Any one of these is enough:
    passkey counts as one key, and the UI says so.
 2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
    an owner key, protected by their login.
-3. **Recovery phrase**, on paper. Required with only one owner key; optional
-   with two or more independent keys. Never typed on a server such as dovm. If
-   it is stolen, the clean exit is a new identity.
+3. **Recovery phrase**, on paper. It is **required until at least one passkey
+   exists**, and optional with two or more independent keys. Never typed on a
+   server such as dovm. If it is stolen, the clean exit is a new identity.
 
 **Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
 
-- The genesis credential is the phrase if there is one, else the first
-  passkey, else the first owner device.
-- A credential's rank is capped at its adder's. Only rank-2 credentials add or
-  remove passkeys and the phrase.
-- Ranks are evaluated one at a time (rank 2, then rank 1), so nothing is
-  circular.
-- The phrase can be removed by a passkey only while another passkey remains.
-- Credential additions and removals are never batched; each is confirmed on
-  its own.
+- **Genesis.** The phrase if there is one, else the first passkey. Because the
+  phrase is required until a passkey exists, a fleet of owner devices alone
+  always has the phrase to settle disputes between them.
+- **Adding and removing.** A credential's rank is capped at its adder's. Only
+  rank-2 credentials add or remove passkeys and the phrase. The phrase can be
+  removed only while another passkey remains.
+- **Evaluation.** Ranks are evaluated one at a time (rank 2, then rank 1), so
+  nothing is circular.
+- **Liveness follows cuts.** A rank-1 key is cut when its device is cut, or when
+  its adder (or the adder's device) is cut, all the way back to rank 2. A cut
+  key's signatures count for nothing, including its freezes, removals and
+  credential changes; see section 5 for the one exception between rank-1 keys.
+- **Removing a credential.** Its freezes and removals lapse with it. The
+  removal screen lists them, pre-ticked, and re-signs the ones you keep with the
+  confirming credential.
+- **Never batched.** Credential additions and removals are each confirmed on
+  their own.
 
 **The passkey is the ultimate authority.** It can make any decision on behalf
 of any of your devices. Changes collect in a **pending queue** that one
@@ -148,12 +168,13 @@ confirmation signs as a batch:
 - The browser path depends on the `tunlion.autumated.com` origin page (or a
   self-hoster's domain); native apps and security keys do not.
 - A device marked "only accept decisions made on this device" (opt-in, for
-  shared or family machines) refuses remote decisions.
+  shared or family machines) refuses remote grants, exceptions and remote
+  nevers, but still honours freeze and removal.
 
 ```
 How do you want to prove you're the owner?
  ● Use my phone as a passkey (recommended)
- ○ Use this device
+ ○ Use this device (needs your recovery phrase on paper)
  ○ Security key (YubiKey)
 ```
 ```
@@ -185,15 +206,26 @@ where owner proof is available, is rate-limited, and changes nothing by itself.
 ## 5. Freeze and removal
 
 - **Freeze is instant and monotone.** No timestamp decides it.
-  - Any freeze signed by a live credential freezes its target. The frozen
+  - A freeze signed by a live credential freezes its target. The frozen
     device's sessions close everywhere, and nothing its keys sign counts,
-    including an owner key held on it.
-  - Rank-2 freezes apply first. An owner-device key's freezes and removals
-    count unless its own device was frozen or removed at rank 2. Two owner
-    devices freezing each other both stay frozen until a passkey settles it.
+    including owner keys held on it and keys they added.
+  - Rank-2 freezes apply first. A rank-1 key's freezes, removals and
+    unfreezes count unless the key was cut at rank 2. Two owner devices freezing
+    each other both stay frozen until a passkey or the phrase settles it.
   - **An unfreeze names the freeze object's hash.** It is signed by owner proof
-    of at least the freeze's rank, not held on the frozen device. It exists
-    only to undo a thief's spite freeze. A passkey freeze is final.
+    of at least the freeze's rank, not held on the frozen device, and exists
+    only to undo a thief's spite freeze. A rank-2 freeze is final.
+- **The freeze screen says so:**
+
+```
+Freeze macs-macbook-pro?
+  Its sessions close everywhere now, and everything it added stops counting
+  until you decide (keep or remove each one when you remove it).
+  This is final: to use this Mac again later, you add it back as a new device.
+  It created 1 auth key (ci, reusable). ☑ Revoke it too
+                                     [ Cancel ]  [ Freeze with Face ID ]
+```
+
 - **Freeze cuts provisionally.** What the frozen device added or granted stops
   counting at once. **Removal** then offers, for each item it added, **keep**
   (re-signed with one confirmation) or **remove**:
@@ -222,19 +254,19 @@ Remove macs-macbook-pro
 ## 6. History and gossip
 
 - **History** is recorded on the target device: metadata only, never contents.
-  Gossiped within your mesh only, never across bridges; each side keeps its own
-  records; 90 days by default, with a size cap.
+  Gossiped among devices enrolled with owner proof (never to key-joined
+  devices, never across bridges); each side keeps its own records; 90 days by
+  default, with a size cap.
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
   longer a prefix of the device's chain has caught a rewrite or truncation.
   Every device that can confirm owner actions then shows "pop-os's history was
   changed after 14:02", and the device view flags it. Nothing is frozen
-  automatically (the alert itself could be a thief's doing elsewhere); the
-  owner decides.
+  automatically; the owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
-  keys, redemptions, grants, revokes, freezes), so an object shown to one
+  auth keys, redemptions, grants, revokes, freezes), so an object shown to one
   device reaches all, and detection never depends on the sender.
 
 ## 7. Posture, groups and the device view
@@ -325,7 +357,7 @@ Connect with Ana's laptop
   On which of your devices? ● This one  ○ A group  ○ All
   Until                     [ Today ▾ ]  (or a date and time)
   ☐ Also let me reach Ana's laptop
-                                [ Show code ]  [ Make a link token ]
+                          [ Show code ]  [ Long code to send later ]
 ```
 
 - **Temporary meshes** (a LAN party): the owner key has an end date, every
@@ -343,46 +375,49 @@ Connect with Ana's laptop
 
 An auth key is an introduction with a lifetime, created once with owner proof.
 A device presenting it is **enrolled** into the groups the key names, within
-its use count and expiry. It is a first-class pairing method alongside the code.
+its use count and expiry. It is a first-class way to join, alongside the code.
 
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
-  `--ephemeral` (the enrolment is temporary and ends when the device leaves);
-  `--group <g>...`.
+  `--ephemeral`; `--group <g>...`.
+  - **Ephemeral** means the enrolment ends when the device leaves: on
+    `tunlion down`, or after 30 minutes in which no member has heard from it.
+    The recording member signs the departure.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
-  Everyone, not to the mesh as a group. A key never carries owner powers. CI
-  runners are just key-joined devices.
+  Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
+  never count as "heard from the mesh", and get no history gossip. A key never
+  carries owner powers. CI runners are just key-joined devices.
+- **The token** is about 35 characters: `tlk_` plus, in base58, an 8-byte key
+  ID and a 16-byte secret. The full signed `AuthKey` record lives in the mesh
+  and is gossiped like any object; no server holds it. It carries the groups,
+  expiry, use count, the public key derived from the secret, and the owner
+  proof. A redemption reaches a mesh member anyway (to count uses), so the
+  token need not be self-contained.
+- **Redemption.**
+  - The joining device signs ("redeem", key ID, its own device key, the
+    admitting member's nonce, time) with the key derived from the secret.
+  - The admitting member records it. Every receiver re-verifies the signature
+    against the record's public key.
+  - Only a device enrolled with owner proof, and not cut, may record a
+    redemption. Its membership is checked, not assumed. Records from a recorder
+    that is later cut stop counting.
+- **Use counts** are settled by recorder time, never by an order an attacker
+  can grind: a device is admitted when fewer than the key's count of devices
+  redeemed before it (equal times are both admitted).
+  - **Surplus.** During a partition two members may each admit the last use.
+    When their records meet, the later device's enrolment lapses: it is told
+    "this key was used up" and its sessions end.
+  - The residual is bounded by the number of owner-enrolled recorders and is
+    accepted. Expiry is exact (each recorder's clock).
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
   the devices they enrolled. Revoking a key stops new joins; removing the
-  devices already joined is a separate choice.
-- **Use counts** are recorded at redemption by the online mesh member that
-  admits the device, and gossiped. During a partition a key may be used
-  slightly more than its count; expiry is exact (each recorder's clock).
-- **Format: ECQV implicit certificates on P-256** (passkeys already bring
-  P-256). The token is the implicit certificate (P_U, 33 bytes), a 16-byte
-  secret seed (128-bit, matching P-256), and 12 to 20 bytes of details (key ID,
-  groups, expiry, flags). Encoded in base58 with a `tlk_` prefix: about 90 to
-  95 characters.
-  - **The issuer** is a P-256 key generated for that auth key on the creating
-    device. Its public key goes into the `AuthKey` object signed with owner
-    proof, and its private key is discarded after issuing.
-  - **Implicit validation, made explicit.** ECQV reconstruction always yields a
-    key, even from a forged certificate. So at redemption the joining device
-    must sign a fresh challenge from the admitting member with the
-    reconstructed key before anything is stored. The store and the engine
-    accept only a `Validated` key type produced by that check; an unvalidated
-    key cannot be stored, by type.
-  - **The implementation** is the owner's crate `Abdk4Moura/ecqv` (SEC 4).
-    Its known-answer tests pass against the CAMP/SCMS vectors, and it has not
-    been independently audited.
+  devices already joined is a separate choice. Freezing a device offers to
+  revoke the keys created on it.
 - **Agent flow:**
 
 ```
 tl key create --group ci --reusable --ephemeral --expires 30d   # one passkey confirmation
 tunlion up --auth-key "$TLK"                                    # no prompts
 ```
-
-A device-signed **pair token** (section 2) uses the same format with the
-device as issuer and pairs only with that device.
 
 ## 10. Requests
 
@@ -417,8 +452,10 @@ pop-os doesn't allow you a shell.
 Ask Abdul for 1 hour? [Y/n]
 ```
 
-- **Same-mesh override with a passkey:** a device's own never yields to a
-  temporary exception (default 1 hour), recorded in that device's history; the
+- **Same-mesh override with a passkey:** a device's own never (or an owner
+  device's shell closure) yields to a temporary exception (default 1 hour). It
+  counts as the grant for its hour, is scoped to that exact subject and verb,
+  works inside the mesh only, and is recorded in that device's history. The
   switch itself is unchanged.
 
 ```
@@ -468,7 +505,7 @@ meaning; flags mirror the prompts:
 ```
 tl join 4-river-coat
 tunlion up --auth-key "$TLK"
-tl pair --token-for ana --for 1d          # a device-signed pair token
+tl pair --long-code --for 1d               # a code to send a guest later
 tl allow laptops shell servers --until "2026-12-21 08:27"
 tl ask jellyfin.abdul --for 2h --note "movie night"
 tl requests approve <id> --for 1h
@@ -480,13 +517,17 @@ Every command supports `--json` with stable output and documented exit codes.
 No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 (`refused: needs --yes (or run in a terminal)`).
 
-**Self-teaching to agents.** `tl help` and `tl <cmd> --help` show examples
-first. `tl schema` (also `tl help --json`) lists every command, flag, verb,
-target type and JSON output shape. `tl skill install` writes an agent skill
-generated from the same source, so it never drifts. Every error names the next
-command to run. Owner actions: an agent queues them (`tl pending add …`, or any
-owner command with `--queue`), and the human confirms with one passkey tap.
-Agents never hold owner proof.
+**Self-teaching to agents.**
+
+- `tl help` and `tl <cmd> --help` show examples first.
+- `tl schema` (also `tl help --json`) lists every command, flag, verb, target
+  type and JSON output shape.
+- `tl skill install` writes an agent skill generated from the same source, so
+  it never drifts.
+- Every error names the next command to run.
+- Owner actions: an agent queues them (`tl pending add …`, or any owner command
+  with `--queue`), and the human confirms with one passkey tap. Agents never
+  hold owner proof.
 
 ## 12. Hubs, local data, browser, self-hosting
 
@@ -506,21 +547,32 @@ Agents never hold owner proof.
 
 ## 13. Stolen-laptop walkthrough
 
+The setup after migration: the Mac and the iPhone are owner devices (the Mac
+also holds a passkey); pop-os and dovm are servers; laptops may shell into
+servers.
+
 ```
-10:00  Mac stolen, unlocked. Mac holds a passkey; laptops may shell into servers.
-10:02  Thief: `tl shell pop-os` → works (device layer). pop-os records it in its
-       hash-chained history and gossips the head.
-10:04  `tl shell dovm` → refused (dovm is an owner device: closed to shell, and
-       its ports are explicit-only, so even ssh over the mesh is not reachable).
-10:06  Thief tries to enrol "x1" (owner action) → the passkey needs YOUR Touch ID → blocked.
-       (No passkey and the Mac is an owner device: the thief could succeed here.
+10:00  Mac stolen, unlocked.
+10:02  Thief: `tl shell pop-os` → works (device layer: laptops may shell servers).
+       pop-os records it in its hash-chained history and gossips the head.
+10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
+       device: closed to shell, and explicit-only, so nothing unshared is
+       reachable).
+10:05  The thief copies an auth key saved in the Mac's shell history or a CI
+       config, and starts a runner with it → it joins only the key's group (ci),
+       which reaches only what ci is granted.
+10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the passkey
+       needs YOUR Touch ID → blocked.
+       (If the Mac held only an owner-device key, the thief could succeed here.
         That is the honest risk the passkey nudge explains.)
-10:20  Your phone: Face ID → Freeze macs-macbook-pro → its sessions close everywhere
-       instantly; anything it added stops counting.
-Later  Remove permanently, choosing keep or remove for each thing it added.
-       pop-os's history shows 10:02-10:20, so you check pop-os for anything planted
-       inside the shell (tunlion can't undo what happens inside a shell). If the
-       thief edited pop-os's history, the chain check says so.
+10:20  Your phone: Face ID → Freeze macs-macbook-pro, with "revoke the auth keys
+       created on it" ticked → its sessions close everywhere; anything it added,
+       and any key the thief added through its owner key, stops counting.
+Later  Remove permanently, choosing keep or remove for each thing it added;
+       revoke the copied auth key if it was made elsewhere, and remove the runner
+       it joined. pop-os's history shows 10:02-10:20, so you check pop-os for
+       anything planted inside the shell (tunlion can't undo what happens inside
+       a shell). If the thief edited pop-os's history, the chain check says so.
 ```
 
 ## 14. Objects
@@ -532,51 +584,60 @@ verify path.
 | Object | Signed by | Fields |
 |---|---|---|
 | `Mesh` | owner key | owner fingerprint, until, fail-closed window |
-| `Credential` add / remove | rank-2 for passkeys and phrase; any for device keys | credential, rank (capped at the adder's), label |
+| `Credential` add / remove | rank-2 for passkeys and phrase; rank-1 or above for device keys | credential, rank (capped at the adder's), label |
 | `Enrol`, `Remove`, `Freeze` | owner proof | device key |
 | `Unfreeze` | owner proof not held on the frozen device | freeze hash |
 | `Group` / `Tag` | owner proof | group, kind, member |
 | `Link` | owner proof | other mesh fingerprint, petname, until |
-| `AuthKey` | owner proof | key ID, issuer public key (P-256), groups, uses, expiry, ephemeral |
-| `Redemption` | the admitting member | key ID, device key, time, validation proof |
+| `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
+| `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
 | `Pair` | the device | outside device key, until, introduced_by |
-| `PairToken` | the device | token issuer public key, one use, expiry |
 | `Publish` | the device | service name, port |
-| `Grant` | the target device, or owner proof | from, verb (route: CIDR), target, until |
+| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
 | `Revoke` | grant signer, target, or owner proof | grant hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` | passkey or phrase | device, subject, verb, until |
 | `Batch` | owner proof | items (never credentials), digest |
-| `Rotation` | the old owner key | new owner fingerprint |
 | `Request` / `Answer` | asker / answerer | proposed grant, note / request hash, shown scope |
 | History entry | the target device | time, subject, verb, outcome, previous hash |
 
 ## 15. The reference model
 
 `proofs/access_model.py` is the reference decision (`Engine.decide`, returning
-a reason) plus invariants stated from the rules and from ground truth, not a
-second copy of the engine:
+a reason) plus invariants stated from the rules and from ground truth the
+engine never sees (which objects a thief signed), not a second copy of the
+engine:
 
-- **Randomized:** 300 seeded scenarios of 25 steps check every decision (468 a
-  step) against per-decision invariants. These cover freeze (including a strip
-  check: deleting what a frozen device's keys signed changes nothing), never,
-  owner shell, explicit-only owner devices, no chaining, cascade, fail-closed,
-  grant witnesses, revoke (a strip check), auth-key joins, and liveness.
-  The cast includes a multi-mesh device and a one-shot device in no mesh.
-- **Adversarial:** every subset of 11 objects a thief on the Mac can sign
-  (4,096 cases). The owner's passkey freeze of the Mac always holds, the
-  passkeys and phrase never change, and nothing the Mac's owner key signs
-  counts.
+- **Randomized:** 300 seeded scenarios of 25 steps, half with passkeys and half
+  passkey-less (phrase as genesis). After every step, every decision (477 a
+  step) is checked against per-decision invariants. These cover:
+  - freeze, including a strip check: deleting what a cut device's keys, and keys
+    they added, signed changes nothing;
+  - never, owner shell, explicit-only owner devices and key-joined peers;
+  - no chaining, cascade, fail-closed;
+  - grant witnesses, including route prefixes;
+  - revoke (a strip check);
+  - auth-key joins against an independent ground truth;
+  - liveness.
+
+  The thief may take the Mac and sign with its keys, including credentials it
+  adds. The cast includes a multi-mesh device and a one-shot device.
+- **Adversarial:** every subset of 14 objects a thief on the Mac can sign, in
+  both genesis variants (32,850 cases in all). The owner's freeze of the Mac
+  holds. The passkeys and phrase never change. Nothing the Mac's keys sign
+  counts, including keys the thief added through them and their freezes,
+  removals and enrolments.
 - **Exhaustive:**
   - stolen-key enrolments, cut and kept;
-  - batches (signed bytes, tampering, no credentials);
-  - requests (3,656 states: narrowing by time, verb and target; widening only
-    when shown);
-  - history chains (rewrites and truncations);
-  - the inbound filter (1,920 packets: spoofed sources, routed prefixes and
-    return traffic, destinations, ports).
-- **Mutants:** 32, each of which must fail.
+  - auth-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
+    use counts settled by recorder time);
+  - batches;
+  - requests (3,656 states);
+  - history chains;
+  - the stateful inbound filter (1,600 packets: foreign sources and connection
+    tracking, our own and routed addresses, ports).
+- **Mutants:** 41, each of which must fail.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
   weighted towards allows, never and cascade cases.
 
@@ -584,23 +645,24 @@ second copy of the engine:
 
 On the Mac: `tl setup` (app: "Set up your fleet").
 
-1. It creates a **new identity** on the Mac by default (dovm has held the old
-   key on a cloud disk). You add a passkey (phone recommended) and, if you
-   want, a phrase.
-2. The old dovm key signs one `Rotation` object naming the new owner
-   fingerprint. Devices that trust the old key accept it once and re-anchor;
-   then the old key is retired and `identity.ed25519` is deleted on dovm. The
-   new phrase is never typed on dovm.
+1. It creates a **new identity** on the Mac (dovm has held the old key on a
+   cloud disk). You add a passkey (phone recommended); a phrase is required
+   until one exists.
+2. It shows a code for each of your other devices (about five). On each one,
+   `tl join <code>` (or the app's "Join your new fleet") re-anchors it to the
+   new identity. Then dovm's old `identity.ed25519` is deleted. There is no
+   rotation object: nothing signed by the old key counts afterwards.
 3. The new identity signs, in one confirmation:
-   - an `Enrol` for every device on today's roster that is not revoked;
+   - an `Enrol` for every device re-anchored;
    - groups for today's per-device settings;
    - grants for today's grants.
 
    Only held per-subject shell entries become shell grants;
-   `fleet.owner_grants=all` is not turned into an allow-shell rule. Pairs
-   become `Pair` objects kept "until revoked".
-4. Done. dovm becomes an ordinary device (no special role). Nothing old is read
-   afterwards.
+   `fleet.owner_grants=all` is not turned into an allow-shell rule. Today's
+   pairings become `Pair` objects that **end in 30 days**. Each device then
+   asks once per pairing: "Keep your connection with ana-laptop? [Keep] [Let it
+   end]".
+4. Done. dovm becomes an ordinary server. Nothing old is read afterwards.
 
 ## 17. Retired
 
@@ -611,7 +673,7 @@ No compatibility is kept; there are no other users.
 | The capability store (`caps.json`), CapOps, cap header and ratchet | `Grant`, `Revoke` and the engine |
 | Fleet grant sets (15-minute) and `fleet.owner_grants` | grants with lifetimes; the never switch |
 | Pair secrets as access | `Pair` is an introduction only |
-| Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes, auth keys, device pair tokens |
+| Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes (short or long) and auth keys |
 | Roster v1 and DeviceCert v1 | `Enrol`, `Remove`, `Freeze`, credentials |
 | The ask/requests store | `Request` / `Answer` objects |
 | `identity.ed25519` on an online server | passkeys, owner devices, phrase on paper |
@@ -646,17 +708,19 @@ counts lines removed against lines added, and each PR leaves the codebase
 simpler.
 
 1. **The engine and the inbound filter.** `tunlion-access` replaying the
-   vectors, and the per-peer L3 inbound filter calling it (sources, routed
-   prefixes and return traffic, destinations, ports; strict IPv4/IPv6 parsing;
-   drop counters). Demo: the L3 lab gate on two machines; `tl status --json`
-   drop counters.
-2. **Owner proof.** Credentials with ranks, the pending queue and batch
-   (phone confirmation by QR, CTAP security keys, platform passkeys in the
-   app), `tl pending`. Demo: `tl setup`; an agent queues, a human confirms.
+   vectors, and the stateful per-peer L3 inbound filter calling it (sources and
+   connection tracking, own and routed addresses, ports; strict IPv4/IPv6
+   parsing; drop counters). Demo: the L3 lab gate on two machines;
+   `tl status --json` drop counters.
+2. **Owner proof.** Credentials with ranks and cut-following liveness, the
+   phrase-until-passkey rule, the pending queue and batch (phone confirmation
+   by QR, CTAP security keys, platform passkeys in the app), `tl pending`.
+   Demo: `tl setup`; an agent queues, a human confirms.
 3. **Primitives.** The object store and gossip. It also brings:
-   - enrol, codes, **auth keys (ECQV, depends on `Abdk4Moura/ecqv`)** and
-     device pair tokens;
-   - grant, revoke, never, freeze and unfreeze, removal with keep/remove;
+   - enrol, short and long codes, **auth keys** (mesh-held records, ~35-character
+     tokens, redemption proofs, use counts);
+   - grant, revoke, never, freeze (with its confirmation screen and key
+     revocation) and unfreeze, removal with keep/remove;
    - the history hash chain;
    - removal of invitation files and the joined-device hints that recommend
      them.
@@ -672,8 +736,8 @@ simpler.
    changes with Review, device view, who-can-do-what, requests, the passkey
    ceremony through platform APIs. Demo: renders and a short hands-on.
 7. **#889, temporary connections.** Lifetimes everywhere, temporary meshes,
-   `tl share` with names, pair tokens from any device. Demo: from the Mac,
-   borrow a GPU box for 2 hours with a pair token, then let it expire.
+   `tl share` with names, long codes from any device. Demo: from the Mac,
+   borrow a GPU box for 2 hours with a long code, then let it expire.
 
 ## 20. Designed, not implemented
 
@@ -687,20 +751,20 @@ simpler.
   under your petname. Both owners agree once, verifying fingerprints. It
   carries their signed removals, and if those go stale their devices are
   refused. It can be pinned to specific devices of theirs.
+- **Compact device certificates with ECQV** (SEC 4 implicit certificates on
+  P-256, using the owner's crate `Abdk4Moura/ecqv`, which passes the CAMP/SCMS
+  known-answer vectors and has not been independently audited).
+  - **Where it pays off:** device certificates are sent again and again in
+    handshakes and gossip, where bytes matter.
+  - **The rule:** a reconstructed key is trusted only after it has worked in a
+    handshake, the immediate proof. ECQV reconstruction always yields some
+    key, even from a forged certificate.
+  - **Why not for auth keys:** the holder's private key is d_U = e·k_U + r, and
+    r depends on the issuer's private key d_CA. So a self-contained bearer token
+    must carry 32 secret bytes. A mesh-held record needs only a 16-byte secret.
 
-## 21. Questions for the owner
-
-1. **"Only accept decisions made on this device".** The model refuses
-   owner-proof grants, exceptions and remote nevers for such a device, but
-   still honours freeze and removal. Agree?
-2. **A passkey exception counts as the grant** for its hour, even with no rule
-   (the brief's example opens the shell). Agree?
-3. **Owner devices' shell closure** behaves like a never switch: a passkey
-   exception opens it for its hour. Agree?
-4. **Auth-key use counts:** the admitting member records each use. A key
-   with `--uses 1` admitted by two partitioned members may admit two devices
-   until the records meet. Accept, or require the admitting member to be one
-   that holds the key's whole redemption log (fewer admitters, no overuse)?
-5. **Kernel L3 today** follows link membership rather than per-service grants;
-   the inbound filter (plan step 1) is where rule 6 is enforced. Nothing to
-   decide unless you want it sooner.
+| Form | Token length |
+|---|---|
+| ECQV, self-contained | ~105 characters |
+| Ed25519 public key plus signature, self-contained | ~126 characters |
+| Mesh-held record (chosen for auth keys) | ~35 characters |
