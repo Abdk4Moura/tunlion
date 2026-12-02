@@ -1678,6 +1678,96 @@ every mode. Threat statement: under the default a stolen owner key can grant
 transfer and mount, which it could already reach by enrolling a device; shell
 only on devices whose own owner chose `all`.
 
+## Access model (design for, not yet implemented)
+
+**Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
+implementation PRs in `docs/design-access.md` (section 19), which also has the
+user flows and formats. The Python reference model `proofs/access_model.py`
+(a required Proof step) states the same rules; the Rust engine must reproduce
+`proofs/access_vectors.json`. When it lands it **retires**, with no
+compatibility kept: the capability store and CapOps (section "Capability
+ledger" and the cap header), owner-signed fleet grant sets and
+`fleet.owner_grants`, pair secrets as access, invitation files, roster v1,
+DeviceCert v1, and the requests store. Until then the sections above govern.
+
+Kept from today: every signed object is verified locally before it counts; a
+uid alone is never authority; nothing received over the network changes a
+device's local settings or switches.
+
+- A1 **Two layers.** A device grants access to itself from itself (device
+  layer), including pairing people by a short or long code.
+  Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
+  links, owner keys, remote nevers) need owner proof.
+- A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
+  keys rank 1. The phrase is required until a passkey exists; genesis is the
+  phrase, else the first passkey. A credential's rank is capped at its adder's;
+  only rank 2 adds rank 2, and only rank 2 removes any credential; ranks are
+  evaluated rank 2 first; the phrase is removable only while another passkey
+  remains. A rank-1 key is cut when its device, or its adder or the adder's
+  device, is cut, back to rank 2. Rank-2 freezes and removals never lapse; a
+  rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
+  Credential changes are never batched.
+- A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
+  removals stand first; a rank-1 key's freezes, removals and unfreezes count
+  unless its device was cut at rank 2. An unfreeze names the freeze's hash and
+  is signed by a credential of at least its rank not held on the frozen device;
+  a passkey freeze is final (the device returns only as a new key). Nothing a
+  cut device's keys sign counts otherwise.
+- A4 **Grants only allow.** Yes if any live, unrevoked grant allows it, unless
+  the target's never switch is on. A grant counts when signed by the target for
+  itself, or with owner proof (unless the device takes only local decisions).
+  A `Revoke` names a grant's hash and is signed by its signer, the target, or
+  owner proof.
+- A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
+  rests on; owner-proof objects end with the mesh; a device's own pairs and
+  grants do not end with the mesh.
+- A6 **No automatic chaining.** An outsider reaches a device only through a
+  pair that device signed (direct or `introduced_by`), or a mesh link made with
+  owner proof.
+- A7 **Never switch.** A device's never (or a remote never set with owner
+  proof, which only narrows) wins over every rule. Owner devices are closed to
+  shell unless admin opens it there. A passkey's temporary exception (same
+  mesh) lets one subject through for its lifetime and never changes the switch.
+- A8 **Exposure.** Outsiders reach only published services and granted verbs,
+  and route nothing. Inside the mesh any listening port is
+  reachable by devices enrolled with owner proof, unless the device chose
+  "only what I expose", the default on owner devices; key-joined devices reach
+  only what grants name. The stateful per-peer inbound filter enforces this: a
+  foreign source passes only as the return of a flow we opened through that
+  peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
+  addresses (enumerated live, both families) get the engine's port decision;
+  other overlay addresses are dropped; anything else needs a route grant held
+  by one of our devices, and nothing is routed to our own addresses, the
+  overlay (v4, v6), loopback, link-local, multicast or broadcast; strict
+  parsing; drops counted.
+- A9 **Fail closed for outsiders.** A mesh device that has not heard from its
+  mesh (a verified object or gossip exchange from a current member enrolled
+  with owner proof) within the
+  window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
+  exempt. A device without a real-time clock uses the latest signed time it
+  holds as a floor.
+- A10 **Auth keys** enrol a presenting device into the key's groups only (not
+  Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
+  signed record lives in the mesh. A redemption is the joiner's signature, with
+  the key derived from the secret, over (key ID, its device key, the admitting
+  member's nonce, time), re-verified by every receiver, and recorded by a device
+  enrolled with owner proof that is not cut. Use counts are settled by recorder
+  time. Key-joined devices are explicit-only peers and never count as hearing
+  from the mesh. A key never carries owner powers.
+- A11 **Batches** are confirmed on a separate screen that renders the exact
+  bytes it signs; they count whole or not at all and never carry credentials.
+- A12 **Requests** grant nothing until answered; the signed answer is
+  re-checked, grants exactly what it shows (narrower, or wider only when shown),
+  and clears everywhere. Only introduced parties ask, and not for what is
+  already allowed. Expiry 24 h (1 h for shell); a re-ask replaces; rate-limited.
+- A13 **Gossip and history.** Every device passes on every object it accepts.
+  Each device's history is a hash chain whose head is gossiped; a rewrite below
+  a held head is reported to every device that can confirm owner actions.
+  Detection is made by receivers.
+- A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
+  blocks on a prompt and fails with the flag to pass; `--json` output and exit
+  codes are stable. Agents queue owner actions; only a human confirms them.
+
 ## Shadow accounting classes
 
 Shadow mode decides on the legacy fold and records what the flip WOULD do, so

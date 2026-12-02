@@ -1082,6 +1082,17 @@
       ]
     },
     {
+      "path": "proofs/access_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/access_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/fleet_automesh_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/fleet_automesh_model.py",

@@ -1,0 +1,789 @@
+# Access: identity, grants and fleets
+
+Status: **agreed design, not yet built.** Settled with the owner on 2026-12-02,
+including the review decisions that followed. It replaces the earlier
+"multiple primaries" design and the mechanisms listed in section 17. The rules
+are pinned in `CONTRACT.md` ("Access model (design for, not yet implemented)")
+and in a Python reference model, `proofs/access_model.py`. The Rust engine
+must reproduce that model's decisions (`proofs/access_vectors.json`).
+
+## 1. Principles
+
+1. **Two layers.**
+   - **Device layer.** Whoever has access to a device may grant access to that
+     device from it, shell included, with no passkey. Securing the device itself
+     (login, disk encryption, screen lock) is the OS's job.
+   - **Fleet layer.** Anything fleet-wide needs **owner proof**.
+2. **Realistic threat model.** Someone holding an unlocked device can do
+   whatever that device can do. tunlion limits and ends the damage to the rest
+   of the fleet.
+3. **No security theatre.** Every mechanism must stop a real threat for its
+   cost.
+4. **Invisible in normal use.** Every question has a safe default you can press
+   Enter through.
+5. **Distributed.** No central server. Nothing reports on itself: detection and
+   history come from receivers.
+6. **Zero setup for one-shot use.** Pairing and sending never need owner keys.
+   Fleet concepts (owner keys, groups, rules) appear on first use, not before.
+7. **Not anti-enterprise.** Nothing requires a central server; optional is fine.
+
+## 2. Primitives
+
+- **Targets:** a device, a group, a mesh, a service.
+  - A **mesh** is a group whose members the owner certified. Its ID is the
+    owner key's fingerprint; its name is your petname for it.
+  - A **service** is a named port on a device, published deliberately.
+  - Internally everything is a service (`pop-os/shell`, `pop-os/files`,
+    `home-nas/jellyfin`) with one verb, "use". The UI shows devices and
+    services with familiar verbs. Groups are typed (devices or services); a
+    mismatched rule is refused when it is made, with a plain sentence.
+- **Introductions** (who we know). An introduction grants nothing by itself.
+  There are exactly two ways to make one:
+  1. **A code**: a PAKE between the two devices. A short code is for live
+     use (spoken or typed). For a delayed or remote guest, a device without
+     owner proof makes a **long code** (the same mechanism, more words, a
+     longer life and one use). It pairs the guest with that device only.
+  2. **An auth key** (section 9): pasted, one-use or reusable, created with
+     owner proof. It **enrols** whoever presents it into the key's groups.
+
+  Pairing a person or guest is device layer (the device signs it). Enrolling
+  into the mesh needs owner proof. Linking another mesh (verified by
+  fingerprint) needs owner proof. **Vouching** is a pair with an
+  `introduced_by` field: B introduces A to C, C accepts, and the result is an
+  ordinary direct A-C pair that names B and survives B. It is the only chaining.
+- **Grant:** **from** (device, group or mesh) **may** (send files, open folders,
+  open a shell, route a prefix, connect) **on** (target) **until** (lifetime).
+  A route grant carries its CIDR prefix (`192.168.1.0/24`, or `0.0.0.0/0` for
+  an exit node).
+- **Revoke:** names a grant by its hash; signed by the grant's signer, by the
+  target device, or with owner proof.
+- **Lifetimes are first-class.** Every introduction, grant, mesh, service and
+  key has one: a duration, an absolute date and time (stored absolutely, shown
+  in local time), or "until revoked". When something ends, what rests on it
+  ends. A grant ends with the introduction or enrolment it rests on. Anything
+  signed with owner proof ends with the mesh. A mesh ending does not end a
+  device's own pairs and grants (device layer).
+
+```
+from  laptops        may  open a shell  on  servers   until  revoked
+from  Parents (mesh) may  connect       on  jellyfin  until  31 Dec 23:59
+from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
+```
+
+## 3. Rules
+
+1. One direction per grant; two-way is two grants.
+2. You grant only on your own side; anything on someone else's side needs
+   their consent.
+3. No automatic chaining; vouching is the only path.
+4. Anything outside your mesh ends by default; "Keep" is chosen at
+   introduction.
+5. Rules only allow. The only "no" is a device's **never** switch, and it wins
+   over every rule. Owner proof may switch a remote never **on** (that only
+   narrows). Only the device itself switches it off, or a passkey grants a
+   temporary exception (section 10).
+   - Owner devices are closed to shell unless admin rights on that device open
+     it. That closure behaves like a never switch: a passkey exception can open
+     it for one subject for an hour.
+   - **Yes if any rule allows it, unless that device switched it off.**
+6. Outside parties reach only granted, named, published services (or granted
+   verbs), see nothing else, and **route nothing**. Inside
+   your mesh it works like a home LAN: anything listening on `tunlion0` is
+   reachable by a device you **enrolled with owner proof**. A key-joined device
+   (section 9) is an explicit-only peer: it reaches only what grants name. Each
+   device can switch to "only what I explicitly expose", and **owner devices
+   default to it** (so even ssh to an owner device over the mesh needs
+   `tl share 22`).
+   - **Enforcement point: the per-peer inbound filter**, part of the access
+     engine, stateful. For a packet arriving from peer P:
+     - a source that is not P's overlay address (v4 or v6) passes only as the
+       return of a flow we opened through P (connection tracking), or as a
+       related ICMP/ICMPv6 error (fragmentation needed, packet too big,
+       unreachable) whose embedded header is such a flow, so path-MTU discovery
+       works through exit nodes;
+     - a packet to any of our own interface addresses (enumerated live, both
+       families: overlay, loopback, Docker bridges, LAN, public) is decided by
+       the engine for that port;
+     - a packet to another overlay address is dropped;
+     - a packet to anything else passes only if P is one of our devices and
+       holds a route grant on us whose prefix contains it. Nothing is ever
+       routed to our own addresses, the overlay (IPv4 and IPv6), loopback,
+       link-local, multicast, broadcast or a subnet broadcast, so routing
+       cannot bypass port rules.
+
+     IPv4 and IPv6 are parsed strictly (malformed packets are dropped), and
+     drops are counted per peer and reason.
+7. **Fail closed for outsiders, open for your own devices.** A device that
+   belongs to a mesh accepts outside parties only if it has **heard from the
+   mesh** within the window (default 24 hours, set per mesh).
+   - "Heard from the mesh" means received, and verified against the owner key,
+     an object or a gossip exchange from a current member that was **enrolled
+     with owner proof**. Key-joined devices do not count.
+   - Devices in no mesh and one-shot users are exempt.
+   - A device with no real-time clock uses a time floor: the latest signed time
+     it holds.
+   - The device view shows "Outsiders paused since 14:02 (not heard from your
+     devices)".
+
+## 4. Owner proof
+
+Any one of these is enough:
+
+1. **Passkeys or security keys**, as many as you like (Mac Touch ID, iPhone,
+   iPad, YubiKey). Each use needs your fingerprint or face. An iCloud-synced
+   passkey counts as one key, and the UI says so.
+2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
+   an owner key, protected by their login.
+3. **Recovery phrase**, on paper. It is **required until at least one passkey
+   exists**. Never typed on a server such as dovm. If it is stolen, the clean
+   exit is a new identity.
+
+**Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
+
+- **Genesis.** The phrase if there is one, else the first passkey. Because the
+  phrase is required until a passkey exists, a fleet of owner devices alone
+  always has the phrase to settle disputes between them.
+- **Adding and removing.** A credential's rank is capped at its adder's. Only
+  rank-2 credentials add passkeys and the phrase, and **only rank-2
+  credentials remove any credential**; a rank-1 key may add rank-1 keys but
+  never remove one. The phrase can be removed only while another passkey
+  remains.
+- **Evaluation.** Ranks are evaluated one at a time (rank 2, then rank 1), so
+  nothing is circular.
+- **Liveness follows cuts.** A rank-1 key is cut when its device is cut, or when
+  its adder (or the adder's device) is cut, all the way back to rank 2. A cut
+  key's signatures count for nothing, including its freezes and removals; see
+  section 5 for the one exception between rank-1 keys.
+- **Freezes and removals signed at rank 2 never lapse**, even when that passkey
+  is later removed. A rank-1 key's freezes and removals lapse when the key is
+  cut or removed; the removal screen lists them, pre-ticked, and re-signs the
+  ones you keep at rank 2.
+- **Never batched.** Credential additions and removals are each confirmed on
+  their own.
+
+**The passkey is the ultimate authority.** It can make any decision on behalf
+of any of your devices. Changes collect in a **pending queue** that one
+confirmation signs as a batch:
+
+- The confirming screen is the phone by default (a separate screen; QR to hand
+  over).
+- It renders the batch from the exact bytes it will sign and computes the
+  challenge itself.
+- Each item shows the device that queued it. When any item came from another
+  device, the default button is Review.
+- A security key signs directly over CTAP (libfido2). If the native app is
+  installed, it performs the passkey ceremony itself through platform APIs.
+- The browser path depends on the `tunlion.autumated.com` origin page (or a
+  self-hoster's domain); native apps and security keys do not.
+- A device marked "only accept decisions made on this device" (opt-in, for
+  shared or family machines) refuses remote grants, exceptions and remote
+  nevers, but still honours freeze and removal.
+
+```
+How do you want to prove you're the owner?
+ ● Use my phone as a passkey (recommended)
+ ○ Use this device (needs your recovery phrase on paper)
+ ○ Security key (YubiKey)
+```
+```
+Owner keys
+  Mac (Touch ID)  added 2 Dec · used today
+  iPhone          added 2 Dec · used 3 days ago
+  YubiKey         added 2 Dec · used last month
+  [ Add an owner key ]   (removing one needs another owner key)
+```
+```
+Pending changes (3)
+  • Freeze old-laptop                          from mac
+  • pop-os: allow shell from laptops           from pop-os
+  • Share jellyfin with Parents until 31 Dec   from mac
+        [ Review ]  [ Confirm on phone ]
+```
+
+| Action | Layer | Needs |
+|---|---|---|
+| Let someone shell into or use *this* device; pair a guest with it | Device | access to it |
+| Answer a request for *this* device | Device | access to it (or passkey) |
+| Add or remove devices, auth keys, fleet-wide rules, link meshes | Fleet | owner proof |
+| Freeze a lost device | Fleet | owner proof (Face ID on your phone) |
+| Add or remove an owner key | Fleet | owner proof (never batched) |
+
+Any device without owner proof can **report a device lost**. That only prompts
+where owner proof is available, is rate-limited, and changes nothing by itself.
+
+## 5. Freeze and removal
+
+- **Freeze is instant and monotone.** No timestamp decides it.
+  - A freeze signed by a live credential freezes its target. The frozen
+    device's sessions close everywhere, and nothing its keys sign counts,
+    including owner keys held on it and keys they added.
+  - Rank-2 freezes apply first. A rank-1 key's freezes, removals and
+    unfreezes count unless the key was cut at rank 2. Two owner devices freezing
+    each other both stay frozen until a passkey or the phrase settles it.
+  - **An unfreeze names the freeze object's hash.** It is signed by owner proof
+    of at least the freeze's rank, not held on the frozen device, and exists
+    only to undo a thief's spite freeze. A rank-2 freeze is final.
+- **The freeze screen says so:**
+
+```
+Freeze macs-macbook-pro?
+  Its sessions close everywhere now, and everything it added stops counting
+  until you decide (keep or remove each one when you remove it).
+  This is final: to use this Mac again later, you add it back as a new device.
+  It created 1 auth key (ci, reusable). ☑ Revoke it too
+                                     [ Cancel ]  [ Freeze with Face ID ]
+```
+
+- **Freeze cuts provisionally.** What the frozen device added or granted stops
+  counting at once. **Removal** then offers, for each item it added, **keep**
+  (re-signed with one confirmation) or **remove**:
+
+```
+Remove macs-macbook-pro
+  It added:  x1 (2 Dec 10:06)        ○ keep  ● remove
+             ci-runner-3 (1 Dec)     ● keep  ○ remove
+             rule: laptops → shell   ● keep  ○ remove
+                                  [ Confirm with passkey ]
+```
+
+- Removal is permanent, by key, never forgotten. A recovered stolen device
+  comes back only through "this is still macs-macbook-pro, replace it" (a new
+  key); unfreeze is not the way back.
+- **Device-view toggles.**
+  - ⏻ on a verb or service line, on that device, switches its never on or off
+    for that service.
+  - ⏻ on a line for one grantee signs a Revoke of those grants.
+  - `tl block pop-os shell` on pop-os sets its own never; anywhere else it
+    queues a remote never (owner proof).
+  - `tl unblock pop-os shell` works only on pop-os, or with owner proof for a
+    remote never.
+  - `tl revoke <grant>` signs a Revoke.
+
+## 6. History and gossip
+
+- **History** is recorded on the target device: metadata only, never contents.
+  Gossiped among devices enrolled with owner proof (never to key-joined
+  devices, never across bridges); each side keeps its own records; 90 days by
+  default, with a size cap.
+- **Tamper evidence.** Each device's history is a hash chain; its head (length
+  and hash) is gossiped with every exchange. A peer whose stored head is no
+  longer a prefix of the device's chain has caught a rewrite or truncation.
+  Every device that can confirm owner actions then shows "pop-os's history was
+  changed after 14:02", and the device view flags it. Nothing is frozen
+  automatically; the owner decides.
+- **Gossip.** Each device keeps a fingerprint of what it holds and compares it
+  with one or two neighbours in rotation, exchanging only the differences:
+  O(n) per round. Every device passes on every object it accepts (enrolments,
+  auth keys, redemptions, grants, revokes, freezes), so an object shown to one
+  device reaches all, and detection never depends on the sender.
+
+## 7. Posture, groups and the device view
+
+Shell is off by default and fully allowed when chosen. Onboarding asks, the same
+in the CLI and the app:
+
+```
+What should your devices be able to do with each other?
+ ● Send files (recommended)
+ ○ Files and shared folders
+ ○ Everything, including shell (homelabs)
+```
+
+**Groups** ("groups" in the UI, `tag` in the CLI) are created on demand, never
+built in, suggested once when useful (at the 4th device: [Make a group] [Not
+now]; "Not now" is final). A device can be in several groups. "Everyone" means
+the devices enrolled with owner proof; key-joined devices are only in their
+key's groups.
+
+```
+Who can do what
+  Everyone       may send files
+  laptops        may open a shell on  servers
+  Parents (mesh) may connect to       jellyfin   until revoked
+  [ Add a rule ]
+```
+```
+tl tag pop-os servers
+tl allow laptops shell servers
+tl block pop-os shell      ·   tl unblock pop-os shell
+```
+
+Device view, app:
+
+```
+┌────────────────────────────────────────────────────────┐
+│ pop-os                                   ● online   ⋯  │
+│ Linux · groups: servers, home                          │
+├────────────────────────────────────────────────────────┤
+│ ON THIS DEVICE, OTHERS CAN                              │
+│ Send files      everyone                               │
+│ Open folders    macs-macbook-pro                [ ⏻ ]  │
+│ Open a shell    laptops                         [ ⏻ ]  │
+│ jellyfin        Parents (mesh) · until revoked  [ ⏻ ]  │
+├────────────────────────────────────────────────────────┤
+│ RECENT                                                 │
+│ 03:12  macs-macbook-pro opened a shell                 │
+│ 02:58  dovm sent report.pdf               See all  →   │
+└────────────────────────────────────────────────────────┘
+```
+
+A switched-off line reads "Open a shell: off on this device". The `⋯` menu holds
+Freeze, Rename, Change groups and Remove, destructive actions last.
+
+Device view, CLI:
+
+```
+$ tl devices pop-os
+pop-os  ● online  · groups: servers, home
+On this device, others can
+  Send files     everyone
+  Open folders   macs-macbook-pro
+  Open a shell   laptops
+Recent
+  03:12  macs-macbook-pro opened a shell
+Change: tl block pop-os shell · tl unblock pop-os shell · tl freeze pop-os
+```
+
+An owner device's lines:
+
+```
+Open a shell   nobody · owner devices are closed to shell
+               (allow on this device with admin rights)
+Ports          only what you share (owner devices default to explicit)
+```
+
+People (paired persons, guests, linked meshes) are shown apart from your
+devices.
+
+## 8. Introductions, guests, services, names
+
+The scope is chosen at introduction, in one step:
+
+```
+Connect with Ana's laptop
+  What can Ana do?          ☑ Send files  ☐ Folders  ☐ Shell  ☐ Use a service…
+  On which of your devices? ● This one  ○ A group  ○ All
+  Until                     [ Today ▾ ]  (or a date and time)
+  ☐ Also let me reach Ana's laptop
+                          [ Show code ]  [ Long code to send later ]
+```
+
+- **Temporary meshes** (a LAN party): the owner key has an end date, every
+  enrolled device expires with it, and the key is discarded afterwards.
+- **Services.** `tl share 8096` suggests a name (process, well-known port, page
+  title, Docker name); Enter accepts. Discovery lists "found 3 things you could
+  share" but never shares on its own. Clashes become `jellyfin.home-nas`;
+  grants follow renames.
+- **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
+  port implied; no `.mesh`. Outsiders see their own petname for you:
+  `jellyfin.abdul`.
+- **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
+
+## 9. Auth keys
+
+An auth key is an introduction with a lifetime, created once with owner proof.
+A device presenting it is **enrolled** into the groups the key names, within
+its use count and expiry. It is a first-class way to join, alongside the code.
+
+- **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
+  `--ephemeral`; `--group <g>...`.
+  - **Ephemeral** means the enrolment ends when the device leaves: on
+    `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
+    That member signs the departure, and the enrolment ends at its time.
+- **Scope.** Key-joined devices belong only to the key's groups: not to
+  Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
+  never count as "heard from the mesh", and get no history gossip. A key never
+  carries owner powers. CI runners are just key-joined devices.
+- **The token** is about 35 characters: `tlk_` plus, in base58, an 8-byte key
+  ID and a 16-byte secret. The full signed `AuthKey` record lives in the mesh
+  and is gossiped like any object; no server holds it. It carries the groups,
+  expiry, use count, the public key derived from the secret, and the owner
+  proof. A redemption reaches a mesh member anyway (to count uses), so the
+  token need not be self-contained.
+- **Redemption.**
+  - The joining device signs ("redeem", key ID, its own device key, the
+    admitting member's nonce, time) with the key derived from the secret.
+  - The admitting member records it. Every receiver re-verifies the signature
+    against the record's public key.
+  - Only a device enrolled with owner proof, and not cut, may record a
+    redemption. Its membership is checked, not assumed. Records from a recorder
+    that is later cut stop counting.
+  - The model stands in a string for the signature; PR 3's tests use real
+    signatures and real verification for every redemption case.
+- **Use counts** are settled by recorder time, never by an order an attacker
+  can grind: a device is admitted when fewer than the key's count of devices
+  redeemed before it (equal times are both admitted).
+  - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
+    one-use token can game recorder time (backdate its own record) until that
+    recorder is cut. Freezing it ends this.
+  - **Surplus.** During a partition two members may each admit the last use.
+    When their records meet, the later device's enrolment lapses: it is told
+    "this key was used up" and its sessions end.
+  - The residual is bounded by the number of owner-enrolled recorders and is
+    accepted. Expiry is exact (each recorder's clock).
+- **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
+  the devices they enrolled. Revoking a key stops new joins; removing the
+  devices already joined is a separate choice. Freezing a device offers to
+  revoke the keys created on it.
+- **Agent flow:**
+
+```
+tl key create --group ci --reusable --ephemeral --expires 30d   # one passkey confirmation
+tunlion up --auth-key "$TLK"                                    # no prompts
+```
+
+## 10. Requests
+
+A request is a **proposed grant** (from, verb, target, until, optional note).
+Answering it creates the grant.
+
+- **Who can ask:** only introduced parties, and not for what is already
+  allowed. Outsiders may ask for more time, for a target they can see, or for
+  "access to…" with a note (you pick the target).
+- **Who answers:** the target device, or anyone with the passkey on its behalf.
+- **Routing:** to where you are active (each device knows its own idle time;
+  coarse "active now" is shared within your mesh only), otherwise to every
+  device that can answer. Answered anywhere, it clears everywhere.
+
+```
+┌────────────────────────────────────────┐
+│ Ana asks to connect to jellyfin        │
+│ until Friday · "for movie night"       │
+│ [ Until Friday ▾ ]  [ Decline ] [ Allow ]│
+└────────────────────────────────────────┘
+```
+
+- **Allow** grants exactly what the answer shows. You may narrow it (time, verb,
+  targets); you may widen it only by choosing the wider scope on screen, so the
+  answer shows and signs it. **Decline** gives no reason; `⋯` offers Mute
+  (1 day) and Block. **Batch:** tick several and confirm once.
+- **The asker** is offered it at the point of refusal, and Enter is safe:
+
+```
+$ tl shell pop-os
+pop-os doesn't allow you a shell.
+Ask Abdul for 1 hour? [Y/n]
+```
+
+- **Same-mesh override with a passkey:** a device's own never (or an owner
+  device's shell closure) yields to a temporary exception (default 1 hour). It
+  counts as the grant for its hour, is scoped to that exact subject and verb,
+  works inside the mesh only, and is recorded in that device's history. The
+  switch itself is unchanged.
+
+```
+$ tl shell pop-os
+pop-os has shell switched off for itself.
+Allow it anyway for 1 hour with your passkey? [Y/n]
+✓ Shell open · pop-os allows this for 1 hour (made by your passkey)
+```
+
+- A request grants nothing until answered; the signed answer is re-checked
+  against the current request. Unanswered requests expire after 24 h (1 h for
+  shell). One open request per thing: a re-ask replaces it. Rate limit 5 an
+  hour per asker (configurable). Notes are one short line, shown quoted as the
+  asker's words.
+
+## 11. First run and agents
+
+**README to working in under a minute.** Install, then `tl send` or `tl share`
+works with no setup; every question has a safe Enter default.
+
+(a) One-shot user:
+
+```
+$ curl -fsSL https://tunlion.autumated.com/install.sh | sh
+$ tl send report.pdf
+Code: 7-tiger-lamp   (on the other device: tl receive 7-tiger-lamp)
+Waiting…  ✓ sent report.pdf (2.1 MB) to ana-laptop
+```
+
+(b) Setting up your own two devices:
+
+```
+$ tl add
+This is your first device. Make it the start of your own fleet? [Y/n]
+How do you want to prove you're the owner?
+ ● Use my phone as a passkey (recommended)
+Scan the code with your phone…  ✓ passkey "iPhone" added
+What should your devices be able to do with each other?
+ ● Send files (recommended)
+On the other device run:  tl join 4-river-coat
+Confirm on your phone…  ✓ pop-os joined (send files)
+```
+
+**Every interactive flow has a non-interactive one-liner** with the same
+meaning; flags mirror the prompts:
+
+```
+tl join 4-river-coat
+tunlion up --auth-key "$TLK"
+tl pair --long-code --for 1d               # a code to send a guest later
+tl allow laptops shell servers --until "2026-12-21 08:27"
+tl ask jellyfin.abdul --for 2h --note "movie night"
+tl requests approve <id> --for 1h
+tl freeze x1 --yes
+tl share 8096 --name jellyfin --to Parents --until revoked
+```
+
+Every command supports `--json` with stable output and documented exit codes.
+No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
+(`refused: needs --yes (or run in a terminal)`).
+
+**Self-teaching to agents.**
+
+- `tl help` and `tl <cmd> --help` show examples first.
+- `tl schema` (also `tl help --json`) lists every command, flag, verb, target
+  type and JSON output shape.
+- `tl skill install` writes an agent skill generated from the same source, so
+  it never drifts.
+- Every error names the next command to run.
+- Owner actions: an agent queues them (`tl pending add …`, or any owner command
+  with `--queue`), and the human confirms with one passkey tap. Agents never
+  hold owner proof.
+
+## 12. Hubs, local data, browser, self-hosting
+
+- **Hubs:** devices with a public IP may opt in to help introductions and
+  relaying; own mesh only by default (friends separately); bandwidth and
+  per-device limits; easy to turn off; found through gossip, with the project
+  server as fallback.
+- **Local data:** keys in the OS key store where free (Keychain, DPAPI, Secret
+  Service), otherwise owner-only files. The phrase is never stored. History is
+  metadata only. No telemetry. Disk encryption is the OS's job.
+- **Browser:** pairs, sends and receives files, opens a shell into devices that
+  allow it, approves requests, performs owner actions with a passkey, and opens
+  a shared web service from a link with no install (over WebRTC). It cannot
+  serve, route or hold long-lived membership.
+- **Self-hosting:** passkeys on the self-hoster's own domain.
+- The dashboard's "Exposure" page becomes "what's open to outsiders".
+
+## 13. Stolen-laptop walkthrough
+
+The setup after migration: the Mac and the iPhone are owner devices (the Mac
+also holds a passkey); pop-os and dovm are servers; laptops may shell into
+servers.
+
+```
+10:00  Mac stolen, unlocked.
+10:02  Thief: `tl shell pop-os` → works (device layer: laptops may shell servers).
+       pop-os records it in its hash-chained history and gossips the head.
+10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
+       device: closed to shell, and explicit-only, so nothing unshared is
+       reachable).
+10:05  The thief copies an auth key saved in the Mac's shell history or a CI
+       config, and starts a runner with it → it joins only the key's group (ci),
+       which reaches only what ci is granted.
+10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the passkey
+       needs YOUR Touch ID → blocked.
+       (If the Mac held only an owner-device key, the thief could succeed here.
+        That is the honest risk the passkey nudge explains.)
+10:20  Your phone: Face ID → Freeze macs-macbook-pro, with "revoke the auth keys
+       created on it" ticked → its sessions close everywhere; anything it added,
+       and any key the thief added through its owner key, stops counting.
+Later  Remove permanently, choosing keep or remove for each thing it added;
+       revoke the copied auth key if it was made elsewhere, and remove the runner
+       it joined. pop-os's history shows 10:02-10:20, so you check pop-os for
+       anything planted inside the shell (tunlion can't undo what happens inside
+       a shell). If the thief edited pop-os's history, the chain check says so.
+```
+
+## 14. Objects
+
+All verified locally against the owner key's fingerprint the device holds;
+nothing received changes a device's local switches. One append-only store, one
+verify path.
+
+| Object | Signed by | Fields |
+|---|---|---|
+| `Mesh` | owner key | owner fingerprint, until, fail-closed window |
+| `Credential` add / remove | rank-2 for passkeys and phrase; rank-1 or above for device keys | credential, rank (capped at the adder's), label |
+| `Enrol`, `Remove`, `Freeze` | owner proof | device key |
+| `Unfreeze` | owner proof not held on the frozen device | freeze hash |
+| `Group` / `Tag` | owner proof | group, kind, member |
+| `Link` | owner proof | other mesh fingerprint, petname, until |
+| `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
+| `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
+| `KeyRevoke` | owner proof | key ID |
+| `Pair` | the device | outside device key, until, introduced_by |
+| `Publish` | the device | service name, port |
+| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
+| `Revoke` | grant signer, target, or owner proof | grant hash |
+| `Never` | owner proof (remote, on only) | device, service |
+| `Exception` | passkey or phrase | device, subject, verb, until |
+| `Batch` | owner proof | items (never credentials), digest |
+| `Request` / `Answer` | asker / answerer | proposed grant, note / request hash, shown scope |
+| History entry | the target device | time, subject, verb, outcome, previous hash |
+
+## 15. The reference model
+
+`proofs/access_model.py` is the reference decision (`Engine.decide`, returning
+a reason) plus invariants stated from the rules and from ground truth the
+engine never sees (which objects a thief signed), not a second copy of the
+engine:
+
+- **Randomized:** 300 seeded scenarios of 25 steps, half with passkeys and half
+  passkey-less (phrase as genesis). After every step, every decision (513 a
+  step) is checked against per-decision invariants. These cover:
+  - freeze, including a strip check: deleting what a cut device's keys, and keys
+    they added, signed changes nothing;
+  - never, owner shell, explicit-only owner devices and key-joined peers;
+  - no chaining, cascade, fail-closed;
+  - grant witnesses, including route prefixes;
+  - revoke (a strip check);
+  - auth-key joins against an independent ground truth;
+  - liveness.
+
+  The thief may take the Mac and sign with its keys, including credentials it
+  adds. The cast includes a multi-mesh device and a one-shot device.
+- **Adversarial:** every subset of 14 objects a thief on the Mac can sign, in
+  both genesis variants (32,850 cases in all). The owner's freeze of the Mac
+  holds. The passkeys and phrase never change. Nothing the Mac's keys sign
+  counts, including keys the thief added through them and their freezes,
+  removals and enrolments.
+- **Exhaustive:**
+  - stolen-key enrolments, cut and kept;
+  - auth-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
+    use counts settled by recorder time);
+  - batches;
+  - requests (3,656 states);
+  - history chains;
+  - the stateful inbound filter (8,720 packets, both address families: foreign
+    sources, connection tracking and related ICMP errors; every interface
+    address, including loopback, a Docker bridge and a public address;
+    link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
+    never routing).
+- **Mutants:** 45, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones.
+- **Vectors:** `proofs/access_vectors.json` samples every decision reason,
+  weighted towards allows, never and cascade cases, plus fixtures so every
+  reason appears whatever the sampling (passkey exceptions, rank-2 freezes that
+  never lapse, rank-1 keys that cannot remove a credential), and every filter
+  packet case.
+
+## 16. Migration (one guided step)
+
+On the Mac: `tl setup` (app: "Set up your fleet").
+
+1. It creates a **new identity** on the Mac (dovm has held the old key on a
+   cloud disk). You add a passkey (phone recommended); a phrase is required
+   until one exists.
+2. It shows a code for each of your other devices (about five). On each one,
+   `tl join <code>` (or the app's "Join your new fleet") re-anchors it to the
+   new identity. Then dovm's old `identity.ed25519` is deleted. There is no
+   rotation object: nothing signed by the old key counts afterwards.
+3. The new identity signs, in one confirmation:
+   - an `Enrol` for every device re-anchored;
+   - groups for today's per-device settings;
+   - grants for today's grants.
+
+   Only held per-subject shell entries become shell grants;
+   `fleet.owner_grants=all` is not turned into an allow-shell rule. Today's
+   pairings become `Pair` objects that **end in 30 days**. Each device then
+   asks once per pairing: "Keep your connection with ana-laptop? [Keep] [Let it
+   end]".
+4. Done. dovm becomes an ordinary server. Nothing old is read afterwards.
+
+## 17. Retired
+
+No compatibility is kept; there are no other users.
+
+| Retired | Replaced by |
+|---|---|
+| The capability store (`caps.json`), CapOps, cap header and ratchet | `Grant`, `Revoke` and the engine |
+| Fleet grant sets (15-minute) and `fleet.owner_grants` | grants with lifetimes; the never switch |
+| Pair secrets as access | `Pair` is an introduction only |
+| Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes (short or long) and auth keys |
+| Roster v1 and DeviceCert v1 | `Enrol`, `Remove`, `Freeze`, credentials |
+| The ask/requests store | `Request` / `Answer` objects |
+| `identity.ed25519` on an online server | passkeys, owner devices, phrase on paper |
+| Helpers (and the earlier "admin" role) | nothing: passkeys make them unnecessary; runners join by auth key |
+| The "multiple primaries" design | this document |
+| The PIN/PAKE gate, 2-of-3 voting, keep-list timelines, `tl why`, built-in groups, yearly renewals, attestation and key badges, "most restrictive wins", a general "two stories" claim | cut |
+
+Kept: every signed object is verified locally before it counts; a uid alone is
+never authority; nothing received changes a local setting.
+
+## 18. Code structure
+
+- **One pure access engine**, a crate with no I/O (`tunlion-access`). It takes
+  the held signed objects, local settings, the request and the time, and returns
+  a decision with its reason. It is the only place rules live; the CLI, the
+  daemon, the inbound filter, the dashboard and the desktop app call it. Its
+  tests replay `proofs/access_vectors.json`.
+- **Functional core, imperative shell.** Signing, verification, the store and
+  gossip are thin adapters around the engine.
+- **One object format** in one append-only store, with one verify path.
+- **One command layer.** Each command has one definition that drives prompts,
+  flags, `--json`, help, `tl schema` and the agent skill.
+- **Delete, don't wrap.** Section 17's mechanisms are removed in the migration
+  PR, with no adapters or dual paths.
+- **Small modules, plain names**, and no new abstraction without a second user.
+
+## 19. Implementation plan
+
+Each PR ships a demo: a scripted CLI run in tmux, Slint renders where there is
+UI, and an agent-driven run using only one-liners and `--json`. Each summary
+counts lines removed against lines added, and each PR leaves the codebase
+simpler.
+
+1. **The engine and the inbound filter.** `tunlion-access` replaying the
+   vectors, and the stateful per-peer L3 inbound filter calling it (sources and
+   connection tracking, own and routed addresses, ports; strict IPv4/IPv6
+   parsing; drop counters). Demo: the L3 lab gate on two machines;
+   `tl status --json` drop counters.
+2. **Owner proof.** Credentials with ranks and cut-following liveness, the
+   phrase-until-passkey rule, the pending queue and batch (phone confirmation
+   by QR, CTAP security keys, platform passkeys in the app), `tl pending`.
+   Demo: `tl setup`; an agent queues, a human confirms.
+3. **Primitives.** The object store and gossip. It also brings:
+   - enrol, short and long codes, **auth keys** (mesh-held records, ~35-character
+     tokens, redemption proofs, use counts);
+   - grant, revoke, never, freeze (with its confirmation screen and key
+     revocation) and unfreeze, removal with keep/remove;
+   - the history hash chain;
+   - removal of invitation files and the joined-device hints that recommend
+     them.
+
+   Demo: the stolen-laptop walkthrough on the two-machine rig;
+   `tl key create` plus `tunlion up --auth-key` from an agent.
+4. **Migration.** `tl setup` on today's fleet (section 16) and deletion of
+   section 17's mechanisms. Demo: the owner's fleet migrated; the line count.
+5. **Posture and groups.** Onboarding question, `tl tag`, `tl allow`, `tl
+   block`, the device view, requests and exceptions, `tl schema`, `tl skill
+   install`. Demo: transcripts of sections 7, 10 and 11.
+6. **Native app window** (Slint, `desktop/ui-slint`): owner keys, pending
+   changes with Review, device view, who-can-do-what, requests, the passkey
+   ceremony through platform APIs. Demo: renders and a short hands-on.
+7. **#889, temporary connections.** Lifetimes everywhere, temporary meshes,
+   `tl share` with names, long codes from any device. Demo: from the Mac,
+   borrow a GPU box for 2 hours with a long code, then let it expire.
+
+## 20. Designed, not implemented
+
+- **Scoped credentials** (in the style of OAuth clients). They are created
+  with owner proof and limited to groups and actions (for example "mint
+  ephemeral join keys for group ci" or "remove devices in ci"), and they
+  expire and can be revoked. Group owners say who may assign which groups.
+  This is also the enterprise path (an identity provider as another owner
+  proof, audit export, MDM).
+- **Mesh ∪ mesh.** The other mesh is a group keyed by its owner fingerprint,
+  under your petname. Both owners agree once, verifying fingerprints. It
+  carries their signed removals, and if those go stale their devices are
+  refused. It can be pinned to specific devices of theirs.
+- **Compact device certificates with ECQV** (SEC 4 implicit certificates on
+  P-256, using the owner's crate `Abdk4Moura/ecqv`, which passes the CAMP/SCMS
+  known-answer vectors and has not been independently audited).
+  - **Where it pays off:** device certificates are sent again and again in
+    handshakes and gossip, where bytes matter.
+  - **The rule:** a reconstructed key is trusted only after it has worked in a
+    handshake, the immediate proof. ECQV reconstruction always yields some
+    key, even from a forged certificate.
+  - **Why not for auth keys:** the holder's private key is d_U = e·k_U + r, and
+    r depends on the issuer's private key d_CA. So a self-contained bearer token
+    must carry 32 secret bytes. A mesh-held record needs only a 16-byte secret.
+
+| Form | Token length |
+|---|---|
+| ECQV, self-contained | ~105 characters |
+| Ed25519 public key plus signature, self-contained | ~126 characters |
+| Mesh-held record (chosen for auth keys) | ~35 characters |
