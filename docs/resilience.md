@@ -409,7 +409,10 @@ minutes start a cooldown of 30 minutes, doubling per cooldown up to 4 hours; a
 path that lives 10 minutes resets it all. A record is kept under the device's
 petname, or under the peer's install uid only while no petname is known (a
 fleet sibling before fleet-hello): the uid is the peer's own claim, so it is
-never a key for a named device. A link whose sid left signaling first (a
+never a key for a named device. A uid that a verified pair-proof bound to a
+petname (the proof's MAC covers the prover's uid) resolves to that petname,
+so a fleet dial to it honours the named device's cooldown; a uid only
+announced in presence resolves to nothing. A link whose sid left signaling first (a
 graceful restart, a crash the server saw) is not a strike; a crash, OOM kill
 or lid close that signaling does not see within the 21 s idle timeout still
 is.

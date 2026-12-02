@@ -8549,3 +8549,40 @@ async fn a_failed_joined_upgrade_uncommits() {
     assert!(!conn.resil.relay_committed.contains(pid), "a failed join left us committed");
     assert!(!conn.resil.upgrade_probe.contains_key(pid));
 }
+
+/// #892, the Mac as a fleet sibling: an earlier pair-proof proved uid
+/// `uid-mac` is "mac" (its MAC covers the uid). Two early deaths are
+/// recorded under name:mac; a later fleet dial that carries only the uid
+/// honours that cooldown.
+#[tokio::test]
+async fn a_fleet_dial_to_a_proven_uid_honours_the_named_cooldown() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    conn.note_proven_uid("uid-mac", "Mac");
+    two_early_deaths(&mut conn);
+    assert!(conn.resil.direct_flap.contains_key("name:mac"));
+    assert!(!conn.resil.direct_flap.contains_key("uid:uid-mac"));
+    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
+    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
+    assert!(!conn.direct_pending.contains_key("sid-fl"), "the fleet dial ignored the proven name's cooldown");
+    assert!(conn.resil.relay_committed.contains("sid-fl"));
+}
+
+/// The negative: a uid that was only ever CLAIMED (presence, a link that
+/// never ran pair-proof) maps to nothing. A fleet dial carrying it is not
+/// cooled by the named device's record, and a peer proven as one device
+/// that claims another's uid does not bind that uid to anything.
+#[tokio::test]
+async fn an_unproven_uid_claim_maps_to_no_device() {
+    let (mut conn, _far, _rx) = flap_conn().await;
+    two_early_deaths(&mut conn); // name:mac, links that claimed uid-mac
+    assert!(conn.resil.proven_uids.is_empty(), "a claimed uid was recorded as proven");
+    conn.roster.insert("sid-fl".into(), mac_entry("sid-fl"));
+    conn.start_direct_fleet("sid-fl", "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key("sid-fl"), "an unproven uid claim cooled a fleet dial");
+    assert!(!conn.resil.relay_committed.contains("sid-fl"));
+    // A proof binds the uid THAT peer proved, only to the name it proved.
+    conn.note_proven_uid("uid-other", "other");
+    conn.roster.insert("sid-fl2".into(), mac_entry("sid-fl2"));
+    conn.start_direct_fleet("sid-fl2", "fleet-rv").await;
+    assert!(conn.direct_pending.contains_key("sid-fl2"), "another device's proof cooled this uid");
+}

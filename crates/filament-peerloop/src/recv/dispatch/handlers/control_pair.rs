@@ -151,6 +151,10 @@ impl RecvLoop<'_> {
                 l.expected_secret = Some((n.clone(), secret.clone()));
                 crate::identity::resolve_peer_identity(l);
             }
+            // #892: the MAC just checked covers the prover's uid, so this
+            // uid is now PROVEN to be `n`: a later dial that carries only
+            // the uid (a fleet dial) honours `n`'s flap cooldown.
+            conn.note_proven_uid(&peer_uid, n);
             // #39: identity just RESOLVED on the WebRTC/relay path — verified_name
             // is set above and resolve_peer_identity populated device_pub. This is
             // the resolution point for NON-direct links (ChannelReady fired before

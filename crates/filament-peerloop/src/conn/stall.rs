@@ -88,6 +88,12 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
+    /// uid -> petname, recorded only where the uid is PROVEN: a verified
+    /// pair-proof, whose MAC covers the prover's uid (`proof_for`). Lets a
+    /// dial that carries only a uid (a fleet dial before fleet-hello) honour
+    /// the cooldown of the named device that uid was proven to be. A uid
+    /// merely announced in presence maps to nothing.
+    pub proven_uids: SimHashMap<String, String>,
 }
 
 /// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
@@ -1432,7 +1438,10 @@ impl Conn {
                     .or_else(|| l.expected_secret.as_ref().map(|(n, _)| n.clone()))
             })
             .or_else(|| name.map(String::from))
-            .filter(|n| n != crate::limits::FLEET_LINK_NAME);
+            .filter(|n| n != crate::limits::FLEET_LINK_NAME)
+            // A dial with no petname (a fleet dial) resolves the uid to the
+            // name a pair-proof bound it to, never to a name the uid claims.
+            .or_else(|| uid.as_ref().and_then(|u| self.resil.proven_uids.get(u).cloned()));
         crate::link_manager::flap_keys(uid.as_deref(), petname.as_deref())
     }
 
@@ -1448,6 +1457,20 @@ impl Conn {
             .filter_map(|st| st.cooled_until_ms)
             .max()?;
         Some(Instant::now() + Duration::from_millis(until.saturating_sub(now)))
+    }
+
+    /// A pair-proof just verified that the peer with `uid` holds `name`'s pair
+    /// secret; the proof's MAC covers that uid (`proof_for`), so the binding
+    /// is proven, not claimed. Bounded: the map is cleared if it ever grows
+    /// past a few hundred devices.
+    pub fn note_proven_uid(&mut self, uid: &str, name: &str) {
+        if uid.is_empty() || name.is_empty() {
+            return;
+        }
+        if self.resil.proven_uids.len() >= 512 && !self.resil.proven_uids.contains_key(uid) {
+            self.resil.proven_uids.clear();
+        }
+        self.resil.proven_uids.insert(uid.to_string(), name.to_ascii_lowercase());
     }
 
     /// The sid `pid` left signaling (`known-peer-left` / `peer-left`) while
