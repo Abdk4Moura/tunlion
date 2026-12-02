@@ -280,9 +280,10 @@ pub fn verify_assertion(
     Ok(data)
 }
 
-/// Verify a passkey signature on `message` (the canonical bytes of an object
-/// or a batch): `signature` is an [`Assertion::encode`]d assertion over
-/// [`crate::challenge`] of `message`.
+/// Verify a passkey signature on `message` (an object's signed bytes):
+/// `signature` is an [`Assertion::encode`]d assertion over
+/// [`crate::challenge`] of `message`. This is what [`crate::OwnerVerifier`]
+/// runs for a `p256` signer.
 pub fn verify_passkey(
     rp: &RelyingParty,
     message: &[u8],

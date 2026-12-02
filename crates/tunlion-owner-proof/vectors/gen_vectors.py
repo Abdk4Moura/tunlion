@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
 """Reference implementation of tunlion owner-proof formats, in Python with the
-standard library only, written from the crate docs (src/lib.rs, batch.rs,
+standard library only, written from the crate docs (src/lib.rs, webauthn.rs,
 phrase.rs) and NOT from the Rust code paths.
 
 It writes vectors/v1.json. tests/conformance.rs checks the Rust crate against
 that file, so the two agree byte for byte or CI fails:
 
-  - the challenge (domain-separated SHA-256);
-  - batch bytes, their challenge, and malformed or forbidden batches;
-  - the recovery phrase: BIP39 seed, the derived P-256 key, and an RFC 6979
-    low-S signature.
+  - the challenge (domain-separated SHA-256 of an object's signed bytes);
+  - the passkey signature encoding: a WebAuthn assertion over that challenge,
+    signed with the W3C WebAuthn L3 16.2 test credential (RFC 6979 nonces),
+    in the `1 | u16 | authData | u16 | clientDataJSON | u8 | DER sig` layout;
+  - the recovery phrase: BIP39 seed, the derived Ed25519 key and a signature.
 
 The phrases are the 12-word English vectors published by Trezor
-(https://github.com/trezor/python-mnemonic/blob/master/vectors.json); the BIP39
-seed step is self-checked against their published seeds (passphrase "TREZOR"),
-and the RFC 6979 signer against RFC 6979 appendix A.2.5.
+(https://github.com/trezor/python-mnemonic/blob/master/vectors.json). Self
+checks: the BIP39 seed step against their published seeds (passphrase
+"TREZOR"), the RFC 6979 signer against RFC 6979 appendix A.2.5, and Ed25519
+against RFC 8032 section 7.1 TEST 1.
 
     python3 -I crates/tunlion-owner-proof/vectors/gen_vectors.py > crates/tunlion-owner-proof/vectors/v1.json
 """
+import base64
 import hashlib
 import hmac
 import json
 import struct
 
 CHALLENGE_DOMAIN = b"tunlion/owner-proof/challenge/v1\0"
-BATCH_MAGIC = b"tunlion/batch/v1\0"
 KEY_SALT = b"tunlion/owner-proof/phrase-key/v1"
-KEY_INFO = b"p256 signing key"
-SIG_DOMAIN = b"tunlion/owner-proof/phrase-sig/v1\0"
-KIND = {"credential-add": 1, "credential-remove": 2, "mesh": 3, "enrol": 4, "remove": 5, "freeze": 6,
-        "unfreeze": 7, "group-tag": 8, "link": 9, "auth-key": 10, "key-revoke": 11, "pair": 12,
-        "publish": 13, "grant": 14, "revoke": 15, "never": 16, "exception": 17, "answer": 18}
+KEY_INFO = b"ed25519 signing key"
+RP_ID = "tunlion.autumated.com"
+ORIGIN = "https://tunlion.autumated.com"
 
 # --- P-256 -------------------------------------------------------------------------
 
@@ -101,6 +101,65 @@ assert _r == 0xEFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716
 assert _s == min(0xF7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8,
                  N - 0xF7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8)
 
+# --- Ed25519 (RFC 8032 section 5.1, affine, slow and plain) -------------------------
+
+EQ = 2**255 - 19
+EL = 2**252 + 27742317777372353535851937790883648493
+ED = -121665 * pow(121666, -1, EQ) % EQ
+
+
+def _xrecover(y):
+    xx = (y * y - 1) * pow(ED * y * y + 1, -1, EQ)
+    x = pow(xx, (EQ + 3) // 8, EQ)
+    if (x * x - xx) % EQ:
+        x = x * pow(2, (EQ - 1) // 4, EQ) % EQ
+    return EQ - x if x % 2 else x
+
+
+_BY = 4 * pow(5, -1, EQ) % EQ
+EB = (_xrecover(_BY), _BY)
+
+
+def _eadd(p1, p2):
+    (x1, y1), (x2, y2) = p1, p2
+    t = ED * x1 * x2 * y1 * y2
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, EQ) % EQ, (y1 * y2 + x1 * x2) * pow(1 - t, -1, EQ) % EQ)
+
+
+def _emul(k, pt=EB):
+    out = (0, 1)
+    while k:
+        if k & 1:
+            out = _eadd(out, pt)
+        pt = _eadd(pt, pt)
+        k >>= 1
+    return out
+
+
+def _eenc(pt):
+    return (pt[1] | ((pt[0] & 1) << 255)).to_bytes(32, "little")
+
+
+def _h(m):
+    return int.from_bytes(hashlib.sha512(m).digest(), "little")
+
+
+def ed25519(seed, msg):
+    """(public key, signature) for an RFC 8032 Ed25519 private key `seed`."""
+    h = hashlib.sha512(seed).digest()
+    a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    pub = _eenc(_emul(a))
+    r = _h(h[32:] + msg) % EL
+    big_r = _eenc(_emul(r))
+    s = (r + _h(big_r + pub + msg) * a) % EL
+    return pub, big_r + s.to_bytes(32, "little")
+
+
+# RFC 8032 section 7.1, TEST 1 (empty message).
+assert ed25519(bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"), b"") == (
+    bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+    bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
+
 # --- formats -----------------------------------------------------------------------
 
 
@@ -108,11 +167,41 @@ def challenge(message):
     return hashlib.sha256(CHALLENGE_DOMAIN + message).digest()
 
 
-def batch_bytes(mesh, items):
-    out = BATCH_MAGIC + bytes([len(mesh)]) + mesh.encode() + struct.pack(">H", len(items))
-    for kind, dev, body in items:
-        out += bytes([KIND[kind], len(dev)]) + dev.encode() + struct.pack(">I", len(body)) + body
-    return out
+def der_int(x):
+    b = x.to_bytes(32, "big").lstrip(b"\0") or b"\0"
+    if b[0] & 0x80:
+        b = b"\0" + b
+    return b"\x02" + bytes([len(b)]) + b
+
+
+def der_sig(r, s):
+    body = der_int(r) + der_int(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def encode_assertion(auth_data, client_data_json, sig):
+    return (b"\x01" + struct.pack(">H", len(auth_data)) + auth_data + struct.pack(">H", len(client_data_json))
+            + client_data_json + bytes([len(sig)]) + sig)
+
+
+def passkey_vector(d, message, flags, count):
+    """A WebAuthn assertion by P-256 key `d` over challenge(message), for RP_ID."""
+    auth_data = hashlib.sha256(RP_ID.encode()).digest() + bytes([flags]) + struct.pack(">I", count)
+    c = base64.urlsafe_b64encode(challenge(message)).rstrip(b"=").decode()
+    cdj = json.dumps({"type": "webauthn.get", "challenge": c, "origin": ORIGIN, "crossOrigin": False},
+                     separators=(",", ":")).encode()
+    _, r, s = rfc6979_sign(d, auth_data + hashlib.sha256(cdj).digest())
+    sig = der_sig(r, s)
+    return {
+        "message": message.hex(),
+        "challenge": challenge(message).hex(),
+        "public_key": compressed(mul(d)).hex(),
+        "authenticator_data": auth_data.hex(),
+        "client_data_json": cdj.hex(),
+        "der_signature": sig.hex(),
+        "signature": encode_assertion(auth_data, cdj, sig).hex(),
+        "sign_count": count,
+    }
 
 
 def hkdf_sha256(salt, ikm, info, length):
@@ -129,13 +218,8 @@ def bip39_seed(words, passphrase=""):
     return hashlib.pbkdf2_hmac("sha512", words.encode(), b"mnemonic" + passphrase.encode(), 2048)
 
 
-def phrase_scalar(words):
-    seed = bip39_seed(words)
-    for i in range(256):
-        d = int.from_bytes(hkdf_sha256(KEY_SALT, seed, KEY_INFO + bytes([i]), 32), "big")
-        if 0 < d < N:
-            return d
-    raise AssertionError("no scalar")
+def phrase_key_seed(words):
+    return hkdf_sha256(KEY_SALT, bip39_seed(words), KEY_INFO, 32)
 
 
 TREZOR = [
@@ -158,52 +242,33 @@ TREZOR = [
 
 
 def main():
-    messages = [b"", b"freeze old-laptop", bytes(range(256))]
+    # Messages shaped like object signed bytes; the formats treat them as opaque.
+    messages = [b"", b"tunlion/object/v1\0freeze old-laptop", bytes(range(256))]
     out = {"challenge": [{"message": m.hex(), "challenge": challenge(m).hex()} for m in messages]}
 
-    batches = [
-        ("a1b2c3d4", [("freeze", "mac", b"\x01freeze:old-laptop")]),
-        ("a1b2c3d4", [("freeze", "mac", b"freeze old-laptop"),
-                      ("grant", "pop-os", b"grant shell from laptops"),
-                      ("grant", "mac", b"share jellyfin with Parents until 31 Dec")]),
-    ]
-    out["batch"] = [{
-        "mesh": mesh,
-        "items": [{"kind": k, "code": KIND[k], "queued_by": d, "body": b.hex()} for k, d, b in items],
-        "bytes": batch_bytes(mesh, items).hex(),
-        "challenge": challenge(batch_bytes(mesh, items)).hex(),
-    } for mesh, items in batches]
-
-    good = batch_bytes("a1b2c3d4", [("freeze", "mac", b"x")])
-    invalid = [
-        ("empty", batch_bytes("a1b2c3d4", [])),
-        ("credential", batch_bytes("a1b2c3d4", [("freeze", "mac", b"x"), ("credential-add", "mac", b"pk")])),
-        ("credential", batch_bytes("a1b2c3d4", [("credential-remove", "mac", b"pk")])),
-        ("duplicate", batch_bytes("a1b2c3d4", [("freeze", "mac", b"x"), ("freeze", "pop-os", b"x")])),
-        ("malformed", good + b"\x00"),
-        ("malformed", good[:-1]),
-        ("malformed", b"tunlion/batch/v2\0" + good[len(BATCH_MAGIC):]),
-        ("malformed", good.replace(bytes([KIND["freeze"]]) + b"\x03mac", b"\x63\x03mac")),
-        ("malformed", batch_bytes("", [("freeze", "mac", b"x")])),
-        ("malformed", batch_bytes("a1b2c3d4", [("freeze", "", b"x")])),
-        ("malformed", batch_bytes("a1b2c3d4", [("freeze", "mac", b"")])),
-        ("too-large", BATCH_MAGIC + b"\x01m" + struct.pack(">H", 257)),
-    ]
-    out["batch_invalid"] = [{"error": e, "bytes": b.hex()} for e, b in invalid]
+    # The W3C WebAuthn L3 16.2 (none.ES256) credential private key.
+    w3c = 0x6e68e7a58484a3264f66b77f5d6dc5bc36a47085b615c9727ab334e8c369c2ee
+    out["passkey"] = {
+        "rp_id": RP_ID,
+        "origin": ORIGIN,
+        "cases": [
+            passkey_vector(w3c, b"tunlion/object/v1\0freeze old-laptop", 0x05, 0),
+            passkey_vector(w3c, b"tunlion/object/v1\0batch of three", 0x1d, 41),
+        ],
+    }
 
     phrases = []
     for entropy, words, trezor_seed in TREZOR:
         assert bip39_seed(words, "TREZOR").hex() == trezor_seed, words
-        d = phrase_scalar(words)
-        msg = b"freeze old-laptop"
-        _, r, s = rfc6979_sign(d, SIG_DOMAIN + challenge(msg))
+        msg = b"tunlion/object/v1\0freeze old-laptop"
+        pub, sig = ed25519(phrase_key_seed(words), msg)
         phrases.append({
             "entropy": entropy,
             "words": words,
             "seed": bip39_seed(words).hex(),
-            "public_key": compressed(mul(d)).hex(),
+            "public_key": pub.hex(),
             "message": msg.hex(),
-            "signature": (r.to_bytes(32, "big") + s.to_bytes(32, "big")).hex(),
+            "signature": sig.hex(),
         })
     out["phrase"] = phrases
     print(json.dumps(out, indent=2))

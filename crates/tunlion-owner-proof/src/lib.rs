@@ -1,31 +1,33 @@
 //! Owner proof for tunlion, as pure functions over bytes.
 //!
 //! The design is `docs/design-access.md` section 4 and `CONTRACT.md` A2, A3
-//! and A11. Every kind of owner proof signs the same thing: the
-//! [`challenge`] of the exact bytes being decided (one object, or a
-//! [`batch::Batch`]). The confirming device computes that challenge itself from
-//! the bytes it renders, so nothing it signs is taken on another device's word.
+//! and A11. Owner proof signs an object's signed bytes
+//! (`tunlion_objects::Signed::signing_bytes`), one object or a batch:
 //!
-//! - [`webauthn`]: passkey and security-key assertions (ES256, P-256).
-//! - [`batch`]: the pending-changes batch, its canonical bytes and challenge.
-//! - [`phrase`]: the recovery phrase (BIP39 English, 12 words) and its P-256
-//!   signing key.
+//! - [`webauthn`]: passkeys and security keys (`p256` credentials). The
+//!   authenticator signs a WebAuthn assertion whose challenge is
+//!   [`challenge`] of the signed bytes, and the object's `sig` is the
+//!   [`webauthn::Assertion`] encoding.
+//! - [`phrase`]: the recovery phrase (BIP39 English, 12 words) and its Ed25519
+//!   key (an `ed25519` credential), signing the bytes directly.
+//! - [`batch`]: the pending queue and the batch object it becomes.
 //!
-//! Ranks, liveness and which signer may sign what are the access engine's
-//! (`tunlion-access`); this crate only says whether a signature is good.
+//! [`OwnerVerifier`] is the `tunlion_objects::Verifier` for both. Ranks,
+//! liveness and which signer may sign what are `tunlion-objects`' and the
+//! access engine's; this crate only says whether a signature is good.
 
 pub mod batch;
 pub mod phrase;
 pub mod webauthn;
 
 use sha2::{Digest, Sha256};
+use tunlion_objects::{Alg, PublicKey, Verifier};
 
 // PROTOCOL LITERAL: frozen. Changing it changes every challenge, so every
-// stored passkey assertion and phrase signature stops verifying.
+// stored passkey assertion stops verifying.
 const CHALLENGE_DOMAIN: &[u8] = b"tunlion/owner-proof/challenge/v1\0";
 
-/// The 32-byte challenge owner proof signs for `message`, the canonical bytes
-/// of an object or a batch.
+/// The 32-byte WebAuthn challenge for `message`, an object's signed bytes.
 pub fn challenge(message: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(CHALLENGE_DOMAIN);
@@ -58,7 +60,6 @@ pub enum Error {
     /// The system random source failed.
     Random,
     BatchEmpty,
-    BatchTooLarge,
     /// Credential changes are never batched (A2, A11).
     BatchCredential,
     BatchDuplicate,
@@ -84,7 +85,6 @@ impl std::fmt::Display for Error {
             Error::Phrase => f.write_str("not a valid 12-word recovery phrase"),
             Error::Random => f.write_str("the system random source failed"),
             Error::BatchEmpty => f.write_str("a batch needs at least one item"),
-            Error::BatchTooLarge => f.write_str("the batch or one of its fields is too large"),
             Error::BatchCredential => f.write_str("owner key changes are never batched"),
             Error::BatchDuplicate => f.write_str("the batch carries the same item twice"),
         }
@@ -92,3 +92,30 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The `tunlion_objects::Verifier` for owner proof: `ed25519` signers (the
+/// phrase, owner-device keys, devices) by plain Ed25519, `p256` signers
+/// (passkeys, security keys) by [`webauthn::verify_passkey`] against a fixed
+/// relying party and user check. Pure: the signature counter is not checked
+/// here (see [`webauthn::next_sign_count`]).
+#[derive(Clone, Debug)]
+pub struct OwnerVerifier {
+    pub rp: webauthn::RelyingParty,
+    pub check: webauthn::UserCheck,
+}
+
+impl OwnerVerifier {
+    /// The hosted RP ID, with user verification required.
+    pub fn tunlion() -> OwnerVerifier {
+        OwnerVerifier { rp: webauthn::RelyingParty::tunlion(), check: webauthn::UserCheck::Verification }
+    }
+}
+
+impl Verifier for OwnerVerifier {
+    fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+        match key.alg {
+            Alg::Ed25519 => tunlion_objects::Ed25519.verify(key, message, signature),
+            Alg::P256 => webauthn::verify_passkey(&self.rp, message, signature, &key.key, self.check).is_ok(),
+        }
+    }
+}

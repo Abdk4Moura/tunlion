@@ -1,27 +1,27 @@
 //! The recovery phrase: 12 words of the BIP39 English list (128 bits of
-//! entropy and a 4-bit checksum), and the P-256 signing key it derives.
+//! entropy and a 4-bit checksum), and the Ed25519 signing key it derives.
 //!
 //! Derivation, deterministic and frozen:
 //!
 //! 1. `seed = PBKDF2-HMAC-SHA512(phrase, "mnemonic", 2048)`, the BIP39 seed
 //!    with an empty passphrase;
-//! 2. for `i = 0, 1, ...`: `d = HKDF-SHA256(salt = "tunlion/owner-proof/phrase-key/v1",
-//!    ikm = seed, info = "p256 signing key" || i, L = 32)`, the first `d` with
-//!    `0 < d < n` is the private scalar (a retry happens with probability
-//!    about 2^-32).
+//! 2. `key seed = HKDF-SHA256(salt = "tunlion/owner-proof/phrase-key/v1",
+//!    ikm = seed, info = "ed25519 signing key", L = 32)`, an RFC 8032 Ed25519
+//!    private key.
 //!
-//! A phrase signature is ECDSA P-256 with SHA-256 (RFC 6979 nonces, low S)
-//! over `"tunlion/owner-proof/phrase-sig/v1\0" || challenge(message)`,
-//! encoded as the 64 bytes `r || s`. `vectors/gen_vectors.py` reimplements
-//! the derivation independently.
+//! The key is a `phrase` credential in `tunlion-objects` (algorithm
+//! `ed25519`), so its signatures are plain Ed25519 over an object's signed
+//! bytes, which already carry the `tunlion/object/v1\0` domain, and
+//! `tunlion_objects::Ed25519` verifies them. `vectors/gen_vectors.py`
+//! reimplements the derivation and the signature independently.
 //!
 //! The phrase is never stored. The caller holds it only for the ceremony.
 
 use bip39::{Language, Mnemonic};
 use hkdf::Hkdf;
-use p256::ecdsa::signature::{Signer, Verifier};
-use p256::ecdsa::{Signature, SigningKey};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::Sha256;
+use tunlion_objects::PublicKey;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::Error;
@@ -29,8 +29,7 @@ use crate::Error;
 // PROTOCOL LITERALS: frozen. Changing one makes every phrase derive a
 // different key, so a phrase on paper would stop being an owner key.
 const KEY_SALT: &[u8] = b"tunlion/owner-proof/phrase-key/v1";
-const KEY_INFO: &[u8] = b"p256 signing key";
-const SIG_DOMAIN: &[u8] = b"tunlion/owner-proof/phrase-sig/v1\0";
+const KEY_INFO: &[u8] = b"ed25519 signing key";
 
 pub const WORDS: usize = 12;
 
@@ -82,55 +81,29 @@ impl RecoveryPhrase {
 
     pub fn signing_key(&self) -> PhraseKey {
         let seed = Zeroizing::new(self.mnemonic.to_seed_normalized(""));
-        let hk = Hkdf::<Sha256>::new(Some(KEY_SALT), seed.as_ref());
-        for i in 0..=u8::MAX {
-            let mut d = Zeroizing::new([0u8; 32]);
-            let mut info = KEY_INFO.to_vec();
-            info.push(i);
-            hk.expand(&info, d.as_mut()).expect("32 bytes is a valid HKDF-SHA256 length");
-            if let Ok(key) = SigningKey::from_bytes(d.as_ref().into()) {
-                return PhraseKey { key };
-            }
-        }
-        unreachable!("256 HKDF outputs all outside the P-256 scalar range")
+        let mut key_seed = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(Some(KEY_SALT), seed.as_ref())
+            .expand(KEY_INFO, key_seed.as_mut())
+            .expect("32 bytes is a valid HKDF-SHA256 length");
+        let key = Ed25519KeyPair::from_seed_unchecked(key_seed.as_ref()).expect("any 32 bytes is an Ed25519 seed");
+        PhraseKey { key }
     }
 }
 
-/// The phrase's signing key. Dropping it zeroizes the scalar.
+/// The phrase's signing key, for the length of one ceremony.
 pub struct PhraseKey {
-    key: SigningKey,
+    key: Ed25519KeyPair,
 }
 
 impl PhraseKey {
-    /// SEC1 compressed public key, 33 bytes: what the `Credential` object
-    /// records for the phrase.
-    pub fn public_key(&self) -> [u8; 33] {
-        let p = self.key.verifying_key().to_encoded_point(true);
-        p.as_bytes().try_into().expect("compressed P-256 point is 33 bytes")
+    /// The credential key the `Genesis` or `CredAdd` object records.
+    pub fn public_key(&self) -> PublicKey {
+        let raw: [u8; 32] = self.key.public_key().as_ref().try_into().expect("Ed25519 public key is 32 bytes");
+        PublicKey::ed25519(raw)
     }
 
-    /// Sign `message`, the canonical bytes of an object or a batch.
+    /// Sign `message`, an object's signed bytes (`Signed::signing_bytes`).
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        let sig: Signature = self.key.sign(&signed_bytes(message));
-        let sig = sig.normalize_s().unwrap_or(sig);
-        sig.to_bytes().into()
+        self.key.sign(message).as_ref().try_into().expect("Ed25519 signature is 64 bytes")
     }
-}
-
-fn signed_bytes(message: &[u8]) -> Vec<u8> {
-    let mut out = SIG_DOMAIN.to_vec();
-    out.extend_from_slice(&crate::challenge(message));
-    out
-}
-
-/// Verify a phrase signature on `message` by the phrase whose public key is
-/// `public_key_sec1`. High-S signatures are refused, so each message has one
-/// valid signature encoding per key.
-pub fn verify_phrase(message: &[u8], signature: &[u8], public_key_sec1: &[u8]) -> Result<(), Error> {
-    let key = crate::webauthn::public_key(public_key_sec1)?;
-    let sig = Signature::from_slice(signature).map_err(|_| Error::Signature)?;
-    if sig.normalize_s().is_some() {
-        return Err(Error::Signature);
-    }
-    key.verify(&signed_bytes(message), &sig).map_err(|_| Error::Signature)
 }

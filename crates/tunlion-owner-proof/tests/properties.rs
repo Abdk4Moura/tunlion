@@ -1,10 +1,18 @@
-//! Properties of the phrase and the batch that the design promises.
+//! Properties of the phrase, the batch and the verifier seam, ending in a
+//! store that takes a phrase genesis, a passkey added by the phrase, and a
+//! batch confirmed with that passkey.
 
-use p256::ecdsa::Signature;
-use p256::elliptic_curve::PrimeField;
-use tunlion_owner_proof::batch::{Batch, Item, Kind, MAX_ITEMS};
-use tunlion_owner_proof::phrase::{verify_phrase, RecoveryPhrase};
-use tunlion_owner_proof::Error;
+use base64::Engine as _;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use sha2::{Digest, Sha256};
+use tunlion_objects::{
+    owner_fingerprint, Alg, CredKind, Credential, DeviceKey, Kind, Object, PublicKey, Refusal, Signed, Store, Verifier,
+};
+use tunlion_owner_proof::batch::{batch, batchable, needs_review, Pending};
+use tunlion_owner_proof::phrase::RecoveryPhrase;
+use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck};
+use tunlion_owner_proof::{challenge, Error, OwnerVerifier};
 
 const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -30,7 +38,7 @@ fn typed_case_and_spacing_do_not_matter() {
 #[test]
 fn bad_phrases_are_refused() {
     let checksum = "abandon ".repeat(12); // the last word fails the checksum
-    let eleven = ABANDON.splitn(2, ' ').nth(1).unwrap().to_string();
+    let eleven = ABANDON.split_once(' ').unwrap().1.to_string();
     let unknown = ABANDON.replace("about", "abouts");
     let twenty_four = "abandon ".repeat(23) + "art"; // valid BIP39, wrong length for us
     for bad in [checksum.as_str(), eleven.as_str(), unknown.as_str(), twenty_four.as_str(), ""] {
@@ -46,141 +54,136 @@ fn debug_does_not_print_the_words() {
 
 #[test]
 fn phrase_signature_binds_message_and_key() {
+    let v = OwnerVerifier::tunlion();
     let k = RecoveryPhrase::parse(ABANDON).unwrap().signing_key();
     let other = RecoveryPhrase::from_entropy(&[0x7f; 16]).signing_key();
     let sig = k.sign(b"freeze old-laptop");
-    verify_phrase(b"freeze old-laptop", &sig, &k.public_key()).unwrap();
-    assert_eq!(verify_phrase(b"freeze new-laptop", &sig, &k.public_key()), Err(Error::Signature));
-    assert_eq!(verify_phrase(b"freeze old-laptop", &sig, &other.public_key()), Err(Error::Signature));
-    assert_eq!(verify_phrase(b"freeze old-laptop", &sig[..63], &k.public_key()), Err(Error::Signature));
-    // x = 2^256 - 1 is above the field prime, so no point has it.
-    let mut not_a_point = [0xffu8; 33];
-    not_a_point[0] = 2;
-    assert_eq!(verify_phrase(b"freeze old-laptop", &sig, &not_a_point), Err(Error::PublicKey));
-    // Deterministic: the same message gives the same bytes.
-    assert_eq!(k.sign(b"freeze old-laptop"), sig);
-}
-
-#[test]
-fn phrase_high_s_twin_is_refused() {
-    let k = RecoveryPhrase::parse(ABANDON).unwrap().signing_key();
-    let sig = Signature::from_slice(&k.sign(b"m")).unwrap();
-    let (r, s) = sig.split_scalars();
-    let high = Signature::from_scalars((*r).to_repr(), (-*s.as_ref()).to_repr()).unwrap();
-    assert!(high.normalize_s().is_some(), "the twin is the high-S one");
-    let high: [u8; 64] = high.to_bytes().into();
-    assert_eq!(verify_phrase(b"m", &high, &k.public_key()), Err(Error::Signature));
+    assert!(v.verify(&k.public_key(), b"freeze old-laptop", &sig));
+    assert!(!v.verify(&k.public_key(), b"freeze new-laptop", &sig));
+    assert!(!v.verify(&other.public_key(), b"freeze old-laptop", &sig));
+    assert!(!v.verify(&k.public_key(), b"freeze old-laptop", &sig[..63]));
+    // An Ed25519 signature presented for a P-256 key is not a passkey proof.
+    let p256 = PublicKey { alg: Alg::P256, key: vec![2; 33] };
+    assert!(!v.verify(&p256, b"freeze old-laptop", &sig));
 }
 
 // --- batch -------------------------------------------------------------------------
 
-fn item(kind: Kind, by: &str, body: &str) -> Item {
-    Item { kind, queued_by: by.to_string(), body: body.as_bytes().to_vec() }
-}
+const MAC: DeviceKey = [1; 32];
+const POP: DeviceKey = [2; 32];
 
-fn pending() -> Vec<Item> {
+fn pending() -> Vec<Pending> {
     vec![
-        item(Kind::Freeze, "mac", "freeze old-laptop"),
-        item(Kind::Grant, "pop-os", "pop-os: allow shell from laptops"),
-        item(Kind::Grant, "mac", "share jellyfin with Parents until 31 Dec"),
+        Pending { queued_by: MAC, object: Object::Freeze { device: [9; 32] } },
+        Pending { queued_by: POP, object: Object::Remove { device: [8; 32] } },
+        Pending { queued_by: MAC, object: Object::Enrol { device: [7; 32], until: None } },
     ]
 }
 
 #[test]
-fn batch_round_trips_and_keeps_queue_order() {
-    let b = Batch::new("a1b2c3d4", pending()).unwrap();
-    let d = Batch::decode(&b.encode()).unwrap();
-    assert_eq!(d, b);
-    assert_eq!(d.items(), &pending()[..]);
-    assert_eq!(d.mesh(), "a1b2c3d4");
+fn batch_keeps_queue_order() {
+    let Object::Batch { items } = batch(&pending()).unwrap() else { panic!("not a batch") };
+    assert_eq!(items, pending().into_iter().map(|p| p.object).collect::<Vec<_>>());
 }
 
 #[test]
-fn every_byte_of_the_batch_is_in_the_challenge() {
-    let b = Batch::new("a1b2c3d4", pending()).unwrap();
-    let c = b.challenge();
-    // Reorder, change the queuing device, the body, the kind or the mesh.
-    let mut swapped = pending();
-    swapped.swap(0, 1);
-    let mut moved = pending();
-    moved[0].queued_by = "pop-os".into();
-    let mut body = pending();
-    body[2].body = b"share jellyfin with Parents until 1 Jan".to_vec();
-    let mut kind = pending();
-    kind[0].kind = Kind::Remove;
-    for other in [
-        Batch::new("a1b2c3d4", swapped),
-        Batch::new("a1b2c3d4", moved),
-        Batch::new("a1b2c3d4", body),
-        Batch::new("a1b2c3d4", kind),
-        Batch::new("a1b2c3d5", pending()),
+fn credential_changes_genesis_and_nesting_are_never_batched() {
+    let pk = RecoveryPhrase::parse(ABANDON).unwrap().signing_key().public_key();
+    let cred = Credential { kind: CredKind::Passkey, key: pk.clone(), label: "phone".into(), held_on: None };
+    for (o, want) in [
+        (Object::CredAdd { cred: cred.clone() }, Error::BatchCredential),
+        (Object::CredRm { key: pk }, Error::BatchCredential),
+        (Object::Genesis { cred }, Error::BatchCredential),
+        (batch(&pending()).unwrap(), Error::Malformed("nested batch")),
     ] {
-        assert_ne!(other.unwrap().challenge(), c);
+        let mut p = pending();
+        p.push(Pending { queued_by: MAC, object: o });
+        assert_eq!(batch(&p), Err(want));
     }
-    assert_ne!(Batch::new("a1b2c3d4", pending()[..2].to_vec()).unwrap().challenge(), c);
+    assert_eq!(batch(&[]), Err(Error::BatchEmpty));
+    let mut dup = pending();
+    dup.push(Pending { queued_by: POP, object: Object::Freeze { device: [9; 32] } });
+    assert_eq!(batch(&dup), Err(Error::BatchDuplicate));
 }
 
 #[test]
-fn credential_changes_are_never_batched() {
-    for k in [Kind::CredentialAdd, Kind::CredentialRemove] {
-        let mut items = pending();
-        items.push(item(k, "mac", "passkey"));
-        assert_eq!(Batch::new("a1b2c3d4", items), Err(Error::BatchCredential));
-        assert_eq!(Batch::new("a1b2c3d4", vec![item(k, "mac", "passkey")]), Err(Error::BatchCredential));
+fn batchable_agrees_with_the_object_decoder_for_every_kind() {
+    // Every kind the objects crate refuses inside a batch is refused here,
+    // and every kind refused here is refused by it.
+    for &k in Kind::ALL {
+        let ours = batchable(k).is_ok();
+        let theirs = matches!(k.signed_by(), tunlion_objects::SignedBy::Owner | tunlion_objects::SignedBy::Either)
+            && !matches!(k, Kind::Genesis | Kind::CredAdd | Kind::CredRm | Kind::Batch);
+        assert_eq!(ours, theirs, "{k:?}");
     }
-}
-
-#[test]
-fn every_kind_code_round_trips_and_only_credentials_are_refused() {
-    for c in 0..=u8::MAX {
-        if let Some(k) = Kind::from_code(c) {
-            assert_eq!(k.code(), c);
-            let r = Batch::new("m", vec![item(k, "mac", "x")]);
-            assert_eq!(r.is_err(), k.is_credential_change(), "{k:?}");
-        }
-    }
-    assert_eq!(Kind::from_code(0), None);
-    assert_eq!(Kind::from_code(19), None);
-}
-
-#[test]
-fn batch_limits() {
-    assert_eq!(Batch::new("m", vec![]), Err(Error::BatchEmpty));
-    let many: Vec<Item> = (0..=MAX_ITEMS).map(|i| item(Kind::Freeze, "mac", &format!("d{i}"))).collect();
-    assert_eq!(Batch::new("m", many.clone()), Err(Error::BatchTooLarge));
-    Batch::new("m", many[..MAX_ITEMS].to_vec()).unwrap();
-    let mut huge = item(Kind::Grant, "mac", "");
-    huge.body = vec![1; 64 * 1024 + 1];
-    assert_eq!(Batch::new("m", vec![huge]), Err(Error::BatchTooLarge));
-    assert!(matches!(Batch::new(&"m".repeat(256), pending()), Err(Error::Malformed(_))));
-    assert!(matches!(Batch::new("m", vec![item(Kind::Freeze, &"d".repeat(256), "x")]), Err(Error::Malformed(_))));
 }
 
 #[test]
 fn review_is_the_default_when_another_device_queued_an_item() {
-    let b = Batch::new("m", pending()).unwrap();
-    assert!(b.needs_review("mac"));
-    assert!(b.needs_review("phone"));
-    let mine = Batch::new("m", vec![item(Kind::Freeze, "mac", "freeze old-laptop")]).unwrap();
-    assert!(!mine.needs_review("mac"));
-    assert!(mine.needs_review("phone"));
+    assert!(needs_review(&pending(), &MAC));
+    assert!(needs_review(&pending(), &[3; 32]));
+    let mine = vec![Pending { queued_by: MAC, object: Object::Freeze { device: [9; 32] } }];
+    assert!(!needs_review(&mine, &MAC));
+    assert!(needs_review(&mine, &POP));
+}
+
+// --- end to end through the objects store ---------------------------------------------
+
+/// A passkey: the W3C WebAuthn L3 16.2 credential key, as an authenticator
+/// would use it for `tunlion.autumated.com`.
+struct Passkey(SigningKey);
+
+impl Passkey {
+    fn new() -> Passkey {
+        let d = hex::decode("6e68e7a58484a3264f66b77f5d6dc5bc36a47085b615c9727ab334e8c369c2ee").unwrap();
+        Passkey(SigningKey::from_slice(&d).unwrap())
+    }
+    fn public(&self) -> PublicKey {
+        PublicKey { alg: Alg::P256, key: self.0.verifying_key().to_encoded_point(true).as_bytes().to_vec() }
+    }
+    /// The ceremony: an assertion over challenge(message) with these flags.
+    fn assert(&self, message: &[u8], flags: u8) -> Vec<u8> {
+        let rp = RelyingParty::tunlion();
+        let mut ad = rp.rp_id_hash().to_vec();
+        ad.push(flags);
+        ad.extend_from_slice(&0u32.to_be_bytes());
+        let c = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge(message));
+        let cdj = format!(r#"{{"type":"webauthn.get","challenge":"{c}","origin":"https://tunlion.autumated.com"}}"#);
+        let mut m = ad.clone();
+        m.extend_from_slice(&Sha256::digest(cdj.as_bytes()));
+        let sig: Signature = self.0.sign(&m);
+        Assertion { authenticator_data: ad, client_data_json: cdj.into_bytes(), signature: sig.to_der().as_bytes().to_vec() }
+            .encode()
+            .unwrap()
+    }
 }
 
 #[test]
-fn decode_never_panics_on_truncations_or_byte_flips() {
-    let bytes = Batch::new("a1b2c3d4", pending()).unwrap().encode();
-    for n in 0..bytes.len() {
-        assert!(Batch::decode(&bytes[..n]).is_err());
-    }
-    for i in 0..bytes.len() {
-        for bit in 0..8 {
-            let mut b = bytes.clone();
-            b[i] ^= 1 << bit;
-            // A flip may still decode (a body byte); it must then re-encode to
-            // exactly the flipped bytes, so what renders is what is signed.
-            if let Ok(d) = Batch::decode(&b) {
-                assert_eq!(d.encode(), b);
-            }
-        }
-    }
+fn phrase_genesis_then_a_passkey_confirms_a_batch() {
+    let v = OwnerVerifier::tunlion();
+    let phrase = RecoveryPhrase::parse(ABANDON).unwrap().signing_key();
+    let mut store = Store::new(owner_fingerprint(&phrase.public_key()));
+    let by_phrase = |o: Object| Signed::sign(o, phrase.public_key(), |m| phrase.sign(m).to_vec()).encode();
+
+    let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+    store.insert(&by_phrase(Object::Genesis { cred: cred(CredKind::Phrase, phrase.public_key()) }), &v).unwrap();
+    let pk = Passkey::new();
+    store.insert(&by_phrase(Object::CredAdd { cred: cred(CredKind::Passkey, pk.public()) }), &v).unwrap();
+
+    // The confirming device builds the batch, computes the challenge from the
+    // signed bytes itself, and the passkey signs it.
+    let signed = Signed::sign(batch(&pending()).unwrap(), pk.public(), |m| pk.assert(m, 0x05));
+    store.insert(&signed.encode(), &v).unwrap();
+    assert_eq!(store.of_kind(Kind::Batch).count(), 1);
+
+    // Without UV, or with another batch's assertion, the store refuses it.
+    let other = batch(&pending()[..1]).unwrap();
+    let no_uv = Signed::sign(other.clone(), pk.public(), |m| pk.assert(m, 0x01));
+    assert_eq!(store.insert(&no_uv.encode(), &v), Err(Refusal::Signature));
+    let mut swapped = Signed::sign(other, pk.public(), |m| pk.assert(m, 0x05));
+    swapped.sig = signed.sig.clone();
+    assert_eq!(store.insert(&swapped.encode(), &v), Err(Refusal::Signature));
+    // A verifier that allows presence only takes the no-UV one.
+    let lax = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+    store.insert(&no_uv.encode(), &lax).unwrap();
 }
