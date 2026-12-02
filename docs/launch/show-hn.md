@@ -1,63 +1,44 @@
-# Show HN draft — ready to paste
+# Show HN outline (owner writes by hand)
 
-## Title (pick one; first is recommended)
+HN asks for human-written launch text. Do not paste AI-generated prose. Use this outline and fact sheet to write the post in your own voice.
 
-> Show HN: Tunlion – P2P file sharing that shows you the route your bytes take
+## Title options
 
-Alternates:
-> Show HN: Tunlion – browser file transfer with visible routing and resumable P2P
-> Show HN: I rebuilt my abandoned 2024 file-sharing app and documented every failure mode
+1. **Demo-led (recommended for first Show HN):**
+   `Show HN: tunlion - say a code, get a shell on your machine from any browser`
+2. **Milestone-led (hold for 1.0 or Hub release):**
+   `Show HN: tunlion - an open-source mesh VPN with no coordinator to trust`
 
 ## URL
-https://tunlion.autumated.com
 
-## Text (paste into the text field)
+`https://tunlion.autumated.com`
 
-Tunlion sends files directly between two browsers over WebRTC — no upload, no
-account, no size limit. Devices on the same WiFi find each other automatically;
-across networks you pair with a one-time spoken code ("clever-lynx-63") that
-burns on first use.
+## Key points to cover in your own words
 
-The part I think HN might find interesting: every peer tile shows a badge for
-the route ICE actually selected — LAN (bytes never leave your network), P2P
-(direct over the internet), or RELAY (through my coturn). I haven't seen other
-tools surface this, and it turned out to be the best debugging and trust
-feature in the app.
-
-The honest origin: this started as an abandoned 2024 repo where I was trying to
-understand how Flask and React fit together, with a half-finished hand-rolled
-React clone inside it (that became its own repo). Reviving it turned into a
-tour of everything that makes WebRTC file transfer flaky in the real world. I
-documented each failure mode and fix — signaling glare, dropped ICE candidates,
-zombie presence entries after server restarts, transfers stuck at
-"transferring" forever, stale TURN credentials in long-lived tabs:
-https://github.com/Abdk4Moura/tunlion/blob/main/docs/resilience.md
-
-Transfers pause and resume across connection drops (offset handshake keyed by a
-stable per-tab identity), chunks are framed so concurrent transfers can't
-corrupt each other, and the whole backend is a small Flask + Redis + coturn
-stack you can self-host with docker compose.
-
-Stack: React/Vite frontend on a Cloudflare Worker, Flask-SocketIO signaling
-behind a Cloudflare Tunnel on a shared $6 droplet, coturn for relay (raw IP on
-:3478 and :443 because the orange-cloud proxy can't carry TURN — that one cost
-me an evening).
-
-Known limits, honestly: both devices must be online (nothing is ever stored,
-which is the point, but it means no async drop); resume requires the sender's
-tab to stay alive (browsers revoke file handles on reload); and iOS Safari
-backgrounding is still the hardest environment.
-
-Code: https://github.com/Abdk4Moura/tunlion
+1. **One-line demo (free, no signup):**
+   Run `tunlion add` on a Linux/macOS/Windows box, say the spoken code (e.g. `clever-lynx-63`), open `tunlion.autumated.com` in any browser, and get a live shell or file transfer with no account.
+2. **Why I built it (first principles):**
+   Started as a P2P file tool, then asked what Tailscale looks like without a coordination server you have to trust. The signaling server runs a PAKE ritual so it cannot MITM the pairing or hold your keys.
+3. **What works today:**
+   - Browser as a peer: WebRTC files + live WebTerminal shell.
+   - CLI mesh over direct QUIC: `tunlion shell`, `tunlion expose`, `tunlion forward`, `tunlion mount`.
+   - Scoped, expiring guest grants (`--expires`) and immediate revocation.
+   - Route visibility (`LAN`, `P2P`, `RELAY`) so you always know when a TURN relay is on the wire.
+4. **Familiar comparisons:**
+   - Like `magic-wormhole` / `croc` for the spoken-code PAKE ritual, except the other end can be a browser and the pairing persists.
+   - Unlike Tailscale, there is no central coordinator holding keys or ACLs (though Tailscale is far ahead on corporate fleet features).
+   - Unlike ngrok / Cloudflare Tunnel, it shares to a person with a code, not to the public internet.
+5. **Honest limits:**
+   - Both ends must be online (no server storage).
+   - Browser transfer resume needs the sender tab open; iOS Safari backgrounding is still rough.
+   - Adoption is early. The passkey-backed fleet rules and access-request redesign are in progress, not shipped yet.
+   - Short spoken codes have a real guessing bound against an active server; state it plainly.
+6. **Business model (be explicit):**
+   - Free P2P core + capped free hosted relay + self-hostable stack (Flask + Redis + coturn).
+   - Paid Hub plan (always-on hosted node, higher relay bandwidth, inbox) to fund the infrastructure.
 
 ## Posting notes
-- Tue–Thu, 8–10am US Eastern is the highest-traction window.
-- Stay available 2–3 hours after posting — answering comments quickly is what
-  keeps a Show HN on the front page.
-- Expected questions to be ready for: "how is this different from
-  Snapdrop/PairDrop?" (route visibility, resume, one-time codes, self-host
-  guide), "why not magic-wormhole?" (browser, zero install, but wormhole's PAKE
-  is stronger against a malicious server — fair point), "what about the
-  signaling server seeing metadata?" (it sees who-talks-to-whom, never content;
-  DTLS end-to-end), "TURN bandwidth costs?" (quota-capped coturn, ~90% of
-  pairs connect direct).
+
+- Best window: Tue to Thu, 8 to 10am US Eastern.
+- Stay free for 3+ hours after posting to reply as the author.
+- First comment: link the ECQV post and the WebRTC failure-modes post (`https://abdk4moura.github.io/...`).

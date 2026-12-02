@@ -1,28 +1,28 @@
-# AlternativeTo listing — ready to paste
+# AlternativeTo listing
 
-**Name:** Tunlion
-**URL:** https://tunlion.autumated.com
-**Category:** File Sharing / File Transfer
-**License:** Open Source (GitHub: https://github.com/Abdk4Moura/tunlion)
-**Platforms:** Web (works on Android, iPhone, Mac, Windows, Linux — any browser)
+**Name:** `Tunlion`
+**URL:** `https://tunlion.autumated.com`
+**Category:** Remote Access / File Sharing / Mesh Networking
+**License:** Open Source (MIT), `https://github.com/Abdk4Moura/tunlion`
+**Platforms:** Web (any browser), Linux, macOS, Windows
 
-**Short description (tagline field):**
-Send files directly between devices from the browser. Peer-to-peer over
-WebRTC, no upload, no app, no account, no size limit.
+**Short description (tagline):**
+Give anyone access to your machine by saying a code. Browser peer, no account, expiring grants, no central keys.
 
 **Full description:**
-Tunlion transfers files straight between two browsers. Devices on the same
-WiFi discover each other automatically (like AirDrop, but cross-platform);
-devices on different networks pair with a one-time spoken code that works
-exactly once. Files are never uploaded to a server: they stream peer-to-peer over an
-encrypted WebRTC data channel, with an encrypted relay as fallback for strict
-networks. A route badge shows exactly how the bytes travel (LAN, P2P, or
-RELAY). Interrupted transfers pause and resume from the same byte. Fully open
-source and self-hostable (small Flask + Redis + coturn stack, docker compose).
+Tunlion connects your devices peer to peer without a central coordinator holding your keys. Pair two machines, or a machine and a browser, by saying a one-time spoken code. The receiving side needs only a browser and no account.
 
-**Mark as alternative to:** Snapdrop · PairDrop · AirDrop · Quick Share ·
-WeTransfer · Send Anywhere · Wormhole
+Shipped today:
+- Browser peer over WebRTC: send files or open a live shell into a paired machine with nothing installed.
+- Native CLI for Linux, macOS, and Windows over direct QUIC: remote shell, port forwarding, port exposure, and folder mounts without inbound firewall ports.
+- Scoped, expiring access (`--expires`) and instant device revocation.
+- Route visibility on every peer (`LAN`, `P2P`, or encrypted `RELAY`).
+- Self-hostable end to end with Docker Compose (Flask signaling, optional Redis, coturn).
 
-**Differentiators to tick/mention:** No registration · No file size limit ·
-Peer-to-peer · End-to-end encrypted transport · Self-hostable · Open source ·
-Resumable transfers · Works cross-platform
+Honest limits: both devices must stay online during a session or transfer, and browser transfer resume requires keeping the sender tab open.
+
+**Mark as alternative to:**
+Tailscale, magic-wormhole, croc, ngrok, PairDrop, LocalSend, Headscale
+
+**Features to tick:**
+No registration, Peer-to-peer, End-to-end encrypted, Self-hostable, Open source, Cross-platform, Web-based, Command line, Resumable transfers

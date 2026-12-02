@@ -1,40 +1,25 @@
-# r/selfhosted post — ready to paste (flair: Release)
+# r/selfhosted draft (flair: Release)
 
-**Title:** Tunlion — self-hostable P2P file drop with visible routing (LAN/P2P/RELAY), resumable transfers, and one-time pairing codes
+**Title:**
+`Tunlion: self-hostable P2P mesh access and file drop to any browser, by spoken code, no central keys`
 
 **Body:**
 
-I revived an old project of mine into something I now use daily with my family,
-and it's fully self-hostable, so sharing it here.
+I have been building Tunlion and running it on my own machines, and the whole stack self-hosts, so I am sharing it here.
 
-Tunlion is browser-to-browser file transfer (WebRTC). Same-WiFi devices
-discover each other automatically; across networks you pair with a one-time
-spoken code ("clever-lynx-63") that burns after a single use. Files are never
-uploaded anywhere — direct peer-to-peer, with your own coturn as the encrypted
-relay fallback.
+The idea is simple: give someone (or another device of yours) access to a machine by saying a one-time code. They only need a browser, not an account. You can send files, open a live shell, forward a port, or mount a folder without opening inbound ports or trusting a central coordinator with your keys.
 
-Things r/selfhosted might specifically care about:
+What is shipped today:
 
-- **The whole backend is tiny**: Flask-SocketIO signaling + Redis + coturn,
-  one docker compose, resource-capped (~100MB RAM total on my shared $6
-  droplet). The frontend is a static build you can host anywhere.
-- **No open inbound ports needed for the API** — I run it through a Cloudflare
-  Tunnel; only coturn needs real ports (3478 + 443/udp+tcp).
-- **Route transparency**: every peer tile shows whether bytes are going
-  LAN-direct, P2P over the internet, or through your relay. Great for trust
-  and for debugging your NAT situation.
-- **Resilience is documented, not vibes**: every failure mode I hit (signaling
-  glare, dropped ICE candidates, zombie presence after restarts, stale TURN
-  creds in long-lived tabs) is written up with its fix:
-  https://github.com/Abdk4Moura/tunlion/blob/main/docs/resilience.md
-- Transfers pause/resume across drops; multiple concurrent transfers are
-  chunk-framed so they can't corrupt each other.
+- **Browser as a peer (WebRTC):** open the web app on any phone or laptop, enter a spoken code like `clever-lynx-63`, and send files or open a terminal shell with nothing installed on the browser side.
+- **Native CLI (QUIC + L3 overlay):** `tunlion shell`, `tunlion expose`, `tunlion forward`, and `tunlion mount` on Linux, macOS, and Windows, plus `tunlion up --install` for an always-on service.
+- **Expiring guest access:** `tunlion add guest --allow transfer,shell --expires 10m` scopes access and ends it automatically; revoking a device closes its open sessions across your mesh.
+- **Route transparency:** every peer shows whether bytes are going `LAN`, `P2P`, or `RELAY` through your TURN server.
+- **Self-hosting:** one Docker Compose stack (Flask-SocketIO signaling, optional Redis, coturn for TURN fallback, optional cloudflared). Point the CLI and web app at your own instance with one setting.
 
-Honest limits: both ends must be online (nothing is stored, by design), and
-resume needs the sender's tab alive — page reload revokes browser file handles.
+Compared to Tailscale / Headscale: Tunlion has no central coordinator that holds trust or ACLs; pairing uses PAKE so the signaling server cannot MITM the exchange. Tailscale is far more mature for large corporate fleets; Tunlion is aimed at account-free pairing, browser access, and temporary grants.
 
-Live instance: https://tunlion.autumated.com
-Code + deploy guide: https://github.com/Abdk4Moura/tunlion
+Honest limits: both ends must be online (nothing is stored on a server), browser resume needs the sender tab to stay open, and iOS Safari backgrounding is still a rough edge. Passkey-backed fleet rules and in-band access requests are in the works, not shipped yet.
 
-Happy to answer anything about the WebRTC failure modes — that turned out to
-be the real project.
+Live instance (free, no signup): https://tunlion.autumated.com
+Code and self-host guide (MIT): https://github.com/Abdk4Moura/tunlion
