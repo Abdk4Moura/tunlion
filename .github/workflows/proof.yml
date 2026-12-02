@@ -70,3 +70,5 @@ jobs:
         run: python3 crates/tunlion-lan/vectors/gen_vectors.py | diff - crates/tunlion-lan/vectors/v1.json
       - name: Bootstrap card (fc1) reference codec and vectors
         run: python3 proofs/card_vectors.py --check
+      - name: Access objects reference codec and vectors (tunlion-objects replays them)
+        run: python3 proofs/object_vectors.py --check

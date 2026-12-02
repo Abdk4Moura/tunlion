@@ -4015,6 +4015,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-objects"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ring",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "tunlion-overlay"
 version = "0.1.0"
 dependencies = [
