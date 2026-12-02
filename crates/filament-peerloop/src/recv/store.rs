@@ -589,6 +589,35 @@ impl StoreLock {
     }
 }
 
+/// Release explicitly, then close. Closing alone is not a release: the lock
+/// belongs to the open file description, and a process forked by ANY thread
+/// while this guard was alive holds a copy of it until that child execs
+/// (close-on-exec acts at exec, not at fork). Until then a dropped lease still
+/// read as taken to the next `try_acquire`, and a blocking `acquire` in another
+/// process waited for a stranger's exec (#917). Unlocking clears the lock on the
+/// description itself, so every copy loses it at once. On Windows the explicit
+/// unlock is what the API documents: a lock left to the close is released
+/// only after a delay that depends on system resources.
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+            let handle = self._file.as_raw_handle() as HANDLE;
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+            let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+            unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped) };
+        }
+    }
+}
+
 /// A held engine lease on one config root. Dropping it releases the lock.
 pub struct CoreLease {
     _lock: StoreLock,
