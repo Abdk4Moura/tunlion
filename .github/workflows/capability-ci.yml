@@ -638,6 +638,33 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
+      # Relay->direct upgrade over a REAL TURN relay (runner/sim/relay_upgrade_test.sh,
+      # #898/#902): the session falls to coturn, the prober finds direct, the
+      # standby holds the verify window and the link cuts back; a flaky standby
+      # is discarded with no flap. It reuses the release + test-hooks binary this
+      # job already built (the direct-path freeze is a test hook), so it adds no
+      # compile, only the coturn install and about a minute of run. On a pull
+      # request it runs only when the change can reach tunlion-peerloop's tests
+      # (scripts/ci_impact.py via the changes job: transport, peerloop, the link
+      # manager and everything they depend on); on main it always runs, and
+      # relay-upgrade-nightly.yml runs it every night. A missing or silent coturn
+      # fails the step (TUNLION_REQUIRE_TURN=1), never skips it.
+      - name: Relay upgrade gate (Linux, coturn)
+        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.peerloop != 'false')
+        shell: bash
+        run: |
+          sudo apt-get install -y -qq coturn >/dev/null 2>&1 \
+            || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq coturn; }
+          # The distro service would hold the default port; the gate runs its own.
+          sudo systemctl stop coturn >/dev/null 2>&1 || true
+          t0=$(date +%s)
+          bash runner/sim/relay_upgrade_test.sh
+          echo "relay upgrade gate took $(( $(date +%s) - t0 ))s"
+        env:
+          FILJOB_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_REQUIRE_TURN: "1"
+        timeout-minutes: 10
+
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
         shell: bash

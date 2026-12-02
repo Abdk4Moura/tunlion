@@ -102,7 +102,12 @@ cleanup() {
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
   [ -n "${OWN_BACKEND:-}" ] && kill "$OWN_BACKEND" 2>/dev/null
   [ -n "${OWN_TURN:-}" ] && kill "$OWN_TURN" 2>/dev/null
-  rm -rf "$WORK"
+  # TUNLION_KEEP_WORK=1 keeps the logs (daemons, sends, coturn, backend).
+  if [ "${TUNLION_KEEP_WORK:-0}" = "1" ]; then
+    echo "work dir kept: $WORK"
+  else
+    rm -rf "$WORK"
+  fi
 }
 trap cleanup EXIT
 
@@ -112,7 +117,15 @@ if [ -z "${FILJOB_BIN:-}" ]; then
   ( cd "$CLI_DIR" && cargo build --release --features test-hooks ) || { echo "build failed"; exit 2; }
 fi
 [ -x "$BIN" ] || { echo "build first: (cd cli && cargo build --release --features test-hooks)"; exit 2; }
-command -v turnserver >/dev/null || { echo "turnserver (coturn) not installed — skipping upgrade gate"; exit 2; }
+if ! command -v turnserver >/dev/null; then
+  # In CI (TUNLION_REQUIRE_TURN=1) a missing relay is a failure, never a skip:
+  # without TURN the gate measures nothing.
+  if [ "${TUNLION_REQUIRE_TURN:-0}" = "1" ]; then
+    echo "::error::turnserver (coturn) is not installed; the relay upgrade gate cannot run"
+    exit 1
+  fi
+  echo "turnserver (coturn) not installed, skipping upgrade gate"; exit 2
+fi
 
 # ---- local coturn (real TURN relay on loopback) -----------------------------
 say "setup: local coturn (static-auth-secret) on 127.0.0.1:$TURN_PORT"
@@ -125,9 +138,16 @@ turnserver -n --no-tls --no-dtls --no-cli \
   >"$WORK/turn.log" 2>&1 &
 OWN_TURN=$!
 sleep 2
-if kill -0 "$OWN_TURN" 2>/dev/null; then
-  ok "coturn up (relay candidates available on 127.0.0.1)"
+# Alive AND listening on the UDP port: a turnserver that started but could not
+# bind (port taken, a distro service holding it) leaves no relay at all, and
+# every later "fell to relay" check would then be measuring nothing.
+turn_listening() {
+  ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)$TURN_PORT\$"
+}
+if kill -0 "$OWN_TURN" 2>/dev/null && turn_listening; then
+  ok "coturn up and listening on udp 127.0.0.1:$TURN_PORT (relay candidates available)"
 else
+  echo "::error::coturn did not start or is not listening on udp $TURN_PORT"
   bad "coturn failed to start"; tail -n 20 "$WORK/turn.log"
   echo "RESULT: $PASS passed, $FAIL failed"; exit 1
 fi
@@ -157,11 +177,32 @@ BIG="$WORK/big.bin"; head -c "$BIG_BYTES" /dev/urandom >"$BIG"; H_BIG=$(hashof "
 # ---- pair A<->B (the known-device direct prerequisite) ----------------------
 DA="$WORK/devA"; DB="$WORK/devB"; mkdir -p "$DA" "$DB"
 PAIRFILE="$WORK/pair.bin"; head -c 1000000 /dev/urandom >"$PAIRFILE"
+# `--word` chooses the code's WORDS only; the connect number (nameplate) is
+# always machine-assigned. So the receiver must claim the code the sender
+# PRINTS (`words-nameplate`), read here from the `--json` code event, never
+# the chosen word itself: a chosen "pair-123-456" is the words "pair-123"
+# plus whatever number the server allocates, and claiming "pair-123-456"
+# names a nameplate that does not exist ("code rejected: invalid").
 pair() {
-  local W="pair-$$-$RANDOM"
-  TUNLION_CONFIG_DIR="$DA" "$BIN" send "$PAIRFILE" --word "$W" --remember boxB --server "$SERVER" >"$WORK/pair-a.log" 2>&1 &
-  local SP=$!; sleep 3
-  TUNLION_CONFIG_DIR="$DB" timeout 60 "$BIN" recv "$W" -y --remember boxA --dir "$DB" --server "$SERVER" >"$WORK/pair-b.log" 2>&1
+  local W="lantern orchard"
+  TUNLION_CONFIG_DIR="$DA" "$BIN" send "$PAIRFILE" --json --word "$W" --remember boxB --server "$SERVER" \
+    >"$WORK/pair-a.json" 2>"$WORK/pair-a.log" &
+  local SP=$! CODE="" i
+  for i in $(seq 1 40); do
+    CODE=$(python3 -c 'import json,sys
+for l in open(sys.argv[1]):
+    try: v = json.loads(l)
+    except Exception: continue
+    if v.get("event") == "code": print(v["code"]); break' "$WORK/pair-a.json" 2>/dev/null)
+    [ -n "$CODE" ] && break
+    sleep 0.5
+  done
+  if [ -z "$CODE" ]; then
+    echo "  the sender printed no code event" >&2
+    kill "$SP" 2>/dev/null
+    return 1
+  fi
+  TUNLION_CONFIG_DIR="$DB" timeout 60 "$BIN" receive "$CODE" -y --remember boxA --dir "$DB" --server "$SERVER" >"$WORK/pair-b.log" 2>&1
   wait $SP 2>/dev/null
 }
 say "setup: pairing A<->B (--remember over a code)"
@@ -215,7 +256,11 @@ one_attempt() {
     env $FLAKY_ENV timeout 90 "$BIN" send "$BIG" --to boxB --server "$SERVER" >"$SENDLOG" 2>&1 || A_RC=1
   sleep 1; kill $UP 2>/dev/null; wait $UP 2>/dev/null
   A_FROZE=0;  grep -hq "data-path FREEZE engaged" "$SENDLOG" "$UPLOG" 2>/dev/null && A_FROZE=1
-  A_RELAYED=0; grep -hq "on relay — via a TURN server" "$SENDLOG" "$UPLOG" 2>/dev/null && A_RELAYED=1
+  # The relay banner (`relay_banner`) reads "⚠ on relay, via a TURN server,
+  # not a direct link ...". Match the stable core, not the punctuation around
+  # it: the em-dash wording this grepped for was reworded away and every run
+  # then read as "never reached relay".
+  A_RELAYED=0; grep -hqi "on relay, via a TURN server" "$SENDLOG" "$UPLOG" 2>/dev/null && A_RELAYED=1
   A_UPGRADED=0; grep -hq "upgraded back to a direct path" "$SENDLOG" "$UPLOG" 2>/dev/null && A_UPGRADED=1
   A_NOFLAP=0;  grep -hq "staying on relay (no flap)" "$SENDLOG" "$UPLOG" 2>/dev/null && A_NOFLAP=1
 }

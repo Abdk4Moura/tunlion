@@ -1,0 +1,64 @@
+# Nightly relay->direct upgrade gate over a real TURN relay
+# (runner/sim/relay_upgrade_test.sh, #898/#902).
+#
+# Pull requests and pushes to main run the same gate inside Capability CI's
+# Linux smoke job, on the release + test-hooks binary that job already builds,
+# so they pay no extra compile. This workflow is the nightly run: it catches a
+# regression that reaches the gate through a path the per-PR impact rule
+# skipped, and a coturn or runner image change. It builds its own release +
+# test-hooks binary once a night (sccache-backed), which is the only extra
+# compile this gate costs.
+name: Relay Upgrade Nightly
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: relay-upgrade-nightly
+  cancel-in-progress: true
+
+env:
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  relay-upgrade:
+    name: relay upgrade gate (ubuntu, coturn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the signaling backend's dependencies
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Install coturn
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq coturn
+          sudo systemctl stop coturn >/dev/null 2>&1 || true
+      - name: Build tunlion (release, test-hooks)
+        working-directory: cli
+        run: cargo build --release --locked --features test-hooks
+      - name: Relay upgrade gate
+        run: |
+          t0=$(date +%s)
+          bash runner/sim/relay_upgrade_test.sh
+          echo "relay upgrade gate took $(( $(date +%s) - t0 ))s"
+        env:
+          FILJOB_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_REQUIRE_TURN: "1"
+          TUNLION_KEEP_WORK: "0"
+        timeout-minutes: 15

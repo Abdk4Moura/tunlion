@@ -12,7 +12,16 @@ from pathlib import Path
 # Phase 1 deliberately covers the test, deploy, and proof roots. Repo-wide
 # enumeration was considered: it finds 115 files instead of 31, including 26
 # SVG assets accidentally mode 100755, and needs a separate classification.
-SCAN_ROOTS = ("cli/tests/", "deploy/", "proofs/")
+#
+# Single files outside those roots are added one at a time once CI runs them,
+# so the registry covers what is wired without classifying the rest of their
+# directory first (runner/sim's other harnesses are not wired anywhere).
+SCAN_ROOTS = (
+    "cli/tests/",
+    "deploy/",
+    "proofs/",
+    "runner/sim/relay_upgrade_test.sh",
+)
 DISPOSITIONS = {"required", "diagnostic", "retired", "operational", "support"}
 PLATFORMS = {"linux", "macos", "windows", "portable"}
 TOPOLOGIES = {

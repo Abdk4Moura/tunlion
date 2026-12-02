@@ -240,7 +240,8 @@ pub(crate) enum Cmd {
         /// Mint a speakable one-time code the receiver claims
         #[arg(long)]
         code: bool,
-        /// Choose the one-time code word yourself (implies --code)
+        /// Choose the one-time code word yourself (implies --code); the number
+        /// is assigned by the server, so claim the code that's printed
         #[arg(long)]
         word: Option<String>,
         /// After a code pairing, remember the other device under this name
