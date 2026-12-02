@@ -1066,7 +1066,7 @@ export default function Tunlion(props) {
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
           <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Access expires when you say</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Grant file, shell, or port access with an expiry in the CLI or revoke it anytime. Coming: passkey fleet rules, access requests, and mesh bridges.
+            Grant file, shell, or port access with an expiry in the CLI or revoke it anytime. Coming: passkey owner proof, auth keys, groups, and access requests.
           </span>
         </div>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
