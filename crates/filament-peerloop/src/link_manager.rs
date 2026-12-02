@@ -249,8 +249,16 @@ pub struct WarmLinkView<'a> {
     /// The name the link was born with (a display name for a WebRTC link,
     /// the petname for a direct one).
     pub name: &'a str,
-    /// `Conn::has_live_transport`: serving, or still making progress.
+    /// `Conn::has_live_transport`: serving, or still making progress (#246:
+    /// a WebRTC build mid-ICE counts). Such a link is never torn down or
+    /// re-dialled from here, but it does not stand for the device either.
     pub live: bool,
+    /// The link is HELD for the device: its identity is proven
+    /// (`verified_name`), it actually carries traffic (`Conn::link_carries`,
+    /// not merely a build in flight) and its far end said it is the device's
+    /// daemon (`Link::peer_daemon`). Only such a link answers the requests a
+    /// warm link exists for, so only such a link satisfies warm-hold.
+    pub held: bool,
 }
 
 /// One roster entry (a sid we saw on signaling) as warm-hold sees it.
@@ -264,9 +272,14 @@ pub struct WarmRosterView<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WarmDecision {
-    /// A live link to the device exists: leave it alone.
+    /// A held link to the device's daemon exists (`WarmLinkView::held`):
+    /// leave it alone.
     Skip { pid: String },
-    /// No live link: dial this present sid.
+    /// No held link, and every present sid of the device already has a live
+    /// link (a build still in flight, or a command process's link): nothing
+    /// to dial, and nothing to tear down (#246). The pid is that live link.
+    Wait { pid: String },
+    /// No held link: dial this present sid, which has no live link yet.
     Establish { pid: String },
     /// No live link and no present sid to dial.
     Absent,
@@ -281,11 +294,19 @@ pub enum WarmDecision {
 /// share a display name and one device changes sids. Only a key that is not a
 /// paired device falls back to matching display name or sid.
 ///
-/// Skip if ANY link to the device is live, whatever its kind (direct,
-/// WebRTC, relay) or the name it was born with. Otherwise dial one of the
-/// sids actually present for it; `rotation` (the peer's consecutive failure
-/// count) walks through them when there are several, so one stale sid cannot
-/// absorb every attempt.
+/// Skip only when a link to the device is HELD (`WarmLinkView::held`:
+/// proven, carrying, to the device's daemon), whatever its kind (direct,
+/// WebRTC, relay) or the name it was born with. A link that is merely live
+/// (#246: a build mid-establish, or a `shell`/`forward` command process of
+/// the device on a link of its own) does not stand for the device: on
+/// 2026-12-01 a never-answering sid's ladder and a FleetSibling CLI link
+/// each kept dovm from dialling the Mac's daemon (#892). Such a link is still
+/// never re-dialled or torn down from here; its sid is just not a candidate.
+///
+/// Otherwise dial one of the sids actually present for the device that has
+/// no live link; `rotation` (the peer's consecutive failure count) walks
+/// through them when there are several, so one stale sid cannot absorb every
+/// attempt. With none left, `Wait` on the live link.
 pub fn warm_decide(
     peer: &str,
     channel: Option<&str>,
@@ -309,16 +330,33 @@ pub fn warm_decide(
             || sids.contains(&l.pid)
             || (channel.is_none() && (is_peer(l.name) || is_peer(l.pid)))
     };
-    if let Some(l) = links.iter().filter(|l| l.live && belongs(*l)).min_by_key(|l| l.pid) {
+    if let Some(l) = links.iter().filter(|l| l.held && belongs(*l)).min_by_key(|l| l.pid) {
         return WarmDecision::Skip {
+            pid: l.pid.to_string(),
+        };
+    }
+    // A sid with a live link of any kind is not dialled: a build in flight
+    // is left to finish (#246), and a command process's link is not where the
+    // daemon answers.
+    let linked = |pid: &str| links.iter().any(|l| (l.live || l.held) && l.pid == pid);
+    let dialable: Vec<&str> = sids.iter().copied().filter(|pid| !linked(pid)).collect();
+    if !dialable.is_empty() {
+        return WarmDecision::Establish {
+            pid: dialable[rotation % dialable.len()].to_string(),
+        };
+    }
+    if let Some(l) = links.iter().filter(|l| l.live && belongs(*l)).min_by_key(|l| l.pid) {
+        return WarmDecision::Wait {
             pid: l.pid.to_string(),
         };
     }
     if sids.is_empty() {
         return WarmDecision::Absent;
     }
-    WarmDecision::Establish {
-        pid: sids[rotation % sids.len()].to_string(),
+    // Every present sid is linked, but none of those links belongs to the
+    // device by petname: still nothing to dial.
+    WarmDecision::Wait {
+        pid: sids[0].to_string(),
     }
 }
 
@@ -368,6 +406,179 @@ pub fn decide_upgrade_verify(
     } else {
         VerifyAction::Wait
     }
+}
+
+// ============================================================================
+// DIRECT FLAP MEMORY: which transport a device's next link is chosen on.
+// ============================================================================
+//
+// #892: direct QUIC to a device behind a carrier NAT that honours the punch
+// and then drops the mapping came up, carried a few frames, and died to the
+// 21 s idle timeout 22-33 s later, 37 times out of 51, while WebRTC to the same
+// device held for 12+ minutes. Nothing remembered it, so every re-dial raced
+// direct first and won again. This is the memory: per device, early losses of
+// the direct path count strikes, enough strikes put the device in a cooldown
+// in which its links are built on WebRTC (`Conn::start_direct_inner` treats it
+// like `relay_committed`), and the only way back to direct is the existing
+// relay->direct upgrade prober and its verify window ([`decide_upgrade_verify`]),
+// which first fires when the cooldown ends. A device whose direct path holds
+// never gets a strike, so its selection is unchanged.
+
+/// A direct path to a device's daemon that is lost to the network before this
+/// long is an early death (a strike).
+pub const DIRECT_EARLY_DEATH_MS: u64 = 60_000;
+/// A direct path that lives this long has PROVED itself: strikes and the
+/// cooldown level reset. Well past the early window on purpose: QUIC declares
+/// the loss 21 s after the path last carried anything, so a path that died at
+/// 40 s reads as 61 s, and #892's flapping path had such ends (59, 61, 65, 74,
+/// 79 s) among the 22-33 s ones. Between the two windows an end counts for
+/// nothing either way.
+pub const DIRECT_PROVEN_MS: u64 = 10 * 60_000;
+/// Early deaths that put a device with a clean record into a cooldown.
+pub const DIRECT_FLAP_STRIKES: u32 = 2;
+/// Strikes further apart than this do not add up: an isolated loss a day is
+/// weather, not a flapping path.
+pub const DIRECT_FLAP_STRIKE_WINDOW_MS: u64 = 10 * 60_000;
+/// The first cooldown. Each further one (no direct path proved itself in
+/// between) doubles, up to [`DIRECT_COOLDOWN_CAP_MS`].
+pub const DIRECT_COOLDOWN_BASE_MS: u64 = 30 * 60_000;
+pub const DIRECT_COOLDOWN_CAP_MS: u64 = 4 * 60 * 60_000;
+
+/// The flap memory's tunables. Production uses [`FlapParams::DEFAULT`]; a gate
+/// shortens the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlapParams {
+    pub early_ms: u64,
+    pub proven_ms: u64,
+    pub strikes: u32,
+    pub strike_window_ms: u64,
+    pub base_ms: u64,
+    pub cap_ms: u64,
+}
+
+impl FlapParams {
+    pub const DEFAULT: FlapParams = FlapParams {
+        early_ms: DIRECT_EARLY_DEATH_MS,
+        proven_ms: DIRECT_PROVEN_MS,
+        strikes: DIRECT_FLAP_STRIKES,
+        strike_window_ms: DIRECT_FLAP_STRIKE_WINDOW_MS,
+        base_ms: DIRECT_COOLDOWN_BASE_MS,
+        cap_ms: DIRECT_COOLDOWN_CAP_MS,
+    };
+}
+
+impl Default for FlapParams {
+    fn default() -> Self {
+        FlapParams::DEFAULT
+    }
+}
+
+/// One device's direct flap record. Times are monotonic milliseconds
+/// (`clock::now_ms`); the record lives in daemon memory only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectFlap {
+    /// Early deaths counted toward the next cooldown.
+    pub strikes: u32,
+    /// When the last strike was counted.
+    pub last_strike_ms: Option<u64>,
+    /// Cooldowns entered since a direct path last proved itself. It doubles
+    /// the next cooldown, and while it is above zero the device is on
+    /// probation: ONE early death re-enters the cooldown.
+    pub level: u32,
+    /// Links to the device are built on WebRTC until this time.
+    pub cooled_until_ms: Option<u64>,
+}
+
+/// How a direct path to a device ended, as the flap memory counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectEnd {
+    /// Lost to the network before `early_ms`: a strike.
+    EarlyLoss,
+    /// Lived `proven_ms` or longer, however it ended: the path proved itself.
+    Proven,
+    /// Says nothing about the path: closed early by a choice (a supersede, a
+    /// one-shot finishing), ended between the two windows, or not a link to
+    /// the device's daemon.
+    Neutral,
+}
+
+/// Classify the end of a direct link. Pure.
+///
+/// Only a link to the device's DAEMON counts. A command process (`exec`,
+/// `shell`, `send`) that is killed leaves the same idle timeout behind on the
+/// daemon's side (`direct.rs` `is_idle_timeout`), so counting those would cool
+/// a device whose path is fine. A daemon does not vanish without a close twice
+/// in a minute unless the path does.
+pub fn classify_direct_end(lived_ms: u64, lost: bool, to_daemon: bool, p: &FlapParams) -> DirectEnd {
+    if !to_daemon {
+        DirectEnd::Neutral
+    } else if lived_ms >= p.proven_ms {
+        DirectEnd::Proven
+    } else if lost && lived_ms < p.early_ms {
+        DirectEnd::EarlyLoss
+    } else {
+        DirectEnd::Neutral
+    }
+}
+
+/// Fold one direct end into a device's record. Pure. Returns the new record
+/// and, when this end started a cooldown, its length.
+pub fn note_direct_end(
+    state: DirectFlap,
+    end: DirectEnd,
+    now_ms: u64,
+    p: &FlapParams,
+) -> (DirectFlap, Option<u64>) {
+    match end {
+        DirectEnd::Neutral => (state, None),
+        DirectEnd::Proven => (DirectFlap::default(), None),
+        DirectEnd::EarlyLoss => {
+            let mut next = state;
+            let in_window = state
+                .last_strike_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= p.strike_window_ms);
+            next.strikes = if in_window { state.strikes + 1 } else { 1 };
+            next.last_strike_ms = Some(now_ms);
+            let needed = if state.level > 0 { 1 } else { p.strikes.max(1) };
+            if next.strikes < needed {
+                return (next, None);
+            }
+            let cooldown = cooldown_ms(state.level, p);
+            next.strikes = 0;
+            next.level = state.level.saturating_add(1);
+            next.cooled_until_ms = Some(now_ms.saturating_add(cooldown));
+            (next, Some(cooldown))
+        }
+    }
+}
+
+/// The length of the cooldown entered at `level`: base, doubling, capped.
+pub fn cooldown_ms(level: u32, p: &FlapParams) -> u64 {
+    p.base_ms
+        .saturating_mul(1u64 << level.min(32))
+        .min(p.cap_ms)
+}
+
+/// Are new links to this device built on WebRTC right now? Pure.
+pub fn prefers_webrtc(state: &DirectFlap, now_ms: u64) -> bool {
+    state.cooled_until_ms.is_some_and(|until| now_ms < until)
+}
+
+/// The key a device's flap record is kept under: its petname when one is
+/// known (what a paired dial in `start_direct_inner` carries, or the name a
+/// link proved), else the peer's install uid. Never both: the uid is the
+/// peer's own presence claim and no authority (CONTRACT.md "Generation-safe
+/// reload": a uid alone is never authority), so a peer announcing another
+/// device's uid cannot cool dials to that device. The uid key only ever cools
+/// a dial that has no petname either (a fleet sibling's dial before
+/// fleet-hello). Empty when neither is known.
+pub fn flap_keys(uid: Option<&str>, petname: Option<&str>) -> Vec<String> {
+    if let Some(n) = petname.filter(|n| !n.is_empty()) {
+        return vec![format!("name:{}", n.to_ascii_lowercase())];
+    }
+    uid.filter(|u| !u.is_empty())
+        .map(|u| vec![format!("uid:{u}")])
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -630,6 +841,257 @@ mod tests {
         assert_eq!(relay_peer_live(Some(WARM_RELAY_STALE_MS - 1)), Some(true));
         assert_eq!(relay_peer_live(Some(WARM_RELAY_STALE_MS)), Some(false));
         assert_eq!(relay_peer_live(None), None);
+    }
+
+    const P: FlapParams = FlapParams::DEFAULT;
+
+    /// Fold a sequence of (at_ms, lived_ms, lost) daemon-link ends.
+    fn fold(ends: &[(u64, u64, bool)]) -> (DirectFlap, Vec<Option<u64>>) {
+        let mut st = DirectFlap::default();
+        let mut entered = Vec::new();
+        for &(at, lived, lost) in ends {
+            let end = classify_direct_end(lived, lost, true, &P);
+            let (next, c) = note_direct_end(st, end, at, &P);
+            st = next;
+            entered.push(c);
+        }
+        (st, entered)
+    }
+
+    #[test]
+    fn the_second_early_death_cools_the_device_and_the_first_does_not() {
+        // The #892 shape: lost 23 s and 26 s after DIRECT-CONNECT ok.
+        let (st, entered) = fold(&[(100_000, 23_000, true)]);
+        assert_eq!(entered, vec![None]);
+        assert!(!prefers_webrtc(&st, 100_001), "one early death is not a flap");
+        let (st, entered) = fold(&[(100_000, 23_000, true), (230_000, 26_000, true)]);
+        assert_eq!(entered, vec![None, Some(DIRECT_COOLDOWN_BASE_MS)]);
+        assert!(prefers_webrtc(&st, 230_000));
+        assert!(prefers_webrtc(&st, 230_000 + DIRECT_COOLDOWN_BASE_MS - 1));
+        assert!(!prefers_webrtc(&st, 230_000 + DIRECT_COOLDOWN_BASE_MS));
+        assert_eq!(st.level, 1);
+        assert_eq!(st.strikes, 0);
+    }
+
+    #[test]
+    fn a_stable_direct_path_is_never_cooled() {
+        // Datacenter peers in #892: every link closed cleanly, at any age.
+        // And links that lived past the window, however they ended.
+        let mut st = DirectFlap::default();
+        for i in 0..50u64 {
+            let lived = [5_000, 30_000, 59_999, 60_000, 3_600_000][(i % 5) as usize];
+            let lost = lived >= DIRECT_EARLY_DEATH_MS;
+            let (next, c) = note_direct_end(st, classify_direct_end(lived, lost, true, &P), i * 1_000, &P);
+            assert_eq!(c, None);
+            st = next;
+            assert!(!prefers_webrtc(&st, i * 1_000));
+        }
+        // A command process killed twice (same idle timeout on our side) is
+        // not a link to the device's daemon and counts nothing.
+        let mut st = DirectFlap::default();
+        for at in [1_000, 2_000, 3_000] {
+            let (next, c) = note_direct_end(st, classify_direct_end(20_000, true, false, &P), at, &P);
+            assert_eq!(c, None);
+            st = next;
+        }
+        assert_eq!(st, DirectFlap::default());
+    }
+
+    #[test]
+    fn strikes_far_apart_do_not_add_up() {
+        let gap = DIRECT_FLAP_STRIKE_WINDOW_MS + 1;
+        let (st, entered) = fold(&[(1_000, 25_000, true), (1_000 + gap, 25_000, true)]);
+        assert_eq!(entered, vec![None, None]);
+        assert_eq!(st.strikes, 1);
+        assert!(!prefers_webrtc(&st, 1_000 + gap));
+    }
+
+    #[test]
+    fn a_proven_path_clears_strikes_and_probation() {
+        let (st, _) = fold(&[(1_000, 25_000, true), (2_000, DIRECT_PROVEN_MS, true)]);
+        assert_eq!(st, DirectFlap::default(), "a link that held 10 min proved the path");
+        let (st, _) = fold(&[
+            (1_000, 25_000, true),
+            (2_000, 25_000, true),
+            (2_000 + DIRECT_COOLDOWN_BASE_MS, DIRECT_PROVEN_MS, false),
+        ]);
+        assert_eq!(st, DirectFlap::default());
+    }
+
+    #[test]
+    fn an_end_between_the_windows_neither_strikes_nor_proves() {
+        // #892 also had losses at 61-79 s: not strikes, but no proof either,
+        // so they must not wipe the strike before them.
+        let (st, entered) = fold(&[(1_000, 25_000, true), (60_000, 65_000, true), (90_000, 26_000, true)]);
+        assert_eq!(entered, vec![None, None, Some(DIRECT_COOLDOWN_BASE_MS)]);
+        assert!(prefers_webrtc(&st, 90_000));
+    }
+
+    #[test]
+    fn probation_recools_on_one_death_and_doubles_to_the_cap() {
+        let mut at = 0u64;
+        let mut st = DirectFlap::default();
+        let mut lengths = Vec::new();
+        // Two strikes enter the first cooldown...
+        for _ in 0..2 {
+            at += 30_000;
+            let (n, c) = note_direct_end(st, DirectEnd::EarlyLoss, at, &P);
+            st = n;
+            if let Some(c) = c {
+                lengths.push(c);
+            }
+        }
+        // ...then each upgrade that dies early again re-enters at once.
+        for _ in 0..6 {
+            at = st.cooled_until_ms.unwrap() + 30_000;
+            let (n, c) = note_direct_end(st, DirectEnd::EarlyLoss, at, &P);
+            st = n;
+            lengths.push(c.expect("on probation one early death re-cools"));
+        }
+        assert_eq!(
+            lengths,
+            vec![
+                30 * 60_000,
+                60 * 60_000,
+                120 * 60_000,
+                240 * 60_000,
+                240 * 60_000,
+                240 * 60_000,
+                240 * 60_000
+            ]
+        );
+        assert_eq!(cooldown_ms(u32::MAX, &P), DIRECT_COOLDOWN_CAP_MS);
+    }
+
+    #[test]
+    fn a_petname_always_wins_over_the_claimed_uid() {
+        assert_eq!(flap_keys(Some("u1"), Some("Mac")), vec!["name:mac".to_string()]);
+        assert_eq!(flap_keys(Some("u1"), None), vec!["uid:u1".to_string()]);
+        assert_eq!(flap_keys(None, Some("Mac")), vec!["name:mac".to_string()]);
+        assert!(flap_keys(Some(""), Some("")).is_empty());
+        assert!(flap_keys(None, None).is_empty());
+    }
+
+    /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
+    /// against these functions, so the properties the model proves are
+    /// properties of the code that runs. A literal relative `include_str!`
+    /// (test-only, so a packaged library build never reads it), which also
+    /// makes the vectors file an input of the peerloop CI shard
+    /// (`scripts/ci_impact.py`) without opening the crate to every change.
+    #[test]
+    fn model_vectors() {
+        use serde_json::Value;
+        let doc: Value = serde_json::from_str(include_str!("../../../proofs/link_manager_vectors.json"))
+            .expect("vectors json");
+        let opt = |v: &Value| v.as_u64();
+        let mut steps = 0usize;
+        for seq in doc["flap"].as_array().unwrap() {
+            let mut st = DirectFlap::default();
+            let mut now = doc["start_ms"].as_u64().unwrap();
+            for step in seq.as_array().unwrap() {
+                let s = step.as_array().unwrap();
+                now += s[0].as_u64().unwrap();
+                let end = classify_direct_end(s[1].as_u64().unwrap(), s[2] == 1, s[3] == 1, &P);
+                let want_end = match s[4].as_str().unwrap() {
+                    "early" => DirectEnd::EarlyLoss,
+                    "proven" => DirectEnd::Proven,
+                    _ => DirectEnd::Neutral,
+                };
+                assert_eq!(end, want_end, "classify differs from the model at {step}");
+                let (next, entered) = note_direct_end(st, end, now, &P);
+                st = next;
+                assert_eq!(entered, opt(&s[5]), "cooldown entered differs at {step}");
+                assert_eq!(
+                    (st.strikes as u64, st.last_strike_ms, st.level as u64, st.cooled_until_ms),
+                    (s[6].as_u64().unwrap(), opt(&s[7]), s[8].as_u64().unwrap(), opt(&s[9])),
+                    "state differs from the model at {step}"
+                );
+                assert_eq!(prefers_webrtc(&st, now), s[10] == 1, "prefers_webrtc differs at {step}");
+                steps += 1;
+            }
+        }
+        let mut cases = 0usize;
+        for case in doc["warm"].as_array().unwrap() {
+            let c = case.as_array().unwrap();
+            let specs: Vec<Vec<String>> = c[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l.as_str().unwrap().split('/').map(String::from).collect())
+                .collect();
+            let links: Vec<WarmLinkView<'_>> = specs
+                .iter()
+                .map(|f| WarmLinkView {
+                    pid: &f[0],
+                    petname: Some(&f[1]),
+                    name: &f[1],
+                    live: f[2] == "1",
+                    held: f[3] == "1",
+                })
+                .collect();
+            let roster_ids: Vec<&str> = c[1].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let roster: Vec<WarmRosterView<'_>> = roster_ids
+                .iter()
+                .map(|pid| WarmRosterView { pid, name: Some("user@mac"), channel: Some("ch") })
+                .collect();
+            let got = warm_decide("mac", Some("ch"), &links, &roster, c[2].as_u64().unwrap() as usize);
+            let want = match (c[3].as_str().unwrap(), c[4].as_str()) {
+                ("skip", Some(p)) => WarmDecision::Skip { pid: p.into() },
+                ("wait", Some(p)) => WarmDecision::Wait { pid: p.into() },
+                ("establish", Some(p)) => WarmDecision::Establish { pid: p.into() },
+                ("absent", None) => WarmDecision::Absent,
+                other => panic!("bad vector {other:?}"),
+            };
+            assert_eq!(got, want, "warm_decide differs from the model for {case}");
+            cases += 1;
+        }
+        assert!(steps > 1000 && cases > 1000, "vectors too few to mean anything: {steps} steps, {cases} cases");
+    }
+
+    fn wl<'a>(pid: &'a str, live: bool, held: bool) -> WarmLinkView<'a> {
+        WarmLinkView { pid, petname: Some("mac"), name: "mac", live, held }
+    }
+
+    fn wr(pid: &str) -> WarmRosterView<'_> {
+        WarmRosterView { pid, name: Some("user@mac"), channel: Some("ch") }
+    }
+
+    #[test]
+    fn warm_hold_skips_only_a_held_daemon_link() {
+        let roster = [wr("sid-daemon"), wr("sid-cli")];
+        // A held link to the daemon: skip.
+        assert_eq!(
+            warm_decide("mac", Some("ch"), &[wl("sid-daemon", true, true)], &roster, 0),
+            WarmDecision::Skip { pid: "sid-daemon".into() }
+        );
+        // Only a CLI's link (carrying, not the daemon): dial the daemon's sid,
+        // and never the CLI's, whatever the rotation.
+        for r in 0..4 {
+            assert_eq!(
+                warm_decide("mac", Some("ch"), &[wl("sid-cli", true, false)], &roster, r),
+                WarmDecision::Establish { pid: "sid-daemon".into() }
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_in_flight_is_left_alone_but_does_not_block_another_sid() {
+        // #246: the in-flight build's own sid is never re-dialled...
+        let roster = [wr("sid-ghost")];
+        assert_eq!(
+            warm_decide("mac", Some("ch"), &[wl("sid-ghost", true, false)], &roster, 0),
+            WarmDecision::Wait { pid: "sid-ghost".into() }
+        );
+        // ...but the device's daemon on another sid is dialled (#892).
+        let roster = [wr("sid-ghost"), wr("sid-daemon")];
+        for r in 0..4 {
+            assert_eq!(
+                warm_decide("mac", Some("ch"), &[wl("sid-ghost", true, false)], &roster, r),
+                WarmDecision::Establish { pid: "sid-daemon".into() }
+            );
+        }
+        // Nothing present and nothing live: absent.
+        assert_eq!(warm_decide("mac", Some("ch"), &[], &[], 0), WarmDecision::Absent);
     }
 
     #[test]

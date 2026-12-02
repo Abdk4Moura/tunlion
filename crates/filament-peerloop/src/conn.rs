@@ -635,6 +635,24 @@ impl LinkPetname for Link {
     }
 }
 
+/// How long a sid the retry ladder gave up on stays retired from the
+/// re-announce paths (`Conn::sid_retired`) the first time: 2 minutes,
+/// doubling each time the same sid is retired again, up to
+/// [`RETIRED_SID_TTL_CAP`]. Short at first on purpose (CONTRACT.md I-GAP): a
+/// UDP/TURN outage of a couple of minutes exhausts both ends' ladders and
+/// retires each end's sid on the other, and the re-adoption that follows the
+/// TTL is the recovery; a sid that never answers backs off to one ladder per
+/// half hour.
+pub const RETIRED_SID_TTL: Duration = Duration::from_secs(2 * 60);
+pub const RETIRED_SID_TTL_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// The retirement window for a sid retired `level` times before. Pure.
+pub fn retired_sid_ttl(level: u32) -> Duration {
+    RETIRED_SID_TTL
+        .saturating_mul(1u32 << level.min(16))
+        .min(RETIRED_SID_TTL_CAP)
+}
+
 /// How long a command waits on a known device with NO presence before saying
 /// it may simply be offline (it keeps waiting until its own timeout).
 pub const OFFLINE_HINT_AFTER: Duration = Duration::from_secs(5);
@@ -1203,6 +1221,11 @@ impl Conn {
                 upgrade_probe: SimHashMap::default(),
                 iface_snapshot: Vec::new(),
                 in_flight_since: SimHashMap::default(),
+                direct_flap: SimHashMap::default(),
+                flap_params: stall::direct_flap_params(),
+                flap_committed: SimHashSet::default(),
+                departed: SimHashSet::default(),
+                proven_uids: SimHashMap::default(),
             },
             direct_ok: direct_permitted(relay_only, direct_ok),
             local_port: None,
@@ -1757,7 +1780,68 @@ impl Conn {
     /// from that sid). A device that comes back does so on a NEW sid, which is
     /// neither, so a laptop that slept is re-warmed as soon as it reappears.
     fn warm_dialable(&self, pid: &str) -> bool {
-        !self.digest.roster_absent.contains_key(pid) && !self.digest.suppressed_digest_adoptions.contains(pid)
+        !self.digest.roster_absent.contains_key(pid) && !self.sid_retired(pid)
+    }
+
+    /// Has the retry ladder given up on this sid (`STALL-LADDER-EXHAUSTED`, or
+    /// evicted at the link cap)? A retired sid is dialled by nothing that
+    /// signaling merely re-announces: not digest adoption, not warm-hold, and
+    /// not the known-peer or channel-digest arrival, which the server re-pushes
+    /// on every (re)subscribe and sync tick (#892: one never-answering sid was
+    /// re-adopted ~8 s after each of 32 exhaustions, an hour of ladders). It
+    /// comes back only when that sid itself signals us (`note_sid_contact`); a
+    /// device that really returns does so on a NEW sid, which is not retired.
+    ///
+    /// The re-announce paths honour the retirement for `retired_sid_ttl`
+    /// (2 minutes, doubling per re-retirement of the same sid, capped at 30),
+    /// not forever: a sid that stays on signaling while its transport is
+    /// broken both ways (both ends exhausted, neither signals) would
+    /// otherwise never be dialled again until one end's signaling reconnects
+    /// (I-GAP). After the window the roster re-adoption runs as before and is
+    /// the recovery. Digest adoption keeps its own suppression
+    /// (`match_adoption_source`).
+    pub fn sid_retired(&self, pid: &str) -> bool {
+        self.digest.suppressed_digest_adoptions.contains(pid)
+            && self
+                .digest
+                .retired_at
+                .get(pid)
+                .is_none_or(|(at, level)| at.elapsed() < retired_sid_ttl(*level))
+    }
+
+    /// The retry ladder (or the link cap) gave up on `pid`: retire it, for
+    /// longer each time the same sid is given up on again. The level survives
+    /// the re-adoption a lapsed window allows (that is a re-announce, not the
+    /// sid answering); only `note_sid_contact` or the sid leaving resets it.
+    pub(super) fn retire_sid(&mut self, pid: &str) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let level = self
+            .digest
+            .retired_at
+            .get(pid)
+            .map_or(0, |(_, level)| level.saturating_add(1));
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
+    }
+
+    /// File a presence entry (`{id, name, uid, channel}`) in the roster
+    /// before dialling it, as the adoption that follows would. A dial that
+    /// builds its WebRTC link at once (a #892 cooldown's relay-committed
+    /// branch) builds it from this entry, and the pair-proof MAC is keyed on
+    /// the peer's uid in it: from a bare `{id, name}` the proof fails on both
+    /// ends. Not for our own id or an empty one.
+    pub fn file_roster_entry(&mut self, v: &Value) {
+        let Some(pid) = v["id"].as_str().filter(|p| !p.is_empty() && *p != self.my_id) else {
+            return;
+        };
+        self.roster.insert(pid.to_string(), v.clone());
+    }
+
+    /// The sid `pid` sent us a signal: it is there. Lift its retirement.
+    pub fn note_sid_contact(&mut self, pid: &str) {
+        self.digest.retired_at.remove(pid);
+        if self.digest.suppressed_digest_adoptions.remove(pid) {
+            self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
+        }
     }
 
     /// What link `pid` holds and how long it has been up, for log lines.
@@ -1947,6 +2031,9 @@ impl Conn {
     /// queued on it.
     #[track_caller]
     fn unlink(&mut self, pid: &str) -> (Option<Link>, Option<LinkEvents>) {
+        // #892: every link leaves through here, so this is where a direct
+        // path's end is counted (early loss, proof, or nothing).
+        self.note_direct_link_end(pid);
         // A drop is an invalidation: a candidate still building for this peer
         // must not publish after the link it was replacing is gone.
         self.cancel_build(pid);
@@ -2167,6 +2254,7 @@ impl Conn {
                         petname: link_petname(l),
                         name: &l.name,
                         live: self.has_live_transport(pid),
+                        held: l.verified_name.is_some() && l.peer_daemon && self.link_carries(pid),
                     })
                     .collect();
                 // Only sids presence still vouches for and the ladder has not
@@ -2206,6 +2294,16 @@ impl Conn {
                         .unwrap_or_default();
                     self.log.debug(&format!(
                         "warm-hold: skip '{peer}' (link {pid} to it is live) principal={kind} sibling={sibling}"
+                    ));
+                    continue;
+                }
+                WarmDecision::Wait { pid } => {
+                    // Not the device's daemon yet (a build still in flight,
+                    // or a command process's link), and no other sid of the
+                    // device to dial. Nothing is settled or torn down.
+                    self.log.debug(&format!(
+                        "warm-hold: wait '{peer}' (link {pid} is {}, not a held daemon link)",
+                        self.link_kind(&pid)
                     ));
                     continue;
                 }
@@ -2290,6 +2388,12 @@ impl Conn {
             return false;
         };
         self.digest.roster_absent.remove(pid);
+        // The sid is gone from signaling for good: its retirement level is
+        // moot, and a direct link to it ends by its departure, not its path.
+        self.digest.retired_at.remove(pid);
+        let pid_owned = pid.to_string();
+        self.note_sid_departed(&pid_owned);
+        let pid = pid_owned.as_str();
         // Only a link that carries traffic keeps the entry. An attempt still
         // in flight toward a sid the server just reported gone cannot finish
         // (its signals are refused), and keeping the entry for it is what let
@@ -2298,6 +2402,7 @@ impl Conn {
             return false;
         }
         self.direct.webrtc_only.remove(pid);
+        self.direct.cooldown_hinted.remove(pid);
         let removed = self.roster.remove(pid).is_some();
         if removed {
             self.log.debug(&format!("roster: forgot {pid} (known-peer-left)"));
@@ -2412,6 +2517,9 @@ impl Conn {
         let Some(pid_val) = v["id"].as_str() else {
             return false;
         };
+        // #892: a direct link to a sid that left ends by the departure, not
+        // by its path (a restarted daemon sends no QUIC close).
+        self.note_sid_departed(pid_val);
         // A force/revoked departure is an IMMEDIATE teardown order. It must not
         // be swallowed by a hand-over already in flight: clear BOTH once-only
         // markers first, so the queued barrier and the controls it carried can
@@ -2476,6 +2584,7 @@ impl Conn {
         let pid = pid_val.to_string();
         self.roster.remove(&pid);
         self.direct.webrtc_only.remove(&pid);
+        self.direct.cooldown_hinted.remove(&pid);
         if let Some(_state) = self.builds.builds.get(&pid) {
             #[cfg(feature = "test-hooks")]
             let generation = format!(" gen={}", _state.generation);

@@ -677,6 +677,19 @@ impl Ev {
     }
 }
 
+/// How long a transport's network path has lived, and whether the network
+/// ended it (see `Transport::path_life`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathLife {
+    /// Milliseconds from the transport's birth to the loss when `lost`, else
+    /// to now.
+    pub lived_ms: u64,
+    /// The path was lost to the network: QUIC idle timeout (no keepalive
+    /// answered for the idle window), a reset, or a read error. A close that
+    /// either end chose (a one-shot finishing, a supersede) is not a loss.
+    pub lost: bool,
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn send_control(&self, msg: &Value) -> Result<()>;
@@ -775,6 +788,16 @@ pub trait Transport: Send + Sync {
     /// end sends no keepalive, and direct QUIC has its own keepalive verdict
     /// in `is_alive`. See `DC_PEER_SILENT`.
     fn keepalive_silence_ms(&self) -> Option<u64> {
+        None
+    }
+    /// The life of this transport's network PATH, for the per-device direct
+    /// flap memory (`link_manager::DirectFlap`): how long it has lived, and
+    /// whether it ended because the network lost it (an idle timeout, a
+    /// reset, a read error) rather than by a close either end chose. `None`
+    /// for a transport that does not track it; only direct QUIC does, since
+    /// only direct QUIC is chosen over a path the flap memory can steer away
+    /// from.
+    fn path_life(&self) -> Option<PathLife> {
         None
     }
     /// Latch this transport dead from outside: a caller judged it unable to

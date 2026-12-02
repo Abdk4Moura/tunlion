@@ -77,14 +77,25 @@ impl RecvLoop<'_> {
             if host.is_self_uid(&conn.my_uid, p["uid"].as_str()) {
                 continue;
             }
+            // #892: a sid the retry ladder gave up on is not re-adopted
+            // because the server's digest still lists it, for its retirement
+            // window only (`Conn::sid_retired`: 2 minutes, doubling per
+            // re-retirement to 30). After it, this channel-digest recovery runs
+            // as before and is what re-links a device whose transport broke
+            // both ways while its signaling session held (CONTRACT.md I-GAP).
+            if conn.sid_retired(p["id"].as_str().unwrap_or_default()) {
+                continue;
+            }
             if let Some((name, secret)) = devices.iter().find(|(_, s)| {
                 host.channel_of(s) == p["channel"].as_str().unwrap_or_default()
             }) {
                 let pid = p["id"].as_str().unwrap_or_default().to_string();
                 let (name, secret) = (name.clone(), secret.clone());
+                conn.file_roster_entry(p);
                 conn.start_direct(&pid, &name, &secret).await;
-                // Channel-digest recovery remains intentionally outside
-                // the room give-up suppression scope.
+                // Channel-digest recovery stays outside the room give-up
+                // suppression (`match_adoption_source`); only the bounded
+                // retirement window above holds it back.
                 let r = conn.maybe_adopt(p, true).await;
                 peer_step(daemon, &pid, "channel-digest adoption", r, log.as_ref())?;
                 if let Some(l) = conn.link_mut(&pid) {
@@ -535,6 +546,17 @@ impl RecvLoop<'_> {
         if code_only {
             return Ok(Step::NextPass);
         }
+        // #892: the server re-pushes `known-peer` on every (re)subscribe and
+        // sync tick. That is not the sid making contact, so a sid whose retry
+        // ladder was exhausted stays retired here: re-adopting it (this path
+        // used to call `maybe_adopt`, a Contact, which lifted the retirement)
+        // restarted a fresh five-attempt ladder ~8 s after each exhaustion,
+        // 32 times in an hour, for a sid that never answered. The device
+        // returning on a new sid is not affected.
+        if let Some(pid) = v["id"].as_str().filter(|p| conn.sid_retired(p)) {
+            log.trace(&format!("known-peer {pid} re-announced; its retry ladder was exhausted, not re-adopting"));
+            return Ok(Step::NextPass);
+        }
         // Dialing on a held secret is admitting it (a direct link is born
         // trusted on that MAC), so match against the store as it is NOW,
         // not as it was at start: a forgotten device must not be dialed.
@@ -606,6 +628,7 @@ impl RecvLoop<'_> {
             }
             // rung-1: known device = both CLIs; try direct QUIC first.
             let (n, sec) = (n.clone(), sec.clone());
+            conn.file_roster_entry(&v);
             conn.start_direct(&pid, &n, &sec).await;
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
@@ -712,6 +735,7 @@ impl RecvLoop<'_> {
                         FLEET_ARM_COOLDOWN,
                     ) {
                         fleet_arm_at.insert(pid.clone(), now);
+                        conn.file_roster_entry(&v);
                         conn.start_direct_fleet(&pid, &rv).await;
                     } else {
                         log.debug(&format!(
@@ -814,6 +838,9 @@ impl RecvLoop<'_> {
         let st = &mut **st;
         if conn.stage_signal(&v) { return Ok(Step::NextPass); }
         let from = v["from"].as_str().unwrap_or_default().to_string();
+        // A signal FROM a sid is that sid making contact (the envelope's
+        // `from` is server-stamped): a retired sid is adoptable again.
+        conn.note_sid_contact(&from);
         let data = v["data"].clone();
         // A browser's PeerLink sends its transport hint BEFORE any SDP.
         // Apply it here, in the same ordered signal path as the offer,

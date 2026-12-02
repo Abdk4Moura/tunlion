@@ -144,6 +144,17 @@
       ]
     },
     {
+      "path": "cli/tests/direct-flap-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/debug/tunlion bash cli/tests/direct-flap-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/core-send-e2e-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_SEND_BIN=target/release/send-code bash cli/tests/core-send-e2e-gates.sh",

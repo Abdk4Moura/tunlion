@@ -1241,7 +1241,7 @@ impl Conn {
         // episode at attempt 0) until the sid itself makes contact. Without
         // this an evicted departed sid was re-dialled by warm-hold seconds
         // later and its ladder never got to exhaust.
-        self.digest.suppressed_digest_adoptions.insert(victim.clone());
+        self.retire_sid(&victim);
         self.drop_link(&victim);
         true
     }
@@ -1350,6 +1350,15 @@ impl Conn {
         );
         if let Some(episode) = carried {
             self.restore_stuck_episode(&built.peer_id, episode);
+        }
+        // #892: a WebRTC link for a relay-committed pid has the upgrade
+        // prober as its only way back to direct, however it was built: by
+        // our own dial, or as the responder to the peer's re-dial (which
+        // installs before our dial's relay branch ever runs). Arm it here,
+        // held to a running flap cooldown's end.
+        if self.resil.relay_committed.contains(&built.peer_id) {
+            let until = self.direct_cooldown_for(&built.peer_id, None);
+            self.rearm_committed_prober(&built.peer_id, until);
         }
         if built.active_on_apply || pending_active || selected_while_building {
             self.active = Some(built.peer_id.clone());
@@ -1952,7 +1961,7 @@ impl Conn {
                 Tone::Dim,
                 &format!("dropping peer (connection {why} after {attempts} attempts)"),
             ));
-            self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+            self.retire_sid(pid);
             self.drop_link(pid);
             return Ok(was_active);
         }

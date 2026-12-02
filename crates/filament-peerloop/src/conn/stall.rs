@@ -72,6 +72,62 @@ pub struct ResilienceState {
     /// the bytes-moved watchdog measures silence since the transfer began, not
     /// since the link was opened. See `detect_stall`.
     pub in_flight_since: SimHashMap<String, Instant>,
+    /// #892: per-DEVICE direct flap memory (`link_manager::DirectFlap`), keyed
+    /// by `link_manager::flap_key`. Early losses of the direct path to a
+    /// device's daemon put it in a cooldown during which its links are built
+    /// on WebRTC (`start_direct_inner`); the upgrade prober brings it back to
+    /// direct after the cooldown, through the verify window. Daemon memory
+    /// only: a restart forgets it, which costs at most two more flaps.
+    pub direct_flap: SimHashMap<String, crate::link_manager::DirectFlap>,
+    /// The flap memory's tunables (`direct_flap_params`).
+    pub flap_params: crate::link_manager::FlapParams,
+    /// The subset of `relay_committed` that a flap COOLDOWN committed (as
+    /// opposed to a stall-ladder escalation). Only these are lifted when the
+    /// cooldown ends with no prober left (`lift_expired_flap_commitments`).
+    pub flap_committed: SimHashSet<String>,
+    /// Sids that left signaling while a direct link to them was up
+    /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
+    pub departed: SimHashSet<String>,
+    /// uid -> petname, recorded only where the uid is BOUND to a proof: a
+    /// verified pair-proof, whose MAC covers the uid the prover announced
+    /// (`proof_for`). That binds the announced uid to a holder of the pair
+    /// secret; it does not prove the uid is that device's install id. Lets a
+    /// dial that carries only a uid (a fleet dial before fleet-hello) honour
+    /// the cooldown of the named device that bound it. A uid merely announced
+    /// in presence maps to nothing. Binding to a cert-verified identity is #900.
+    pub proven_uids: SimHashMap<String, String>,
+}
+
+/// The flap memory's tunables: `FlapParams::DEFAULT`. A `--features
+/// test-hooks` build (the gates' binary) also reads
+/// `TUNLION_DIRECT_COOLDOWN_MS` (the first cooldown; the cap is never below
+/// it) and `TUNLION_DIRECT_EARLY_DEATH_MS`, so a gate need not wait 30
+/// minutes. A release build has no knob: the constants in `link_manager`
+/// are the rule.
+#[cfg(not(feature = "test-hooks"))]
+pub fn direct_flap_params() -> crate::link_manager::FlapParams {
+    crate::link_manager::FlapParams::DEFAULT
+}
+
+/// See the release-build twin above.
+#[cfg(feature = "test-hooks")]
+pub fn direct_flap_params() -> crate::link_manager::FlapParams {
+    let env_ms = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    };
+    let mut p = crate::link_manager::FlapParams::DEFAULT;
+    if let Some(base) = env_ms("TUNLION_DIRECT_COOLDOWN_MS") {
+        p.base_ms = base;
+        p.cap_ms = p.cap_ms.max(base);
+    }
+    if let Some(early) = env_ms("TUNLION_DIRECT_EARLY_DEATH_MS") {
+        p.early_ms = early;
+        p.proven_ms = p.proven_ms.max(early);
+    }
+    p
 }
 
 /// P0: one peer's stall-repair episode state.
@@ -121,6 +177,12 @@ pub struct UpgradeProbe {
     pub token: Option<net::AttemptId>,
     /// Immutable authorization snapshot copied from the probe's DirectPending.
     pub auth: Option<DirectAuth>,
+    /// The follower end of a pair has pushed its due probe back once
+    /// (`tick_upgrade_prober`'s leader rule); cleared when it fires.
+    pub deferred: bool,
+    /// This end committed only to answer the peer's probe (UPGRADE-JOIN);
+    /// a failed probe un-commits it (`mark_probe_failed`).
+    pub joined: bool,
 }
 
 impl UpgradeProbe {
@@ -134,6 +196,8 @@ impl UpgradeProbe {
             verify_last_idle: u64::MAX,
             token: None,
             auth: None,
+            deferred: false,
+            joined: false,
         }
     }
 }
@@ -658,6 +722,9 @@ impl Conn {
         // the known-bad direct path can't keep winning the race and re-freezing
         // while the relay link tries to form (the exact thrash the sim exposed).
         self.resil.relay_committed.insert(pid.to_string());
+        // From here it is an escalation, not a cooldown commitment: it must
+        // not be lifted when a flap cooldown ends.
+        self.resil.flap_committed.remove(pid);
         let Some(l) = self.links.get(pid) else { return };
         let info = l.info.clone();
         let known = l.expected_secret.clone();
@@ -711,7 +778,7 @@ impl Conn {
     /// sessions (the `up`/`up --shell` daemon acceptor; a transfer flagged
     /// interactive via `TUNLION_WARM_STANDBY=1`). Gated off by the kill switch
     /// and by `--no-relay` (which never reaches relay anyway).
-    fn upgrade_eligible(&self) -> bool {
+    pub(super) fn upgrade_eligible(&self) -> bool {
         self.resil.warm_standby && net::upgrade_prober_enabled() && !self.host.relay_forbidden()
     }
 
@@ -737,6 +804,18 @@ impl Conn {
         let Some(up) = self.resil.upgrade_probe.get_mut(pid) else {
             return;
         };
+        if up.joined {
+            // We committed only to answer the peer's probe (UPGRADE-JOIN).
+            // That upgrade failed: go back to how this end was before the
+            // join, an uncommitted WebRTC link, rather than stay committed
+            // to a relay this end never chose.
+            self.resil.upgrade_probe.remove(pid);
+            self.resil.relay_committed.remove(pid);
+            self.log.debug(&format!(
+                "tunlion: UPGRADE-JOIN peer={pid}: the joined upgrade failed, uncommitted again"
+            ));
+            return;
+        }
         up.attempt = up.attempt.saturating_add(1);
         up.standby = None;
         up.verify_started = None;
@@ -757,6 +836,9 @@ impl Conn {
     /// disturbing it. Also detects a local interface change (`iface_snapshot`) and
     /// re-probes IMMEDIATELY, the "walked home onto wifi" trigger.
     pub async fn tick_upgrade_prober(&mut self) {
+        // Before the prober's own gates: a cooldown commitment must end even
+        // in a session where the prober cannot run.
+        self.lift_expired_flap_commitments();
         if !net::upgrade_prober_enabled() || self.host.relay_forbidden() {
             return;
         }
@@ -789,10 +871,18 @@ impl Conn {
         for pid in pids {
             // A peer that is no longer relay-committed (already upgraded or gone)
             // shouldn't be probed; drop its entry.
-            if !self.resil.relay_committed.contains(&pid) || !self.links.contains_key(&pid) {
+            // A WebRTC build still in flight for a committed peer is not
+            // "gone": the relay link is born when it installs (builds run off
+            // the loop), and disarming here left a #892 cooldown's link with
+            // no prober at all, so it never went back to direct.
+            let building = self.builds.builds.contains_key(&pid);
+            if !self.resil.relay_committed.contains(&pid) || (!self.links.contains_key(&pid) && !building) {
                 self.resil.upgrade_probe.remove(&pid);
                 let _ = self.take_direct_pending(&pid);
                 continue;
+            }
+            if !self.links.contains_key(&pid) {
+                continue; // the relay link is still being built
             }
             // VERIFYING: a standby connected, judge it before scheduling anything.
             let verifying = self
@@ -824,6 +914,34 @@ impl Conn {
             }
             if !due {
                 continue;
+            }
+            // #892: a device cooling down after direct flaps stays on WebRTC
+            // until its cooldown ends; the probe is pushed to that moment.
+            if let Some(until) = self.direct_cooldown_for(&pid, None) {
+                if let Some(up) = self.resil.upgrade_probe.get_mut(&pid) {
+                    up.next_at = Some(until);
+                }
+                continue;
+            }
+            // When BOTH ends are committed (a #892 cooldown cools both ends at
+            // the same deaths, so their probes come due together), two probes
+            // fired at once race two QUIC connections, each end keeps a
+            // different one and closes the other's standby, and the answers
+            // re-arm each other in a loop (measured in the gate: a probe every
+            // 0.5 s, none held). So the end with the smaller signaling id
+            // leads; the other answers the leader's probes
+            // (`answer_upgrade_probe`) and fires its own only a steady interval
+            // after it came due, which still covers a leader that never
+            // committed (it joins, see `answer_upgrade_probe`).
+            if !self.my_id.is_empty() && self.my_id.as_str() > pid.as_str() {
+                if let Some(up) = self.resil.upgrade_probe.get_mut(&pid) {
+                    if !up.deferred {
+                        up.deferred = true;
+                        up.next_at = Some(now + Duration::from_millis(net::upgrade_steady_ms()));
+                        continue;
+                    }
+                    up.deferred = false;
+                }
             }
             // Fire a probe: dial direct ALONGSIDE the relay link.
             let known = self.links.get(&pid).and_then(|l| l.expected_secret.clone());
@@ -893,6 +1011,10 @@ impl Conn {
             VerifyAction::StartWindow => {
                 up.verify_started = Some(Instant::now());
                 up.verify_last_idle = idle;
+                self.log.debug(&format!(
+                    "tunlion: UPGRADE-VERIFY peer={pid}: direct standby connected, \
+                     it must hold {verify_ms} ms before the cutover"
+                ));
                 return;
             }
             // Regressed: control send failed OR the path went idle past the guard.
@@ -902,6 +1024,10 @@ impl Conn {
                 self.log.debug(&self.log.paint(
                     Tone::Warn,
                     "  direct path connected but didn't hold, staying on relay (no flap)",
+                ));
+                self.log.debug(&format!(
+                    "tunlion: UPGRADE-DISCARD peer={pid} beat_ok={beat_ok} idle_ms={idle} dead={}",
+                    standby.is_dead()
                 ));
                 self.take_direct_pending(pid);
                 self.mark_probe_failed(pid);
@@ -990,6 +1116,7 @@ impl Conn {
         // Clear the relay commitment FIRST so the new direct link isn't treated as
         // a known-bad path and so a future stall can escalate cleanly again.
         self.resil.relay_committed.remove(pid);
+        self.resil.flap_committed.remove(pid);
         self.relay_only = false;
         self.resil.upgrade_probe.remove(pid);
         // Transfer the matching producer; never raw-remove another pending.
@@ -998,6 +1125,13 @@ impl Conn {
         // link/transport (drop_link tears down the WebRTC peer). adopt the new
         // transport via the same direct-link shape adopt_direct builds, but reusing
         // the existing identity so the session is preserved across the swap.
+        // Same pid, same far-end process: what it said it is (its daemon
+        // caps) and its install uid stay true across the swap. Captured
+        // BEFORE the drop: `adopt_direct_transport` reads `peer_daemon` off
+        // the link it is replacing, which `drop_link` has already removed, so
+        // an upgraded daemon link used to come back as a command link (no
+        // warm placement, no warm-hold hold, no flap accounting, #892).
+        let carried_far_end = self.links.get(pid).map(|l| (l.peer_daemon, l.uid.clone()));
         self.drop_link(pid);
         let adopted = self.adopt_direct_transport(
             pid,
@@ -1013,6 +1147,12 @@ impl Conn {
             DirectAdoption::Duplicate => return,
             DirectAdoption::Rejected => return,
         };
+        if let (Some((daemon, uid)), Some(l)) = (carried_far_end, self.links.get_mut(pid)) {
+            l.peer_daemon |= daemon;
+            if l.uid.is_none() {
+                l.uid = uid;
+            }
+        }
         if let Some(k) = tkey {
             self.spawn_direct_workers(pid, &t, k);
         }
@@ -1274,5 +1414,226 @@ impl Conn {
             Tone::Dim,
             "  direct path connected, verifying it holds before upgrading...",
         ));
+    }
+}
+
+// ============================================================================
+// #892 DIRECT FLAP MEMORY: the Conn half. The rule is pure, in
+// `link_manager` (`classify_direct_end`, `note_direct_end`, `prefers_webrtc`);
+// this records what the links show and applies the answer through the
+// existing relay commitment and upgrade prober.
+// ============================================================================
+impl Conn {
+    /// The flap-memory key of the device behind `pid` (`link_manager::flap_keys`):
+    /// its petname (the link's proven or dialled one, else `name`), else the
+    /// peer's install uid (from its link, else its roster entry), never both.
+    /// A fleet link's placeholder name is never a petname.
+    pub(super) fn flap_keys_for(&self, pid: &str, name: Option<&str>) -> Vec<String> {
+        let link = self.links.get(pid);
+        let uid = link
+            .and_then(|l| l.uid.clone())
+            .or_else(|| self.roster.get(pid).and_then(|v| v["uid"].as_str().map(String::from)));
+        let petname = link
+            .and_then(|l| {
+                l.verified_name
+                    .clone()
+                    .or_else(|| l.expected_secret.as_ref().map(|(n, _)| n.clone()))
+            })
+            .or_else(|| name.map(String::from))
+            .filter(|n| n != crate::limits::FLEET_LINK_NAME)
+            // A dial with no petname (a fleet dial) resolves the uid to the
+            // name a pair-proof bound it to, never to a name the uid claims.
+            .or_else(|| uid.as_ref().and_then(|u| self.resil.proven_uids.get(u).cloned()));
+        crate::link_manager::flap_keys(uid.as_deref(), petname.as_deref())
+    }
+
+    /// If the device behind `pid` is cooling down after direct flaps (under
+    /// any of its keys), when its cooldown ends.
+    pub(super) fn direct_cooldown_for(&self, pid: &str, name: Option<&str>) -> Option<Instant> {
+        let now = filament_transport::clock::now_ms();
+        let until = self
+            .flap_keys_for(pid, name)
+            .iter()
+            .filter_map(|k| self.resil.direct_flap.get(k))
+            .filter(|st| crate::link_manager::prefers_webrtc(st, now))
+            .filter_map(|st| st.cooled_until_ms)
+            .max()?;
+        Some(Instant::now() + Duration::from_millis(until.saturating_sub(now)))
+    }
+
+    /// A pair-proof just verified, over the uid the peer announced, that the
+    /// peer holds `name`'s pair secret (`proof_for` covers that uid). The uid
+    /// is bound to the proof, not proven to be the install id; a uid only
+    /// claimed in presence never gets here. Bounded: the map is cleared if it
+    /// ever grows past a few hundred devices.
+    pub fn note_proven_uid(&mut self, uid: &str, name: &str) {
+        if uid.is_empty() || name.is_empty() {
+            return;
+        }
+        if self.resil.proven_uids.len() >= 512 && !self.resil.proven_uids.contains_key(uid) {
+            self.resil.proven_uids.clear();
+        }
+        self.resil.proven_uids.insert(uid.to_string(), name.to_ascii_lowercase());
+    }
+
+    /// The sid `pid` left signaling (`known-peer-left` / `peer-left`) while
+    /// a direct link to it was up. Its process went away on purpose or the
+    /// signaling server saw its socket close (a restart, a crash the kernel
+    /// reset), so the link's end that follows is not the PATH failing: it is
+    /// recorded as a chosen end, not a strike (#892 review: a restarted
+    /// daemon sends no QUIC close, so our side reads a lost path).
+    pub fn note_sid_departed(&mut self, pid: &str) {
+        if self.links.get(pid).is_some_and(|l| l.direct) {
+            self.resil.departed.insert(pid.to_string());
+        }
+    }
+
+    /// A direct link to `pid` is going away (`unlink`): fold how its path
+    /// ended into the device's flap record. Called for every unlink; only a
+    /// direct link whose transport tracks its path (`Transport::path_life`)
+    /// says anything.
+    pub(super) fn note_direct_link_end(&mut self, pid: &str) {
+        use crate::link_manager::{DirectEnd, classify_direct_end, note_direct_end};
+        let departed = self.resil.departed.remove(pid);
+        let Some(l) = self.links.get(pid) else { return };
+        // Only the path `start_direct_inner` chooses is remembered: a LAN
+        // link rides the local network, which an internet path's NAT says
+        // nothing about, and it is adopted by the LAN listener, not chosen.
+        if !l.direct || l.lan_binding.is_some() {
+            return;
+        }
+        let Some(life) = l.transport.as_ref().and_then(|t| t.path_life()) else {
+            return;
+        };
+        let to_daemon = l.peer_daemon;
+        let p = self.resil.flap_params;
+        let mut end = classify_direct_end(life.lived_ms, life.lost, to_daemon, &p);
+        if departed && end == DirectEnd::EarlyLoss {
+            self.log.debug(&format!(
+                "tunlion: direct-flap peer={pid}: the peer left signaling first, not a strike"
+            ));
+            end = DirectEnd::Neutral;
+        }
+        let now = filament_transport::clock::now_ms();
+        for key in self.flap_keys_for(pid, None) {
+            let st = self.resil.direct_flap.get(&key).copied().unwrap_or_default();
+            let (next, entered) = note_direct_end(st, end, now, &p);
+            if next == crate::link_manager::DirectFlap::default() {
+                self.resil.direct_flap.remove(&key);
+            } else {
+                self.resil.direct_flap.insert(key.clone(), next);
+            }
+            match (end, entered) {
+                (_, Some(cooldown)) => self.log.say(&format!(
+                    "tunlion: DIRECT-COOLDOWN peer={pid} device={key} level={} for {}s: \
+                     the direct path was lost {}s after setup; new links use WebRTC, \
+                     and direct comes back only through the upgrade verify window",
+                    next.level,
+                    cooldown / 1000,
+                    life.lived_ms / 1000
+                )),
+                (DirectEnd::EarlyLoss, None) => self.log.debug(&format!(
+                    "tunlion: direct-flap strike peer={pid} device={key} strikes={} lived={}ms",
+                    next.strikes, life.lived_ms
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    /// `start_direct_inner` met a device in its flap cooldown: commit this
+    /// pid to WebRTC as a ladder escalation does (`relay_committed`; the
+    /// session's ICE policy is NOT forced to TURN, `relay_only` is left
+    /// alone), mark it as a COOLDOWN commitment (`flap_committed`, lifted by
+    /// `lift_expired_flap_commitments`), and arm the upgrade prober to first
+    /// look for direct when the cooldown ends. The caller then takes the
+    /// relay-committed branch.
+    ///
+    /// Returns false, committing nothing, when this session cannot run the
+    /// prober (`upgrade_eligible`: `relay never`, `TUNLION_UPGRADE_PROBE=0`,
+    /// a one-shot command): with no way back to direct, a commitment would
+    /// pin the sid to WebRTC for its life, so the dial stays direct-first as
+    /// before the flap memory.
+    pub(super) fn commit_flap_cooldown(&mut self, pid: &str, until: Instant) -> bool {
+        if !self.upgrade_eligible() {
+            self.log.debug(&format!(
+                "tunlion: direct-flap peer={pid}: cooling, but this session has no upgrade prober; staying direct-first"
+            ));
+            return false;
+        }
+        let newly = self.resil.relay_committed.insert(pid.to_string());
+        if newly {
+            self.resil.flap_committed.insert(pid.to_string());
+            self.log.debug(&format!(
+                "tunlion: DIRECT-COOLDOWN-SKIP peer={pid}: direct flapped for this device, using WebRTC"
+            ));
+        }
+        self.rearm_committed_prober(pid, Some(until));
+        newly
+    }
+
+    /// Tell the peer this end will not race direct to it now, with the
+    /// transport hint a WebRTC-only peer sends (`{type:"transport-hint",
+    /// direct:false}`; CONTRACT.md "Transport eligibility": a native peer may
+    /// run without direct). Without it a peer that is not cooling (a fresh
+    /// daemon, an older build) waits out its whole direct budget, falls back,
+    /// and rebuilds the WebRTC link this end already built, and the
+    /// pair-proof on the replaced connection fails (#892 gate F6). The peer
+    /// still answers our later upgrade probe (`start_direct_inner`). Bounded:
+    /// the event loop never waits on signaling.
+    pub(super) async fn send_cooldown_hint(&mut self, pid: &str) {
+        // `cooldown: true` tells the peer this end will probe for direct
+        // later, so its own `direct:false` handling still lets that upgrade
+        // probe through (unlike a browser's hint). Advisory, like the hint.
+        let hint = json!({
+            "type": "transport-hint", "v": 1, "direct": false, "cooldown": true, "uid": self.my_uid
+        });
+        let _ = tokio::time::timeout(
+            CONTROL_PROBE_BUDGET,
+            self.sio.emit("signal", json!({ "to": pid, "data": hint })),
+        )
+        .await;
+    }
+
+    /// Make sure a relay-committed `pid` has an upgrade prober, first firing
+    /// no earlier than `not_before` (a flap cooldown's end). The prober tick
+    /// removes the entry when the pid has no link and no build, so a WebRTC
+    /// link rebuilt for a committed pid (a dropped link re-dialled during the
+    /// cooldown) used to come back with no prober and never returned to
+    /// direct. Called where that rebuild starts (`start_direct_inner`).
+    pub(super) fn rearm_committed_prober(&mut self, pid: &str, not_before: Option<Instant>) {
+        if !self.upgrade_eligible() || !self.resil.relay_committed.contains(pid) {
+            return;
+        }
+        let up = self
+            .resil
+            .upgrade_probe
+            .entry(pid.to_string())
+            .or_insert_with(UpgradeProbe::armed);
+        if let (None, Some(until)) = (&up.standby, not_before) {
+            up.next_at = Some(up.next_at.map_or(until, |at| at.max(until)));
+        }
+    }
+
+    /// Lift every cooldown commitment whose cooldown has ended and that has
+    /// no prober left to bring the pid back (no `upgrade_probe` entry): the
+    /// next dial to it is ordinary again (direct first, on probation). A
+    /// commitment that still has its prober is left to it: that is the way
+    /// back through the verify window. Escalation commitments are never
+    /// touched here.
+    pub(super) fn lift_expired_flap_commitments(&mut self) {
+        let pids: Vec<String> = self.resil.flap_committed.iter().cloned().collect();
+        for pid in pids {
+            if self.direct_cooldown_for(&pid, None).is_some()
+                || self.resil.upgrade_probe.contains_key(&pid)
+            {
+                continue;
+            }
+            self.resil.flap_committed.remove(&pid);
+            self.resil.relay_committed.remove(&pid);
+            self.log.debug(&format!(
+                "tunlion: direct-flap peer={pid}: cooldown over with no prober, direct-first again"
+            ));
+        }
     }
 }
