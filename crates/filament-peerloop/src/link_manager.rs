@@ -974,18 +974,14 @@ mod tests {
 
     /// The model's answers (`proofs/link_manager_model.py --vectors`) replayed
     /// against these functions, so the properties the model proves are
-    /// properties of the code that runs. Read at run time from the repo (a
-    /// packaged crate has no `proofs/`, and then the test says so and stops).
+    /// properties of the code that runs. A literal relative `include_str!`
+    /// (test-only, so a packaged library build never reads it), which also
+    /// makes the vectors file an input of the peerloop CI shard
+    /// (`scripts/ci_impact.py`) without opening the crate to every change.
     #[test]
     fn model_vectors() {
         use serde_json::Value;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let path = root.join("proofs/link_manager_vectors.json");
-        if !root.join("proofs").is_dir() {
-            eprintln!("no proofs/ beside this crate (a packaged build): vectors not checked");
-            return;
-        }
-        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("vectors file"))
+        let doc: Value = serde_json::from_str(include_str!("../../../proofs/link_manager_vectors.json"))
             .expect("vectors json");
         let opt = |v: &Value| v.as_u64();
         let mut steps = 0usize;

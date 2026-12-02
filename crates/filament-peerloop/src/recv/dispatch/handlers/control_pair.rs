@@ -151,9 +151,12 @@ impl RecvLoop<'_> {
                 l.expected_secret = Some((n.clone(), secret.clone()));
                 crate::identity::resolve_peer_identity(l);
             }
-            // #892: the MAC just checked covers the prover's uid, so this
-            // uid is now PROVEN to be `n`: a later dial that carries only
-            // the uid (a fleet dial) honours `n`'s flap cooldown.
+            // #892: the MAC just checked covers the uid this peer ANNOUNCED
+            // (it is bound to the proof, not proven to be the install id):
+            // only a holder of `n`'s pair secret could have produced a proof
+            // over it. A later dial that carries only that uid (a fleet dial)
+            // honours `n`'s flap cooldown. Binding it to a cert-verified
+            // identity instead is #900.
             conn.note_proven_uid(&peer_uid, n);
             // #39: identity just RESOLVED on the WebRTC/relay path — verified_name
             // is set above and resolve_peer_identity populated device_pub. This is

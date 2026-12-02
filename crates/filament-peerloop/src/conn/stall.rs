@@ -88,11 +88,13 @@ pub struct ResilienceState {
     /// Sids that left signaling while a direct link to them was up
     /// (`Conn::note_sid_departed`): the link's end is not counted as a strike.
     pub departed: SimHashSet<String>,
-    /// uid -> petname, recorded only where the uid is PROVEN: a verified
-    /// pair-proof, whose MAC covers the prover's uid (`proof_for`). Lets a
+    /// uid -> petname, recorded only where the uid is BOUND to a proof: a
+    /// verified pair-proof, whose MAC covers the uid the prover announced
+    /// (`proof_for`). That binds the announced uid to a holder of the pair
+    /// secret; it does not prove the uid is that device's install id. Lets a
     /// dial that carries only a uid (a fleet dial before fleet-hello) honour
-    /// the cooldown of the named device that uid was proven to be. A uid
-    /// merely announced in presence maps to nothing.
+    /// the cooldown of the named device that bound it. A uid merely announced
+    /// in presence maps to nothing. Binding to a cert-verified identity is #900.
     pub proven_uids: SimHashMap<String, String>,
 }
 
@@ -1459,10 +1461,11 @@ impl Conn {
         Some(Instant::now() + Duration::from_millis(until.saturating_sub(now)))
     }
 
-    /// A pair-proof just verified that the peer with `uid` holds `name`'s pair
-    /// secret; the proof's MAC covers that uid (`proof_for`), so the binding
-    /// is proven, not claimed. Bounded: the map is cleared if it ever grows
-    /// past a few hundred devices.
+    /// A pair-proof just verified, over the uid the peer announced, that the
+    /// peer holds `name`'s pair secret (`proof_for` covers that uid). The uid
+    /// is bound to the proof, not proven to be the install id; a uid only
+    /// claimed in presence never gets here. Bounded: the map is cleared if it
+    /// ever grows past a few hundred devices.
     pub fn note_proven_uid(&mut self, uid: &str, name: &str) {
         if uid.is_empty() || name.is_empty() {
             return;
