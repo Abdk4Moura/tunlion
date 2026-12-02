@@ -1,0 +1,402 @@
+// tunlion's reusable native components, built on tokens.slint. The popover
+// uses them now; the app window will use the same ones.
+//
+// Every component:
+// - says what it is to a screen reader (role, label, value, state);
+// - works from the keyboard (Tab to reach it, Space or Enter to press it,
+//   Up and Down in a select), with a visible focus ring in ink;
+// - takes its colours, sizes and radii from the tokens only.
+import { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
+
+export enum ButtonKind {
+    // The one thing the person came to do: ink fill. One per view.
+    primary,
+    // Every other action: a surface with a rule.
+    secondary,
+    // A text link ("Details", "Open tunlion"), no box.
+    quiet,
+}
+
+// One choice in a select: what is sent, and what is shown.
+export struct Choice {
+    value: string,
+    label: string,
+}
+
+// The focus ring, drawn outside its parent.
+component FocusRing inherits Rectangle {
+    in property <length> radius: Radius.control;
+    // The size of the control it rings.
+    in property <length> around-width;
+    in property <length> around-height;
+    x: -(Control.ring + Control.ring-gap);
+    y: -(Control.ring + Control.ring-gap);
+    width: around-width + 2 * (Control.ring + Control.ring-gap);
+    height: around-height + 2 * (Control.ring + Control.ring-gap);
+    border-radius: radius + Control.ring + Control.ring-gap;
+    border-width: Control.ring;
+    border-color: Theme.ink;
+    accessible-role: none;
+}
+
+// The mark: an arch with the accent door.
+export component Mark inherits Rectangle {
+    in property <length> size: 20px;
+    width: size;
+    height: size;
+    accessible-role: none;
+    Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 80;
+        viewbox-height: 80;
+        commands: "M 10 80 V 26 Q 10 8 28 8 H 52 Q 70 8 70 26 V 80";
+        stroke: Theme.ink;
+        stroke-width: root.size * 16 / 80;
+        fill: transparent;
+    }
+    Rectangle {
+        x: root.size * 31 / 80;
+        y: root.size * 42 / 80;
+        width: root.size * 18 / 80;
+        height: root.size * 38 / 80;
+        background: Theme.acc;
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    // What a screen reader says, when the visible text is not enough on its
+    // own ("Decline jane's ask for shell" for "Decline").
+    in property <string> spoken;
+    in property <ButtonKind> kind: ButtonKind.secondary;
+    in property <bool> enabled: true;
+    callback clicked;
+    property <bool> primary: kind == ButtonKind.primary;
+    property <bool> quiet: kind == ButtonKind.quiet;
+    height: Control.height;
+    min-width: label.preferred-width + (quiet ? 0px : 2 * Space.s12);
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    border-radius: Radius.control;
+    border-width: quiet ? 0px : 1px;
+    border-color: primary ? Theme.ink : Theme.rule;
+    background: primary ? (ta.pressed ? Theme.ink.transparentize(15%) : Theme.ink) : quiet ? transparent : (ta.has-hover ? Theme.soft : Theme.surf);
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: spoken != "" ? spoken : text;
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if (enabled) {
+            clicked();
+        }
+    }
+    label := Text {
+        text: root.text;
+        font-size: root.quiet ? TypeSize.small : TypeSize.body;
+        font-weight: root.primary ? 600 : 500;
+        color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        // The TouchArea under it takes the click (and focuses this); a
+        // FocusScope that took the first click itself would swallow it.
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        radius: root.quiet ? Radius.small : Radius.control;
+        around-width: root.width;
+        around-height: root.height;
+    }
+}
+
+// A row in a list: hover fill, one click target. Put its content inside;
+// it is laid out left to right with the row's padding.
+export component Row inherits Rectangle {
+    in property <string> spoken;
+    in property <bool> clickable: true;
+    callback clicked;
+    min-height: 36px;
+    border-radius: Radius.control;
+    background: clickable && ta.has-hover ? Theme.soft : transparent;
+    accessible-role: list-item;
+    accessible-label: spoken;
+    accessible-action-default => {
+        if (clickable) {
+            clicked();
+        }
+    }
+    HorizontalLayout {
+        padding-left: Space.s8;
+        padding-right: Space.s8;
+        padding-top: Space.s4;
+        padding-bottom: Space.s4;
+        spacing: Space.s8;
+        alignment: stretch;
+        @children
+    }
+    ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        // The TouchArea under it takes the click (and focuses this); a
+        // FocusScope that took the first click itself would swallow it.
+        focus-on-click: false;
+        enabled: root.clickable;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        around-width: root.width;
+        around-height: root.height;
+    }
+}
+
+// A select's field: it shows the pick, a click opens the choices, and Up and
+// Down change the pick from the keyboard. The choices are a SelectList the
+// caller places where the window can grow (under the field's row): a
+// native popover cannot draw outside its own window.
+export component SelectField inherits Rectangle {
+    in property <[Choice]> choices;
+    in property <int> picked;
+    in property <bool> enabled: true;
+    // What a screen reader says ("How long jane gets shell").
+    in property <string> spoken;
+    in-out property <bool> open;
+    callback pick(int);
+    height: Control.height;
+    width: 92px;
+    border-radius: Radius.control;
+    border-width: 1px;
+    border-color: open ? Theme.ink : Theme.rule;
+    background: ta.has-hover ? Theme.soft : Theme.surf;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: spoken;
+    accessible-value: choices[picked].label;
+    accessible-expanded: open;
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if (enabled) {
+            open = !open;
+        }
+    }
+    accessible-action-increment => {
+        if (picked < choices.length - 1) {
+            pick(picked + 1);
+        }
+    }
+    accessible-action-decrement => {
+        if (picked > 0) {
+            pick(picked - 1);
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: Space.s8;
+        Text {
+            text: root.choices[root.picked].label;
+            font-size: TypeSize.body;
+            font-weight: 500;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        // The chevron: a stroked vector path, never a font glyph.
+        Rectangle {
+            width: 10px;
+            accessible-role: none;
+            Path {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: 10px;
+                height: 6px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                commands: "M 1 1 L 5 5 L 9 1";
+                stroke: Theme.sub;
+                stroke-width: 1.5px;
+                fill: transparent;
+            }
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.open = !root.open;
+        }
+    }
+    fs := FocusScope {
+        // The TouchArea under it takes the click (and focuses this); a
+        // FocusScope that took the first click itself would swallow it.
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow) {
+                if (root.picked < root.choices.length - 1) {
+                    root.pick(root.picked + 1);
+                }
+                return accept;
+            }
+            if (e.text == Key.UpArrow) {
+                if (root.picked > 0) {
+                    root.pick(root.picked - 1);
+                }
+                return accept;
+            }
+            if (e.text == " " || e.text == "\n") {
+                root.open = !root.open;
+                return accept;
+            }
+            if (e.text == Key.Escape && root.open) {
+                root.open = false;
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        around-width: root.width;
+        around-height: root.height;
+    }
+}
+
+// A select's choices, in place: the picked one marked with the accent.
+export component SelectList inherits Rectangle {
+    in property <[Choice]> choices;
+    in property <int> picked;
+    in property <string> spoken: "Choices";
+    callback chosen(int);
+    border-radius: Radius.control;
+    border-width: 1px;
+    border-color: Theme.rule;
+    background: Theme.surf;
+    accessible-role: list;
+    accessible-label: spoken;
+    VerticalLayout {
+        padding: Space.s4;
+        for c[i] in root.choices: Rectangle {
+            height: Control.item-height;
+            border-radius: Radius.small;
+            background: cta.has-hover ? Theme.soft : transparent;
+            accessible-role: list-item;
+            accessible-label: c.label;
+            accessible-item-selected: i == root.picked;
+            accessible-action-default => {
+                root.chosen(i);
+            }
+            HorizontalLayout {
+                padding-left: Space.s8;
+                spacing: Space.s8;
+                Rectangle {
+                    width: 6px;
+                    accessible-role: none;
+                    Rectangle {
+                        y: parent.height / 2 - 3px;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: Radius.badge;
+                        background: i == root.picked ? Theme.acc : transparent;
+                    }
+                }
+                Text {
+                    text: c.label;
+                    font-size: TypeSize.body;
+                    font-weight: i == root.picked ? 600 : 400;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            cta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.chosen(i);
+                }
+            }
+        }
+    }
+}
+
+// A state, not an action: a small square dot ("applied", "online").
+export component StatusDot inherits Rectangle {
+    in property <color> tone: Theme.ok;
+    width: 8px;
+    height: 8px;
+    border-radius: Radius.badge;
+    background: tone;
+    accessible-role: none;
+}
+
+// A state in words, in a quiet box ("temporary", "relay").
+export component Tag inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Theme.sub;
+    height: 18px;
+    width: t.preferred-width + 2 * Space.s4 + 2px;
+    border-radius: Radius.badge;
+    border-width: 1px;
+    border-color: Theme.rule;
+    accessible-role: AccessibleRole.text;
+    accessible-label: text;
+    t := Text {
+        text: root.text;
+        font-size: TypeSize.label;
+        font-weight: 500;
+        color: root.tone;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A section's label: small, upper case (pass it in upper case), secondary.
+export component SectionLabel inherits HorizontalLayout {
+    in property <string> text;
+    // What a screen reader says ("Waiting on you, 3").
+    in property <string> spoken;
+    padding-top: Space.s16;
+    padding-bottom: Space.s4;
+    spacing: Space.s4;
+    accessible-role: AccessibleRole.text;
+    accessible-label: spoken != "" ? spoken : text;
+    Text {
+        text: root.text;
+        font-size: TypeSize.label;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+        color: Theme.sub;
+        accessible-role: none;
+    }
+}

@@ -10,6 +10,12 @@ The rules:
    desktop/.
 3. That file depends only on serde: outside its test module it may `use`
    only serde, std and core, and never `crate::` or `super::`.
+4. Slint stays in the desktop popover. Its crates (slint, slint-build,
+   i-slint-*) appear in desktop/Cargo.lock only, never in the repo's
+   Cargo.lock, so the CLI gains no dependency from it. Inside the desktop
+   workspace only tunlion-popover links Slint: the tray, the shared crate
+   and the Tauri process never do (an idle tray stays small), and nothing
+   depends on tunlion-popover.
 
     python3 desktop/scripts/check-deps.py            # runs cargo metadata
     python3 desktop/scripts/check-deps.py --no-cargo # only rules 2 and 3
@@ -23,6 +29,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DESKTOP = os.path.join(ROOT, "desktop")
 SHARED = os.path.join(ROOT, "cli", "src", "api_types.rs")
+SLINT_ONLY_IN = "tunlion-popover"
 INCLUDER = os.path.join(DESKTOP, "common", "src", "lib.rs")
 
 errors = []
@@ -82,12 +89,60 @@ def rule3():
         errors.append("api_types.rs declares a module or crate; it must stand alone")
 
 
+def is_slint(name):
+    return name in ("slint", "slint-build", "slint-macros") or name.startswith("i-slint-")
+
+
+def lock_names(path):
+    return set(re.findall(r'^name = "([^"]+)"', open(path, encoding="utf-8").read(), re.M))
+
+
+def rule4_locks():
+    root_lock = os.path.join(ROOT, "Cargo.lock")
+    if os.path.isfile(root_lock):
+        bad = sorted(n for n in lock_names(root_lock) if is_slint(n))
+        if bad:
+            errors.append(f"Slint crates in the repo's Cargo.lock (the CLI's): {bad}; Slint belongs to the desktop popover only")
+
+
+def rule4_graph():
+    out = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", os.path.join(DESKTOP, "Cargo.toml")],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    meta = json.loads(out)
+    by_id = {p["id"]: p for p in meta["packages"]}
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    for member in meta["workspace_members"]:
+        name = by_id[member]["name"]
+        # What the member's binaries link: normal dependencies, transitively.
+        # Build scripts may use anything.
+        seen, todo = set(), [member]
+        while todo:
+            cur = todo.pop()
+            for d in nodes[cur]["deps"]:
+                if not any(k.get("kind") is None for k in d.get("dep_kinds", [])):
+                    continue
+                if d["pkg"] not in seen:
+                    seen.add(d["pkg"])
+                    todo.append(d["pkg"])
+        names = {by_id[i]["name"] for i in seen}
+        if name != SLINT_ONLY_IN and any(is_slint(n) for n in names):
+            errors.append(f"{name} links Slint; only {SLINT_ONLY_IN} may")
+        if SLINT_ONLY_IN in names:
+            errors.append(f"{name} depends on {SLINT_ONLY_IN}; the popover must stay its own process")
+        if name == SLINT_ONLY_IN and "slint" not in names:
+            errors.append(f"{SLINT_ONLY_IN} no longer links slint: update rule 4")
+
+
 if "--no-cargo" not in sys.argv:
     rule1()
+    rule4_graph()
 rule2()
 rule3()
+rule4_locks()
 for e in errors:
     print("check-deps:", e)
 if errors:
     sys.exit(1)
-print("check-deps: ok (no path dependency leaves desktop/; one shared file, serde only)")
+print("check-deps: ok (no path dependency leaves desktop/; one shared file, serde only; Slint only in the popover)")

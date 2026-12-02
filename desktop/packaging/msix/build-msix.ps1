@@ -2,7 +2,7 @@
 # Windows SDK's makeappx. This proves the package layout. The Store signs on
 # submission, which is an owner step that never runs from CI.
 #
-#   pwsh desktop/packaging/msix/build-msix.ps1 -BinDir <dir with the 3 exes> -Version 0.1.0 -Out tunlion.msix
+#   pwsh desktop/packaging/msix/build-msix.ps1 -BinDir <dir with the 4 exes> -Version 0.1.0 -Out tunlion.msix
 param(
   [Parameter(Mandatory = $true)] [string] $BinDir,
   [Parameter(Mandatory = $true)] [string] $Version,
@@ -18,8 +18,9 @@ $stage = Join-Path $env:RUNNER_TEMP "msix-stage"
 if (-not $env:RUNNER_TEMP) { $stage = Join-Path ([IO.Path]::GetTempPath()) "msix-stage" }
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $stage "Assets") | Out-Null
-foreach ($b in "tunlion-desktop.exe", "tunlion-tray.exe", "tunlion.exe") { Copy-Item (Join-Path $BinDir $b) $stage }
+foreach ($b in "tunlion-desktop.exe", "tunlion-tray.exe", "tunlion-popover.exe", "tunlion.exe") { Copy-Item (Join-Path $BinDir $b) $stage }
 Copy-Item (Join-Path $here "..\install.json") $stage
+Copy-Item (Join-Path $here "..\..\THIRD_PARTY.md") $stage
 $icons = Join-Path $here "..\..\src-tauri\icons"
 Copy-Item (Join-Path $icons "Square150x150Logo.png") (Join-Path $stage "Assets\Square150x150Logo.png")
 Copy-Item (Join-Path $icons "Square44x44Logo.png") (Join-Path $stage "Assets\Square44x44Logo.png")

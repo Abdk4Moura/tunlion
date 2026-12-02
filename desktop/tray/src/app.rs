@@ -19,6 +19,9 @@ const DEVICES_EVERY: u32 = 3;
 /// How long a browser-mode dashboard child lives. The app cannot see the
 /// tab close, so the child ends on the next open, on Quit, or after this.
 const BROWSER_TTL: Duration = Duration::from_secs(30 * 60);
+/// A popover process that fails this soon after its start could not run
+/// here; the tray opens the webview popover instead.
+const POPOVER_FAILED_WITHIN: Duration = Duration::from_secs(5);
 /// How often the updater runs while the app runs.
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -121,6 +124,14 @@ pub struct Core {
     owned: Option<Owned>,
     starting_since: Option<Instant>,
     ui: Vec<Child>,
+    /// The popover process (`tunlion-popover`, Slint) while it is open, when
+    /// it started, and what it shows.
+    popover: Option<Popover>,
+    /// The number of the last popover started (each start counts one).
+    popover_gen: u64,
+    /// The last answer's outcome, shown at the top of the menu for a while
+    /// where no notification service could show it.
+    pub said: Option<(String, Instant)>,
     pub no_tray: bool,
     pub reduced_motion: bool,
     pub frame: u64,
@@ -158,6 +169,9 @@ impl Core {
             owned: None,
             starting_since: None,
             ui: Vec::new(),
+            popover: None,
+            popover_gen: 0,
+            said: None,
             no_tray: false,
             reduced_motion: crate::platform::reduced_motion(),
             frame: 0,
@@ -352,6 +366,11 @@ impl Core {
     /// Announce new asks and take down the ones answered elsewhere, with or
     /// without a tray icon.
     fn notify_asks(&mut self, snap: &Snapshot) {
+        // TUNLION_DESKTOP_NO_NOTICES: a test or benchmark tray fed fixture
+        // asks never puts them on screen as notifications.
+        if std::env::var_os("TUNLION_DESKTOP_NO_NOTICES").is_some() {
+            return;
+        }
         let up = self.notices.observe(snap.requests.as_ref());
         if up.show.is_none() && up.withdraw.is_empty() {
             return;
@@ -444,6 +463,71 @@ impl Core {
         }
     }
 
+    /// Run an answer the popover handed over, on a worker: a fresh read of
+    /// the asks, the same-ask check, the CLI, then Cmd::PopoverDone. It
+    /// came on the stdout pipe of popover `gen`, which only this tray holds.
+    fn answer_for_popover(&mut self, launch: u64, req: common::answer::AnswerRequest) {
+        if !from_our_popover(launch, self.popover_gen) {
+            log(&format!("popover answer {}: not from a popover this tray started; ignored", req.id));
+            return;
+        }
+        let (tx, poll_now) = (self.events.clone(), self.poll_now.clone());
+        std::thread::spawn(move || {
+            use common::answer::{outcome, plan};
+            // "Today" runs to the local midnight after the press.
+            let today = today_minutes(req.at);
+            let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
+                common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+            let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
+                Ok(args) => {
+                    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let cli = common::run_cli_said(&argv, Duration::from_secs(20));
+                    log(&format!("popover answer {}: {} {}: exit {:?}", req.id, args[1], args.get(5).map(String::as_str).unwrap_or(""), cli.as_ref().map(|c| c.0)));
+                    let _ = poll_now.send(());
+                    outcome(&req, cli)
+                }
+                Err(r) => r,
+            };
+            log(&format!("popover answer {}: {:?}", req.id, result.outcome));
+            if let Some(tx) = tx {
+                let _ = tx.send(crate::Ev::Cmd(Cmd::PopoverDone { launch, result }));
+            }
+        });
+    }
+
+    /// Report an answer to the popover that asked, on its stdin, while it is
+    /// open; else as a notification.
+    fn popover_done(&mut self, launch: u64, result: common::answer::AnswerResult) {
+        if let Some(p) = self.popover.as_mut().filter(|p| p.launch == launch)
+            && matches!(p.child.try_wait(), Ok(None))
+            && let Some(stdin) = p.stdin.as_mut()
+        {
+            use std::io::Write;
+            let line = serde_json::to_string(&result).unwrap_or_default();
+            if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_ok() {
+                return;
+            }
+        }
+        self.tell(&result);
+    }
+
+    /// Show an answer's outcome as a notification.
+    fn tell(&mut self, result: &common::answer::AnswerResult) {
+        log(&format!("popover answer {}: reported by notification", result.id));
+        if self.notifier.is_none() {
+            self.notifier = self.events.clone().and_then(crate::notifier::backend);
+        }
+        let n = crate::notice::Notice { key: format!("popover-{}", result.id), title: result.text.clone(), body: String::new(), accept: None, decline: false };
+        if self.notifier.is_some() {
+            self.confirm(&n);
+        } else {
+            crate::platform::notify(&n.title, "");
+        }
+        // Where no notification service shows it (or it is missed), the
+        // menu says it too, at the top, for a few minutes.
+        self.said = Some((result.text.clone(), Instant::now()));
+    }
+
     /// Accept or Decline from the menu: the same command a notification's
     /// buttons run (`answer_cli`).
     fn answer(&mut self, cmd: &Cmd) -> bool {
@@ -457,7 +541,7 @@ impl Core {
     }
 
     pub fn menu(&self) -> Vec<Item> {
-        crate::model::build(&Ctx {
+        let mut m = crate::model::build(&Ctx {
             snap: &self.snap,
             mode: self.mode(),
             autostart: self.autostart,
@@ -465,7 +549,12 @@ impl Core {
             starting: self.starting(),
             browser: self.browser,
             updates: common::updates_apply_here(),
-        })
+        });
+        if let Some((text, _)) = &self.said {
+            m.insert(0, Item::Label(text.clone()));
+            m.insert(1, Item::Sep);
+        }
+        m
     }
 
     pub fn busy(&self) -> bool {
@@ -483,6 +572,33 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if let Some(Popover { child, started, view, .. }) = self.popover.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {}
+                // It could not run here (a missing system library, no
+                // display): the webview popover instead, this once.
+                Ok(Some(st)) if !st.success() && started.elapsed() < POPOVER_FAILED_WITHIN => {
+                    let v = view.clone();
+                    log(&format!("the popover failed at start ({st}); opening the webview popover"));
+                    self.popover = None;
+                    self.open_webview(&v);
+                }
+                _ => self.popover = None,
+            }
+        }
+        // The popover asks for a window (Details, Open tunlion, Send, Make a
+        // code) through a request file, so the tray's own rules apply:
+        // browser mode, the AppImage's working directory, one webview.
+        let o = common::state_file(common::OPEN_VIEW_REQUEST);
+        if let Ok(req) = std::fs::read_to_string(&o) {
+            let _ = std::fs::remove_file(&o);
+            if let Some(v) = view_request(&req) {
+                self.open(&v);
+            }
+        }
+        if self.said.as_ref().is_some_and(|(_, t)| t.elapsed() > SAID_FOR) {
+            self.said = None;
+        }
         if self.updater.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
             self.updater = None;
         }
@@ -612,14 +728,98 @@ impl Core {
 
     pub fn open(&mut self, v: &View) {
         // The menu's "Choose how long…" names no place: under the icon.
-        if let View::Ask { id, at: None } = v {
-            return self.open_webview(&View::Ask { id: *id, at: self.anchor });
+        if let (View::Ask { id, at: None }, Some(at)) = (v, self.anchor) {
+            return self.open(&View::Ask { id: *id, at: Some(at) });
+        }
+        // The popover is the Slint one, its own small process, unless
+        // TUNLION_POPOVER=webview asks for the old webview popover (kept as
+        // a fallback for one release) or the binary is missing.
+        if let View::Tray { at } | View::Ask { at, .. } = v {
+            let ask = if let View::Ask { id, .. } = v { Some(*id) } else { None };
+            let exe = common::popover_exe();
+            match popover_choice(std::env::var("TUNLION_POPOVER").ok().as_deref(), exe.is_file()) {
+                PopoverKind::Slint => {
+                    if self.open_popover(&exe, v, ask, *at) {
+                        return;
+                    }
+                }
+                PopoverKind::WebviewMissing => log(&format!("no popover at {}; opening the webview popover", exe.display())),
+                PopoverKind::Webview => {}
+            }
         }
         if let (View::Window(route), true) = (v, self.browser) {
             let route = route.clone();
             return self.open_in_browser(&route);
         }
         self.open_webview(v)
+    }
+
+    /// The launcher asked for the tray view (no tray icon on this desktop):
+    /// there the webview's tray view is the app's main window, not a
+    /// popover, so it stays the webview one.
+    pub fn open_launcher_tray(&mut self) {
+        self.open_webview(&View::Tray { at: None });
+    }
+
+    /// Start the Slint popover, after closing one already open (a second
+    /// click opens it afresh, on the newest asks). False when it could not
+    /// be started.
+    /// Answers come back on the popover's stdout (one JSON line each, read by
+    /// a thread of this tray) and results go to its stdin: only a popover
+    /// this tray started can ask it to grant anything.
+    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
+        self.close_popover();
+        let mut c = std::process::Command::new(exe);
+        common::no_window(&mut c);
+        c.args(popover_args(ask, at, self.snap.me.as_deref()));
+        // When the click happened, for the click-to-first-frame figure the
+        // popover writes to TUNLION_POPOVER_TIMING (benchmarks only).
+        let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        c.env("TUNLION_POPOVER_T0_NS", t0.to_string());
+        match c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                // Windows lets only the foreground process (the tray, which
+                // took the click) hand the foreground on; without it the
+                // popover would open behind and never get focus to lose.
+                #[cfg(windows)]
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+                }
+                self.popover_gen += 1;
+                let launch = self.popover_gen;
+                if let (Some(out), Some(tx)) = (child.stdout.take(), self.events.clone()) {
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(out).lines() {
+                            let Ok(line) = line else { break };
+                            match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
+                                Ok(req) => {
+                                    if tx.send(crate::Ev::Cmd(Cmd::PopoverAnswer { launch, req })).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => log(&format!("popover {launch}: unreadable line ({e})")),
+                            }
+                        }
+                    });
+                }
+                let stdin = child.stdin.take();
+                self.popover = Some(Popover { child, started: Instant::now(), view: v.clone(), launch, stdin });
+                true
+            }
+            Err(e) => {
+                log(&format!("could not open the popover: {e}; opening the webview popover"));
+                false
+            }
+        }
+    }
+
+    fn close_popover(&mut self) {
+        if let Some(mut p) = self.popover.take() {
+            drop(p.stdin.take());
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+        }
     }
 
     /// Open `v` in the window process, in a webview whatever the browser
@@ -698,6 +898,7 @@ impl Core {
                 b.withdraw(&k);
             }
         }
+        self.close_popover();
         self.close_ui();
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
@@ -735,6 +936,8 @@ impl Core {
             }
             Cmd::Notice { key, act } => self.on_notice(&key, act),
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
+            Cmd::PopoverAnswer { launch, req } => self.answer_for_popover(launch, req),
+            Cmd::PopoverDone { launch, result } => self.popover_done(launch, result),
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -811,6 +1014,102 @@ pub fn answer_cli(cmd: &Cmd) -> bool {
     matches!(r, Some((0, _)))
 }
 
+/// A running popover: its process, when it started, what it shows, its
+/// number, and the pipe its answers' results go back on.
+struct Popover {
+    child: Child,
+    started: Instant,
+    view: View,
+    launch: u64,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+/// How long the menu shows the last answer's outcome.
+const SAID_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Is an answer from a popover this tray started? `launch` is the number
+/// its stdout reader was given (0: none, as for a file or another
+/// program, which have no way in), `last` the newest one started. A
+/// popover closed since still counts: its press came before the close.
+/// Pure.
+pub fn from_our_popover(launch: u64, last: u64) -> bool {
+    launch >= 1 && launch <= last
+}
+
+/// "Today" for a press at Unix time `at`: minutes to the local midnight
+/// after the press.
+fn today_minutes(at: u64) -> u64 {
+    use chrono::TimeZone;
+    let press = chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now);
+    minutes_until_midnight(&press)
+}
+
+/// Minutes from `now` to the next local midnight, for "Today": a real
+/// local midnight (a day with a clock change is 23 or 25 hours), at least
+/// 1 minute and at most 25 hours. Pure.
+pub fn minutes_until_midnight<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> u64 {
+    let tz = now.timezone();
+    let end = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|m| {
+        // Where midnight itself is skipped by a clock change, the first
+        // moment of the day.
+        tz.from_local_datetime(&m).earliest().or_else(|| tz.from_local_datetime(&(m + chrono::TimeDelta::hours(1))).earliest())
+    });
+    let secs = end.map(|e| (e.timestamp() - now.timestamp()).max(0) as u64).unwrap_or(0);
+    secs.div_ceil(60).clamp(1, 25 * 60)
+}
+
+/// Which popover a click opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PopoverKind {
+    /// The Slint popover, `tunlion-popover`: the default.
+    Slint,
+    /// The webview popover: TUNLION_POPOVER=webview, for one release.
+    Webview,
+    /// The Slint popover was wanted but its binary is not there.
+    WebviewMissing,
+}
+
+/// `env` is TUNLION_POPOVER; `exists`: is the popover binary in place.
+/// Pure.
+pub fn popover_choice(env: Option<&str>, exists: bool) -> PopoverKind {
+    match env {
+        Some("webview") => PopoverKind::Webview,
+        _ if exists => PopoverKind::Slint,
+        _ => PopoverKind::WebviewMissing,
+    }
+}
+
+/// The popover's arguments: the ask a notification was clicked for, the
+/// point under (or above) the icon in physical pixels, and this device's
+/// name when the tray knows it. Pure.
+pub fn popover_args(ask: Option<u64>, at: Option<(i32, i32)>, me: Option<&str>) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(id) = ask {
+        a.extend(["--ask".to_string(), id.to_string()]);
+    }
+    if let Some((x, y)) = at {
+        a.extend(["--at".to_string(), format!("{x},{y}")]);
+    }
+    if let Some(me) = me.filter(|m| !m.is_empty()) {
+        a.extend(["--me".to_string(), me.to_string()]);
+    }
+    a
+}
+
+/// What the popover asked to open (OPEN_VIEW_REQUEST): `window ROUTE`,
+/// `send` or `code`. The route keeps only the characters a screen name
+/// uses. None for anything else. Pure.
+pub fn view_request(req: &str) -> Option<View> {
+    let req = req.trim();
+    let (verb, rest) = req.split_once(' ').unwrap_or((req, ""));
+    match verb {
+        "window" => Some(View::Window(rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%".contains(*c)).take(80).collect())),
+        "send" => Some(View::Send),
+        "code" => Some(View::Code),
+        _ => None,
+    }
+}
+
 /// The directory the window process runs in: `$APPDIR/usr` under an
 /// AppImage (Linux), else the tray's own. Pure.
 pub fn ui_dir(appdir: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -831,7 +1130,60 @@ pub fn home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::ui_dir;
+    use super::{PopoverKind, popover_args, popover_choice, ui_dir, view_request};
+    use crate::model::View;
+
+    #[test]
+    fn only_a_popover_this_tray_started_can_answer() {
+        use super::from_our_popover;
+        assert!(from_our_popover(1, 1));
+        assert!(from_our_popover(2, 3), "a popover closed since still counts");
+        assert!(!from_our_popover(0, 3), "no reader of ours");
+        assert!(!from_our_popover(4, 3), "never started");
+        assert!(!from_our_popover(1, 0));
+    }
+
+    #[test]
+    fn today_runs_to_the_real_local_midnight() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::east_opt(3600).unwrap();
+        let at = |h, m, s| tz.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
+        assert_eq!(super::minutes_until_midnight(&at(23, 58, 30)), 2);
+        assert_eq!(super::minutes_until_midnight(&at(23, 59, 59)), 1);
+        assert_eq!(super::minutes_until_midnight(&at(12, 0, 0)), 720);
+        assert_eq!(super::minutes_until_midnight(&at(0, 0, 0)), 1440);
+        // Local time works the same way, whatever its offset today.
+        let m = super::minutes_until_midnight(&chrono::Local::now());
+        assert!((1..=25 * 60).contains(&m), "{m}");
+    }
+
+    #[test]
+    fn the_slint_popover_is_the_default_and_webview_the_fallback() {
+        assert_eq!(popover_choice(None, true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some(""), true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some("slint"), true), PopoverKind::Slint);
+        assert_eq!(popover_choice(Some("webview"), true), PopoverKind::Webview);
+        assert_eq!(popover_choice(Some("webview"), false), PopoverKind::Webview);
+        assert_eq!(popover_choice(None, false), PopoverKind::WebviewMissing);
+    }
+
+    #[test]
+    fn the_popover_gets_the_ask_the_point_and_the_name() {
+        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dovm")), ["--ask", "7", "--at", "900,40", "--me", "dovm"]);
+        assert!(popover_args(None, None, Some("")).is_empty());
+    }
+
+    #[test]
+    fn the_popover_can_ask_only_for_a_screen_send_or_code() {
+        assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
+        assert_eq!(view_request("window device=pop-os"), Some(View::Window("device=pop-os".into())));
+        assert_eq!(view_request("window"), Some(View::Window(String::new())));
+        assert_eq!(view_request("window a#k=x&y"), Some(View::Window("ak=xy".into())));
+        assert_eq!(view_request("send"), Some(View::Send));
+        assert_eq!(view_request("code"), Some(View::Code));
+        assert_eq!(view_request("quit"), None);
+        assert_eq!(view_request(""), None);
+    }
 
     #[test]
     fn under_an_appimage_the_window_runs_in_appdir_usr() {

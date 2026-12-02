@@ -8,7 +8,7 @@
 # scripts/check-deps.py enforces all of this in CI.
 [workspace]
 resolver = "3"
-members = ["common", "tray", "src-tauri"]
+members = ["common", "tray", "popover", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

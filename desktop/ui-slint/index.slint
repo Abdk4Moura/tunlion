@@ -1,0 +1,12 @@
+// desktop/ui-slint: tunlion's native design system, as one Slint library.
+// A crate maps it as the `@tunlion` library in its build.rs
+// (slint_build::CompilerConfiguration::with_library_paths) and imports:
+//
+//     import { Theme, Space, Button, ButtonKind } from "@tunlion";
+//
+// tokens.slint: colours (light and dark), the 4 pt spacing scale, radii,
+// the six type sizes, control sizes.
+// components.slint: Mark, Button (primary, secondary, quiet), Row,
+// SelectField and SelectList, StatusDot, Tag, SectionLabel.
+export { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
+export { ButtonKind, Choice, Mark, Button, Row, SelectField, SelectList, StatusDot, Tag, SectionLabel } from "components.slint";

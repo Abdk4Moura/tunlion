@@ -41,14 +41,19 @@
     ],
     "externalBin": [
       "binaries/tunlion",
-      "binaries/tunlion-tray"
+      "binaries/tunlion-tray",
+      "binaries/tunlion-popover"
     ],
     "resources": {
-      "../packaging/install.json": "install.json"
+      "../packaging/install.json": "install.json",
+      "../THIRD_PARTY.md": "THIRD_PARTY.md"
     },
     "createUpdaterArtifacts": false,
     "linux": {
       "deb": {
+        "depends": [
+          "libxkbcommon-x11-0"
+        ],
         "provides": [
           "tunlion-cli"
         ],
@@ -64,6 +69,9 @@
         }
       },
       "rpm": {
+        "depends": [
+          "(libxkbcommon-x11 or libxkbcommon-x11-0)"
+        ],
         "provides": [
           "tunlion-cli"
         ],

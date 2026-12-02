@@ -39,6 +39,12 @@ pub enum Cmd {
     Notice { key: String, act: crate::notice::Act },
     /// A press was answered on a worker; show this in its place.
     NoticeDone { key: String, notice: crate::notice::Notice },
+    /// The popover started as `gen` handed over an answer, on its stdout:
+    /// only a popover this tray started can.
+    PopoverAnswer { launch: u64, req: tunlion_desktop_common::answer::AnswerRequest },
+    /// That answer was run on a worker: report it to the popover that
+    /// asked, or as a notification when it is gone.
+    PopoverDone { launch: u64, result: tunlion_desktop_common::answer::AnswerResult },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,41 +274,11 @@ pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
     }
 }
 
-/// The longest one click grants (menu, notification): 30 days. The rule
-/// lives in `api_types`, shared with the CLI and the dashboard.
-pub use tunlion_desktop_common::api_types::MAX_ONE_CLICK_SECS;
-
-/// A window in the CLI's short form (`90s`, `30m`, `3h`, `2d`, `2w`), in
-/// seconds; None for anything else.
-pub fn window_secs(w: &str) -> Option<u64> {
-    let (n, unit) = w.split_at(w.len().checked_sub(1)?);
-    let n: u64 = n.parse().ok()?;
-    n.checked_mul(match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        "w" => 7 * 86400,
-        _ => return None,
-    })
-}
-
-/// The dashboard's check for a `--for` value (`api_types::valid_duration`,
-/// which cli/src/dashboard.rs uses too): 1 to 5 digits, no leading zero,
-/// then m, h, d or w.
-pub fn valid_duration(w: &str) -> bool {
-    tunlion_desktop_common::api_types::valid_duration(w)
-}
-
-/// The window one click grants: the one rule every surface uses
-/// (`api_types::accept_window`, shared with the CLI and the dashboard): what
-/// was asked, else 1 hour. An ask for no end is never granted in one click:
-/// the tray grants 1 hour and the dashboard confirms "no end". None when what
-/// was asked is not a plain window of at most 30 days: then there is no
-/// one-click Accept, and the popover asks how long.
-pub fn accept_window(wants: Option<&str>) -> Option<String> {
-    tunlion_desktop_common::api_types::accept_window(wants)
-}
+// The length rule (accept_window, window_secs and the 30-day cap) is
+// reached through desktop/common/src/length.rs, which delegates to the CLI's
+// api_types, so the popover process uses the very same function as the
+// menu and the notifications.
+pub use tunlion_desktop_common::length::{accept_window, window_secs, window_words};
 
 /// The heads-up row for an end within the next 15 minutes. Pure.
 pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon) -> Item {
@@ -318,24 +294,6 @@ pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon
             cmd: Cmd::Open(View::Window(format!("device={}", e.name))),
         },
     }
-}
-
-/// A window in words: `1h` -> `1 hour`, `3d` -> `3 days`; a length that is
-/// not a whole number of a unit is rounded and says "about"
-/// (`31535999s` -> `about 365 days`). Never raw seconds.
-pub fn window_words(w: &str) -> String {
-    let Some(s) = window_secs(w).filter(|s| *s > 0) else { return "a length it named".to_string() };
-    let unit = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    if s % (7 * 86400) == 0 && w.ends_with('w') {
-        return unit(s / (7 * 86400), "week");
-    }
-    for (size, word) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
-        if s % size == 0 {
-            return unit(s / size, word);
-        }
-    }
-    let (size, word) = if s >= 86400 { (86400, "day") } else if s >= 3600 { (3600, "hour") } else { (60, "minute") };
-    format!("about {}", unit(((s + size / 2) / size).max(1), word))
 }
 
 #[cfg(test)]

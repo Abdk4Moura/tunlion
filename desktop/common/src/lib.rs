@@ -24,6 +24,9 @@ pub mod api_types;
 
 pub use api_types::API_VERSION;
 
+pub mod answer;
+pub mod length;
+
 /// The binaries ship side by side in one directory, on every platform:
 /// - Windows: the install dir;
 /// - macOS: `tunlion.app/Contents/MacOS` (only the tray runs from its own
@@ -118,6 +121,19 @@ pub fn tray_exe() -> PathBuf {
     dir.join(exe_name("tunlion-tray"))
 }
 
+/// The popover (`tunlion-popover`, Slint): beside the running tray's own
+/// binary. On macOS that is inside the tray's helper app
+/// (`Helpers/tunlion-tray.app/Contents/MacOS`), so the popover runs under
+/// the helper's LSUIElement identity, never the main app's.
+pub fn popover_exe() -> PathBuf {
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    own.join(exe_name("tunlion-popover"))
+}
+
 /// Per-user state for the app (never the CLI's config dir, which belongs to
 /// `tunlion`). `TUNLION_DESKTOP_STATE` overrides it for tests.
 pub fn state_dir() -> PathBuf {
@@ -146,8 +162,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // Owner-only, like the state dir (private_state_dir).
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    {
+        use std::io::Write;
+        let mut f = o.open(&tmp)?;
+        f.write_all(bytes)?;
+    }
     std::fs::rename(&tmp, path)
+}
+
+/// Create the state dir and make it owner-only (0700 on Unix; on Windows
+/// it is under the user's own %LOCALAPPDATA%). The tray calls this at start.
+pub fn private_state_dir() -> std::io::Result<PathBuf> {
+    let d = state_dir();
+    std::fs::create_dir_all(&d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(d)
 }
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -217,6 +255,37 @@ pub fn run_cli(args: &[&str], limit: Duration) -> Option<(i32, String)> {
         }
     };
     Some((code, reader.join().unwrap_or_default()))
+}
+
+/// Like [`run_cli`], with what it said on stderr after its stdout: the
+/// CLI's human replies (`requests approve`: what was granted, until when, or
+/// that the device already held it) go to stderr.
+pub fn run_cli_said(args: &[&str], limit: Duration) -> Option<(i32, String)> {
+    let mut child = cli_command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let read = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = r.read_to_string(&mut s);
+            s
+        })
+    };
+    let out = read(Box::new(child.stdout.take()?));
+    let err = read(Box::new(child.stderr.take()?));
+    let start = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut said = out.join().unwrap_or_default();
+    said.push_str(&err.join().unwrap_or_default());
+    Some((code, said))
 }
 
 /// The last JSON object `tunlion ARGS --json` printed on stdout. That is its
@@ -682,6 +751,12 @@ pub fn save_prefs(p: &Prefs) {
     let _ = write_json(&state_file("prefs.json"), p);
 }
 
+/// The popover asks the tray to open something by writing this file, one
+/// line: `window ROUTE` (the dashboard on a screen, in the browser or the
+/// app's window as the person chose), `send` or `code`. Never a link or a
+/// secret: the tray owns the dashboard child.
+pub const OPEN_VIEW_REQUEST: &str = "open-view.request";
+
 /// The window process asks the tray to quit the whole app by creating this.
 pub const QUIT_REQUEST: &str = "quit.request";
 /// The tray asks the window process to close by itself (so its dashboard
@@ -798,7 +873,7 @@ pub fn tray_running() -> bool {
 /// Take the tray lock for the life of the process, or None if another tray
 /// holds it.
 pub fn take_tray_lock() -> Option<std::fs::File> {
-    let _ = std::fs::create_dir_all(state_dir());
+    let _ = private_state_dir();
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(state_file("tray.lock")).ok()?;
     f.try_lock().ok()?;
     Some(f)
@@ -819,6 +894,17 @@ pub fn is_system_package() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn state_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("tl-owner-only-{}", std::process::id()));
+        let f = d.join("x.request");
+        write_atomic(&f, b"x").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use serde_json::json;
 
     #[test]

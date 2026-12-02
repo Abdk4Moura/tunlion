@@ -1,0 +1,269 @@
+//! An answer the popover hands to the tray. The popover is short-lived: it
+//! closes on Escape, on focus loss, or when the tray opens it afresh. So it
+//! never runs `requests approve` or `requests deny` itself. It writes an
+//! [`AnswerRequest`] as one JSON line on its stdout, a pipe only the tray
+//! that started it holds, so nothing else (a file dropped in the state dir,
+//! another program) can ask the tray to grant. The tray, which outlives the
+//! popover, reads the asks again, runs the CLI, and writes the
+//! [`AnswerResult`] back as one JSON line on the popover's stdin; when that
+//! popover is gone, it shows the outcome as a notification instead. The
+//! outcome is always shown.
+//!
+//! The rules here are pure, so they are tested here:
+//! - act only on the same ask (id, peer, capability, asked length), still
+//!   pending in a fresh read;
+//! - a length is one the CLI takes, or `today`;
+//! - say what happened, and never "Nothing changed" when something may have.
+
+use crate::api_types::RequestsReport;
+use serde::{Deserialize, Serialize};
+
+/// Files an earlier version used for this; the tray removes them at start
+/// and never reads them.
+pub const OLD_FILES: [&str; 2] = ["popover-answer.request", "popover-answer.result"];
+/// An older request is not acted on (a clock jump, a stuck pipe).
+pub const MAX_AGE_SECS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerRequest {
+    /// Matches the result to the press.
+    pub nonce: String,
+    /// When it was pressed, Unix seconds.
+    pub at: u64,
+    pub id: u64,
+    pub peer: String,
+    pub capability: String,
+    /// What the ask asked for, as the popover saw it.
+    pub wants: Option<String>,
+    pub accept: bool,
+    /// The length picked: a `--for` value or `today`. Ignored for Decline.
+    pub pick: String,
+    /// This device's name, for the confirmation.
+    pub me: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    /// Accepted: the CLI says what it granted.
+    Applied,
+    /// Declined.
+    Declined,
+    /// Nothing was run: the ask is gone or changed.
+    Gone,
+    /// Nothing was run: the background service did not answer the read.
+    NoAnswer,
+    /// The command ran but did not say it worked (a timeout, an error).
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerResult {
+    pub nonce: String,
+    pub id: u64,
+    pub outcome: Outcome,
+    /// The line to show.
+    pub text: String,
+}
+
+impl AnswerRequest {
+    fn result(&self, outcome: Outcome, text: String) -> AnswerResult {
+        AnswerResult { nonce: self.nonce.clone(), id: self.id, outcome, text }
+    }
+}
+
+/// Is a pick one the popover offers for this ask (`length::lengths`): never
+/// more than it offers, never no end.
+pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
+    crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
+}
+
+/// What to run for `req`, given a fresh read of the asks (None: the CLI did
+/// not answer) and, for `today`, the minutes until local midnight. Either
+/// the CLI's arguments or the result to report without running anything.
+pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
+    if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
+        return Err(req.result(Outcome::Gone, format!("That press on {}'s ask is too old to act on. Nothing changed.", req.peer)));
+    }
+    let Some(fresh) = fresh else {
+        return Err(req.result(Outcome::NoAnswer, "The background service didn't answer, so nothing was done. Try again.".into()));
+    };
+    let same = fresh.asks.iter().any(|a| a.id == req.id && a.peer == req.peer && a.capability == req.capability && a.wants == req.wants);
+    if !same {
+        return Err(req.result(Outcome::Gone, gone_line(&req.peer)));
+    }
+    let id = req.id.to_string();
+    if !req.accept {
+        return Ok(vec!["requests".into(), "deny".into(), id]);
+    }
+    if !pick_ok(req.wants.as_deref(), &req.pick) {
+        return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
+    }
+    let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
+    Ok(vec!["requests".into(), "approve".into(), id, "--allow".into(), req.capability.clone(), "--for".into(), dur])
+}
+
+/// What the CLI's reply means. `cli` is its exit code and what it printed
+/// (None: it did not finish in time).
+pub fn outcome(req: &AnswerRequest, cli: Option<(i32, String)>) -> AnswerResult {
+    match cli {
+        Some((0, said)) if req.accept => {
+            // The CLI's own result line names the real end, also when the
+            // device already held it longer and nothing changed.
+            let said = result_line(&said);
+            let text = if said.is_empty() { applied_line(&req.me, &req.peer, &req.capability, &req.pick) } else { said };
+            req.result(Outcome::Applied, text)
+        }
+        Some((0, _)) => req.result(Outcome::Declined, DECLINED_LINE.into()),
+        _ => req.result(
+            Outcome::Unconfirmed,
+            format!("Couldn't confirm that {}'s ask was {}; check tunlion.", req.peer, if req.accept { "accepted" } else { "declined" }),
+        ),
+    }
+}
+
+/// The result line of `requests approve` (`jane can ... until 2026-12-08
+/// 19:00.`, or `jane already has ... until ...; nothing changed`), without
+/// colour codes, its check mark, the dim reason after it, or any warning
+/// lines around it. Empty when there is none.
+pub fn result_line(out: &str) -> String {
+    plain(out)
+        .lines()
+        .map(|l| l.trim().trim_start_matches(|c: char| !c.is_alphanumeric()).trim())
+        .map(|l| l.strip_prefix("ok ").unwrap_or(l))
+        .find(|l| (l.contains(" can ") && l.contains(" until ")) || l.contains(" already has "))
+        .map(|l| match l.find(". (") {
+            Some(i) => l[..=i].to_string(),
+            None => l.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// `out` without terminal colour codes.
+fn plain(out: &str) -> String {
+    let mut clean = String::with_capacity(out.len());
+    let mut it = out.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... final byte
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        clean.push(c);
+    }
+    clean
+}
+
+/// The capability in the words people use.
+pub fn cap_word(c: &str) -> String {
+    match c {
+        "transfer" => "files".into(),
+        "mount" => "folders".into(),
+        _ if c.starts_with("route") => c.replacen(':', " ", 1),
+        _ => c.into(),
+    }
+}
+
+/// The confirmation when the CLI said nothing: what was asked for.
+pub fn applied_line(me: &str, peer: &str, cap: &str, pick: &str) -> String {
+    let how = if pick == "today" { "until midnight".to_string() } else { format!("for {}", crate::length::window_words(pick)) };
+    format!("Applied on {me}. {peer} can use {} {how}.", cap_word(cap))
+}
+
+pub const DECLINED_LINE: &str = "Declined. Nothing changed.";
+
+pub fn gone_line(peer: &str) -> String {
+    format!("{peer}'s ask is no longer waiting. Nothing changed.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(accept: bool, pick: &str) -> AnswerRequest {
+        AnswerRequest {
+            nonce: "n1".into(),
+            at: 1000,
+            id: 4,
+            peer: "phone".into(),
+            capability: "transfer".into(),
+            wants: Some("3d".into()),
+            accept,
+            pick: pick.into(),
+            me: "dovm".into(),
+        }
+    }
+
+    fn report(asks: serde_json::Value) -> RequestsReport {
+        serde_json::from_value(serde_json::json!({"api_version": 1, "asks": asks, "devices": {"online": 1, "total": 2}, "ending_soon": [], "ok": true, "verb": "requests"})).unwrap()
+    }
+
+    fn pending() -> RequestsReport {
+        report(serde_json::json!([
+            {"ago": "1m ago", "capability": "shell", "id": 3, "peer": "jane"},
+            {"ago": "4m ago", "capability": "transfer", "id": 4, "peer": "phone", "wants": "3d"},
+            {"ago": "9m ago", "capability": "mount", "id": 5, "peer": "web", "wants": "never"}
+        ]))
+    }
+
+    #[test]
+    fn it_acts_only_on_the_same_ask_still_pending() {
+        let args = plan(&req(true, "7d"), Some(&pending()), 1001, 60).unwrap();
+        assert_eq!(args, ["requests", "approve", "4", "--allow", "transfer", "--for", "7d"]);
+        assert_eq!(plan(&req(false, "7d"), Some(&pending()), 1001, 60).unwrap(), ["requests", "deny", "4"]);
+        // Gone, or changed under the same id: nothing runs.
+        let gone = report(serde_json::json!([{"ago": "1m ago", "capability": "shell", "id": 3, "peer": "jane"}]));
+        assert_eq!(plan(&req(true, "7d"), Some(&gone), 1001, 60).unwrap_err().outcome, Outcome::Gone);
+        let changed = report(serde_json::json!([{"ago": "1m ago", "capability": "transfer", "id": 4, "peer": "phone", "wants": "30d"}]));
+        assert_eq!(plan(&req(true, "7d"), Some(&changed), 1001, 60).unwrap_err().outcome, Outcome::Gone);
+        // No read: the service did not answer, and it says so.
+        let e = plan(&req(true, "7d"), None, 1001, 60).unwrap_err();
+        assert_eq!(e.outcome, Outcome::NoAnswer);
+        assert!(e.text.contains("didn't answer"), "{}", e.text);
+        // A stale press is not acted on.
+        assert_eq!(plan(&req(true, "7d"), Some(&pending()), 1000 + MAX_AGE_SECS + 1, 60).unwrap_err().outcome, Outcome::Gone);
+        // Only a length the popover offers for this ask: never more, never
+        // no end.
+        for bad in ["never", "90s", "0h", "1y", "--version", "", "99999w", "45d", "8w"] {
+            let e = plan(&req(true, bad), Some(&pending()), 1001, 60).unwrap_err();
+            assert!(e.text.contains("can't be granted"), "{bad}: {}", e.text);
+        }
+        assert!(plan(&req(true, "3d"), Some(&pending()), 1001, 60).is_ok());
+        assert!(plan(&req(true, "30d"), Some(&pending()), 1001, 60).is_ok());
+    }
+
+    #[test]
+    fn today_is_the_minutes_given_at_the_press() {
+        assert_eq!(plan(&req(true, "today"), Some(&pending()), 1001, 95).unwrap()[6], "95m");
+        assert_eq!(plan(&req(true, "today"), Some(&pending()), 1001, 0).unwrap()[6], "1m");
+    }
+
+    #[test]
+    fn the_line_says_what_happened() {
+        // The CLI's words, also when nothing changed.
+        let said = "warning: the daemon is older than this CLI\n\u{1b}[32m✓\u{1b}[0m phone can transfer until 2026-12-08 19:00. \u{1b}[2m(the length you picked)\u{1b}[0m\nnote: something else\n";
+        let r = outcome(&req(true, "7d"), Some((0, said.into())));
+        assert_eq!((r.outcome, r.text.as_str()), (Outcome::Applied, "phone can transfer until 2026-12-08 19:00."));
+        let r = outcome(&req(true, "1h"), Some((0, "  phone already has transfer until 2026-12-30 10:00; nothing changed\n".into())));
+        assert_eq!(r.text, "phone already has transfer until 2026-12-30 10:00; nothing changed");
+        // Silent success: what was picked.
+        assert_eq!(outcome(&req(true, "7d"), Some((0, String::new()))).text, "Applied on dovm. phone can use files for 7 days.");
+        assert_eq!(outcome(&req(true, "today"), Some((0, String::new()))).text, "Applied on dovm. phone can use files until midnight.");
+        assert_eq!(outcome(&req(false, "7d"), Some((0, String::new()))).text, DECLINED_LINE);
+        // A timeout or a failure after the command started never says
+        // "Nothing changed".
+        for cli in [None, Some((1, "error".to_string()))] {
+            let r = outcome(&req(true, "7d"), cli);
+            assert_eq!(r.outcome, Outcome::Unconfirmed);
+            assert_eq!(r.text, "Couldn't confirm that phone's ask was accepted; check tunlion.");
+        }
+        assert!(!outcome(&req(false, "7d"), None).text.contains("Nothing changed"));
+    }
+}

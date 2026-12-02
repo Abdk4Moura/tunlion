@@ -41,22 +41,37 @@ pub fn reduced_motion() -> bool {
 pub fn notify(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
-        let ok = std::process::Command::new("notify-send")
-            .args(["--app-name=tunlion", title, body])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = std::process::Command::new("gdbus")
-                .args([
+        // Never waits on the notification service: spawned, then reaped on a
+        // thread. `--` ends the options, so a title or body that starts
+        // with "-" (a peer's name) is never read as one.
+        let spawn = |prog: &str, args: &[&str]| {
+            std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|mut c| {
+                    std::thread::spawn(move || {
+                        let _ = c.wait();
+                    });
+                })
+                .is_ok()
+        };
+        if !spawn("notify-send", &["--app-name=tunlion", "--", title, body]) {
+            // gdbus reads each argument as a GVariant: quoted strings, so
+            // none is taken for an option. A timeout of 8 s.
+            let q = |t: &str| serde_json::to_string(t).unwrap_or_else(|_| "''".into());
+            let (t, b) = (q(title), q(body));
+            spawn(
+                "gdbus",
+                &[
                     "call", "--session", "--dest", "org.freedesktop.Notifications",
                     "--object-path", "/org/freedesktop/Notifications",
                     "--method", "org.freedesktop.Notifications.Notify",
-                    // A timeout of 8 s: gdbus reads "-1" as an option.
-                    "tunlion", "0", "", title, body, "[]", "{}", "8000",
-                ])
-                .stdout(std::process::Stdio::null())
-                .status();
+                    "'tunlion'", "0", "''", &t, &b, "[]", "{}", "8000",
+                ],
+            );
         }
     }
     #[cfg(not(target_os = "linux"))]

@@ -1,0 +1,47 @@
+# tunlion-popover: the tray popover, drawn natively with Slint, as its own
+# small process that runs only while the popover is open. The tray links
+# none of it, so an idle tray stays a few MB. Its tokens and components are
+# desktop/ui-slint, shared with the app window to come.
+#
+# Licence: Slint is used under the Slint Royalty-free Desktop, Mobile, and
+# Web Applications License 2.0 (LicenseRef-Slint-Royalty-free-2.0), not the
+# GPL. Its attribution is the "Made with Slint" badge where the app is
+# downloaded (desktop/README.md, "Install"; see desktop/THIRD_PARTY.md).
+# tunlion's own source stays MIT.
+[package]
+name = "tunlion-popover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tunlion-popover"
+path = "src/main.rs"
+
+[dependencies]
+tunlion-desktop-common = { path = "../common" }
+serde.workspace = true
+serde_json.workspace = true
+# Pinned exactly (and locked in Cargo.lock): the software renderer (with
+# path support, for the mark and the chevron), the winit backend, and
+# accessibility (AccessKit). No femtovg, skia or Qt. unstable-winit-030
+# gives focus events, the monitor list, native handles and the macOS
+# activation policy; Slint may change that module in any minor release.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "software-renderer-path", "unstable-winit-030"] }
+# Headless renders to PNG (--png), for review and CI.
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

@@ -1,0 +1,86 @@
+// tunlion's design tokens for native (Slint) surfaces: the popover now, the
+// app window later. The colours are the browser UI's (frontend/src/ui/
+// theme.js), so a native surface and the dashboard read as one app.
+//
+// The rules the tokens encode:
+// - spacing is a 4 pt scale; a new number gets a named token here first;
+// - radii nest: an inner radius is the outer one minus the inset
+//   (badge 2, small control 4, button, field and row fill 6, card 8,
+//   panel or window 10);
+// - six type sizes; hierarchy comes from a step in size or colour, never
+//   from two styles at one size;
+// - one accent per screen: the accent marks what needs the person (an ask,
+//   a focused row), and one primary button per view is ink, not accent.
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 0 follows the OS, 1 light, 2 dark (headless renders pick one).
+    in property <int> force: 0;
+    out property <bool> dark: force == 2 ? true : force == 1 ? false : Palette.color-scheme == ColorScheme.dark;
+    // The page behind panels.
+    out property <color> bg: dark ? #141412 : #f7f6f2;
+    // A panel, a card, a field.
+    out property <color> surf: dark ? #1d1c1a : #ffffff;
+    // Text and the primary button.
+    out property <color> ink: dark ? #f2efe6 : #1d1c1a;
+    // Secondary text.
+    out property <color> sub: dark ? #a29e94 : #5d5a53;
+    // Borders and rules.
+    out property <color> rule: dark ? #33312d : #dedad0;
+    // Hover fills.
+    out property <color> soft: dark ? #26251f : #efede6;
+    // The one accent.
+    out property <color> acc: dark ? #e36927 : #d55c13;
+    out property <color> ok: dark ? #73c385 : #137738;
+    out property <color> bad: dark ? #f58a8b : #af3b43;
+    out property <color> warn: dark ? #ffc857 : #9a6b00;
+    // Text on ink.
+    out property <color> inv: dark ? #141412 : #ffffff;
+}
+
+// The 4 pt spacing scale.
+export global Space {
+    out property <length> s2: 2px;
+    out property <length> s4: 4px;
+    out property <length> s8: 8px;
+    out property <length> s12: 12px;
+    out property <length> s16: 16px;
+    out property <length> s24: 24px;
+    out property <length> s32: 32px;
+    out property <length> s48: 48px;
+}
+
+export global Radius {
+    out property <length> badge: 2px;
+    out property <length> small: 4px;
+    out property <length> control: 6px;
+    out property <length> card: 8px;
+    out property <length> panel: 10px;
+}
+
+// The six type sizes, largest first.
+export global TypeSize {
+    // A window's page title.
+    out property <length> display: 22px;
+    // A section title in a window.
+    out property <length> title: 18px;
+    // A surface's own heading (the popover's "tunlion on dovm").
+    out property <length> heading: 14px;
+    // Body text, buttons, fields.
+    out property <length> body: 13px;
+    // Secondary lines, notes, links.
+    out property <length> small: 12px;
+    // Section labels (upper case), badges.
+    out property <length> label: 11px;
+}
+
+// Control sizes shared by every component.
+export global Control {
+    // Buttons and fields.
+    out property <length> height: 32px;
+    // A choice in a list.
+    out property <length> item-height: 28px;
+    // The focus ring: its width and its gap outside the control.
+    out property <length> ring: 2px;
+    out property <length> ring-gap: 1px;
+}
