@@ -10,7 +10,10 @@ that file, so the two agree byte for byte or CI fails:
   - the passkey signature encoding: a WebAuthn assertion over that challenge,
     signed with the W3C WebAuthn L3 16.2 test credential (RFC 6979 nonces),
     in the `1 | u16 | authData | u16 | clientDataJSON | u8 | DER sig` layout;
-  - the recovery phrase: BIP39 seed, the derived Ed25519 key and a signature.
+  - the recovery phrase: BIP39 seed, the derived Ed25519 key and a signature;
+  - a whole batch object (tunlion-objects' canonical CBOR, written here from
+    its lib.rs format notes) whose items sign their queuing device, confirmed
+    by a passkey: the signed bytes, the encoded object, and the assertion.
 
 The phrases are the 12-word English vectors published by Trezor
 (https://github.com/trezor/python-mnemonic/blob/master/vectors.json). Self
@@ -204,6 +207,52 @@ def passkey_vector(d, message, flags, count):
     }
 
 
+# --- canonical CBOR, the subset the batch object uses -----------------------------------
+# RFC 8949 4.2.1: definite lengths, shortest heads, map keys sorted by their
+# encoded bytes.
+
+OBJECT_DOMAIN = b"tunlion/object/v1\0"
+
+
+def _cbor_head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
+    raise ValueError(n)
+
+
+def cbor(v):
+    if isinstance(v, bool):
+        return b"\xf5" if v else b"\xf4"
+    if isinstance(v, int):
+        return _cbor_head(0, v)
+    if isinstance(v, bytes):
+        return _cbor_head(2, len(v)) + v
+    if isinstance(v, str):
+        b = v.encode()
+        return _cbor_head(3, len(b)) + b
+    if isinstance(v, list):
+        return _cbor_head(4, len(v)) + b"".join(cbor(x) for x in v)
+    if isinstance(v, dict):
+        items = sorted((cbor(k), cbor(x)) for k, x in v.items())
+        return _cbor_head(5, len(items)) + b"".join(k + x for k, x in items)
+    raise TypeError(v)
+
+
+def batch_vector(d):
+    """A batch of two items queued by two devices, signed by passkey `d`."""
+    mac, pop, x1 = bytes([0x11]) * 32, bytes([0x22]) * 32, bytes([0x33]) * 32
+    body = {"items": [["freeze", mac, {"device": x1}], ["remove", pop, {"device": x1}]]}
+    signer = ["p256", compressed(mul(d))]
+    message = OBJECT_DOMAIN + cbor({"v": 1, "kind": "batch", "body": body, "signer": signer})
+    case = passkey_vector(d, message, 0x05, 7)
+    raw = cbor({"v": 1, "kind": "batch", "body": body, "signer": signer, "sig": bytes.fromhex(case["signature"])})
+    case.update({"queued_by": [mac.hex(), pop.hex()], "device": x1.hex(), "object": raw.hex()})
+    return case
+
+
 def hkdf_sha256(salt, ikm, info, length):
     prk = hmac.new(salt, ikm, hashlib.sha256).digest()
     out, t, i = b"", b"", 1
@@ -256,6 +305,8 @@ def main():
             passkey_vector(w3c, b"tunlion/object/v1\0batch of three", 0x1d, 41),
         ],
     }
+
+    out["batch"] = batch_vector(w3c)
 
     phrases = []
     for entropy, words, trezor_seed in TREZOR:

@@ -9,7 +9,8 @@ use serde_json::Value;
 use tunlion_owner_proof::phrase::RecoveryPhrase;
 use tunlion_owner_proof::webauthn::{verify_passkey, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{challenge, OwnerVerifier};
-use tunlion_objects::{Alg, Ed25519, PublicKey, Verifier};
+use tunlion_objects::{Alg, BatchItem, Ed25519, Object, PublicKey, Signed, Verifier};
+use tunlion_owner_proof::batch::{batch, needs_review};
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../vectors/v1.json")).expect("v1.json parses")
@@ -71,4 +72,31 @@ fn phrase_vectors_words_key_and_signature() {
         assert!(Ed25519.verify(&k.public_key(), &msg, &sig));
         assert!(OwnerVerifier::tunlion().verify(&k.public_key(), &msg, &sig));
     }
+}
+
+#[test]
+fn batch_object_confirmed_by_a_passkey() {
+    // The reference encodes the whole batch object itself: its items sign the
+    // device that queued them, and the passkey's challenge is over those bytes.
+    let v = &vectors()["batch"];
+    let queuers: Vec<[u8; 32]> =
+        v["queued_by"].as_array().unwrap().iter().map(|q| h(q).try_into().unwrap()).collect();
+    let device: [u8; 32] = h(&v["device"]).try_into().unwrap();
+    let key = PublicKey { alg: Alg::P256, key: h(&v["public_key"]) };
+    let b = batch(&[
+        BatchItem { queued_by: queuers[0], object: Object::Freeze { device } },
+        BatchItem { queued_by: queuers[1], object: Object::Remove { device } },
+    ])
+    .unwrap();
+    let sig = h(&v["signature"]);
+    let signed = Signed::sign(b, key.clone(), |_| sig.clone());
+    assert_eq!(signed.signing_bytes(), h(&v["message"]));
+    assert_eq!(signed.encode(), h(&v["object"]));
+    assert_eq!(challenge(&signed.signing_bytes()).to_vec(), h(&v["challenge"]));
+    assert!(OwnerVerifier::tunlion().verify(&key, &signed.signing_bytes(), &sig));
+    // Decoded from the reference bytes, the queuers are what was signed.
+    let Object::Batch { items } = Signed::decode(&h(&v["object"])).unwrap().object else { panic!("not a batch") };
+    assert_eq!(items.iter().map(|i| i.queued_by).collect::<Vec<_>>(), queuers);
+    assert!(!needs_review(&items[..1], &queuers[0]));
+    assert!(needs_review(&items, &queuers[0]));
 }

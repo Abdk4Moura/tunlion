@@ -7,9 +7,9 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use sha2::{Digest, Sha256};
 use tunlion_objects::{
-    owner_fingerprint, Alg, CredKind, Credential, DeviceKey, Kind, Object, PublicKey, Refusal, Signed, Store, Verifier,
+    owner_fingerprint, Alg, BatchItem, CredKind, Credential, DeviceKey, Kind, Object, PublicKey, Refusal, Signed, Store, Verifier,
 };
-use tunlion_owner_proof::batch::{batch, batchable, needs_review, Pending};
+use tunlion_owner_proof::batch::{batch, batchable, needs_review};
 use tunlion_owner_proof::phrase::RecoveryPhrase;
 use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{challenge, Error, OwnerVerifier};
@@ -72,18 +72,18 @@ fn phrase_signature_binds_message_and_key() {
 const MAC: DeviceKey = [1; 32];
 const POP: DeviceKey = [2; 32];
 
-fn pending() -> Vec<Pending> {
+fn pending() -> Vec<BatchItem> {
     vec![
-        Pending { queued_by: MAC, object: Object::Freeze { device: [9; 32] } },
-        Pending { queued_by: POP, object: Object::Remove { device: [8; 32] } },
-        Pending { queued_by: MAC, object: Object::Enrol { device: [7; 32], until: None } },
+        BatchItem { queued_by: MAC, object: Object::Freeze { device: [9; 32] } },
+        BatchItem { queued_by: POP, object: Object::Remove { device: [8; 32] } },
+        BatchItem { queued_by: MAC, object: Object::Enrol { device: [7; 32], until: None } },
     ]
 }
 
 #[test]
-fn batch_keeps_queue_order() {
+fn batch_keeps_queue_order_and_queuers() {
     let Object::Batch { items } = batch(&pending()).unwrap() else { panic!("not a batch") };
-    assert_eq!(items, pending().into_iter().map(|p| p.object).collect::<Vec<_>>());
+    assert_eq!(items, pending());
 }
 
 #[test]
@@ -97,12 +97,12 @@ fn credential_changes_genesis_and_nesting_are_never_batched() {
         (batch(&pending()).unwrap(), Error::Malformed("nested batch")),
     ] {
         let mut p = pending();
-        p.push(Pending { queued_by: MAC, object: o });
+        p.push(BatchItem { queued_by: MAC, object: o });
         assert_eq!(batch(&p), Err(want));
     }
     assert_eq!(batch(&[]), Err(Error::BatchEmpty));
     let mut dup = pending();
-    dup.push(Pending { queued_by: POP, object: Object::Freeze { device: [9; 32] } });
+    dup.push(BatchItem { queued_by: POP, object: Object::Freeze { device: [9; 32] } });
     assert_eq!(batch(&dup), Err(Error::BatchDuplicate));
 }
 
@@ -122,7 +122,7 @@ fn batchable_agrees_with_the_object_decoder_for_every_kind() {
 fn review_is_the_default_when_another_device_queued_an_item() {
     assert!(needs_review(&pending(), &MAC));
     assert!(needs_review(&pending(), &[3; 32]));
-    let mine = vec![Pending { queued_by: MAC, object: Object::Freeze { device: [9; 32] } }];
+    let mine = vec![BatchItem { queued_by: MAC, object: Object::Freeze { device: [9; 32] } }];
     assert!(!needs_review(&mine, &MAC));
     assert!(needs_review(&mine, &POP));
 }
@@ -183,6 +183,16 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     let mut swapped = Signed::sign(other, pk.public(), |m| pk.assert(m, 0x05));
     swapped.sig = signed.sig.clone();
     assert_eq!(store.insert(&swapped.encode(), &v), Err(Refusal::Signature));
+    // The queuing device is signed: the same assertion on a batch whose
+    // items differ only in who queued them is refused.
+    let mut requeued = pending();
+    requeued[1].queued_by = MAC;
+    let mut moved = Signed::sign(batch(&requeued).unwrap(), pk.public(), |_| Vec::new());
+    moved.sig = signed.sig.clone();
+    assert_eq!(store.insert(&moved.encode(), &v), Err(Refusal::Signature));
+    // The confirming screen reads the queuers from the decoded, signed object.
+    let Object::Batch { items } = Signed::decode(&signed.encode()).unwrap().object else { panic!("not a batch") };
+    assert!(needs_review(&items, &MAC));
     // A verifier that allows presence only takes the no-UV one.
     let lax = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
     store.insert(&no_uv.encode(), &lax).unwrap();
