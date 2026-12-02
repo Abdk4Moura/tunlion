@@ -489,13 +489,13 @@ a tenth of a second.
 ## Companion: the access model (design, not yet implemented)
 
 `access_model.py` is the reference for the access rules in
-`docs/design-access.md` (CONTRACT.md "Access model"). The decision is written
-twice: an engine (as the Rust code will be) and a spec (the rules as named
-clauses). Seeded random scenarios compare them after every step; small
-exhaustive checks cover requests, batches, gossip (a two-faced object is
-caught; anything shown to one device reaches all) and the per-peer inbound
-filter. Every mutant must fail. `access_vectors.json` samples decisions for the
-Rust replay.
+`docs/design-access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
+reference decision (with a reason); the checks are invariants stated from the
+rules and ground truth: per-decision invariants over seeded random scenarios,
+an adversarial enumeration of everything a thief on a stolen owner device can
+sign, and exhaustive checks of stolen-key enrolments, batches, requests,
+history chains and the per-peer inbound filter. Every mutant must fail.
+`access_vectors.json` samples every decision reason for the Rust replay.
 
 ```
 python3 access_model.py               # all checks, vector drift check

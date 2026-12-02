@@ -1681,62 +1681,76 @@ only on devices whose own owner chose `all`.
 ## Access model (design for, not yet implemented)
 
 **Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
-implementation PRs in `docs/design-access.md` (section 17), which also has the
+implementation PRs in `docs/design-access.md` (section 19), which also has the
 user flows and formats. The Python reference model `proofs/access_model.py`
 (a required Proof step) states the same rules; the Rust engine must reproduce
 `proofs/access_vectors.json`. When it lands it **retires**, with no
 compatibility kept: the capability store and CapOps (section "Capability
 ledger" and the cap header), owner-signed fleet grant sets and
-`fleet.owner_grants`, pair secrets as access, roster v1, DeviceCert v1, and the
-requests store. Until then the sections above govern.
+`fleet.owner_grants`, pair secrets as access, invitation files, roster v1,
+DeviceCert v1, and the requests store. Until then the sections above govern.
 
 Kept from today: every signed object is verified locally before it counts; a
 uid alone is never authority; nothing received over the network changes a
 device's local settings or switches.
 
 - A1 **Two layers.** A device grants access to itself from itself (device
-  layer, no owner proof), including introducing people in any form (code, file,
-  link). Anything fleet-wide (enrol, remove, freeze, groups, fleet rules, links,
-  helpers, owner keys) needs owner proof: a live passkey, an owner-device key,
-  or the phrase.
-- A2 **Credentials.** The owner key signs the first credential list; later
-  credentials are added by a live one. A credential held on a frozen or removed
-  device is not live. Removing a credential needs another live one (and, per
-  the design's open question 1, a device-held key cannot remove a passkey or
-  the phrase).
-- A3 **Grants only allow.** Yes if any live grant allows it, unless the target
-  device's own switch says never. A grant counts when signed by the target
-  device for itself, or with owner proof (unless the device takes only local
-  decisions), or by a helper for files and folders only.
-- A4 **Lifetimes cascade.** A grant ends when it, its subject's introduction or
-  enrolment, or the mesh ends: grant ≤ introduction ≤ mesh. Times are absolute.
-- A5 **No automatic chaining.** An outsider reaches a device only through an
-  introduction that device itself made or accepted, or a mesh link made with
-  owner proof. A vouch counts only once the target accepts it.
-- A6 **Never switch.** A device's own "never" wins over every rule. Owner
-  devices are closed to shell unless admin opens it there. A passkey's
-  temporary exception (same mesh) lets one subject through for its lifetime and
-  never changes the switch.
-- A7 **Outsiders** reach only published, named services and granted verbs, and
-  never route. Inside the mesh any listening port is reachable unless the device
-  chose "only what I expose". The per-peer inbound filter enforces this: inner
-  source = the peer's overlay address, destination = ours, and the port allowed
-  by the rule engine.
-- A8 **Fail closed for outsiders.** A device that has not heard from its mesh
-  within a few hours refuses outsiders; its own devices are unaffected.
-- A9 **Freeze and removal.** A freeze (owner proof) takes effect at once:
-  nothing signed by the frozen device's keys counts, and everything it added or
-  granted is cut. Removal is permanent, by key, never forgotten.
-- A10 **Batches** count whole or not at all.
-- A11 **Requests** grant nothing until answered. The signed answer is re-checked
-  against the open request, may narrow it but never widen it, and clears it
-  everywhere. Only introduced parties ask, and not for what is already allowed.
-  Requests expire (24 h, 1 h for shell); a re-ask replaces; rate-limited.
-- A12 **Gossip.** Every device passes on every object it accepts and compares
-  fingerprints with rotating neighbours; an object shown to one device reaches
-  all, and two different objects for one signer's slot expose the signer.
-  Detection, history and announcements are made by receivers.
-- A13 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
+  layer), including pairing people by code or by a device-signed pair token.
+  Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
+  links, owner keys, remote nevers) need owner proof.
+- A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
+  keys rank 1. Genesis: the phrase, else the first passkey, else the first
+  owner device. A credential's rank is capped at its adder's; only rank 2 adds
+  or removes rank 2; ranks are evaluated rank 2 first; the phrase is removable
+  only while another passkey remains. Credential changes are never batched.
+- A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
+  removals stand first; a rank-1 key's freezes, removals and unfreezes count
+  unless its device was cut at rank 2. An unfreeze names the freeze's hash and
+  is signed by a credential of at least its rank not held on the frozen device;
+  a passkey freeze is final (the device returns only as a new key). Nothing a
+  cut device's keys sign counts otherwise.
+- A4 **Grants only allow.** Yes if any live, unrevoked grant allows it, unless
+  the target's never switch is on. A grant counts when signed by the target for
+  itself, or with owner proof (unless the device takes only local decisions).
+  A `Revoke` names a grant's hash and is signed by its signer, the target, or
+  owner proof.
+- A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
+  rests on; owner-proof objects end with the mesh; a device's own pairs and
+  grants do not end with the mesh.
+- A6 **No automatic chaining.** An outsider reaches a device only through a
+  pair that device signed (direct or `introduced_by`), or a mesh link made with
+  owner proof.
+- A7 **Never switch.** A device's never (or a remote never set with owner
+  proof, which only narrows) wins over every rule. Owner devices are closed to
+  shell unless admin opens it there. A passkey's temporary exception (same
+  mesh) lets one subject through for its lifetime and never changes the switch.
+- A8 **Exposure.** Outsiders reach only published services and granted verbs,
+  and route only granted prefixes. Inside the mesh any listening port is
+  reachable unless the device chose "only what I expose", which is the default
+  on owner devices. The per-peer inbound filter enforces this: source = the
+  peer's overlay address or a prefix we route via it; destination = ours or a
+  prefix it may route through us; port allowed by the engine; strict parsing;
+  drops counted.
+- A9 **Fail closed for outsiders.** A mesh device that has not heard from its
+  mesh (a verified object or gossip exchange from a current member) within the
+  window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
+  exempt. A device without a real-time clock uses the latest signed time it
+  holds as a floor.
+- A10 **Auth keys** enrol a presenting device into the key's groups only (not
+  Everyone), within uses and expiry, through a redemption recorded by a mesh
+  member after the joiner signed a fresh challenge with its reconstructed ECQV
+  key. Only a validated key can be stored. A key never carries owner powers.
+- A11 **Batches** are confirmed on a separate screen that renders the exact
+  bytes it signs; they count whole or not at all and never carry credentials.
+- A12 **Requests** grant nothing until answered; the signed answer is
+  re-checked, grants exactly what it shows (narrower, or wider only when shown),
+  and clears everywhere. Only introduced parties ask, and not for what is
+  already allowed. Expiry 24 h (1 h for shell); a re-ask replaces; rate-limited.
+- A13 **Gossip and history.** Every device passes on every object it accepts.
+  Each device's history is a hash chain whose head is gossiped; a rewrite below
+  a held head is reported to every device that can confirm owner actions.
+  Detection is made by receivers.
+- A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.
 
