@@ -4036,6 +4036,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-owner-proof"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bip39",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
+ "p256",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "tunlion-peerloop"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,148 @@
+{
+  "challenge": [
+    {
+      "message": "",
+      "challenge": "20d269a70301d0056957f4a4660819f0b34c288abe737df1e9511ce2d4df73d9"
+    },
+    {
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "challenge": "513bfbf20f7104e29b5de17ca394807a6bee75c844a6d22c6f553a19ded226ca"
+    },
+    {
+      "message": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "challenge": "a97a20eb2c33027e688d3d11ed39175d523289e097bfe9926b9f6c375ff3193b"
+    }
+  ],
+  "batch": [
+    {
+      "mesh": "a1b2c3d4",
+      "items": [
+        {
+          "kind": "freeze",
+          "code": 6,
+          "queued_by": "mac",
+          "body": "01667265657a653a6f6c642d6c6170746f70"
+        }
+      ],
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000106036d61630000001201667265657a653a6f6c642d6c6170746f70",
+      "challenge": "bfcef1019496287604f8957e114256b013c469b477f00fcf733d281275280ed4"
+    },
+    {
+      "mesh": "a1b2c3d4",
+      "items": [
+        {
+          "kind": "freeze",
+          "code": 6,
+          "queued_by": "mac",
+          "body": "667265657a65206f6c642d6c6170746f70"
+        },
+        {
+          "kind": "grant",
+          "code": 14,
+          "queued_by": "pop-os",
+          "body": "6772616e74207368656c6c2066726f6d206c6170746f7073"
+        },
+        {
+          "kind": "grant",
+          "code": 14,
+          "queued_by": "mac",
+          "body": "7368617265206a656c6c7966696e207769746820506172656e747320756e74696c20333120446563"
+        }
+      ],
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000306036d616300000011667265657a65206f6c642d6c6170746f700e06706f702d6f73000000186772616e74207368656c6c2066726f6d206c6170746f70730e036d6163000000287368617265206a656c6c7966696e207769746820506172656e747320756e74696c20333120446563",
+      "challenge": "56b0891035cf4567fa088c13a4773b7de2811bdc379a1ffd1fb658509adf3e04"
+    }
+  ],
+  "batch_invalid": [
+    {
+      "error": "empty",
+      "bytes": "74756e6c696f6e2f62617463682f7631000861316232633364340000"
+    },
+    {
+      "error": "credential",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000206036d6163000000017801036d616300000002706b"
+    },
+    {
+      "error": "credential",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000102036d616300000002706b"
+    },
+    {
+      "error": "duplicate",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000206036d616300000001780606706f702d6f730000000178"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000106036d6163000000017800"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000106036d616300000001"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763200086131623263336434000106036d61630000000178"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000163036d61630000000178"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f76310000000106036d61630000000178"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000106000000000178"
+    },
+    {
+      "error": "malformed",
+      "bytes": "74756e6c696f6e2f62617463682f763100086131623263336434000106036d616300000000"
+    },
+    {
+      "error": "too-large",
+      "bytes": "74756e6c696f6e2f62617463682f763100016d0101"
+    }
+  ],
+  "phrase": [
+    {
+      "entropy": "00000000000000000000000000000000",
+      "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "seed": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+      "public_key": "02eafad614f583ef2c26752046ce1eccbf2b1d08b8e91036d9c524dbf374c21072",
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "signature": "ca3c6c5679ad329f915882653f204b0e011fd58782417b414927c988f2651aea76918dd8ed9b5e9ee4bfac6651b12f7b3f54880744454f90679f25cfdafb7035"
+    },
+    {
+      "entropy": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+      "words": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+      "seed": "878386efb78845b3355bd15ea4d39ef97d179cb712b77d5c12b6be415fffeffe5f377ba02bf3f8544ab800b955e51fbff09828f682052a20faa6addbbddfb096",
+      "public_key": "03e3ad1f0e7d05742f5203af8b679be96d5312412ca572ced7725a5bcadfcf2396",
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "signature": "7273f905f2f622b8a1a471d1fd0187cc502d3467ffa9a6ec954b9d18fdfe7e014ced1c3a20bbe9dd0526194b8a8d59801c97282c372c3a6399624fd687c48d93"
+    },
+    {
+      "entropy": "80808080808080808080808080808080",
+      "words": "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+      "seed": "77d6be9708c8218738934f84bbbb78a2e048ca007746cb764f0673e4b1812d176bbb173e1a291f31cf633f1d0bad7d3cf071c30e98cd0688b5bcce65ecaceb36",
+      "public_key": "0377480955a44bf93861e81f953d13c0dfb26738f40c901ec373944672c32a18a5",
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "signature": "b7bf837527715ec532d2e47425ad40323afc3e6184da5196b7ff2dbd9dfd73e720acf2a76f7ecf2e7de8e2e367fd4a9947c254e7d5f8154b2f2c75e68d6ffbc9"
+    },
+    {
+      "entropy": "ffffffffffffffffffffffffffffffff",
+      "words": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+      "seed": "b6a6d8921942dd9806607ebc2750416b289adea669198769f2e15ed926c3aa92bf88ece232317b4ea463e84b0fcd3b53577812ee449ccc448eb45e6f544e25b6",
+      "public_key": "034d79955ba01fc0436a24338866ef1256c8453cdf88fde84e333d5bfeb833087a",
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "signature": "8857dca514fce9a98f0888c5d075e468f53a7c668ba8bfbbcdb3badf2e7c29ff7c888a4382755e58be5a0d5887eb00f0e15cc92b3c591d2536eb39970088fd9c"
+    },
+    {
+      "entropy": "9e885d952ad362caeb4efe34a8e91bd2",
+      "words": "ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic",
+      "seed": "e2f88a043776c828063d4c3c97173944d32cf847a925b6e40b0b8bd0b4bead3ba734bdda5250d4698b310a71c9934e1a48e562315ce22bf85f89459df0e73a6c",
+      "public_key": "0312c59c1d82aa5abdbac7c7b1d424993e950354ca16348b302c155ed75ccf12be",
+      "message": "667265657a65206f6c642d6c6170746f70",
+      "signature": "c52bdbca2d8d265fc4ea1037ec4540f579c4c6e376602c377e173c654570e5420faf670be766e6edace4ee118eaa5c81abd281e5b979ff5fde24edb8636374b4"
+    }
+  ]
+}

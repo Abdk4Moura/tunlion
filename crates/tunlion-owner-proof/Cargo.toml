@@ -1,0 +1,29 @@
+# tunlion-owner-proof: the crypto and pure logic of owner proof
+# (docs/design-access.md section 4, CONTRACT.md A2, A3 and A11). WebAuthn
+# assertion verification (ES256), the pending-changes batch and its challenge,
+# and the recovery phrase with its signing key. No I/O, no clock, no network:
+# the daemon, the CLI and the app drive it with bytes.
+[package]
+name = "tunlion-owner-proof"
+version = "0.1.0"
+authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Abdk4Moura/tunlion"
+description = "tunlion owner proof: passkey assertions, batches and the recovery phrase"
+
+[dependencies]
+# All already in Cargo.lock (p256 0.13 arrives through the WebRTC stack; bip39,
+# hkdf and sha2 0.10 through filament-id). sha2 is 0.10, not the CLI's 0.11,
+# because p256 and hkdf 0.12 are built on digest 0.10.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "0.10"
+hkdf = "0.12"
+bip39 = { version = "2.2", features = ["zeroize", "std"] }
+zeroize = "1.8"
+serde_json = "1.0.150"
+base64 = "0.22"
+getrandom = "0.2"
+
+[dev-dependencies]
+hex = "0.4"
