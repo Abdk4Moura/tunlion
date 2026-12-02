@@ -1678,6 +1678,68 @@ every mode. Threat statement: under the default a stolen owner key can grant
 transfer and mount, which it could already reach by enrolling a device; shell
 only on devices whose own owner chose `all`.
 
+## Access model (design for, not yet implemented)
+
+**Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
+implementation PRs in `docs/design-access.md` (section 17), which also has the
+user flows and formats. The Python reference model `proofs/access_model.py`
+(a required Proof step) states the same rules; the Rust engine must reproduce
+`proofs/access_vectors.json`. When it lands it **retires**, with no
+compatibility kept: the capability store and CapOps (section "Capability
+ledger" and the cap header), owner-signed fleet grant sets and
+`fleet.owner_grants`, pair secrets as access, roster v1, DeviceCert v1, and the
+requests store. Until then the sections above govern.
+
+Kept from today: every signed object is verified locally before it counts; a
+uid alone is never authority; nothing received over the network changes a
+device's local settings or switches.
+
+- A1 **Two layers.** A device grants access to itself from itself (device
+  layer, no owner proof), including introducing people in any form (code, file,
+  link). Anything fleet-wide (enrol, remove, freeze, groups, fleet rules, links,
+  helpers, owner keys) needs owner proof: a live passkey, an owner-device key,
+  or the phrase.
+- A2 **Credentials.** The owner key signs the first credential list; later
+  credentials are added by a live one. A credential held on a frozen or removed
+  device is not live. Removing a credential needs another live one (and, per
+  the design's open question 1, a device-held key cannot remove a passkey or
+  the phrase).
+- A3 **Grants only allow.** Yes if any live grant allows it, unless the target
+  device's own switch says never. A grant counts when signed by the target
+  device for itself, or with owner proof (unless the device takes only local
+  decisions), or by a helper for files and folders only.
+- A4 **Lifetimes cascade.** A grant ends when it, its subject's introduction or
+  enrolment, or the mesh ends: grant ≤ introduction ≤ mesh. Times are absolute.
+- A5 **No automatic chaining.** An outsider reaches a device only through an
+  introduction that device itself made or accepted, or a mesh link made with
+  owner proof. A vouch counts only once the target accepts it.
+- A6 **Never switch.** A device's own "never" wins over every rule. Owner
+  devices are closed to shell unless admin opens it there. A passkey's
+  temporary exception (same mesh) lets one subject through for its lifetime and
+  never changes the switch.
+- A7 **Outsiders** reach only published, named services and granted verbs, and
+  never route. Inside the mesh any listening port is reachable unless the device
+  chose "only what I expose". The per-peer inbound filter enforces this: inner
+  source = the peer's overlay address, destination = ours, and the port allowed
+  by the rule engine.
+- A8 **Fail closed for outsiders.** A device that has not heard from its mesh
+  within a few hours refuses outsiders; its own devices are unaffected.
+- A9 **Freeze and removal.** A freeze (owner proof) takes effect at once:
+  nothing signed by the frozen device's keys counts, and everything it added or
+  granted is cut. Removal is permanent, by key, never forgotten.
+- A10 **Batches** count whole or not at all.
+- A11 **Requests** grant nothing until answered. The signed answer is re-checked
+  against the open request, may narrow it but never widen it, and clears it
+  everywhere. Only introduced parties ask, and not for what is already allowed.
+  Requests expire (24 h, 1 h for shell); a re-ask replaces; rate-limited.
+- A12 **Gossip.** Every device passes on every object it accepts and compares
+  fingerprints with rotating neighbours; an object shown to one device reaches
+  all, and two different objects for one signer's slot expose the signer.
+  Detection, history and announcements are made by receivers.
+- A13 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
+  blocks on a prompt and fails with the flag to pass; `--json` output and exit
+  codes are stable. Agents queue owner actions; only a human confirms them.
+
 ## Shadow accounting classes
 
 Shadow mode decides on the legacy fold and records what the flip WOULD do, so

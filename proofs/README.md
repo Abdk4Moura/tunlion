@@ -485,3 +485,20 @@ is installed; without it the script falls back to a loudly marked placeholder
 backend and stamps `signature_backend` in the JSON, so structure vectors stay
 usable and nobody mistakes a placeholder for a crypto fixture. Runtime is under
 a tenth of a second.
+
+## Companion: the access model (design, not yet implemented)
+
+`access_model.py` is the reference for the access rules in
+`docs/design-access.md` (CONTRACT.md "Access model"). The decision is written
+twice: an engine (as the Rust code will be) and a spec (the rules as named
+clauses). Seeded random scenarios compare them after every step; small
+exhaustive checks cover requests, batches, gossip (a two-faced object is
+caught; anything shown to one device reaches all) and the per-peer inbound
+filter. Every mutant must fail. `access_vectors.json` samples decisions for the
+Rust replay.
+
+```
+python3 access_model.py               # all checks, vector drift check
+python3 access_model.py --self-test   # also: every mutant must fail (CI gate)
+python3 access_model.py --vectors > access_vectors.json
+```
