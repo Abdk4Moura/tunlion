@@ -1,5 +1,5 @@
 // tunlion's reusable native components, built on tokens.slint. The popover
-// uses them now; the app window will use the same ones.
+// and the app window use the same ones.
 //
 // Every component:
 // - says what it is to a screen reader (role, label, value, state);
@@ -350,12 +350,16 @@ export component SelectList inherits Rectangle {
 }
 
 // A state, not an action: a small square dot ("applied", "online").
+// Outlined, it is a state that is off ("offline"): a ring in the tone.
 export component StatusDot inherits Rectangle {
     in property <color> tone: Theme.ok;
+    in property <bool> outline: false;
     width: 8px;
     height: 8px;
     border-radius: Radius.badge;
-    background: tone;
+    border-width: outline ? 1.5px : 0px;
+    border-color: tone;
+    background: outline ? transparent : tone;
     accessible-role: none;
 }
 
@@ -398,5 +402,183 @@ export component SectionLabel inherits HorizontalLayout {
         letter-spacing: 0.4px;
         color: Theme.sub;
         accessible-role: none;
+    }
+}
+
+// An on/off switch for a setting that applies at once. Its label is the
+// row's; `spoken` says what it switches.
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> spoken;
+    callback toggled(bool);
+    width: Control.switch-width;
+    height: Control.switch-height;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: checked ? Theme.ink : Theme.rule;
+    background: checked ? Theme.ink : (ta.has-hover ? Theme.soft : Theme.surf);
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: switch;
+    accessible-label: spoken;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if (enabled) {
+            toggled(!checked);
+        }
+    }
+    knob := Rectangle {
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        width: root.height - 6px;
+        height: root.height - 6px;
+        border-radius: self.height / 2;
+        background: root.checked ? Theme.inv : Theme.sub;
+        accessible-role: none;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.toggled(!root.checked);
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        radius: root.height / 2;
+        around-width: root.width;
+        around-height: root.height;
+    }
+}
+
+// A one-line text field. Enter calls `accepted`.
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <string> spoken;
+    callback accepted(string);
+    callback edited(string);
+    height: Control.height;
+    min-width: 120px;
+    horizontal-stretch: 1;
+    border-radius: Radius.control;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.ink : Theme.rule;
+    background: Theme.surf;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: text-input;
+    accessible-label: spoken;
+    accessible-value: text;
+    accessible-placeholder-text: placeholder;
+    accessible-enabled: enabled;
+    if root.text == "" && !input.has-focus: Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: TypeSize.body;
+        color: Theme.sub;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        single-line: true;
+        font-size: TypeSize.body;
+        color: Theme.ink;
+        selection-background-color: Theme.soft;
+        selection-foreground-color: Theme.ink;
+        vertical-alignment: center;
+        accessible-role: none;
+        accepted => {
+            root.accepted(self.text);
+        }
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}
+
+// A place in the window's sidebar: its name, and a count when something
+// there waits on the person (in the accent: the one thing that needs them).
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    in property <int> count: 0;
+    // A count that waits on the person (asks) is in the accent; others
+    // (pending changes in a preview) are quiet.
+    in property <bool> count-urgent: true;
+    callback clicked;
+    height: Control.item-height;
+    border-radius: Radius.control;
+    background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
+    accessible-role: tab;
+    accessible-label: count > 0 ? text + ", " + count : text;
+    accessible-item-selected: selected;
+    accessible-action-default => {
+        clicked();
+    }
+    HorizontalLayout {
+        padding-left: Space.s8;
+        padding-right: Space.s8;
+        spacing: Space.s8;
+        Text {
+            text: root.text;
+            font-size: TypeSize.body;
+            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.ink : Theme.sub;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.count > 0: Text {
+            text: root.count;
+            font-size: TypeSize.small;
+            font-weight: 600;
+            color: root.count-urgent ? Theme.acc : Theme.sub;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        around-width: root.width;
+        around-height: root.height;
     }
 }

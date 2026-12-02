@@ -3,6 +3,14 @@
 //!     tunlion-popover [--ask ID] [--at X,Y] [--me NAME]
 //!     tunlion-popover --png OUT.png --theme light|dark [--scale 2]
 //!         [--fixture asks.json] [--focus ID] [--status ok|declined|gone]
+//!     tunlion-popover --window [--me NAME] [--screen SCREEN]
+//!     tunlion-popover --window --png OUT.png --theme light|dark
+//!         [--scale 2] [--screen SCREEN] [--open SETTING]
+//!
+//! `--window` is the app window (Devices, This device, Requests, Settings,
+//! and the access model's preview screens), in this same binary so the app
+//! ships one copy of Slint. Its screens: devices, device, this, requests,
+//! settings, rules, pending, owner-keys, auth-keys.
 //!
 //! It exits when the popover closes (Escape, focus loss, or after asking the
 //! tray to open a window), with a non-zero status when it could not be shown,
@@ -25,13 +33,24 @@ fn main() {
         return;
     }
     if let Some(out) = args.get("--png") {
-        std::process::exit(match png(&out, &args) {
+        std::process::exit(match if args.window { window_png(&out, &args) } else { png(&out, &args) } {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e}");
                 1
             }
         });
+    }
+    if args.window {
+        if let Err(e) = pop::init_backend(false) {
+            eprintln!("tunlion-popover: no window backend: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = pop::window::run(args.get("--me").filter(|s| !s.is_empty()), args.get("--screen")) {
+            eprintln!("tunlion-popover: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let opts = pop::Opts {
         ask: args.get("--ask").and_then(|s| s.parse().ok()),
@@ -42,7 +61,7 @@ fn main() {
         me: args.get("--me").filter(|s| !s.is_empty()),
         t0_unix_ns: std::env::var("TUNLION_POPOVER_T0_NS").ok().and_then(|s| s.parse().ok()),
     };
-    if let Err(e) = pop::init_backend() {
+    if let Err(e) = pop::init_backend(true) {
         eprintln!("tunlion-popover: no window backend: {e}");
         std::process::exit(1);
     }
@@ -97,6 +116,23 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     use slint::ComponentHandle;
     let (w, h) = pop::headless::render_png(&window, &ui, scale, std::path::Path::new(out))?;
+    println!("{out}: {w}x{h}");
+    Ok(())
+}
+
+/// A headless render of the app window from fixtures/window.json.
+fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
+    use slint::ComponentHandle;
+    let window = pop::headless::install();
+    let ui = pop::AppWindow::new().map_err(|e| e.to_string())?;
+    ui.global::<pop::Theme>().set_force(match args.get("--theme").as_deref() {
+        Some("dark") => 2,
+        _ => 1,
+    });
+    let screen = args.get("--screen").unwrap_or_else(|| "devices".into());
+    pop::window::fixture(&ui, &screen, args.get("--open").as_deref())?;
+    let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let (w, h) = pop::headless::render_window_png(&window, &ui, pop::window::WIDTH, pop::window::HEIGHT, scale, std::path::Path::new(out))?;
     println!("{out}: {w}x{h}");
     Ok(())
 }

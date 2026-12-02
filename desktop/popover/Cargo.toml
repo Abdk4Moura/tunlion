@@ -1,7 +1,7 @@
-# tunlion-popover: the tray popover, drawn natively with Slint, as its own
-# small process that runs only while the popover is open. The tray links
-# none of it, so an idle tray stays a few MB. Its tokens and components are
-# desktop/ui-slint, shared with the app window to come.
+# tunlion-popover: the tray popover and the app window (`--window`), drawn
+# natively with Slint, as a small process that runs only while one of them
+# is open. The tray links none of it, so an idle tray stays a few MB. Its
+# tokens and components are desktop/ui-slint.
 #
 # Licence: Slint is used under the Slint Royalty-free Desktop, Mobile, and
 # Web Applications License 2.0 (LicenseRef-Slint-Royalty-free-2.0), not the
@@ -28,6 +28,8 @@ path = "src/main.rs"
 tunlion-desktop-common = { path = "../common" }
 serde.workspace = true
 serde_json.workspace = true
+# Local times in the window ("until 21 Dec 08:27"); the tray links it too.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Pinned exactly (and locked in Cargo.lock): the software renderer (with
 # path support, for the mark and the chevron), the winit backend, and
 # accessibility (AccessKit). No femtovg, skia or Qt. unstable-winit-030

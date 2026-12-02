@@ -1,0 +1,637 @@
+{
+ "_comment": "Sample CLI output for the window's headless renders: devices --json, requests --json, status --json (its recent part) and set --json (recorded from the CLI with an empty config, then two values set). Times are Unix seconds near `now`.",
+ "now": 1796220000,
+ "me": "dovm",
+ "open_device": "pop-os",
+ "status_line": "Applied on dovm. jane can use shell for 1 hour.",
+ "devices": {
+  "ok": true,
+  "verb": "devices",
+  "schema": 1,
+  "data": {
+   "devices": [
+    {
+     "accessUntil": null,
+     "address": "fdf1:1af7:c30d:757d::1",
+     "capEnds": {},
+     "caps": [
+      "transfer",
+      "mount",
+      "shell"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796219970,
+     "mesh": "pop-os.mesh",
+     "online": true,
+     "route": "direct",
+     "state": "active",
+     "status": "online",
+     "tier": "FLEET",
+     "name": "pop-os"
+    },
+    {
+     "accessUntil": null,
+     "address": "fdf1:1af7:c30d:2a10::1",
+     "capEnds": {},
+     "caps": [
+      "transfer",
+      "mount"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796219995,
+     "mesh": "macs-macbook-pro.mesh",
+     "online": true,
+     "route": "lan",
+     "state": "active",
+     "status": "online",
+     "tier": "FLEET",
+     "name": "macs-macbook-pro"
+    },
+    {
+     "accessUntil": null,
+     "address": "",
+     "capEnds": {},
+     "caps": [
+      "transfer"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796219940,
+     "mesh": "nas.mesh",
+     "online": true,
+     "route": "relay",
+     "state": "active",
+     "status": "online",
+     "tier": "FLEET",
+     "name": "nas"
+    },
+    {
+     "accessUntil": null,
+     "address": "",
+     "capEnds": {},
+     "caps": [
+      "transfer"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1795960800,
+     "mesh": "old-laptop.mesh",
+     "online": false,
+     "route": null,
+     "state": "active",
+     "status": "offline",
+     "tier": "FLEET",
+     "name": "old-laptop"
+    },
+    {
+     "accessUntil": 1796216400,
+     "address": "",
+     "capEnds": {},
+     "caps": [],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": true,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796212800,
+     "mesh": "ci-runner-3.mesh",
+     "online": false,
+     "route": null,
+     "state": "expired",
+     "status": "offline",
+     "tier": "FLEET",
+     "name": "ci-runner-3"
+    },
+    {
+     "accessUntil": null,
+     "address": "",
+     "capEnds": {
+      "shell": 1796230800
+     },
+     "caps": [
+      "transfer",
+      "shell"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796219990,
+     "mesh": "jane.mesh",
+     "online": true,
+     "route": "direct",
+     "state": "active",
+     "status": "online",
+     "tier": "NEEDS REVIEW",
+     "name": "jane"
+    },
+    {
+     "accessUntil": 1796652000,
+     "address": "",
+     "capEnds": {},
+     "caps": [
+      "transfer"
+     ],
+     "certExpires": null,
+     "channel": null,
+     "ephemeral": false,
+     "grantedCaps": [],
+     "invitationEnds": null,
+     "lastSeen": 1796126400,
+     "mesh": "ana-laptop.mesh",
+     "online": false,
+     "route": null,
+     "state": "active",
+     "status": "offline",
+     "tier": "PAIRED",
+     "name": "ana-laptop"
+    }
+   ],
+   "invitations": [],
+   "l3": null
+  }
+ },
+ "requests": {
+  "api_version": 1,
+  "asks": [
+   {
+    "ago": "1m ago",
+    "capability": "shell",
+    "id": 3,
+    "peer": "jane"
+   },
+   {
+    "ago": "4m ago",
+    "capability": "transfer",
+    "id": 4,
+    "peer": "ana-laptop",
+    "wants": "3d"
+   },
+   {
+    "ago": "9m ago",
+    "capability": "mount",
+    "id": 5,
+    "peer": "nas",
+    "wants": "never"
+   }
+  ],
+  "devices": {
+   "online": 3,
+   "total": 5
+  },
+  "ending_soon": [
+   {
+    "caps": [
+     "shell"
+    ],
+    "ends": 1796230800,
+    "name": "jane"
+   }
+  ],
+  "ok": true,
+  "verb": "requests"
+ },
+ "status": {
+  "recent": [
+   {
+    "bytes": 2100000,
+    "direction": "in",
+    "file": "report.pdf",
+    "ok": true,
+    "peer": "pop-os",
+    "time": 1796218200
+   },
+   {
+    "bytes": 50000000,
+    "direction": "out",
+    "file": "backup.tar",
+    "ok": true,
+    "peer": "nas",
+    "time": 1796214600
+   },
+   {
+    "bytes": 0,
+    "direction": "out",
+    "file": "photos.zip",
+    "ok": false,
+    "peer": "old-laptop",
+    "time": 1796211000
+   }
+  ]
+ },
+ "settings": [
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "you@host",
+   "group": "This device",
+   "help": "Display name other devices see (default: your platform username@hostname)",
+   "key": "name",
+   "kind": "text",
+   "origin": "config",
+   "per_device": false,
+   "scope": "global",
+   "value": "dovm"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "https://api.tunlion.autumated.com",
+   "group": "Connections",
+   "help": "Signaling server URL",
+   "key": "server",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "https://api.tunlion.autumated.com"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "/home/you/Tunlion",
+   "group": "This device",
+   "help": "Where received files are saved",
+   "key": "drop-dir",
+   "kind": "path",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "/home/you/Tunlion"
+  },
+  {
+   "choices": [
+    "auto",
+    "always",
+    "never"
+   ],
+   "daemon": true,
+   "default": "auto",
+   "group": "Connections",
+   "help": "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dovm",
+   "key": "relay",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Shell",
+   "help": "Shell program for PTY sessions (e.g. \"bash -l\", \"pwsh -NoLogo\"). Args allowed. Overrides platform default.",
+   "key": "shell-program",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Interfaces to prefer, in order: interface name (wl1, eth0), friendly group (wifi, ethernet), or CIDR (100.64.0.0/10). Non-preferred interfaces are still used as fallback.",
+   "key": "prefer",
+   "kind": "list",
+   "origin": "config",
+   "per_device": true,
+   "scope": "global",
+   "strength": "hard",
+   "value": "eth0,wifi"
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Deny-list (open set): interfaces or subnets never to use. Complements only/include; setting either replaces the membership config.",
+   "key": "avoid",
+   "kind": "list",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Allow-list (closed set): only these interfaces or subnets are eligible. Complements avoid; setting either replaces the membership config.",
+   "key": "only",
+   "kind": "list",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Network",
+   "help": "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
+   "key": "advertise-routes",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Network",
+   "help": "Masquerade forwarded subnet traffic as this machine, so LAN hosts can reply without a route back to the overlay. Turn off only if the LAN already routes to your overlay range.",
+   "key": "route-snat",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Network",
+   "help": "Carry overlay traffic to DIRECT peers over kernel WireGuard instead of QUIC datagrams. Linux only, needs wireguard-tools and CAP_NET_ADMIN; falls back to the QUIC path per peer when unavailable.",
+   "key": "wireguard",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Network",
+   "help": "Install subnet routes advertised by a device. OFF by default: a prefix is a claim about what someone can reach, and unlike an overlay address it is not provable from their key. Scope it per device with --peer.",
+   "key": "accept-routes",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "This device",
+   "help": "Unpack received .tar/.tar.gz archives into the drop dir (off by default)",
+   "key": "auto-extract",
+   "kind": "bool",
+   "origin": "config",
+   "per_device": true,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Shell",
+   "help": "Accept seamless `tunlion shell` from paired devices (per-peer with --peer)",
+   "key": "shell",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Shell",
+   "help": "Drop the ssh/web-shell PTY to this non-root account (runuser)",
+   "key": "shell-user",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Shell",
+   "help": "Add L3 overlay addresses to sshd ListenAddress for L3 mounts",
+   "key": "sshd-overlay",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "L3 overlay address as IP/PREFIX (e.g. 10.9.0.1/24), \"auto\" to derive it from your key, empty = L3 off",
+   "key": "tun-addr",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [
+    "auto",
+    "kernel",
+    "userspace"
+   ],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "L3 backend: auto (kernel TUN when privileged, else userspace netstack), kernel (require the TUN), userspace (zero-privilege netstack; host firewall NOT enforced, expose honored)",
+   "key": "l3-mode",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Connections",
+   "help": "Peers to keep connected (comma-separated names). These stay warm for instant ssh/ping. Recently-used peers are also kept warm automatically (last 5).",
+   "key": "warm-peers",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Connections",
+   "help": "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only. Capped by warm-max.",
+   "key": "auto-warm",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "12",
+   "group": "Connections",
+   "help": "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+   "key": "warm-max",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "12"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Network",
+   "help": "When kernel TUN is unavailable, auto-start a SOCKS5 proxy on 127.0.0.1:1080 so native tools reach <peer>.mesh. It requires a username/password (the password is in proxy.token in the config dir, owner-only). Turn off with `tunlion set auto-proxy off`.",
+   "key": "auto-proxy",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [
+    "quiet",
+    "info",
+    "debug",
+    "trace"
+   ],
+   "daemon": false,
+   "default": "info",
+   "group": "This device",
+   "help": "Default verbosity level: quiet (errors only), info (progress + results), debug (-v equivalent, route/tunnel), trace (-vv equivalent, ICE/per-frame). CLI flags override.",
+   "key": "verbosity",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "info"
+  },
+  {
+   "choices": [
+    "off",
+    "files",
+    "all"
+   ],
+   "daemon": true,
+   "default": "files",
+   "group": "Shell",
+   "help": "What your owner device may grant on THIS device with `tunlion grant ... --on`: off (nothing; your other devices can only send files to the inbox), files (transfer and mount, the default), all (also shell). Set here only; never changed over the network.",
+   "key": "fleet.owner_grants",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "files"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "Which transports to use: auto (all), or a list of lan, direct, relay. Leave out lan to turn off local discovery (no beacons, no listener, no dialing remembered addresses): tunlion set network.transports direct,relay",
+   "key": "network.transports",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Network",
+   "help": "Interfaces where local discovery stays silent (no beacons, no probes, no replies): interface names or CIDRs, e.g. eth1,10.20.0.0/16. Remembered addresses of paired devices are still dialed.",
+   "key": "network.lan-skip",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "2000",
+   "group": "Shell",
+   "help": "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
+   "key": "gate.settle_ms",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "2000"
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "1h",
+   "group": "Shell",
+   "help": "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
+   "key": "ssh.cert_ttl",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "1h"
+  },
+  {
+   "daemon": true,
+   "default": "off",
+   "key": "shell",
+   "origin": "peer:nas",
+   "scope": "peer:nas",
+   "value": "on"
+  },
+  {
+   "daemon": true,
+   "default": "auto",
+   "key": "relay",
+   "origin": "peer:pop-os",
+   "scope": "peer:pop-os",
+   "value": "never"
+  }
+ ]
+}

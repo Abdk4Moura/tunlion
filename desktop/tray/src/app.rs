@@ -498,7 +498,7 @@ impl Core {
         std::thread::spawn(move || {
             use common::answer::{outcome, plan};
             // "Today" runs to the local midnight after the press.
-            let today = today_minutes(req.at);
+            let today = common::length::today_minutes(req.at);
             let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
                 common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
             let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
@@ -1086,28 +1086,6 @@ pub fn from_our_popover(launch: u64, last: u64) -> bool {
     launch >= 1 && launch <= last
 }
 
-/// "Today" for a press at Unix time `at`: minutes to the local midnight
-/// after the press.
-fn today_minutes(at: u64) -> u64 {
-    use chrono::TimeZone;
-    let press = chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now);
-    minutes_until_midnight(&press)
-}
-
-/// Minutes from `now` to the next local midnight, for "Today": a real
-/// local midnight (a day with a clock change is 23 or 25 hours), at least
-/// 1 minute and at most 25 hours. Pure.
-pub fn minutes_until_midnight<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> u64 {
-    let tz = now.timezone();
-    let end = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|m| {
-        // Where midnight itself is skipped by a clock change, the first
-        // moment of the day.
-        tz.from_local_datetime(&m).earliest().or_else(|| tz.from_local_datetime(&(m + chrono::TimeDelta::hours(1))).earliest())
-    });
-    let secs = end.map(|e| (e.timestamp() - now.timestamp()).max(0) as u64).unwrap_or(0);
-    secs.div_ceil(60).clamp(1, 25 * 60)
-}
-
 /// Which popover a click opens.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -1191,20 +1169,6 @@ mod tests {
         assert!(!from_our_popover(0, 3), "no reader of ours");
         assert!(!from_our_popover(4, 3), "never started");
         assert!(!from_our_popover(1, 0));
-    }
-
-    #[test]
-    fn today_runs_to_the_real_local_midnight() {
-        use chrono::{FixedOffset, TimeZone};
-        let tz = FixedOffset::east_opt(3600).unwrap();
-        let at = |h, m, s| tz.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
-        assert_eq!(super::minutes_until_midnight(&at(23, 58, 30)), 2);
-        assert_eq!(super::minutes_until_midnight(&at(23, 59, 59)), 1);
-        assert_eq!(super::minutes_until_midnight(&at(12, 0, 0)), 720);
-        assert_eq!(super::minutes_until_midnight(&at(0, 0, 0)), 1440);
-        // Local time works the same way, whatever its offset today.
-        let m = super::minutes_until_midnight(&chrono::Local::now());
-        assert!((1..=25 * 60).contains(&m), "{m}");
     }
 
     #[test]

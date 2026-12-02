@@ -1,0 +1,154 @@
+// An ask, answered in place: who asks for what, a length select, Decline
+// then Accept. The tray popover and the app window show the same card.
+import { Theme, Space, Radius, TypeSize } from "tokens.slint";
+import { Button, ButtonKind, Choice, SelectField, SelectList } from "components.slint";
+
+export struct AskRow {
+    id: int,
+    peer: string,
+    // "files", "shell", "folders": the capability in the words people use.
+    what: string,
+    // "asked 2m ago", or "asked 2m ago · wants no end".
+    sub: string,
+    focused: bool,
+    lengths: [Choice],
+    picked: int,
+    // This row's answer is under way.
+    busy: bool,
+    // Some answer is under way: every row waits.
+    locked: bool,
+    // Answered while it was open ("Accepted", "Declined", "No
+    // longer waiting"): the row stays in its place, without controls.
+    done: string,
+    // What a screen reader says for the row.
+    spoken: string,
+}
+
+export component AskCard inherits Rectangle {
+    in property <AskRow> ask;
+    in property <string> me;
+    // The popover links to the dashboard's Asks; the window is that screen.
+    in property <bool> show-details: true;
+    callback pick(int);
+    callback accept-ask();
+    callback decline-ask();
+    callback details();
+    property <bool> choosing;
+    border-radius: Radius.control;
+    border-width: ask.focused && ask.done == "" ? 1px : 0px;
+    // The one accent: the ask the notification was clicked for.
+    border-color: Theme.acc;
+    accessible-role: list-item;
+    accessible-label: ask.spoken;
+    accessible-item-selectable: false;
+    VerticalLayout {
+        padding-left: ask.focused ? Space.s8 : 0px;
+        padding-right: ask.focused ? Space.s8 : 0px;
+        padding-top: Space.s8;
+        padding-bottom: 10px;
+        spacing: Space.s8;
+        // Who asks for what, with Details on the right of that line, so the
+        // controls row fits wide fonts (DejaVu Sans on Linux).
+        HorizontalLayout {
+            spacing: Space.s8;
+            VerticalLayout {
+                spacing: Space.s2;
+                horizontal-stretch: 1;
+                accessible-role: none;
+                Text {
+                    text: root.ask.peer + " asks for " + root.ask.what;
+                    font-size: TypeSize.body;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    overflow: elide;
+                }
+                Text {
+                    text: "on " + root.me + (root.ask.sub != "" ? " · " + root.ask.sub : "");
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    overflow: elide;
+                }
+            }
+            if root.ask.done == "" && root.show-details: VerticalLayout {
+                alignment: start;
+                Button {
+                    kind: ButtonKind.quiet;
+                    height: 20px;
+                    text: "Details";
+                    spoken: "Details, in the dashboard";
+                    clicked => {
+                        root.details();
+                    }
+                }
+            }
+        }
+        // Decline before Accept: the first button grants nothing. While an
+        // answer is with the tray, every row's controls wait, dimmed.
+        if root.ask.done == "": HorizontalLayout {
+            spacing: Space.s8;
+            SelectField {
+                choices: root.ask.lengths;
+                picked: root.ask.picked;
+                enabled: !root.ask.locked;
+                spoken: "How long " + root.ask.peer + " gets " + root.ask.what;
+                open <=> root.choosing;
+                pick(i) => {
+                    root.pick(i);
+                }
+            }
+            Button {
+                text: "Decline";
+                spoken: "Decline " + root.ask.peer + "'s ask for " + root.ask.what;
+                enabled: !root.ask.locked;
+                clicked => {
+                    root.decline-ask();
+                }
+            }
+            Button {
+                text: "Accept";
+                spoken: "Accept " + root.ask.peer + " for " + root.ask.lengths[root.ask.picked].label;
+                kind: ButtonKind.primary;
+                enabled: !root.ask.locked;
+                clicked => {
+                    root.accept-ask();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+        // Answered: the row keeps its height, so nothing below it moves
+        // under the pointer.
+        if root.ask.done != "": Rectangle {
+            height: 32px;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.done;
+            Text {
+                x: 0px;
+                text: root.ask.done;
+                font-size: TypeSize.body;
+                font-weight: 600;
+                color: Theme.sub;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.choosing && root.ask.done == "": SelectList {
+            choices: root.ask.lengths;
+            picked: root.ask.picked;
+            spoken: "Lengths";
+            chosen(i) => {
+                root.pick(i);
+                root.choosing = false;
+            }
+        }
+    }
+    // The rule under an unmarked ask.
+    if !ask.focused || ask.done != "": Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+        accessible-role: none;
+    }
+}

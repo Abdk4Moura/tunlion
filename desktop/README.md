@@ -19,7 +19,7 @@ CLI that ships inside the app.
 | Process | What it is | When it runs |
 |---|---|---|
 | `tunlion-tray` | The tray icon, the native menu, daemon start and stop, polling | Always, from login. It links no webview, and on Linux no GUI toolkit either: ksni speaks StatusNotifierItem over D-Bus |
-| `tunlion-popover` | The popover, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover is open. It exits when it closes |
+| `tunlion-popover` | The popover, and with `--window` the app window, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover or the window is open. It exits when it closes |
 | `tunlion-desktop` | Tauri v2: one webview at a time | Only while a window is open (dashboard, Send, Make a code). It exits when the window closes |
 | `tunlion` | The CLI, bundled as a sidecar and built from the same commit | `tunlion up` is the daemon. `tunlion dashboard --json` is the local page, started when a window opens and killed when it closes |
 
@@ -35,7 +35,8 @@ Why two processes:
 
 The app talks to tunlion only through the CLI and its local API:
 - it runs `status --json`, `requests --json`, `devices --json`, `id --json`,
-  `up`, `down`, `send --json` and `dashboard --json`;
+  `set --json`, `up`, `down`, `send --json` and `dashboard --json`, and the
+  native window's changes (`requests approve|deny`, `set`);
 - it speaks HTTP to the dashboard page on 127.0.0.1.
 
 It links no tunlion crate. The one shared source file is
@@ -149,7 +150,7 @@ notifications do.
   closes after a minute unless it was used. One that cannot be shown exits
   non-zero, and the tray opens the webview popover instead.
 - **Look:** light or dark with the OS, tunlion's tokens and components from
-  `desktop/ui-slint` (shared with the native window to come). On macOS
+  `desktop/ui-slint` (shared with the native window). On macOS
   AppKit cuts the corners and draws the shadow; Windows 11 rounds it; Linux
   is square.
 - **Where it opens:** under the menu bar icon, or above a bottom taskbar,
@@ -167,6 +168,51 @@ notifications do.
 - **No tray icon** (GNOME without the AppIndicator extension): the
   launcher's tray view is the app's main window there, so it stays the
   webview one.
+
+### The window (native)
+
+`tunlion-popover --window` is the app's own window, drawn natively with
+Slint. It is built to replace the webview for the dashboard: a sidebar and
+one raised panel, a list and its detail. Nothing opens it from the tray yet;
+"Open tunlion" still opens the dashboard as before, until the window has
+the dashboard's other views (codes and invitations, sharing, history).
+
+- **One binary.** It is a mode of `tunlion-popover`, not a new program, so
+  the app ships one copy of Slint (the binary is mostly Slint), one entry
+  in every package and one signature, and `check-deps.py` keeps Slint in
+  that one crate.
+- **Data.** Only the CLI's `--json`, through the binary the tray chose
+  (#899): `set name`, `devices`, `requests`, `status` and `set`. Devices,
+  asks and recent activity are read again every 5 s. No daemon API, no
+  secret, no HTTP.
+- **Screens.**
+  - **Devices:** yours, then people and other devices, each online or
+    offline with its route (LAN, direct, relay) and what it may do here.
+  - **A device:** its facts and what it may do on this device, with when
+    that ends.
+  - **This device:** for each verb, who may (files, folders, shell, and
+    any route someone holds), and what happened lately.
+  - **Requests:** the popover's ask card (length, Decline, then Accept).
+    An answer reads the asks again and acts only on the same ask still
+    waiting (`common::answer::plan`, as the tray does for the popover).
+  - **Settings:** every key of `tunlion set`, with its value and where
+    it comes from (default, config, env), in the terminal menu's groups.
+    Connections and network are a press away. Each key opens an editor
+    for its kind: a switch, a select, or a field. "Use the default"
+    unsets it, and a key that takes `--peer` lists and edits each
+    device's own value. Changes run `set KEY [--peer D] -- VALUE` and
+    `set KEY --unset`; the line under the panel is what the CLI said,
+    including whether the running daemon applied it.
+- **Preview screens.** The access model's screens (docs/design-access.md)
+  are drawn and marked Preview: Who can do what, Pending changes, Owner
+  keys, Auth keys, a device's own rules, and the switch that turns a verb
+  off on this device. They read sample JSON
+  (`popover/fixtures/access-preview.json`, in the shape the coming
+  commands are expected to print) and their buttons do nothing. Each one
+  goes live when its command lands.
+- **Renders:** `tunlion-popover --window --png out.png --theme dark
+  --screen settings --open relay` draws a screen from
+  `popover/fixtures/window.json` with no display.
 
 ### Open the dashboard in my browser
 
@@ -334,7 +380,7 @@ one before the app can show them.
 
 ### Made with Slint
 
-The popover is built with [Slint](https://slint.dev), used under the Slint
+The popover and the native window are built with [Slint](https://slint.dev), used under the Slint
 Royalty-free Desktop, Mobile, and Web Applications License 2.0. tunlion's
 own source stays MIT. Its attribution is the badge in "Install" below, which
 is also on every release's download page. See `THIRD_PARTY.md`.
@@ -363,7 +409,7 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
-The popover is made with [Slint](https://slint.dev) (Royalty-free 2.0
+The popover and the native window are made with [Slint](https://slint.dev) (Royalty-free 2.0
 licence); the rest of the app is MIT. Details in `desktop/THIRD_PARTY.md`.
 
 ## Build
@@ -393,6 +439,8 @@ The popover on its own, for development:
 cd desktop
 cargo run -p tunlion-popover -- --ask 3 --at 900,40              # a live popover on this machine's asks
 cargo run -p tunlion-popover -- --png out.png --theme dark       # a headless render of fixture asks
+cargo run -p tunlion-popover -- --window                         # the app window, on this machine's tunlion
+cargo run -p tunlion-popover -- --window --png out.png --screen requests   # a headless render
 python3 scripts/popover_bench.py --direct target/release/tunlion-popover --idle-tray target/release/tunlion-tray --label dev
 ```
 

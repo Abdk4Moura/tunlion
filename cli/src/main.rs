@@ -1452,6 +1452,25 @@ pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<Str
         .find_map(|l| (l["route"].as_str() == Some("lan")).then(|| "lan".to_string()))
 }
 
+/// The route of the held link to `name`, for `devices --json`: `lan` (met by
+/// local discovery), `relay`, or `direct` (any other direct route: QUIC,
+/// hole-punched); None with no held link. The human row keeps
+/// [`warm_device_route`], which calls out only `lan`.
+pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'static str> {
+    let link = value?
+        .get("links")?
+        .as_array()?
+        .iter()
+        .filter(|l| l["warm"].as_bool() == Some(true))
+        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    Some(match link["route"].as_str() {
+        Some("lan") => "lan",
+        Some("relay" | "relayed") => "relay",
+        _ if link["direct"].as_bool() == Some(false) => "relay",
+        _ => "direct",
+    })
+}
+
 fn pending_request_count(value: Option<&Value>) -> usize {
     value
         .and_then(|v| v.get("requests"))

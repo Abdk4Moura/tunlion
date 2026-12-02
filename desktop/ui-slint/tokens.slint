@@ -1,5 +1,5 @@
-// tunlion's design tokens for native (Slint) surfaces: the popover now, the
-// app window later. The colours are the browser UI's (frontend/src/ui/
+// tunlion's design tokens for native (Slint) surfaces: the popover and the
+// app window. The colours are the browser UI's (frontend/src/ui/
 // theme.js), so a native surface and the dashboard read as one app.
 //
 // The rules the tokens encode:
@@ -83,4 +83,7 @@ export global Control {
     // The focus ring: its width and its gap outside the control.
     out property <length> ring: 2px;
     out property <length> ring-gap: 1px;
+    // An on/off switch.
+    out property <length> switch-width: 30px;
+    out property <length> switch-height: 18px;
 }

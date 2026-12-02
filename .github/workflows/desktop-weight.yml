@@ -6,7 +6,8 @@
 # - installed size;
 # - RSS, idle and with a window open;
 # - the Slint popover open (open_popover), with the shared popover harness
-#   (desktop/scripts/popover_bench.py), beside an idle tray.
+#   (desktop/scripts/popover_bench.py), beside an idle tray;
+# - the native window open, with the same harness (reported, not gated).
 # It fails when a number goes over desktop/weight-budget.json. It also records
 # an Electron hello-world on the same runner, for comparison. The numbers are
 # uploaded as an artifact and shown in the job summary.
@@ -70,11 +71,28 @@ jobs:
           $bin --png ../popover-renders/applied-dark.png --theme dark --status ok
           $bin --png ../popover-renders/gone-light.png --theme light --status gone --focus 6
           python3 scripts/check-renders.py ../popover-renders
+      # The native window, every screen, light and dark, from its fixture.
+      - name: Window renders, light and dark
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          mkdir -p ../window-renders
+          bin=target/debug/tunlion-popover
+          for s in devices device this requests settings rules pending owner-keys auth-keys; do
+            for t in light dark; do
+              $bin --window --png "../window-renders/$s-$t.png" --theme "$t" --screen "$s"
+            done
+          done
+          $bin --window --png ../window-renders/setting-relay-light.png --theme light --screen settings --open relay
+          $bin --window --png ../window-renders/setting-relay-dark.png --theme dark --screen settings --open relay
+          python3 scripts/check-renders.py --window ../window-renders
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: popover-renders
-          path: popover-renders/*.png
+          path: |
+            popover-renders/*.png
+            window-renders/*.png
 
   weight:
     needs: boundary
@@ -246,6 +264,17 @@ jobs:
           else
             $run
           fi
+      # The native window (`tunlion-popover --window`) open, weighed the same
+      # way: reported beside the webview dashboard window, not gated yet.
+      - name: Native window open (report)
+        shell: bash
+        run: |
+          run="python3 desktop/scripts/popover_bench.py --window --direct ${{ steps.lay.outputs.popover }} --label window-${{ runner.os }} --cycles 3 --settle 3 --out window-${{ runner.os }}.json"
+          if [ "${{ runner.os }}" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1920x1080x24" dbus-run-session -- $run
+          else
+            $run
+          fi
       # The installed popover, driven with the mouse and keys on Xvfb:
       # Accept and Decline run the CLI's commands after a fresh read, a
       # picked length is granted, a gone ask is not acted on, Details asks
@@ -291,6 +320,7 @@ jobs:
           name: popover-${{ runner.os }}
           path: |
             popover-${{ runner.os }}.json
+            window-${{ runner.os }}.json
             uia-popover.txt
           if-no-files-found: ignore
       # macOS: the tray's menu-bar item is created exactly once and the menu

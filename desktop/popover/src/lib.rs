@@ -11,10 +11,12 @@
 //! Make a code) are opened by the tray, through OPEN_VIEW_REQUEST.
 //!
 //! Its look comes from desktop/ui-slint (tokens and components), which the
-//! app's native window will share.
+//! app's native window (`window`, `--window`) shares.
 
 pub mod headless;
 pub mod model;
+pub mod window;
+pub mod window_model;
 
 slint::include_modules!();
 
@@ -56,25 +58,27 @@ pub struct Hooks {
 }
 
 /// Select the winit backend with the software renderer. Call once, before
-/// any window. On macOS the process is an accessory: no Dock icon, no menu
-/// bar of its own.
-pub fn init_backend() -> Result<(), slint::PlatformError> {
+/// any window. The popover is an accessory: no Dock icon or menu bar of its
+/// own on macOS, no taskbar button on Windows. The app window (`popover`
+/// false) is a normal app's window, found with Cmd-Tab or the taskbar.
+pub fn init_backend(popover: bool) -> Result<(), slint::PlatformError> {
     #[allow(unused_mut)]
     let mut b = winit::event_loop::EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        b.with_activation_policy(ActivationPolicy::Accessory);
+        b.with_activation_policy(if popover { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
     }
     slint::BackendSelector::new()
         .backend_name("winit-software".into())
         .with_winit_event_loop_builder(b)
-        .with_winit_window_attributes_hook(|a| {
+        .with_winit_window_attributes_hook(move |a| {
             #[cfg(windows)]
             let a = {
                 use winit::platform::windows::WindowAttributesExtWindows;
-                a.with_skip_taskbar(true)
+                a.with_skip_taskbar(popover)
             };
+            let _ = popover;
             a
         })
         .select()
@@ -89,11 +93,14 @@ pub fn wayland() -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub version: bool,
+    /// The app window instead of the popover.
+    pub window: bool,
     pub values: HashMap<String, String>,
 }
 
-/// The flags that take a value.
-const VALUE_FLAGS: [&str; 9] = ["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status"];
+/// The flags that take a value. `--screen` and `--open` pick what a window
+/// render shows.
+const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--screen", "--open"];
 
 pub fn parse_args(args: &[String]) -> Args {
     let mut out = Args::default();
@@ -101,6 +108,8 @@ pub fn parse_args(args: &[String]) -> Args {
     while let Some(a) = it.next() {
         if a == "--version" {
             out.version = true;
+        } else if a == "--window" {
+            out.window = true;
         } else if VALUE_FLAGS.contains(&a.as_str())
             && let Some(v) = it.next()
         {
@@ -163,23 +172,29 @@ impl State {
     }
 
     fn row(&self, r: &model::RowState) -> AskRow {
-        let a = &r.ask;
-        let lens = model::lengths(a.wants.as_deref());
-        let picked = self.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        let focused = self.focus == Some(a.id);
-        AskRow {
-            id: a.id as i32,
-            peer: a.peer.clone().into(),
-            what: model::cap_word(&a.capability).into(),
-            sub: model::sub_line(a).into(),
-            focused,
-            lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
-            picked: picked.min(model::lengths(a.wants.as_deref()).len() - 1) as i32,
-            busy: self.in_flight.as_ref().is_some_and(|(_, id)| *id == a.id),
-            locked: self.in_flight.is_some(),
-            done: r.done.clone().unwrap_or_default().into(),
-            spoken: model::spoken(a, &self.me, focused).into(),
-        }
+        ask_row(r, self.picked.get(&r.ask.id).copied(), self.in_flight.as_ref().map(|(_, id)| *id), self.focus == Some(r.ask.id), &self.me)
+    }
+}
+
+/// An ask as the card shows it (the popover and the window): `picked`, the
+/// length chosen so far; `in_flight`, the ask whose answer is under way
+/// (every row waits meanwhile).
+pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, me: &str) -> AskRow {
+    let a = &r.ask;
+    let lens = model::lengths(a.wants.as_deref());
+    let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len() - 1);
+    AskRow {
+        id: a.id as i32,
+        peer: a.peer.clone().into(),
+        what: model::cap_word(&a.capability).into(),
+        sub: model::sub_line(a).into(),
+        focused,
+        lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
+        picked: picked as i32,
+        busy: in_flight == Some(a.id),
+        locked: in_flight.is_some(),
+        done: r.done.clone().unwrap_or_default().into(),
+        spoken: model::spoken(a, me, focused).into(),
     }
 }
 
@@ -258,11 +273,11 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
     });
 }
 
-fn read_requests() -> Option<RequestsReport> {
+pub(crate) fn read_requests() -> Option<RequestsReport> {
     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn read_me() -> Option<String> {
+pub(crate) fn read_me() -> Option<String> {
     common::run_json(&["set", "name", "--json"], Duration::from_secs(8))
         .and_then(|v| v.get("value").and_then(|x| x.as_str()).map(str::to_string))
         .filter(|s| !s.is_empty())
@@ -307,7 +322,7 @@ fn keep(t: Rc<slint::Timer>) {
 /// Run `work` on a thread and `done` with its result on the UI thread. The
 /// state stays on the UI thread (it is not Send); the result comes back
 /// through a short poll of a channel.
-fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(T) + 'static) {
+pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(T) + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
@@ -441,7 +456,7 @@ pub struct Timing {
 }
 
 impl Timing {
-    fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
+    pub(crate) fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
         // A Unix time from the tray: shift it onto this Instant clock.
         let t0 = match t0_unix_ns {
             Some(ns) => {
@@ -452,13 +467,13 @@ impl Timing {
         };
         Timing { t0, first: Default::default(), data: Default::default() }
     }
-    fn frame(&self) {
+    pub(crate) fn frame(&self) {
         if self.first.get().is_none() {
             self.first.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();
         }
     }
-    fn data(&self) {
+    pub(crate) fn data(&self) {
         if self.data.get().is_none() {
             self.data.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();

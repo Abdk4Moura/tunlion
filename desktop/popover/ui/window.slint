@@ -1,0 +1,1398 @@
+// The app window, drawn natively: a sidebar and one raised panel, as a list
+// plus a detail. Its screens:
+// - Devices, a device, This device, Requests and Settings, from the CLI's
+//   `--json` (devices, requests, status, set);
+// - Who can do what, Owner keys, Pending changes and Auth keys: the access
+//   model's screens (docs/design-access.md), marked Preview and drawn from
+//   sample data until owner keys and access objects land (steps 2 and 3).
+// Its tokens and components are desktop/ui-slint's (`@tunlion`).
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Mark, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+
+export struct DeviceItem {
+    name: string,
+    // 1 online, 0 offline, -1 not known here.
+    online: int,
+    // "online · direct", "offline · seen 3h ago".
+    status: string,
+    // What it can do on this device ("files, shell"), or "nothing here".
+    caps: string,
+    // The kind of device, in a quiet tag ("needs review", "expired"); empty
+    // for one of yours in good standing.
+    tag: string,
+    spoken: string,
+}
+
+export struct Fact {
+    label: string,
+    value: string,
+}
+
+// One line of "others can": the verb, who, until when, and its switch.
+export struct AllowLine {
+    what: string,
+    who: string,
+    until: string,
+    // Switched off on this device (a never).
+    off: bool,
+}
+
+export struct Override {
+    device: string,
+    value: string,
+}
+
+export struct SettingRow {
+    key: string,
+    // As shown: "(none)" when empty.
+    value: string,
+    // As stored, for the editor.
+    raw: string,
+    // Where the value comes from: "default", "config", "env:VAR".
+    origin: string,
+    // 0 default, 1 config, 2 env.
+    origin-kind: int,
+    default: string,
+    help: string,
+    // "bool", "enum", "path", "list", "text".
+    kind: string,
+    choices: [Choice],
+    picked: int,
+    per-device: bool,
+    overrides: [Override],
+    // `prefer` only: "soft" or "hard".
+    strength: string,
+}
+
+export struct SettingGroup {
+    title: string,
+    advanced: bool,
+    rows: [SettingRow],
+}
+
+export struct RuleRow {
+    who: string,
+    verb: string,
+    target: string,
+    until: string,
+}
+
+export struct KeyRow {
+    label: string,
+    sub: string,
+}
+
+export struct PendingRow {
+    what: string,
+    from: string,
+}
+
+export struct AuthKeyRow {
+    id: string,
+    groups: string,
+    sub: string,
+    enrolled: string,
+}
+
+// A page's title, and a line under it.
+component PageHead inherits VerticalLayout {
+    in property <string> title;
+    in property <string> sub;
+    spacing: Space.s4;
+    padding-bottom: Space.s8;
+    Text {
+        text: root.title;
+        font-size: TypeSize.display;
+        font-weight: 650;
+        color: Theme.ink;
+        accessible-role: AccessibleRole.text;
+    }
+    if root.sub != "": Text {
+        text: root.sub;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+}
+
+// The mark on a screen drawn from sample data: what it is waiting for.
+component PreviewNote inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Space.s8;
+    padding-bottom: Space.s8;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Preview with sample data. " + text;
+    VerticalLayout {
+        alignment: center;
+        Tag {
+            text: "PREVIEW";
+            tone: Theme.warn;
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+}
+
+// A device in the list: its state, name, what it may do here, its route.
+component DeviceRow inherits Row {
+    in property <DeviceItem> device;
+    spoken: device.spoken;
+    VerticalLayout {
+        alignment: center;
+        StatusDot {
+            outline: root.device.online != 1;
+            tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+        }
+    }
+    VerticalLayout {
+        spacing: Space.s2;
+        horizontal-stretch: 1;
+        Text {
+            text: root.device.name;
+            font-size: TypeSize.body;
+            font-weight: 600;
+            color: Theme.ink;
+            overflow: elide;
+        }
+        Text {
+            text: root.device.caps;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            overflow: elide;
+        }
+    }
+    Text {
+        text: root.device.status;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        vertical-alignment: center;
+    }
+    if root.device.tag != "": VerticalLayout {
+        alignment: center;
+        Tag {
+            text: root.device.tag;
+        }
+    }
+}
+
+// A label and its value, in two columns.
+component FactLine inherits HorizontalLayout {
+    in property <Fact> fact;
+    spacing: Space.s16;
+    padding-top: Space.s4;
+    padding-bottom: Space.s4;
+    accessible-role: AccessibleRole.text;
+    accessible-label: fact.label + ": " + fact.value;
+    Text {
+        text: root.fact.label;
+        width: 120px;
+        font-size: TypeSize.body;
+        color: Theme.sub;
+        accessible-role: none;
+    }
+    Text {
+        text: root.fact.value;
+        font-size: TypeSize.body;
+        color: Theme.ink;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+// "Open a shell   laptops   [ ⏻ ]": a verb, who may, until when, and the
+// switch that turns it off on this device. `live` is false until access
+// objects land: the switch is then shown, dimmed, and does nothing.
+component AllowItem inherits Rectangle {
+    in property <AllowLine> line;
+    in property <bool> live: false;
+    // A line with a switch (what a device allows); without one, a list of
+    // what a device may do.
+    in property <bool> switch: true;
+    min-height: 36px;
+    accessible-role: list-item;
+    accessible-label: line.off ? line.what + ": off on this device" : line.what + ", " + line.who + (line.until != "" ? ", " + line.until : "");
+    HorizontalLayout {
+        padding-top: Space.s4;
+        padding-bottom: Space.s4;
+        spacing: Space.s16;
+        Text {
+            text: root.line.what;
+            width: 140px;
+            font-size: TypeSize.body;
+            font-weight: 500;
+            color: root.line.off ? Theme.sub : Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        Text {
+            text: root.line.off ? "off on this device" : root.line.who + (root.line.until != "" ? " · " + root.line.until : "");
+            font-size: TypeSize.body;
+            color: Theme.sub;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.switch: VerticalLayout {
+            alignment: center;
+            Toggle {
+                checked: !root.line.off;
+                enabled: root.live;
+                spoken: root.line.what + " on this device";
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+        accessible-role: none;
+    }
+}
+
+// One setting: its name, value and where the value comes from; a press
+// opens its editor in place. Every key of `tunlion set` is one of these.
+component SettingItem inherits Rectangle {
+    in property <SettingRow> setting;
+    in property <bool> open;
+    in property <bool> busy;
+    in property <[Choice]> devices;
+    callback toggle-open();
+    // value, device ("" for every device), strength ("" unless prefer).
+    callback set-value(string, string, string);
+    // device ("" for the value every device gets).
+    callback unset(string);
+    // What is typed, from the value when the editor opens.
+    property <string> draft: setting.raw;
+    property <bool> choosing;
+    property <int> strength-pick: setting.strength == "hard" ? 1 : 0;
+    property <bool> choosing-strength;
+    property <int> add-device;
+    property <bool> choosing-device;
+    property <string> add-draft;
+    property <int> add-pick;
+    property <bool> choosing-add;
+    property <[Choice]> on-off: [{ value: "on", label: "on" }, { value: "off", label: "off" }];
+    property <[Choice]> add-choices: setting.kind == "bool" ? on-off : setting.choices;
+    changed open => {
+        self.draft = self.setting.raw;
+        self.choosing = false;
+        self.add-draft = "";
+        self.add-pick = 0;
+    }
+    accessible-role: list-item;
+    accessible-label: setting.key + ", " + setting.value + ", from " + setting.origin;
+    VerticalLayout {
+        head := Rectangle {
+            min-height: 44px;
+            border-radius: Radius.control;
+            background: ta.has-hover && !root.open ? Theme.soft : transparent;
+            HorizontalLayout {
+                padding-left: Space.s8;
+                padding-right: Space.s8;
+                padding-top: Space.s8;
+                padding-bottom: Space.s8;
+                spacing: Space.s12;
+                VerticalLayout {
+                    spacing: Space.s2;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.setting.key;
+                        font-size: TypeSize.body;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        accessible-role: none;
+                    }
+                    // One line closed; all of it open.
+                    Text {
+                        text: root.setting.help;
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        overflow: elide;
+                        wrap: root.open ? TextWrap.word-wrap : TextWrap.no-wrap;
+                        accessible-role: none;
+                    }
+                }
+                Text {
+                    text: root.setting.value;
+                    max-width: 220px;
+                    font-size: TypeSize.body;
+                    color: root.setting.value == "(none)" ? Theme.sub : Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Tag {
+                        text: root.setting.origin + (root.setting.overrides.length > 0 ? " +" + root.setting.overrides.length : "");
+                    }
+                }
+            }
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle-open();
+                }
+            }
+        }
+        if root.open: VerticalLayout {
+            padding-left: Space.s8;
+            padding-right: Space.s8;
+            padding-bottom: Space.s16;
+            spacing: Space.s8;
+            if root.setting.origin-kind == 2: Text {
+                text: "Set by the environment (" + root.setting.origin + "). A saved value applies once that is unset.";
+                font-size: TypeSize.small;
+                color: Theme.warn;
+                wrap: word-wrap;
+            }
+            // The control follows the key's kind.
+            if root.setting.kind == "bool": HorizontalLayout {
+                spacing: Space.s8;
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.setting.raw == "on";
+                        enabled: !root.busy;
+                        spoken: root.setting.key;
+                        toggled(v) => {
+                            root.set-value(v ? "on" : "off", "", "");
+                        }
+                    }
+                }
+                Text {
+                    text: root.setting.raw == "on" ? "On" : "Off";
+                    font-size: TypeSize.body;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.setting.origin-kind == 1: Button {
+                    kind: ButtonKind.quiet;
+                    text: "Use the default (" + root.setting.default + ")";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unset("");
+                    }
+                }
+            }
+            if root.setting.kind == "enum": HorizontalLayout {
+                spacing: Space.s8;
+                SelectField {
+                    width: 160px;
+                    choices: root.setting.choices;
+                    picked: root.setting.picked;
+                    enabled: !root.busy;
+                    spoken: root.setting.key;
+                    open <=> root.choosing;
+                    pick(i) => {
+                        root.set-value(root.setting.choices[i].value, "", "");
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                if root.setting.origin-kind == 1: Button {
+                    kind: ButtonKind.quiet;
+                    text: "Use the default (" + root.setting.default + ")";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unset("");
+                    }
+                }
+            }
+            if root.setting.kind == "enum" && root.choosing: SelectList {
+                width: 160px;
+                choices: root.setting.choices;
+                picked: root.setting.picked;
+                spoken: root.setting.key;
+                chosen(i) => {
+                    root.choosing = false;
+                    root.set-value(root.setting.choices[i].value, "", "");
+                }
+            }
+            if root.setting.kind != "bool" && root.setting.kind != "enum": VerticalLayout {
+                spacing: Space.s8;
+                HorizontalLayout {
+                    spacing: Space.s8;
+                    TextField {
+                        text <=> root.draft;
+                        enabled: !root.busy;
+                        placeholder: root.setting.kind == "list" ? "Comma-separated; empty clears it" : root.setting.default;
+                        spoken: root.setting.key;
+                        accepted => {
+                            root.set-value(root.draft, "", root.setting.key == "prefer" ? (root.strength-pick == 1 ? "hard" : "soft") : "");
+                        }
+                    }
+                    if root.setting.key == "prefer": SelectField {
+                        width: 100px;
+                        choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
+                        picked: root.strength-pick;
+                        enabled: !root.busy;
+                        spoken: "How strictly prefer applies";
+                        open <=> root.choosing-strength;
+                        pick(i) => {
+                            root.strength-pick = i;
+                        }
+                    }
+                    Button {
+                        text: "Save";
+                        kind: ButtonKind.primary;
+                        enabled: !root.busy && (root.draft != root.setting.raw || root.setting.key == "prefer");
+                        spoken: "Save " + root.setting.key;
+                        clicked => {
+                            root.set-value(root.draft, "", root.setting.key == "prefer" ? (root.strength-pick == 1 ? "hard" : "soft") : "");
+                        }
+                    }
+                }
+                if root.choosing-strength: SelectList {
+                    width: 100px;
+                    choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
+                    picked: root.strength-pick;
+                    chosen(i) => {
+                        root.strength-pick = i;
+                        root.choosing-strength = false;
+                    }
+                }
+                if root.setting.origin-kind == 1: HorizontalLayout {
+                    Button {
+                        kind: ButtonKind.quiet;
+                        text: root.setting.default == "" ? "Clear it (no default)" : "Use the default (" + root.setting.default + ")";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.unset("");
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            // A value for one device, where the key allows it (`--peer`).
+            if root.setting.per-device: VerticalLayout {
+                spacing: Space.s4;
+                SectionLabel {
+                    text: "FOR ONE DEVICE";
+                    spoken: "For one device";
+                }
+                for o in root.setting.overrides: HorizontalLayout {
+                    spacing: Space.s12;
+                    accessible-role: list-item;
+                    accessible-label: o.device + ": " + o.value;
+                    Text {
+                        text: o.device;
+                        width: 160px;
+                        font-size: TypeSize.body;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: o.value;
+                        font-size: TypeSize.body;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    Button {
+                        kind: ButtonKind.quiet;
+                        text: "Remove";
+                        spoken: "Remove " + o.device + "'s own " + root.setting.key;
+                        enabled: !root.busy;
+                        clicked => {
+                            root.unset(o.device);
+                        }
+                    }
+                }
+                if root.devices.length == 0: Text {
+                    text: "No devices to set it for yet.";
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                }
+                if root.devices.length > 0: HorizontalLayout {
+                    spacing: Space.s8;
+                    SelectField {
+                        width: 160px;
+                        choices: root.devices;
+                        picked: root.add-device;
+                        enabled: !root.busy;
+                        spoken: "Device";
+                        open <=> root.choosing-device;
+                        pick(i) => {
+                            root.add-device = i;
+                        }
+                    }
+                    if root.setting.kind == "bool" || root.setting.kind == "enum": SelectField {
+                        width: 120px;
+                        choices: root.add-choices;
+                        picked: root.add-pick;
+                        enabled: !root.busy;
+                        spoken: "Its value";
+                        open <=> root.choosing-add;
+                        pick(i) => {
+                            root.add-pick = i;
+                        }
+                    }
+                    if root.setting.kind != "bool" && root.setting.kind != "enum": TextField {
+                        text <=> root.add-draft;
+                        enabled: !root.busy;
+                        placeholder: "Its value";
+                        spoken: "Its value";
+                    }
+                    Button {
+                        text: "Set for " + root.devices[root.add-device].label;
+                        enabled: !root.busy;
+                        clicked => {
+                            root.set-value(root.setting.kind == "bool" || root.setting.kind == "enum" ? root.add-choices[root.add-pick].value : root.add-draft, root.devices[root.add-device].value, "");
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.choosing-device: SelectList {
+                    width: 160px;
+                    choices: root.devices;
+                    picked: root.add-device;
+                    spoken: "Devices";
+                    chosen(i) => {
+                        root.add-device = i;
+                        root.choosing-device = false;
+                    }
+                }
+                if root.choosing-add: SelectList {
+                    width: 120px;
+                    choices: root.add-choices;
+                    picked: root.add-pick;
+                    chosen(i) => {
+                        root.add-pick = i;
+                        root.choosing-add = false;
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.rule;
+            accessible-role: none;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <string> me: "this device";
+    // "2 of 5 online".
+    in property <string> online-line;
+    // devices, device, this, requests, settings, rules, owner-keys,
+    // pending, auth-keys.
+    in-out property <string> screen: "devices";
+    // Your devices, and the others (people, guests, devices under review).
+    in property <[DeviceItem]> mine;
+    in property <[DeviceItem]> others;
+    // Why a list could not be read, when it could not.
+    in property <string> note;
+    in property <bool> loading: true;
+
+    // The device opened from Devices.
+    in property <DeviceItem> device;
+    in property <[Fact]> device-facts;
+    // What it can do on this device (live).
+    in property <[AllowLine]> device-can;
+    // What it allows on itself (preview: the access objects carry it).
+    in property <[AllowLine]> device-allows;
+    in property <string> device-groups;
+
+    // This device: who may do what on it, and what happened lately.
+    in property <[AllowLine]> my-allows;
+    in property <[Fact]> recent;
+
+    in property <[AskRow]> asks;
+    in property <int> waiting;
+    in property <[Fact]> ending;
+
+    in property <[SettingGroup]> settings;
+    in property <[Choice]> device-choices;
+    in-out property <string> open-key;
+    in-out property <bool> show-advanced;
+    // The key whose change is with the CLI.
+    in property <string> busy-key;
+
+    // The access model, preview.
+    in property <[RuleRow]> rules;
+    in property <[KeyRow]> owner-keys;
+    in property <[PendingRow]> pending;
+    // A pending change came from another device: Review is the default.
+    in property <bool> pending-from-other;
+    in property <[AuthKeyRow]> auth-keys;
+
+    // The result of the last action; 1 done, 2 not done, 3 plain.
+    in property <int> status: 0;
+    in property <string> status-text;
+
+    callback open-device(string);
+    callback pick(int, int);
+    callback accept-ask(int);
+    callback decline-ask(int);
+    // key, value, device ("" every device), strength ("" unless prefer).
+    callback set-value(string, string, string, string);
+    // key, device.
+    callback unset(string, string);
+    callback reset-all();
+
+    title: "tunlion";
+    min-width: 760px;
+    min-height: 520px;
+    preferred-width: 920px;
+    preferred-height: 640px;
+    background: Theme.bg;
+    default-font-size: TypeSize.body;
+
+    property <bool> confirm-reset;
+
+    HorizontalLayout {
+        padding-top: Space.s8;
+        padding-right: Space.s8;
+        padding-bottom: Space.s8;
+        // The sidebar.
+        VerticalLayout {
+            width: 208px;
+            padding: Space.s12;
+            padding-top: Space.s16;
+            spacing: Space.s2;
+            HorizontalLayout {
+                padding-left: Space.s8;
+                padding-bottom: Space.s16;
+                spacing: 10px;
+                accessible-role: AccessibleRole.text;
+                accessible-label: "tunlion on " + root.me;
+                VerticalLayout {
+                    alignment: center;
+                    Mark { }
+                }
+                VerticalLayout {
+                    spacing: 1px;
+                    Text {
+                        text: "tunlion";
+                        font-size: TypeSize.heading;
+                        font-weight: 700;
+                        color: Theme.ink;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: "on " + root.me;
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                }
+            }
+            NavItem {
+                text: "Devices";
+                selected: root.screen == "devices" || root.screen == "device";
+                clicked => {
+                    root.screen = "devices";
+                }
+            }
+            NavItem {
+                text: "This device";
+                selected: root.screen == "this";
+                clicked => {
+                    root.screen = "this";
+                }
+            }
+            NavItem {
+                text: "Requests";
+                count: root.waiting;
+                selected: root.screen == "requests";
+                clicked => {
+                    root.screen = "requests";
+                }
+            }
+            NavItem {
+                text: "Settings";
+                selected: root.screen == "settings";
+                clicked => {
+                    root.screen = "settings";
+                }
+            }
+            SectionLabel {
+                padding-left: Space.s8;
+                text: "ACCESS · PREVIEW";
+                spoken: "Access, preview with sample data";
+            }
+            NavItem {
+                text: "Who can do what";
+                selected: root.screen == "rules";
+                clicked => {
+                    root.screen = "rules";
+                }
+            }
+            NavItem {
+                text: "Pending changes";
+                count: root.pending.length;
+                count-urgent: false;
+                selected: root.screen == "pending";
+                clicked => {
+                    root.screen = "pending";
+                }
+            }
+            NavItem {
+                text: "Owner keys";
+                selected: root.screen == "owner-keys";
+                clicked => {
+                    root.screen = "owner-keys";
+                }
+            }
+            NavItem {
+                text: "Auth keys";
+                selected: root.screen == "auth-keys";
+                clicked => {
+                    root.screen = "auth-keys";
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+            }
+            VerticalLayout {
+                padding-left: Space.s8;
+                spacing: Space.s2;
+                Text {
+                    text: root.online-line;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                }
+                Text {
+                    text: "Made with Slint";
+                    font-size: TypeSize.label;
+                    color: Theme.sub;
+                }
+            }
+        }
+        // The raised panel.
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.surf;
+            border-width: 1px;
+            border-color: Theme.rule;
+            border-radius: Radius.panel;
+            clip: true;
+            VerticalLayout {
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: page.preferred-height;
+                    page := VerticalLayout {
+                        padding: Space.s24;
+                        padding-top: Space.s24;
+                        spacing: 0px;
+                        alignment: start;
+
+                        // Devices.
+                        if root.screen == "devices": VerticalLayout {
+                            PageHead {
+                                title: "Devices";
+                                sub: root.online-line;
+                            }
+                            if root.loading: Text {
+                                text: "Loading";
+                                color: Theme.sub;
+                            }
+                            if root.note != "": Text {
+                                text: root.note;
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                            if root.mine.length > 0: SectionLabel {
+                                text: "YOUR DEVICES";
+                                spoken: "Your devices";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                accessible-label: "Your devices";
+                                for d in root.mine: DeviceRow {
+                                    device: d;
+                                    clicked => {
+                                        root.open-device(d.name);
+                                    }
+                                }
+                            }
+                            if root.others.length > 0: SectionLabel {
+                                text: "PEOPLE AND OTHER DEVICES";
+                                spoken: "People and other devices";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                accessible-label: "People and other devices";
+                                for d in root.others: DeviceRow {
+                                    device: d;
+                                    clicked => {
+                                        root.open-device(d.name);
+                                    }
+                                }
+                            }
+                            if !root.loading && root.mine.length == 0 && root.others.length == 0 && root.note == "": Text {
+                                text: "No devices yet. Pair one with tunlion add.";
+                                color: Theme.sub;
+                            }
+                        }
+
+                        // One device.
+                        if root.screen == "device": VerticalLayout {
+                            HorizontalLayout {
+                                padding-bottom: Space.s8;
+                                Button {
+                                    kind: ButtonKind.quiet;
+                                    text: "All devices";
+                                    spoken: "Back to all devices";
+                                    clicked => {
+                                        root.screen = "devices";
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                Text {
+                                    text: root.device.name;
+                                    font-size: TypeSize.display;
+                                    font-weight: 650;
+                                    color: Theme.ink;
+                                    overflow: elide;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    StatusDot {
+                                        outline: root.device.online != 1;
+                                        tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+                                    }
+                                }
+                                Text {
+                                    text: root.device.status;
+                                    font-size: TypeSize.body;
+                                    color: Theme.sub;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            for f in root.device-facts: FactLine {
+                                fact: f;
+                            }
+                            SectionLabel {
+                                text: "ON " + root.me.to-uppercase() + ", IT CAN";
+                                spoken: "On " + root.me + ", it can";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for l in root.device-can: AllowItem {
+                                    line: l;
+                                    switch: false;
+                                }
+                            }
+                            if root.device-can.length == 0: Text {
+                                text: "Nothing on this device.";
+                                color: Theme.sub;
+                            }
+                            SectionLabel {
+                                text: "ON " + root.device.name.to-uppercase() + ", OTHERS CAN";
+                                spoken: "On " + root.device.name + ", others can";
+                            }
+                            PreviewNote {
+                                text: "Sample lines. A device's own rules reach the others with access objects (step 3).";
+                            }
+                            if root.device-groups != "": FactLine {
+                                fact: { label: "Groups", value: root.device-groups };
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for l in root.device-allows: AllowItem {
+                                    line: l;
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                spacing: Space.s8;
+                                Button {
+                                    text: "Rename";
+                                    enabled: false;
+                                }
+                                Button {
+                                    text: "Change groups";
+                                    enabled: false;
+                                }
+                                Button {
+                                    text: "Freeze…";
+                                    enabled: false;
+                                }
+                                Button {
+                                    text: "Remove…";
+                                    enabled: false;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        // This device.
+                        if root.screen == "this": VerticalLayout {
+                            PageHead {
+                                title: root.me;
+                                sub: "This device";
+                            }
+                            SectionLabel {
+                                text: "ON THIS DEVICE, OTHERS CAN";
+                                spoken: "On this device, others can";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for l in root.my-allows: AllowItem {
+                                    line: l;
+                                }
+                            }
+                            PreviewNote {
+                                text: "Who may is live. The switch, which turns a line off on this device whatever is granted, arrives with access objects (step 3).";
+                            }
+                            if root.recent.length > 0: SectionLabel {
+                                text: "RECENT";
+                                spoken: "Recent";
+                            }
+                            for f in root.recent: FactLine {
+                                fact: f;
+                            }
+                        }
+
+                        // Requests.
+                        if root.screen == "requests": VerticalLayout {
+                            PageHead {
+                                title: "Requests";
+                                sub: root.waiting > 0 ? root.waiting + " waiting on you" : "";
+                            }
+                            if root.asks.length == 0 && !root.loading: VerticalLayout {
+                                spacing: Space.s4;
+                                Text {
+                                    text: "Nothing is waiting on you";
+                                    color: Theme.ink;
+                                }
+                                Text {
+                                    text: "New asks show here and as a notification.";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                }
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                accessible-label: "Waiting on you, " + root.waiting;
+                                for a in root.asks: AskCard {
+                                    ask: a;
+                                    me: root.me;
+                                    show-details: false;
+                                    pick(k) => {
+                                        root.pick(a.id, k);
+                                    }
+                                    accept-ask => {
+                                        root.accept-ask(a.id);
+                                    }
+                                    decline-ask => {
+                                        root.decline-ask(a.id);
+                                    }
+                                }
+                            }
+                            if root.asks.length > 0: Text {
+                                text: "Accept allows the length picked.";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                            }
+                            if root.ending.length > 0: SectionLabel {
+                                text: "ENDING SOON";
+                                spoken: "Ending soon";
+                            }
+                            for f in root.ending: FactLine {
+                                fact: f;
+                            }
+                        }
+
+                        // Settings: every key of `tunlion set`.
+                        if root.screen == "settings": VerticalLayout {
+                            PageHead {
+                                title: "Settings";
+                                sub: "Every setting of tunlion set, with where its value comes from.";
+                            }
+                            if root.loading: Text {
+                                text: "Loading";
+                                color: Theme.sub;
+                            }
+                            for g in root.settings: VerticalLayout {
+                                if !g.advanced || root.show-advanced: VerticalLayout {
+                                    SectionLabel {
+                                        text: g.title.to-uppercase();
+                                        spoken: g.title;
+                                    }
+                                    for s in g.rows: SettingItem {
+                                        setting: s;
+                                        open: root.open-key == s.key;
+                                        busy: root.busy-key != "";
+                                        devices: root.device-choices;
+                                        toggle-open => {
+                                            root.open-key = root.open-key == s.key ? "" : s.key;
+                                        }
+                                        set-value(v, d, st) => {
+                                            root.set-value(s.key, v, d, st);
+                                        }
+                                        unset(d) => {
+                                            root.unset(s.key, d);
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                spacing: Space.s8;
+                                Button {
+                                    kind: ButtonKind.quiet;
+                                    text: root.show-advanced ? "Hide connections and network" : "Show connections and network";
+                                    clicked => {
+                                        root.show-advanced = !root.show-advanced;
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                if !root.confirm-reset: Button {
+                                    kind: ButtonKind.quiet;
+                                    text: "Reset all…";
+                                    enabled: root.busy-key == "";
+                                    clicked => {
+                                        root.confirm-reset = true;
+                                    }
+                                }
+                                if root.confirm-reset: Button {
+                                    text: "Cancel";
+                                    clicked => {
+                                        root.confirm-reset = false;
+                                    }
+                                }
+                                if root.confirm-reset: Button {
+                                    text: "Reset every setting";
+                                    spoken: "Reset every setting and every device's own values";
+                                    clicked => {
+                                        root.confirm-reset = false;
+                                        root.reset-all();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Who can do what (preview).
+                        if root.screen == "rules": VerticalLayout {
+                            PageHead {
+                                title: "Who can do what";
+                            }
+                            PreviewNote {
+                                text: "Sample rules. Groups and fleet rules arrive with posture and groups (step 5).";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for r in root.rules: Rectangle {
+                                    min-height: 36px;
+                                    accessible-role: list-item;
+                                    accessible-label: r.who + " " + r.verb + " " + r.target + " " + r.until;
+                                    HorizontalLayout {
+                                        spacing: Space.s16;
+                                        Text {
+                                            text: r.who;
+                                            width: 150px;
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: r.verb;
+                                            width: 150px;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: r.target;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: r.until;
+                                            horizontal-stretch: 1;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                Button {
+                                    text: "Add a rule";
+                                    enabled: false;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        // Pending changes (preview).
+                        if root.screen == "pending": VerticalLayout {
+                            PageHead {
+                                title: "Pending changes (" + root.pending.length + ")";
+                                sub: "One confirmation signs them together.";
+                            }
+                            PreviewNote {
+                                text: "Sample changes. The queue and its passkey confirmation arrive with owner proof (step 2).";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for p in root.pending: Rectangle {
+                                    min-height: 36px;
+                                    accessible-role: list-item;
+                                    accessible-label: p.what + ", from " + p.from;
+                                    HorizontalLayout {
+                                        spacing: Space.s12;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            StatusDot {
+                                                outline: true;
+                                                tone: Theme.sub;
+                                            }
+                                        }
+                                        Text {
+                                            text: p.what;
+                                            horizontal-stretch: 1;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: "from " + p.from;
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                spacing: Space.s8;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                // When any change came from another device,
+                                // Review is the one primary button.
+                                Button {
+                                    text: "Confirm on phone";
+                                    kind: root.pending-from-other ? ButtonKind.secondary : ButtonKind.primary;
+                                    enabled: false;
+                                }
+                                Button {
+                                    text: "Review";
+                                    kind: root.pending-from-other ? ButtonKind.primary : ButtonKind.secondary;
+                                    enabled: false;
+                                }
+                            }
+                        }
+
+                        // Owner keys (preview).
+                        if root.screen == "owner-keys": VerticalLayout {
+                            PageHead {
+                                title: "Owner keys";
+                                sub: "Any one of them proves you are the owner.";
+                            }
+                            PreviewNote {
+                                text: "Sample keys. Owner keys arrive with owner proof (step 2).";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for k in root.owner-keys: Rectangle {
+                                    min-height: 44px;
+                                    accessible-role: list-item;
+                                    accessible-label: k.label + ", " + k.sub;
+                                    HorizontalLayout {
+                                        spacing: Space.s16;
+                                        Text {
+                                            text: k.label;
+                                            width: 180px;
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: k.sub;
+                                            horizontal-stretch: 1;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                spacing: Space.s12;
+                                Button {
+                                    text: "Add an owner key";
+                                    enabled: false;
+                                }
+                                Text {
+                                    text: "Removing one needs another owner key.";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        // Auth keys (preview).
+                        if root.screen == "auth-keys": VerticalLayout {
+                            PageHead {
+                                title: "Auth keys";
+                                sub: "A key enrols a device into its groups, within its uses and expiry.";
+                            }
+                            PreviewNote {
+                                text: "Sample keys. Auth keys arrive with the object store (step 3).";
+                            }
+                            VerticalLayout {
+                                accessible-role: list;
+                                for k in root.auth-keys: Rectangle {
+                                    min-height: 56px;
+                                    accessible-role: list-item;
+                                    accessible-label: k.id + ", groups " + k.groups + ", " + k.sub;
+                                    VerticalLayout {
+                                        padding-top: Space.s8;
+                                        padding-bottom: Space.s8;
+                                        spacing: Space.s2;
+                                        HorizontalLayout {
+                                            spacing: Space.s12;
+                                            Text {
+                                                text: k.id;
+                                                font-family: "Menlo";
+                                                font-weight: 600;
+                                                color: Theme.ink;
+                                                accessible-role: none;
+                                            }
+                                            Text {
+                                                text: k.groups;
+                                                color: Theme.ink;
+                                                accessible-role: none;
+                                            }
+                                            Text {
+                                                text: k.sub;
+                                                horizontal-stretch: 1;
+                                                color: Theme.sub;
+                                                overflow: elide;
+                                                accessible-role: none;
+                                            }
+                                        }
+                                        Text {
+                                            text: k.enrolled;
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-top: Space.s16;
+                                Button {
+                                    text: "Create a key";
+                                    enabled: false;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // The result of the last action.
+                if root.status != 0: Rectangle {
+                    height: 36px;
+                    background: Theme.surf;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: root.status-text;
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.rule;
+                    }
+                    HorizontalLayout {
+                        padding-left: Space.s24;
+                        padding-right: Space.s24;
+                        spacing: Space.s8;
+                        if root.status == 1: VerticalLayout {
+                            alignment: center;
+                            StatusDot {
+                                tone: Theme.ok;
+                            }
+                        }
+                        Text {
+                            text: root.status-text;
+                            font-size: TypeSize.small;
+                            font-weight: root.status == 1 ? 600 : 400;
+                            color: root.status == 1 ? Theme.ok : root.status == 2 ? Theme.bad : Theme.sub;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
