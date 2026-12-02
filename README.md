@@ -134,4 +134,7 @@ cd backend && pip install -r requirements.txt && python app.py
 cd frontend && npm install && npm run dev
 ```
 
-License: MIT ([LICENSE](LICENSE)).
+## License
+
+- **MIT License** ([LICENSE](LICENSE)): CLI (`cli/`), shared Rust crates (`crates/`, `pake/`), browser UI (`frontend/`), desktop app (`desktop/`), Android bindings (`android/`), and install/packaging scripts.
+- **GNU Affero General Public License v3.0 (AGPLv3)**: server components (`backend/LICENSE`, `deploy/LICENSE`, `edge/LICENSE`, and any future `hub/` server components). Every version of the server components is released under AGPLv3, and the AGPLv3 version will remain available. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md) for contributor terms.
