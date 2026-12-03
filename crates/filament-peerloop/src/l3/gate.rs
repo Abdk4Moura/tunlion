@@ -109,17 +109,42 @@ pub struct Gate {
 
 impl View {
     fn build(st: &State, now_mono: i64) -> View {
-        if let (Some(store), Some(self_key)) = (&st.host.store, st.host.self_key) {
+        if let Some(store) = &st.host.store {
+            let Some(self_key) = st.host.self_key else {
+                // Present store with unreadable local key fails closed rather
+                // than falling back to legacy host inputs.
+                return View {
+                    self_id: String::new(),
+                    store_backed: true,
+                    objects: Vec::new(),
+                    world: World {
+                        own_mesh: String::new(),
+                        owner_devices: Default::default(),
+                        held_on: Default::default(),
+                        device_groups: Default::default(),
+                        listening: Default::default(),
+                        interfaces: Default::default(),
+                        overlays: st.own.overlays.clone(),
+                        window: 0,
+                    },
+                    local: BTreeMap::new(),
+                    now: 0,
+                };
+            };
             let self_id = access_store::device_id(&self_key);
-            let clock = if st.host.now_utc > 0 { st.host.now_utc } else { now_mono.max(0) as u64 };
-            let now = access_store::effective_now(clock, store);
+            let now = access_store::effective_now(
+                st.host.now_utc,
+                store,
+                Some(&self_key),
+                &st.host.local,
+            );
             let listening = [(self_id.clone(), Ports::Any)].into();
             let interfaces = [(
                 self_id.clone(),
                 Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() },
             )]
             .into();
-            let b = access_store::bridge_store(
+            let mut b = access_store::bridge_store(
                 store,
                 Some(&self_key),
                 &st.host.local,
@@ -128,6 +153,13 @@ impl View {
                 st.own.overlays.clone(),
                 now,
             );
+            if now == 0 {
+                // Neither RTC nor trusted store floor is available: keep
+                // outsiders fail-closed without mixing uptime and UTC epochs.
+                if let Some(local) = b.local.get_mut(&self_id) {
+                    local.last_heard = -(b.world.window.saturating_add(1));
+                }
+            }
             return View {
                 self_id,
                 store_backed: true,
@@ -750,8 +782,27 @@ mod tests {
 
         // Freeze mem_dev -> all packets from mem are dropped immediately.
         store.insert(&sign_p(&phrase, Object::Freeze { device: mem_dev }), &v).unwrap();
-        g.refresh(HostAccess { store: Some(Arc::new(store)), ..host }, ifaces, &[a(ME4)]);
+        g.refresh(HostAccess { store: Some(Arc::new(store.clone())), ..host.clone() }, ifaces.clone(), &[a(ME4)]);
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
+
+        // S9: Present store with missing self_key fails closed instead of falling back to legacy.
+        let g_nokey = Gate::new(vec![a(ME4)]);
+        g_nokey.refresh(
+            HostAccess {
+                self_key: None,
+                store: Some(Arc::new(store)),
+                in_fleet: true,
+                exposed: [(8096, None)].into_iter().collect(),
+                ..Default::default()
+            },
+            ifaces,
+            &[a(ME4)],
+        );
+        g_nokey.peer_up("mem", "member", vec![a(PEER4)], PeerRelation::Member, Some(mem_dev));
+        assert!(
+            !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
+            "present store without self_key must fail closed, never fall back to legacy"
+        );
     }
 }
