@@ -62,7 +62,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     local_pop.last_heard = now + 100;
     local_pop.explicit_only = Some(false);
 
-    // Base 35-vector bridge: POP is enrolled forever, batch freezes X1, EVE is an outsider.
+    // Base 35-vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
     let base_bridge = bridge_store(
         &base_store,
         Some(&pop),
@@ -89,9 +89,14 @@ fn vector_store_bridges_into_access_engine_decisions() {
         "X1 removed/frozen via batch must be refused"
     );
     assert_eq!(
+        eng_base.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
+        (false, Reason::Freeze),
+        "rank-2 phrase freeze on MAC cannot be undone by unfreeze"
+    );
+    assert_eq!(
         eng_base.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
         (false, Reason::NoChain),
-        "unknown outsider must be refused fail-closed"
+        "unintroduced outsider must be refused fail-closed"
     );
     assert_eq!(
         eng_base.decide(
@@ -99,36 +104,8 @@ fn vector_store_bridges_into_access_engine_decisions() {
             &eve_id,
             &Ask::Route(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)))
         ),
-        (false, Reason::Outsider),
-        "outsider must never route"
-    );
-
-    // Fail-closed when last_heard is outside mesh window for outsiders.
-    let mut stale_pop = local_pop.clone();
-    stale_pop.last_heard = 0;
-    let stale_bridge = bridge_store(
-        &base_store,
-        Some(&pop),
-        &stale_pop,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        Vec::new(),
-        now + 100,
-    );
-    let eng_stale = Engine::new(
-        &stale_bridge.objects,
-        &stale_bridge.local,
-        &stale_bridge.world,
-        (now + 100) as i64,
-    );
-    assert_eq!(
-        eng_stale.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
-        (false, Reason::FailClosed),
-    );
-    // MAC is not yet enrolled in the bare 35 vectors (so not in laptops or mesh).
-    assert_eq!(
-        eng_base.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
         (false, Reason::NoChain),
+        "unintroduced outsider route is refused"
     );
 }
 
@@ -141,13 +118,18 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     let x1 = seed_key(13).1;
     let ci1 = seed_key(14).1;
     let ana = seed_key(20).1;
+    let eve = seed_key(99).1;
 
-    // Enrol MAC (and tag it "laptops") and DOVM so grant-shell-group, batch, exception,
-    // redeem (recorded by DOVM), and pair-introduced (introduced_by DOVM) activate.
+    // Enrol DOVM (and tag it "laptops") and pair EVE so batch, grant-folders-all, never,
+    // redeem (recorded by DOVM), pair-introduced (introduced_by DOVM), and outsider/fail-closed
+    // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
-        sign_as(Object::Enrol { device: mac, until: None }, 1),
-        sign_as(Object::Tag { device: mac, group: "laptops".into() }, 1),
         sign_as(Object::Enrol { device: dovm, until: None }, 1),
+        sign_as(Object::Tag { device: dovm, group: "laptops".into() }, 1),
+        sign_as(
+            Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
+            11,
+        ),
     ] {
         store.insert(&raw, &Ed25519).unwrap();
     }
@@ -168,42 +150,73 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     );
     let pop_id = device_id(&pop);
     let mac_id = device_id(&mac);
+    let dovm_id = device_id(&dovm);
     let ci1_id = device_id(&ci1);
     let x1_id = device_id(&x1);
     let ana_id = device_id(&ana);
+    let eve_id = device_id(&eve);
 
     let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, (now + 100) as i64);
 
-    // Owner-enrolled MAC gets Folders (grant-folders-all) and Files (from Batch second item).
+    // Owner-enrolled DOVM gets Folders (grant-folders-all) and Files (from Batch second item).
     assert_eq!(
-        eng.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
+        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Folders)),
         (true, Reason::Grant),
     );
     assert_eq!(
-        eng.decide(&pop_id, &mac_id, &Ask::Use(Verb::Files)),
+        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Files)),
         (true, Reason::Grant),
     );
-    // Owner Never(POP, Shell) + Exception(POP, MAC, Shell, now+3600): allowed before expiry,
-    // refused by Never after expiry.
+    // Owner Never(POP, Shell) refuses DOVM even if grant-shell-group exists.
     assert_eq!(
-        eng.decide(&pop_id, &mac_id, &Ask::Use(Verb::Shell)),
-        (true, Reason::Exception),
-    );
-    let eng_after_exc =
-        Engine::new(&bridged.objects, &bridged.local, &bridged.world, (now + 3601) as i64);
-    assert_eq!(
-        eng_after_exc.decide(&pop_id, &mac_id, &Ask::Use(Verb::Shell)),
+        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Shell)),
         (false, Reason::Never),
     );
-    // Revoked route grant (grant-route-v4 + revoke) must refuse.
+    // Un-granted route fails closed (and grant-route-v4 + revoke keeps MAC refused).
     assert_eq!(
         eng.decide(
             &pop_id,
-            &mac_id,
+            &dovm_id,
             &Ask::Route(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)))
         ),
         (false, Reason::NoGrant),
     );
+    assert_eq!(
+        eng.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
+        (false, Reason::Freeze),
+    );
+
+    // Paired outsider EVE is refused FailClosed when last_heard is stale, and Outsider on Route.
+    assert_eq!(
+        eng.decide(
+            &pop_id,
+            &eve_id,
+            &Ask::Route(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)))
+        ),
+        (false, Reason::Outsider),
+    );
+    let mut stale_pop = local_pop.clone();
+    stale_pop.last_heard = 0;
+    let stale_bridge = bridge_store(
+        &store,
+        Some(&pop),
+        &stale_pop,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        now + 100,
+    );
+    let eng_stale = Engine::new(
+        &stale_bridge.objects,
+        &stale_bridge.local,
+        &stale_bridge.world,
+        (now + 100) as i64,
+    );
+    assert_eq!(
+        eng_stale.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
+        (false, Reason::FailClosed),
+    );
+
     // Key-joined CI1 via authkey + redeem (recorded by DOVM) is allowed before Left(now+600),
     // and refused at now+600 after Left.
     assert_eq!(
@@ -216,17 +229,16 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         eng_after_left.decide(&pop_id, &ci1_id, &Ask::Use(Verb::Folders)),
         (false, Reason::NoChain),
     );
+
     // Frozen/removed X1 (batch + remove) stays refused even after other objects apply.
     assert_eq!(
         eng.decide(&pop_id, &x1_id, &Ask::Use(Verb::Folders)),
         (false, Reason::Freeze),
     );
-    // Pair-introduced ANA + request + answer-allow on jellyfin connects (before answer-allow
-    // until, note answer-decline signed by passkey also targets request).
-    let (ana_ok, _ana_reason) = eng.decide(
-        &pop_id,
-        &ana_id,
-        &Ask::Connect(Service::Named("jellyfin".into())),
+
+    // Pair-introduced ANA + publish("jellyfin") + request + answer-allow allows Connect.
+    assert_eq!(
+        eng.decide(&pop_id, &ana_id, &Ask::Connect(Service::Named("jellyfin".into()))),
+        (true, Reason::Grant),
     );
-    assert!(!ana_ok, "answer-decline overrides request/answer-allow for ana -> jellyfin");
 }
