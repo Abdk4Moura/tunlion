@@ -693,6 +693,12 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
+                        super::control_links::queue_gossip_hello_with(
+                            host,
+                            store_lane,
+                            &pid,
+                            ok.device_pub,
+                        );
                     }
                     Err(e) => {
                         log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
@@ -1038,6 +1044,7 @@ impl RecvLoop<'_> {
                                     ip.into(),
                                     Some(v4.into()),
                                     relation,
+                                    Some(ann.pubkey),
                                     t.clone(),
                                 )
                                 .await;

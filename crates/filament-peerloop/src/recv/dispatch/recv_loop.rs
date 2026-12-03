@@ -209,6 +209,8 @@ pub(super) struct Ticks {
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
     pub(super) last_roster_push: Instant,
+    pub(super) last_gossip: Instant,
+    pub(super) gossip_cursor: usize,
     pub(super) settle_ticks: u32,
 }
 
@@ -304,6 +306,7 @@ impl RecvLoop<'_> {
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.roster_push();
+        self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
         self.warm_hold().await;

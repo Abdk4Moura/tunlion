@@ -1467,6 +1467,8 @@ async fn recv_run(
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
     let last_roster_push = Instant::now();
+    let last_gossip = Instant::now();
+    let gossip_cursor: usize = 0;
 
     // The single linearized readiness edge: published exactly once, immediately
     // before dispatch, after every required initialization. It is deliberately
@@ -1686,6 +1688,8 @@ async fn recv_run(
             last_route_reconcile,
             last_wg_check,
             last_roster_push,
+            last_gossip,
+            gossip_cursor,
             settle_ticks,
         },
     };

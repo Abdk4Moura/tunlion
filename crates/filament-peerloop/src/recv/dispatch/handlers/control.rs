@@ -176,6 +176,16 @@ impl RecvLoop<'_> {
                 self.on_roster(v);
                 Step::Proceed
             }
+            Some(
+                crate::access_store::GOSSIP_FP_TYPE
+                | crate::access_store::GOSSIP_BUCKETS_TYPE
+                | crate::access_store::GOSSIP_HASHES_TYPE
+                | crate::access_store::GOSSIP_WANT_TYPE
+                | crate::access_store::GOSSIP_OBJS_TYPE,
+            ) if self.conn.links.contains_key(&pid) => {
+                self.on_object_gossip(pid, v);
+                Step::Proceed
+            }
             _ if !self.conn.links.contains_key(&pid) => Step::Proceed,
             // A peer whose pair-proof FAILED here (forgotten, or never
             // paired) and that has proven no other identity since: refuse

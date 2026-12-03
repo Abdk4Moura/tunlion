@@ -548,6 +548,9 @@ impl RecvLoop<'_> {
                 .send_control(&policy_decline_msg(&id, Some(reason.as_str())))
                 .await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
+            if let Some(dk) = self.peer_device_key(&pid) {
+                self.record_access_history(dk, "files", "denied");
+            }
             return Ok(Step::NextPass);
         }
         if !ok {
@@ -1078,6 +1081,8 @@ impl RecvLoop<'_> {
         let r = t.send_control(&protocol::accept_msg(&id, offset)).await;
         if peer_step(daemon, &pid, "accept", r, log.as_ref())?.is_none() {
             st.by_sid.remove(&(pid.clone(), sid));
+        } else if let Some(dk) = self.peer_device_key(&pid) {
+            self.record_access_history(dk, "files", "allowed");
         }
         Ok(Step::Proceed)
     }

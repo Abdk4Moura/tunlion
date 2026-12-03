@@ -375,6 +375,74 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
+    pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
+        let RecvLoop {
+            ref host,
+            ref mut conn,
+            ref mut loop_budget,
+            run: RunArgs { daemon, .. },
+            reads: StoreReads { ref store_lane, .. },
+            #[cfg(feature = "mesh")]
+            mesh: MeshState { ref l3_seen, .. },
+            ticks: Ticks {
+                ref mut last_gossip,
+                ref mut gossip_cursor,
+                ..
+            },
+            ..
+        } = *self;
+        loop_budget.enter("object-gossip");
+        if !daemon || last_gossip.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        *last_gossip = Instant::now();
+        let config_dir = host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let mut peers: Vec<(String, [u8; 32])> = Vec::new();
+        for (pid, l) in &conn.links {
+            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                continue;
+            }
+            let dk = l.identity_device_pub;
+            #[cfg(feature = "mesh")]
+            let dk = dk.or_else(|| l3_seen.get(pid).map(|a| a.pubkey));
+            if let Some(dk) = dk {
+                peers.push((pid.clone(), dk));
+            }
+        }
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = peers.len();
+        let start = *gossip_cursor % n;
+        let pick_count = n.min(2);
+        let mut selected = Vec::with_capacity(pick_count);
+        for i in 0..pick_count {
+            selected.push(peers[(start + i) % n].clone());
+        }
+        *gossip_cursor = (start + pick_count) % n;
+
+        let self_key = host.device_pubkey_bytes();
+        store_lane.write(move || {
+            let messages = match crate::access_store::PersistentAccessStore::open(&config_dir) {
+                Ok(ps) => crate::access_store::build_gossip_fingerprints(
+                    &ps,
+                    self_key,
+                    &selected,
+                    crate::access_store::now_utc_secs(),
+                ),
+                Err(_) => Vec::new(),
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
     /// Mount health (budget phase `mount-health`).
     pub(in crate::recv::dispatch) async fn mount_health(&mut self) {
         let RecvLoop {

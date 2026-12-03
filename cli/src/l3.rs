@@ -20,6 +20,27 @@ pub fn advertised_prefixes() -> Vec<String> {
 /// `explicit-only` setting, the exposed ports and the advertised prefixes.
 /// Read every few seconds by the daemon, so a change applies without a restart.
 pub fn access_inputs() -> HostAccess {
+    let config_dir = crate::platform::Paths::config_dir();
+    if filament_peerloop::access_store::PersistentAccessStore::exists(&config_dir) {
+        let self_key = crate::overlay::overlay_pubkey_bytes().ok();
+        let now_utc = crate::identity::now_secs();
+        return match filament_peerloop::access_store::PersistentAccessStore::open(&config_dir) {
+            Ok(ps) => HostAccess {
+                self_key,
+                store: Some(std::sync::Arc::new(ps.store().clone())),
+                local: ps.local_state().clone(),
+                now_utc,
+                ..HostAccess::default()
+            },
+            Err(_) => HostAccess {
+                self_key,
+                // Fail closed when a persisted access store is corrupt.
+                store: Some(std::sync::Arc::new(tunlion_objects::Store::new([0u8; 32]))),
+                now_utc,
+                ..HostAccess::default()
+            },
+        };
+    }
     let owner_device = matches!(
         crate::identity::UserKey::load(&crate::platform::PlatformKeyStore),
         Ok(Some(_))
@@ -36,6 +57,7 @@ pub fn access_inputs() -> HostAccess {
         explicit_only,
         exposed: crate::expose::load().into_iter().map(|b| (b.port, b.peers)).collect(),
         advertised: advertised_prefixes(),
+        ..HostAccess::default()
     }
 }
 

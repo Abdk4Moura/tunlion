@@ -275,6 +275,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
         relation: crate::conn::PeerRelation,
+        device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
     /// Correct how a peer stands with us (its fleet admission settled after

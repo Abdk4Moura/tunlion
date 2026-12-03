@@ -147,6 +147,8 @@ filament-fleet = { package = "tunlion-fleet", path = "../crates/filament-fleet",
 filament-peerloop = { package = "tunlion-peerloop", path = "../crates/filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "mesh", "l3", "fleet", "mount-server"] }
 filament-transport = { package = "tunlion-transport", path = "../crates/filament-transport", version = "0.2.0" }
 tunlion-lan = { path = "../crates/tunlion-lan", version = "0.1.0" }
+tunlion-objects = { path = "../crates/tunlion-objects", version = "0.1.0" }
+tunlion-owner-proof = { path = "../crates/tunlion-owner-proof", version = "0.1.0" }
 hex = "0.4"
 rand_core = "0.6"
 getrandom = "0.2"

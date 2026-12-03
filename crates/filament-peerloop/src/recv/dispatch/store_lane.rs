@@ -116,6 +116,26 @@ pub(super) enum StoreDone {
         sender: Option<String>,
         outcome: Completion,
     },
+    /// One incoming access-object gossip message was processed off the loop.
+    GossipApplied {
+        pid: String,
+        outgoing: Vec<Value>,
+        inserted: usize,
+        newly_cut_devices: Vec<[u8; 32]>,
+        tamper_alert: Option<(String, String, u64)>,
+        propagate_to: Vec<(String, Value)>,
+    },
+    /// Outbound gossip fingerprint messages prepared off the loop.
+    GossipOutbound {
+        messages: Vec<(String, Value)>,
+    },
+    /// Local access store changed (CLI `access-sync`): cut newly frozen/removed
+    /// peers, refresh L3 gate, and gossip to live peers before replying.
+    AccessSynced {
+        req: Req,
+        newly_cut_devices: Vec<[u8; 32]>,
+        gossip_messages: Vec<(String, Value)>,
+    },
 }
 
 /// Peer-triggered store writes, run OFF the event loop.

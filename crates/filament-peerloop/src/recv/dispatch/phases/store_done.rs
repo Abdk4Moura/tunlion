@@ -21,6 +21,8 @@ impl RecvLoop<'_> {
             ref writer_tasks,
             ref mut loop_budget,
             ref mut l2_muxes,
+            #[cfg(feature = "pty-server")]
+            ref mut pty_bindings,
             ref mut sender_exhausted,
             run: RunArgs {
                 ref mut dir,
@@ -813,6 +815,91 @@ impl RecvLoop<'_> {
                         }
                     }
                 }
+                StoreDone::GossipApplied {
+                    pid,
+                    outgoing,
+                    inserted,
+                    newly_cut_devices,
+                    tamper_alert,
+                    propagate_to,
+                } => {
+                    let mut sends: Vec<(String, Value)> =
+                        outgoing.into_iter().map(|m| (pid.clone(), m)).collect();
+                    sends.extend(propagate_to);
+                    spawn_send_controls(conn, sends);
+                    if let Some((dev, kind, seq)) = tamper_alert {
+                        log.critical(&format!(
+                            "history tamper detected for {dev}: {kind} at seq {seq}"
+                        ));
+                    }
+                    if !newly_cut_devices.is_empty() {
+                        retire_cut_devices(
+                            &newly_cut_devices,
+                            conn,
+                            ports,
+                            log.as_ref(),
+                            l2_muxes,
+                            #[cfg(feature = "pty-server")]
+                            pty_bindings,
+                            sync_tasks,
+                            fleet_pending,
+                            fleet_verified,
+                            fleet_standing,
+                            fleet_deferred_offers,
+                            #[cfg(feature = "mesh")]
+                            l3_seen,
+                            #[cfg(feature = "mesh")]
+                            l3.as_ref(),
+                        )
+                        .await;
+                    }
+                    #[cfg(feature = "mesh")]
+                    if inserted > 0 {
+                        if let Some(m) = l3.as_ref() {
+                            m.refresh_access().await;
+                        }
+                    }
+                    #[cfg(not(feature = "mesh"))]
+                    let _ = inserted;
+                }
+                StoreDone::GossipOutbound { messages } => {
+                    spawn_send_controls(conn, messages);
+                }
+                StoreDone::AccessSynced {
+                    req,
+                    newly_cut_devices,
+                    gossip_messages,
+                } => {
+                    let closed = if newly_cut_devices.is_empty() {
+                        0
+                    } else {
+                        retire_cut_devices(
+                            &newly_cut_devices,
+                            conn,
+                            ports,
+                            log.as_ref(),
+                            l2_muxes,
+                            #[cfg(feature = "pty-server")]
+                            pty_bindings,
+                            sync_tasks,
+                            fleet_pending,
+                            fleet_verified,
+                            fleet_standing,
+                            fleet_deferred_offers,
+                            #[cfg(feature = "mesh")]
+                            l3_seen,
+                            #[cfg(feature = "mesh")]
+                            l3.as_ref(),
+                        )
+                        .await
+                    };
+                    #[cfg(feature = "mesh")]
+                    if let Some(m) = l3.as_ref() {
+                        m.refresh_access().await;
+                    }
+                    spawn_send_controls(conn, gossip_messages);
+                    req.reply(&json!({ "ok": true, "closed": closed })).await;
+                }
             }
         }
 
@@ -834,4 +921,68 @@ impl RecvLoop<'_> {
         }
         Ok(())
     }
+}
+
+fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
+    for (pid, msg) in messages {
+        if let Some(t) = conn.transport_of(&pid) {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&msg)).await;
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retire_cut_devices(
+    cut_keys: &[[u8; 32]],
+    conn: &mut Conn,
+    #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
+    log: &dyn LogSink,
+    l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
+    #[cfg(feature = "pty-server")] pty_bindings: &mut HashMap<String, HashMap<u32, String>>,
+    sync_tasks: &SyncTasks,
+    fleet_pending: &mut HashSet<String>,
+    fleet_verified: &mut HashSet<String>,
+    fleet_standing: &mut fleet_bind::Standing,
+    fleet_deferred_offers: &mut Vec<(String, DeferredControl, Instant)>,
+    #[cfg(feature = "mesh")] l3_seen: &mut HashMap<String, Announce>,
+    #[cfg(feature = "mesh")] l3: Option<&Arc<dyn MeshTunnel>>,
+) -> usize {
+    let mut doomed: Vec<(String, String)> = Vec::new();
+    for (pid, l) in &conn.links {
+        let dk = l.identity_device_pub;
+        #[cfg(feature = "mesh")]
+        let dk = dk.or_else(|| l3_seen.get(pid).map(|a| a.pubkey));
+        if dk.is_some_and(|k| cut_keys.contains(&k)) {
+            doomed.push((pid.clone(), l.shown().to_string()));
+        }
+    }
+    for (pid, label) in &doomed {
+        let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+        refusal.annotate(&mut f);
+        conn.drop_link_after_refusal(pid, f);
+        #[cfg(feature = "pty-server")]
+        crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
+        #[cfg(not(feature = "pty-server"))]
+        l2_muxes.remove(pid);
+        fleet_pending.remove(pid);
+        fleet_verified.remove(pid);
+        fleet_standing.forget(pid);
+        fleet_deferred_offers.retain(|(p, _, _)| p != pid);
+        log.say(&format!(
+            "closed the link to '{label}': frozen or removed in access store"
+        ));
+    }
+    let doomed_pids: Vec<&str> = doomed.iter().map(|(p, _)| p.as_str()).collect();
+    sync_tasks.cancel_sync_for_pids(&doomed_pids, log).await;
+    #[cfg(feature = "mesh")]
+    for (pid, _) in &doomed {
+        l3_seen.remove(pid);
+        if let Some(m) = l3 {
+            m.remove_by_pid(pid).await;
+        }
+    }
+    doomed.len()
 }

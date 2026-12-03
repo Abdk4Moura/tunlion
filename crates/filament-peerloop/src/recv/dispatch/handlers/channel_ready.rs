@@ -425,7 +425,7 @@ impl RecvLoop<'_> {
                                 .map(|l| l.l3_relation())
                                 .unwrap_or(crate::conn::PeerRelation::Paired);
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, t.clone())
+                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
                                 .await;
                             // Store overlay addresses for `tunlion addr <device>`
                             let store = ports.store.clone();
@@ -585,6 +585,9 @@ impl RecvLoop<'_> {
                         .get_or_insert_with(|| Instant::now() + recv_pake_budget);
                 }
             }
+        }
+        if let Some(dk) = self.peer_device_key(&pid) {
+            self.queue_gossip_hello(&pid, dk);
         }
         Ok(())
     }

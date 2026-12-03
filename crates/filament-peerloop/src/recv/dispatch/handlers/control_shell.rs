@@ -443,6 +443,9 @@ impl RecvLoop<'_> {
             &mut *parked_opens,
         )
         .await;
+        if let Some(dk) = self.peer_device_key(&pid) {
+            self.record_access_history(dk, "shell", "requested");
+        }
     }
 
     /// `Some("exec-open-ack") | Some("exec-close") | Some("exec-alive-ack")`.
@@ -562,6 +565,9 @@ impl RecvLoop<'_> {
                 &mut *parked_opens,
             )
             .await;
+        if let Some(dk) = self.peer_device_key(&pid) {
+            self.record_access_history(dk, "shell", "requested");
+        }
         Ok(Step::NextPass)
     }
 

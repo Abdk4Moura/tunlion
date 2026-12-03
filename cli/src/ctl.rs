@@ -85,6 +85,10 @@ pub fn parse_warm_pty_end(v: &serde_json::Value) -> Option<WarmPtyEnd> {
 }
 
 #[cfg(unix)]
+#[allow(unused_imports)]
+pub use imp::try_access_sync;
+
+#[cfg(unix)]
 pub use imp::{
     daemon_present, daemon_responds, forward_probe, serve_at, try_approve_request,
     try_bootstrap, try_cap_status, try_deny_request, try_dial, try_dial_reason, try_fleet_rendezvous,
@@ -94,10 +98,15 @@ pub use imp::{
 };
 
 #[cfg(not(unix))]
+#[allow(unused_imports)]
+pub use stub::try_access_sync;
+
+#[cfg(not(unix))]
 pub use stub::{
-    daemon_present, daemon_responds, forward_probe, try_approve_request, try_cap_status,
-    try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm, try_ping,
-    try_ping_verdict, try_reconfigure, try_reload, try_revocation_sync, try_wake, try_depart,
+    daemon_present, daemon_responds, forward_probe, try_approve_request,
+    try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
+    try_ping, try_ping_verdict, try_reconfigure, try_reload, try_revocation_sync, try_wake,
+    try_depart,
 };
 
 // --------------------------------------------------------------- unix impl ----
@@ -533,6 +542,20 @@ mod imp {
     pub async fn try_revocation_sync() -> Option<Value> {
         let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
         let mut line = serde_json::to_vec(&json!({ "op": "revocation-sync" })).ok()?;
+        line.push(b'\n');
+        s.write_all(&line).await.ok()?;
+        s.flush().await.ok()?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_line(&mut s, 1024))
+            .await
+            .ok()?
+            .ok()?;
+        serde_json::from_str(&reply).ok()
+    }
+
+    #[allow(dead_code)]
+    pub async fn try_access_sync() -> Option<Value> {
+        let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
+        let mut line = serde_json::to_vec(&json!({ "op": "access-sync" })).ok()?;
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
         s.flush().await.ok()?;
@@ -983,6 +1006,7 @@ mod imp {
                     Some("l3-state") => ReqKind::L3State,
                     Some("wake") => ReqKind::Wake,
                     Some("revocation-sync") => ReqKind::RevocationSync,
+                    Some("access-sync") => ReqKind::AccessSync,
                     Some("depart") => ReqKind::Depart,
                     Some("reload") => ReqKind::Reload,
                     Some("mount") => {
@@ -1270,6 +1294,11 @@ mod stub {
     /// revocation now; `None` makes the command say it applies within a few
     /// seconds (the daemon's own store scan) or at the next start.
     pub async fn try_revocation_sync() -> Option<Value> {
+        None
+    }
+
+    #[allow(dead_code)]
+    pub async fn try_access_sync() -> Option<Value> {
         None
     }
 
