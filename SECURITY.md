@@ -34,6 +34,6 @@ Exact bounds in the current implementation (`frontend/src/lib/words.js`, `pake/s
 
 Please report security issues privately rather than opening a public GitHub issue:
 
-- **Contact:** `SECURITY_CONTACT_TBD`
+- **Contact:** `agboolabdulkabir@gmail.com` (please use email for security vulnerabilities rather than public GitHub issues)
 - **What to include:** affected component (CLI, browser client, signaling server, or deploy config), reproduction steps or proof of concept, and impact.
 - **Process:** We aim to acknowledge reports within 72 hours, confirm severity and a fix plan, and coordinate disclosure once a patched release is available.
