@@ -20,15 +20,20 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        let who = conn.link(&pid).filter(|l| l.trusted).and_then(|l| l.verified_name.clone());
+        // A sibling (no pair record) is proven by its fleet-hello on this
+        // link; a paired device must still hold its record when the write runs.
+        let who = conn
+            .link(&pid)
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
         match (conn.lan.clone(), who) {
-            (Some(svc), Some(name)) => {
+            (Some(svc), Some((name, sibling))) => {
                 let (host, v, pid) = (host.clone(), v.clone(), pid.clone());
                 store_lane.write(move || {
-                    let paired = host
-                        .devices_load()
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(&name));
+                    let paired = sibling
+                        || host
+                            .devices_load()
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case(&name));
                     let learned = paired && svc.learn(&name, &v);
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });

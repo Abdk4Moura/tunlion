@@ -437,18 +437,24 @@ impl RecvLoop<'_> {
                         }
                         None => *lan_round_planning = None,
                     }
-                    // Dial only what the loop still holds as paired (a forget
-                    // processed since the plan was read is not dialed) and
-                    // has no link to now, judged against the plan's store
-                    // read (no store read here). The dials run as their own
-                    // tasks.
+                    // Dial only what the loop still holds (a forget processed
+                    // since the plan was read is not dialed; a sibling only
+                    // while the fleet secret it was planned with is still
+                    // ours) and has no link to now, judged against the plan's
+                    // store read (no store read here). The dials run as their
+                    // own tasks.
                     let mut missing = 0;
+                    let fleet_rv = ports.identity.fleet_rv();
                     for t in plan.targets {
-                        let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
-                            && !revoked_secrets.contains(&t.secret);
+                        let held = if t.fleet {
+                            fleet_rv.as_deref() == Some(t.secret.as_str())
+                        } else {
+                            devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
+                                && !revoked_secrets.contains(&t.secret)
+                        };
                         if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
                             missing += 1;
-                            conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
+                            conn.lan_dial_to(&t.name, &t.secret, t.fleet, t.addrs);
                         }
                     }
                     if beacon.is_none() && offline && missing > 0 {

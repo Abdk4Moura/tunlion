@@ -511,9 +511,16 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     assert_eq!(revoked_conn.authenticated_lan_peer(pid), None);
     assert!(revoked_conn.link_peer_name(pid).is_none());
     assert!(
-        crate::lan_glue::keys(&*revoked_host).is_empty(),
+        crate::lan_glue::keys(&*revoked_host, None).is_empty(),
         "a revoked record's retained secret was offered as a LAN MAC key"
     );
+    // #932: the fleet secret is a listener key of its own, under the name no
+    // petname can be, so a sibling's LAN dial authenticates and its link is
+    // then admitted by certificate.
+    let with_fleet = crate::lan_glue::keys(&*revoked_host, Some("rv".to_string()));
+    assert_eq!(with_fleet.len(), 1, "only the fleet key: the revoked record still yields none");
+    assert!(with_fleet[0].fleet && with_fleet[0].secret == "rv");
+    assert_eq!(with_fleet[0].name, crate::limits::FLEET_LINK_NAME);
 
     // A REMOVED record (forgotten) has no live row, so it must also keep the
     // empty ceiling and never answer the pong registry.

@@ -175,13 +175,63 @@ pub struct DialPlan {
     pub targets: Vec<DialTarget>,
 }
 
-/// One paired device a local-discovery round may dial, with the addresses
-/// planned for it off the loop.
+/// One device a local-discovery round may dial, with the addresses planned
+/// for it off the loop: a paired device by its pair secret, or a fleet
+/// sibling by the fleet secret (`fleet`), whose link is then admitted only by
+/// its fleet-hello.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialTarget {
     pub name: String,
     pub secret: String,
+    pub fleet: bool,
     pub addrs: Vec<SocketAddr>,
+}
+
+/// Who a local discovery round may dial, and with which secret (#932). Every
+/// paired device by its pair secret; and, while this device holds the fleet
+/// secret, every sibling whose addresses we hold, by that secret. A sibling's
+/// addresses were learned only from a link its fleet-hello proved
+/// ([`hello_identity`]), so `remembered` names devices that proved a current
+/// certificate of our owner at least once; a record revoked since is left
+/// out, and the fleet-hello on the new link decides again either way. A
+/// name with a pair secret is never also a fleet target. `only` narrows the
+/// round to one device (a beacon). Pure.
+pub fn dial_targets(
+    devices: &[(String, String)],
+    remembered: &[String],
+    fleet_rv: Option<&str>,
+    record_revoked: &dyn Fn(&str) -> bool,
+    only: Option<&str>,
+) -> Vec<(String, String, bool)> {
+    let wanted = |n: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(n));
+    let mut out: Vec<(String, String, bool)> = devices
+        .iter()
+        .filter(|(n, _)| wanted(n))
+        .map(|(n, s)| (n.clone(), s.clone(), false))
+        .collect();
+    if let Some(rv) = fleet_rv {
+        for name in remembered {
+            let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+            if !paired && wanted(name) && !record_revoked(name) {
+                out.push((name.clone(), rv.to_string(), true));
+            }
+        }
+    }
+    out
+}
+
+/// The proven name a link may exchange local-discovery hellos under (spec
+/// section 8): its pair secret proved it (`trusted`), or its fleet-hello
+/// verified a current certificate of our owner on this very link
+/// ([`crate::conn::Link::fleet_proven`]). A link that only completed the
+/// fleet-secret MAC has proven membership of the fleet, not who it is, and
+/// gets None. Pure.
+pub fn hello_identity(link: &crate::conn::Link) -> Option<&str> {
+    if link.trusted || link.fleet_proven() {
+        link.verified_name.as_deref()
+    } else {
+        None
+    }
 }
 
 /// Handle `Ev::Lan(Linked)` the same way in every loop: seed, then announce
@@ -210,12 +260,12 @@ pub enum FarEnd {
 /// The far end of every live link to a paired device, by its proven name:
 /// the path local discovery re-dials when the server is unreachable. A LAN
 /// link is left out (its address came from the store), and so is a fleet
-/// link (it has no LAN key to re-dial with yet). A WebRTC link is listed
+/// link whose fleet-hello has not verified. A WebRTC link is listed
 /// whatever ICE picked; `ice_far_ip` drops it when the pair is relayed.
 pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
     conn.links
         .values()
-        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && l.trusted)
+        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && hello_identity(l).is_some())
         .filter_map(|l| {
             let t = l.transport.as_ref().filter(|t| t.is_alive() && !t.is_dead())?;
             let far = if l.direct {
@@ -253,24 +303,57 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
     out
 }
 
-/// The secrets a LAN link may authenticate with: every LIVE paired device.
-/// Revoked records may retain their pair secret in the store (`devices_load`),
-/// so they are filtered here as well: a revoked device must not even complete
-/// the LAN MAC handshake, not merely be declined later by the resolver or
-/// consent. (Fleet siblings are the next step: their link is admitted by
-/// certificate after the MAC, and the hello must wait for that; see the design
-/// doc's plan.)
-pub fn keys(host: &dyn crate::host::HostServices) -> Vec<LanKey> {
+/// The secrets a LAN link may authenticate with: every LIVE paired device,
+/// then the fleet secret when this device holds one (#932). Revoked records
+/// may retain their pair secret in the store (`devices_load`), so they are
+/// filtered here as well: a revoked device must not even complete the LAN MAC
+/// handshake, not merely be declined later by the resolver or consent. The
+/// fleet key proves membership only: a link it opens is born untrusted with
+/// no capability (`adopt_direct`, `DirectAuthDomain::Fleet`) and is admitted
+/// by its certificate in fleet-hello, exactly as a fleet link met through the
+/// server is. Its name is the one no petname can be, so it never keys the
+/// capability store.
+pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
     host.devices_load()
         .into_iter()
         .filter(|(name, _)| !host.device_record_revoked(name))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })
+        .chain(fleet_rv.map(|secret| LanKey { name: crate::limits::FLEET_LINK_NAME.to_string(), secret, fleet: true }))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #932: a fleet sibling (no pair secret) whose addresses we hold is a
+    /// dial target by the fleet secret, so siblings come back with no
+    /// server. Without a fleet secret, or for a revoked record, it is not;
+    /// a paired device is never dialed by the fleet secret.
+    #[test]
+    fn siblings_are_dialed_by_the_fleet_secret() {
+        let devices = vec![("owner".to_string(), "pair-s".to_string())];
+        let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string()];
+        let revoked = |n: &str| n == "gone";
+        assert_eq!(
+            dial_targets(&devices, &remembered, Some("rv"), &revoked, None),
+            vec![
+                ("owner".to_string(), "pair-s".to_string(), false),
+                ("sib".to_string(), "rv".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            dial_targets(&devices, &remembered, None, &revoked, None),
+            vec![("owner".to_string(), "pair-s".to_string(), false)],
+            "no fleet secret: no sibling target"
+        );
+        assert_eq!(
+            dial_targets(&devices, &remembered, Some("rv"), &revoked, Some("SIB")),
+            vec![("sib".to_string(), "rv".to_string(), true)],
+            "a beacon narrows the round to the sibling it came from"
+        );
+        assert!(dial_targets(&devices, &remembered, Some("rv"), &revoked, Some("gone")).is_empty());
+    }
 
     /// tunlion's own overlay is an interface like any other: the address of
     /// laptop on it is dropped only when dialing laptop, and a third device's

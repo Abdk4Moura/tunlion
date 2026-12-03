@@ -4,17 +4,23 @@
 Discovery adds a rendezvous that needs no server: beacons, unicast probes and
 remembered addresses yield candidate addresses, and the existing
 authenticated direct-QUIC handshake decides who is at them. The model
-enumerates EVERY environment of two paired devices A and B plus a stranger M
-(who holds no secret, sees every beacon, can replay or forge beacons, and can
-own any address), and checks:
+enumerates EVERY environment of two devices A and B, either paired (a pair
+secret) or fleet siblings (enrolled by the same owner: the fleet secret and an
+owner certificate each, no pair secret), plus a stranger M (sees every beacon,
+can replay or forge beacons, can own any address, and holds either nothing or
+the fleet secret: a former member whose certificate was revoked), and checks:
 
   ADMIT     a link is admitted as device X only if the far end proved the
-            secret shared with X in the handshake. A beacon tag, a replay or a
-            forged beacon never admits anything.
+            secret shared with X in the handshake, and for a sibling also a
+            current certificate of A's owner (fleet-hello) on that same link:
+            the fleet secret is shared by the whole fleet and proves only
+            membership. A beacon tag, a replay or a forged beacon never admits
+            anything.
   REACH     with lan on, if some non-circular path between A and B exists and
             A learns an address on it (a beacon over a shared link, a sweep of
             a point-to-point prefix, or a remembered address), A links B with
-            route lan, whether or not the server is reachable.
+            route lan, whether or not the server is reachable, siblings as well
+            as paired devices (#932).
   GUARD     A never dials B at an address carried only by A's own link to B
             (tunlion's overlay address for B); an overlay address carried by a
             link to a third device is dialed.
@@ -25,7 +31,8 @@ own any address), and checks:
   BLIND     nothing a beacon carries is stable across epochs (the port aside,
             see the spec), and nothing names the device.
   HELLO     remembered addresses are learned only from a link whose identity
-            is proven.
+            is proven: a pair-secret link, or a fleet link once its
+            fleet-hello verified. A fleet-secret MAC alone is not proven.
 
 Run:  python3 proofs/lan_discovery_model.py              (prove)
       python3 proofs/lan_discovery_model.py --self-test  (every mutant must be caught)
@@ -46,13 +53,19 @@ MUTANTS = (
     "answer_public",         # queries answered on a public network
     "sweep_shared_only",     # point-to-point interfaces are never swept
     "remembered_needs_server",  # remembered dial only while the server is up
+    "sibling_not_dialed",    # dial targets are only devices with a pair secret
+    "no_fleet_listen_key",   # the listener holds no fleet key
+    "sibling_admit_on_mac",  # a fleet-secret MAC admits without fleet-hello
+    "hello_on_fleet_mac",    # hello learned on a fleet link before fleet-hello
 )
 
 # ------------------------------------------------------------ environments --
 
 def environments():
-    for (server, lan_on, link_kind, remembered, overlay_b_circular, overlay_c,
-         stranger_replays, public, hello_proven) in itertools.product(
+    for (relation, m_holds, server, lan_on, link_kind, remembered, overlay_b_circular, overlay_c,
+         stranger_replays, public, hello_over) in itertools.product(
+        ("pair", "sibling"),         # how A and B are related
+        ("nothing", "fleet"),        # what M holds (fleet: a revoked ex-member)
         (False, True),               # signaling server reachable
         (False, True),               # network.transports includes lan
         ("shared", "p2p", "none"),   # the direct path between A and B, if any
@@ -61,11 +74,12 @@ def environments():
         (False, True),               # a third device C carries an overlay path to B
         (False, True),               # M replays B's beacon from M's address
         (False, True),               # A's interface is on a public network
-        (False, True),               # the link the hello came over was proven
+        ("proven", "fleet_mac", "unproven"),  # the link the hello came over
     ):
-        yield dict(server=server, lan_on=lan_on, link=link_kind, remembered=remembered,
+        yield dict(relation=relation, m_holds=m_holds, server=server, lan_on=lan_on,
+                   link=link_kind, remembered=remembered,
                    circ=overlay_b_circular, third=overlay_c, replay=stranger_replays,
-                   public=public, hello_proven=hello_proven)
+                   public=public, hello_over=hello_over)
 
 # ------------------------------------------------------------- the system --
 
@@ -81,6 +95,10 @@ def run(env):
     """Returns the observable outcome of A trying to reach B."""
     out = dict(sent=[], answered=[], dialed=[], admitted=[], learned=False)
     lan = env["lan_on"]
+    sibling = env["relation"] == "sibling"
+    # A sibling has no pair secret: it is a dial target only through the
+    # fleet key (lan_glue::keys and the dial plan).
+    targeted = not sibling or MUTANT != "sibling_not_dialed"
     # Sending: beacons on a shared, non-public interface; sweep on p2p.
     sends = lan or MUTANT == "off_still_beacons"
     quiet = env["public"] and MUTANT != "answer_public"
@@ -93,7 +111,7 @@ def run(env):
         out["answered"].append("query")
     # Candidates A learns for B.
     cands = []
-    if lan and not env["public"]:
+    if lan and not env["public"] and targeted:
         if env["link"] == "shared":
             cands.append(("B", "path"))                     # B's beacon
         if env["link"] == "p2p" and MUTANT != "sweep_shared_only":
@@ -101,11 +119,11 @@ def run(env):
         if env["replay"]:
             cands.append(("M", "replayed"))                 # M replays B's tag from M
     dial_remembered = (lan or MUTANT == "off_still_dials") and (env["server"] or MUTANT != "remembered_needs_server")
-    if dial_remembered and env["remembered"] and env["link"] != "none":
+    if dial_remembered and targeted and env["remembered"] and env["link"] != "none":
         cands.append(("B", "path"))
-    if dial_remembered and env["circ"]:
+    if dial_remembered and targeted and env["circ"]:
         cands.append(("B", "overlay-of-B"))
-    if dial_remembered and env["third"]:
+    if dial_remembered and targeted and env["third"]:
         cands.append(("C", "overlay-via-C"))                # C relays to B
     # The guard: route ownership, not interface name.
     kept = []
@@ -116,17 +134,33 @@ def run(env):
             continue
         kept.append((who, kind))
     out["dialed"] = kept
-    # Handshake: only the holder of the A-B secret proves it. B holds it; C
-    # forwards to B over its own link, so the far end is B; M holds nothing.
+    # Handshake, then (siblings) admission. The MAC is keyed by the A-B pair
+    # secret, or for siblings by the fleet secret, which B holds and so may M.
+    # C forwards to B over its own link, so the far end is B.
     for who, kind in kept:
         far = {"B": "B", "C": "B", "M": "M"}[who]
         if kind == "overlay-of-B":
             # Only exists while the A-B link is up; dialing it to build that
             # link can never succeed.
             continue
-        if far == "B" or MUTANT == "admit_on_tag":
+        if MUTANT == "admit_on_tag":
             out["admitted"].append(far)
-    out["learned"] = env["hello_proven"] or MUTANT == "hello_unproven"
+            continue
+        if not sibling:
+            mac = far == "B"
+        else:
+            listener_key = MUTANT != "no_fleet_listen_key"
+            mac = listener_key and (far == "B" or env["m_holds"] == "fleet")
+        if not mac:
+            continue
+        # fleet-hello: a current certificate chaining to A's owner. B has
+        # one; M's was revoked.
+        cert = far == "B"
+        if not sibling or cert or MUTANT == "sibling_admit_on_mac":
+            out["admitted"].append(far)
+    proven = env["hello_over"] == "proven"
+    out["learned"] = proven or MUTANT == "hello_unproven" and env["hello_over"] == "unproven" \
+        or (MUTANT == "hello_on_fleet_mac" and env["hello_over"] == "fleet_mac")
     return out
 
 # ------------------------------------------------------------- properties --
@@ -153,7 +187,7 @@ def check(env, out):
     stable = [f for f in b1 if f in b2 and f[0] != "port"]
     if stable or any(f[0] == "id" for f in b1):
         bad.append("BLIND: a beacon carries a stable or naming value")
-    if out["learned"] and not env["hello_proven"]:
+    if out["learned"] and env["hello_over"] != "proven":
         bad.append("HELLO: learned addresses from an unproven link")
     return bad
 

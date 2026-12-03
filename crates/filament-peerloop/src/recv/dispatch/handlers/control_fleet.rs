@@ -511,6 +511,20 @@ impl RecvLoop<'_> {
                                 }
                             }
                         }
+                        // Local discovery (#932): the sibling's identity is
+                        // proven now, so it gets our addresses, and can
+                        // find us again with no server. Never before: the
+                        // fleet-secret MAC alone proved membership only.
+                        if fresh {
+                            if let (Some(svc), Some(t)) = (
+                                conn.lan.as_ref().filter(|_| {
+                                    conn.link(&pid).and_then(crate::lan_glue::hello_identity).is_some()
+                                }),
+                                conn.transport_of(&pid),
+                            ) {
+                                let _ = t.send_control(&svc.hello_json()).await;
+                            }
+                        }
                         if fresh {
                             // Proven petname when we have one; otherwise
                             // the claimed display name, presentation only.
