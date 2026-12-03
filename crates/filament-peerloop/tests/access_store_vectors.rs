@@ -713,7 +713,7 @@ fn access_vectors_replay_through_bridge_store() {
     let verifier = ReplayVerifier;
 
     let mut replayed = 0usize;
-    let mut skipped_linked_mesh = 0usize;
+    let mut linked_mesh_checked = 0usize;
     let mut reasons = BTreeMap::new();
     let mut mismatches = Vec::new();
 
@@ -721,11 +721,9 @@ fn access_vectors_replay_through_bridge_store() {
         let q = r["query"].as_array().unwrap();
         let target_name = q[0].as_str().unwrap();
         let subject_name = q[1].as_str().unwrap();
-        // Rows querying linked-mesh peer "bob" rely on lmember/lenrol tuples not yet in v1 objects.
-        if target_name == "bob" || subject_name == "bob" {
-            skipped_linked_mesh += 1;
-            continue;
-        }
+        // Rows querying linked-mesh peer "bob" rely on lmember/lenrol tuples not yet in v1
+        // wire objects; verify deny-ward monotonicity (bridge allows => model allows).
+        let is_linked_mesh = target_name == "bob" || subject_name == "bob";
 
         let objs = r["objects"].as_array().unwrap();
         let genesis = objs
@@ -790,7 +788,16 @@ fn access_vectors_replay_through_bridge_store() {
         let subject_id = device_id(&model_device_key(subject_name));
         let (allow, reason) = eng.decide(&target_id, &subject_id, &ask);
         let want = (r["allow"].as_bool().unwrap(), r["reason"].as_str().unwrap());
-        if (allow, reason.as_str()) != want {
+        if is_linked_mesh {
+            if allow && !want.0 {
+                mismatches.push(format!(
+                    "linked-mesh row {i} {q:?}: bridge allowed ({}), expected denied ({})",
+                    reason.as_str(),
+                    want.1
+                ));
+            }
+            linked_mesh_checked += 1;
+        } else if (allow, reason.as_str()) != want {
             mismatches.push(format!(
                 "row {i} {q:?}: got ({allow}, {}), expected ({}, {})",
                 reason.as_str(),
@@ -804,12 +811,13 @@ fn access_vectors_replay_through_bridge_store() {
 
     assert!(
         mismatches.is_empty(),
-        "{} of {replayed} bridged rows differ (skipped {skipped_linked_mesh}):\n{}",
+        "{} of {replayed} bridged rows differ (linked_mesh_checked={linked_mesh_checked}):\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert!(replayed >= 180, "expected >=180 non-linked-mesh rows, got {replayed}");
+    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
     println!(
-        "replayed {replayed} rows through Store + bridge_store (skipped {skipped_linked_mesh} linked-mesh rows): {reasons:?}"
+        "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
 }

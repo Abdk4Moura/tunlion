@@ -147,6 +147,9 @@ pub struct LocalState {
     /// Own access history log has reached capacity (`MAX_OWN_HISTORY_ENTRIES`).
     #[serde(default)]
     pub history_full: bool,
+    /// Setup completed all initial steps (genesis, mesh, enrolment, posture, migration).
+    #[serde(default)]
+    pub setup_complete: bool,
 }
 
 impl LocalState {
@@ -727,6 +730,7 @@ pub fn is_device_cut(
 
 // ---- Section B: Per-Device History Hash Chain ------------------------------
 
+/// Build the next hash-chain history entry for `self_key`, continuing `seq` across compaction.
 pub fn build_history_entry(
     store: &Store,
     self_key: &DeviceKey,
@@ -737,7 +741,7 @@ pub fn build_history_entry(
     sign: impl FnOnce(&[u8]) -> Vec<u8>,
 ) -> Signed {
     let links = store.history(self_key);
-    let seq = links.len() as u64;
+    let seq = links.last().map_or(0, |l| l.seq + 1);
     let prev = links.last().map_or(CHAIN_ZERO, |l| l.hash);
     let obj = Object::History {
         seq,
@@ -748,6 +752,12 @@ pub fn build_history_entry(
         prev,
     };
     Signed::sign(obj, PublicKey::ed25519(*self_key), sign)
+}
+
+/// Current head of `device`'s history chain (handles compacted prefixes cleanly).
+pub fn history_head(store: &Store, device: &DeviceKey) -> Option<Head> {
+    let links = store.history(device);
+    links.last().map(|l| Head { len: l.seq + 1, hash: l.hash })
 }
 
 pub fn latest_history_time(store: &Store, device: &DeviceKey) -> Option<u64> {
@@ -770,7 +780,8 @@ pub enum HistoryAudit {
 }
 
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
-/// against our previously `held` head.
+/// against our previously `held` head. Supports chains whose prefix before `links[0].seq`
+/// was aged out by retention compaction.
 pub fn audit_peer_history(
     store: &Store,
     peer: &DeviceKey,
@@ -778,26 +789,69 @@ pub fn audit_peer_history(
     reported: Option<Head>,
 ) -> HistoryAudit {
     let links = store.history(peer);
-    if let Some(h) = held {
-        match chain::check(&h, &links) {
-            ChainCheck::Extends => {}
-            ChainCheck::Truncated => {
+    if links.is_empty() {
+        if let Some(h) = held {
+            if h.len > 0 {
                 return HistoryAudit::Tampered {
                     seq: h.len.saturating_sub(1),
                     kind: "truncated",
                 };
             }
-            ChainCheck::Rewritten { seq } => {
+        }
+    } else if links[0].seq == 0 {
+        if let Some(h) = held {
+            match chain::check(&h, &links) {
+                ChainCheck::Extends => {}
+                ChainCheck::Truncated => {
+                    return HistoryAudit::Tampered {
+                        seq: h.len.saturating_sub(1),
+                        kind: "truncated",
+                    };
+                }
+                ChainCheck::Rewritten { seq } => {
+                    return HistoryAudit::Tampered { seq, kind: "rewritten" };
+                }
+            }
+        } else {
+            let empty = Head { len: 0, hash: CHAIN_ZERO };
+            if let ChainCheck::Rewritten { seq } = chain::check(&empty, &links) {
                 return HistoryAudit::Tampered { seq, kind: "rewritten" };
             }
         }
-    } else if !links.is_empty() {
-        // Even with no prior head, verify the chain we hold is self-consistent.
-        let empty = Head { len: 0, hash: CHAIN_ZERO };
-        if let ChainCheck::Rewritten { seq } = chain::check(&empty, &links) {
-            return HistoryAudit::Tampered { seq, kind: "rewritten" };
+    } else {
+        for i in 1..links.len() {
+            if links[i].seq != links[i - 1].seq + 1 || links[i].prev != links[i - 1].hash {
+                return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
+            }
+        }
+        if let Some(h) = held {
+            if h.len > 0 {
+                let tip_len = links.last().map_or(0, |l| l.seq + 1);
+                if tip_len < h.len {
+                    return HistoryAudit::Tampered {
+                        seq: h.len.saturating_sub(1),
+                        kind: "truncated",
+                    };
+                }
+                if h.len - 1 >= links[0].seq {
+                    let idx = (h.len - 1 - links[0].seq) as usize;
+                    if let Some(l) = links.get(idx) {
+                        if l.hash != h.hash {
+                            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
+                        }
+                    }
+                }
+            }
         }
     }
+
+    let find_by_seq = |seq_idx: u64| -> Option<&chain::Link> {
+        let first_seq = links.first()?.seq;
+        if seq_idx < first_seq {
+            return None;
+        }
+        links.get((seq_idx - first_seq) as usize)
+    };
 
     if let (Some(h), Some(r)) = (held, reported) {
         if r.len < h.len {
@@ -810,7 +864,7 @@ pub fn audit_peer_history(
 
     if let Some(r) = reported {
         if r.len > 0 {
-            if let Some(l) = links.get(r.len as usize - 1) {
+            if let Some(l) = find_by_seq(r.len - 1) {
                 if l.hash != r.hash {
                     return HistoryAudit::Tampered { seq: r.len - 1, kind: "rewritten" };
                 }
@@ -818,7 +872,7 @@ pub fn audit_peer_history(
         }
     }
 
-    match chain::head(&links) {
+    match links.last().map(|l| Head { len: l.seq + 1, hash: l.hash }) {
         Some(new_head) if new_head.len > held.map_or(0, |h| h.len) => {
             HistoryAudit::Advanced(new_head)
         }
@@ -1116,7 +1170,7 @@ fn own_head_for_scope(
         return None;
     }
     let dk = self_key?;
-    chain::head(&store.history(dk))
+    history_head(store, dk)
 }
 
 pub fn make_fingerprint_msg(
@@ -1253,14 +1307,14 @@ pub fn handle_gossip_msg(
         }
         GossipMsg::Objects { objects, .. } => {
             let before: BTreeSet<Hash> = store.iter().map(|(h, _)| *h).collect();
-            let p1 = filter_gossip_incoming_objects(store, scope, &objects, true, now);
+            let p1 = filter_gossip_incoming_objects(store, scope, &objects, true, now, verifier);
             let mut refused = if p1.is_empty() {
                 Vec::new()
             } else {
                 let refs: Vec<&[u8]> = p1.iter().map(|b| b.as_slice()).collect();
                 store.insert_many(&refs, verifier)
             };
-            let p2 = filter_gossip_incoming_objects(store, scope, &objects, false, now);
+            let p2 = filter_gossip_incoming_objects(store, scope, &objects, false, now, verifier);
             if !p2.is_empty() {
                 let refs: Vec<&[u8]> = p2.iter().map(|b| b.as_slice()).collect();
                 refused.extend(store.insert_many(&refs, verifier));
@@ -1311,12 +1365,70 @@ fn is_safety_object(obj: &Object) -> bool {
     )
 }
 
-pub fn gossip_msg_has_safety_object(msg: &GossipMsg) -> bool {
+/// Active owner credential keys and owner-enrolled device keys that may bypass
+/// store-size quotas and gossip rate limits for verified safety objects.
+pub fn privileged_signers(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> BTreeSet<PublicKey> {
+    let eval_now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(
+        store,
+        local_device,
+        local_state,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        eval_now,
+    );
+    let engine = Engine::new(
+        &b.objects,
+        &b.local,
+        &b.world,
+        eval_now.min(i64::MAX as u64) as i64,
+    );
+    let mut out = BTreeSet::new();
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => {
+                if engine.cred_ok(&AccessSigner::Credential(cred_id(&cred.key))) {
+                    out.insert(cred.key.clone());
+                }
+            }
+            Object::Enrol { device, .. } => {
+                if engine.owner_enrolled(&device_id(device)) {
+                    out.insert(PublicKey::ed25519(*device));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns true only when `msg` carries a safety object whose signature verifies
+/// under `verifier` AND whose signer is in the active `privileged` set (owner
+/// credentials or owner-enrolled devices).
+pub fn gossip_msg_has_verified_privileged_safety_object(
+    msg: &GossipMsg,
+    privileged: &BTreeSet<PublicKey>,
+    verifier: &dyn Verifier,
+) -> bool {
+    if privileged.is_empty() {
+        return false;
+    }
     match msg {
         GossipMsg::Objects { objects, .. } => objects
             .iter()
+            .take(MAX_GOSSIP_OBJECTS_PER_MSG)
             .filter_map(|raw| Signed::decode(raw).ok())
-            .any(|s| is_safety_object(&s.object)),
+            .any(|s| {
+                is_safety_object(&s.object)
+                    && privileged.contains(&s.signer)
+                    && s.verify_signature(verifier).is_ok()
+            }),
         _ => false,
     }
 }
@@ -1350,6 +1462,7 @@ fn filter_gossip_incoming_objects<'a>(
     objects: &'a [Vec<u8>],
     phase1: bool,
     now: u64,
+    verifier: &dyn Verifier,
 ) -> Vec<&'a Vec<u8>> {
     filter_gossip_incoming_objects_with_caps(
         store,
@@ -1359,9 +1472,11 @@ fn filter_gossip_incoming_objects<'a>(
         now,
         MAX_STORE_OBJECTS,
         MAX_OUTSIDER_OBJECTS_PER_SIGNER,
+        verifier,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_gossip_incoming_objects_with_caps<'a>(
     store: &Store,
     scope: GossipPeerScope,
@@ -1370,6 +1485,7 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
     now: u64,
     max_store_objects: usize,
     max_outsider_per_signer: usize,
+    verifier: &dyn Verifier,
 ) -> Vec<&'a Vec<u8>> {
     let empty_local = LocalState::default();
     let eval_now = effective_now(now, store, None, &empty_local);
@@ -1387,19 +1503,23 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
     let mut held_creds: BTreeSet<PublicKey> = BTreeSet::new();
     for (_, s) in store.iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
-            held_creds.insert(cred.key.clone());
+            if engine.cred_ok(&AccessSigner::Credential(cred_id(&cred.key))) {
+                held_creds.insert(cred.key.clone());
+            }
         }
     }
 
-    let mut non_member_counts: BTreeMap<DeviceKey, usize> = BTreeMap::new();
+    // Count persisted objects from all non-privileged signers (outsiders AND key-joined
+    // members) so neither can bypass the per-signer quota or total store cap.
+    let mut non_owner_counts: BTreeMap<DeviceKey, usize> = BTreeMap::new();
     for (_, s) in store.iter() {
         if held_creds.contains(&s.signer) {
             continue;
         }
         if let Some(dk) = s.signer.device_key() {
             let id = device_id(&dk);
-            if !(engine.owner_enrolled(&id) || (engine.device_ok(&id) && engine.in_mesh(&id))) {
-                *non_member_counts.entry(dk).or_default() += 1;
+            if !engine.owner_enrolled(&id) {
+                *non_owner_counts.entry(dk).or_default() += 1;
             }
         }
     }
@@ -1414,7 +1534,9 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
         if is_phase1_gossip_object(&decoded.object) != phase1 {
             continue;
         }
-        let safety = is_safety_object(&decoded.object);
+        if matches!(&decoded.object, Object::History { at, .. } if now > 0 && now.saturating_sub(*at) > HISTORY_RETENTION_SECS) {
+            continue;
+        }
         let signer_is_cred = held_creds.contains(&decoded.signer);
         let signer_did = decoded.signer.device_key().map(|dk| (dk, device_id(&dk)));
         let signer_owner_enrolled = signer_did
@@ -1424,18 +1546,20 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
             || signer_did
                 .as_ref()
                 .is_some_and(|(_, id)| engine.device_ok(id) && engine.in_mesh(id));
-        let privileged_signer = signer_is_cred || signer_owner_enrolled || signer_member;
-        if !privileged_signer {
-            if !safety && current_len >= max_store_objects {
+        let privileged_candidate = signer_is_cred || signer_owner_enrolled;
+        let privileged_verified =
+            privileged_candidate && decoded.verify_signature(verifier).is_ok();
+        if !privileged_verified {
+            if current_len >= max_store_objects {
                 continue;
             }
-            if !safety {
-                let over_quota = signer_did
-                    .as_ref()
-                    .is_some_and(|(dk, _)| non_member_counts.get(dk).copied().unwrap_or(0) >= max_outsider_per_signer);
-                if over_quota {
-                    continue;
-                }
+            let over_quota = signer_did
+                .as_ref()
+                .is_some_and(|(dk, _)| {
+                    non_owner_counts.get(dk).copied().unwrap_or(0) >= max_outsider_per_signer
+                });
+            if over_quota {
+                continue;
             }
         }
 
@@ -1486,10 +1610,10 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
 
         if allow {
             accepted.push(raw);
-            if !privileged_signer {
+            if !privileged_verified {
                 current_len += 1;
                 if let Some((dk, _)) = signer_did {
-                    *non_member_counts.entry(dk).or_default() += 1;
+                    *non_owner_counts.entry(dk).or_default() += 1;
                 }
             }
         }
@@ -1617,11 +1741,12 @@ pub fn check_peer_admitted(
             all_cut_devices(ps.store(), self_key, ps.local_state(), now)
                 .into_iter()
                 .collect();
+        let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
         let admitted = !cuts.contains(peer);
-        Ok((cuts, admitted))
+        Ok((CutSnapshot::Active(cuts), privs, ps.revision(), admitted))
     }) {
-        Ok((cuts, admitted)) => {
-            cache.set_cut_snapshot(CutSnapshot::Active(cuts));
+        Ok((snap, privs, rev, admitted)) => {
+            cache.set_snapshots_for_rev(snap, privs, rev, now);
             Some(admitted)
         }
         Err(_) => {
@@ -1661,6 +1786,7 @@ pub struct PersistentAccessStore {
     local_state: LocalState,
     loaded_log_offset: u64,
     last_truncated_bytes: u64,
+    revision: u64,
 }
 
 /// Process-local handle that reuses one verified `PersistentAccessStore` and
@@ -1669,6 +1795,8 @@ pub struct PersistentAccessStore {
 pub struct SharedAccessStore {
     inner: Arc<Mutex<Option<(PathBuf, PersistentAccessStore)>>>,
     cut_state: Arc<RwLock<CutSnapshot>>,
+    privileged: Arc<RwLock<BTreeSet<PublicKey>>>,
+    cut_cache_meta: Arc<Mutex<(u64, u64)>>,
 }
 
 impl SharedAccessStore {
@@ -1684,6 +1812,20 @@ impl SharedAccessStore {
             .is_cut(peer)
     }
 
+    /// Lock-free check for whether `msg` carries a verified safety object signed
+    /// by an active owner credential or owner-enrolled device.
+    pub fn has_verified_privileged_safety_object(
+        &self,
+        msg: &GossipMsg,
+        verifier: &dyn Verifier,
+    ) -> bool {
+        let privileged = self
+            .privileged
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gossip_msg_has_verified_privileged_safety_object(msg, &privileged, verifier)
+    }
+
     pub fn cut_snapshot(&self) -> CutSnapshot {
         self.cut_state
             .read()
@@ -1692,6 +1834,16 @@ impl SharedAccessStore {
     }
 
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
+        if !matches!(snap, CutSnapshot::Active(_)) {
+            let mut pguard = self
+                .privileged
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pguard.clear();
+            if let Ok(mut meta) = self.cut_cache_meta.lock() {
+                *meta = (0, 0);
+            }
+        }
         let mut guard = self
             .cut_state
             .write()
@@ -1699,7 +1851,53 @@ impl SharedAccessStore {
         *guard = snap;
     }
 
-    /// Refresh and publish the cut snapshot off the event loop.
+    pub fn set_snapshots(&self, snap: CutSnapshot, privileged: BTreeSet<PublicKey>) {
+        {
+            let mut pguard = self
+                .privileged
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *pguard = privileged;
+        }
+        if !matches!(snap, CutSnapshot::Active(_)) {
+            if let Ok(mut meta) = self.cut_cache_meta.lock() {
+                *meta = (0, 0);
+            }
+        }
+        let mut guard = self
+            .cut_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = snap;
+    }
+
+    pub fn set_snapshots_for_rev(
+        &self,
+        snap: CutSnapshot,
+        privileged: BTreeSet<PublicKey>,
+        rev: u64,
+        now: u64,
+    ) {
+        self.set_snapshots(snap.clone(), privileged);
+        if matches!(snap, CutSnapshot::Active(_)) {
+            if let Ok(mut meta) = self.cut_cache_meta.lock() {
+                *meta = (rev, now);
+            }
+        }
+    }
+
+    /// True if published cuts match `ps.revision()` and are within `max_age_secs` of `now`.
+    pub fn cuts_fresh_for(&self, rev: u64, now: u64, max_age_secs: u64) -> bool {
+        if !matches!(self.cut_snapshot(), CutSnapshot::Active(_)) {
+            return false;
+        }
+        let Ok(meta) = self.cut_cache_meta.lock() else {
+            return false;
+        };
+        meta.0 == rev && meta.0 != 0 && now.saturating_sub(meta.1) < max_age_secs
+    }
+
+    /// Refresh and publish the cut and privileged-signer snapshots off the event loop.
     pub fn refresh_cut_snapshot(
         &self,
         config_dir: &Path,
@@ -1710,18 +1908,23 @@ impl SharedAccessStore {
             self.set_cut_snapshot(CutSnapshot::Inactive);
             return CutSnapshot::Inactive;
         }
-        let snap = match self.with_store(config_dir, |ps| {
+        match self.with_store(config_dir, |ps| {
             let cuts: BTreeSet<DeviceKey> =
                 all_cut_devices(ps.store(), self_key, ps.local_state(), now)
                     .into_iter()
                     .collect();
-            Ok(CutSnapshot::Active(cuts))
+            let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
+            Ok((CutSnapshot::Active(cuts), privs, ps.revision()))
         }) {
-            Ok(s) => s,
-            Err(_) => CutSnapshot::FailClosed,
-        };
-        self.set_cut_snapshot(snap.clone());
-        snap
+            Ok((snap, privs, rev)) => {
+                self.set_snapshots_for_rev(snap.clone(), privs, rev, now);
+                snap
+            }
+            Err(_) => {
+                self.set_cut_snapshot(CutSnapshot::FailClosed);
+                CutSnapshot::FailClosed
+            }
+        }
     }
 
     pub fn with_store<R>(
@@ -1764,6 +1967,9 @@ impl SharedAccessStore {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
         }
+        if let Ok(mut meta) = self.cut_cache_meta.lock() {
+            *meta = (0, 0);
+        }
     }
 }
 
@@ -1779,13 +1985,27 @@ impl PersistentAccessStore {
             || dir.join(ACTIVE_MARKER).exists()
     }
 
-    /// Atomically mark this access store active once genesis, mesh, and self-enrol exist.
-    pub fn activate(&self) -> Result<()> {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_self_enrolled(&self, self_key: &DeviceKey) -> bool {
+        self.store
+            .of_kind(Kind::Enrol)
+            .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key))
+    }
+
+    /// Atomically mark this access store active once genesis, mesh, self-enrol,
+    /// and completed setup are all present.
+    pub fn activate_for(&self, self_key: &DeviceKey) -> Result<()> {
         if self.store.of_kind(Kind::Genesis).next().is_none()
             || self.store.of_kind(Kind::Mesh).next().is_none()
-            || self.store.of_kind(Kind::Enrol).next().is_none()
+            || !self.is_self_enrolled(self_key)
         {
             bail!("cannot activate access store before genesis, mesh, and self enrolment exist");
+        }
+        if !self.local_state.setup_complete {
+            bail!("cannot activate access store before setup completes");
         }
         let marker = self.dir.join(ACTIVE_MARKER);
         SecretFile::write(&marker, b"v1\n")
@@ -1795,6 +2015,22 @@ impl PersistentAccessStore {
             let _ = dir_f.sync_all();
         }
         Ok(())
+    }
+
+    /// Persist `setup_complete = true` after verifying core objects and activate for `self_key`.
+    pub fn mark_setup_complete_and_activate(&mut self, self_key: &DeviceKey) -> Result<()> {
+        if self.store.of_kind(Kind::Genesis).next().is_none()
+            || self.store.of_kind(Kind::Mesh).next().is_none()
+            || !self.is_self_enrolled(self_key)
+        {
+            bail!("cannot activate access store before genesis, mesh, and self enrolment exist");
+        }
+        if !self.local_state.setup_complete {
+            self.local_state.setup_complete = true;
+            write_local_state(&self.local_path, &self.local_state)?;
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.activate_for(self_key)
     }
 
     pub fn open(config_dir: &Path) -> Result<Self> {
@@ -1828,6 +2064,15 @@ impl PersistentAccessStore {
                 );
             }
         }
+        if dir.join(ACTIVE_MARKER).exists()
+            && (store.of_kind(Kind::Genesis).next().is_none()
+                || store.of_kind(Kind::Mesh).next().is_none())
+        {
+            bail!(
+                "corrupt active access store {}: missing genesis or mesh",
+                objects_path.display()
+            );
+        }
         let cached_store = Arc::new(store.clone());
         Ok(PersistentAccessStore {
             dir,
@@ -1840,6 +2085,7 @@ impl PersistentAccessStore {
             local_state,
             loaded_log_offset,
             last_truncated_bytes,
+            revision: 1,
         })
     }
 
@@ -1899,6 +2145,9 @@ impl PersistentAccessStore {
             self.loaded_log_offset = new_offset;
         }
         self.local_state = new_local;
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
         Ok(changed)
     }
 
@@ -1943,6 +2192,7 @@ impl PersistentAccessStore {
         self.store = store;
         self.cached_store = Arc::new(self.store.clone());
         self.loaded_log_offset = new_offset;
+        self.revision = self.revision.saturating_add(1);
         Ok(())
     }
 
@@ -1960,6 +2210,7 @@ impl PersistentAccessStore {
         if let Inserted::New(_) = ins {
             self.loaded_log_offset += append_object_log(&self.objects_path, &[raw])?;
             self.cached_store = Arc::new(self.store.clone());
+            self.revision = self.revision.saturating_add(1);
         }
         Ok(ins)
     }
@@ -1982,6 +2233,7 @@ impl PersistentAccessStore {
             let frame_refs: Vec<&[u8]> = frames.iter().map(|b| b.as_slice()).collect();
             self.loaded_log_offset += append_object_log(&self.objects_path, &frame_refs)?;
             self.cached_store = Arc::new(self.store.clone());
+            self.revision = self.revision.saturating_add(1);
         }
         Ok((inserted, refused))
     }
@@ -1993,6 +2245,7 @@ impl PersistentAccessStore {
             return Ok(());
         }
         self.local_state.last_heard = self.local_state.last_heard.max(now);
+        self.revision = self.revision.saturating_add(1);
         write_local_state(&self.local_path, &self.local_state)
     }
 
@@ -2000,7 +2253,72 @@ impl PersistentAccessStore {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
         f(&mut self.local_state);
+        self.revision = self.revision.saturating_add(1);
         write_local_state(&self.local_path, &self.local_state)
+    }
+
+    /// Prune expired own history entries older than `retention_secs`, keeping at
+    /// least the latest head entry so `seq` and `prev` continue monotonically.
+    fn compact_expired_history_unlocked(
+        &mut self,
+        self_key: &DeviceKey,
+        now: u64,
+        retention_secs: u64,
+    ) -> Result<usize> {
+        let links = self.store.history(self_key);
+        let Some(tip) = links.last() else {
+            return Ok(0);
+        };
+        let tip_hash = tip.hash;
+        let self_pk = PublicKey::ed25519(*self_key);
+        let mut drop_hashes = BTreeSet::new();
+        for (h, s) in self.store.of_kind(Kind::History) {
+            if s.signer != self_pk || *h == tip_hash {
+                continue;
+            }
+            if let Object::History { at, .. } = &s.object {
+                if at.saturating_add(retention_secs) <= now {
+                    drop_hashes.insert(*h);
+                }
+            }
+        }
+        if drop_hashes.is_empty() {
+            return Ok(0);
+        }
+
+        let root = *self.store.root();
+        let mut kept_frames: Vec<Vec<u8>> = Vec::with_capacity(self.store.len() - drop_hashes.len());
+        let mut new_bytes = Vec::new();
+        for (h, s) in self.store.iter() {
+            if drop_hashes.contains(h) {
+                continue;
+            }
+            let frame = s.encode();
+            let len: u32 = frame
+                .len()
+                .try_into()
+                .map_err(|_| anyhow!("object exceeds u32 length"))?;
+            new_bytes.extend_from_slice(&len.to_be_bytes());
+            new_bytes.extend_from_slice(&frame);
+            kept_frames.push(frame);
+        }
+
+        SecretFile::write(&self.objects_path, &new_bytes)
+            .with_context(|| format!("compact {}", self.objects_path.display()))?;
+        let mut new_store = Store::new(root);
+        let refs: Vec<&[u8]> = kept_frames.iter().map(|b| b.as_slice()).collect();
+        let refused = new_store.insert_many(&refs, self.verifier.as_ref());
+        if let Some((idx, reason)) = refused.first() {
+            bail!(
+                "history compaction reload failed at {idx} ({})",
+                reason.as_str()
+            );
+        }
+        self.store = new_store;
+        self.cached_store = Arc::new(self.store.clone());
+        self.loaded_log_offset = new_bytes.len() as u64;
+        self.revision = self.revision.saturating_add(1);
+        Ok(drop_hashes.len())
     }
 
     pub fn append_history(
@@ -2011,7 +2329,7 @@ impl PersistentAccessStore {
         verb: &str,
         outcome: &str,
         sign: impl FnOnce(&[u8]) -> Vec<u8>,
-    ) -> Result<Hash> {
+    ) -> Result<Option<Hash>> {
         self.append_history_with_caps(
             self_key,
             at,
@@ -2020,6 +2338,7 @@ impl PersistentAccessStore {
             outcome,
             HISTORY_DENIED_CAP,
             MAX_OWN_HISTORY_ENTRIES,
+            HISTORY_RETENTION_SECS,
             sign,
         )
     }
@@ -2034,24 +2353,40 @@ impl PersistentAccessStore {
         outcome: &str,
         denied_cap: usize,
         max_entries: usize,
+        retention_secs: u64,
         sign: impl FnOnce(&[u8]) -> Vec<u8>,
-    ) -> Result<Hash> {
+    ) -> Result<Option<Hash>> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
-        let own_hist = self.store.history(self_key);
-        if outcome == "denied" && own_hist.len() >= denied_cap {
-            bail!("denied history quota reached ({denied_cap}); remaining capacity reserved");
+        let self_pk = PublicKey::ed25519(*self_key);
+        if outcome == "denied" {
+            let denied_count = self
+                .store
+                .of_kind(Kind::History)
+                .filter(|(_, s)| {
+                    s.signer == self_pk
+                        && matches!(&s.object, Object::History { outcome: o, .. } if o == "denied")
+                })
+                .count();
+            if denied_count >= denied_cap {
+                return Ok(None);
+            }
         }
-        if own_hist.len() >= max_entries {
+        if self.store.history(self_key).len() >= max_entries {
+            let _ = self.compact_expired_history_unlocked(self_key, at, retention_secs)?;
+        }
+        if self.store.history(self_key).len() >= max_entries {
             if !self.local_state.history_full {
                 self.local_state.history_full = true;
-                let _ = write_local_state(&self.local_path, &self.local_state);
+                write_local_state(&self.local_path, &self.local_state)?;
+                self.revision = self.revision.saturating_add(1);
             }
-            bail!("own access history full ({max_entries}); inspect with `tunlion owner status`");
+            return Ok(None);
         }
         if self.local_state.history_full {
             self.local_state.history_full = false;
-            let _ = write_local_state(&self.local_path, &self.local_state);
+            write_local_state(&self.local_path, &self.local_state)?;
+            self.revision = self.revision.saturating_add(1);
         }
         let signed = build_history_entry(&self.store, self_key, at, subject, verb, outcome, sign);
         let raw = signed.encode();
@@ -2062,8 +2397,9 @@ impl PersistentAccessStore {
         if let Inserted::New(_) = ins {
             self.loaded_log_offset += append_object_log(&self.objects_path, &[raw.as_slice()])?;
             self.cached_store = Arc::new(self.store.clone());
+            self.revision = self.revision.saturating_add(1);
         }
-        Ok(signed.hash())
+        Ok(Some(signed.hash()))
     }
 
     pub fn audit_and_record_peer_history(
@@ -2341,14 +2677,105 @@ fn read_object_log_from(
 pub struct RepairReport {
     pub kept_objects: usize,
     pub dropped_frames: usize,
+    pub refused_objects: usize,
     pub root: Option<Hash>,
     pub active: bool,
+    pub quarantine_path: Option<PathBuf>,
+    pub local_quarantined: Option<PathBuf>,
+    pub local_lost_fields: Vec<String>,
+}
+
+fn unique_backup_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let ts = now_utc_secs();
+    let first = dir.join(format!("{stem}-{ts}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for i in 1..10_000 {
+        let cand = dir.join(format!("{stem}-{ts}-{i}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{stem}-{ts}-fallback.{ext}"))
+}
+
+fn salvage_local_state_from_raw(raw: &[u8]) -> Result<(LocalState, Vec<String>)> {
+    let v: Value = serde_json::from_slice(raw)
+        .context("local.json is not valid JSON; cannot recover local switches")?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("local.json is not a JSON object; cannot recover local switches"))?;
+
+    let mut st = LocalState::default();
+    let mut lost = Vec::new();
+
+    // Refuse recovery if safety switches (`never` or `explicit_only`) exist with invalid types
+    // so repair can never silently clear a local refusal.
+    if let Some(val) = obj.get("never") {
+        st.never = serde_json::from_value(val.clone())
+            .context("local.json has corrupt `never` field; refusing to clear local switches")?;
+    } else {
+        lost.push("never".to_string());
+    }
+    if let Some(val) = obj.get("explicit_only") {
+        st.explicit_only = serde_json::from_value(val.clone())
+            .context("local.json has corrupt `explicit_only` field")?;
+    } else {
+        lost.push("explicit_only".to_string());
+    }
+    match obj.get("root").and_then(|r| serde_json::from_value::<Option<String>>(r.clone()).ok()) {
+        Some(r) => st.root = r,
+        None => lost.push("root".to_string()),
+    }
+    match obj.get("last_heard").and_then(|x| x.as_u64()) {
+        Some(ts) => st.last_heard = ts,
+        None => lost.push("last_heard".to_string()),
+    }
+    match obj.get("admin_shell_open").and_then(|x| x.as_bool()) {
+        Some(b) => st.admin_shell_open = b,
+        None => lost.push("admin_shell_open".to_string()),
+    }
+    match obj.get("local_only").and_then(|x| x.as_bool()) {
+        Some(b) => st.local_only = b,
+        None => lost.push("local_only".to_string()),
+    }
+    match obj
+        .get("held_heads")
+        .and_then(|x| serde_json::from_value::<BTreeMap<String, StoredHead>>(x.clone()).ok())
+    {
+        Some(h) => st.held_heads = h,
+        None => lost.push("held_heads".to_string()),
+    }
+    match obj
+        .get("tamper_alerts")
+        .and_then(|x| serde_json::from_value::<BTreeMap<String, TamperAlert>>(x.clone()).ok())
+    {
+        Some(a) => st.tamper_alerts = a,
+        None => lost.push("tamper_alerts".to_string()),
+    }
+    if let Some(b) = obj.get("setup_complete").and_then(|x| x.as_bool()) {
+        st.setup_complete = b;
+    }
+    Ok((st, lost))
+}
+
+fn append_length_prefixed(buf: &mut Vec<u8>, payload: &[u8]) {
+    if let Ok(len) = u32::try_from(payload.len()) {
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+    }
 }
 
 /// Scan `<config_dir>/access/objects.log` and rewrite it atomically using only
-/// verified, store-accepted objects, preserving or restoring `local.json` root
-/// and the `active` marker.
-pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<RepairReport> {
+/// verified, store-accepted objects, quarantining corrupt/refused frames and
+/// corrupt `local.json`. Never removes an existing `active` marker and never
+/// activates a store that did not already finish setup.
+pub fn repair_store(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    verifier: &dyn Verifier,
+) -> Result<RepairReport> {
     let dir = config_dir.join(ACCESS_DIR);
     let lock_path = dir.join(LOCK_FILE);
     let objects_path = dir.join(OBJECTS_LOG);
@@ -2357,8 +2784,33 @@ pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<Repair
 
     let _lock = AccessLock::acquire(&lock_path)
         .with_context(|| format!("lock {}", lock_path.display()))?;
+    let was_active = active_path.exists();
 
-    let mut local_state = read_local_state(&local_path).unwrap_or_default();
+    let mut local_quarantined = None;
+    let mut local_lost_fields = Vec::new();
+    let mut local_state = match read_local_state(&local_path) {
+        Ok(ls) => ls,
+        Err(orig_err) => {
+            let raw_local = fs::read(&local_path)
+                .with_context(|| format!("read corrupt {}", local_path.display()))?;
+            let q_path = unique_backup_path(&dir, "local.json.corrupt", "bak");
+            SecretFile::write(&q_path, &raw_local)
+                .with_context(|| format!("quarantine corrupt local state to {}", q_path.display()))?;
+            local_quarantined = Some(q_path.clone());
+            match salvage_local_state_from_raw(&raw_local) {
+                Ok((salvaged, lost)) => {
+                    local_lost_fields = lost;
+                    salvaged
+                }
+                Err(salvage_err) => {
+                    bail!(
+                        "corrupt local state quarantined at {} ({salvage_err}; orig: {orig_err}); store stays fail-closed",
+                        q_path.display()
+                    );
+                }
+            }
+        }
+    };
     let mut root = local_state.root_hash().ok().flatten();
 
     let raw_bytes = match fs::read(&objects_path) {
@@ -2369,11 +2821,13 @@ pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<Repair
 
     let mut valid_frames: Vec<Vec<u8>> = Vec::new();
     let mut dropped_frames = 0usize;
+    let mut quarantined_bytes: Vec<u8> = Vec::new();
     let mut pos = 0usize;
     while pos < raw_bytes.len() {
         let remaining = raw_bytes.len() - pos;
         if remaining < 4 {
             dropped_frames += 1;
+            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
             break;
         }
         let len = u32::from_be_bytes([
@@ -2384,6 +2838,7 @@ pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<Repair
         ]) as usize;
         if len == 0 || len > MAX_OBJECT || remaining - 4 < len {
             dropped_frames += 1;
+            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
             break;
         }
         pos += 4;
@@ -2398,42 +2853,66 @@ pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<Repair
                 }
                 valid_frames.push(frame.to_vec());
             }
-            _ => dropped_frames += 1,
+            _ => {
+                dropped_frames += 1;
+                append_length_prefixed(&mut quarantined_bytes, frame);
+            }
         }
     }
 
     let root_hash = root.unwrap_or([0u8; 32]);
-    if !valid_frames.is_empty() {
-        local_state.set_root_hash(root_hash);
-    }
     let mut store = Store::new(root_hash);
+    let mut refused_objects = 0usize;
     if !valid_frames.is_empty() {
         let refs: Vec<&[u8]> = valid_frames.iter().map(|b| b.as_slice()).collect();
         let refused = store.insert_many(&refs, verifier);
-        dropped_frames += refused.len();
+        refused_objects = refused.len();
+        for (idx, _) in refused {
+            if let Some(frame) = valid_frames.get(idx) {
+                append_length_prefixed(&mut quarantined_bytes, frame);
+            }
+        }
+        dropped_frames += refused_objects;
+    }
+
+    let quarantine_path = if !quarantined_bytes.is_empty() {
+        let q_path = unique_backup_path(&dir, "quarantine", "log");
+        SecretFile::write(&q_path, &quarantined_bytes)
+            .with_context(|| format!("write quarantine log {}", q_path.display()))?;
+        Some(q_path)
+    } else {
+        None
+    };
+
+    let valid_store = store.of_kind(Kind::Genesis).next().is_some()
+        && store.of_kind(Kind::Mesh).next().is_some()
+        && store
+            .of_kind(Kind::Enrol)
+            .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key));
+
+    if was_active && !valid_store {
+        bail!(
+            "cannot recover genesis, mesh, and self enrolment from {} (kept {} quarantined frames); store remains fail-closed. Restore from a mesh peer or run `tunlion reset` then `tunlion setup`",
+            objects_path.display(),
+            dropped_frames
+        );
+    }
+
+    if !valid_frames.is_empty() {
+        local_state.set_root_hash(root_hash);
     }
     let mut accepted_bytes = Vec::new();
     for (_, s) in store.iter() {
-        let frame = s.encode();
-        let len = frame.len() as u32;
-        accepted_bytes.extend_from_slice(&len.to_be_bytes());
-        accepted_bytes.extend_from_slice(&frame);
+        append_length_prefixed(&mut accepted_bytes, &s.encode());
     }
-
     SecretFile::write(&objects_path, &accepted_bytes)
         .with_context(|| format!("rewrite {}", objects_path.display()))?;
     local_state.history_full = false;
+    if was_active {
+        local_state.setup_complete = true;
+    }
     write_local_state(&local_path, &local_state)?;
 
-    let can_activate = store.of_kind(Kind::Genesis).next().is_some()
-        && store.of_kind(Kind::Mesh).next().is_some()
-        && store.of_kind(Kind::Enrol).next().is_some();
-    if can_activate {
-        SecretFile::write(&active_path, b"v1\n")
-            .with_context(|| format!("write {}", active_path.display()))?;
-    } else if active_path.exists() {
-        let _ = fs::remove_file(&active_path);
-    }
     #[cfg(unix)]
     if let Ok(dir_f) = File::open(&dir) {
         let _ = dir_f.sync_all();
@@ -2442,9 +2921,59 @@ pub fn repair_store(config_dir: &Path, verifier: &dyn Verifier) -> Result<Repair
     Ok(RepairReport {
         kept_objects: store.len(),
         dropped_frames,
-        root: can_activate.then_some(root_hash),
-        active: can_activate,
+        refused_objects,
+        root: valid_store.then_some(root_hash),
+        active: was_active,
+        quarantine_path,
+        local_quarantined,
+        local_lost_fields,
     })
+}
+
+/// Bootstrap and activate an uninitialized access store for `self_key` from
+/// gossip objects received from a verified fleet sibling.
+/// Returns `Ok(None)` without writing files until Genesis, Mesh, and a valid
+/// self `Enrol` object are all present and verified.
+pub fn try_bootstrap_from_objects(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    root: Hash,
+    objects: &[Vec<u8>],
+    now: u64,
+    verifier: &dyn Verifier,
+) -> Result<Option<PersistentAccessStore>> {
+    if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
+        return Ok(None);
+    }
+    let mut mem = Store::new(root);
+    let capped: Vec<&[u8]> = objects
+        .iter()
+        .take(MAX_STORE_OBJECTS)
+        .map(|b| b.as_slice())
+        .collect();
+    let _ = mem.insert_many(&capped, verifier);
+    let _ = mem.insert_many(&capped, verifier);
+
+    let has_genesis = mem.of_kind(Kind::Genesis).any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } if tunlion_objects::owner_fingerprint(&cred.key) == root)
+    });
+    let has_mesh = mem.of_kind(Kind::Mesh).next().is_some();
+    let has_self_enrol = mem
+        .of_kind(Kind::Enrol)
+        .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key));
+    if !has_genesis || !has_mesh || !has_self_enrol {
+        return Ok(None);
+    }
+
+    let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
+    ps.set_root(root)?;
+    let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
+    let _ = ps.insert_many_raw(&frames)?;
+    if now > 0 {
+        ps.record_heard(now)?;
+    }
+    ps.mark_setup_complete_and_activate(self_key)?;
+    Ok(Some(ps))
 }
 
 fn append_object_log(path: &Path, frames: &[&[u8]]) -> Result<u64> {
@@ -3536,6 +4065,7 @@ mod tests {
             100,
             5,
             2,
+            &OwnerVerifier::tunlion(),
         );
         assert_eq!(filtered.len(), 2, "outsider signer should be capped per signer");
         let refs: Vec<&[u8]> = filtered.iter().map(|b| b.as_slice()).collect();
@@ -3553,6 +4083,7 @@ mod tests {
             100,
             5,
             2,
+            &OwnerVerifier::tunlion(),
         );
         assert_eq!(enrol_filtered.len(), 1);
     }
@@ -3564,26 +4095,49 @@ mod tests {
         let (_, peer) = gen_ed25519();
         let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
 
-        ps.append_history_with_caps(&dev, 100, peer, "files", "denied", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap();
-        ps.append_history_with_caps(&dev, 101, peer, "files", "denied", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap();
-        let denied_err = ps
-            .append_history_with_caps(&dev, 102, peer, "files", "denied", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap_err();
-        assert!(denied_err.to_string().contains("denied history quota"), "{denied_err}");
+        assert!(ps
+            .append_history_with_caps(&dev, 100, peer, "files", "denied", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_some());
+        assert!(ps
+            .append_history_with_caps(&dev, 101, peer, "files", "denied", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_some());
+        assert!(
+            ps.append_history_with_caps(&dev, 102, peer, "files", "denied", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_none(),
+            "denied history past cap should skip cleanly without erroring"
+        );
 
         // Reserved capacity remains usable for allowed entries up to max_entries.
-        ps.append_history_with_caps(&dev, 103, peer, "files", "allowed", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap();
-        ps.append_history_with_caps(&dev, 104, peer, "files", "allowed", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap();
+        assert!(ps
+            .append_history_with_caps(&dev, 103, peer, "files", "allowed", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_some());
+        assert!(ps
+            .append_history_with_caps(&dev, 104, peer, "files", "allowed", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_some());
         assert!(!ps.local_state().history_full);
 
-        let full_err = ps
-            .append_history_with_caps(&dev, 105, peer, "files", "allowed", 2, 4, |m| kp.sign(m).as_ref().to_vec())
-            .unwrap_err();
-        assert!(full_err.to_string().contains("history full"), "{full_err}");
+        assert!(
+            ps.append_history_with_caps(&dev, 105, peer, "files", "allowed", 2, 4, 10_000, |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap()
+            .is_none()
+        );
         assert!(ps.local_state().history_full);
 
         let reopened = PersistentAccessStore::open(&dir.0).unwrap();
@@ -3617,7 +4171,7 @@ mod tests {
             .unwrap();
             assert!(!PersistentAccessStore::exists(&dir.0));
             assert!(PersistentAccessStore::has_files(&dir.0));
-            assert!(ps.activate().is_err(), "cannot activate without mesh and enrol");
+            assert!(ps.activate_for(&a_dev).is_err(), "cannot activate without mesh and enrol");
 
             ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
                 .unwrap();
@@ -3627,7 +4181,7 @@ mod tests {
                 .unwrap();
             ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: b_dev }))
                 .unwrap();
-            ps.activate().unwrap();
+            ps.mark_setup_complete_and_activate(&a_dev).unwrap();
             assert!(PersistentAccessStore::exists(&dir.0));
         }
 
@@ -3649,7 +4203,7 @@ mod tests {
         assert_eq!(count_after_fail, 5);
         assert!(!history_full);
 
-        // Append corrupt trailing/invalid frame and recover with repair_store.
+        // Append corrupt invalid-sig frame and recover with repair_store (quarantining the frame).
         let log_path = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
         let mut raw = fs::read(&log_path).unwrap();
         let bad = stale_gen.encode();
@@ -3658,11 +4212,459 @@ mod tests {
         fs::write(&log_path, raw).unwrap();
         assert!(PersistentAccessStore::open(&dir.0).is_err());
 
-        let rep = repair_store(&dir.0, &OwnerVerifier::tunlion()).unwrap();
+        let rep = repair_store(&dir.0, &a_dev, &OwnerVerifier::tunlion()).unwrap();
         assert_eq!(rep.kept_objects, 5);
         assert_eq!(rep.dropped_frames, 1);
+        assert!(rep.quarantine_path.as_ref().is_some_and(|p| p.exists()));
         assert!(rep.active);
         let reopened = PersistentAccessStore::open(&dir.0).unwrap();
         assert_eq!(reopened.store().len(), 5);
+    }
+
+    #[test]
+    fn outsider_self_signed_revokes_are_capped_by_quota() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, a_dev) = gen_ed25519();
+        let (out_kp, out_dev) = gen_ed25519();
+
+        let mut st = Store::new(root);
+        st.insert(
+            &sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+                },
+            )
+            .encode(),
+            &OwnerVerifier::tunlion(),
+        )
+        .unwrap();
+        st.insert(
+            &sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
+            &OwnerVerifier::tunlion(),
+        )
+        .unwrap();
+        st.insert(
+            &sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }).encode(),
+            &OwnerVerifier::tunlion(),
+        )
+        .unwrap();
+
+        let revokes: Vec<Vec<u8>> = (1u8..=8)
+            .map(|i| sign_ed(&out_kp, Object::Revoke { grant: [i; 32] }).encode())
+            .collect();
+        let filtered = filter_gossip_incoming_objects_with_caps(
+            &st,
+            GossipPeerScope::Outsider(out_dev),
+            &revokes,
+            false,
+            100,
+            5,
+            2,
+            &OwnerVerifier::tunlion(),
+        );
+        assert_eq!(filtered.len(), 2, "outsider revokes must obey cap and quota");
+        let refs: Vec<&[u8]> = filtered.iter().map(|b| b.as_slice()).collect();
+        assert_eq!(st.insert_many(&refs, &OwnerVerifier::tunlion()), vec![]);
+        assert_eq!(st.len(), 5);
+
+        let more = vec![sign_ed(&out_kp, Object::Revoke { grant: [0xaa; 32] }).encode()];
+        let over = filter_gossip_incoming_objects_with_caps(
+            &st,
+            GossipPeerScope::Outsider(out_dev),
+            &more,
+            false,
+            100,
+            5,
+            2,
+            &OwnerVerifier::tunlion(),
+        );
+        assert!(over.is_empty(), "store at cap must reject further outsider revokes");
+    }
+
+    #[test]
+    fn key_joined_runner_objects_are_capped_by_quota() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (runner_kp, runner_dev) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x11; 8];
+
+        let mut st = Store::new(root);
+        for raw in [
+            sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+                },
+            )
+            .encode(),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
+            sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }).encode(),
+            sign_phrase(
+                &phrase,
+                Object::AuthKey {
+                    key_id,
+                    public: ak_pub,
+                    uses: Some(5),
+                    expires: 10_000,
+                    ephemeral: true,
+                    groups: Vec::new(),
+                },
+            )
+            .encode(),
+        ] {
+            st.insert(&raw, &OwnerVerifier::tunlion()).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp
+            .sign(&redeem_bytes(&key_id, &runner_dev, 1, 50))
+            .as_ref()
+            .try_into()
+            .unwrap();
+        st.insert(
+            &sign_ed(
+                &a_kp,
+                Object::Redeem { key_id, device: runner_dev, nonce: 1, at: 50, proof },
+            )
+            .encode(),
+            &OwnerVerifier::tunlion(),
+        )
+        .unwrap();
+
+        let scope = classify_peer_scope(&st, Some(&a_dev), &LocalState::default(), &runner_dev, 100);
+        assert_eq!(scope, GossipPeerScope::KeyJoined(runner_dev));
+
+        let runner_objs: Vec<Vec<u8>> = (1u8..=6)
+            .map(|i| {
+                sign_ed(
+                    &runner_kp,
+                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16 },
+                )
+                .encode()
+            })
+            .collect();
+        let filtered = filter_gossip_incoming_objects_with_caps(
+            &st,
+            scope,
+            &runner_objs,
+            false,
+            100,
+            16_384,
+            2,
+            &OwnerVerifier::tunlion(),
+        );
+        assert_eq!(filtered.len(), 2, "key-joined member must obey per-signer quota");
+    }
+
+    #[test]
+    fn unverified_or_outsider_safety_object_does_not_bypass_gossip_rate_limit() {
+        let dir = TempDir::new("safety-rate");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, a_dev) = gen_ed25519();
+        let (out_kp, _) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+            .unwrap();
+        ps.mark_setup_complete_and_activate(&a_dev).unwrap();
+        drop(ps);
+
+        let cache = SharedAccessStore::new();
+        cache.refresh_cut_snapshot(&dir.0, Some(&a_dev), 100);
+        let verifier = OwnerVerifier::tunlion();
+
+        // Outsider self-signed Revoke does not qualify.
+        let outsider_msg = GossipMsg::Objects {
+            root,
+            objects: vec![sign_ed(&out_kp, Object::Revoke { grant: [0x22; 32] }).encode()],
+        };
+        assert!(!cache.has_verified_privileged_safety_object(&outsider_msg, &verifier));
+
+        // Corrupt signature claiming owner credential does not qualify.
+        let mut forged = sign_phrase(&phrase, Object::Freeze { device: a_dev });
+        forged.sig[0] ^= 0xff;
+        let forged_msg = GossipMsg::Objects { root, objects: vec![forged.encode()] };
+        assert!(!cache.has_verified_privileged_safety_object(&forged_msg, &verifier));
+
+        // Valid verified owner Freeze qualifies.
+        let valid_msg = GossipMsg::Objects {
+            root,
+            objects: vec![sign_phrase(&phrase, Object::Freeze { device: [0x77; 32] }).encode()],
+        };
+        assert!(cache.has_verified_privileged_safety_object(&valid_msg, &verifier));
+    }
+
+    #[test]
+    fn repair_keeps_active_marker_and_fails_closed_on_corrupt_genesis() {
+        let dir = TempDir::new("repair-corrupt-genesis");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, a_dev) = gen_ed25519();
+
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+                },
+            ))
+            .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+                .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+                .unwrap();
+            ps.mark_setup_complete_and_activate(&a_dev).unwrap();
+        }
+
+        // Flip a byte inside the first frame (Genesis) so it refuses to verify.
+        let log_path = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let mut raw = fs::read(&log_path).unwrap();
+        raw[10] ^= 0xff;
+        fs::write(&log_path, &raw).unwrap();
+
+        let err = repair_store(&dir.0, &a_dev, &OwnerVerifier::tunlion()).unwrap_err();
+        assert!(err.to_string().contains("fail-closed"), "{err}");
+        assert!(PersistentAccessStore::exists(&dir.0), "active marker must never be removed by repair");
+    }
+
+    #[test]
+    fn repair_quarantines_corrupt_local_json_without_clearing_never_switches() {
+        let dir = TempDir::new("repair-corrupt-local");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, a_dev) = gen_ed25519();
+
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            ps.insert_signed(&sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+                },
+            ))
+            .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+                .unwrap();
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None }))
+                .unwrap();
+            ps.update_local_settings(|ls| {
+                ls.never.insert("shell".into());
+                ls.explicit_only = Some(true);
+            })
+            .unwrap();
+            ps.mark_setup_complete_and_activate(&a_dev).unwrap();
+        }
+
+        let local_path = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
+        fs::write(&local_path, "{corrupt json").unwrap();
+        let err = repair_store(&dir.0, &a_dev, &OwnerVerifier::tunlion()).unwrap_err();
+        assert!(err.to_string().contains("corrupt local state quarantined"), "{err}");
+        let entries: Vec<_> = fs::read_dir(dir.0.join(ACCESS_DIR))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().any(|n| n.starts_with("local.json.corrupt-")),
+            "expected quarantined local.json backup in {entries:?}"
+        );
+
+        // Salvageable JSON object with missing non-safety field preserves `never` and reports lost fields.
+        fs::write(&local_path, r#"{"never":["shell"],"explicit_only":true}"#).unwrap();
+        let rep = repair_store(&dir.0, &a_dev, &OwnerVerifier::tunlion()).unwrap();
+        assert!(rep.local_quarantined.is_some());
+        assert!(rep.local_lost_fields.contains(&"last_heard".to_string()));
+        let reopened = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(reopened.local_state().never.contains("shell"));
+        assert_eq!(reopened.local_state().explicit_only, Some(true));
+    }
+
+    #[test]
+    fn activate_for_requires_self_enrol_and_repair_refuses_half_finished_setup() {
+        let dir = TempDir::new("half-setup");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, self_dev) = gen_ed25519();
+        let (_, other_dev) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }))
+            .unwrap();
+
+        // Enrolling only another device cannot activate self.
+        assert!(ps.mark_setup_complete_and_activate(&self_dev).is_err());
+
+        // Even with self Enrol written, before marker/setup_complete repair refuses to activate.
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }))
+            .unwrap();
+        drop(ps);
+        let rep = repair_store(&dir.0, &self_dev, &OwnerVerifier::tunlion()).unwrap();
+        assert!(!rep.active, "repair must never activate an unfinished setup");
+        assert!(!PersistentAccessStore::exists(&dir.0));
+    }
+
+    #[test]
+    fn denied_history_cap_counts_only_denied_and_compacts_expired_90_day_entries() {
+        let dir = TempDir::new("hist-retention");
+        let (kp, dev) = gen_ed25519();
+        let (_, peer) = gen_ed25519();
+        let cache = SharedAccessStore::new();
+
+        // Add 4 allowed entries first (> denied_cap = 2); next denied entry must STILL record!
+        let base_t = 1_700_000_000u64;
+        cache
+            .with_store(&dir.0, |ps| {
+                for i in 0..4u64 {
+                    assert!(ps
+                        .append_history_with_caps(
+                            &dev,
+                            base_t + i,
+                            peer,
+                            "shell",
+                            "allowed",
+                            2,
+                            6,
+                            HISTORY_RETENTION_SECS,
+                            |m| kp.sign(m).as_ref().to_vec(),
+                        )?
+                        .is_some());
+                }
+                assert!(
+                    ps.append_history_with_caps(
+                        &dev,
+                        base_t + 10,
+                        peer,
+                        "shell",
+                        "denied",
+                        2,
+                        6,
+                        HISTORY_RETENTION_SECS,
+                        |m| kp.sign(m).as_ref().to_vec(),
+                    )?
+                    .is_some(),
+                    "allowed count >= denied_cap must not block denied entry"
+                );
+                assert!(ps
+                    .append_history_with_caps(
+                        &dev,
+                        base_t + 11,
+                        peer,
+                        "shell",
+                        "denied",
+                        2,
+                        6,
+                        HISTORY_RETENTION_SECS,
+                        |m| kp.sign(m).as_ref().to_vec(),
+                    )?
+                    .is_some());
+                // Now store has 6 entries, all older than 90 days when next event arrives at +91d.
+                let next_t = base_t + HISTORY_RETENTION_SECS + 1000;
+                let h = ps.append_history_with_caps(
+                    &dev,
+                    next_t,
+                    peer,
+                    "files",
+                    "allowed",
+                    2,
+                    6,
+                    HISTORY_RETENTION_SECS,
+                    |m| kp.sign(m).as_ref().to_vec(),
+                )?;
+                assert!(h.is_some(), "expired entries older than 90d should compact to make room");
+                assert!(!ps.local_state().history_full);
+                Ok(())
+            })
+            .unwrap();
+
+        // Verify cache survived and compacted chain has monotonic seq ending at seq 6.
+        let links = cache
+            .with_store(&dir.0, |ps| Ok(ps.store().history(&dev)))
+            .unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].seq, 5);
+        assert_eq!(links[1].seq, 6);
+        assert_eq!(links[1].prev, links[0].hash);
+
+        // Peer audit with previously held head at seq 4 continues cleanly across compacted prefix.
+        let peer_dir = TempDir::new("hist-audit-compacted");
+        let mut peer_ps = PersistentAccessStore::open(&peer_dir.0).unwrap();
+        let orig = PersistentAccessStore::open(&dir.0).unwrap();
+        for (_, s) in orig.store().iter() {
+            peer_ps.insert_signed(s).unwrap();
+        }
+        let tip = Head { len: 7, hash: links[1].hash };
+        assert_eq!(
+            audit_peer_history(peer_ps.store(), &dev, Some(Head { len: 5, hash: links[0].prev }), Some(tip)),
+            HistoryAudit::Advanced(tip)
+        );
+    }
+
+    #[test]
+    fn bootstrap_from_objects_activates_only_when_genesis_mesh_and_self_enrol_present() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, self_dev) = gen_ed25519();
+        let (_, other_dev) = gen_ed25519();
+        let verifier = OwnerVerifier::tunlion();
+
+        let partial = vec![
+            sign_phrase(
+                &phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+                },
+            )
+            .encode(),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
+            sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }).encode(),
+        ];
+
+        let dir = TempDir::new("bootstrap");
+        assert!(try_bootstrap_from_objects(&dir.0, &self_dev, root, &partial, 200, &verifier)
+            .unwrap()
+            .is_none());
+        assert!(!PersistentAccessStore::has_files(&dir.0));
+
+        let mut complete = partial;
+        complete.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
+        complete.push(sign_phrase(&phrase, Object::Freeze { device: other_dev }).encode());
+        let ps = try_bootstrap_from_objects(&dir.0, &self_dev, root, &complete, 300, &verifier)
+            .unwrap()
+            .expect("bootstrap must activate once self enrol arrives");
+        assert!(PersistentAccessStore::exists(&dir.0));
+        assert!(is_device_cut(ps.store(), Some(&self_dev), ps.local_state(), &other_dev, 300));
     }
 }
