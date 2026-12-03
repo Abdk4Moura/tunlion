@@ -519,6 +519,44 @@ mod store_guards {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #917 with the window held open: a process forked while the lease is
+    /// held (any thread's spawn, before its exec) keeps a copy of the lock's
+    /// descriptor. Dropping the lease must still release it at once, as it
+    /// does for an engine whose embedder spawns processes on other threads.
+    /// The child only blocks in `pause` (async-signal-safe) and never execs,
+    /// which is the fork-to-exec window made as long as the test needs.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_lease_is_free_while_a_forked_child_holds_its_descriptor() {
+        let root = unique("lease-fork");
+        let a = DeviceStore::open(&root);
+        let b = DeviceStore::open(&root);
+        let held = a.try_acquire_engine_lease().unwrap().expect("first lease");
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(b.try_acquire_engine_lease().unwrap().is_none(), "the lease is held");
+            drop(held);
+            assert!(
+                b.try_acquire_engine_lease().unwrap().is_some(),
+                "a dropped lease must be free although a forked child still holds a copy of its descriptor"
+            );
+        }));
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e);
+        }
+    }
+
     #[test]
     fn a_durable_invitation_use_survives_a_fresh_store() {
         let root = unique("invitation-use");
