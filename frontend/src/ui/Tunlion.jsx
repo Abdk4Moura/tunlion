@@ -1200,6 +1200,7 @@ export default function Tunlion(props) {
   const devices = page(
     <>
       <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600 }}>Devices</h1>
+      <DeviceNameField name={localName} onRename={onRenameSelf} T={T} narrow={narrow} />
       {knownDevices.length ? (
         <div>
           <Section T={T}>Remembered on this browser</Section>
@@ -1211,6 +1212,7 @@ export default function Tunlion(props) {
           <div><Btn T={T} narrow={narrow} onClick={() => setScreen('home')}>Enter a code</Btn></div>
         </div>
       )}
+      {peers.length > 0 && roomBlock}
       <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: T.sub }}>
         Remembered devices are stored only in this browser. Clearing site data forgets them. What each device lets this browser do is decided on that device.{' '}
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>What is tunlion?</a>
