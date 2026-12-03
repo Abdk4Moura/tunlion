@@ -491,8 +491,10 @@ async fn gather_and_offer(job: GatherJob) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    // transport-offer rides the OPAQUE signaling relay (same channel as ICE
-    // signals); the server cannot read or forge it without failing the MAC.
+    // transport-offer rides the signaling relay (same channel as ICE
+    // signals) in plaintext: the server CAN read it, including every
+    // interface address it lists. It cannot forge one: a tampered offer
+    // fails the MAC after connect.
     let mut offer = json!({ "type": "transport-offer", "v": 1, "proto": 2, "addrs": cands });
     // The meeting place this dial is for. A daemon that has since FORGOTTEN
     // the secret behind it can then answer "not recognized" at once instead

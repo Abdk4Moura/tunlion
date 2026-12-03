@@ -31,6 +31,15 @@
 #   routed   A and B on different subnets behind a router, the analog of two
 #            hosts with different public IPs: no shared link, no multicast,
 #            only the addresses remembered from the hello.
+#   nat      B is a cloud VM behind a one-to-one NAT with an open port: it is
+#            reached only at a "public" address (10.66.0.2, DNAT to B) that no
+#            interface of B lists, so its hello cannot carry it. A accepts
+#            nothing unsolicited (a home NAT). The server sees B at the public
+#            address, so the first link is direct to it. With the server
+#            blocked, A re-dials the far address of that last working path
+#            (`path` in lan-peers.json, #931): path-kept, reach-lan, send-lan.
+#            Then B's inbound is closed too, so both sides are behind NAT, and
+#            nothing reconnects (both-nat): that case needs a rendezvous.
 #
 # Needs root (sudo) for namespaces; daemons run as the invoking user, so the
 # L3 overlay is the userspace one and nothing outside $WORK is touched.
@@ -47,7 +56,7 @@ PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${LAN_GATE_TMP:-${TMPDIR:-/tmp}}/wt-lan.XXXXXX")"
 DA="$WORK/A"; DB="$WORK/B"
 U="$(id -un)"
-SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(lan wg routed)
+SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(lan wg routed nat)
 
 source "$HERE/lib/fixture.sh"
 
@@ -65,6 +74,7 @@ cleanup() {
   for n in "${NSS[@]}"; do $SUDO ip netns del "$n" 2>/dev/null; done
   $SUDO ip link del va0 2>/dev/null; $SUDO ip link del vb0 2>/dev/null
   $SUDO iptables -D FORWARD -j LANGATE 2>/dev/null; $SUDO iptables -F LANGATE 2>/dev/null; $SUDO iptables -X LANGATE 2>/dev/null
+  nat_rules -D 2>/dev/null
   fixture_cleanup
 }
 trap cleanup EXIT
@@ -175,6 +185,45 @@ move_wg() {
 topo_routed() { forward_all; }
 move_routed() { :; }
 
+# B's public address: DNAT to B, and what the server sees B connect from.
+NAT_PUB=10.66.0.2
+nat_rules() { # $1 = -A or -D
+  $SUDO iptables -t nat "$1" PREROUTING -d "$NAT_PUB" -j DNAT --to-destination 10.88.2.1
+  $SUDO iptables -t nat "$1" INPUT -s 10.88.2.1 -p tcp --dport "$PORT" -j SNAT --to-source "$NAT_PUB"
+}
+topo_nat() {
+  nat_rules -D 2>/dev/null
+  nat_rules -A
+  $SUDO ip route replace "$NAT_PUB/32" dev vb0
+  $SUDO iptables -F LANGATE
+  $SUDO iptables -A LANGATE -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  # Inbound to B only through its public address; nothing unsolicited to A.
+  $SUDO iptables -A LANGATE -s 10.88.1.0/24 -d 10.88.2.1 -m conntrack --ctstate DNAT -j ACCEPT
+  $SUDO iptables -A LANGATE -s 10.88.0.0/16 -d 10.88.0.0/16 -j DROP
+  # The instrument: B answers at its public address, not at its own.
+  nsx lanB "$PYV" -I -c 'import socket,time;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("0.0.0.0",47999));s.settimeout(6);d,a=s.recvfrom(64);s.sendto(d,a)' &
+  local probe=$!; sleep 0.5
+  local got
+  got=$(nsx lanA "$PYV" -I -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3);s.sendto(b"x",("'"$NAT_PUB"'",47999));print(s.recvfrom(64)[1][0])' 2>&1)
+  wait "$probe" 2>/dev/null
+  [ "$got" = "$NAT_PUB" ] || refuse "the nat topology does not carry A to B's public address ($got)"
+  if nsx lanA ping -c1 -W2 10.88.2.1 >/dev/null 2>&1; then refuse "A reaches B's own address; the nat topology is open"; fi
+  if nsx lanB ping -c1 -W2 10.88.1.1 >/dev/null 2>&1; then refuse "B reaches A unsolicited; the nat topology is open"; fi
+}
+move_nat() { :; }
+# Close B's public address: now both sides are behind NAT.
+close_nat() { $SUDO iptables -D LANGATE -s 10.88.1.0/24 -d 10.88.2.1 -m conntrack --ctstate DNAT -j ACCEPT; }
+# A's record of boxb holds the public address of the working path.
+path_kept() {
+  local deadline=$(( $(date +%s) + 60 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    "$PYV" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if v.get("boxb",{}).get("path",{}).get("ip")==sys.argv[2] else 1)' \
+      "$DA/lan-peers.json" "$NAT_PUB" 2>/dev/null && return 0
+    sleep 2
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------- daemons --
 DPIDS=()
 start_daemons() { # $@ = extra env, e.g. TUNLION_TRANSPORTS=direct,relay
@@ -280,6 +329,19 @@ run_scenario() {
   unblock_server
   start_daemons
   if learned; then ok "$name/learn: both sides remembered the other (key + addresses)"; else bad "$name/learn: no lan hello was exchanged"; fi
+  if [ "$name" = nat ]; then
+    if path_kept; then
+      ok "nat/path-kept: A remembered boxb's public address $NAT_PUB, which B's hello never listed"
+    else
+      bad "nat/path-kept: no path to $NAT_PUB in A's lan-peers.json"
+      grep -h "direct\|warm-hold" "$WORK/upA.log" | tail -5 | sed 's/^/  upA: /'
+    fi
+    if grep -q "\"$NAT_PUB\"" "$DA/lan-peers.json" && "$PYV" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(1 if any(a["ip"]==sys.argv[2] for a in v["boxb"]["addrs"]) else 0)' "$DA/lan-peers.json" "$NAT_PUB"; then
+      ok "nat/not-in-hello: the public address is only the path, not a hello address"
+    else
+      bad "nat/not-in-hello: the public address is not (only) the remembered path"
+    fi
+  fi
   stop_daemons
 
   say "$name: server blocked"
@@ -321,6 +383,18 @@ run_scenario() {
     if r=$(stranger_blind); then ok "lan/stranger-blind: $r"; else bad "lan/stranger-blind: $r"; fi
   fi
   stop_daemons
+
+  if [ "$name" = nat ]; then
+    say "nat: both behind NAT (B's public address closed), server blocked"
+    close_nat
+    start_daemons
+    if line=$(reach_lan 45); then
+      bad "nat/both-nat: a link formed with both sides behind NAT ($line)"
+    else
+      ok "nat/both-nat: with neither side reachable nothing reconnects without a rendezvous, as documented"
+    fi
+    stop_daemons
+  fi
 
   say "$name: denied arm (network.transports=direct,relay)"
   rm -f "$WORK/Bdrop/"*

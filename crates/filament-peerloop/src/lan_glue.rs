@@ -198,6 +198,22 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
     }
 }
 
+/// The far address of every live direct link to a paired device, by its
+/// proven name: the path local discovery re-dials when the server is
+/// unreachable. A LAN link is left out (its address came from the store), and
+/// so is a relayed or data-channel link (its far end is a relay, not the
+/// peer) and a fleet link (it has no LAN key to re-dial with yet).
+pub fn direct_paths(conn: &Conn) -> Vec<(String, IpAddr)> {
+    conn.links
+        .values()
+        .filter(|l| l.direct && l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && l.trusted)
+        .filter_map(|l| {
+            let t = l.transport.as_ref().filter(|t| t.is_alive() && !t.is_dead())?;
+            Some((l.verified_name.clone()?, t.remote_addr()?.ip()))
+        })
+        .collect()
+}
+
 /// The secrets a LAN link may authenticate with: every LIVE paired device.
 /// Revoked records may retain their pair secret in the store (`devices_load`),
 /// so they are filtered here as well: a revoked device must not even complete

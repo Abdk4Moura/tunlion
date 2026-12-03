@@ -28,8 +28,10 @@
 #   lan-discovery-gates.sh     two paired daemons in namespaces with the
 #                              server blocked meet over one switch (beacons),
 #                              a WireGuard tunnel (sweep) and a router
-#                              (remembered addresses); a stranger learns
-#                              nothing from the beacons; lan off fails (sudo)
+#                              (remembered addresses), and re-dial a 1:1 NAT
+#                              peer at its last working path while both-NAT
+#                              stays down; a stranger learns nothing from the
+#                              beacons; lan off fails (sudo)
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
