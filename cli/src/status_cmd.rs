@@ -226,6 +226,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                     .then(|| crate::recv_files::inbox_problem(&crate::recv_files::inbox_to_check(true)))
                     .flatten(),
                 "exposed": exposed,
+                // The live overlay endpoint, with the inbound gate's drops per
+                // peer and reason under `access` (null fields when not running).
+                "l3": l3,
                 "recent": recent,
                 // Always the owner fingerprint or null; `role` says whether
                 // this device is the owner or a joined one. Read only; status

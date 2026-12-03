@@ -16,6 +16,29 @@ pub fn advertised_prefixes() -> Vec<String> {
     )
 }
 
+/// The inbound gate's inputs from this host: its fleet role, the
+/// `explicit-only` setting, the exposed ports and the advertised prefixes.
+/// Read every few seconds by the daemon, so a change applies without a restart.
+pub fn access_inputs() -> HostAccess {
+    let owner_device = matches!(
+        crate::identity::UserKey::load(&crate::platform::PlatformKeyStore),
+        Ok(Some(_))
+    );
+    let in_fleet = owner_device || crate::identity_flow::local_device_cert().is_some();
+    let explicit_only = match crate::settings::get_str("explicit-only", None).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    HostAccess {
+        in_fleet,
+        owner_device,
+        explicit_only,
+        exposed: crate::expose::load().into_iter().map(|b| (b.port, b.peers)).collect(),
+        advertised: advertised_prefixes(),
+    }
+}
+
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the
 /// forward-to-self check). Asks the OS through the CLI's platform adapter.
 pub fn hostname() -> String {

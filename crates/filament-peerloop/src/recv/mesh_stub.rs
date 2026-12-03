@@ -35,10 +35,16 @@ pub trait MeshTunnel: Send + Sync + 'static {
         _who: &str,
         _v6: IpAddr,
         _v4: Option<Ipv4Addr>,
+        _relation: crate::conn::PeerRelation,
         _t: Arc<dyn Transport>,
     ) {
     }
     async fn set_peer_subnets(&self, _pid: &str, _t: &Arc<dyn Transport>, _cidrs: &[String]) {}
+    fn set_peer_relation(&self, _pid: &str, _relation: crate::conn::PeerRelation) {}
+    fn access_report(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    async fn refresh_access(&self) {}
     async fn peer_overlay_of(&self, _pid: &str) -> Option<IpAddr> {
         None
     }

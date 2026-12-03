@@ -703,6 +703,27 @@ No compatibility is kept; there are no other users.
 | The "multiple primaries" design | this document |
 | The PIN/PAKE gate, 2-of-3 voting, keep-list timelines, `tl why`, built-in groups, yearly renewals, attestation and key badges, "most restrictive wins", a general "two stories" claim | cut |
 
+Proof models retire with the code they model, in the migration PR (step 4).
+They stay as CI gates until that code is deleted:
+
+| Model | Becomes |
+|---|---|
+| `proofs/capability_ledger_model.py` (capability ledger laws) | `proofs/access_model.py` |
+| `proofs/fleet_trust_model.py` (fleet grant sets) | `proofs/access_model.py` |
+| `proofs/two_store_end_model.py` (an end held in two stores) | nothing: there is one store |
+
+Two models are rewritten in steps 3 and 4 rather than deleted:
+
+- `proofs/fleet_automesh_model.py` models Roster v1 and DeviceCert sibling
+  generations. Auto-mesh behaviour stays, so it is remodelled on `Enrol`,
+  `Remove` and `Freeze` objects.
+- `proofs/identity_expose_model.py` models certificate delivery after SPAKE2.
+  Delivery stays; it is updated to the new `Pair` and `Enrol` objects.
+
+Unaffected: the transport models (establishment, lifecycle, upgrade, link
+manager, stall ladder, local discovery) and `proofs/card_vectors.py` (an fc1
+card is reachability, not authority).
+
 Kept: every signed object is verified locally before it counts; a uid alone is
 never authority; nothing received changes a local setting.
 

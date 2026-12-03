@@ -6,11 +6,11 @@
 //! the other settings and is applied to the running daemon over the control
 //! socket (no restart), mirroring `tunlion set`.
 //!
-//! Access control: a connection can only arrive over tunlion0 from a paired,
-//! verified peer, so mesh membership is the primary boundary; `--peer` narrows it
-//! further to named devices. (A malicious paired peer could still forge an inner
-//! source address, so the allowlist is a convenience layer, not a hard boundary
-//! against peers you have already paired with.)
+//! Access control is the overlay's inbound gate (`filament_peerloop::l3::gate`,
+//! deciding with `tunlion-access`): an exposed port is a published service,
+//! granted to the peers `--peer` names (every peer when it names none). The gate
+//! checks each packet's source against the sending peer's own overlay address,
+//! so the allowlist holds at the packet layer, in kernel and userspace mode.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -362,9 +362,8 @@ pub use imp::Exposer;
 mod imp {
     use super::{load, Binding};
     use anyhow::Result;
-    use filament_peerloop::mesh::{MeshListener, MeshTunnel};
+    use filament_peerloop::mesh::MeshTunnel;
     use std::collections::HashMap;
-    use std::net::IpAddr;
     use std::sync::Arc;
     use tokio::net::TcpStream;
     use tokio::sync::Mutex;
@@ -479,10 +478,10 @@ mod imp {
                 .bind(b.port)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
-            let me = self.clone();
             let jh = tokio::spawn(async move {
                 loop {
-                    let (mut inbound, src) = match listener.accept().await {
+                    // Who may connect was decided at the packet layer.
+                    let (mut inbound, _src) = match listener.accept().await {
                         Ok(x) => x,
                         // Transient accept error (fd pressure): back off, keep serving.
                         Err(_) => {
@@ -490,9 +489,6 @@ mod imp {
                             continue;
                         }
                     };
-                    if !me.allowed(&b, src).await {
-                        continue; // not a permitted peer; drop
-                    }
                     let target = b.target.clone();
                     tokio::spawn(async move {
                         if let Ok(mut up) = TcpStream::connect(&target).await {
@@ -503,22 +499,6 @@ mod imp {
                 }
             });
             Ok(jh)
-        }
-
-        /// A connection is allowed iff its source is a verified overlay peer and,
-        /// when an allowlist is set, that peer's petname is in it.
-        async fn allowed(&self, b: &Binding, src: IpAddr) -> bool {
-            if !self.l3.is_verified_peer(src).await {
-                return false;
-            }
-            match &b.peers {
-                None => true,
-                Some(list) if list.is_empty() => true,
-                Some(list) => match self.l3.petname_of(src).await {
-                    Some(name) => list.iter().any(|p| p == &name),
-                    None => false,
-                },
-            }
         }
     }
 

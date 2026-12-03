@@ -314,13 +314,33 @@ pub struct InstanceLock {
     id: (u64, u64),
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Unlocks before the close for the reason `DevicesFileLock` does: the lock
+/// belongs to the open file description, and a child forked by any thread
+/// while it was held keeps a copy until that child execs. A probe that takes
+/// and drops the lock (`up --detach`, `down`) must leave it free at once, not
+/// when some other thread's spawn gets around to its exec (#917).
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Ok(mut v) = OWN_INSTANCE_LOCKS.lock() {
             if let Some(i) = v.iter().position(|x| *x == self.id) {
                 v.swap_remove(i);
             }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+            let handle = self._file.as_raw_handle() as HANDLE;
+            let mut overlapped =
+                std::mem::MaybeUninit::<windows_sys::Win32::System::IO::OVERLAPPED>::zeroed();
+            unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, overlapped.as_mut_ptr()) };
         }
     }
 }

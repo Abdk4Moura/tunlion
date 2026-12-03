@@ -37,8 +37,11 @@ use filament_overlay::{Announce, Identity};
 use filament_transport::net::Transport;
 
 pub mod exit_route;
+pub mod gate;
 pub mod tun;
 
+pub use gate::HostAccess;
+use gate::{Gate, PeerRelation};
 use tun::{KernelTun, NetstackListener, NetstackStream, NetstackTun, TunDevice};
 
 /// How the overlay's packet endpoint is provided.
@@ -63,6 +66,10 @@ pub struct L3Options {
     pub log: Arc<dyn LogSink>,
     /// Next announce sequence. Defaults to an in-process counter.
     pub next_seq: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The host's access inputs for the inbound gate, read every few seconds
+    /// (settings, `expose`, fleet role). Defaults to none: no fleet, nothing
+    /// exposed, so a peer reaches nothing it was not explicitly given.
+    pub access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
 }
 
 impl Default for L3Options {
@@ -73,6 +80,7 @@ impl Default for L3Options {
             signaling_addrs: Vec::new(),
             log: Arc::new(NoLog),
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            access: Arc::new(HostAccess::default),
         }
     }
 }
@@ -310,6 +318,9 @@ pub fn diagnose_tun_failure(err: &str, ipv6_off: bool) -> String {
     err.to_string()
 }
 
+/// How often the gate re-reads the host's access inputs and interfaces.
+const GATE_REFRESH: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub fn ifname() -> &'static str {
     crate::mesh::IFNAME
 }
@@ -372,6 +383,14 @@ pub struct L3 {
     _hosts_writer: Option<tokio::task::JoinHandle<()>>,
     /// False once the packet pump has observed the endpoint go away.
     endpoint_alive: Arc<AtomicBool>,
+    /// The per-peer inbound filter every peer packet passes before the TUN,
+    /// and the record of flows we opened through each peer.
+    gate: Arc<Gate>,
+    /// Kept for ownership: re-reads the host's access inputs and interface
+    /// addresses every few seconds.
+    _gate_refresher: Option<tokio::task::JoinHandle<()>>,
+    /// The host's access inputs, for a refresh on demand.
+    access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
 }
 
 /// One MagicDNS snapshot handed to the owned writer. `seq` is monotonic so the
@@ -524,7 +543,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq } = opts;
+        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -575,6 +594,31 @@ impl L3 {
         let pump_alive = endpoint_alive.clone();
         let routes: Arc<Mutex<RouteTable>> = Arc::new(Mutex::new(RouteTable::default()));
         let (hosts_tx, hosts_writer) = spawn_hosts_writer(log.clone());
+        // The inbound gate. Our overlay addresses are ours even where no
+        // interface carries them (the userspace netstack).
+        let overlay: Vec<IpAddr> = identity
+            .as_ref()
+            .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
+            .unwrap_or_default();
+        let gate = Arc::new(Gate::new(overlay.clone()));
+        gate.refresh(access(), gate::interface_addrs(), &overlay);
+        let gate_refresher = {
+            let gate = gate.clone();
+            let access = access.clone();
+            let overlay = overlay.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(GATE_REFRESH).await;
+                    let access = access.clone();
+                    let Ok((host, ifaces)) =
+                        tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await
+                    else {
+                        continue;
+                    };
+                    gate.refresh(host, ifaces, &overlay);
+                }
+            })
+        };
         let l3 = Arc::new(L3 {
             tun: tun.clone(),
             routes: routes.clone(),
@@ -594,6 +638,9 @@ impl L3 {
             hosts_seq: AtomicU64::new(0),
             _hosts_writer: Some(hosts_writer),
             endpoint_alive,
+            gate: gate.clone(),
+            _gate_refresher: Some(gate_refresher),
+            access,
         });
         // Clear any stale MagicDNS block from a previous run - but only in kernel
         // mode; the userspace path never writes /etc/hosts (see `userspace`).
@@ -619,13 +666,28 @@ impl L3 {
                     }
                 };
                 let Some(dst) = dest_ip(&buf[..n]) else { continue };
-                let peer = routes.lock().await.lookup(dst);
-                if let Some(t) = peer {
+                let peer = routes.lock().await.lookup_with_pid(dst);
+                if let Some((t, pid)) = peer {
+                    // Recorded first, so the reply to it is recognised.
+                    gate.outbound(&pid, &buf[..n]);
                     let _ = t.send_datagram(&buf[..n]);
                 }
             }
         });
         Ok(l3)
+    }
+
+    /// Re-read the host's access inputs and interface addresses now.
+    pub async fn refresh_access(&self) {
+        let access = self.access.clone();
+        let overlay: Vec<IpAddr> = self
+            .identity
+            .as_ref()
+            .map(|id| vec![IpAddr::V6(id.addr()), IpAddr::V4(id.addr_v4())])
+            .unwrap_or_default();
+        if let Ok((host, ifaces)) = tokio::task::spawn_blocking(move || (access(), gate::interface_addrs())).await {
+            self.gate.refresh(host, ifaces, &overlay);
+        }
     }
 
     /// This node's overlay address (crypto mode only).
@@ -678,6 +740,7 @@ impl L3 {
             Some((current, v6, v4)) if current != name => {
                 let (v6, v4) = (*v6, *v4);
                 names.insert(pid.to_string(), (name.to_string(), v6, v4));
+                self.gate.rename(pid, name);
                 true
             }
             _ => false,
@@ -713,24 +776,12 @@ impl L3 {
         }
     }
 
-    /// True if `addr` is a currently-routed (verified) peer on the overlay. Any
-    /// datagram on tunlion0 already came from a paired peer, so this is the
-    /// membership check the expose allowlist builds on.
+    /// True if `addr` is a currently-routed (verified) peer on the overlay.
     pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
         self.routes.lock().await.contains_host(&addr)
     }
 
-    /// Reverse MagicDNS: the petname of a verified peer by overlay address, so an
-    /// `expose --peer` allowlist can match an incoming connection's source.
-    pub async fn petname_of(&self, addr: IpAddr) -> Option<String> {
-        self.names.lock().await.values().find(|(_n, v6, v4)| {
-            matches!(addr, IpAddr::V6(a) if a == *v6)
-                || matches!(addr, IpAddr::V4(a) if v4.map_or(false, |v| a == v))
-        }).map(|(n, _, _)| n.clone())
-    }
-
-    /// Resolve a verified peer's petname to its overlay address (the inverse of
-    /// `petname_of`). The daemon uses this so a `dial` targets an address DERIVED
+    /// Resolve a verified peer's petname to its overlay address. The daemon uses this so a `dial` targets an address DERIVED
     /// from a paired identity, never one the client asserts.
     pub async fn addr_of(&self, name: &str) -> Option<Ipv6Addr> {
         let name = sanitize_host(name);
@@ -806,6 +857,7 @@ impl L3 {
         petname: &str,
         peer_ip: IpAddr,
         peer_ip_v4: Option<IpAddr>,
+        relation: PeerRelation,
         t: Arc<dyn Transport>,
     ) {
         if !t.supports_datagrams() {
@@ -836,15 +888,23 @@ impl L3 {
             self.names.lock().await.insert(pid.to_string(), (sanitize_host(petname), v6, v4));
             self.refresh_hosts().await;
         }
+        // The gate learns the peer before its first packet can arrive.
+        self.gate.peer_up(pid, petname, ips.clone(), relation);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
-        // the pump just forwards each packet to the TUN, which demuxes by dest).
+        // each packet passes the inbound gate, then the TUN demuxes by dest).
         let tun = self.tun.clone();
         let t_reader = t.clone();
+        let gate = self.gate.clone();
+        let pump_pid = pid.to_string();
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     r = t_reader.recv_datagram() => match r {
-                        Ok(pkt) => { let _ = tun.send(&pkt).await; }
+                        Ok(pkt) => {
+                            if gate.inbound(&pump_pid, &pkt) {
+                                let _ = tun.send(&pkt).await;
+                            }
+                        }
                         Err(_) => break, // link closed
                     },
                     // Wake periodically so a zombie link (alive at QUIC but dead
@@ -867,7 +927,7 @@ impl L3 {
         // Install/replace every route for this peer, all pointing at the fresh transport.
         let mut map = self.routes.lock().await;
         for ip in &ips {
-            map.insert_host(*ip, t.clone());
+            map.insert_host(*ip, t.clone(), pid);
         }
     }
 
@@ -976,7 +1036,7 @@ impl L3 {
             // The v6 ULA is the peer's canonical overlay address; the v4 alias
             // points at the same transport, so one entry per peer is right.
             let Some(v6) = ips.iter().find(|i| i.is_ipv6()).copied() else { continue };
-            if let Some(t) = table.hosts.get(&v6) {
+            if let Some((t, _)) = table.hosts.get(&v6) {
                 let name = names.get(&pid).map(|(n, _, _)| n.clone()).unwrap_or_else(|| pid.clone());
                 out.push((name, v6, t.clone()));
             }
@@ -1160,6 +1220,7 @@ impl L3 {
         if let Some(r) = self.readers.lock().await.remove(pid) {
             r.abort();
         }
+        self.gate.peer_gone(pid);
         if self.names.lock().await.remove(pid).is_some() {
             self.refresh_hosts().await;
         }
@@ -1252,9 +1313,19 @@ impl MeshTunnel for L3 {
         who: &str,
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
+        relation: PeerRelation,
         t: Arc<dyn Transport>,
     ) {
-        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), t).await
+        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), relation, t).await
+    }
+    fn set_peer_relation(&self, pid: &str, relation: PeerRelation) {
+        self.gate.set_relation(pid, relation)
+    }
+    fn access_report(&self) -> serde_json::Value {
+        self.gate.report()
+    }
+    async fn refresh_access(&self) {
+        L3::refresh_access(self).await
     }
     async fn set_peer_subnets(&self, pid: &str, t: &Arc<dyn Transport>, cidrs: &[String]) {
         L3::set_peer_subnets(self, pid, t, cidrs).await
@@ -1279,9 +1350,6 @@ impl MeshTunnel for L3 {
     }
     async fn is_verified_peer(&self, addr: IpAddr) -> bool {
         L3::is_verified_peer(self, addr).await
-    }
-    async fn petname_of(&self, addr: IpAddr) -> Option<String> {
-        L3::petname_of(self, addr).await
     }
 }
 
@@ -1572,7 +1640,8 @@ fn prefix_contains(net: IpAddr, len: u8, addr: IpAddr) -> bool {
 /// is a performance and blast-radius choice, not a semantic one.
 #[derive(Default)]
 struct RouteTable {
-    hosts: HashMap<IpAddr, Arc<dyn Transport>>,
+    /// overlay address -> (transport, the pid that installed it).
+    hosts: HashMap<IpAddr, (Arc<dyn Transport>, String)>,
     /// (network, prefix_len, via). Small and read on every packet that misses the
     /// host map, so a linear longest-match scan is the right shape until a node
     /// carries enough prefixes for that to show up in a profile.
@@ -1582,19 +1651,25 @@ struct RouteTable {
 }
 
 impl RouteTable {
+    #[cfg(test)]
     fn lookup(&self, dst: IpAddr) -> Option<Arc<dyn Transport>> {
-        if let Some(t) = self.hosts.get(&dst) {
-            return Some(t.clone());
+        self.lookup_with_pid(dst).map(|(t, _)| t)
+    }
+
+    /// The transport for `dst` and the pid of the peer it reaches.
+    fn lookup_with_pid(&self, dst: IpAddr) -> Option<(Arc<dyn Transport>, String)> {
+        if let Some((t, pid)) = self.hosts.get(&dst) {
+            return Some((t.clone(), pid.clone()));
         }
         self.subnets
             .iter()
             .filter(|(net, len, _, _)| prefix_contains(*net, *len, dst))
             .max_by_key(|(_, len, _, _)| *len)
-            .map(|(_, _, t, _)| t.clone())
+            .map(|(_, _, t, pid)| (t.clone(), pid.clone()))
     }
 
-    fn insert_host(&mut self, ip: IpAddr, t: Arc<dyn Transport>) {
-        self.hosts.insert(ip, t);
+    fn insert_host(&mut self, ip: IpAddr, t: Arc<dyn Transport>, pid: &str) {
+        self.hosts.insert(ip, (t, pid.to_string()));
     }
 
     fn remove_host(&mut self, ip: &IpAddr) {
@@ -2020,7 +2095,7 @@ mod tests {
             None
         );
     }
-    use super::{diagnose_tun_failure, dest_ip, kernel_overlay_blocker, newest_snapshot, prefix_contains, render_hosts, sanitize_host, HostsSnapshot, RouteTable, Transport};
+    use super::{diagnose_tun_failure, dest_ip, kernel_overlay_blocker, newest_snapshot, prefix_contains, render_hosts, sanitize_host, HostsSnapshot, PeerRelation, RouteTable, Transport};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
@@ -2160,7 +2235,7 @@ mod tests {
         let mut rt = RouteTable::default();
         rt.set_subnets("a", &a, &[(v4("10.0.0.0"), 8)]);
         rt.set_subnets("b", &b, &[(v4("10.1.0.0"), 16)]);
-        rt.insert_host(v4("10.1.0.7"), c.clone());
+        rt.insert_host(v4("10.1.0.7"), c.clone(), "host");
 
         // Most specific wins: host beats /16 beats /8.
         assert!(Arc::ptr_eq(&rt.lookup(v4("10.1.0.7")).unwrap(), &c), "host route wins");
@@ -2286,6 +2361,9 @@ mod tests {
             hosts_seq: std::sync::atomic::AtomicU64::new(0),
             _hosts_writer: None,
             endpoint_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            gate: std::sync::Arc::new(super::gate::Gate::new(Vec::new())),
+            _gate_refresher: None,
+            access: std::sync::Arc::new(super::HostAccess::default),
         })
     }
 
@@ -2309,7 +2387,7 @@ mod tests {
         let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
 
         // A verified dual-stack peer installs BOTH families, one pump for the link.
-        l3.add_peer("pidA", "alice", v6, Some(v4), t.clone()).await;
+        l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(map.contains_host(&v6), "v6 route installed");
@@ -2321,7 +2399,7 @@ mod tests {
         // retracted and only the new pair remains, still one pump.
         let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
         let v4b: IpAddr = "198.18.9.9".parse().unwrap();
-        l3.add_peer("pidA", "alice", v6b, Some(v4b), t.clone()).await;
+        l3.add_peer("pidA", "alice", v6b, Some(v4b), PeerRelation::Member, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(!map.contains_host(&v6) && !map.contains_host(&v4), "stale pair retracted on re-key");
@@ -2362,17 +2440,14 @@ mod tests {
             let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
             let v4: IpAddr = "198.18.5.6".parse().unwrap();
             let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidA", "alice", v6, Some(v4), t).await;
-            // petname_of matches both v6 and v4
-            assert_eq!(l3.petname_of(v6).await.as_deref(), Some("alice"));
-            assert_eq!(l3.petname_of(v4).await.as_deref(), Some("alice"));
+            l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, t).await;
             // addr_of returns v6; addr_v4_of returns v4
             assert_eq!(l3.addr_of("alice").await, Some("fdf1:1af7:c30d::1".parse().unwrap()));
             assert_eq!(l3.addr_v4_of("alice").await, Some("198.18.5.6".parse().unwrap()));
             // v6-only peer: addr_v4_of returns None
             let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
             let t2: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidB", "bob", v6b, None, t2).await;
+            l3.add_peer("pidB", "bob", v6b, None, PeerRelation::Member, t2).await;
             assert_eq!(l3.addr_v4_of("bob").await, None);
         });
     }
@@ -2391,16 +2466,13 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Both registered under same name, different pids
-            l3.add_peer("pidA", "host1", v6a, Some(v4a), ta).await;
-            l3.add_peer("pidB", "host1", v6b, Some(v4b), tb).await;
+            l3.add_peer("pidA", "host1", v6a, Some(v4a), PeerRelation::Member, ta).await;
+            l3.add_peer("pidB", "host1", v6b, Some(v4b), PeerRelation::Member, tb).await;
             // Both addresses are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
             assert!(l3.is_verified_peer(v4a).await);
             assert!(l3.is_verified_peer(v4b).await);
-            // petname_of returns one of them (which one is implementation-defined)
-            let found = l3.petname_of(v6a).await;
-            assert!(found.is_some(), "petname_of must return a result for known peer");
             // render_hosts emits both entries (DNS round-robin)
             let base = "";
             let entries: Vec<(String, std::net::Ipv6Addr, Option<std::net::Ipv4Addr>)> = vec![
@@ -2429,8 +2501,8 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Different case names
-            l3.add_peer("pidA", "Host1", v6a, None, ta).await;
-            l3.add_peer("pidB", "host1", v6b, None, tb).await;
+            l3.add_peer("pidA", "Host1", v6a, None, PeerRelation::Member, ta).await;
+            l3.add_peer("pidB", "host1", v6b, None, PeerRelation::Member, tb).await;
             // Both are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
@@ -2545,18 +2617,23 @@ mod peerlink_tests {
             L3Mode::Userspace,
         )
         .expect("A userspace L3 starts with no TUN");
-        let b = L3::start(
+        // B exposes 19110 only; 19111 is bound but not shared.
+        let b = L3::start_with(
             &format!("{b_addr}/128"),
             1280,
             Some(b_id),
             L3Mode::Userspace,
+            L3Options {
+                access: Arc::new(|| HostAccess { exposed: vec![(19110, None)], ..HostAccess::default() }),
+                ..L3Options::default()
+            },
         )
         .expect("B userspace L3 starts with no TUN");
         assert!(a.is_userspace() && b.is_userspace());
 
         let (ab, ba) = TestLink::pair();
-        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, ab).await;
-        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, ba).await;
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, PeerRelation::Member, ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, PeerRelation::Member, ba).await;
 
         // A real listener on B's overlay address, accepting exactly one request
         // and answering 401 Unauthorized.
@@ -2603,6 +2680,16 @@ mod peerlink_tests {
             .unwrap();
         assert_eq!(src, IpAddr::V6(a_addr), "B saw A's verified overlay source");
         assert!(b.is_verified_peer(src).await);
+
+        // The denied arm: a listener B did not share is not reachable, and the
+        // gate says why.
+        let hidden = b.bind(19111).await.expect("bind a second port");
+        let accepted = tokio::spawn(async move { hidden.accept().await.is_ok() });
+        let dialed = tokio::time::timeout(std::time::Duration::from_secs(3), peer.open_overlay("bob", 19111)).await;
+        assert!(!matches!(dialed, Ok(Ok(_))), "an unshared port must not connect");
+        assert!(!accepted.is_finished(), "nothing reached the unshared listener");
+        accepted.abort();
+        assert!(b.gate.report()["drops"]["alice"]["port"].as_u64().unwrap_or(0) > 0, "{}", b.gate.report());
     }
 
     /// The kernel path must either work or fail with a real reason; it must
