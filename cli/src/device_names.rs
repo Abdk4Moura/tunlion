@@ -268,6 +268,27 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             background,
             no_background,
         },
+        Cmd::Setup {
+            posture,
+            name,
+            owner_device,
+            window_secs,
+            phrase_out,
+            phrase_file,
+            add_passkey,
+            passkey_label,
+            join_codes,
+        } => Cmd::Setup {
+            posture,
+            name: name.map(|n| normalize_new_name(&n)).transpose()?,
+            owner_device,
+            window_secs,
+            phrase_out,
+            phrase_file,
+            add_passkey,
+            passkey_label,
+            join_codes,
+        },
         Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key } => {
             let to = opt(to, &mut known)?;
             let remember = remember.map(|r| normalize_new_name(&r)).transpose()?;
@@ -302,9 +323,9 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             // record (a joined device often carries the same name).
             Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby }
         }
-        Cmd::Join { code, invite_file, invite_fd, name, to, nearby } => {
+        Cmd::Join { code, invite_file, invite_fd, name, to, nearby, timeout_secs } => {
             let name = name.map(|n| normalize_new_name(&n)).transpose()?;
-            Cmd::Join { code, invite_file, invite_fd, name, to, nearby }
+            Cmd::Join { code, invite_file, invite_fd, name, to, nearby, timeout_secs }
         }
         other => other,
     })

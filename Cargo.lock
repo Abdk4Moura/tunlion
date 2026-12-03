@@ -3954,6 +3954,7 @@ dependencies = [
  "spake2",
  "tar",
  "tokio",
+ "tunlion-access",
  "tunlion-fleet",
  "tunlion-lan",
  "tunlion-objects",

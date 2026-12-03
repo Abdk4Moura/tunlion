@@ -124,6 +124,7 @@ impl RecvLoop<'_> {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
                         {
+                            cache.set_cut_snapshot(crate::access_store::CutSnapshot::Inactive);
                             return StoreDone::AccessSynced {
                                 req,
                                 newly_cut_devices: Vec::new(),
@@ -138,6 +139,13 @@ impl RecvLoop<'_> {
                                 ps.local_state(),
                                 now,
                             );
+                            let privs = crate::access_store::privileged_signers(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                now,
+                            );
+                            let held = crate::access_store::held_hashes_from_store(ps.store());
                             let live: Vec<(String, [u8; 32])> = connected
                                 .into_iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -149,18 +157,32 @@ impl RecvLoop<'_> {
                                     &live,
                                     now,
                                 );
-                            Ok((newly_cut_devices, gossip_messages))
+                            Ok((newly_cut_devices, privs, held, ps.revision(), now, gossip_messages))
                         }) {
-                            Ok((newly_cut_devices, gossip_messages)) => StoreDone::AccessSynced {
-                                req,
-                                newly_cut_devices,
-                                gossip_messages,
-                            },
-                            Err(_) => StoreDone::AccessSynced {
-                                req,
-                                newly_cut_devices: Vec::new(),
-                                gossip_messages: Vec::new(),
-                            },
+                            Ok((newly_cut_devices, privs, held, rev, now, gossip_messages)) => {
+                                cache.set_snapshots_for_rev(
+                                    crate::access_store::CutSnapshot::Active(
+                                        newly_cut_devices.iter().copied().collect(),
+                                    ),
+                                    privs,
+                                    held,
+                                    rev,
+                                    now,
+                                );
+                                StoreDone::AccessSynced {
+                                    req,
+                                    newly_cut_devices,
+                                    gossip_messages,
+                                }
+                            }
+                            Err(_) => {
+                                cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                                StoreDone::AccessSynced {
+                                    req,
+                                    newly_cut_devices: Vec::new(),
+                                    gossip_messages: Vec::new(),
+                                }
+                            }
                         }
                     });
                 } else if matches!(&req.kind, ReqKind::Depart) {

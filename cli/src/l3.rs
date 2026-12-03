@@ -29,24 +29,65 @@ pub(crate) fn access_inputs_for(
             if local.explicit_only.is_none() && has_local_user_key {
                 local.explicit_only = Some(true);
             }
-            Ok(HostAccess {
-                self_key,
-                store: Some(std::sync::Arc::new(ps.store().clone())),
-                local,
-                now_utc,
-                ..HostAccess::default()
-            })
+            let rev = ps.revision();
+            let cuts_privs = if !cache.cuts_fresh_for(rev, now_utc, 30) {
+                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                    filament_peerloop::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        &local,
+                        now_utc,
+                    )
+                    .into_iter()
+                    .collect();
+                let privs = filament_peerloop::access_store::privileged_signers(
+                    ps.store(),
+                    self_key.as_ref(),
+                    &local,
+                    now_utc,
+                );
+                let held = filament_peerloop::access_store::held_hashes_from_store(ps.store());
+                Some((cuts, privs, held, rev))
+            } else {
+                None
+            };
+            let store = ps.store_arc();
+            Ok((
+                cuts_privs,
+                HostAccess {
+                    self_key,
+                    store: Some(store),
+                    local,
+                    now_utc,
+                    ..HostAccess::default()
+                },
+            ))
         }) {
-            Ok(host) => host,
-            Err(_) => HostAccess {
-                self_key,
-                // Fail closed when a persisted access store is corrupt.
-                store: Some(std::sync::Arc::new(tunlion_objects::Store::new([0u8; 32]))),
-                now_utc,
-                ..HostAccess::default()
-            },
+            Ok((cuts_privs, host)) => {
+                if let Some((cuts, privs, held, rev)) = cuts_privs {
+                    cache.set_snapshots_for_rev(
+                        filament_peerloop::access_store::CutSnapshot::Active(cuts),
+                        privs,
+                        held,
+                        rev,
+                        now_utc,
+                    );
+                }
+                host
+            }
+            Err(_) => {
+                cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::FailClosed);
+                HostAccess {
+                    self_key,
+                    // Fail closed when a persisted access store is corrupt.
+                    store: Some(std::sync::Arc::new(tunlion_objects::Store::new([0u8; 32]))),
+                    now_utc,
+                    ..HostAccess::default()
+                }
+            }
         };
     }
+    cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Inactive);
     let in_fleet = has_local_user_key || crate::identity_flow::local_device_cert().is_some();
     let explicit_only = match crate::settings::get_str("explicit-only", None).as_deref() {
         Some("on") => Some(true),
@@ -166,9 +207,16 @@ mod tests {
                 cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None },
             }))
             .unwrap();
+            ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None }))
+                .unwrap();
             ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
             ps.insert_signed(&sign(Object::Enrol { device: mem, until: None })).unwrap();
             ps.record_heard(2000).unwrap();
+            // Store without active marker leaves host in inactive fallback mode.
+            assert!(!PersistentAccessStore::exists(&dir.0));
+            assert!(PersistentAccessStore::has_files(&dir.0));
+            ps.mark_setup_complete_and_activate(&me).unwrap();
+            assert!(PersistentAccessStore::exists(&dir.0));
         }
 
         // With a local user key, explicit_only defaults to Some(true), blocking unlisted ports.

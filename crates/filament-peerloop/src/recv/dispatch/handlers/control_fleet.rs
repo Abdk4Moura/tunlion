@@ -694,7 +694,7 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
-                        if super::control_links::check_peer_cut(access_cache, host, &ok.device_pub) {
+                        if super::control_links::check_peer_cut(access_cache, &ok.device_pub) {
                             let refusal = crate::refusal::Refusal::new(
                                 crate::refusal::Code::CertRevoked,
                                 None,
@@ -957,7 +957,6 @@ impl RecvLoop<'_> {
                                     &ann.pubkey,
                                 ) || super::control_links::check_peer_cut(
                                     access_cache,
-                                    host,
                                     &ann.pubkey,
                                 ) {
                                     log.debug(&format!(
@@ -1077,7 +1076,7 @@ impl RecvLoop<'_> {
                                     t.clone(),
                                 )
                                 .await;
-                                l3_verified.insert(pid.clone(), ann.pubkey);
+                                record_verified_announce_if(l3_verified, &pid, &ann, &cb, true);
                                 log.say_folded(&format!(
                                     "  {} L3 peer {who}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
@@ -1400,5 +1399,55 @@ impl RecvLoop<'_> {
                 None => Ok(false),
             },
         });
+    }
+}
+
+#[cfg(feature = "mesh")]
+fn record_verified_announce_if(
+    l3_verified: &mut HashMap<String, [u8; 32]>,
+    pid: &str,
+    ann: &Announce,
+    cb: &[u8],
+    admitted: bool,
+) -> bool {
+    if admitted && ann.verify(cb).is_ok() {
+        l3_verified.insert(pid.to_string(), ann.pubkey);
+        return true;
+    }
+    false
+}
+
+#[cfg(all(test, feature = "mesh"))]
+mod tests {
+    use super::record_verified_announce_if;
+    use filament_overlay::{Announce, Identity};
+    use std::collections::HashMap;
+
+    #[test]
+    fn unverified_announce_stays_in_l3_seen_and_never_enters_l3_verified() {
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let id = Identity::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pid = "peer-1".to_string();
+        let good_cb = b"good-channel-binding";
+        let wrong_cb = b"wrong-channel-binding";
+        let ann = id.announce(1, good_cb);
+
+        let mut l3_seen: HashMap<String, Announce> = HashMap::new();
+        let mut l3_verified: HashMap<String, [u8; 32]> = HashMap::new();
+
+        l3_seen.insert(pid.clone(), ann.clone());
+        assert!(!record_verified_announce_if(&mut l3_verified, &pid, &ann, wrong_cb, true));
+        assert!(l3_seen.contains_key(&pid));
+        assert!(!l3_verified.contains_key(&pid));
+        assert_eq!(
+            super::control_links::resolve_peer_device_key(None, l3_verified.get(&pid).copied()),
+            None
+        );
+
+        assert!(record_verified_announce_if(&mut l3_verified, &pid, &ann, good_cb, true));
+        assert_eq!(l3_verified.get(&pid).copied(), Some(id.public_key_bytes()));
     }
 }

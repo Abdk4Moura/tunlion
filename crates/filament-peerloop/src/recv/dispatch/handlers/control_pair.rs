@@ -104,6 +104,10 @@ impl RecvLoop<'_> {
                 ref mut unrecognized_pids,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -150,6 +154,12 @@ impl RecvLoop<'_> {
                 l.verified_name = Some(n.clone());
                 l.expected_secret = Some((n.clone(), secret.clone()));
                 crate::identity::resolve_peer_identity(l);
+            }
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+                if super::control_links::check_peer_cut(access_cache, &dk) {
+                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    return Ok(Step::NextPass);
+                }
             }
             // #892: the MAC just checked covers the uid this peer ANNOUNCED
             // (it is bound to the proof, not proven to be the install id):

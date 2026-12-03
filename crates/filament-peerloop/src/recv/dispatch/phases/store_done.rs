@@ -73,6 +73,7 @@ impl RecvLoop<'_> {
                 ref mut held,
                 ref mut ctl_reads,
                 ref mut read_losses,
+                ref access_cache,
                 ..
             },
             mesh: MeshState {
@@ -207,10 +208,33 @@ impl RecvLoop<'_> {
                             log.as_ref(),
                         );
                         identity_nonces.remove(&pid);
-                        // Release held ChannelReady: Proven settled before timeout.
-                        if let Some((held_t, _deadline)) =
+                        if access_cache.is_peer_cut(&cert.device_pub) {
+                            st.pending_proven.lock().unwrap().remove(&pid);
+                            let _ = retire_cut_devices(
+                                &[cert.device_pub],
+                                conn,
+                                ports,
+                                log.as_ref(),
+                                l2_muxes,
+                                #[cfg(feature = "pty-server")]
+                                pty_bindings,
+                                sync_tasks,
+                                fleet_pending,
+                                fleet_verified,
+                                fleet_standing,
+                                fleet_deferred_offers,
+                                #[cfg(feature = "mesh")]
+                                l3_seen,
+                                #[cfg(feature = "mesh")]
+                                l3_verified,
+                                #[cfg(feature = "mesh")]
+                                l3.as_ref(),
+                            )
+                            .await;
+                        } else if let Some((held_t, _deadline)) =
                             st.pending_proven.lock().unwrap().remove(&pid)
                         {
+                            // Release held ChannelReady: Proven settled before timeout.
                             let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
                         }
                     }

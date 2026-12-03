@@ -12,7 +12,7 @@ impl RecvLoop<'_> {
     ) -> Result<Step> {
         let peer_dk = self.peer_device_key(&pid);
         let peer_cut = peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
         });
         let RecvLoop {
             ref log,
@@ -488,7 +488,7 @@ impl RecvLoop<'_> {
                 if consent_trusted
                     && super::control_links::allow_rate_limited(
                         &mut self.reads.denied_history_rate,
-                        &pid,
+                        &dk,
                         Duration::from_secs(10),
                     )
                 {
@@ -588,7 +588,7 @@ impl RecvLoop<'_> {
                 if consent_trusted
                     && super::control_links::allow_rate_limited(
                         &mut self.reads.denied_history_rate,
-                        &pid,
+                        &dk,
                         Duration::from_secs(10),
                     )
                 {

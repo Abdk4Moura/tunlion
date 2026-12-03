@@ -226,6 +226,18 @@ impl EnrollmentService {
 
         match payload.verify(&owner_pub, &nonce, &verifier_pub) {
             Ok((enroll_pub, device_pub, ak)) => {
+                if conn.is_peer_cut(&device_pub) {
+                    self.log.debug(&format!(
+                        "enroll response refused: device {pid} is cut in access store"
+                    ));
+                    self.deny(&t, "this device is frozen or removed; enrollment denied")
+                        .await;
+                    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                    refusal.annotate(&mut f);
+                    conn.drop_link_after_refusal(&pid, f);
+                    return;
+                }
                 // Burn ON SUCCESS only (never-reset live counter).
                 if let Err(e) = self
                     .runtime
@@ -917,5 +929,112 @@ mod tests {
             InvitationRefusal::Withdrawn.wire_reason(),
             "the owner withdrew this invitation"
         );
+    }
+
+    #[tokio::test]
+    async fn cut_peer_refused_in_auth_key_enrolment() {
+        use filament_transport::net::Transport;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        #[derive(Default)]
+        struct CaptureTransport {
+            controls: std::sync::Mutex<Vec<Value>>,
+        }
+        #[async_trait::async_trait]
+        impl Transport for CaptureTransport {
+            async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+                self.controls.lock().unwrap().push(msg.clone());
+                Ok(())
+            }
+            async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn flush(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn max_payload(&self) -> usize {
+                64 * 1024
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn is_dead(&self) -> bool {
+                false
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let owner_root = temp_root("cut-enroll-owner");
+        let owner_store = DeviceStore::open(&owner_root);
+        let owner = UserKey::generate(&owner_store.keystore()).unwrap();
+        let owner_overlay = OverlayKey::new(owner_root.join("overlay.key"));
+        let verifier_pub = owner_overlay.public_key_bytes().unwrap();
+
+        let enroll_seed = [0x15u8; 32];
+        let enroll_kp = Ed25519KeyPair::from_seed_unchecked(&enroll_seed).unwrap();
+        let device_kp = Ed25519KeyPair::from_seed_unchecked(&[0x26; 32]).unwrap();
+        let device_pub: [u8; 32] = device_kp.public_key().as_ref().try_into().unwrap();
+
+        let now = now_secs();
+        let inv = Invitation::mint(
+            owner.keypair(),
+            enroll_seed,
+            vec!["transfer".into()],
+            now + 3600,
+            600,
+            filament_cap::ephemeral::Reuse::Once,
+            false,
+            "cut-peer".into(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let svc = EnrollmentService::new(
+            owner_store.clone(),
+            owner_overlay,
+            "owner".to_string(),
+            Arc::new(crate::host::NoLog),
+        );
+
+        let host = Arc::new(crate::shell_gate::pair_fixture::PairHost::default());
+        let (mut conn, _far) = crate::shell_gate::pair_fixture::pair_conn(host).await;
+        let pid = crate::shell_gate::pair_fixture::PID.to_string();
+        let cap_t = Arc::new(CaptureTransport::default());
+        conn.link_mut(&pid).unwrap().transport = Some(cap_t.clone());
+        let cache = crate::access_store::SharedAccessStore::new();
+        cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+            std::iter::once(device_pub).collect(),
+        ));
+        conn.set_access_cache(cache);
+
+        let nonce = svc
+            .runtime()
+            .generate_nonce_at(&pid, std::time::Instant::now())
+            .unwrap();
+        let payload = EnrollmentPayload::build(
+            EnrollmentPrincipal::Compact(inv),
+            device_pub,
+            &enroll_kp,
+            &device_kp,
+            nonce,
+            verifier_pub,
+        );
+
+        svc.handle_auth_key_enroll_response(&mut conn, pid.clone(), payload.to_json())
+            .await;
+
+        let sent = cap_t.controls.lock().unwrap().clone();
+        assert!(
+            sent.iter()
+                .any(|m| m["type"].as_str() == Some("identity-auth-key-enroll-error")),
+            "expected enroll error frame in {sent:?}"
+        );
+        assert!(conn.link(&pid).is_none(), "cut peer link must be dropped");
+        assert!(
+            owner_store.devices_records().is_empty(),
+            "cut peer must not be persisted into devices store"
+        );
+        let _ = std::fs::remove_dir_all(&owner_root);
     }
 }

@@ -8642,6 +8642,40 @@ async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
     assert_eq!(paths, vec![("vps".to_string(), "203.0.113.7".parse::<std::net::IpAddr>().unwrap())]);
 }
 
+#[tokio::test]
+async fn adopt_direct_rejects_and_drops_cut_peer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-cut-adopt";
+    let existing = Rec::new("existing", &log);
+    let mut link = relay_link(pid, "peer", "peer", existing);
+    let cut_key = [0x66u8; 32];
+    link.identity_device_pub = Some(cut_key);
+    link.identity_user_pub = Some([0x77u8; 32]);
+    conn.links.insert(pid.into(), link);
+
+    let cache = crate::access_store::SharedAccessStore::new();
+    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+        std::iter::once(cut_key).collect(),
+    ));
+    conn.set_access_cache(cache);
+
+    let attempt = net::AttemptId::next();
+    conn.direct_pending
+        .insert(pid.into(), promote_pending(attempt, pid, "secret"));
+    let direct_t = Rec::with_attempt("direct", &log, attempt);
+    let verdict = conn.adopt_direct(pid, direct_t.clone(), "direct-quic");
+    assert_eq!(verdict, DirectAdoption::Rejected);
+    assert!(conn.link(pid).is_none(), "cut peer link must be dropped on direct adoption");
+    for _ in 0..60 {
+        if direct_t.is_dead() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(direct_t.is_dead(), "cut peer transport must be closed after refusal");
+}
+
 /// #941: a WebRTC link's path is its ICE-selected pair. The peer's address
 /// is kept for a host, server-reflexive or peer-reflexive candidate, the
 /// same as a direct-QUIC link's; never for a pair either end relays, whose

@@ -431,16 +431,53 @@ impl RecvLoop<'_> {
         let self_key = host.device_pubkey_bytes();
         let cache = access_cache.clone();
         store_lane.write(move || {
-            let messages = cache
-                .with_store(&config_dir, |ps| {
-                    Ok(crate::access_store::build_gossip_fingerprints(
+            let messages = match cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                    crate::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                    .into_iter()
+                    .collect();
+                let privs = crate::access_store::privileged_signers(
+                    ps.store(),
+                    self_key.as_ref(),
+                    ps.local_state(),
+                    now,
+                );
+                let held = crate::access_store::held_hashes_from_store(ps.store());
+                Ok((
+                    cuts,
+                    privs,
+                    held,
+                    ps.revision(),
+                    now,
+                    crate::access_store::build_gossip_fingerprints(
                         ps,
                         self_key,
                         &selected,
-                        crate::access_store::now_utc_secs(),
-                    ))
-                })
-                .unwrap_or_default();
+                        now,
+                    ),
+                ))
+            }) {
+                Ok((cuts, privs, held, rev, now, msgs)) => {
+                    cache.set_snapshots_for_rev(
+                        crate::access_store::CutSnapshot::Active(cuts),
+                        privs,
+                        held,
+                        rev,
+                        now,
+                    );
+                    msgs
+                }
+                Err(_) => {
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    Vec::new()
+                }
+            };
             StoreDone::GossipOutbound { messages }
         });
     }
