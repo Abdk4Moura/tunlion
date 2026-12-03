@@ -578,16 +578,18 @@ pub(crate) enum Cmd {
         dir: Option<PathBuf>,
         /// Auth key to join with when this machine has no identity yet, then
         /// serve in the same command. Read from this file (`-` for stdin), or
-        /// from TUNLION_AUTHKEY / TUNLION_INVITE when the flag is absent. The
+        /// from TUNLION_AUTH_KEY (also spelled TUNLION_AUTHKEY or
+        /// TUNLION_INVITE) when the flag is absent. The
         /// key itself is never accepted on the command line: argv lands in
         /// `ps` output and shell history. With an identity already present the
         /// flag is ignored.
         #[arg(long, value_name = "PATH")]
         authkey_file: Option<PathBuf>,
         /// Join a mesh with an auth key (a tlk_ token from `tunlion key
-        /// create`) when this device is in none, then serve. Also read from
-        /// --auth-key-file (`-` for stdin) or TUNLION_AUTH_KEY. Never printed
-        /// and never passed on to the daemon.
+        /// create`) when this device is in none, then serve. Prefer
+        /// `--auth-key-file -` (stdin) or TUNLION_AUTH_KEY: a token given here
+        /// shows in the process list while `up` runs. Never printed and never
+        /// passed on to the daemon.
         #[arg(long, value_name = "TOKEN", conflicts_with = "auth_key_file")]
         auth_key: Option<String>,
         /// Read the auth key (tlk_ token) from this file, or `-` for stdin.

@@ -651,6 +651,20 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
 
 /// True when `peer` names a paired device, by name or by the `.mesh` spelling
 /// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
+/// The mesh member a key name (16 to 64 hex characters) names in this
+/// device's access store, if exactly one does.
+fn access_member_for(peer: &str) -> Option<[u8; 32]> {
+    use filament_peerloop::access_store::{PersistentAccessStore, member_by_key_name, member_keys};
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return None;
+    }
+    let ps = PersistentAccessStore::open(&dir).ok()?;
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let members = member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs());
+    member_by_key_name(&members, peer)
+}
+
 fn mesh_peer_known(peer: &str) -> bool {
     let norm = |s: &str| -> String {
         s.chars()
@@ -736,16 +750,18 @@ async fn serve_mesh_connect(
     let peer = peer.to_string();
     let paired = mesh_peer_known(&peer);
     // A device in an access mesh (setup, join, or an auth key) also reaches
-    // members it never paired with, over the overlay only: the daemon dials
-    // just the peers whose announce it verified, and their gate decides.
-    let in_access_mesh = filament_peerloop::access_store::PersistentAccessStore::exists(
-        &crate::platform::Paths::config_dir(),
-    );
-    if !paired && !in_access_mesh {
-        crate::ui::debug(&format!("tunlion: proxy: '{peer}.mesh' is not a paired device"));
+    // members it never paired with, over the overlay only, and only by a name
+    // the store gives them: their device key (or a 16+ hex prefix of it). The
+    // daemon dials the overlay address of exactly that key.
+    let member = if paired { None } else { access_member_for(&peer) };
+    if !paired && member.is_none() {
+        crate::ui::debug(&format!(
+            "tunlion: proxy: '{peer}.mesh' is neither a paired device nor a member's device key"
+        ));
         proto.fail(&mut sock, MeshFail::Unreachable).await?;
         return Ok(());
     }
+    let dial_name = member.map(|k| hex::encode(k)).unwrap_or_else(|| peer.clone());
     // Warm path: ride the local daemon's live mesh link (instant, no extra
     // presence on the peer). PRIMARY is the L2 loopback open of the peer's
     // 127.0.0.1:dport; FALLBACK is the overlay dial of a port the peer EXPOSED
@@ -768,7 +784,7 @@ async fn serve_mesh_connect(
                 _ => {}
             }
         }
-        let l3 = match tokio::time::timeout_at(deadline, crate::ctl::try_dial_reason(&peer, dport)).await {
+        let l3 = match tokio::time::timeout_at(deadline, crate::ctl::try_dial_reason(&dial_name, dport)).await {
             Ok(Ok(usock)) => {
                 proto.ok(&mut sock).await?;
                 return bridge_streams(sock, usock).await.map_err(Into::into);

@@ -71,8 +71,10 @@ tunlion up --detach
 
 The key may also come from `--authkey-file <path>` on `up` (use `-` for stdin).
 It is never accepted as an argument: argv is visible in `ps` and in shell
-history. `TUNLION_INVITE` is accepted as a second environment name. Without an
-identity and without a key, `up` still exits 9.
+history. `TUNLION_AUTH_KEY` is the one environment name for every kind of key
+(an invitation or a `tlk_` auth key); `TUNLION_AUTHKEY` and `TUNLION_INVITE`
+are older spellings of it. Without an identity and without a key, `up` still
+exits 9.
 
 To mint the key on the owner, see `tunlion add --for runner --reuse N --out`.
 Every invitation that can still be claimed is listed by `tunlion devices --json`
@@ -91,8 +93,9 @@ tunlion key create --group ci --reusable --ephemeral --expires 30d --json
 TUNLION_AUTH_KEY=tlk_... tunlion up --detach
 ```
 
-`up --auth-key <token>` and `up --auth-key-file <path>` (`-` for stdin) work
-too; prefer the environment or a file, since argv shows in `ps`. `up` never
+`up --auth-key-file -` (stdin) and `up --auth-key <token>` work too; prefer
+the environment or stdin, since argv shows in `ps`. A member is reached by its
+device key as a name (`<16+ hex>.mesh`), never by a name it chose itself. `up` never
 prints the token. The device joins only the key's groups: it is never part of
 Everyone and reaches only what those groups are granted. With `--ephemeral` it
 leaves on `tunlion down`. `tunlion keys --json` lists keys, their uses and the

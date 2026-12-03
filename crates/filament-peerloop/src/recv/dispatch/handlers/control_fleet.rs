@@ -982,6 +982,13 @@ impl RecvLoop<'_> {
                                     .link(&pid)
                                     .map(|l| l.shown())
                                     .unwrap_or_default();
+                                // The overlay (MagicDNS, `.mesh` dial) name is
+                                // proved, or key-derived: never the name a
+                                // presence chose for itself.
+                                let l3_name = crate::mesh::l3_peer_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                    &ann.pubkey,
+                                );
                                 // Verify-order fix: overlay key vs pinned cert check happens HERE at overlay establishment,
                                 // not at expose time. Possession-proven key already committed at expose time (provisional).
                                 // On mismatch, tear down with named error, never overwrite anchor.
@@ -1068,7 +1075,7 @@ impl RecvLoop<'_> {
                                     .unwrap_or(crate::conn::PeerRelation::Paired);
                                 l3.add_peer(
                                     &pid,
-                                    &who,
+                                    &l3_name,
                                     ip.into(),
                                     Some(v4.into()),
                                     relation,
@@ -1078,7 +1085,7 @@ impl RecvLoop<'_> {
                                 .await;
                                 record_verified_announce_if(l3_verified, &pid, &ann, &cb, true);
                                 log.say_folded(&format!(
-                                    "  {} L3 peer {who}.mesh ({ip} / {v4})",
+                                    "  {} L3 peer {l3_name}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
                                 ));
                                 let store = ports.store.clone();

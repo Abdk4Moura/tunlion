@@ -108,6 +108,8 @@ impl RecvLoop<'_> {
                 ref access_cache,
                 ..
             },
+            #[cfg(feature = "mesh")]
+            mesh: MeshState { ref l3, .. },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -154,6 +156,14 @@ impl RecvLoop<'_> {
                 l.verified_name = Some(n.clone());
                 l.expected_secret = Some((n.clone(), secret.clone()));
                 crate::identity::resolve_peer_identity(l);
+            }
+            // An overlay entry made before this proof is named by its key; it
+            // takes the proved name now.
+            #[cfg(feature = "mesh")]
+            if let Some(l3) = l3.as_ref() {
+                if l3.rename_peer(&pid, &sanitize_host(n)).await {
+                    l3.refresh_hosts().await;
+                }
             }
             if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
                 if super::control_links::check_peer_cut(access_cache, &dk) {

@@ -18,8 +18,10 @@ use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// Environment variables checked when no file is named, in order.
-pub(crate) const ENV_VARS: [&str; 2] = ["TUNLION_AUTHKEY", "TUNLION_INVITE"];
+/// Environment variables checked when no file is named, in order. One name
+/// for every kind of key: `TUNLION_AUTH_KEY` (an auth key or an invitation);
+/// `TUNLION_AUTHKEY` and `TUNLION_INVITE` are older spellings of it.
+pub(crate) const ENV_VARS: [&str; 3] = ["TUNLION_AUTH_KEY", "TUNLION_AUTHKEY", "TUNLION_INVITE"];
 
 /// The material, if any, from the explicit path (or stdin for `-`), else from
 /// the environment. `Ok(None)` means "no key was offered", not an error.

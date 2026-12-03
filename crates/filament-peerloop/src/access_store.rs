@@ -645,6 +645,48 @@ pub fn decide(
     engine.decide(&device_id(local_device), &device_id(peer_device), ask)
 }
 
+/// The devices that are members of this mesh right now: enrolled with owner
+/// proof or admitted by an auth key, live and not cut.
+pub fn member_keys(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let mut keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+                keys.insert(*device);
+            }
+            Object::Batch { items } => {
+                for i in items {
+                    if let Object::Enrol { device, .. } = &i.object {
+                        keys.insert(*device);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    keys.into_iter().filter(|k| engine.in_mesh(&device_id(k))).collect()
+}
+
+/// The one member whose device key starts with `name` (16 to 64 hex
+/// characters); `None` for any other name, no match, or more than one.
+pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
+    let name = name.to_ascii_lowercase();
+    if !(16..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hits = members.iter().filter(|k| device_id(k).starts_with(&name));
+    let first = *hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,
@@ -937,6 +979,19 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
         || matches!(&g.target, Target::Device(d) | Target::Service(d, _) if d == peer)
 }
 
+/// A key-joined device sees the mesh objects it needs, but never history, and
+/// of the auth-key records only the ones it redeemed: a record's public key
+/// is what finds the members answering for that key.
+fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+    match &s.object {
+        Object::History { .. } => false,
+        Object::AuthKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
+            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
+        }),
+        _ => true,
+    }
+}
+
 fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     let signer_is_peer = s.signer.device_key().as_ref() == Some(peer);
     match &s.object {
@@ -990,7 +1045,7 @@ fn object_visible_to_scope(
                 true
             }
         }
-        GossipPeerScope::KeyJoined(_) => s.object.kind() != Kind::History,
+        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
 }

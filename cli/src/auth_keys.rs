@@ -25,9 +25,6 @@ use crate::owner_proof::{open_initialized_store, persist_counter_update, sign_wi
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
 
-/// Environment variable `up` reads an auth-key token from when no flag names one.
-pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
-
 /// How long a key lives when `--expires` is not given.
 pub(crate) const DEFAULT_EXPIRES: &str = "90d";
 
@@ -279,9 +276,13 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
 }
 
 /// The auth-key token `up` was given: `--auth-key`, else `--auth-key-file`
-/// (`-` for stdin), else `TUNLION_AUTH_KEY`. `Ok(None)` when none was.
+/// (`-` for stdin), else a `tlk_` token in the environment (`TUNLION_AUTH_KEY`,
+/// or its older spellings; an invitation there is left to the join path).
+/// `Ok(None)` when none was.
 pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option<Zeroizing<String>>> {
     if let Some(raw) = flag {
+        // argv is readable by every local user for as long as `up` runs.
+        ui::say(&ui::paint(ui::Tone::Warn, "  the token is visible in the process list while `up` runs; prefer TUNLION_AUTH_KEY or `--auth-key-file -`"));
         return crate::authkey::clean(raw.to_string()).map(Some);
     }
     if let Some(path) = file {
@@ -296,10 +297,13 @@ pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option
         };
         return crate::authkey::clean(raw).map(Some);
     }
-    match std::env::var(AUTH_KEY_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => crate::authkey::clean(raw).map(Some),
-        _ => Ok(None),
+    for var in crate::authkey::ENV_VARS {
+        match std::env::var(var) {
+            Ok(raw) if is_tlk(&raw) => return crate::authkey::clean(raw).map(Some),
+            _ => {}
+        }
     }
+    Ok(None)
 }
 
 /// Whether this device is a member only through an ephemeral auth key, so

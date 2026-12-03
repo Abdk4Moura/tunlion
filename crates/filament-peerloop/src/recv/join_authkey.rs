@@ -66,7 +66,7 @@ pub async fn join_with_authkey(
     if crate::access_store::PersistentAccessStore::exists(config_dir) {
         bail!("this device already belongs to an initialized access mesh");
     }
-    let ak_chan = authkey_channel(&token.key_id);
+    let ak_chan = authkey_channel(&token.key_id, &token.public_key()?);
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
     let signaling = connect_signaling_owned(&ctx, server, tx.clone())
         .await
@@ -119,7 +119,7 @@ pub async fn join_with_authkey(
                 bail!("{r}");
             }
             bail!(
-                "auth key join timed out after {}s (no reachable owner-enrolled member)",
+                "no member answered for this key within {}s: it may have been revoked, or no member that can admit is online",
                 timeout.as_secs()
             );
         }

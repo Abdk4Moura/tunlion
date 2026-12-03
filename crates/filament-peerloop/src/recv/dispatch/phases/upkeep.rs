@@ -378,6 +378,7 @@ impl RecvLoop<'_> {
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
+            ref log,
             ref host,
             ref mut conn,
             ref mut loop_budget,
@@ -440,6 +441,7 @@ impl RecvLoop<'_> {
         let last_seen_snap = ephemeral_last_seen.clone();
         let self_key = host.device_pubkey_bytes();
         let host_for_sign = host.clone();
+        let log_for_lane = log.clone();
         let cache = access_cache.clone();
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
@@ -464,7 +466,14 @@ impl RecvLoop<'_> {
                                     .unwrap_or_default()
                             },
                         );
-                        let _ = ps.insert_signed(&signed);
+                        if ps.insert_signed(&signed).is_ok() {
+                            log_for_lane.say(&format!(
+                                "ephemeral device {} left (unheard for {} minutes); departure recorded by this device {}",
+                                &crate::access_store::device_id(&dk)[..16],
+                                crate::authkey_access::EPHEMERAL_UNHEARD_SECS / 60,
+                                &crate::access_store::device_id(&sk)[..16],
+                            ));
+                        }
                     }
                 }
                 let cuts: std::collections::BTreeSet<[u8; 32]> =
@@ -502,7 +511,7 @@ impl RecvLoop<'_> {
                     )
                     .into_iter()
                     .collect();
-                let mesh_ch = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                let mesh_ch = crate::authkey_access::mesh_channel(ps.store());
                 let lapsed = crate::authkey_access::lapsed_key_joined_devices(
                     ps.store(),
                     self_key.as_ref(),

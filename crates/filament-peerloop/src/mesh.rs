@@ -122,6 +122,45 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// The `<name>.mesh` label for a peer's overlay entry: the name its link
+/// PROVED (a pair proof or a certificate), else the first 16 hex characters of
+/// its verified overlay key. A name a peer chose for itself in its signaling
+/// presence never becomes a mesh name.
+pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
+    match verified_name {
+        Some(n) => n.to_string(),
+        None => hex::encode(&key[..8]),
+    }
+}
+
+/// Is `name` a device-key name: 16 to 64 hex characters (a key prefix)?
+pub fn is_key_name(name: &str) -> bool {
+    (16..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Which verified overlay peer a `<name>.mesh` dial means, from each verified
+/// peer's proved link name (if any) and overlay key: a proved name equal to
+/// `name`, or, for a key name, a key starting with it. A presence name never
+/// matches. `None` when nothing matches or more than one device does.
+pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
+    let want = sanitize_host(name);
+    let key_prefix = is_key_name(name).then(|| name.to_ascii_lowercase());
+    let mut hit: Option<[u8; 32]> = None;
+    for (proved, key) in peers {
+        // DNS names are case-insensitive: `NAS` and `nas` are one name.
+        let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
+        let by_key = key_prefix.as_deref().is_some_and(|p| hex::encode(key).starts_with(p));
+        if !(by_name || by_key) {
+            continue;
+        }
+        match hit {
+            Some(k) if k != *key => return None,
+            _ => hit = Some(*key),
+        }
+    }
+    hit
+}
+
 /// `<name>.mesh` label sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
 ///
 /// Pure so the same rule names the local record and a peer's record.
@@ -299,6 +338,30 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn bind(&self, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
+}
+
+#[cfg(test)]
+mod dial_name_tests {
+    use super::{l3_peer_name, resolve_dial_peer};
+
+    #[test]
+    fn a_presence_name_never_resolves_and_ambiguity_refuses() {
+        let a = [0xaa; 32];
+        let b = [0xbb; 32];
+        // A proved name resolves; the same name with no proof does not.
+        assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a)]), Some(a));
+        assert_eq!(resolve_dial_peer("nas", &[(None, b)]), None);
+        // An unproved peer is named by its key, and resolves only by it.
+        assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbb");
+        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
+        assert_eq!(resolve_dial_peer(&hex::encode(b), &[(None, b)]), Some(b));
+        // Too short a prefix is not a key name.
+        assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), None);
+        // Two devices answering one name: refused.
+        assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("NAS".into()), b)]), None);
+        // The same device over two links is not ambiguous.
+        assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("nas".into()), a)]), Some(a));
+    }
 }
 
 #[cfg(test)]

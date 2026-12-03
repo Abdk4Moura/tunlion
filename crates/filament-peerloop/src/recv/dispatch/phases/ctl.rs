@@ -170,7 +170,7 @@ impl RecvLoop<'_> {
                                 )
                                 .into_iter()
                                 .collect();
-                            let mesh_ch = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                            let mesh_ch = crate::authkey_access::mesh_channel(ps.store());
                             let candidate_keys: Vec<[u8; 32]> =
                                 connected.iter().map(|(_, k)| *k).collect();
                             let lapsed_devices = crate::authkey_access::lapsed_key_joined_devices(
@@ -335,14 +335,25 @@ impl RecvLoop<'_> {
                     #[cfg(feature = "mesh")]
                     if let ReqKind::Dial { peer, port } = &req.kind {
                         let (peer, port) = (peer.clone(), *port);
+                        // Resolve the name to ONE verified overlay key: a name
+                        // the link proved, or a key prefix. A name a peer chose
+                        // for its own presence never resolves.
+                        let verified: Vec<(Option<String>, [u8; 32])> = l3_verified
+                            .iter()
+                            .map(|(pid, k)| {
+                                (conn.link(pid).and_then(|l| l.verified_name.clone()), *k)
+                            })
+                            .collect();
+                        let target = crate::mesh::resolve_dial_peer(&peer, &verified);
                         match l3.as_ref() {
                             Some(m) => {
                                 let m = m.clone();
                                 tokio::spawn(async move {
-                                    let Some(addr) = m.addr_of(&peer).await else {
-                                        req.reject("unknown overlay peer").await;
+                                    let Some(key) = target else {
+                                        req.reject("unknown or ambiguous overlay peer").await;
                                         return;
                                     };
+                                    let addr = filament_overlay::addr_from_pubkey(&key);
                                     // BOUNDED. A port the peer did not expose can
                                     // black-hole the SYN, and an unbounded dial held
                                     // the proxy's client with no reply at all.

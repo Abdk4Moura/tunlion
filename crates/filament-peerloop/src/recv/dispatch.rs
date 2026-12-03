@@ -736,9 +736,10 @@ async fn recv_run(
                 if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&cfg_dir) {
                     let now = crate::access_store::now_utc_secs();
                     let self_k = host.device_pubkey_bytes();
-                    let mesh_ch = crate::authkey_access::mesh_channel(ps.store().root());
-                    if !c.contains(&mesh_ch) {
-                        c.insert(0, mesh_ch);
+                    if let Some(mesh_ch) = crate::authkey_access::mesh_channel(ps.store()) {
+                        if !c.contains(&mesh_ch) {
+                            c.insert(0, mesh_ch);
+                        }
                     }
                     for ak_ch in crate::authkey_access::active_authkey_channels(
                         ps.store(),
@@ -1518,7 +1519,7 @@ async fn recv_run(
                     )
                     .into_iter()
                     .collect();
-                let mc = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                let mc = crate::authkey_access::mesh_channel(ps.store());
                 Ok((ak, mc))
             })
             .unwrap_or_default()
@@ -1531,6 +1532,7 @@ async fn recv_run(
         std::collections::BTreeMap::new();
     let ephemeral_watch_start = crate::access_store::now_utc_secs();
     let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1710,6 +1712,7 @@ async fn recv_run(
             ephemeral_last_seen,
             ephemeral_watch_start,
             authkey_rate,
+            mesh_backoff,
         },
         sig: SignalingHeal {
             last_signaling,
@@ -2155,3 +2158,59 @@ mod held_reads_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/source.rs"]
 mod source;
+
+/// First wait before re-adopting an access-channel presence whose membership
+/// ended, doubling per repeat up to `MESH_BACKOFF_MAX`.
+pub(in crate::recv::dispatch) const MESH_BACKOFF_BASE: Duration = Duration::from_secs(30);
+pub(in crate::recv::dispatch) const MESH_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// The wait after the `level`-th refusal (1-based): base doubled, capped. Pure.
+pub(in crate::recv::dispatch) fn mesh_backoff_delay(level: u32) -> Duration {
+    let shift = level.saturating_sub(1).min(16);
+    MESH_BACKOFF_BASE.saturating_mul(1u32 << shift).min(MESH_BACKOFF_MAX)
+}
+
+/// Record that the presence `uid` was refused for lost membership at `now`.
+pub(in crate::recv::dispatch) fn note_mesh_backoff(
+    map: &mut HashMap<String, (Instant, u32)>,
+    uid: &str,
+    now: Instant,
+) {
+    let level = map.get(uid).map_or(0, |(_, l)| *l).saturating_add(1);
+    map.insert(uid.to_string(), (now + mesh_backoff_delay(level), level));
+}
+
+/// Whether adopting the presence `uid` from an access channel waits for now.
+pub(in crate::recv::dispatch) fn mesh_backoff_active(
+    map: &HashMap<String, (Instant, u32)>,
+    uid: Option<&str>,
+    now: Instant,
+) -> bool {
+    uid.and_then(|u| map.get(u)).is_some_and(|(until, _)| now < *until)
+}
+
+
+#[cfg(test)]
+mod mesh_backoff_tests {
+    use super::{mesh_backoff_active, mesh_backoff_delay, note_mesh_backoff, MESH_BACKOFF_MAX};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    #[test]
+    fn refused_presences_wait_longer_each_time_up_to_the_cap() {
+        assert_eq!(mesh_backoff_delay(1), Duration::from_secs(30));
+        assert_eq!(mesh_backoff_delay(2), Duration::from_secs(60));
+        assert_eq!(mesh_backoff_delay(3), Duration::from_secs(120));
+        assert_eq!(mesh_backoff_delay(40), MESH_BACKOFF_MAX);
+        let now = super::Instant::now();
+        let mut m = HashMap::new();
+        assert!(!mesh_backoff_active(&m, Some("u"), now));
+        note_mesh_backoff(&mut m, "u", now);
+        assert!(mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(29)));
+        assert!(!mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(30)));
+        note_mesh_backoff(&mut m, "u", now);
+        assert!(mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(59)));
+        assert!(!mesh_backoff_active(&m, Some("v"), now));
+        assert!(!mesh_backoff_active(&m, None, now));
+    }
+}

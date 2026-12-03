@@ -55,6 +55,9 @@ const WEBAUTHN_COUNTERS_FILE: &str = "webauthn-counters.json";
 
 const DEFAULT_FAIL_CLOSED_WINDOW_SECS: u64 = 86_400;
 
+/// Shown after `setup --phrase-out`: the file is the root of the mesh.
+pub(crate) const PHRASE_OUT_NOTICE: &str = "  Copy the phrase to paper or a password manager now, then delete that file: whoever reads it can sign as you, for every device.";
+
 // ---- Pure Core --------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +105,20 @@ pub(crate) struct PendingEntry {
     /// device said its name was). Self-declared by whoever queued it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+    /// When it was queued (unix seconds), shown at review as its age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_at: Option<u64>,
+}
+
+/// What a reviewer reads under a pending item: its note, and how long ago it
+/// was queued (a join enrolment queued a day ago may name a code long expired).
+pub(crate) fn pending_note(e: &PendingEntry, now: u64) -> Option<String> {
+    let age = e.queued_at.map(|t| format!("queued {}", format_last_heard_ago(t.max(1), now)));
+    match (e.note.as_deref(), age) {
+        (Some(n), Some(a)) => Some(format!("{n}; {a}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, a) => a,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +200,7 @@ pub(crate) fn build_pending_entry(
         kind: kind.name().to_string(),
         body_cbor_hex: hex::encode(body_bytes),
         note: None,
+        queued_at: Some(now_utc_secs()),
     })
 }
 
@@ -214,7 +232,7 @@ pub(crate) fn build_batch_plan(
     for e in entries {
         items.push(decode_pending_entry(e)?);
         queuers.push(e.queued_by_name.clone());
-        notes.push(e.note.clone());
+        notes.push(pending_note(e, now_utc_secs()));
     }
     let batch_object = batch::batch(&items).map_err(|e| match e {
         tunlion_owner_proof::Error::BatchCredential => err(ExitKind::Denied, e.to_string()),
@@ -275,7 +293,9 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         }
         Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
         Object::CredRm { key } => format!("remove credential {}", cred_id(key)),
-        Object::Enrol { device, until } => format!("enrol {} ({})", short_dev(device), fmt_until(*until)),
+        // The full key: the person confirming compares it with the joining
+        // device's own screen.
+        Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
         Object::Remove { device } => format!("remove device {}", short_dev(device)),
         Object::Freeze { device } => format!("freeze {}", short_dev(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
@@ -1878,6 +1898,7 @@ pub(crate) async fn setup_cmd(
                 "status": "needs_join",
             })).collect::<Vec<_>>(),
             "legacy_key_present": legacy_key_present,
+            "phrase_out_notice": (phrase_out.is_some() && !resumed).then_some(PHRASE_OUT_NOTICE.trim()),
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
             "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
@@ -1894,6 +1915,7 @@ pub(crate) async fn setup_cmd(
         if let Some(ref out_path) = phrase_out {
             if !resumed {
                 ui::say(&format!("  phrase:   written once to {}", out_path.display()));
+                ui::say(&ui::paint(ui::Tone::Warn, PHRASE_OUT_NOTICE));
             }
         }
         if let Some(ref od) = owner_device_pub_hex {
@@ -3209,7 +3231,8 @@ pub(crate) async fn pending_cmd(
                 .iter()
                 .map(|e| Ok((decode_pending_entry(e)?, e.queued_by_name.clone())))
                 .collect::<Result<_>>()?;
-            let notes: Vec<Option<String>> = entries.iter().map(|e| e.note.clone()).collect();
+            let now = now_utc_secs();
+            let notes: Vec<Option<String>> = entries.iter().map(|e| pending_note(e, now)).collect();
             let raw_items: Vec<BatchItem> = items.iter().map(|(i, _)| i.clone()).collect();
             let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
 
@@ -4242,5 +4265,22 @@ mod tests {
         assert_eq!(format_last_heard_ago(700, 1000), "5m ago");
         assert_eq!(format_last_heard_ago(1000, 8200), "2h ago");
         assert_eq!(format_last_heard_ago(1000, 1000 + 3 * 86_400), "3d ago");
+    }
+
+    #[test]
+    fn pending_review_shows_full_enrol_keys_and_entry_age() {
+        let dev = [0x5a; 32];
+        assert!(describe_object(&Object::Enrol { device: dev, until: None }).contains(&device_id(&dev)));
+        let mut e = build_pending_entry(&Object::Enrol { device: dev, until: None }, dev, None).unwrap();
+        e.note = Some("join code; the device calls itself ci".into());
+        e.queued_at = Some(1_000);
+        assert_eq!(
+            pending_note(&e, 1_000 + 2 * 86_400).as_deref(),
+            Some("join code; the device calls itself ci; queued 2d ago")
+        );
+        e.note = None;
+        assert_eq!(pending_note(&e, 1_000 + 7200).as_deref(), Some("queued 2h ago"));
+        e.queued_at = None;
+        assert_eq!(pending_note(&e, 5), None);
     }
 }
