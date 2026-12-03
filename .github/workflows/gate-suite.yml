@@ -28,8 +28,10 @@
 #   lan-discovery-gates.sh     two paired daemons in namespaces with the
 #                              server blocked meet over one switch (beacons),
 #                              a WireGuard tunnel (sweep) and a router
-#                              (remembered addresses); a stranger learns
-#                              nothing from the beacons; lan off fails (sudo)
+#                              (remembered addresses), and re-dial a 1:1 NAT
+#                              peer at its last working path while both-NAT
+#                              stays down; a stranger learns nothing from the
+#                              beacons; lan off fails (sudo)
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
@@ -347,9 +349,10 @@ jobs:
             [cli/tests/shell-gates.sh]=12
             [cli/tests/whoami-candidate-gates.sh]=8
             [cli/tests/warm-hold-idle-gates.sh]=9
-            # 15: per topology learn, reach-lan, send-lan, denied; plus
-            # lan/stranger-blind, wg/on-tunnel, wg/p2p-class.
-            [cli/tests/lan-discovery-gates.sh]=15
+            # 22: per topology learn, reach-lan, send-lan, denied; plus
+            # lan/stranger-blind, wg/on-tunnel, wg/p2p-class, and
+            # nat/path-kept, nat/not-in-hello, nat/both-nat.
+            [cli/tests/lan-discovery-gates.sh]=22
             # 8: pair/join over LAN with the server blocked, the secret on both
             # sides, server-blocked reach and send, wrong code, and lan off.
             [cli/tests/lan-pairing-gates.sh]=8
@@ -409,7 +412,7 @@ jobs:
           # of its setup and a final round trip, so 300 would cut it short.
           declare -A BOUND=(
             [cli/tests/warm-hold-idle-gates.sh]=420
-            [cli/tests/lan-discovery-gates.sh]=900
+            [cli/tests/lan-discovery-gates.sh]=1200
             [cli/tests/lan-pairing-gates.sh]=900
             [cli/tests/daemon-path-gates.sh]=420
             [cli/tests/core-receive-relay-nat-gates.sh]=420

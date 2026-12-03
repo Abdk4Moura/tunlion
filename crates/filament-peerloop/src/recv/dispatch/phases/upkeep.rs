@@ -439,10 +439,19 @@ impl RecvLoop<'_> {
         {
             *last_lan_dial = Some(Instant::now());
             // A temp-file write with an fsync: off the loop, one at a time.
+            // The same job keeps the far address of every working direct
+            // link to a paired device, the path a re-dial without the server
+            // tries (`LanStore::learn_path`).
             if let Some(l) = conn.lan.as_ref() {
                 if lan_state_job.as_ref().is_none_or(|j| j.is_finished()) {
                     let (l, dir) = (l.clone(), host.config_dir());
-                    *lan_state_job = Some(tokio::task::spawn_blocking(move || l.write_state(&dir)));
+                    let paths = crate::lan_glue::direct_paths(conn);
+                    *lan_state_job = Some(tokio::task::spawn_blocking(move || {
+                        for (name, ip) in paths {
+                            l.store.learn_path(&name, ip);
+                        }
+                        l.write_state(&dir)
+                    }));
                 }
             }
             let offline = signaling_down_since.is_some();

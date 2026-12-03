@@ -8586,3 +8586,58 @@ async fn an_unproven_uid_claim_maps_to_no_device() {
     conn.start_direct_fleet("sid-fl2", "fleet-rv").await;
     assert!(conn.direct_pending.contains_key("sid-fl2"), "another device's proof cooled this uid");
 }
+
+/// A live link whose far end is at `remote`.
+struct AtAddr(std::net::SocketAddr, bool);
+#[async_trait::async_trait]
+impl Transport for AtAddr {
+    async fn send_control(&self, _msg: &Value) -> Result<()> {
+        Ok(())
+    }
+    async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    fn max_payload(&self) -> usize {
+        1024
+    }
+    fn is_alive(&self) -> bool {
+        self.1
+    }
+    fn is_dead(&self) -> bool {
+        !self.1
+    }
+    fn idle_ms(&self) -> u64 {
+        0
+    }
+    fn force_close(&self) {}
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.0)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// #931: the path a re-dial without the server tries is the far address of
+/// a live, direct, trusted link to a paired device, and nothing else: not a
+/// relay's address, not a LAN link (its address came from the store), not a
+/// fleet link (no LAN key to re-dial with), not a dead link.
+#[tokio::test]
+async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let at = |a: &str, alive: bool| -> Arc<dyn Transport> { Arc::new(AtAddr(a.parse().unwrap(), alive)) };
+    conn.links.insert("p-vps".into(), direct_link("p-vps", "vps", "vps", at("203.0.113.7:51320", true)));
+    conn.links.insert("p-relay".into(), relay_link("p-relay", "laptop", "laptop", at("198.51.100.9:3478", true)));
+    let mut lan = direct_link("p-lan", "desk", "desk", at("192.168.1.4:47821", true));
+    lan.direct_route = filament_transport::lan::ROUTE_LAN;
+    conn.links.insert("p-lan".into(), lan);
+    let mut fleet = direct_link("p-fleet", "sibling", "sibling", at("198.51.100.20:4000", true));
+    fleet.trusted = false;
+    conn.links.insert("p-fleet".into(), fleet);
+    conn.links.insert("p-dead".into(), direct_link("p-dead", "gone", "gone", at("203.0.113.8:4000", false)));
+    let paths = crate::lan_glue::direct_paths(&conn);
+    assert_eq!(paths, vec![("vps".to_string(), "203.0.113.7".parse::<std::net::IpAddr>().unwrap())]);
+}
