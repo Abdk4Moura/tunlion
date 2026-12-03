@@ -2097,15 +2097,11 @@ impl Peer {
         if same_host {
             return Some("direct over lo".into());
         }
-        // Resolve the LOCAL address to a real interface name. A reflexive
-        // local candidate names the NAT mapping, so use its base, or failing
-        // that the source address the OS routes to the remote from.
-        let iface_addr = selected_local_iface_addr(
+        let iface_addr = carrying_iface_addr(
             pair.local.typ,
             &pair.local.address,
             &pair.local.related_address,
-            &pair.remote.address,
-            pair.remote.port,
+            routed_source(&pair.remote.address, pair.remote.port),
         );
         let iface = resolve_iface_name(&iface_addr);
         if is_tailscale_addr(&pair.local.address) || is_tailscale_addr(&pair.remote.address) {
@@ -2373,26 +2369,30 @@ pub fn local_iface_addr(typ: RTCIceCandidateType, address: &str, related: &str) 
     }
 }
 
-/// `local_iface_addr`, plus the last resort for a reflexive candidate with no
-/// usable base: the source address the OS routes to the remote from.
-pub fn selected_local_iface_addr(
+/// The address whose interface CARRIES a selected pair (#926): the source the
+/// OS routes to the remote from (`routed`), which is the interface packets
+/// leave by. The local candidate's own address names where the socket is
+/// bound, which is not always where the packets go: a host candidate on a
+/// Docker bridge (172.17.0.1) reaches a peer on another host through eth0,
+/// masqueraded, and was shown as "direct over docker0" while the direct QUIC
+/// path to the same peer said eth0. Without a routed source (the remote is
+/// not an address, or the lookup failed) the candidate's interface address
+/// stands in. Pure: the caller does the lookup.
+pub fn carrying_iface_addr(
     typ: RTCIceCandidateType,
     address: &str,
     related: &str,
-    remote_address: &str,
-    remote_port: u16,
+    routed: Option<std::net::IpAddr>,
 ) -> String {
-    let addr = local_iface_addr(typ, address, related);
-    let reflexive = matches!(typ, RTCIceCandidateType::Srflx | RTCIceCandidateType::Prflx);
-    if !reflexive || addr != address {
-        return addr;
-    }
+    routed.map_or_else(|| local_iface_addr(typ, address, related), |ip| ip.to_string())
+}
+
+/// The source address the OS routes to `remote_address:remote_port` from.
+pub fn routed_source(remote_address: &str, remote_port: u16) -> Option<std::net::IpAddr> {
     remote_address
         .parse::<std::net::IpAddr>()
         .ok()
         .and_then(|ip| source_ip_for(std::net::SocketAddr::new(ip, remote_port)))
-        .map(|ip| ip.to_string())
-        .unwrap_or(addr)
 }
 
 /// The concrete endpoints of a selected ICE candidate pair, for path display.
@@ -2474,7 +2474,9 @@ pub async fn describe_path(t: &dyn Transport, peer: Option<&Peer>) -> PathInfo {
             if let Ok(rip) = pp.remote_ip.parse::<std::net::IpAddr>() {
                 info.class = Some(crate::hooks::ip_class(rip));
             }
-            if let Ok(lip) = pp.local_ip.parse::<std::net::IpAddr>() {
+            let carrying = routed_source(&pp.remote_ip, pp.remote_port)
+                .or_else(|| pp.local_ip.parse::<std::net::IpAddr>().ok());
+            if let Some(lip) = carrying {
                 if let Some((n, v)) = crate::hooks::iface_for_ip(lip) {
                     info.iface = Some(n);
                     info.vpn = v;

@@ -325,7 +325,7 @@ mod imp {
                 .await;
             return;
         }
-        let route = if link.direct { link.direct_route } else { "relay" };
+        let route = crate::daemon_ctl::link_route(link).await;
         let log = conn.log.clone();
         let probes = probes.clone();
         conn.log.debug(&format!(

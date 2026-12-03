@@ -266,13 +266,9 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     // connect to this peer on the next cycle if it drops)
     let link = conn.link(&pid);
     let direct = link.map(|l| l.direct).unwrap_or(false);
-    let route = if direct {
-        link.map(|l| l.direct_route.to_string())
-            .unwrap_or_else(|| "direct".into())
-    } else if let Some(p) = link.and_then(|l| l.peer.clone()) {
-        p.route().await.unwrap_or_else(|| "relay".into())
-    } else {
-        "relay".to_string()
+    let route = match link {
+        Some(l) => link_route(l).await,
+        None => "relay".to_string(),
     };
     // Path detail: name the interface the link's local end sits on, classify the
     // remote address, and (for webrtc) report the candidate types + whether the
@@ -322,14 +318,37 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     });
 }
 
+/// The route word for a link, the same in every daemon reply that carries
+/// one (`reach`, `list-warm`, a warm send). A direct QUIC link has its own
+/// label; a WebRTC link's path is whatever its selected ICE pair is, which is
+/// "direct over <iface>" unless TURN carries it (#944: `list-warm` called
+/// every link that was not direct QUIC "relay"). A pair that cannot be read
+/// right now stays "relay", as the warm ping always answered.
+pub async fn link_route(link: &crate::conn::Link) -> String {
+    let ice = match (&link.peer, link.direct) {
+        (Some(p), false) => p.route().await,
+        _ => None,
+    };
+    route_label(link.direct, link.direct_route, ice)
+}
+
+/// [`link_route`]'s decision. Pure.
+pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> String {
+    if direct {
+        direct_route.to_string()
+    } else {
+        ice.unwrap_or_else(|| net::ROUTE_RELAY.to_string())
+    }
+}
+
 /// Return only links the daemon already holds. This is deliberately passive:
 /// devices listing must never establish, ping, or otherwise wake a peer.
+/// Reading a link's selected ICE pair is local state, not a peer round trip.
 #[cfg(unix)]
 pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
-    let links: Vec<Value> = conn
-        .links
-        .iter()
-        .filter_map(|(pid, link)| {
+    let mut links: Vec<Value> = Vec::new();
+    for (pid, link) in conn.links.iter() {
+        let entry = (|| {
             let name = link.verified_name.as_deref()?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
@@ -350,15 +369,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "name": name,
                 "warm": true,
                 "direct": link.direct,
-                "route": if link.direct { link.direct_route } else { "relay" },
                 "remote_addr": transport.remote_addr().map(|a| a.to_string()),
                 "rtt_ms": transport.rtt_ms(),
                 "verified": name,
                 "path": Value::Null,
                 "pid": pid,
             }))
-        })
-        .collect();
+        })();
+        if let Some(mut entry) = entry {
+            entry["route"] = json!(link_route(link).await);
+            links.push(entry);
+        }
+    }
     req.reply(&json!({ "ok": true, "links": links })).await;
 }
 
@@ -872,6 +894,23 @@ pub async fn handle_warm_pty_reason(req: control::Req) {
         }
         Some(reason) => req.reply(&json!({ "ok": true, "reason": reason })).await,
         None => req.reply(&json!({ "ok": true })).await,
+    }
+}
+
+#[cfg(test)]
+mod route_label_tests {
+    use super::route_label;
+
+    /// #944: a WebRTC link whose selected pair is direct is not "relay".
+    #[test]
+    fn a_webrtc_link_is_named_by_its_selected_pair() {
+        assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into())), "direct over eth0");
+        assert_eq!(route_label(false, "direct-quic", Some("relay".into())), "relay");
+        // Unreadable pair: the warm ping's long-standing answer.
+        assert_eq!(route_label(false, "direct-quic", None), "relay");
+        // A direct QUIC link keeps its own label; no ICE pair is consulted.
+        assert_eq!(route_label(true, "direct-quic", Some("relay".into())), "direct-quic");
+        assert_eq!(route_label(true, "lan", None), "lan");
     }
 }
 

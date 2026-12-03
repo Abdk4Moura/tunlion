@@ -871,7 +871,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     /// Publish the current invocation's signaling health for observational
     /// callers (`status`/`doctor`). The loop owns the state; this is a cache.
-    fn report_signaling(&self, _snapshot: Value) {}
+    fn report_signaling(&self, _health: &crate::recv::signaling_health::Health) {}
     /// The `launch` object of a daemon status reply: how this host was started,
     /// in the effective form the host's own `up` comparison reads.
     ///
