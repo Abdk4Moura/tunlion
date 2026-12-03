@@ -129,6 +129,9 @@ impl RecvLoop<'_> {
                                 req,
                                 newly_cut_devices: Vec::new(),
                                 gossip_messages: Vec::new(),
+                                authkey_channels: std::collections::BTreeSet::new(),
+                                mesh_channel: None,
+                                lapsed_devices: Vec::new(),
                             };
                         }
                         match cache.with_store(&config_dir, |ps| {
@@ -147,8 +150,9 @@ impl RecvLoop<'_> {
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
                             let live: Vec<(String, [u8; 32])> = connected
-                                .into_iter()
+                                .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
+                                .cloned()
                                 .collect();
                             let gossip_messages =
                                 crate::access_store::build_gossip_fingerprints(
@@ -157,9 +161,48 @@ impl RecvLoop<'_> {
                                     &live,
                                     now,
                                 );
-                            Ok((newly_cut_devices, privs, held, ps.revision(), now, gossip_messages))
+                            let ak_chans: std::collections::BTreeSet<String> =
+                                crate::authkey_access::active_authkey_channels(
+                                    ps.store(),
+                                    self_key.as_ref(),
+                                    ps.local_state(),
+                                    now,
+                                )
+                                .into_iter()
+                                .collect();
+                            let mesh_ch = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                            let candidate_keys: Vec<[u8; 32]> =
+                                connected.iter().map(|(_, k)| *k).collect();
+                            let lapsed_devices = crate::authkey_access::lapsed_key_joined_devices(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                &candidate_keys,
+                                now,
+                            );
+                            Ok((
+                                newly_cut_devices,
+                                privs,
+                                held,
+                                ps.revision(),
+                                now,
+                                gossip_messages,
+                                ak_chans,
+                                mesh_ch,
+                                lapsed_devices,
+                            ))
                         }) {
-                            Ok((newly_cut_devices, privs, held, rev, now, gossip_messages)) => {
+                            Ok((
+                                newly_cut_devices,
+                                privs,
+                                held,
+                                rev,
+                                now,
+                                gossip_messages,
+                                authkey_channels,
+                                mesh_channel,
+                                lapsed_devices,
+                            )) => {
                                 cache.set_snapshots_for_rev(
                                     crate::access_store::CutSnapshot::Active(
                                         newly_cut_devices.iter().copied().collect(),
@@ -173,6 +216,9 @@ impl RecvLoop<'_> {
                                     req,
                                     newly_cut_devices,
                                     gossip_messages,
+                                    authkey_channels,
+                                    mesh_channel,
+                                    lapsed_devices,
                                 }
                             }
                             Err(_) => {
@@ -181,6 +227,9 @@ impl RecvLoop<'_> {
                                     req,
                                     newly_cut_devices: Vec::new(),
                                     gossip_messages: Vec::new(),
+                                    authkey_channels: std::collections::BTreeSet::new(),
+                                    mesh_channel: None,
+                                    lapsed_devices: Vec::new(),
                                 }
                             }
                         }
@@ -191,13 +240,42 @@ impl RecvLoop<'_> {
                     // removes it now instead of at the end of its
                     // offline budget. Bounded per link.
                     let mut told = 0usize;
+                    let mut depart_frames = Vec::new();
                     if let Some(frame) = ports.identity.ephemeral_depart_frame() {
+                        depart_frames.push(frame);
+                    }
+                    let config_dir = host.config_dir();
+                    if !config_dir.as_os_str().is_empty()
+                        && crate::access_store::PersistentAccessStore::exists(&config_dir)
+                    {
+                        if let Some(self_key) = host.device_pubkey_bytes() {
+                            let now = crate::access_store::now_utc_secs();
+                            let is_eph = access_cache
+                                .with_store(&config_dir, |ps| {
+                                    Ok(crate::authkey_access::is_self_ephemeral_key_joined(
+                                        ps.store(),
+                                        &self_key,
+                                        ps.local_state(),
+                                        now,
+                                    ))
+                                })
+                                .unwrap_or(false);
+                            if is_eph {
+                                depart_frames.push(crate::authkey_access::build_depart_msg(
+                                    &self_key,
+                                    now,
+                                    |m| host.device_sign_bytes(m).map(|s| s.to_vec()).unwrap_or_default(),
+                                ));
+                            }
+                        }
+                    }
+                    for frame in &depart_frames {
                         for l in conn.links.values() {
                             let Some(t) = l.transport.as_ref().filter(|t| t.is_alive()) else {
                                 continue;
                             };
                             let sent = tokio::time::timeout(Duration::from_secs(2), async {
-                                let ok = t.send_control(&frame).await.is_ok();
+                                let ok = t.send_control(frame).await.is_ok();
                                 let _ = t.flush().await;
                                 ok
                             })

@@ -713,6 +713,7 @@ fn access_vectors_replay_through_bridge_store() {
     let verifier = ReplayVerifier;
 
     let mut replayed = 0usize;
+    let mut authkey_rows = 0usize;
     let mut linked_mesh_checked = 0usize;
     let mut reasons = BTreeMap::new();
     let mut mismatches = Vec::new();
@@ -726,6 +727,9 @@ fn access_vectors_replay_through_bridge_store() {
         let is_linked_mesh = target_name == "bob" || subject_name == "bob";
 
         let objs = r["objects"].as_array().unwrap();
+        if objs.iter().any(|o| o[0].as_str() == Some("authkey")) {
+            authkey_rows += 1;
+        }
         let genesis = objs
             .iter()
             .find(|o| o.as_array().unwrap()[0].as_str() == Some("genesis"))
@@ -817,6 +821,9 @@ fn access_vectors_replay_through_bridge_store() {
     );
     assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
     assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    // Auth-key rows (real redemption signatures, recorder and use-count
+    // rules, ephemeral departures) are part of the replay, not skipped.
+    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

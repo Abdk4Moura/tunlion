@@ -2100,12 +2100,22 @@ impl PersistentAccessStore {
         store_has_enrol(&self.store, self_key)
     }
 
+    /// Enrolled with owner proof, or holding a recorded auth-key redemption of
+    /// its own (a key-joined device). Whether that membership is live is the
+    /// engine's question; this is the structural check activation needs.
+    pub fn is_self_member(&self, self_key: &DeviceKey) -> bool {
+        self.is_self_enrolled(self_key)
+            || self.store.of_kind(Kind::Redeem).any(
+                |(_, s)| matches!(s.object, Object::Redeem { device, .. } if device == *self_key),
+            )
+    }
+
     /// Atomically mark this access store active once genesis, mesh, self-enrol,
     /// and completed setup are all present.
     pub fn activate_for(&self, self_key: &DeviceKey) -> Result<()> {
         if self.store.of_kind(Kind::Genesis).next().is_none()
             || self.store.of_kind(Kind::Mesh).next().is_none()
-            || !self.is_self_enrolled(self_key)
+            || !self.is_self_member(self_key)
         {
             bail!("cannot activate access store before genesis, mesh, and self enrolment exist");
         }
@@ -2126,7 +2136,7 @@ impl PersistentAccessStore {
     pub fn mark_setup_complete_and_activate(&mut self, self_key: &DeviceKey) -> Result<()> {
         if self.store.of_kind(Kind::Genesis).next().is_none()
             || self.store.of_kind(Kind::Mesh).next().is_none()
-            || !self.is_self_enrolled(self_key)
+            || !self.is_self_member(self_key)
         {
             bail!("cannot activate access store before genesis, mesh, and self enrolment exist");
         }
@@ -3031,7 +3041,10 @@ pub fn repair_store(
 
     let valid_store = store.of_kind(Kind::Genesis).next().is_some()
         && store.of_kind(Kind::Mesh).next().is_some()
-        && store_has_enrol(&store, self_key);
+        && (store_has_enrol(&store, self_key)
+            || store.of_kind(Kind::Redeem).any(
+                |(_, s)| matches!(s.object, Object::Redeem { device, .. } if device == *self_key),
+            ));
 
     if was_active && !valid_store {
         bail!(

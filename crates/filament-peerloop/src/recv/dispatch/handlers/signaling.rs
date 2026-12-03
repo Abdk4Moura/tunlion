@@ -69,6 +69,11 @@ impl RecvLoop<'_> {
                 daemon,
                 ..
             },
+            reads: StoreReads {
+                ref authkey_channels,
+                ref mesh_root_channel,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -101,6 +106,13 @@ impl RecvLoop<'_> {
                 if let Some(l) = conn.link_mut(&pid) {
                     l.expected_secret = Some((name, secret));
                 }
+            } else if p["channel"].as_str().is_some_and(|ch| {
+                authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch)
+            }) {
+                let pid = p["id"].as_str().unwrap_or_default().to_string();
+                conn.file_roster_entry(p);
+                let r = conn.maybe_adopt(p, true).await;
+                peer_step(daemon, &pid, "access channel digest adoption", r, log.as_ref())?;
             } else if let Some(uk) = host.user_key() {
                 let enroll_channel =
                     ports.identity.enroll_channel(&uk.public_key_bytes());
@@ -527,6 +539,11 @@ impl RecvLoop<'_> {
                 ref l3,
                 ..
             },
+            reads: StoreReads {
+                ref authkey_channels,
+                ref mesh_root_channel,
+                ..
+            },
             ticks: Ticks {
                 ref mut last_warm_hold_tick,
                 ..
@@ -746,6 +763,12 @@ impl RecvLoop<'_> {
             }
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "fleet adoption", r, log.as_ref())?;
+        } else if v["channel"].as_str().is_some_and(|ch| {
+            authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch)
+        }) {
+            let pid = v["id"].as_str().unwrap_or_default().to_string();
+            let r = conn.maybe_adopt(&v, true).await;
+            peer_step(daemon, &pid, "access channel adoption", r, log.as_ref())?;
         } else if let Some(uk) = host.user_key() {
             // Enrollment channel: an ephemeral device appeared on
             // enroll_channel(own_owner_pub). Dial it (channel-presence

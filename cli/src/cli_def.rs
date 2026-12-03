@@ -45,6 +45,8 @@ COMMANDS
     devices                list your known devices
     owner                  inspect or manage owner credentials (passkeys, phrase)
     pending                review and confirm queued owner changes
+    key create             an auth key; a device joins with `up --auth-key <token>`
+    keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
     dashboard              devices, people, codes and asks in your browser
     promote / demote       move a device a step: cut off, paired, your device, + shell
@@ -182,7 +184,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests, setup, owner, pending and update. Any other command refuses
+    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -274,6 +276,17 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: Option<PendingAction>,
     },
+    /// Create or revoke auth keys: a device presenting one joins your mesh
+    /// into the key's groups only (`tunlion up --auth-key <token>`).
+    ///
+    ///   tunlion key create --group ci --reusable --ephemeral --expires 30d
+    ///   tunlion key revoke <key-id>
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// List auth keys: groups, uses, expiry, and the devices each one joined.
+    Keys,
     // ── Share ───────────────────────────────────────────────────────
     /// Send files or directories to a peer (browser or CLI).
     ///
@@ -565,6 +578,15 @@ pub(crate) enum Cmd {
         /// flag is ignored.
         #[arg(long, value_name = "PATH")]
         authkey_file: Option<PathBuf>,
+        /// Join a mesh with an auth key (a tlk_ token from `tunlion key
+        /// create`) when this device is in none, then serve. Also read from
+        /// --auth-key-file (`-` for stdin) or TUNLION_AUTH_KEY. Never printed
+        /// and never passed on to the daemon.
+        #[arg(long, value_name = "TOKEN", conflicts_with = "auth_key_file")]
+        auth_key: Option<String>,
+        /// Read the auth key (tlk_ token) from this file, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        auth_key_file: Option<PathBuf>,
         /// Serve a shell to ANY paired (proof-verified) device, with no per-device
         /// `grant`: `tunlion shell <this>` (interactive), `tunlion exec <this> -- cmd`
         /// (one command) and `tunlion shell <this> --ssh` (real ssh). Enables the
@@ -1349,6 +1371,43 @@ pub(crate) struct OwnerAuthArgs {
     pub(crate) passkey: Option<String>,
 }
 
+/// `tunlion key ...`: auth keys (owner proof).
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum KeyAction {
+    /// Create an auth key with owner proof. Prints its tlk_ token once.
+    Create {
+        /// A group the joining devices go into (repeatable). Key-joined
+        /// devices are in these groups only, never in Everyone.
+        #[arg(long = "group", value_name = "NAME")]
+        groups: Vec<String>,
+        /// How many devices may join with it (default 1).
+        #[arg(long, value_name = "N")]
+        uses: Option<u64>,
+        /// Any number of devices may join with it until it expires.
+        #[arg(long)]
+        reusable: bool,
+        /// When it stops admitting: a duration (30d, 12h) or a UTC date
+        /// (2026-12-31). Default 90d.
+        #[arg(long, value_name = "WHEN")]
+        expires: Option<String>,
+        /// A joined device's membership ends on `tunlion down`, or after 30
+        /// minutes in which no owner-enrolled member hears from it.
+        #[arg(long)]
+        ephemeral: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Revoke an auth key: no new device can join with it. Devices it already
+    /// joined stay until you remove them.
+    Revoke {
+        /// The key ID (16 hex characters, from `tunlion keys`).
+        #[arg(value_name = "KEY_ID")]
+        key_id: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+}
+
 /// `tunlion owner ...`: credential management (never batched).
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum OwnerAction {
@@ -1627,6 +1686,7 @@ mod tests {
                 "sync" => vec!["sync", ".", "laptop:dir"],
                 "skill" => vec!["skill", "show"],
                 "update" => vec!["update", "--check"],
+                "key" => vec!["key", "revoke", "0011223344556677"],
                 other => vec![other],
             }
         }
