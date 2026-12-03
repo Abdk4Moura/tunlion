@@ -2,6 +2,38 @@
 
 use super::*;
 
+pub(in crate::recv::dispatch) fn cut_control_refusal_frame(v: &Value) -> Value {
+    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+    let mut f = match v["type"].as_str() {
+        Some("shell-bootstrap") => json!({
+            "type": "shell-bootstrap-deny",
+            "reason": refusal.reason,
+        }),
+        Some("identity-cert-renew-request") => json!({
+            "type": "identity-cert-renew-error",
+            "reason": refusal.reason,
+        }),
+        Some("identity-auth-key-enroll-request") => json!({
+            "type": "identity-auth-key-enroll-error",
+            "reason": refusal.reason,
+        }),
+        Some("l2-open" | "mount-open" | "sync-open" | "ssh-sign-request") => {
+            let sid = l2::wire_sid(v).unwrap_or(0);
+            json!({
+                "type": "l2-close",
+                "sid": sid,
+                "err": refusal.reason,
+            })
+        }
+        _ => json!({
+            "type": "link-revoked",
+            "reason": refusal.reason,
+        }),
+    };
+    refusal.annotate(&mut f);
+    f
+}
+
 impl RecvLoop<'_> {
     /// `Ev::Control`: a control message on a link, by its `type`.
     pub(in crate::recv::dispatch) async fn on_control(
@@ -10,55 +42,20 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
-        let msg_ty = v["type"].as_str();
-        if msg_ty.is_some_and(|ty| {
-            matches!(
-                ty,
-                "l2-open"
-                    | "mount-open"
-                    | "sync-open"
-                    | "ssh-sign-request"
-                    | "shell-bootstrap"
-                    | "identity-cert-renew-request"
-                    | "identity-auth-key-enroll-request"
-            )
-        }) {
-            if let Some(dk) = self.peer_device_key(&pid) {
-                if self.reads.access_cache.is_peer_cut(&dk) {
-                    if let Some(t) = self.conn.transport_of(&pid) {
-                        let refusal = crate::refusal::Refusal::new(
-                            crate::refusal::Code::CertRevoked,
-                            None,
-                        );
-                        let mut f = match msg_ty {
-                            Some("shell-bootstrap") => json!({
-                                "type": "shell-bootstrap-deny",
-                                "reason": refusal.reason,
-                            }),
-                            Some("identity-cert-renew-request") => json!({
-                                "type": "identity-cert-renew-error",
-                                "reason": refusal.reason,
-                            }),
-                            Some("identity-auth-key-enroll-request") => json!({
-                                "type": "identity-auth-key-enroll-response",
-                                "accepted": false,
-                                "reason": refusal.reason,
-                            }),
-                            _ => {
-                                let sid = l2::wire_sid(&v).unwrap_or(0);
-                                json!({
-                                    "type": "l2-close",
-                                    "sid": sid,
-                                    "err": refusal.reason,
-                                })
-                            }
-                        };
-                        refusal.annotate(&mut f);
-                        let _ = t.send_control(&f).await;
-                    }
-                    let _ = self.enforce_peer_not_cut(&pid, &dk).await;
-                    return Ok(Step::NextPass);
+        let view = self.conn.store_view();
+        if let Some(l) = self.conn.link_mut(&pid) {
+            if l.identity_device_pub.is_none() && l.verified_name.is_some() {
+                crate::identity::resolve_peer_identity_in(l, view.as_deref());
+            }
+        }
+        if let Some(dk) = self.peer_device_key(&pid) {
+            if self.reads.access_cache.is_peer_cut(&dk) {
+                if let Some(t) = self.conn.transport_of(&pid) {
+                    let f = cut_control_refusal_frame(&v);
+                    let _ = t.send_control(&f).await;
                 }
+                let _ = self.enforce_peer_not_cut(&pid, &dk).await;
+                return Ok(Step::NextPass);
             }
         }
         Ok(match {
@@ -476,5 +473,32 @@ impl RecvLoop<'_> {
             Some("file-end") => self.on_file_end(pid, v).await?,
             _ => Step::Proceed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_control_refuses_all_message_types_by_default() {
+        for (ty, expected_reply) in [
+            ("l2-open", "l2-close"),
+            ("mount-open", "l2-close"),
+            ("sync-open", "l2-close"),
+            ("ssh-sign-request", "l2-close"),
+            ("shell-bootstrap", "shell-bootstrap-deny"),
+            ("identity-cert-renew-request", "identity-cert-renew-error"),
+            ("identity-auth-key-enroll-request", "identity-auth-key-enroll-error"),
+            ("pair-intro", "link-revoked"),
+            ("fleet-rendezvous", "link-revoked"),
+            ("fleet-grants", "link-revoked"),
+            ("wg-key", "link-revoked"),
+            ("worker-ports", "link-revoked"),
+            ("depart", "link-revoked"),
+        ] {
+            let f = cut_control_refusal_frame(&json!({"type": ty, "sid": 7}));
+            assert_eq!(f["type"].as_str(), Some(expected_reply), "for {ty}: {f}");
+        }
     }
 }

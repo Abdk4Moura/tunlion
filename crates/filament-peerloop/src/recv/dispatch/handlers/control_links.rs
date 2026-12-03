@@ -226,16 +226,144 @@ impl RecvLoop<'_> {
         let Some(msg) = crate::access_store::GossipMsg::from_json(&v) else {
             return;
         };
-        if !crate::access_store::gossip_msg_has_safety_object(&msg)
+        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+        if !self
+            .reads
+            .access_cache
+            .has_verified_privileged_safety_object(&msg, &verifier)
             && !allow_gossip_rate(&mut self.reads.gossip_rate, &pid)
         {
             self.log.debug(&format!("access gossip: rate-limited {pid}"));
             return;
         }
         let config_dir = self.host.config_dir();
-        if config_dir.as_os_str().is_empty()
-            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
-        {
+        if config_dir.as_os_str().is_empty() {
+            return;
+        }
+        if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
+            if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
+                return;
+            }
+            if !self.conn.link(&pid).is_some_and(|l| l.fleet_proven()) {
+                return;
+            }
+            let Some(self_key) = self.host.device_pubkey_bytes() else {
+                return;
+            };
+            match msg {
+                crate::access_store::GossipMsg::Fingerprint { root, .. } => {
+                    let reply = crate::access_store::GossipMsg::Fingerprint {
+                        root,
+                        fp: [0u8; 32],
+                        count: 0,
+                        history_head: None,
+                    }
+                    .to_json();
+                    self.reads.store_lane.write(move || StoreDone::GossipOutbound {
+                        messages: vec![(pid, reply)],
+                    });
+                }
+                crate::access_store::GossipMsg::Buckets { root, buckets, .. } => {
+                    let mut messages = Vec::new();
+                    for (b, fp) in buckets.iter().enumerate() {
+                        if *fp != [0u8; 32] {
+                            let hmsg = crate::access_store::GossipMsg::Hashes {
+                                root,
+                                bucket: b as u8,
+                                hashes: Vec::new(),
+                            };
+                            messages.push((pid.clone(), hmsg.to_json()));
+                        }
+                    }
+                    if !messages.is_empty() {
+                        self.reads
+                            .store_lane
+                            .write(move || StoreDone::GossipOutbound { messages });
+                    }
+                }
+                crate::access_store::GossipMsg::Objects { root, objects } => {
+                    let stage = self.reads.bootstrap_objects.entry(root).or_default();
+                    for obj in objects {
+                        if stage.len() >= crate::access_store::MAX_STORE_OBJECTS {
+                            break;
+                        }
+                        stage.push(obj);
+                    }
+                    let staged = stage.clone();
+                    let connected = self.connected_device_peers();
+                    let cache = self.reads.access_cache.clone();
+                    let log = self.log.clone();
+                    self.reads.store_lane.write(move || {
+                        let now = crate::access_store::now_utc_secs();
+                        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+                        match crate::access_store::try_bootstrap_from_objects(
+                            &config_dir,
+                            &self_key,
+                            root,
+                            &staged,
+                            now,
+                            &verifier,
+                        ) {
+                            Ok(Some(ps)) => {
+                                cache.invalidate();
+                                let newly_cut_devices = crate::access_store::all_cut_devices(
+                                    ps.store(),
+                                    Some(&self_key),
+                                    ps.local_state(),
+                                    now,
+                                );
+                                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                                    newly_cut_devices.iter().copied().collect();
+                                let privs = crate::access_store::privileged_signers(
+                                    ps.store(),
+                                    Some(&self_key),
+                                    ps.local_state(),
+                                    now,
+                                );
+                                cache.set_snapshots_for_rev(
+                                    crate::access_store::CutSnapshot::Active(cuts),
+                                    privs,
+                                    ps.revision(),
+                                    now,
+                                );
+                                let inserted = ps.store().len();
+                                let fp_msg = crate::access_store::make_fingerprint_msg(
+                                    ps.store(),
+                                    Some(&self_key),
+                                    crate::access_store::GossipPeerScope::OwnerEnrolled,
+                                    now,
+                                )
+                                .to_json();
+                                let others: Vec<(String, [u8; 32])> = connected
+                                    .into_iter()
+                                    .filter(|(p, k)| *p != pid && !newly_cut_devices.contains(k))
+                                    .take(4)
+                                    .collect();
+                                let propagate_to = crate::access_store::build_gossip_fingerprints(
+                                    &ps,
+                                    Some(self_key),
+                                    &others,
+                                    now,
+                                );
+                                StoreDone::GossipApplied {
+                                    pid,
+                                    outgoing: vec![fp_msg],
+                                    inserted,
+                                    newly_cut_devices,
+                                    tamper_alert: None,
+                                    propagate_to,
+                                }
+                            }
+                            Ok(None) => StoreDone::GossipOutbound { messages: Vec::new() },
+                            Err(e) => {
+                                log.debug(&format!("access bootstrap failed: {e}"));
+                                StoreDone::GossipOutbound { messages: Vec::new() }
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
             return;
         }
         let self_key = self.host.device_pubkey_bytes();
@@ -262,9 +390,20 @@ impl RecvLoop<'_> {
                         ps.local_state(),
                         now,
                     );
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
-                        cuts.iter().copied().collect(),
-                    ));
+                    let privs = crate::access_store::privileged_signers(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    );
+                    cache.set_snapshots_for_rev(
+                        crate::access_store::CutSnapshot::Active(
+                            cuts.iter().copied().collect(),
+                        ),
+                        privs,
+                        ps.revision(),
+                        now,
+                    );
                     cuts
                 } else {
                     Vec::new()
@@ -493,7 +632,9 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
             if let Some(err) = sign_err {
                 anyhow::bail!("device signing failed: {err}");
             }
-            res?;
+            if res?.is_none() {
+                return Ok(Vec::new());
+            }
             let owner_peers: Vec<(String, [u8; 32])> = connected
                 .into_iter()
                 .filter(|(_, k)| {

@@ -401,21 +401,32 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) {
+        {
+            let RecvLoop {
+                ref mut ports,
+                ref mut conn,
+                ..
+            } = *self;
+            let conn = &mut **conn;
+            // Daemon receives the enrollment response with possession proofs.
+            // Must have a pending challenge nonce for this peer.
+            ports
+                .identity
+                .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
+                .await;
+        }
+        if let Some(dk) = self.peer_device_key(&pid) {
+            if self.enforce_peer_not_cut(&pid, &dk).await {
+                return;
+            }
+        }
         let RecvLoop {
             ref host,
-            ref mut ports,
-            ref mut conn,
+            ref ports,
             ref mut sess,
             ref mut devices,
             ..
         } = *self;
-        let conn = &mut **conn;
-        // Daemon receives the enrollment response with possession proofs.
-        // Must have a pending challenge nonce for this peer.
-        ports
-            .identity
-            .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
-            .await;
         // A successful join adds a reconnect secret. Refresh the
         // daemon's live channel set immediately; waiting for restart
         // would make the persisted ceiling correct but unreachable.

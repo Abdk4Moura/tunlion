@@ -1477,6 +1477,8 @@ async fn recv_run(
         host.device_pubkey_bytes().as_ref(),
         crate::access_store::now_utc_secs(),
     );
+    conn.set_access_cache(access_cache.clone());
+    let bootstrap_objects: HashMap<tunlion_objects::Hash, Vec<Vec<u8>>> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
 
@@ -1646,6 +1648,7 @@ async fn recv_run(
             read_losses,
             lane_watch,
             access_cache,
+            bootstrap_objects,
             gossip_rate,
             denied_history_rate,
         },

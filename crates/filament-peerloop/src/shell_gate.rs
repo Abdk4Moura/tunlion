@@ -168,12 +168,13 @@ pub fn peer_authz(conn: &mut Conn, pid: &str) -> PeerAuthz {
             ak_caps = Some(access.ceiling.clone());
         }
     }
+    let access_cut = idev.is_some_and(|dk| conn.is_peer_cut(&dk));
     PeerAuthz {
         binding: link
             .map(|l| l.identity_binding)
             .unwrap_or(BindingStrength::None),
         expires,
-        cert_revoked: host.cert_revoked_for(idev.as_ref()),
+        cert_revoked: host.cert_revoked_for(idev.as_ref()) || access_cut,
         ak_caps,
         idev,
         iusr,
@@ -1237,5 +1238,19 @@ mod pair_wiring_tests {
         host.grant("shell");
         host.revoked.store(true, Ordering::Relaxed);
         assert!(scope.withdrawn(host.as_ref()), "a record revoked on disk ends it");
+    }
+
+    #[tokio::test]
+    async fn peer_authz_marks_lazily_resolved_cut_peer_as_revoked() {
+        let host = Arc::new(PairHost::default());
+        let (mut conn, _far) = pair_conn(host.clone()).await;
+        let cut_key = conn.link(PID).unwrap().identity_device_pub.unwrap();
+        let cache = crate::access_store::SharedAccessStore::new();
+        cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+            std::iter::once(cut_key).collect(),
+        ));
+        conn.set_access_cache(cache);
+        let authz = peer_authz(&mut conn, PID);
+        assert!(authz.cert_revoked, "cut peer must report cert_revoked in peer_authz");
     }
 }

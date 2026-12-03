@@ -926,6 +926,7 @@ pub struct Conn {
     /// it when dropped, so a view never outlives the handler it was read for
     /// (nothing else the loop runs, `pump_builds` say, can see it).
     store_view: Arc<std::sync::Mutex<Option<Arc<StoreView>>>>,
+    access_cache: crate::access_store::SharedAccessStore,
 }
 
 /// The scope of a [`StoreView`] set on a [`Conn`]: dropping it clears the
@@ -1261,7 +1262,16 @@ impl Conn {
             host,
             present: Arc::new(NoScreen),
             store_view: Default::default(),
+            access_cache: crate::access_store::SharedAccessStore::new(),
         }
+    }
+
+    pub fn set_access_cache(&mut self, cache: crate::access_store::SharedAccessStore) {
+        self.access_cache = cache;
+    }
+
+    pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {
+        self.access_cache.is_peer_cut(device_pub)
     }
 
     /// Install the session's terminal presentation. The constructor leaves the

@@ -442,8 +442,17 @@ impl RecvLoop<'_> {
                     )
                     .into_iter()
                     .collect();
+                let privs = crate::access_store::privileged_signers(
+                    ps.store(),
+                    self_key.as_ref(),
+                    ps.local_state(),
+                    now,
+                );
                 Ok((
                     cuts,
+                    privs,
+                    ps.revision(),
+                    now,
                     crate::access_store::build_gossip_fingerprints(
                         ps,
                         self_key,
@@ -452,8 +461,13 @@ impl RecvLoop<'_> {
                     ),
                 ))
             }) {
-                Ok((cuts, msgs)) => {
-                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(cuts));
+                Ok((cuts, privs, rev, now, msgs)) => {
+                    cache.set_snapshots_for_rev(
+                        crate::access_store::CutSnapshot::Active(cuts),
+                        privs,
+                        rev,
+                        now,
+                    );
                     msgs
                 }
                 Err(_) => {

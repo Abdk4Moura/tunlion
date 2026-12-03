@@ -150,6 +150,7 @@ pub(super) struct StoreReads {
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
+    pub(super) bootstrap_objects: HashMap<tunlion_objects::Hash, Vec<Vec<u8>>>,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
     pub(super) denied_history_rate: HashMap<[u8; 32], Instant>,
 }
