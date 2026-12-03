@@ -20,7 +20,10 @@
 #   D1  DIRECT LINK, SERVER DOWN: the daemons hold a direct link; the backend
 #       is then killed. `send --to charlie --json` from bravo rides bravo's
 #       daemon link: rc 0, the file lands byte-exact, and --json reports ok
-#       with the receiver's verified sha256.
+#       with the receiver's verified sha256. charlie admitted it through the
+#       same transfer gate a brokered sibling send meets, recorded under
+#       bravo's proven name: `transfer-gate: from=bravo allowed=true ...
+#       trusted=false binding=Proven` (a sibling link, never a paired one).
 #   D2  CONTROL: the same send with daemon reuse switched off
 #       (TUNLION_NO_WARM_REUSE=1, which also turns off the brokered meeting
 #       place) delivers nothing. The success in D1 came from riding the
@@ -134,11 +137,13 @@ rc=$?
 echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed charlie d1.bin "$WORK/d1.bin" \
    && grep -q "riding the local daemon's warm link to 'charlie'" "$WORK/d1.err" \
-   && json_ok "$WORK/d1.json" "$(sha "$WORK/d1.bin")"; then
-  ok "D1: server down, the fleet send rode the daemon's direct link (rc 0, byte-exact, --json ok with the verified sha256)"
+   && json_ok "$WORK/d1.json" "$(sha "$WORK/d1.bin")" \
+   && grep -qE "transfer-gate: from=bravo allowed=true .*trusted=false binding=Proven" "$WORK/up-charlie.log"; then
+  ok "D1: server down, the fleet send rode the daemon's direct link (rc 0, byte-exact, --json ok with the verified sha256, admitted as sibling bravo)"
 else
   echo "-- d1.json --"; cat "$WORK/d1.json"; echo "-- d1.err --"; tail -30 "$WORK/d1.err"
   echo "-- up-bravo.log --"; grep -iE "warm-send|fleet-rendezvous" "$WORK/up-bravo.log" | tail -10
+  echo "-- up-charlie.log --"; grep -E "transfer-gate" "$WORK/up-charlie.log" | tail -4
   bad "D1: fleet send with the server down (rc=$rc)"
 fi
 
