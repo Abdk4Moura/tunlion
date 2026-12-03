@@ -85,6 +85,8 @@ jobs:
           done
           $bin --window --png ../window-renders/setting-relay-light.png --theme light --screen settings --open relay
           $bin --window --png ../window-renders/setting-relay-dark.png --theme dark --screen settings --open relay
+          $bin --window --png ../window-renders/setting-avoid-light.png --theme light --screen settings --open avoid
+          $bin --window --png ../window-renders/setting-avoid-dark.png --theme dark --screen settings --open avoid
           python3 scripts/check-renders.py --window ../window-renders
       - uses: actions/upload-artifact@v4
         if: always()

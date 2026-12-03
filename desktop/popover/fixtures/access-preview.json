@@ -1,5 +1,5 @@
 {
-  "_comment": "Sample data for the window's Preview screens (docs/design-access.md, sections 4, 7 and 9), in the shape the coming commands are expected to print: owner keys and pending changes (step 2), auth keys and a device's own rules (step 3), groups and fleet rules (step 5). Times are Unix seconds; the window moves them so `now` is the present. Replace each part with its command's --json when it lands.",
+  "_comment": "Sample data for the window's Preview screens (docs/design-access.md, sections 4, 7 and 9), in the shape the coming commands are expected to print: owner keys and pending changes (step 2), auth keys (step 3, the shape of `tunlion keys --json`) and a device's own rules (step 3), groups and fleet rules (step 5). Times are Unix seconds; the window moves them so `now` is the present. Replace each part with its command's --json when it lands.",
   "now": 1796220000,
   "owner_keys": [
     {"label": "Mac (Touch ID)", "kind": "passkey", "rank": 2, "added": 1796220000, "used": 1796220000, "synced": false},
@@ -17,8 +17,8 @@
     {"who": "Parents (mesh)", "verb": "may connect to", "target": "jellyfin", "until": "until revoked"}
   ],
   "auth_keys": [
-    {"id": "tlk_4fJ9q2…", "groups": ["ci"], "uses": null, "used": 3, "expires": 1798812000, "ephemeral": true, "enrolled": ["ci-runner-1", "ci-runner-2", "ci-runner-3"]},
-    {"id": "tlk_8Rm1xa…", "groups": ["home"], "uses": 1, "used": 0, "expires": 1796306400, "ephemeral": false, "enrolled": []}
+    {"key_id": "3f9c2a7e5b1d0c84", "groups": ["ci"], "uses": null, "used": 3, "devices": ["ci-runner-1", "ci-runner-2", "ci-runner-3"], "expires": 1798812000, "ephemeral": true, "revoked": false, "expired": false, "open": true},
+    {"key_id": "a01b7d4e92c6f350", "groups": ["home"], "uses": 1, "used": 0, "devices": [], "expires": 1796306400, "ephemeral": false, "revoked": false, "expired": false, "open": true}
   ],
   "device_allows": {
     "pop-os": [

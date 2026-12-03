@@ -6373,12 +6373,18 @@ fn devices_json_route_names_lan_direct_and_relay() {
         {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
         {"name": "phone", "warm": true, "direct": false, "route": "relay"},
         {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
+        {"name": "webrtc", "warm": true, "direct": false, "route": "direct over eth0"},
+        {"name": "odd", "warm": true, "direct": false, "route": "something-new"},
+        {"name": "unlabelled", "warm": true, "direct": false},
     ]});
     let v = Some(&links);
     assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
     assert_eq!(warm_route_kind(v, "pop-os"), Some("direct"));
     assert_eq!(warm_route_kind(v, "far"), Some("direct"));
     assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
+    assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
+    assert_eq!(warm_route_kind(v, "odd"), None, "an unknown label says nothing");
+    assert_eq!(warm_route_kind(v, "unlabelled"), None, "no label is not relay");
     assert_eq!(warm_route_kind(v, "cold"), None, "not held");
     assert_eq!(warm_route_kind(v, "absent"), None);
     assert_eq!(warm_route_kind(None, "nas"), None);

@@ -33,6 +33,8 @@ pub const HEIGHT: f32 = 640.0;
 const POLL: Duration = Duration::from_secs(5);
 /// A read of one `--json` verb.
 const READ: Duration = Duration::from_secs(8);
+/// How long an answered ask stays in Requests, marked, before it leaves.
+const DONE_GRACE: u64 = 60;
 
 /// What the window holds between reads.
 pub struct State {
@@ -49,7 +51,15 @@ pub struct State {
     device: Option<String>,
     /// Updated in place, so a row's controls keep their focus on a refresh.
     asks: Rc<VecModel<AskRow>>,
+    /// When each answered ask was first seen done (`model::expired`).
+    done_since: HashMap<u64, u64>,
     now: u64,
+    /// A poll's read is running: the next tick skips rather than pile up.
+    loading: bool,
+    /// Reads are numbered when they start; one that ends after a newer one
+    /// was applied is dropped, so a slow poll never undoes a change.
+    issued: u64,
+    applied: u64,
 }
 
 impl State {
@@ -67,8 +77,28 @@ impl State {
             preview,
             device: None,
             asks: Rc::new(VecModel::default()),
+            done_since: HashMap::new(),
             now,
+            loading: false,
+            issued: 0,
+            applied: 0,
         }
+    }
+
+    /// The number of a read about to start.
+    fn begin(&mut self) -> u64 {
+        self.issued += 1;
+        self.issued
+    }
+
+    /// Whether the read numbered `generation` may be applied: not when a
+    /// read that started after it already was.
+    fn fresh(&mut self, generation: u64) -> bool {
+        if generation < self.applied {
+            return false;
+        }
+        self.applied = generation;
+        true
     }
 }
 
@@ -182,7 +212,9 @@ fn render_asks(ui: &AppWindow, s: &State) {
 }
 
 fn setting_row(st: &wm::Setting) -> SettingRow {
-    let picked = st.choices.iter().position(|c| *c == st.value).unwrap_or(0) as i32;
+    // -1: the value is not one of the choices (an env value); the field
+    // shows it as it is rather than the first choice.
+    let picked = st.choices.iter().position(|c| *c == st.value).map_or(-1, |i| i as i32);
     SettingRow {
         key: st.key.clone().into(),
         value: wm::shown(&st.value).into(),
@@ -228,7 +260,7 @@ fn render_preview(ui: &AppWindow, p: &wm::Preview) {
     ui.set_owner_keys(list(p.owner_keys.iter().map(|(l, s)| KeyRow { label: l.into(), sub: s.into() }).collect()));
     ui.set_pending(list(p.pending.iter().map(|(w, f)| PendingRow { what: w.into(), from: f.into() }).collect()));
     ui.set_pending_from_other(p.pending_from_other);
-    ui.set_auth_keys(list(p.auth_keys.iter().map(|(i, g, s, e)| AuthKeyRow { id: i.into(), groups: g.into(), sub: s.into(), enrolled: e.into() }).collect()));
+    ui.set_auth_keys(list(p.auth_keys.iter().map(|(i, g, s, e)| AuthKeyRow { key_id: i.into(), groups: g.into(), sub: s.into(), devices: e.into() }).collect()));
 }
 
 /// One read of everything the window shows (None: that verb did not
@@ -252,8 +284,11 @@ fn read(me: bool, settings: bool) -> Read {
     }
 }
 
-fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, r: Read) {
+fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     let mut s = st.borrow_mut();
+    if !s.fresh(generation) {
+        return;
+    }
     s.now = common::now_secs();
     if let Some(me) = r.me {
         s.me = me;
@@ -273,6 +308,16 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, r: Read) {
         model::merge(&mut s.rows, &rep.asks);
         s.report = Some(rep);
     }
+    let now = s.now;
+    let State { rows, done_since, .. } = &mut *s;
+    for i in model::expired(rows, done_since, now, DONE_GRACE) {
+        let id = s.rows.remove(i).ask.id;
+        s.picked.remove(&id);
+        // The row's own item goes, so the others keep theirs (and focus).
+        if i < s.asks.row_count() {
+            s.asks.remove(i);
+        }
+    }
     if let Some(v) = r.settings {
         s.settings = wm::settings(&v);
         render_settings(ui, &s);
@@ -283,13 +328,19 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, r: Read) {
 }
 
 fn load(ui: &AppWindow, st: &Rc<RefCell<State>>, me: bool, settings: bool, timing: Option<Rc<crate::Timing>>) {
+    let generation = {
+        let mut s = st.borrow_mut();
+        s.loading = true;
+        s.begin()
+    };
     let w = ui.as_weak();
     let st = st.clone();
     crate::off_thread(
         move || read(me, settings),
         move |r| {
+            st.borrow_mut().loading = false;
             if let Some(ui) = w.upgrade() {
-                apply(&ui, &st, r);
+                apply(&ui, &st, generation, r);
                 if let Some(t) = &timing {
                     t.data();
                 }
@@ -310,6 +361,7 @@ fn change(ui: &AppWindow, st: &Rc<RefCell<State>>, key: SharedString, args: Vec<
     }
     ui.set_busy_key(key.clone());
     say(ui, 3, format!("Saving {key}…"));
+    let generation = st.borrow_mut().begin();
     let w = ui.as_weak();
     let st = st.clone();
     crate::off_thread(
@@ -329,7 +381,7 @@ fn change(ui: &AppWindow, st: &Rc<RefCell<State>>, key: SharedString, args: Vec<
                 Some((_, said)) => say(&ui, 2, format!("Not saved: {}", wm::said_line(&said))),
                 None => say(&ui, 2, format!("Couldn't confirm that {key} was saved; check tunlion set {key}.")),
             }
-            apply(&ui, &st, fresh);
+            apply(&ui, &st, generation, fresh);
         },
     );
 }
@@ -358,7 +410,11 @@ fn answer(ui: &AppWindow, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
             me: s.me.clone(),
         }
     };
-    st.borrow_mut().in_flight = Some(id);
+    let generation = {
+        let mut s = st.borrow_mut();
+        s.in_flight = Some(id);
+        s.begin()
+    };
     render_asks(ui, &st.borrow());
     say(ui, 3, if accept { format!("Accepting {}…", req.peer) } else { format!("Declining {}…", req.peer) });
     let w = ui.as_weak();
@@ -393,7 +449,7 @@ fn answer(ui: &AppWindow, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
                 _ => 2,
             };
             say(&ui, kind, result.text);
-            apply(&ui, &st, fresh);
+            apply(&ui, &st, generation, fresh);
         },
     );
 }
@@ -492,6 +548,7 @@ pub fn run(me: Option<String>, screen: Option<String>) -> Result<(), slint::Plat
         poll.start(slint::TimerMode::Repeated, POLL, move || {
             if let Some(ui) = w.upgrade()
                 && st.borrow().in_flight.is_none()
+                && !st.borrow().loading
                 && ui.get_busy_key().is_empty()
             {
                 // Settings too while they are shown: a change made at a
@@ -519,7 +576,8 @@ pub fn fixture(ui: &AppWindow, screen: &str, open: Option<&str>) -> Result<(), S
     wire(ui, &st);
     ui.set_me(me.into());
     let report = serde_json::from_value(v["requests"].clone()).ok();
-    apply(ui, &st, Read { me: None, devices: Some(v["devices"].clone()), report, status: Some(v["status"].clone()), settings: Some(v["settings"].clone()) });
+    let generation = st.borrow_mut().begin();
+    apply(ui, &st, generation, Read { me: None, devices: Some(v["devices"].clone()), report, status: Some(v["status"].clone()), settings: Some(v["settings"].clone()) });
     // apply() takes the clock's now; a render keeps the fixture's.
     st.borrow_mut().now = now;
     render_devices(ui, &st.borrow());
@@ -539,4 +597,21 @@ pub fn fixture(ui: &AppWindow, screen: &str, open: Option<&str>) -> Result<(), S
         say(ui, 1, t.to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    #[test]
+    fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
+        let mut s = State::new("me".into(), 0);
+        let poll = s.begin();
+        let after_change = s.begin();
+        assert!(s.fresh(after_change));
+        assert!(!s.fresh(poll), "the older poll would undo the change");
+        // In order, every read applies.
+        let (a, b) = (s.begin(), s.begin());
+        assert!(s.fresh(a) && s.fresh(b));
+    }
 }

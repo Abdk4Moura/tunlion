@@ -186,7 +186,9 @@ export component Row inherits Rectangle {
 // native popover cannot draw outside its own window.
 export component SelectField inherits Rectangle {
     in property <[Choice]> choices;
+    // -1 (or out of range): none of the choices; `raw-value` is shown instead.
     in property <int> picked;
+    in property <string> raw-value;
     in property <bool> enabled: true;
     // What a screen reader says ("How long jane gets shell").
     in property <string> spoken;
@@ -201,7 +203,8 @@ export component SelectField inherits Rectangle {
     opacity: enabled ? 1 : 0.5;
     accessible-role: combobox;
     accessible-label: spoken;
-    accessible-value: choices[picked].label;
+    property <string> label: picked >= 0 && picked < choices.length ? choices[picked].label : raw-value;
+    accessible-value: label;
     accessible-expanded: open;
     accessible-enabled: enabled;
     accessible-action-default => {
@@ -223,7 +226,7 @@ export component SelectField inherits Rectangle {
         padding-left: 10px;
         padding-right: Space.s8;
         Text {
-            text: root.choices[root.picked].label;
+            text: root.label;
             font-size: TypeSize.body;
             font-weight: 500;
             color: Theme.ink;
@@ -523,10 +526,8 @@ export component TextField inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    // A count waits on the person (asks), so it is in the accent.
     in property <int> count: 0;
-    // A count that waits on the person (asks) is in the accent; others
-    // (pending changes in a preview) are quiet.
-    in property <bool> count-urgent: true;
     callback clicked;
     height: Control.item-height;
     border-radius: Radius.control;
@@ -555,7 +556,7 @@ export component NavItem inherits Rectangle {
             text: root.count;
             font-size: TypeSize.small;
             font-weight: 600;
-            color: root.count-urgent ? Theme.acc : Theme.sub;
+            color: Theme.acc;
             vertical-alignment: center;
             accessible-role: none;
         }

@@ -87,10 +87,10 @@ export struct PendingRow {
 }
 
 export struct AuthKeyRow {
-    id: string,
+    key-id: string,
     groups: string,
     sub: string,
-    enrolled: string,
+    devices: string,
 }
 
 // A page's title, and a line under it.
@@ -273,6 +273,11 @@ component SettingItem inherits Rectangle {
     // What is typed, from the value when the editor opens.
     property <string> draft: setting.raw;
     property <bool> choosing;
+    // The enum editor's pick. Arrow keys and a screen reader's increment
+    // move only `stepped` (-1: not moved); the value is written by a choice
+    // from the list or by Save, never by stepping through the choices.
+    property <int> stepped: -1;
+    property <int> enum-pick: stepped >= 0 ? stepped : setting.picked;
     property <int> strength-pick: setting.strength == "hard" ? 1 : 0;
     property <bool> choosing-strength;
     property <int> add-device;
@@ -284,6 +289,7 @@ component SettingItem inherits Rectangle {
     property <[Choice]> add-choices: setting.kind == "bool" ? on-off : setting.choices;
     changed open => {
         self.draft = self.setting.raw;
+        self.stepped = -1;
         self.choosing = false;
         self.add-draft = "";
         self.add-pick = 0;
@@ -391,12 +397,23 @@ component SettingItem inherits Rectangle {
                 SelectField {
                     width: 160px;
                     choices: root.setting.choices;
-                    picked: root.setting.picked;
+                    picked: root.enum-pick;
+                    raw-value: root.setting.raw;
                     enabled: !root.busy;
                     spoken: root.setting.key;
                     open <=> root.choosing;
                     pick(i) => {
-                        root.set-value(root.setting.choices[i].value, "", "");
+                        root.stepped = i;
+                    }
+                }
+                if root.stepped >= 0 && root.stepped != root.setting.picked: Button {
+                    text: "Save";
+                    kind: ButtonKind.primary;
+                    enabled: !root.busy;
+                    spoken: "Save " + root.setting.key;
+                    clicked => {
+                        root.set-value(root.setting.choices[root.stepped].value, "", "");
+                        root.stepped = -1;
                     }
                 }
                 Rectangle {
@@ -414,10 +431,11 @@ component SettingItem inherits Rectangle {
             if root.setting.kind == "enum" && root.choosing: SelectList {
                 width: 160px;
                 choices: root.setting.choices;
-                picked: root.setting.picked;
+                picked: root.enum-pick;
                 spoken: root.setting.key;
                 chosen(i) => {
                     root.choosing = false;
+                    root.stepped = -1;
                     root.set-value(root.setting.choices[i].value, "", "");
                 }
             }
@@ -554,7 +572,8 @@ component SettingItem inherits Rectangle {
                     }
                     Button {
                         text: "Set for " + root.devices[root.add-device].label;
-                        enabled: !root.busy;
+                        // An empty value would clear the list for that device.
+                        enabled: !root.busy && (root.setting.kind == "bool" || root.setting.kind == "enum" || root.add-draft != "");
                         clicked => {
                             root.set-value(root.setting.kind == "bool" || root.setting.kind == "enum" ? root.add-choices[root.add-pick].value : root.add-draft, root.devices[root.add-device].value, "");
                         }
@@ -742,9 +761,8 @@ export component AppWindow inherits Window {
                 }
             }
             NavItem {
+                // A preview: no count, which would read as a live signal.
                 text: "Pending changes";
-                count: root.pending.length;
-                count-urgent: false;
                 selected: root.screen == "pending";
                 clicked => {
                     root.screen = "pending";
@@ -913,10 +931,7 @@ export component AppWindow inherits Window {
                                 spoken: "On " + root.device.name + ", others can";
                             }
                             PreviewNote {
-                                text: "Sample lines. A device's own rules reach the others with access objects (step 3).";
-                            }
-                            if root.device-groups != "": FactLine {
-                                fact: { label: "Groups", value: root.device-groups };
+                                text: "Sample lines" + (root.device-groups != "" ? ", and sample groups: " + root.device-groups : "") + ". A device's own rules reach the others with access objects (step 3).";
                             }
                             VerticalLayout {
                                 accessible-role: list;
@@ -1304,7 +1319,7 @@ export component AppWindow inherits Window {
                                 for k in root.auth-keys: Rectangle {
                                     min-height: 56px;
                                     accessible-role: list-item;
-                                    accessible-label: k.id + ", groups " + k.groups + ", " + k.sub;
+                                    accessible-label: k.key-id + ", groups " + k.groups + ", " + k.sub;
                                     VerticalLayout {
                                         padding-top: Space.s8;
                                         padding-bottom: Space.s8;
@@ -1312,7 +1327,7 @@ export component AppWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: Space.s12;
                                             Text {
-                                                text: k.id;
+                                                text: k.key-id;
                                                 font-family: "Menlo";
                                                 font-weight: 600;
                                                 color: Theme.ink;
@@ -1332,7 +1347,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: k.enrolled;
+                                            text: k.devices;
                                             font-size: TypeSize.small;
                                             color: Theme.sub;
                                             overflow: elide;

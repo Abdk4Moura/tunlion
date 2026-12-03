@@ -201,7 +201,10 @@ pub fn my_allows(devs: &[Device]) -> Vec<Allow> {
     }
     caps.iter()
         .map(|c| {
-            let who: Vec<&Device> = devs.iter().filter(|d| d.state == "active" && d.caps.contains(c)).collect();
+            // `caps` is the gate's effective set (`devices --json`): empty
+            // once a device expired, lapsed or was revoked. No second
+            // opinion here.
+            let who: Vec<&Device> = devs.iter().filter(|d| d.caps.contains(c)).collect();
             let until = match who.as_slice() {
                 [one] => cap_end(one, c).map(until_word).unwrap_or_default(),
                 _ => String::new(),
@@ -424,7 +427,7 @@ pub struct Preview {
     pub pending: Vec<(String, String)>,
     /// A pending change came from a device other than this one.
     pub pending_from_other: bool,
-    /// (id, groups, "3 of 10 uses · ends 1 Jan · ephemeral", "enrolled: a, b").
+    /// (key id, groups, "3 of 10 uses · ends 1 Jan · ephemeral", "joined: a, b").
     pub auth_keys: Vec<(String, String, String, String)>,
     /// A device's own rules: device -> lines.
     pub device_allows: Vec<(String, Vec<Allow>)>,
@@ -484,9 +487,14 @@ pub fn preview(v: &Value, me: &str, now: u64) -> Preview {
             if k["ephemeral"].as_bool() == Some(true) {
                 sub.push("ephemeral".into());
             }
-            let enrolled = k["enrolled"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
-            let enrolled = if enrolled.is_empty() { "enrolled none yet".to_string() } else { format!("enrolled {}", enrolled.join(", ")) };
-            (s(k, "id"), groups, sub.join(" · "), enrolled)
+            if k["revoked"].as_bool() == Some(true) {
+                sub.push("revoked".into());
+            } else if k["expired"].as_bool() == Some(true) {
+                sub.push("expired".into());
+            }
+            let devices = k["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+            let devices = if devices.is_empty() { "no devices joined yet".to_string() } else { format!("joined: {}", devices.join(", ")) };
+            (s(k, "key_id"), groups, sub.join(" · "), devices)
         })
         .collect();
     let device_allows = v["device_allows"]
@@ -576,10 +584,13 @@ mod tests {
         assert_eq!(a.iter().map(|l| l.what.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell"]);
         // Nobody: the line still shows.
         assert_eq!(my_allows(&[])[2].who, "nobody");
-        // An expired device holds nothing, even with caps listed.
+        // `caps` is what the gate allows: the CLI empties it for an
+        // expired device, and what it lists is shown as it is.
         let mut d = devs();
+        assert!(d[3].caps.is_empty(), "the fixture's expired device, as the CLI prints it");
         d[3].caps = vec!["shell".into()];
-        assert_eq!(my_allows(&d).iter().find(|l| l.what == "Open a shell").unwrap().who, "pop-os");
+        assert_eq!(my_allows(&d).iter().find(|l| l.what == "Open a shell").unwrap().who, format!("pop-os, {}", d[3].name));
+        d[3].caps.clear();
         // A route someone holds gets its own line.
         d[0].caps.push("route:10.0.0.0/8".into());
         assert!(my_allows(&d).iter().any(|l| l.what == "Route 10.0.0.0/8" && l.who == "pop-os"));
@@ -687,6 +698,11 @@ mod tests {
         assert_eq!(p.rules.len(), 3);
         assert!(!p.auth_keys.is_empty());
         assert!(p.auth_keys[0].2.contains("uses"));
+        // The fields `tunlion keys --json` prints: a hex key id, `devices`.
+        assert_eq!(p.auth_keys[0].0, "3f9c2a7e5b1d0c84");
+        assert!(p.auth_keys[0].0.chars().all(|c| c.is_ascii_hexdigit()), "a key id, not a token");
+        assert_eq!(p.auth_keys[0].3, "joined: ci-runner-1, ci-runner-2, ci-runner-3");
+        assert_eq!(p.auth_keys[1].3, "no devices joined yet");
         assert!(!p.allows_of("pop-os").is_empty());
         assert_eq!(p.allows_of("unknown"), p.allows_of("*"));
         assert_eq!(p.groups_of("pop-os"), "servers, home");

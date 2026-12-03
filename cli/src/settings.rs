@@ -1986,6 +1986,12 @@ mod tests {
         assert!(parse(&["set", "--unset"]).is_err(), "--unset needs a key");
         assert!(parse(&["set", "relay", "always", "--unset"]).is_err());
         assert!(parse(&["set", "prefer", "wl1", "--hard"]).is_ok());
+        // The app window's argv: the value after `--`, so one that starts
+        // with a dash is a value, not a flag.
+        assert!(parse(&["set", "shell-program", "--", "-l bash"]).is_ok());
+        assert!(parse(&["set", "shell-program", "-l bash"]).is_err(), "without `--` it reads as a flag");
+        assert!(parse(&["set", "prefer", "--hard", "--", "eth0"]).is_ok());
+        assert!(parse(&["set", "relay", "--peer", "pop-os", "--", "always"]).is_ok());
         let cli = parse(&["set", "--reset", "--yes", "--json"]).unwrap();
         assert!(cli.yes && cli.json, "set no longer shadows the global --yes/--json");
     }

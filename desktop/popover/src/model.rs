@@ -66,6 +66,22 @@ pub fn merge(rows: &mut Vec<RowState>, fresh: &[Ask]) -> bool {
     changed
 }
 
+/// The rows that have been done for at least `grace` seconds, highest
+/// index first, for a list that stays open for hours (the app window): an
+/// answered ask stays in place, marked, for a moment, then leaves. `since`
+/// holds when each row was first seen done; it forgets rows that are gone.
+/// No I/O.
+pub fn expired(rows: &[RowState], since: &mut std::collections::HashMap<u64, u64>, now: u64, grace: u64) -> Vec<usize> {
+    since.retain(|id, _| rows.iter().any(|r| r.ask.id == *id && r.done.is_some()));
+    let mut out = vec![];
+    for (i, r) in rows.iter().enumerate().rev() {
+        if r.done.is_some() && now.saturating_sub(*since.entry(r.ask.id).or_insert(now)) >= grace {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// What a row says once its answer came back.
 pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'static str> {
     use tunlion_desktop_common::answer::Outcome::*;
@@ -147,6 +163,25 @@ mod tests {
 
     fn values(w: Option<&str>) -> Vec<String> {
         lengths(w).into_iter().map(|(v, _)| v).collect()
+    }
+
+    #[test]
+    fn answered_rows_leave_after_the_grace_and_waiting_rows_never_do() {
+        let mut rows = vec![];
+        merge(&mut rows, &report(vec![ask(1, None), ask(2, None), ask(3, None)]).asks);
+        let mut since = std::collections::HashMap::new();
+        assert!(expired(&rows, &mut since, 100, 60).is_empty(), "none done");
+        rows[0].done = Some("Accepted".into());
+        // Ask 2 is answered elsewhere: gone from the read.
+        merge(&mut rows, &report(vec![ask(1, None), ask(3, None)]).asks);
+        assert_eq!(rows[1].done.as_deref(), Some(DONE_ELSEWHERE));
+        assert!(expired(&rows, &mut since, 100, 60).is_empty(), "first seen done: stays");
+        assert!(expired(&rows, &mut since, 159, 60).is_empty(), "within the grace");
+        assert_eq!(expired(&rows, &mut since, 160, 60), [1, 0], "highest index first");
+        assert_eq!(expired(&rows, &mut since, 10_000, 60), [1, 0], "a waiting row never leaves");
+        rows.truncate(0);
+        assert!(expired(&rows, &mut since, 10_000, 60).is_empty());
+        assert!(since.is_empty(), "forgets rows that are gone");
     }
 
     #[test]
