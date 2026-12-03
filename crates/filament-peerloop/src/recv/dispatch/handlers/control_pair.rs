@@ -168,6 +168,14 @@ impl RecvLoop<'_> {
             // honours `n`'s flap cooldown. Binding it to a cert-verified
             // identity instead is #900.
             conn.note_proven_uid(&peer_uid, n);
+            // Local discovery (spec section 8): ChannelReady sends the lan
+            // hello only to a link already proven, which a WebRTC link is
+            // not yet; it is proven here. Our own pair-proof went out at
+            // ChannelReady, before this, on the same ordered channel, so
+            // the peer has verified us by the time it reads the hello.
+            if let (Some(svc), Some(t)) = (conn.lan.as_ref(), conn.transport_of(&pid)) {
+                let _ = t.send_control(&svc.hello_json()).await;
+            }
             // #39: identity just RESOLVED on the WebRTC/relay path — verified_name
             // is set above and resolve_peer_identity populated device_pub. This is
             // the resolution point for NON-direct links (ChannelReady fired before

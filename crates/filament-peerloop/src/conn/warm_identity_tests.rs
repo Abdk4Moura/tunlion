@@ -8638,7 +8638,7 @@ async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
     fleet.trusted = false;
     conn.links.insert("p-fleet".into(), fleet);
     conn.links.insert("p-dead".into(), direct_link("p-dead", "gone", "gone", at("203.0.113.8:4000", false)));
-    let paths = crate::lan_glue::direct_paths(&conn);
+    let paths = crate::lan_glue::far_ips(crate::lan_glue::direct_paths(&conn)).await;
     assert_eq!(paths, vec![("vps".to_string(), "203.0.113.7".parse::<std::net::IpAddr>().unwrap())]);
 }
 
@@ -8674,4 +8674,28 @@ async fn adopt_direct_rejects_and_drops_cut_peer() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(direct_t.is_dead(), "cut peer transport must be closed after refusal");
+}
+
+/// #941: a WebRTC link's path is its ICE-selected pair. The peer's address
+/// is kept for a host, server-reflexive or peer-reflexive candidate, the
+/// same as a direct-QUIC link's; never for a pair either end relays, whose
+/// address is the TURN server's.
+#[test]
+fn a_webrtc_pair_gives_the_peer_address_unless_relayed() {
+    use crate::lan_glue::ice_far_ip;
+    let pair = |local: &str, remote: &str, ip: &str| net::PathPair {
+        local_ip: "10.88.1.1".into(),
+        local_typ: local.into(),
+        remote_ip: ip.into(),
+        remote_port: 50123,
+        remote_typ: remote.into(),
+        relayed: local == "relay" || remote == "relay",
+    };
+    let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(ice_far_ip(&pair("host", "srflx", "203.0.113.7")), ip("203.0.113.7"));
+    assert_eq!(ice_far_ip(&pair("srflx", "prflx", "198.51.100.4")), ip("198.51.100.4"));
+    assert_eq!(ice_far_ip(&pair("host", "host", "192.168.1.4")), ip("192.168.1.4"));
+    assert_eq!(ice_far_ip(&pair("relay", "srflx", "203.0.113.7")), None, "our side relays");
+    assert_eq!(ice_far_ip(&pair("host", "relay", "198.51.100.9")), None, "their side relays");
+    assert_eq!(ice_far_ip(&pair("host", "host", "abcd.local")), None, "an mDNS name is no address");
 }
