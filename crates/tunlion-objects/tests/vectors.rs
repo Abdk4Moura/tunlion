@@ -1,0 +1,233 @@
+//! Replays proofs/object_vectors.json, written by an independent Python
+//! encoder: every object's bytes, hash and signature; the store accepting them
+//! in order and in reverse; every refusal with its reason; the history heads;
+//! the set fingerprint. A handful of objects are also built here from typed
+//! values and signed, and must come out byte for byte.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::Value as Json;
+use tunlion_objects::chain::{self, Head};
+use tunlion_objects::gossip;
+use tunlion_objects::*;
+
+const VECTORS: &str = include_str!("../../../proofs/object_vectors.json");
+
+fn doc() -> Json {
+    serde_json::from_str(VECTORS).unwrap()
+}
+
+fn unhex<const N: usize>(s: &str) -> [u8; N] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+fn key(seed: u8) -> (Ed25519KeyPair, [u8; 32]) {
+    let k = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+    let pubk = k.public_key().as_ref().try_into().unwrap();
+    (k, pubk)
+}
+
+fn sign(object: Object, seed: u8) -> Signed {
+    let (k, p) = key(seed);
+    Signed::sign(object, PublicKey::ed25519(p), |m| k.sign(m).as_ref().to_vec())
+}
+
+fn objects(d: &Json) -> Vec<(String, Vec<u8>, String)> {
+    d["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let name = o["name"].as_str().unwrap().to_string();
+            (name, hex::decode(o["bytes"].as_str().unwrap()).unwrap(), o["hash"].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+fn root(d: &Json) -> Hash {
+    unhex(d["owner_fp"].as_str().unwrap())
+}
+
+fn full_store(d: &Json) -> Store {
+    let mut st = Store::new(root(d));
+    for (name, raw, hash) in objects(d) {
+        assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::New(unhex(&hash))), "{name}");
+    }
+    st
+}
+
+#[test]
+fn every_object_round_trips_and_verifies() {
+    let d = doc();
+    assert_eq!(d["signature_backend"], "ed25519");
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 35);
+    for (name, raw, hash) in objs {
+        let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
+        assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
+        assert_eq!(hex::encode(s.hash()), hash, "{name}: hash differs");
+        assert_eq!(s.verify_signature(&Ed25519), Ok(()), "{name}");
+    }
+    // the Python owner fingerprint is the Rust one
+    assert_eq!(owner_fingerprint(&PublicKey::ed25519(key(1).1)), root(&d));
+}
+
+#[test]
+fn every_kind_has_a_vector() {
+    let d = doc();
+    let seen: Vec<Kind> = objects(&d).iter().map(|(_, raw, _)| Signed::decode(raw).unwrap().object.kind()).collect();
+    for k in Kind::ALL {
+        assert!(seen.contains(k), "no vector for {}", k.name());
+    }
+}
+
+#[test]
+fn objects_built_here_match_the_reference_bytes() {
+    let d = doc();
+    let by_name = |n: &str| objects(&d).into_iter().find(|o| o.0 == n).unwrap().1;
+    let now = d["now"].as_u64().unwrap();
+    let (phrase, mac, pop, dovm, ci1, ana) = (key(1).1, key(10).1, key(11).1, key(12).1, key(14).1, key(20).1);
+
+    let genesis = Object::Genesis {
+        cred: Credential {
+            kind: CredKind::Phrase,
+            key: PublicKey::ed25519(phrase),
+            label: "recovery phrase".into(),
+            held_on: None,
+        },
+    };
+    assert_eq!(sign(genesis, 1).encode(), by_name("genesis-phrase"));
+
+    let route = Object::Grant(Grant {
+        from: Grantee::Device(mac),
+        verb: GrantVerb::Route(Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap()),
+        target: Target::Device(pop),
+        until: None,
+    });
+    let route = sign(route, 11);
+    assert_eq!(route.encode(), by_name("grant-route-v4"));
+    assert_eq!(sign(Object::Revoke { grant: route.hash() }, 11).encode(), by_name("revoke"));
+
+    let key_id: KeyId = unhex(d["authkey"]["key_id"].as_str().unwrap());
+    let secret: [u8; 16] = unhex(d["authkey"]["secret"].as_str().unwrap());
+    let ak = Ed25519KeyPair::from_seed_unchecked(&authkey_seed(&key_id, &secret)).unwrap();
+    assert_eq!(hex::encode(ak.public_key().as_ref()), d["authkey"]["public"].as_str().unwrap());
+    let authkey = Object::AuthKey {
+        key_id,
+        public: ak.public_key().as_ref().try_into().unwrap(),
+        groups: vec!["ci".into(), "runners".into()],
+        uses: Some(1),
+        expires: now + 30 * 86_400,
+        ephemeral: true,
+    };
+    assert_eq!(sign(authkey, 1).encode(), by_name("authkey"));
+    let proof = ak.sign(&redeem_bytes(&key_id, &ci1, 77, now)).as_ref().try_into().unwrap();
+    let redeem = Object::Redeem { key_id, device: ci1, nonce: 77, at: now, proof };
+    assert_eq!(sign(redeem, 12).encode(), by_name("redeem"));
+
+    let x1 = key(13).1;
+    let batch = Object::Batch {
+        items: vec![
+            BatchItem { queued_by: mac, object: Object::Freeze { device: x1 } },
+            BatchItem {
+                queued_by: pop,
+                object: Object::Grant(Grant {
+                    from: Grantee::Group("laptops".into()),
+                    verb: GrantVerb::Use(Verb::Files),
+                    target: Target::Device(pop),
+                    until: None,
+                }),
+            },
+        ],
+    };
+    assert_eq!(sign(batch, 1).encode(), by_name("batch"));
+
+    let jellyfin = |until| Grant {
+        from: Grantee::Device(ana),
+        verb: GrantVerb::Connect,
+        target: Target::Service(pop, "jellyfin".into()),
+        until: Some(until),
+    };
+    let request =
+        sign(Object::Request { grant: jellyfin(now + 4 * 86_400), at: now, note: Some("for movie night".into()) }, 20);
+    assert_eq!(request.encode(), by_name("request"));
+    let answer = Object::Answer { request: request.hash(), scope: Some(jellyfin(now + 2 * 86_400)) };
+    assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
+
+    let pair = Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) };
+    assert_eq!(sign(pair, 11).encode(), by_name("pair-introduced"));
+
+    let h0 = Object::History {
+        seq: 0,
+        at: now,
+        subject: mac,
+        verb: "shell".into(),
+        outcome: "allowed".into(),
+        prev: chain::ZERO,
+    };
+    assert_eq!(sign(h0, 11).encode(), by_name("history-0"));
+}
+
+#[test]
+fn the_store_takes_every_object_once() {
+    let d = doc();
+    let mut st = full_store(&d);
+    for (name, raw, hash) in objects(&d) {
+        assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
+    }
+    assert_eq!(st.len(), 35);
+    assert_eq!(st.of_kind(Kind::Grant).count(), 6);
+    assert_eq!(st.of_kind(Kind::History).count(), 3);
+}
+
+#[test]
+fn any_arrival_order_converges() {
+    let d = doc();
+    let objs = objects(&d);
+    let mut reversed: Vec<&[u8]> = objs.iter().map(|o| o.1.as_slice()).collect();
+    reversed.reverse();
+    let mut st = Store::new(root(&d));
+    assert_eq!(st.insert_many(&reversed, &Ed25519), vec![]);
+    assert_eq!(st.fingerprint(), full_store(&d).fingerprint());
+}
+
+#[test]
+fn every_refusal_gives_its_reason() {
+    let d = doc();
+    let mut st = full_store(&d);
+    let refusals = d["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 20);
+    for r in refusals {
+        let name = r["name"].as_str().unwrap();
+        let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
+        let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
+        assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
+    }
+    assert_eq!(st.len(), 35);
+}
+
+#[test]
+fn history_heads_match() {
+    let d = doc();
+    let st = full_store(&d);
+    let links = st.history(&key(11).1);
+    let heads = d["history_heads"].as_array().unwrap();
+    assert_eq!(links.len(), heads.len());
+    for (i, h) in heads.iter().enumerate() {
+        let want = Head { len: h["len"].as_u64().unwrap(), hash: unhex(h["hash"].as_str().unwrap()) };
+        assert_eq!(chain::head(&links[..=i]), Some(want));
+        assert_eq!(chain::check(&want, &links), chain::ChainCheck::Extends);
+    }
+}
+
+#[test]
+fn fingerprint_and_buckets_match() {
+    let d = doc();
+    let st = full_store(&d);
+    assert_eq!(hex::encode(st.fingerprint()), d["set_fingerprint"].as_str().unwrap());
+    let sorted: Vec<Hash> = st.iter().map(|(h, _)| *h).collect();
+    let got: Vec<String> = gossip::buckets(&sorted).iter().map(hex::encode).collect();
+    let want: Vec<&str> = d["buckets"].as_array().unwrap().iter().map(|b| b.as_str().unwrap()).collect();
+    assert_eq!(got, want);
+}

@@ -1,0 +1,705 @@
+//! The objects of docs/design-access.md section 14, and their bodies in CBOR.
+//!
+//! Field names and meanings follow `proofs/access_model.py`. Devices are named
+//! by their Ed25519 device key, objects by their hash, meshes by their owner's
+//! fingerprint; group and service names are text. Time is UTC seconds; an
+//! absent `until` means "until revoked". The signer is not part of the body:
+//! where the model names a device that is also the signer (the target of a
+//! `pair`, the device of a `publish` or a history entry, the asker of a
+//! request, the recorder of a redemption) the envelope's signer is that device.
+
+use std::net::IpAddr;
+
+use crate::cbor::Value;
+use crate::{PublicKey, Refusal};
+
+pub type DeviceKey = [u8; 32];
+pub type Hash = [u8; 32];
+pub type KeyId = [u8; 8];
+pub type Time = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CredKind {
+    Passkey,
+    /// The recovery phrase's key.
+    Phrase,
+    /// An owner-device key, held on one device.
+    Device,
+}
+
+impl CredKind {
+    /// Passkeys and the phrase are rank 2, owner-device keys rank 1 (section 4).
+    pub fn rank(self) -> u8 {
+        match self {
+            CredKind::Passkey | CredKind::Phrase => 2,
+            CredKind::Device => 1,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            CredKind::Passkey => "passkey",
+            CredKind::Phrase => "phrase",
+            CredKind::Device => "device",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Credential {
+    pub kind: CredKind,
+    pub key: PublicKey,
+    pub label: String,
+    /// The device holding an owner-device key; present exactly for `Device`.
+    pub held_on: Option<DeviceKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Verb {
+    Files,
+    Folders,
+    Shell,
+}
+
+impl Verb {
+    fn name(self) -> &'static str {
+        match self {
+            Verb::Files => "files",
+            Verb::Folders => "folders",
+            Verb::Shell => "shell",
+        }
+    }
+    fn parse(s: &str) -> Option<Verb> {
+        [Verb::Files, Verb::Folders, Verb::Shell].into_iter().find(|v| v.name() == s)
+    }
+}
+
+/// A CIDR prefix with no host bits set (one prefix, one encoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Prefix {
+    addr: IpAddr,
+    len: u8,
+}
+
+impl Prefix {
+    pub fn new(addr: IpAddr, len: u8) -> Option<Prefix> {
+        let (bits, width) = match addr {
+            IpAddr::V4(a) => (u32::from(a) as u128, 32),
+            IpAddr::V6(a) => (u128::from(a), 128),
+        };
+        if len > width {
+            return None;
+        }
+        // The host mask has `width - len` low bits set. A v6 /0 needs all 128,
+        // which `1 << 128` cannot express: it overflows (a panic in debug, a
+        // masked shift accepting host bits in release).
+        let host = 1u128.checked_shl((width - len) as u32).map_or(u128::MAX, |b| b - 1);
+        (bits & host == 0).then_some(Prefix { addr, len })
+    }
+    pub fn addr(&self) -> IpAddr {
+        self.addr
+    }
+    pub fn len(&self) -> u8 {
+        self.len
+    }
+}
+
+/// What a grant allows. A route grant carries its prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GrantVerb {
+    Use(Verb),
+    Connect,
+    Route(Prefix),
+}
+
+/// Who a grant is from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Grantee {
+    Device(DeviceKey),
+    Group(String),
+    /// Everyone: the devices enrolled with owner proof.
+    All,
+    /// A mesh by its owner's fingerprint.
+    Mesh(Hash),
+}
+
+/// What a grant is on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Device(DeviceKey),
+    All,
+    Group(String),
+    Service(DeviceKey, String),
+    ServiceGroup(String),
+}
+
+/// A grant's terms: the body of a `Grant`, a request's proposal, an answer's
+/// shown scope.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Grant {
+    pub from: Grantee,
+    pub verb: GrantVerb,
+    pub target: Target,
+    pub until: Option<Time>,
+}
+
+/// One item of a batch: an owner-proof object and the device that queued it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BatchItem {
+    pub queued_by: DeviceKey,
+    pub object: Object,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Object {
+    /// The first credential, signed by itself; its fingerprint is the mesh ID.
+    Genesis { cred: Credential },
+    Mesh { window: Time, until: Option<Time> },
+    CredAdd { cred: Credential },
+    CredRm { key: PublicKey },
+    Enrol { device: DeviceKey, until: Option<Time> },
+    Remove { device: DeviceKey },
+    Freeze { device: DeviceKey },
+    /// Names the freeze it undoes by hash.
+    Unfreeze { freeze: Hash },
+    Tag { device: DeviceKey, group: String },
+    SvcTag { device: DeviceKey, service: String, group: String },
+    /// A link to another mesh, by its owner fingerprint.
+    Link { mesh: Hash, petname: String, until: Option<Time> },
+    /// An introduction, device layer: the signer paired `subject`.
+    Pair { subject: DeviceKey, until: Option<Time>, introduced_by: Option<DeviceKey> },
+    /// The signer publishes a service.
+    Publish { service: String, port: u16 },
+    Grant(Grant),
+    /// Names the grant it revokes by hash.
+    Revoke { grant: Hash },
+    Never { device: DeviceKey, verb: Verb },
+    Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Time },
+    AuthKey {
+        key_id: KeyId,
+        /// The Ed25519 public key derived from the key's secret ([`crate::authkey_seed`]).
+        public: [u8; 32],
+        /// Sorted, no duplicates.
+        groups: Vec<String>,
+        /// `None` is reusable.
+        uses: Option<u64>,
+        expires: Time,
+        ephemeral: bool,
+    },
+    /// A redemption, recorded (signed) by the admitting member. `proof` is the
+    /// joiner's Ed25519 signature over [`crate::redeem_bytes`] with the key
+    /// derived from the secret.
+    Redeem { key_id: KeyId, device: DeviceKey, nonce: u64, at: Time, proof: [u8; 64] },
+    KeyRevoke { key_id: KeyId, at: Time },
+    /// An ephemeral device's departure, signed by the member that saw it go.
+    Left { device: DeviceKey, at: Time },
+    /// Items signed together by one confirmation; never credentials. Each
+    /// item names the device that queued it, so the confirming screen renders
+    /// exactly what is signed (section 4: "each item shows the device that
+    /// queued it").
+    Batch { items: Vec<BatchItem> },
+    /// A proposed grant, signed by the asker.
+    Request { grant: Grant, at: Time, note: Option<String> },
+    /// The answer to a request: the shown scope it grants, or `None` to decline.
+    Answer { request: Hash, scope: Option<Grant> },
+    /// One entry of the signer's history: `prev` is the previous entry's hash
+    /// (zero for `seq` 0).
+    History { seq: u64, at: Time, subject: DeviceKey, verb: String, outcome: String, prev: Hash },
+}
+
+macro_rules! kinds {
+    ($($k:ident $name:literal $class:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Kind { $($k),* }
+        impl Kind {
+            pub const ALL: &'static [Kind] = &[$(Kind::$k),*];
+            pub fn name(self) -> &'static str { match self { $(Kind::$k => $name),* } }
+            /// Who may sign this kind (the verify path's second step).
+            pub fn signed_by(self) -> SignedBy { match self { $(Kind::$k => SignedBy::$class),* } }
+            pub fn parse(s: &str) -> Option<Kind> { Kind::ALL.iter().copied().find(|k| k.name() == s) }
+        }
+    };
+}
+
+kinds! {
+    Genesis "genesis" Itself,
+    Mesh "mesh" Owner,
+    CredAdd "cred_add" Owner,
+    CredRm "cred_rm" Owner,
+    Enrol "enrol" Owner,
+    Remove "remove" Owner,
+    Freeze "freeze" Owner,
+    Unfreeze "unfreeze" Owner,
+    Tag "tag" Owner,
+    SvcTag "svctag" Owner,
+    Link "link" Owner,
+    Pair "pair" Device,
+    Publish "publish" Device,
+    Grant "grant" Either,
+    Revoke "revoke" Either,
+    Never "never" Owner,
+    Exception "exception" Owner,
+    AuthKey "authkey" Owner,
+    Redeem "redeem" Device,
+    KeyRevoke "keyrevoke" Owner,
+    Left "left" Device,
+    Batch "batch" Owner,
+    Request "request" Device,
+    Answer "answer" Either,
+    History "history" Device,
+}
+
+/// The signer class of a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignedBy {
+    /// Genesis: the credential it names, matching the store's owner fingerprint.
+    Itself,
+    /// Owner proof: a credential the store holds.
+    Owner,
+    /// A device key.
+    Device,
+    /// A device key or a credential (grant and revoke: the target or owner proof;
+    /// answer: the target or a passkey on its behalf).
+    Either,
+}
+
+impl Object {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Object::Genesis { .. } => Kind::Genesis,
+            Object::Mesh { .. } => Kind::Mesh,
+            Object::CredAdd { .. } => Kind::CredAdd,
+            Object::CredRm { .. } => Kind::CredRm,
+            Object::Enrol { .. } => Kind::Enrol,
+            Object::Remove { .. } => Kind::Remove,
+            Object::Freeze { .. } => Kind::Freeze,
+            Object::Unfreeze { .. } => Kind::Unfreeze,
+            Object::Tag { .. } => Kind::Tag,
+            Object::SvcTag { .. } => Kind::SvcTag,
+            Object::Link { .. } => Kind::Link,
+            Object::Pair { .. } => Kind::Pair,
+            Object::Publish { .. } => Kind::Publish,
+            Object::Grant(_) => Kind::Grant,
+            Object::Revoke { .. } => Kind::Revoke,
+            Object::Never { .. } => Kind::Never,
+            Object::Exception { .. } => Kind::Exception,
+            Object::AuthKey { .. } => Kind::AuthKey,
+            Object::Redeem { .. } => Kind::Redeem,
+            Object::KeyRevoke { .. } => Kind::KeyRevoke,
+            Object::Left { .. } => Kind::Left,
+            Object::Batch { .. } => Kind::Batch,
+            Object::Request { .. } => Kind::Request,
+            Object::Answer { .. } => Kind::Answer,
+            Object::History { .. } => Kind::History,
+        }
+    }
+
+    /// The body map.
+    pub fn body(&self) -> Value {
+        let mut m = Map::default();
+        match self {
+            Object::Genesis { cred } | Object::CredAdd { cred } => m.put("cred", cred_value(cred)),
+            Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
+            Object::CredRm { key } => m.put("key", key.value()),
+            Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
+            Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
+            Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
+            Object::Tag { device, group } => m.put("device", bytes(device)).put("group", text(group)),
+            Object::SvcTag { device, service, group } => {
+                m.put("device", bytes(device)).put("service", text(service)).put("group", text(group))
+            }
+            Object::Link { mesh, petname, until } => {
+                m.put("mesh", bytes(mesh)).put("petname", text(petname)).opt("until", until.map(uint))
+            }
+            Object::Pair { subject, until, introduced_by } => m
+                .put("subject", bytes(subject))
+                .opt("until", until.map(uint))
+                .opt("introduced_by", introduced_by.as_ref().map(|d| bytes(d))),
+            Object::Publish { service, port } => m.put("service", text(service)).put("port", uint(*port as u64)),
+            Object::Grant(g) => return grant_value(g),
+            Object::Revoke { grant } => m.put("grant", bytes(grant)),
+            Object::Never { device, verb } => m.put("device", bytes(device)).put("verb", text(verb.name())),
+            Object::Exception { device, subject, verb, until } => m
+                .put("device", bytes(device))
+                .put("subject", bytes(subject))
+                .put("verb", text(verb.name()))
+                .put("until", uint(*until)),
+            Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
+                .put("key_id", bytes(key_id))
+                .put("public", bytes(public))
+                .put("groups", Value::Array(groups.iter().map(|g| text(g)).collect()))
+                .opt("uses", uses.map(uint))
+                .put("expires", uint(*expires))
+                .put("ephemeral", Value::Bool(*ephemeral)),
+            Object::Redeem { key_id, device, nonce, at, proof } => m
+                .put("key_id", bytes(key_id))
+                .put("device", bytes(device))
+                .put("nonce", uint(*nonce))
+                .put("at", uint(*at))
+                .put("proof", bytes(proof)),
+            Object::KeyRevoke { key_id, at } => m.put("key_id", bytes(key_id)).put("at", uint(*at)),
+            Object::Left { device, at } => m.put("device", bytes(device)).put("at", uint(*at)),
+            Object::Batch { items } => m.put(
+                "items",
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|i| Value::Array(vec![text(i.object.kind().name()), bytes(&i.queued_by), i.object.body()]))
+                        .collect(),
+                ),
+            ),
+            Object::Request { grant, at, note } => {
+                m.put("grant", grant_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
+            }
+            Object::Answer { request, scope } => {
+                m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value))
+            }
+            Object::History { seq, at, subject, verb, outcome, prev } => m
+                .put("seq", uint(*seq))
+                .put("at", uint(*at))
+                .put("subject", bytes(subject))
+                .put("verb", text(verb))
+                .put("outcome", text(outcome))
+                .put("prev", bytes(prev)),
+        };
+        Value::Map(m.0)
+    }
+
+    /// Parse a body of `kind`. Unknown and missing fields are malformed.
+    pub fn from_body(kind: Kind, v: &Value) -> Result<Object, Refusal> {
+        if kind == Kind::Grant {
+            // A grant's body is the grant map itself.
+            return grant(v).map(Object::Grant);
+        }
+        let mut f = Fields::new(v)?;
+        let o = match kind {
+            Kind::Genesis => Object::Genesis { cred: credential(f.req("cred")?)? },
+            Kind::CredAdd => Object::CredAdd { cred: credential(f.req("cred")?)? },
+            Kind::Mesh => Object::Mesh { window: get_uint(f.req("window")?)?, until: f.opt("until", get_uint)? },
+            Kind::CredRm => Object::CredRm { key: PublicKey::from_value(f.req("key")?)? },
+            Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
+            Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
+            Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
+            Kind::Unfreeze => Object::Unfreeze { freeze: arr(f.req("freeze")?)? },
+            Kind::Tag => Object::Tag { device: arr(f.req("device")?)?, group: get_text(f.req("group")?)? },
+            Kind::SvcTag => Object::SvcTag {
+                device: arr(f.req("device")?)?,
+                service: get_text(f.req("service")?)?,
+                group: get_text(f.req("group")?)?,
+            },
+            Kind::Link => Object::Link {
+                mesh: arr(f.req("mesh")?)?,
+                petname: get_text(f.req("petname")?)?,
+                until: f.opt("until", get_uint)?,
+            },
+            Kind::Pair => Object::Pair {
+                subject: arr(f.req("subject")?)?,
+                until: f.opt("until", get_uint)?,
+                introduced_by: f.opt("introduced_by", arr)?,
+            },
+            Kind::Publish => Object::Publish {
+                service: get_text(f.req("service")?)?,
+                port: u16::try_from(get_uint(f.req("port")?)?)
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or(Refusal::Malformed)?,
+            },
+            Kind::Grant => unreachable!("parsed above"),
+            Kind::Revoke => Object::Revoke { grant: arr(f.req("grant")?)? },
+            Kind::Never => Object::Never { device: arr(f.req("device")?)?, verb: verb(f.req("verb")?)? },
+            Kind::Exception => Object::Exception {
+                device: arr(f.req("device")?)?,
+                subject: arr(f.req("subject")?)?,
+                verb: verb(f.req("verb")?)?,
+                until: get_uint(f.req("until")?)?,
+            },
+            Kind::AuthKey => Object::AuthKey {
+                key_id: arr(f.req("key_id")?)?,
+                public: arr(f.req("public")?)?,
+                groups: groups(f.req("groups")?)?,
+                uses: f.opt("uses", get_uint)?,
+                expires: get_uint(f.req("expires")?)?,
+                ephemeral: match f.req("ephemeral")? {
+                    Value::Bool(b) => *b,
+                    _ => return Err(Refusal::Malformed),
+                },
+            },
+            Kind::Redeem => Object::Redeem {
+                key_id: arr(f.req("key_id")?)?,
+                device: arr(f.req("device")?)?,
+                nonce: get_uint(f.req("nonce")?)?,
+                at: get_uint(f.req("at")?)?,
+                proof: arr(f.req("proof")?)?,
+            },
+            Kind::KeyRevoke => Object::KeyRevoke { key_id: arr(f.req("key_id")?)?, at: get_uint(f.req("at")?)? },
+            Kind::Left => Object::Left { device: arr(f.req("device")?)?, at: get_uint(f.req("at")?)? },
+            Kind::Batch => Object::Batch { items: batch_items(f.req("items")?)? },
+            Kind::Request => Object::Request {
+                grant: grant(f.req("grant")?)?,
+                at: get_uint(f.req("at")?)?,
+                note: f.opt("note", get_text)?,
+            },
+            Kind::Answer => Object::Answer { request: arr(f.req("request")?)?, scope: f.opt("scope", grant)? },
+            Kind::History => Object::History {
+                seq: get_uint(f.req("seq")?)?,
+                at: get_uint(f.req("at")?)?,
+                subject: arr(f.req("subject")?)?,
+                verb: get_text(f.req("verb")?)?,
+                outcome: get_text(f.req("outcome")?)?,
+                prev: arr(f.req("prev")?)?,
+            },
+        };
+        f.done()?;
+        Ok(o)
+    }
+}
+
+// --- building values -----------------------------------------------------------
+
+#[derive(Default)]
+struct Map(Vec<(String, Value)>);
+
+impl Map {
+    fn put(&mut self, k: &str, v: Value) -> &mut Map {
+        self.0.push((k.to_string(), v));
+        self
+    }
+    fn opt(&mut self, k: &str, v: Option<Value>) -> &mut Map {
+        if let Some(v) = v {
+            self.put(k, v);
+        }
+        self
+    }
+}
+
+fn uint(n: u64) -> Value {
+    Value::Uint(n)
+}
+fn bytes(b: &[u8]) -> Value {
+    Value::Bytes(b.to_vec())
+}
+fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn cred_value(c: &Credential) -> Value {
+    let mut m = Map::default();
+    m.put("kind", text(c.kind.name()))
+        .put("key", c.key.value())
+        .put("label", text(&c.label))
+        .opt("held_on", c.held_on.as_ref().map(|d| bytes(d)));
+    Value::Map(m.0)
+}
+
+fn grant_value(g: &Grant) -> Value {
+    let from = match &g.from {
+        Grantee::Device(d) => vec![text("device"), bytes(d)],
+        Grantee::Group(n) => vec![text("group"), text(n)],
+        Grantee::All => vec![text("all")],
+        Grantee::Mesh(fp) => vec![text("mesh"), bytes(fp)],
+    };
+    let verb = match &g.verb {
+        GrantVerb::Use(v) => vec![text(v.name())],
+        GrantVerb::Connect => vec![text("connect")],
+        GrantVerb::Route(p) => {
+            let addr = match p.addr {
+                IpAddr::V4(a) => a.octets().to_vec(),
+                IpAddr::V6(a) => a.octets().to_vec(),
+            };
+            vec![text("route"), Value::Bytes(addr), uint(p.len as u64)]
+        }
+    };
+    let target = match &g.target {
+        Target::Device(d) => vec![text("device"), bytes(d)],
+        Target::All => vec![text("all")],
+        Target::Group(n) => vec![text("group"), text(n)],
+        Target::Service(d, s) => vec![text("service"), bytes(d), text(s)],
+        Target::ServiceGroup(n) => vec![text("svcgroup"), text(n)],
+    };
+    let mut m = Map::default();
+    m.put("from", Value::Array(from))
+        .put("verb", Value::Array(verb))
+        .put("target", Value::Array(target))
+        .opt("until", g.until.map(uint));
+    Value::Map(m.0)
+}
+
+// --- reading values ------------------------------------------------------------
+
+/// A map's fields, consumed by name; leftovers are unknown fields.
+struct Fields<'a> {
+    entries: &'a [(String, Value)],
+    used: usize,
+}
+
+impl<'a> Fields<'a> {
+    fn new(v: &'a Value) -> Result<Fields<'a>, Refusal> {
+        match v {
+            Value::Map(entries) => Ok(Fields { entries, used: 0 }),
+            _ => Err(Refusal::Malformed),
+        }
+    }
+    fn get(&mut self, k: &str) -> Option<&'a Value> {
+        let v = self.entries.iter().find(|(e, _)| e == k).map(|(_, v)| v);
+        self.used += v.is_some() as usize;
+        v
+    }
+    fn req(&mut self, k: &str) -> Result<&'a Value, Refusal> {
+        self.get(k).ok_or(Refusal::Malformed)
+    }
+    fn opt<T>(&mut self, k: &str, parse: impl Fn(&Value) -> Result<T, Refusal>) -> Result<Option<T>, Refusal> {
+        self.get(k).map(parse).transpose()
+    }
+    fn done(self) -> Result<(), Refusal> {
+        (self.used == self.entries.len()).then_some(()).ok_or(Refusal::Malformed)
+    }
+}
+
+fn get_uint(v: &Value) -> Result<u64, Refusal> {
+    match v {
+        Value::Uint(n) => Ok(*n),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn get_text(v: &Value) -> Result<String, Refusal> {
+    match v {
+        Value::Text(s) => Ok(s.clone()),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn arr<const N: usize>(v: &Value) -> Result<[u8; N], Refusal> {
+    match v {
+        Value::Bytes(b) => b.as_slice().try_into().map_err(|_| Refusal::Malformed),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn verb(v: &Value) -> Result<Verb, Refusal> {
+    match v {
+        Value::Text(s) => Verb::parse(s).ok_or(Refusal::Malformed),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn credential(v: &Value) -> Result<Credential, Refusal> {
+    let mut f = Fields::new(v)?;
+    let kind = match get_text(f.req("kind")?)?.as_str() {
+        "passkey" => CredKind::Passkey,
+        "phrase" => CredKind::Phrase,
+        "device" => CredKind::Device,
+        _ => return Err(Refusal::Malformed),
+    };
+    let c = Credential {
+        kind,
+        key: PublicKey::from_value(f.req("key")?)?,
+        label: get_text(f.req("label")?)?,
+        held_on: f.opt("held_on", arr)?,
+    };
+    f.done()?;
+    if c.held_on.is_some() != (kind == CredKind::Device) {
+        return Err(Refusal::Malformed);
+    }
+    Ok(c)
+}
+
+/// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
+fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    let gs = xs.iter().map(get_text).collect::<Result<Vec<_>, _>>()?;
+    let enc: Vec<Vec<u8>> = xs.iter().map(crate::cbor::encode).collect();
+    if enc.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(gs)
+}
+
+fn grant(v: &Value) -> Result<Grant, Refusal> {
+    let mut f = Fields::new(v)?;
+    let from = match f.req("from")? {
+        Value::Array(xs) => match xs.as_slice() {
+            [Value::Text(t)] if t == "all" => Grantee::All,
+            [Value::Text(t), x] if t == "device" => Grantee::Device(arr(x)?),
+            [Value::Text(t), x] if t == "mesh" => Grantee::Mesh(arr(x)?),
+            [Value::Text(t), Value::Text(n)] if t == "group" => Grantee::Group(n.clone()),
+            _ => return Err(Refusal::Malformed),
+        },
+        _ => return Err(Refusal::Malformed),
+    };
+    let verb = match f.req("verb")? {
+        Value::Array(xs) => match xs.as_slice() {
+            [Value::Text(t)] if t == "connect" => GrantVerb::Connect,
+            [Value::Text(t)] => GrantVerb::Use(Verb::parse(t).ok_or(Refusal::Malformed)?),
+            [Value::Text(t), Value::Bytes(a), Value::Uint(len)] if t == "route" => {
+                let addr = match a.len() {
+                    4 => IpAddr::from(<[u8; 4]>::try_from(a.as_slice()).unwrap()),
+                    16 => IpAddr::from(<[u8; 16]>::try_from(a.as_slice()).unwrap()),
+                    _ => return Err(Refusal::Malformed),
+                };
+                let len = u8::try_from(*len).map_err(|_| Refusal::Malformed)?;
+                GrantVerb::Route(Prefix::new(addr, len).ok_or(Refusal::Malformed)?)
+            }
+            _ => return Err(Refusal::Malformed),
+        },
+        _ => return Err(Refusal::Malformed),
+    };
+    let target = match f.req("target")? {
+        Value::Array(xs) => match xs.as_slice() {
+            [Value::Text(t)] if t == "all" => Target::All,
+            [Value::Text(t), x] if t == "device" => Target::Device(arr(x)?),
+            [Value::Text(t), Value::Text(n)] if t == "group" => Target::Group(n.clone()),
+            [Value::Text(t), Value::Text(n)] if t == "svcgroup" => Target::ServiceGroup(n.clone()),
+            [Value::Text(t), x, Value::Text(s)] if t == "service" => Target::Service(arr(x)?, s.clone()),
+            _ => return Err(Refusal::Malformed),
+        },
+        _ => return Err(Refusal::Malformed),
+    };
+    let g = Grant { from, verb, target, until: f.opt("until", get_uint)? };
+    f.done()?;
+    Ok(g)
+}
+
+/// Batch items: `[kind, queued_by, body]` triples of owner-proof kinds. A credential change
+/// in a batch is refused by name (A11); a nested batch is malformed.
+fn batch_items(v: &Value) -> Result<Vec<BatchItem>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    if xs.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    xs.iter()
+        .map(|x| {
+            let Value::Array(pair) = x else { return Err(Refusal::Malformed) };
+            let [Value::Text(k), queued_by, body] = pair.as_slice() else { return Err(Refusal::Malformed) };
+            let kind = Kind::parse(k).ok_or(Refusal::Malformed)?;
+            if matches!(kind, Kind::Genesis | Kind::CredAdd | Kind::CredRm) {
+                return Err(Refusal::BatchCredential);
+            }
+            if kind == Kind::Batch || !matches!(kind.signed_by(), SignedBy::Owner | SignedBy::Either) {
+                return Err(Refusal::Malformed);
+            }
+            Ok(BatchItem { queued_by: arr(queued_by)?, object: Object::from_body(kind, body)? })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn prefixes_refuse_host_bits_at_every_length() {
+        for len in 0..=32u8 {
+            assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), len).is_some(), "v4 /{len}");
+            let host = Ipv4Addr::from(u32::MAX);
+            assert_eq!(Prefix::new(host.into(), len).is_some(), len == 32, "v4 host bits /{len}");
+        }
+        for len in 0..=128u8 {
+            assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), len).is_some(), "v6 /{len}");
+            let low = Ipv6Addr::from(1u128);
+            assert_eq!(Prefix::new(low.into(), len).is_some(), len == 128, "v6 ::1/{len}");
+        }
+        assert!(Prefix::new(Ipv4Addr::UNSPECIFIED.into(), 33).is_none());
+        assert!(Prefix::new(Ipv6Addr::UNSPECIFIED.into(), 129).is_none());
+    }
+}

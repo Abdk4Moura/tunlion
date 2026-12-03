@@ -486,6 +486,25 @@ backend and stamps `signature_backend` in the JSON, so structure vectors stay
 usable and nobody mistakes a placeholder for a crypto fixture. Runtime is under
 a tenth of a second.
 
+## Companion: the access objects reference codec
+
+`object_vectors.py` does for the signed access objects (design-access.md
+sections 6, 14 and 18) what `card_vectors.py` does for the card: a second,
+pure-Python encoder for the object envelope and every body, the store's verify
+path, the history hash chain and the gossip set fingerprint. It writes
+`object_vectors.json`: one signed object per kind (35 in all), 20 refusals each
+with its specific reason (malformed, noncanonical, version, signature,
+unknown-signer, signer-not-allowed, unknown-authkey, redeem-proof,
+batch-credential), the history heads, and the set and bucket fingerprints.
+`crates/tunlion-objects/tests/vectors.rs` replays them byte for byte and builds
+a sample of the objects from typed Rust values to the same bytes. It needs
+`cryptography` (real Ed25519 only; there is no placeholder backend).
+
+```
+python3 object_vectors.py           # self-check, then write object_vectors.json
+python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
+```
+
 ## Companion: the access model (design, not yet implemented)
 
 `access_model.py` is the reference for the access rules in
