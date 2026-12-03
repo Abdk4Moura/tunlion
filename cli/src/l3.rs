@@ -46,7 +46,8 @@ pub(crate) fn access_inputs_for(
                     &local,
                     now_utc,
                 );
-                Some((cuts, privs, rev))
+                let held = filament_peerloop::access_store::held_hashes_from_store(ps.store());
+                Some((cuts, privs, held, rev))
             } else {
                 None
             };
@@ -63,10 +64,11 @@ pub(crate) fn access_inputs_for(
             ))
         }) {
             Ok((cuts_privs, host)) => {
-                if let Some((cuts, privs, rev)) = cuts_privs {
+                if let Some((cuts, privs, held, rev)) = cuts_privs {
                     cache.set_snapshots_for_rev(
                         filament_peerloop::access_store::CutSnapshot::Active(cuts),
                         privs,
+                        held,
                         rev,
                         now_utc,
                     );

@@ -223,40 +223,83 @@ impl RecvLoop<'_> {
         let Some(peer_key) = self.peer_device_key(&pid) else {
             return;
         };
-        let Some(msg) = crate::access_store::GossipMsg::from_json(&v) else {
+        let Some(mut msg) = crate::access_store::GossipMsg::from_json(&v) else {
             return;
         };
-        let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-        if !self
-            .reads
-            .access_cache
-            .has_verified_privileged_safety_object(&msg, &verifier)
-            && !allow_gossip_rate(&mut self.reads.gossip_rate, &pid)
-        {
-            self.log.debug(&format!("access gossip: rate-limited {pid}"));
-            return;
+        let mut rate_exempt_candidate: Option<Vec<u8>> = None;
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+            let Some(candidate) = self
+                .reads
+                .access_cache
+                .unheld_privileged_safety_candidate(&msg)
+            else {
+                self.log.debug(&format!("access gossip: rate-limited {pid}"));
+                return;
+            };
+            if !allow_safety_probe_rate(&mut self.reads.safety_probe_rate, &pid) {
+                self.log
+                    .debug(&format!("access gossip: safety probe rate-limited {pid}"));
+                return;
+            }
+            msg = crate::access_store::GossipMsg::Objects {
+                root: msg.root(),
+                objects: vec![candidate.clone()],
+                endorsement: None,
+            };
+            rate_exempt_candidate = Some(candidate);
         }
         let config_dir = self.host.config_dir();
         if config_dir.as_os_str().is_empty() {
             return;
         }
         if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
-            if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
+            if rate_exempt_candidate.is_some()
+                || crate::access_store::PersistentAccessStore::has_files(&config_dir)
+            {
                 return;
             }
-            if !self.conn.link(&pid).is_some_and(|l| l.fleet_proven()) {
+            let Some(trusted_user_pub) = self
+                .ports
+                .identity
+                .local_device_cert()
+                .map(|c| c.user_pub)
+            else {
+                return;
+            };
+            if !self
+                .conn
+                .link(&pid)
+                .is_some_and(|l| l.fleet_proven() && l.identity_user_pub == Some(trusted_user_pub))
+            {
                 return;
             }
             let Some(self_key) = self.host.device_pubkey_bytes() else {
                 return;
             };
+            let now_inst = Instant::now();
             match msg {
-                crate::access_store::GossipMsg::Fingerprint { root, .. } => {
+                crate::access_store::GossipMsg::Fingerprint {
+                    root, endorsement, ..
+                } => {
+                    let Some(end) = endorsement else {
+                        return;
+                    };
+                    if !end.verify_for_root(&root, &trusted_user_pub) {
+                        return;
+                    }
+                    if !self
+                        .reads
+                        .bootstrap_objects
+                        .record_endorsement(root, end, now_inst)
+                    {
+                        return;
+                    }
                     let reply = crate::access_store::GossipMsg::Fingerprint {
                         root,
                         fp: [0u8; 32],
                         count: 0,
                         history_head: None,
+                        endorsement: None,
                     }
                     .to_json();
                     self.reads.store_lane.write(move || StoreDone::GossipOutbound {
@@ -264,6 +307,10 @@ impl RecvLoop<'_> {
                     });
                 }
                 crate::access_store::GossipMsg::Buckets { root, buckets, .. } => {
+                    self.reads.bootstrap_objects.prune_expired(now_inst);
+                    if !self.reads.bootstrap_objects.has_root(&root) {
+                        return;
+                    }
                     let mut messages = Vec::new();
                     for (b, fp) in buckets.iter().enumerate() {
                         if *fp != [0u8; 32] {
@@ -281,15 +328,21 @@ impl RecvLoop<'_> {
                             .write(move || StoreDone::GossipOutbound { messages });
                     }
                 }
-                crate::access_store::GossipMsg::Objects { root, objects } => {
-                    let stage = self.reads.bootstrap_objects.entry(root).or_default();
-                    for obj in objects {
-                        if stage.len() >= crate::access_store::MAX_STORE_OBJECTS {
-                            break;
-                        }
-                        stage.push(obj);
-                    }
-                    let staged = stage.clone();
+                crate::access_store::GossipMsg::Objects {
+                    root,
+                    objects,
+                    endorsement,
+                } => {
+                    let verified_end = endorsement
+                        .filter(|e| e.verify_for_root(&root, &trusted_user_pub));
+                    let Some((end, staged)) = self.reads.bootstrap_objects.stage_objects(
+                        root,
+                        verified_end,
+                        objects,
+                        now_inst,
+                    ) else {
+                        return;
+                    };
                     let connected = self.connected_device_peers();
                     let cache = self.reads.access_cache.clone();
                     let log = self.log.clone();
@@ -299,6 +352,8 @@ impl RecvLoop<'_> {
                         match crate::access_store::try_bootstrap_from_objects(
                             &config_dir,
                             &self_key,
+                            &trusted_user_pub,
+                            &end,
                             root,
                             &staged,
                             now,
@@ -320,18 +375,21 @@ impl RecvLoop<'_> {
                                     ps.local_state(),
                                     now,
                                 );
+                                let held = crate::access_store::held_hashes_from_store(ps.store());
                                 cache.set_snapshots_for_rev(
                                     crate::access_store::CutSnapshot::Active(cuts),
                                     privs,
+                                    held,
                                     ps.revision(),
                                     now,
                                 );
                                 let inserted = ps.store().len();
-                                let fp_msg = crate::access_store::make_fingerprint_msg(
+                                let fp_msg = crate::access_store::make_fingerprint_msg_with_endorsement(
                                     ps.store(),
                                     Some(&self_key),
                                     crate::access_store::GossipPeerScope::OwnerEnrolled,
                                     now,
+                                    ps.local_state().migration_endorsement.clone(),
                                 )
                                 .to_json();
                                 let others: Vec<(String, [u8; 32])> = connected
@@ -373,6 +431,19 @@ impl RecvLoop<'_> {
         self.reads.store_lane.write(move || {
             let res = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
+                if let Some(ref candidate_raw) = rate_exempt_candidate {
+                    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+                    if !crate::access_store::verify_unheld_privileged_safety_on_lane(
+                        candidate_raw,
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                        &verifier,
+                    ) {
+                        return Ok(StoreDone::GossipOutbound { messages: Vec::new() });
+                    }
+                }
                 let (step, audit, _) = ps.apply_gossip_verified(self_key.as_ref(), &peer_key, msg, now)?;
                 if ps.last_truncated_bytes() > 0 {
                     log.say(&format!(
@@ -396,11 +467,13 @@ impl RecvLoop<'_> {
                         ps.local_state(),
                         now,
                     );
+                    let held = crate::access_store::held_hashes_from_store(ps.store());
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
                         ),
                         privs,
+                        held,
                         ps.revision(),
                         now,
                     );
@@ -530,13 +603,31 @@ pub(in crate::recv::dispatch) fn allow_gossip_rate(
 ) -> bool {
     const WINDOW: Duration = Duration::from_secs(10);
     const MAX_PER_WINDOW: u32 = 16;
+    allow_window_rate(map, pid, WINDOW, MAX_PER_WINDOW)
+}
+
+pub(in crate::recv::dispatch) fn allow_safety_probe_rate(
+    map: &mut HashMap<String, (Instant, u32)>,
+    pid: &str,
+) -> bool {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const MAX_PER_WINDOW: u32 = 4;
+    allow_window_rate(map, pid, WINDOW, MAX_PER_WINDOW)
+}
+
+fn allow_window_rate(
+    map: &mut HashMap<String, (Instant, u32)>,
+    pid: &str,
+    window: Duration,
+    max_per_window: u32,
+) -> bool {
     let now = Instant::now();
     let entry = map.entry(pid.to_string()).or_insert((now, 0));
-    if now.duration_since(entry.0) >= WINDOW {
+    if now.duration_since(entry.0) >= window {
         *entry = (now, 1);
         return true;
     }
-    if entry.1 >= MAX_PER_WINDOW {
+    if entry.1 >= max_per_window {
         return false;
     }
     entry.1 += 1;

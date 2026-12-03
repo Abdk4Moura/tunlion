@@ -382,7 +382,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut loop_budget,
             run: RunArgs { daemon, .. },
-            reads: StoreReads { ref store_lane, ref access_cache, .. },
+            reads: StoreReads { ref store_lane, ref access_cache, ref mut bootstrap_objects, .. },
             #[cfg(feature = "mesh")]
             mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
@@ -398,11 +398,14 @@ impl RecvLoop<'_> {
         }
         *last_gossip = Instant::now();
         let config_dir = host.config_dir();
-        if config_dir.as_os_str().is_empty()
-            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
-        {
+        if config_dir.as_os_str().is_empty() {
             return;
         }
+        if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
+            bootstrap_objects.prune_expired(Instant::now());
+            return;
+        }
+        bootstrap_objects.clear();
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
@@ -448,9 +451,11 @@ impl RecvLoop<'_> {
                     ps.local_state(),
                     now,
                 );
+                let held = crate::access_store::held_hashes_from_store(ps.store());
                 Ok((
                     cuts,
                     privs,
+                    held,
                     ps.revision(),
                     now,
                     crate::access_store::build_gossip_fingerprints(
@@ -461,10 +466,11 @@ impl RecvLoop<'_> {
                     ),
                 ))
             }) {
-                Ok((cuts, privs, rev, now, msgs)) => {
+                Ok((cuts, privs, held, rev, now, msgs)) => {
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(cuts),
                         privs,
+                        held,
                         rev,
                         now,
                     );

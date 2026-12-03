@@ -145,6 +145,7 @@ impl RecvLoop<'_> {
                                 ps.local_state(),
                                 now,
                             );
+                            let held = crate::access_store::held_hashes_from_store(ps.store());
                             let live: Vec<(String, [u8; 32])> = connected
                                 .into_iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))
@@ -156,14 +157,15 @@ impl RecvLoop<'_> {
                                     &live,
                                     now,
                                 );
-                            Ok((newly_cut_devices, privs, ps.revision(), now, gossip_messages))
+                            Ok((newly_cut_devices, privs, held, ps.revision(), now, gossip_messages))
                         }) {
-                            Ok((newly_cut_devices, privs, rev, now, gossip_messages)) => {
+                            Ok((newly_cut_devices, privs, held, rev, now, gossip_messages)) => {
                                 cache.set_snapshots_for_rev(
                                     crate::access_store::CutSnapshot::Active(
                                         newly_cut_devices.iter().copied().collect(),
                                     ),
                                     privs,
+                                    held,
                                     rev,
                                     now,
                                 );

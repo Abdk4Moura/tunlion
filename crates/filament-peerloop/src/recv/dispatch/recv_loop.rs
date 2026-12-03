@@ -150,9 +150,107 @@ pub(super) struct StoreReads {
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
     pub(super) access_cache: crate::access_store::SharedAccessStore,
-    pub(super) bootstrap_objects: HashMap<tunlion_objects::Hash, Vec<Vec<u8>>>,
+    pub(super) bootstrap_objects: BootstrapStaging,
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
     pub(super) denied_history_rate: HashMap<[u8; 32], Instant>,
+}
+
+const MAX_BOOTSTRAP_ROOTS: usize = 2;
+const MAX_BOOTSTRAP_OBJECTS_TOTAL: usize = 2048;
+const BOOTSTRAP_STAGING_TTL: Duration = Duration::from_secs(120);
+
+pub(super) struct BootstrapBucket {
+    pub(super) endorsement: crate::access_store::MigrationEndorsement,
+    pub(super) objects: Vec<Vec<u8>>,
+    pub(super) seen: HashSet<tunlion_objects::Hash>,
+    pub(super) updated: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct BootstrapStaging {
+    roots: HashMap<tunlion_objects::Hash, BootstrapBucket>,
+    total_objects: usize,
+}
+
+impl BootstrapStaging {
+    pub(super) fn prune_expired(&mut self, now: Instant) {
+        let mut dropped = 0usize;
+        self.roots.retain(|_, b| {
+            let keep = now.duration_since(b.updated) <= BOOTSTRAP_STAGING_TTL;
+            if !keep {
+                dropped += b.objects.len();
+            }
+            keep
+        });
+        self.total_objects = self.total_objects.saturating_sub(dropped);
+    }
+
+    pub(super) fn has_root(&self, root: &tunlion_objects::Hash) -> bool {
+        self.roots.contains_key(root)
+    }
+
+    pub(super) fn record_endorsement(
+        &mut self,
+        root: tunlion_objects::Hash,
+        endorsement: crate::access_store::MigrationEndorsement,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        if let Some(bucket) = self.roots.get_mut(&root) {
+            bucket.endorsement = endorsement;
+            bucket.updated = now;
+            return true;
+        }
+        if self.roots.len() >= MAX_BOOTSTRAP_ROOTS {
+            return false;
+        }
+        self.roots.insert(
+            root,
+            BootstrapBucket {
+                endorsement,
+                objects: Vec::new(),
+                seen: HashSet::new(),
+                updated: now,
+            },
+        );
+        true
+    }
+
+    pub(super) fn stage_objects(
+        &mut self,
+        root: tunlion_objects::Hash,
+        endorsement: Option<crate::access_store::MigrationEndorsement>,
+        objects: Vec<Vec<u8>>,
+        now: Instant,
+    ) -> Option<(crate::access_store::MigrationEndorsement, Vec<Vec<u8>>)> {
+        self.prune_expired(now);
+        if let Some(end) = endorsement {
+            if !self.record_endorsement(root, end, now) {
+                return None;
+            }
+        }
+        let bucket = self.roots.get_mut(&root)?;
+        bucket.updated = now;
+        for raw in objects {
+            if self.total_objects >= MAX_BOOTSTRAP_OBJECTS_TOTAL {
+                break;
+            }
+            let Ok(signed) = tunlion_objects::Signed::decode(&raw) else {
+                continue;
+            };
+            if bucket.seen.insert(signed.hash()) {
+                bucket.objects.push(raw);
+                self.total_objects += 1;
+            }
+        }
+        Some((bucket.endorsement.clone(), bucket.objects.clone()))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.roots.clear();
+        self.total_objects = 0;
+    }
 }
 
 /// The signaling self-heal: when the server was last heard, the reconnect
