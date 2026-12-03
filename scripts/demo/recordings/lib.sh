@@ -31,8 +31,11 @@ rig_start() {
   tmux select-layout -t "$SESSION" even-horizontal
 }
 
+# A PANE is its index in window 0, or WINDOW.INDEX for a pane in another window.
+pt() { case $1 in *.*) echo "$SESSION:$1" ;; *) echo "$SESSION:0.$1" ;; esac; }
+
 # shown PANE: the pane's text, blank lines dropped.
-shown() { tmux capture-pane -p -J -t "$SESSION:0.$1" | grep -v '^$' || true; }
+shown() { tmux capture-pane -p -J -t "$(pt "$1")" | grep -v '^$' || true; }
 
 # wait_for PANE REGEX [SECONDS]: until the pane shows REGEX, or fail.
 wait_for() {
@@ -64,18 +67,18 @@ say() {
   for ((i = 0; i < ${#s}; i++)); do
     # A lone ";" is tmux's command separator; "\;" is the character.
     if [ "${s:i:1}" = ";" ]; then
-      tmux send-keys -t "$SESSION:0.$p" -l -- '\;'
+      tmux send-keys -t "$(pt "$p")" -l -- '\;'
     else
-      tmux send-keys -t "$SESSION:0.$p" -l -- "${s:i:1}"
+      tmux send-keys -t "$(pt "$p")" -l -- "${s:i:1}"
     fi
     sleep 0.035
   done
   sleep 0.3
-  tmux send-keys -t "$SESSION:0.$p" Enter
+  tmux send-keys -t "$(pt "$p")" Enter
 }
 
 # quiet PANE TEXT: send TEXT at once (off camera only).
-quiet() { tmux send-keys -t "$SESSION:0.$1" -l -- "$2"; tmux send-keys -t "$SESSION:0.$1" Enter; }
+quiet() { tmux send-keys -t "$(pt "$1")" -l -- "$2"; tmux send-keys -t "$(pt "$1")" Enter; }
 
 # quiet_wait PANE TEXT [SECONDS]: quiet, then wait until TEXT has finished
 # (a marker it prints last; the typed line itself never shows the marker).
