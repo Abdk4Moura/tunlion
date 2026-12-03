@@ -71,6 +71,7 @@ const LOCAL_FILE: &str = "local.json";
 pub const ACTIVE_MARKER: &str = "active";
 
 pub const DEFAULT_JOIN_CODE_TTL_SECS: u64 = 300;
+pub const MAX_MESH_JOIN_BUNDLE_BYTES: usize = 512 * 1024;
 pub const MESH_JOIN_CODE_PREFIX: &str = "tljoin1-";
 
 // ---- Canonical IDs ---------------------------------------------------------
@@ -1689,12 +1690,12 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
 
 // ---- Section D: Imperative Persistent Shell --------------------------------
 
-struct AccessLock {
+pub struct AccessLock {
     _file: File,
 }
 
 impl AccessLock {
-    fn acquire(path: &Path) -> io::Result<Self> {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -3259,7 +3260,15 @@ pub fn seal_mesh_join_bundle(
     device_pub: &DeviceKey,
     objects: &[Vec<u8>],
 ) -> Result<([u8; 12], Vec<u8>)> {
-    let mut pt = Vec::new();
+    let tag_len = CHACHA20_POLY1305.tag_len();
+    let total_pt_len: usize = objects
+        .iter()
+        .try_fold(0usize, |acc, raw| acc.checked_add(4)?.checked_add(raw.len()))
+        .ok_or_else(|| anyhow!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes"))?;
+    if total_pt_len.saturating_add(tag_len) > MAX_MESH_JOIN_BUNDLE_BYTES {
+        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
+    }
+    let mut pt = Vec::with_capacity(total_pt_len + tag_len);
     for raw in objects {
         let len: u32 = raw
             .len()
@@ -3292,6 +3301,9 @@ pub fn open_mesh_join_bundle(
     nonce: &[u8; 12],
     ciphertext: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
+    if ciphertext.len() > MAX_MESH_JOIN_BUNDLE_BYTES {
+        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
+    }
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &code.seal_key())
         .map_err(|_| anyhow!("invalid bundle key"))?;
     let key = LessSafeKey::new(unbound);
@@ -5397,5 +5409,25 @@ mod tests {
         assert!(PersistentAccessStore::exists(&dir.0));
         assert!(ps.local_state().setup_complete);
         assert!(is_device_cut(ps.store(), Some(&self_dev), ps.local_state(), &other_dev, 300));
+    }
+
+    #[test]
+    fn mesh_join_bundle_enforces_size_cap() {
+        let code = MeshJoinCode { root: [0x11u8; 32], secret: [0x22u8; 16] };
+        let owner_nonce = [0x33u8; 32];
+        let joiner_nonce = [0x44u8; 32];
+        let (_, joiner_pub) = gen_ed25519();
+
+        let oversized_objs = vec![vec![0xabu8; MAX_MESH_JOIN_BUNDLE_BYTES]];
+        let err = seal_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &oversized_objs)
+            .err()
+            .expect("oversized bundle must be refused on seal");
+        assert!(err.to_string().contains("maximum size"), "{err}");
+
+        let oversized_ct = vec![0u8; MAX_MESH_JOIN_BUNDLE_BYTES + 1];
+        let err = open_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &[0u8; 12], &oversized_ct)
+            .err()
+            .expect("oversized bundle must be refused on open");
+        assert!(err.to_string().contains("maximum size"), "{err}");
     }
 }

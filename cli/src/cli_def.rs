@@ -1410,9 +1410,6 @@ pub(crate) enum OwnerAction {
         /// Seconds to listen before timing out (default: 300).
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
-        /// Delete the legacy owner key (`identity.ed25519`) once the last code finishes.
-        #[arg(long)]
-        delete_legacy_key: bool,
     },
 }
 

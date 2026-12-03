@@ -20,11 +20,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use filament_peerloop::access_store::{
-    DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, MeshJoinCode,
-    PersistentAccessStore, activate_from_join_bundle, bridge_store, cred_id, device_id,
-    effective_now, hash_id, mesh_join_challenge_mac, mesh_join_device_signing_bytes,
-    mesh_join_proof_mac, now_utc_secs, open_mesh_join_bundle, parse_device_id, repair_store,
-    seal_mesh_join_bundle, verify_mesh_join_challenge_mac, verify_mesh_join_proof,
+    AccessLock, DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_MESH_JOIN_BUNDLE_BYTES,
+    MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
+    bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_challenge_mac,
+    mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs, open_mesh_join_bundle,
+    parse_device_id, repair_store, seal_mesh_join_bundle, verify_mesh_join_challenge_mac,
+    verify_mesh_join_proof,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -1043,6 +1044,8 @@ struct StoredJoinCode {
     label: Option<String>,
     created_at: u64,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by: Option<String>,
     #[serde(default)]
     used: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1056,6 +1059,16 @@ struct JoinCodesFile {
 
 fn join_codes_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join("join-codes.json")
+}
+
+fn join_codes_lock_path(config_dir: &Path) -> PathBuf {
+    access_dir(config_dir).join("join-codes.lock")
+}
+
+fn lock_join_codes(config_dir: &Path) -> Result<AccessLock> {
+    let lock_path = join_codes_lock_path(config_dir);
+    AccessLock::acquire(&lock_path)
+        .with_context(|| format!("lock {}", lock_path.display()))
 }
 
 fn load_join_codes(config_dir: &Path) -> Result<JoinCodesFile> {
@@ -1096,6 +1109,7 @@ fn mint_stored_join_code(
         label,
         created_at: now,
         expires_at: now.saturating_add(ttl_secs),
+        claimed_by: None,
         used: false,
         used_by: None,
     })
@@ -1109,6 +1123,7 @@ fn create_and_store_join_codes(
     now: u64,
     ttl_secs: u64,
 ) -> Result<Vec<StoredJoinCode>> {
+    let _lock = lock_join_codes(config_dir)?;
     let mut file = load_join_codes(config_dir)?;
     prune_expired_join_codes(&mut file, now);
     let mut minted = Vec::with_capacity(count);
@@ -1123,16 +1138,74 @@ fn create_and_store_join_codes(
 }
 
 fn active_join_codes(config_dir: &Path, now: u64) -> Result<Vec<StoredJoinCode>> {
+    let _lock = lock_join_codes(config_dir)?;
     let mut file = load_join_codes(config_dir)?;
     let before = file.codes.len();
     prune_expired_join_codes(&mut file, now);
     if file.codes.len() != before {
         save_join_codes(config_dir, &file)?;
     }
-    Ok(file.codes)
+    Ok(file
+        .codes
+        .into_iter()
+        .filter(|c| c.claimed_by.is_none())
+        .collect())
+}
+
+fn claim_join_code_atomic(
+    config_dir: &Path,
+    code_id: &str,
+    device_hex: &str,
+    now: u64,
+) -> Result<bool> {
+    let _lock = lock_join_codes(config_dir)?;
+    let mut file = load_join_codes(config_dir)?;
+    let before = file.codes.len();
+    prune_expired_join_codes(&mut file, now);
+    let mut dirty = file.codes.len() != before;
+    let outcome = match file.codes.iter_mut().find(|c| c.id == code_id) {
+        None => false,
+        Some(entry) => match entry.claimed_by.as_deref() {
+            Some(existing) => existing == device_hex,
+            None => {
+                entry.claimed_by = Some(device_hex.to_string());
+                dirty = true;
+                true
+            }
+        },
+    };
+    if dirty {
+        save_join_codes(config_dir, &file)?;
+    }
+    Ok(outcome)
+}
+
+fn release_claimed_join_codes(
+    config_dir: &Path,
+    claimed: &[(String, String)],
+    now: u64,
+) -> Result<()> {
+    if claimed.is_empty() {
+        return Ok(());
+    }
+    let _lock = lock_join_codes(config_dir)?;
+    let mut file = load_join_codes(config_dir)?;
+    prune_expired_join_codes(&mut file, now);
+    for entry in &mut file.codes {
+        if !entry.used
+            && claimed
+                .iter()
+                .any(|(id, dev)| id == &entry.id && entry.claimed_by.as_deref() == Some(dev.as_str()))
+        {
+            entry.claimed_by = None;
+        }
+    }
+    save_join_codes(config_dir, &file)?;
+    Ok(())
 }
 
 fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], now: u64) -> Result<usize> {
+    let _lock = lock_join_codes(config_dir)?;
     let mut file = load_join_codes(config_dir)?;
     for entry in &mut file.codes {
         if let Some((_, dev)) = used_ids_and_devs.iter().find(|(id, _)| id == &entry.id) {
@@ -1144,6 +1217,19 @@ fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], no
     let remaining = file.codes.len();
     save_join_codes(config_dir, &file)?;
     Ok(remaining)
+}
+
+fn sanitize_peer_label(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "(unnamed)".to_string();
+    }
+    trimmed.chars().take(64).collect()
 }
 
 fn random_32() -> Result<[u8; 32]> {
@@ -1667,7 +1753,7 @@ pub(crate) async fn setup_cmd(
             ui::say("  accept:   run `tunlion owner accept-join` here while those devices join");
         }
         if legacy_key_present {
-            ui::say("  note:     legacy identity.ed25519 kept until all devices finish joining");
+            ui::say("  note:     legacy identity.ed25519 is kept untouched while legacy services remain active");
         }
         if migration.exposed > 0 || migration.routes > 0 {
             ui::say(&format!(
@@ -2061,12 +2147,16 @@ pub(crate) async fn owner_cmd(
             }
             let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
             let root = *ps.store().root();
-            let now = now_utc_secs();
-            let mut file = load_join_codes(&config_dir)?;
-            prune_expired_join_codes(&mut file, now);
-            let entry = mint_stored_join_code(root, label.clone(), now, expires_secs)?;
-            file.codes.push(entry.clone());
-            save_join_codes(&config_dir, &file)?;
+            let entry = {
+                let _lock = lock_join_codes(&config_dir)?;
+                let now = now_utc_secs();
+                let mut file = load_join_codes(&config_dir)?;
+                prune_expired_join_codes(&mut file, now);
+                let entry = mint_stored_join_code(root, label.clone(), now, expires_secs)?;
+                file.codes.push(entry.clone());
+                save_join_codes(&config_dir, &file)?;
+                entry
+            };
 
             if json_output {
                 ui::json_out(&json!({
@@ -2096,7 +2186,6 @@ pub(crate) async fn owner_cmd(
             auth,
             expect,
             timeout_secs,
-            delete_legacy_key,
         } => {
             if timeout_secs == 0 {
                 bail_usage!("--timeout-secs must be greater than zero");
@@ -2140,6 +2229,7 @@ pub(crate) async fn owner_cmd(
                 owner_nonce: [u8; 32],
                 joiner_nonce: [u8; 32],
                 device_pub: [u8; 32],
+                name: String,
             }
 
             let mut slots = Vec::with_capacity(active.len());
@@ -2187,10 +2277,11 @@ pub(crate) async fn owner_cmd(
             let deadline = Duration::from_secs(timeout_secs);
             let mut joined = false;
             let mut verified: Vec<VerifiedJoiner> = Vec::new();
+            let mut claimed_in_run: Vec<(String, String)> = Vec::new();
             let mut seen_devices: BTreeSet<[u8; 32]> = BTreeSet::new();
             let mut tick = tokio::time::interval(Duration::from_secs(2));
 
-            let send_challenge = |pid: &str, slot: &PendingSlot| {
+            let send_challenge = |slot: &PendingSlot| {
                 let mac = mesh_join_challenge_mac(&slot.parsed, &slot.owner_nonce);
                 json!({
                     "type": "mesh-join-challenge",
@@ -2227,7 +2318,7 @@ pub(crate) async fn owner_cmd(
                                 }
                                 if let Some(&idx) = channel_to_slot.get(chan) {
                                     if slots[idx].claimed_by.is_none() {
-                                        let payload = send_challenge(pid, &slots[idx]);
+                                        let payload = send_challenge(&slots[idx]);
                                         sio.emit("signal", json!({ "to": pid, "data": payload })).await.ok();
                                     }
                                 }
@@ -2243,7 +2334,7 @@ pub(crate) async fn owner_cmd(
                                         let chan = data["channel"].as_str().unwrap_or_default();
                                         if let Some(&idx) = channel_to_slot.get(chan) {
                                             if slots[idx].claimed_by.is_none() {
-                                                let payload = send_challenge(&from, &slots[idx]);
+                                                let payload = send_challenge(&slots[idx]);
                                                 sio.emit("signal", json!({ "to": from, "data": payload })).await.ok();
                                             }
                                         }
@@ -2315,16 +2406,36 @@ pub(crate) async fn owner_cmd(
                                             })).await;
                                             continue;
                                         }
+                                        let dev_hex = device_id(&dev_pub);
+                                        if !claim_join_code_atomic(
+                                            &config_dir,
+                                            &slots[idx].entry.id,
+                                            &dev_hex,
+                                            now_utc_secs(),
+                                        )? {
+                                            let _ = sio.emit("signal", json!({
+                                                "to": from,
+                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
+                                            })).await;
+                                            continue;
+                                        }
                                         if !seen_devices.insert(dev_pub) {
+                                            let _ = release_claimed_join_codes(
+                                                &config_dir,
+                                                &[(slots[idx].entry.id.clone(), dev_hex)],
+                                                now_utc_secs(),
+                                            );
                                             continue;
                                         }
                                         slots[idx].claimed_by = Some(dev_pub);
+                                        claimed_in_run.push((slots[idx].entry.id.clone(), dev_hex.clone()));
+                                        let peer_name = sanitize_peer_label(data["name"].as_str());
                                         if !json_output {
                                             ui::say(&format!(
-                                                "  verified device {} ({}/{target_count})",
-                                                &device_id(&dev_pub)[..12],
-                                                verified.len() + 1
+                                                "  verified device ({}/{target_count}): {peer_name}",
+                                                verified.len() + 1,
                                             ));
+                                            ui::say(&format!("    device key: {dev_hex}"));
                                         }
                                         let _ = sio.emit("signal", json!({
                                             "to": from,
@@ -2337,15 +2448,20 @@ pub(crate) async fn owner_cmd(
                                             owner_nonce: ononce,
                                             joiner_nonce: jnonce,
                                             device_pub: dev_pub,
+                                            name: peer_name,
                                         });
                                     }
                                     _ => {}
                                 }
                             }
                             Ev::SignalingDown(reason, _) => {
+                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
                                 bail!("signaling disconnected while accepting join: {reason}");
                             }
-                            Ev::Interrupted => bail!("interrupted"),
+                            Ev::Interrupted => {
+                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                                bail!("interrupted");
+                            }
                             _ => {}
                         }
                     }
@@ -2356,10 +2472,31 @@ pub(crate) async fn owner_cmd(
                 bail!("timed out waiting for devices to join");
             }
             if expect.is_some() && verified.len() < target_count {
+                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
                 bail!(
                     "timed out with {}/{target_count} verified joiner(s); aborting without enrolling",
                     verified.len()
                 );
+            }
+
+            if !json_output {
+                ui::say(&format!(
+                    "Ready to enrol {} device(s) (mesh {}):",
+                    verified.len(),
+                    hash_id(&root)
+                ));
+                for j in &verified {
+                    ui::say(&format!("  * {}  {}", j.name, device_id(&j.device_pub)));
+                }
+                if interactive_allowed() && !yes {
+                    if !confirm_yes_no(
+                        "  Compare the device name(s) and full key fingerprint(s) above. Enrol? [y/N]: ",
+                        false,
+                    )? {
+                        let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                        bail!("enrolment cancelled");
+                    }
+                }
             }
 
             let sign_obj = if verified.len() == 1 {
@@ -2382,8 +2519,19 @@ pub(crate) async fn owner_cmd(
                 }
             };
 
-            let (signed, counter_update) =
-                sign_with_owner_auth(&config_dir, sign_obj, &auth, true, &verifier)?;
+            let (signed, counter_update) = match sign_with_owner_auth(
+                &config_dir,
+                sign_obj,
+                &auth,
+                true,
+                &verifier,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                    return Err(e);
+                }
+            };
             persist_counter_update(&config_dir, counter_update)?;
             ps.insert_signed(&signed)?;
 
@@ -2437,38 +2585,25 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let legacy_key_path =
-                crate::identity::user_key_path(&crate::platform::PlatformKeyStore);
-            let mut legacy_key_deleted = false;
-            let legacy_key_existed = legacy_key_path.exists();
-            if remaining_codes == 0 && legacy_key_existed {
-                let should_delete = if delete_legacy_key {
-                    true
-                } else if interactive_allowed() && !yes {
-                    confirm_yes_no(
-                        "  All pending devices joined. Delete legacy identity.ed25519 now? [y/N]: ",
-                        false,
-                    )?
-                } else {
-                    false
-                };
-                if should_delete {
-                    std::fs::remove_file(&legacy_key_path)
-                        .with_context(|| format!("remove {}", legacy_key_path.display()))?;
-                    legacy_key_deleted = true;
-                }
-            }
-
             let enrolled_keys: Vec<String> =
                 verified.iter().map(|j| device_id(&j.device_pub)).collect();
+            let enrolled_details: Vec<Value> = verified
+                .iter()
+                .map(|j| {
+                    json!({
+                        "name": j.name,
+                        "device_key": device_id(&j.device_pub),
+                    })
+                })
+                .collect();
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
                     "action": "accept-join",
                     "mesh_id": hash_id(&root),
                     "enrolled_devices": enrolled_keys,
+                    "enrolled_details": enrolled_details,
                     "remaining_join_codes": remaining_codes,
-                    "legacy_key_deleted": legacy_key_deleted,
                 }));
             } else {
                 ui::say(&format!(
@@ -2476,19 +2611,17 @@ pub(crate) async fn owner_cmd(
                     ui::paint(ui::Tone::Ok, "ok"),
                     enrolled_keys.len()
                 ));
-                for dk in &enrolled_keys {
-                    ui::say(&format!("  enrolled: {}", &dk[..12]));
+                for j in &verified {
+                    ui::say(&format!(
+                        "  enrolled: {} ({})",
+                        j.name,
+                        device_id(&j.device_pub)
+                    ));
                 }
-                if legacy_key_deleted {
-                    ui::say("  deleted:  legacy identity.ed25519");
-                } else if remaining_codes > 0 {
+                if remaining_codes > 0 {
                     ui::say(&format!(
                         "  pending:  {remaining_codes} unused join code(s) still remain"
                     ));
-                } else if legacy_key_existed {
-                    ui::say(
-                        "  note:     all join codes finished; you can delete legacy identity.ed25519 (or pass --delete-legacy-key)",
-                    );
                 }
             }
             Ok(())
@@ -2516,6 +2649,16 @@ pub(crate) async fn join_mesh_cmd(
     let overlay_id = crate::overlay::load_identity()?;
     let self_dev = overlay_id.public_key_bytes();
     let joiner_nonce = random_32()?;
+    let joiner_name = sanitize_peer_label(name.as_deref().or(Some(&crate::display_name())));
+    let mesh_id = hash_id(&code.root);
+    let dev_hex = device_id(&self_dev);
+
+    if !json_output {
+        ui::say(&format!("Joining mesh {mesh_id}"));
+        ui::say(&format!("  device name: {joiner_name}"));
+        ui::say(&format!("  device key:  {dev_hex}"));
+        ui::say("  Compare this device name and full key fingerprint on the owner device before confirming.");
+    }
 
     let transport_context = crate::transport_context::for_root(&config_dir)?;
     let my_uid = mk_join_uid();
@@ -2524,7 +2667,7 @@ pub(crate) async fn join_mesh_cmd(
     let sio = net::connect_signaling(&transport_context, server, tx.clone()).await?;
     let join_payload = json!({
         "room": solo_room,
-        "name": crate::display_name(),
+        "name": &joiner_name,
         "uid": my_uid,
     });
     sio.emit("join", join_payload.clone()).await.ok();
@@ -2614,6 +2757,7 @@ pub(crate) async fn join_mesh_cmd(
                                         "data": {
                                             "type": "mesh-join-proof",
                                             "channel": channel,
+                                            "name": &joiner_name,
                                             "owner_nonce": hex::encode(ononce),
                                             "joiner_nonce": hex::encode(joiner_nonce),
                                             "device_pub": hex::encode(self_dev),
@@ -2638,6 +2782,10 @@ pub(crate) async fn join_mesh_cmd(
                                     "nonce",
                                 )?;
                                 let ct_b64 = data["bundle"].as_str().unwrap_or_default();
+                                let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
+                                if ct_b64.len() > max_b64_len {
+                                    bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
+                                }
                                 let ct = URL_SAFE_NO_PAD
                                     .decode(ct_b64)
                                     .context("decode mesh join bundle")?;
@@ -2693,21 +2841,18 @@ pub(crate) async fn join_mesh_cmd(
     }
     let _ = crate::ctl::try_access_sync().await;
 
-    let mesh_id = hash_id(&code.root);
-    let dev_hex = device_id(&self_dev);
     if json_output {
         ui::json_out(&json!({
             "ok": true,
             "mesh_id": mesh_id,
             "device_key": dev_hex,
+            "device_name": joiner_name,
             "objects_imported": activated_frames_len,
         }));
     } else {
         ui::say(&format!(
-            "{} Joined mesh {} as {}",
+            "{} Joined mesh {mesh_id} as {joiner_name} ({dev_hex})",
             ui::paint(ui::Tone::Ok, "ok"),
-            &mesh_id[..12],
-            &dev_hex[..12]
         ));
     }
     Ok(())
@@ -3470,18 +3615,95 @@ mod tests {
         assert_eq!(minted[1].label, None);
         assert_eq!(active_join_codes(&dir.0, now + 10).unwrap().len(), 2);
 
+        let dev_a = "aa".repeat(32);
+        let dev_b = "bb".repeat(32);
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, now + 15).unwrap());
+        // Idempotent for the same device; rejected for another device.
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, now + 16).unwrap());
+        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, now + 16).unwrap());
+        // Claimed code is no longer offered as unclaimed active.
+        let active = active_join_codes(&dir.0, now + 16).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, minted[1].id);
+
         let rem = burn_join_codes(
             &dir.0,
-            &[(minted[0].id.clone(), "bb".repeat(32))],
+            &[(minted[0].id.clone(), dev_a)],
             now + 20,
         )
         .unwrap();
         assert_eq!(rem, 1);
-        let active = active_join_codes(&dir.0, now + 20).unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, minted[1].id);
-
         assert!(active_join_codes(&dir.0, now + 301).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sanitize_peer_label_strips_control_chars_and_defaults_blank() {
+        assert_eq!(sanitize_peer_label(None), "(unnamed)");
+        assert_eq!(sanitize_peer_label(Some(" \n\t ")), "(unnamed)");
+        assert_eq!(sanitize_peer_label(Some("work\nstation\x1b[31m")), "workstation[31m");
+    }
+
+    #[test]
+    #[ignore = "subprocess helper invoked by concurrent_process_join_code_claim_allows_only_one_device"]
+    fn join_code_claim_child() {
+        let dir = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_DIR").unwrap());
+        let code_id = std::env::var("TUNLION_JOIN_CLAIM_CODE_ID").unwrap();
+        let dev_hex = std::env::var("TUNLION_JOIN_CLAIM_DEV").unwrap();
+        let ready = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_READY").unwrap());
+        let out = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_OUT").unwrap());
+        std::fs::write(&ready, b"ready").unwrap();
+        let claimed = claim_join_code_atomic(&dir, &code_id, &dev_hex, 1_700_000_010).unwrap();
+        std::fs::write(&out, if claimed { "claimed" } else { "rejected" }).unwrap();
+    }
+
+    #[test]
+    fn concurrent_process_join_code_claim_allows_only_one_device() {
+        let dir = TempDir::new("join-code-race");
+        let root = [0x55u8; 32];
+        let now = 1_700_000_000u64;
+        let minted = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
+        let code_id = minted[0].id.clone();
+
+        // Hold the join-codes lock while both child processes start and reach the lock boundary.
+        let lock = lock_join_codes(&dir.0).unwrap();
+        let mut children = Vec::new();
+        for (tag, dev_hex) in [("a", "11".repeat(32)), ("b", "22".repeat(32))] {
+            let ready = dir.0.join(format!("ready-{tag}"));
+            let out = dir.0.join(format!("out-{tag}"));
+            let child = crate::platform::command(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "owner_proof::tests::join_code_claim_child",
+                ])
+                .env("TUNLION_JOIN_CLAIM_DIR", &dir.0)
+                .env("TUNLION_JOIN_CLAIM_CODE_ID", &code_id)
+                .env("TUNLION_JOIN_CLAIM_DEV", &dev_hex)
+                .env("TUNLION_JOIN_CLAIM_READY", &ready)
+                .env("TUNLION_JOIN_CLAIM_OUT", &out)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "claim child {tag} never became ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            children.push((child, out));
+        }
+
+        // Release the lock so both child processes race concurrently.
+        drop(lock);
+        let mut outcomes = Vec::new();
+        for (mut child, out) in children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "claim child failed: {status}");
+            outcomes.push(std::fs::read_to_string(out).unwrap());
+        }
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["claimed".to_string(), "rejected".to_string()]);
     }
 
     #[test]
