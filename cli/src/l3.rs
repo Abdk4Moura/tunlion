@@ -171,7 +171,7 @@ mod tests {
             ps.record_heard(2000).unwrap();
         }
 
-        // S8: with has_local_user_key == true, explicit_only defaults to Some(true), blocking port 22.
+        // With a local user key, explicit_only defaults to Some(true), blocking unlisted ports.
         let host_owner = access_inputs_for(&cache, &dir.0, Some(me), true, 2500);
         assert_eq!(host_owner.local.explicit_only, Some(true));
         let g = Gate::new(vec![ip(me_ip)]);
@@ -179,7 +179,7 @@ mod tests {
         g.peer_up("mem", "member", vec![ip(mem_ip)], PeerRelation::Member, Some(mem));
         assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
 
-        // S9: with self_key == None and store present, gate fails closed.
+        // When a store is present without self_key, the gate fails closed.
         let host_nokey = access_inputs_for(&cache, &dir.0, None, false, 2500);
         g.refresh(host_nokey, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
         assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));

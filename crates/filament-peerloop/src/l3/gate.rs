@@ -786,7 +786,7 @@ mod tests {
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
 
-        // S9: Present store with missing self_key fails closed instead of falling back to legacy.
+        // When a store is present without self_key, build a fail-closed empty view.
         let g_nokey = Gate::new(vec![a(ME4)]);
         g_nokey.refresh(
             HostAccess {

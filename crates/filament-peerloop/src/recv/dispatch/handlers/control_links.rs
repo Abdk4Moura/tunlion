@@ -476,7 +476,7 @@ mod tests {
     use super::resolve_peer_device_key;
 
     #[test]
-    fn resolve_peer_device_key_ignores_unverified_announce_state() {
+    fn peer_key_comes_from_verified_announce() {
         let member_key = [0x11u8; 32];
         assert_eq!(resolve_peer_device_key(None, None), None);
         assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));

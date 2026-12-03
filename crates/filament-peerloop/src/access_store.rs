@@ -2743,14 +2743,14 @@ mod tests {
     }
 
     #[test]
-    fn b2_untrusted_history_cannot_advance_time_floor_or_lock_mesh() {
-        let dir = TempDir::new("b2");
+    fn time_floor_uses_only_trusted_sources() {
+        let dir = TempDir::new("floor-sources");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
         let (_, srv_dev) = gen_ed25519();
         let (_, mac_dev) = gen_ed25519();
-        let (rogue_kp, _) = gen_ed25519();
+        let (other_kp, _) = gen_ed25519();
 
         let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
         ps.set_root(root).unwrap();
@@ -2783,9 +2783,9 @@ mod tests {
         ))
         .unwrap();
 
-        // Rogue History { at: u64::MAX } signed by an un-enrolled key.
-        let rogue_hist = sign_ed(
-            &rogue_kp,
+        // History { at: u64::MAX } signed by a non-member key does not advance the floor.
+        let other_hist = sign_ed(
+            &other_kp,
             Object::History {
                 seq: 0,
                 at: u64::MAX,
@@ -2795,7 +2795,7 @@ mod tests {
                 prev: CHAIN_ZERO,
             },
         );
-        let _ = ps.insert_signed(&rogue_hist);
+        let _ = ps.insert_signed(&other_hist);
         assert_eq!(trusted_time_floor(ps.store(), Some(&srv_dev), ps.local_state()), 0);
 
         // Both a working clock and an RTC-less clock (100) must stay unaffected.
@@ -2810,9 +2810,9 @@ mod tests {
     }
 
     #[test]
-    fn s1_gossip_last_heard_persists_across_reopen_when_history_unchanged() {
-        let dir_a = TempDir::new("s1-a");
-        let dir_b = TempDir::new("s1-b");
+    fn gossip_last_heard_persists_across_reopen_when_history_unchanged() {
+        let dir_a = TempDir::new("heard-a");
+        let dir_b = TempDir::new("heard-b");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
@@ -2850,8 +2850,8 @@ mod tests {
     }
 
     #[test]
-    fn s2_concurrent_handles_do_not_fork_history_or_clobber_local_state() {
-        let dir = TempDir::new("s2");
+    fn concurrent_handles_merge_history_and_local_state() {
+        let dir = TempDir::new("handles-merge");
         let (kp, dev) = gen_ed25519();
         let (_, peer) = gen_ed25519();
 
@@ -2884,8 +2884,8 @@ mod tests {
     }
 
     #[test]
-    fn s3_torn_trailing_frame_recovers_while_middle_corruption_fails_closed() {
-        let dir = TempDir::new("s3");
+    fn torn_trailing_frame_recovers_while_middle_corruption_fails_closed() {
+        let dir = TempDir::new("torn-tail");
         let (kp, dev) = gen_ed25519();
         let (_, other) = gen_ed25519();
         let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
@@ -2914,8 +2914,8 @@ mod tests {
     }
 
     #[test]
-    fn s5_outsider_gossip_receives_no_mesh_graph_and_no_unprompted_fingerprint() {
-        let dir = TempDir::new("s5");
+    fn outsider_gossip_scopes_objects_and_skips_unprompted_fingerprints() {
+        let dir = TempDir::new("outsider-scope");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
@@ -2942,7 +2942,7 @@ mod tests {
         let fps = build_gossip_fingerprints(&ps, Some(a_dev), &[("out".into(), outsider_dev)], 100);
         assert!(fps.is_empty(), "outsiders must not receive mesh fingerprints: {fps:?}");
 
-        // Direct Hashes / Want query in Outsider scope must never leak Enrol/Tag/Credential/History.
+        // Direct Hashes / Want query in Outsider scope omits Enrol/Tag/Credential/History.
         let mut st = ps.store().clone();
         let mut out_replies = Vec::new();
         for b in 0..gossip::BUCKETS as u8 {
@@ -2982,10 +2982,10 @@ mod tests {
         );
         assert!(want_step.outgoing.is_empty());
 
-        // Rogue History sent by outsider via Objects is dropped before insertion.
-        let (rogue_kp, _) = gen_ed25519();
-        let rogue_hist = sign_ed(
-            &rogue_kp,
+        // History sent by an outsider via Objects is dropped before insertion.
+        let (other_kp, _) = gen_ed25519();
+        let other_hist = sign_ed(
+            &other_kp,
             Object::History {
                 seq: 0,
                 at: 9999,
@@ -2999,7 +2999,7 @@ mod tests {
             &mut st,
             Some(&a_dev),
             GossipPeerScope::Outsider(outsider_dev),
-            GossipMsg::Objects { root, objects: vec![rogue_hist.encode()] },
+            GossipMsg::Objects { root, objects: vec![other_hist.encode()] },
             &OwnerVerifier::tunlion(),
             100,
         );
@@ -3007,8 +3007,8 @@ mod tests {
     }
 
     #[test]
-    fn s7_batch_with_unconvertible_item_drops_entire_batch() {
-        let dir = TempDir::new("s7");
+    fn batch_with_unconvertible_item_drops_entire_batch() {
+        let dir = TempDir::new("batch-atomic");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
@@ -3071,8 +3071,8 @@ mod tests {
     }
 
     #[test]
-    fn s10_denied_arms_unfreeze_rank2_and_same_device() {
-        let dir = TempDir::new("s10");
+    fn unfreeze_enforces_rank_and_distinct_device_rules() {
+        let dir = TempDir::new("unfreeze-rules");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
