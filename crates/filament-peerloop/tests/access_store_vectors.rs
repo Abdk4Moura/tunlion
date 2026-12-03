@@ -6,15 +6,20 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use filament_peerloop::access_store::{bridge_store, device_id, LocalState};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::Value as Json;
-use tunlion_access::{Ask, Engine, Reason, Service, Verb};
+use sha2::{Digest, Sha256};
+use tunlion_access::{
+    Ask, Engine, Interfaces, Ports, Prefix as AccessPrefix, Reason, Service, Verb,
+};
 use tunlion_objects::{
-    owner_fingerprint, Ed25519, Grant, GrantVerb, Grantee, Hash, Inserted, Object, PublicKey,
-    Signed, Store, Target, Verb as ObjVerb,
+    owner_fingerprint, redeem_bytes, Alg, BatchItem, CredKind, Credential, Ed25519, Grant,
+    GrantVerb, Grantee, Hash, Inserted, KeyId, Object, Prefix, PublicKey, Signed, Store, Target,
+    Verb as ObjVerb, Verifier,
 };
 
 const VECTORS: &str = include_str!("../../../proofs/object_vectors.json");
+const ACCESS_VECTORS: &str = include_str!("../../../proofs/access_vectors.json");
 
 fn unhex<const N: usize>(s: &str) -> [u8; N] {
     hex::decode(s).unwrap().try_into().unwrap()
@@ -283,5 +288,528 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     assert_eq!(
         eng.decide(&pop_id, &ana_id, &Ask::Connect(Service::Named("jellyfin".into()))),
         (true, Reason::Grant),
+    );
+}
+
+// ---- proofs/access_vectors.json replay through Store + bridge_store ----
+
+const MODEL_DEVICES: [&str; 10] =
+    ["mac", "pop", "dovm", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
+
+struct ReplayVerifier;
+
+impl Verifier for ReplayVerifier {
+    fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+        match key.alg {
+            Alg::Ed25519 => UnparsedPublicKey::new(&ED25519, &key.key)
+                .verify(message, signature)
+                .is_ok(),
+            Alg::P256 => {
+                if key.key.len() != 33 {
+                    return false;
+                }
+                UnparsedPublicKey::new(&ED25519, &key.key[1..])
+                    .verify(message, signature)
+                    .is_ok()
+            }
+        }
+    }
+}
+
+fn label_seed(tag: &str, name: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"tunlion/access-vectors-replay/v1\0");
+    h.update(tag.as_bytes());
+    h.update([0]);
+    h.update(name.as_bytes());
+    h.finalize().into()
+}
+
+fn model_keypair(tag: &str, name: &str) -> Ed25519KeyPair {
+    let seed = label_seed(tag, name);
+    Ed25519KeyPair::from_seed_unchecked(&seed).unwrap()
+}
+
+fn model_device_key(name: &str) -> [u8; 32] {
+    model_keypair("dev", name)
+        .public_key()
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+fn model_hash(name: &str) -> Hash {
+    label_seed("hash", name)
+}
+
+fn model_key_id(name: &str) -> KeyId {
+    let h = label_seed("keyid", name);
+    h[..8].try_into().unwrap()
+}
+
+fn model_auth_pub(name: &str) -> [u8; 32] {
+    model_keypair("auth", name)
+        .public_key()
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
+    if MODEL_DEVICES.contains(&name) {
+        let kp = model_keypair("dev", name);
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (PublicKey::ed25519(pk), kp)
+    } else if name == "phrase" {
+        let kp = model_keypair("cred", name);
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (PublicKey::ed25519(pk), kp)
+    } else if matches!(name, "okmac" | "okphone" | "okT" | "okZ") {
+        let kp = model_keypair("cred", name);
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (PublicKey::ed25519(pk), kp)
+    } else {
+        // Rank-2 non-phrase credentials (e.g. pk1, pk2, pkT) use CredKind::Passkey / Alg::P256.
+        let kp = model_keypair("cred", name);
+        let mut p256 = Vec::with_capacity(33);
+        p256.push(0x02);
+        p256.extend_from_slice(kp.public_key().as_ref());
+        (PublicKey { alg: Alg::P256, key: p256 }, kp)
+    }
+}
+
+fn model_credential(name: &str, rank: u8) -> Credential {
+    let (key, _) = model_signer(name);
+    let kind = if name == "phrase" {
+        CredKind::Phrase
+    } else if rank == 2 {
+        CredKind::Passkey
+    } else {
+        CredKind::Device
+    };
+    let held_on = if kind == CredKind::Device {
+        let dev_name = match name {
+            "okmac" => "mac",
+            "okphone" => "phone",
+            "okT" => "eve",
+            other => other,
+        };
+        Some(model_device_key(dev_name))
+    } else {
+        None
+    };
+    Credential { kind, key, label: name.to_string(), held_on }
+}
+
+fn py_json_str(v: &Json) -> String {
+    match v {
+        Json::Array(a) => format!("[{}]", a.iter().map(py_json_str).collect::<Vec<_>>().join(", ")),
+        Json::Object(_) => panic!("unexpected map in access_vectors object"),
+        other => other.to_string(),
+    }
+}
+
+fn model_batch_digest_ok(items: &Json, digest: &Json) -> bool {
+    let Some(hex_digest) = digest.as_str() else {
+        return false;
+    };
+    let h = hex::encode(Sha256::digest(py_json_str(items).as_bytes()));
+    h.len() >= hex_digest.len() && h[..hex_digest.len()] == *hex_digest
+}
+
+fn parse_access_verb(s: &str) -> Verb {
+    match s {
+        "files" => Verb::Files,
+        "folders" => Verb::Folders,
+        "shell" => Verb::Shell,
+        other => panic!("unexpected verb {other}"),
+    }
+}
+
+fn parse_obj_verb(s: &str) -> ObjVerb {
+    match s {
+        "files" => ObjVerb::Files,
+        "folders" => ObjVerb::Folders,
+        "shell" => ObjVerb::Shell,
+        other => panic!("unexpected verb {other}"),
+    }
+}
+
+fn parse_prefix(cidr: &str) -> Prefix {
+    let p: AccessPrefix = cidr.parse().expect("valid model prefix");
+    Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
+}
+
+fn parse_grantee(v: &Json) -> Grantee {
+    let a = v.as_array().unwrap();
+    match a[0].as_str().unwrap() {
+        "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
+        "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
+        "all" => Grantee::All,
+        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        other => panic!("unexpected grantee {other}"),
+    }
+}
+
+fn parse_target(v: &Json) -> Target {
+    let a = v.as_array().unwrap();
+    match a[0].as_str().unwrap() {
+        "dev" => Target::Device(model_device_key(a[1].as_str().unwrap())),
+        "all" => Target::All,
+        "group" => Target::Group(a[1].as_str().unwrap().to_string()),
+        "svc" => Target::Service(
+            model_device_key(a[1].as_str().unwrap()),
+            a[2].as_str().unwrap().to_string(),
+        ),
+        "svcgroup" => Target::ServiceGroup(a[1].as_str().unwrap().to_string()),
+        other => panic!("unexpected target {other}"),
+    }
+}
+
+fn parse_grant(a: &[Json]) -> Grant {
+    let v = a[2].as_str().unwrap();
+    let verb = match v {
+        "connect" => GrantVerb::Connect,
+        _ if v.starts_with("route:") => GrantVerb::Route(parse_prefix(&v["route:".len()..])),
+        _ => GrantVerb::Use(parse_obj_verb(v)),
+    };
+    Grant {
+        from: parse_grantee(&a[1]),
+        verb,
+        target: parse_target(&a[3]),
+        until: Some(a[4].as_u64().unwrap()),
+    }
+}
+
+fn model_service_port(dev: &str, svc: &str) -> u16 {
+    match (dev, svc) {
+        ("pop", "jellyfin") => 8096,
+        ("pop", "ssh") => 22,
+        ("dovm", "web") => 8080,
+        ("mac", "dev") => 3000,
+        other => panic!("unexpected model service {other:?}"),
+    }
+}
+
+fn sort_groups_cbor(mut gs: Vec<String>) -> Vec<String> {
+    gs.sort_by(|a, b| {
+        let ea = tunlion_objects::cbor::encode(&tunlion_objects::cbor::Value::Text(a.clone()));
+        let eb = tunlion_objects::cbor::encode(&tunlion_objects::cbor::Value::Text(b.clone()));
+        ea.cmp(&eb)
+    });
+    gs.dedup();
+    gs
+}
+
+fn build_model_signed(v: &Json) -> Option<Signed> {
+    let a = v.as_array().unwrap();
+    let k = a[0].as_str().unwrap();
+    let signer_name = if k == "genesis" {
+        a[1].as_str().unwrap()
+    } else {
+        a.last().unwrap().as_str().unwrap()
+    };
+    let (signer_pk, signer_kp) = model_signer(signer_name);
+    let obj = match k {
+        "genesis" => {
+            let name = a[1].as_str().unwrap();
+            let rank = a[2].as_u64().unwrap() as u8;
+            Object::Genesis { cred: model_credential(name, rank) }
+        }
+        "cred_add" => {
+            let name = a[1].as_str().unwrap();
+            let rank = a[2].as_u64().unwrap() as u8;
+            Object::CredAdd { cred: model_credential(name, rank) }
+        }
+        "cred_rm" => {
+            let (target_pk, _) = model_signer(a[1].as_str().unwrap());
+            Object::CredRm { key: target_pk }
+        }
+        "mesh" => Object::Mesh { window: 24, until: Some(a[1].as_u64().unwrap()) },
+        "enrol" => Object::Enrol {
+            device: model_device_key(a[1].as_str().unwrap()),
+            until: Some(a[2].as_u64().unwrap()),
+        },
+        "remove" => Object::Remove { device: model_device_key(a[1].as_str().unwrap()) },
+        "freeze" => Object::Freeze { device: model_device_key(a[1].as_str().unwrap()) },
+        "unfreeze" => {
+            let inner = build_model_signed(&a[1])?;
+            Object::Unfreeze { freeze: inner.hash() }
+        }
+        "tag" => Object::Tag {
+            device: model_device_key(a[1].as_str().unwrap()),
+            group: a[2].as_str().unwrap().to_string(),
+        },
+        "svctag" => Object::SvcTag {
+            device: model_device_key(a[1].as_str().unwrap()),
+            service: a[2].as_str().unwrap().to_string(),
+            group: a[3].as_str().unwrap().to_string(),
+        },
+        "link" => Object::Link {
+            mesh: model_hash(a[1].as_str().unwrap()),
+            petname: a[1].as_str().unwrap().to_string(),
+            until: Some(a[2].as_u64().unwrap()),
+        },
+        "pair" => {
+            // Wire format binds target to envelope signer; forged target != signer
+            // tuples are unrepresentable on the wire and ignored by the engine.
+            if a[1].as_str().unwrap() != signer_name {
+                return None;
+            }
+            Object::Pair {
+                subject: model_device_key(a[2].as_str().unwrap()),
+                until: Some(a[3].as_u64().unwrap()),
+                introduced_by: a[4].as_str().map(model_device_key),
+            }
+        }
+        "publish" => {
+            // Wire format binds published host to envelope signer.
+            if a[1].as_str().unwrap() != signer_name {
+                return None;
+            }
+            let svc = a[2].as_str().unwrap();
+            let port = model_service_port(signer_name, svc);
+            Object::Publish { service: svc.to_string(), port }
+        }
+        "grant" => Object::Grant(parse_grant(a)),
+        "revoke" => {
+            let inner = build_model_signed(&a[1])?;
+            Object::Revoke { grant: inner.hash() }
+        }
+        "never" => Object::Never {
+            device: model_device_key(a[1].as_str().unwrap()),
+            verb: parse_obj_verb(a[2].as_str().unwrap()),
+        },
+        "exception" => Object::Exception {
+            device: model_device_key(a[1].as_str().unwrap()),
+            subject: model_device_key(a[2].as_str().unwrap()),
+            verb: parse_obj_verb(a[3].as_str().unwrap()),
+            until: a[4].as_u64().unwrap(),
+        },
+        "authkey" => {
+            let kid = model_key_id(a[1].as_str().unwrap());
+            let groups = sort_groups_cbor(
+                a[2].as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|g| g.as_str().unwrap().to_string())
+                    .collect(),
+            );
+            let uses = a[3].as_u64();
+            let expires = a[4].as_u64().unwrap();
+            let ephemeral = a[5].as_bool().unwrap();
+            let pub_tag = a[6].as_str().unwrap();
+            Object::AuthKey {
+                key_id: kid,
+                public: model_auth_pub(pub_tag),
+                groups,
+                uses,
+                expires,
+                ephemeral,
+            }
+        }
+        "redeem" => {
+            let kid = model_key_id(a[1].as_str().unwrap());
+            let device = model_device_key(a[2].as_str().unwrap());
+            let nonce = a[3].as_u64().unwrap();
+            let at = a[4].as_u64().unwrap();
+            let sig_field = a[5].as_str().unwrap();
+            let proof_kp = match sig_field.strip_prefix("sig:") {
+                Some(pub_tag) => model_keypair("auth", pub_tag),
+                None => model_keypair("auth", "forged"),
+            };
+            let msg = redeem_bytes(&kid, &device, nonce, at);
+            let proof: [u8; 64] = proof_kp.sign(&msg).as_ref().try_into().unwrap();
+            Object::Redeem { key_id: kid, device, nonce, at, proof }
+        }
+        "keyrevoke" => Object::KeyRevoke {
+            key_id: model_key_id(a[1].as_str().unwrap()),
+            at: a[2].as_u64().unwrap(),
+        },
+        "left" => Object::Left {
+            device: model_device_key(a[1].as_str().unwrap()),
+            at: a[2].as_u64().unwrap(),
+        },
+        "batch" => {
+            if !model_batch_digest_ok(&a[1], &a[2]) {
+                return None;
+            }
+            let mut items = Vec::new();
+            for item in a[1].as_array().unwrap() {
+                let s = build_model_signed(item)?;
+                items.push(BatchItem {
+                    queued_by: model_device_key("mac"),
+                    object: s.object,
+                });
+            }
+            Object::Batch { items }
+        }
+        // Linked-mesh member/enrol tuples are model-only concepts outside v1 wire objects.
+        "lmember" | "lenrol" => return None,
+        other => panic!("unexpected object kind {other}"),
+    };
+    Some(Signed::sign(obj, signer_pk, |m| signer_kp.sign(m).as_ref().to_vec()))
+}
+
+fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces>, Vec<AccessPrefix>) {
+    let dev_addr4 = |d: &str| -> IpAddr {
+        let i = MODEL_DEVICES.iter().position(|x| *x == d).unwrap();
+        format!("100.64.0.{}", i + 1).parse().unwrap()
+    };
+    let ips = |xs: &[&str]| xs.iter().map(|s| s.parse().unwrap()).collect::<Vec<IpAddr>>();
+    let ports = |xs: &[u16]| Ports::Only(xs.iter().copied().collect());
+
+    let mut interfaces = BTreeMap::new();
+    for d in MODEL_DEVICES {
+        let dk = device_id(&model_device_key(d));
+        interfaces.insert(dk, Interfaces { addrs: vec![dev_addr4(d)], subnets: vec![] });
+    }
+    interfaces.insert(
+        device_id(&model_device_key("pop")),
+        Interfaces {
+            addrs: ips(&["100.64.0.2", "fd7a:115c:a1e0::2", "127.0.0.1", "::1", "172.17.0.1", "192.168.1.9", "203.0.113.7"]),
+            subnets: vec!["192.168.1.0/24".parse().unwrap(), "172.17.0.0/16".parse().unwrap()],
+        },
+    );
+    interfaces.insert(
+        device_id(&model_device_key("dovm")),
+        Interfaces {
+            addrs: ips(&["100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"]),
+            subnets: vec![],
+        },
+    );
+    let listening = [
+        (device_id(&model_device_key("pop")), ports(&[8096, 22, 9000])),
+        (device_id(&model_device_key("dovm")), ports(&[8080, 5432])),
+        (device_id(&model_device_key("mac")), ports(&[3000, 22])),
+    ]
+    .into_iter()
+    .collect();
+    let overlays = vec!["100.64.0.0/10".parse().unwrap(), "fd7a:115c:a1e0::/48".parse().unwrap()];
+    (listening, interfaces, overlays)
+}
+
+fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
+    let obj = v.as_object().unwrap();
+    let mut ls = LocalState::default();
+    ls.set_root_hash(root);
+    ls.last_heard = obj.get("last_heard").and_then(Json::as_u64).unwrap_or(0);
+    ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
+    ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
+    ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
+    if let Some(arr) = obj.get("never").and_then(Json::as_array) {
+        for x in arr {
+            ls.never.insert(x.as_str().unwrap().to_string());
+        }
+    }
+    ls
+}
+
+#[test]
+fn access_vectors_replay_through_bridge_store() {
+    let d: Json = serde_json::from_str(ACCESS_VECTORS).expect("parse access_vectors.json");
+    let rows = d["rows"].as_array().unwrap();
+    let (listening, interfaces, overlays) = model_world_inputs();
+    let verifier = ReplayVerifier;
+
+    let mut replayed = 0usize;
+    let mut skipped_linked_mesh = 0usize;
+    let mut reasons = BTreeMap::new();
+    let mut mismatches = Vec::new();
+
+    for (i, r) in rows.iter().enumerate() {
+        let q = r["query"].as_array().unwrap();
+        let target_name = q[0].as_str().unwrap();
+        let subject_name = q[1].as_str().unwrap();
+        // Rows querying linked-mesh peer "bob" rely on lmember/lenrol tuples not yet in v1 objects.
+        if target_name == "bob" || subject_name == "bob" {
+            skipped_linked_mesh += 1;
+            continue;
+        }
+
+        let objs = r["objects"].as_array().unwrap();
+        let genesis = objs
+            .iter()
+            .find(|o| o.as_array().unwrap()[0].as_str() == Some("genesis"))
+            .expect("row has genesis");
+        let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
+        let root = owner_fingerprint(&gen_pk);
+
+        let raws: Vec<Vec<u8>> = objs
+            .iter()
+            .filter_map(build_model_signed)
+            .map(|s| s.encode())
+            .collect();
+        let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
+        let mut store = Store::new(root);
+        let _ = store.insert_many(&refs, &verifier);
+
+        let now = r["now"].as_u64().unwrap();
+        let target_key = model_device_key(target_name);
+        let target_local = r["local"]
+            .get(target_name)
+            .map(|v| json_to_local_state(root, v))
+            .unwrap_or_default();
+
+        let mut bridged = bridge_store(
+            &store,
+            Some(&target_key),
+            &target_local,
+            listening.clone(),
+            interfaces.clone(),
+            overlays.clone(),
+            now,
+        );
+
+        // Preserve bridge_store's own entry for target_key; supply other devices' local maps.
+        for (dev_name, loc_val) in r["local"].as_object().unwrap() {
+            let dk = device_id(&model_device_key(dev_name));
+            bridged.local.entry(dk).or_insert_with(|| {
+                let ls = json_to_local_state(root, loc_val);
+                tunlion_access::Local {
+                    last_heard: ls.last_heard as i64,
+                    never: ls.never_verbs(),
+                    explicit_only: ls.explicit_only,
+                    admin_shell_open: ls.admin_shell_open,
+                    local_only: ls.local_only,
+                }
+            });
+        }
+
+        let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now as i64);
+        let ask = match q[2].as_str().unwrap() {
+            "connect" => match &q[3] {
+                Json::String(s) => Ask::Connect(Service::Named(s.clone())),
+                Json::Number(n) => Ask::Connect(Service::Port(n.as_u64().unwrap() as u16)),
+                other => panic!("unexpected connect arg {other}"),
+            },
+            "route" => Ask::Route(q[3].as_str().unwrap().parse().unwrap()),
+            v => Ask::Use(parse_access_verb(v)),
+        };
+        let target_id = device_id(&target_key);
+        let subject_id = device_id(&model_device_key(subject_name));
+        let (allow, reason) = eng.decide(&target_id, &subject_id, &ask);
+        let want = (r["allow"].as_bool().unwrap(), r["reason"].as_str().unwrap());
+        if (allow, reason.as_str()) != want {
+            mismatches.push(format!(
+                "row {i} {q:?}: got ({allow}, {}), expected ({}, {})",
+                reason.as_str(),
+                want.0,
+                want.1
+            ));
+        }
+        *reasons.entry(reason.as_str()).or_insert(0usize) += 1;
+        replayed += 1;
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "{} of {replayed} bridged rows differ (skipped {skipped_linked_mesh}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    assert!(replayed >= 180, "expected >=180 non-linked-mesh rows, got {replayed}");
+    println!(
+        "replayed {replayed} rows through Store + bridge_store (skipped {skipped_linked_mesh} linked-mesh rows): {reasons:?}"
     );
 }
