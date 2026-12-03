@@ -1116,7 +1116,7 @@ export default function Tunlion(props) {
         ? <CustomCodeEntry onCreate={createCustom} onCancel={() => setCustomizing(false)} T={T} narrow={narrow} />
         : (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            <Btn T={T} narrow={narrow} onClick={() => onGenerateCode && onGenerateCode()} testid="create-code">Show my code</Btn>
+            <Btn T={T} narrow={narrow} onClick={() => onGenerateCode && onGenerateCode()} testid="create-code">Create a code</Btn>
             <Btn kind="ghost" T={T} narrow={narrow} onClick={() => setCustomizing(true)}>Choose your own words</Btn>
           </div>
         ))}
