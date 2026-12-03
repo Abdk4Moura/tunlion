@@ -254,7 +254,10 @@ Recommended JSON (the CLI's `lan-peers.json` maps device name to this):
 ```
 
 `path` is the far address of the last working direct link to the peer,
-however that link was built (usually through the server). It is what an
+however that link was built (usually through the server): the socket address
+of a direct-QUIC link, or the peer's candidate on a WebRTC link's selected ICE
+pair (host, server-reflexive or peer-reflexive). A relayed link records
+nothing, since its far address is the TURN server's. It is what an
 interface list cannot know: a cloud VM's public address behind a one-to-one
 NAT, or a port forward. Only the IP is kept; it is dialed at the peer's
 listener `port`. A device notes it while the link works, for peers whose hello

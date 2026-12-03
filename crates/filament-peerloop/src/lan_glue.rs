@@ -198,20 +198,59 @@ pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &
     }
 }
 
-/// The far address of every live direct link to a paired device, by its
-/// proven name: the path local discovery re-dials when the server is
-/// unreachable. A LAN link is left out (its address came from the store), and
-/// so is a relayed or data-channel link (its far end is a relay, not the
-/// peer) and a fleet link (it has no LAN key to re-dial with yet).
-pub fn direct_paths(conn: &Conn) -> Vec<(String, IpAddr)> {
+/// Where a live direct link to a paired device has its far end.
+pub enum FarEnd {
+    /// A direct-QUIC link: its socket's remote address.
+    Addr(IpAddr),
+    /// A WebRTC link: the ICE-selected pair, read off the loop (`far_ips`),
+    /// since webrtc-rs answers that asynchronously.
+    Ice(Arc<filament_transport::net::Peer>),
+}
+
+/// The far end of every live link to a paired device, by its proven name:
+/// the path local discovery re-dials when the server is unreachable. A LAN
+/// link is left out (its address came from the store), and so is a fleet
+/// link (it has no LAN key to re-dial with yet). A WebRTC link is listed
+/// whatever ICE picked; `ice_far_ip` drops it when the pair is relayed.
+pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
     conn.links
         .values()
-        .filter(|l| l.direct && l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && l.trusted)
+        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && l.trusted)
         .filter_map(|l| {
             let t = l.transport.as_ref().filter(|t| t.is_alive() && !t.is_dead())?;
-            Some((l.verified_name.clone()?, t.remote_addr()?.ip()))
+            let far = if l.direct {
+                FarEnd::Addr(t.remote_addr()?.ip())
+            } else {
+                FarEnd::Ice(l.peer.clone()?)
+            };
+            Some((l.verified_name.clone()?, far))
         })
         .collect()
+}
+
+/// The peer's address on an ICE-selected pair: a host, server-reflexive or
+/// peer-reflexive candidate is where the peer was reached. None when either
+/// end is a relay candidate (its address is the TURN server's, not the
+/// peer's) or the address is not an IP (an mDNS name). Pure.
+pub fn ice_far_ip(pair: &filament_transport::net::PathPair) -> Option<IpAddr> {
+    if pair.relayed || pair.local_typ == "relay" || pair.remote_typ == "relay" {
+        return None;
+    }
+    pair.remote_ip.parse().ok()
+}
+
+/// `direct_paths` resolved to addresses: a WebRTC link's selected pair is
+/// read here, off the loop, each under webrtc-rs's own bound.
+pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
+    let mut out = Vec::with_capacity(paths.len());
+    for (name, far) in paths {
+        let ip = match far {
+            FarEnd::Addr(ip) => Some(ip),
+            FarEnd::Ice(peer) => peer.path_detail().await.as_ref().and_then(ice_far_ip),
+        };
+        out.extend(ip.map(|ip| (name, ip)));
+    }
+    out
 }
 
 /// The secrets a LAN link may authenticate with: every LIVE paired device.

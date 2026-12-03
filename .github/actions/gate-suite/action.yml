@@ -138,10 +138,11 @@ runs:
           [cli/tests/shell-gates.sh]=12
           [cli/tests/whoami-candidate-gates.sh]=8
           [cli/tests/warm-hold-idle-gates.sh]=9
-          # 22: per topology learn, reach-lan, send-lan, denied; plus
-          # lan/stranger-blind, wg/on-tunnel, wg/p2p-class, and
-          # nat/path-kept, nat/not-in-hello, nat/both-nat.
-          [cli/tests/lan-discovery-gates.sh]=22
+          # 29: per topology learn, reach-lan, send-lan, denied; plus
+          # lan/stranger-blind, wg/on-tunnel, wg/p2p-class,
+          # nat/path-kept, nat/not-in-hello, nat/both-nat, and
+          # natrtc/path-kept, natrtc/not-in-hello, natrtc/on-webrtc.
+          [cli/tests/lan-discovery-gates.sh]=29
           # 8: pair/join over LAN with the server blocked, the secret on both
           # sides, server-blocked reach and send, wrong code, and lan off.
           [cli/tests/lan-pairing-gates.sh]=8
