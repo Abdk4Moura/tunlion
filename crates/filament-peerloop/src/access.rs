@@ -1262,6 +1262,7 @@ mod tests {
             }
             fn shell_argv(&self, _: &Option<String>) -> Vec<String> { panic!("resolved argv before admission") }
             fn user_drop_available(&self, _: &Option<String>) -> bool { panic!("checked a user drop") }
+            async fn evict_detached(&self, _: &str, _: crate::recv::servers::shell::Eviction) -> usize { panic!("evicted a session") }
         }
 
         /// Proves the endpoint never reaches program resolution, the account

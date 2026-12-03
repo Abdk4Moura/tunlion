@@ -35,7 +35,11 @@ pub enum ReqKind {
     /// Open a PTY shell on `peer` (the warm pty fast path). `session` keys the
     /// peer's persistent PTY so a later reconnect reattaches the same shell.
     /// `cmd` is non-empty for one-shot exec (mirrors the cold pty-open cmd field).
-    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask> },
+    ///
+    /// `keep`: the client NAMED this session (`TUNLION_SHELL_SESSION`) so a
+    /// later run can pick it up. When such a client goes away the bridge
+    /// DETACHES the remote session instead of ending it (#927).
+    Pty { peer: String, session: String, cols: u16, rows: u16, term: String, cmd: String, ask: Option<crate::consent::Ask>, keep: bool },
     /// Relay a window-size change to an already-open warm PTY (by `session`).
     Resize { session: String, cols: u16, rows: u16 },
     /// Why a finished warm PTY bridge ended, if the peer sent a scoped close.

@@ -772,11 +772,12 @@ pub async fn handle_warm_pty(
         term,
         cmd,
         ask,
+        keep,
     } = &req.kind
     else {
         return;
     };
-    let (peer, session, cols, rows, term, cmd, ask) = (
+    let (peer, session, cols, rows, term, cmd, ask, keep) = (
         peer.clone(),
         session.clone(),
         *cols,
@@ -784,6 +785,7 @@ pub async fn handle_warm_pty(
         term.clone(),
         cmd.clone(),
         *ask,
+        *keep,
     );
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
         log_warm_miss(conn, &peer);
@@ -834,19 +836,88 @@ pub async fn handle_warm_pty(
                     }
                 });
                 let sock = req.accept().await;
+                // #927: a second handle on the client's socket, only to ask
+                // whether the client hung up (see `peer_hung_up`).
+                let probe = hangup_probe_fd(&sock);
                 // Keep a handle so the peer's scoped close reason can be read
                 // after the bridge ends. The bridge records it in the mux but
                 // never consumed it on this path, which made a one-shot PTY
                 // report a clean EOF (rc 0) for an access-revoked session.
                 let ended = mux.clone();
-                crate::l2::serve_verified_stream(mux, sid, sock, first, rx_pipe).await;
+                let serve = crate::l2::serve_verified_stream_until_close(mux, sid, sock, first, rx_pipe);
+                tokio::pin!(serve);
+                // The client process went away (its terminal closed: SIGHUP,
+                // SIGTERM, SIGKILL) while the link lives. That is a hangup, not
+                // a drop: nobody can reattach (the session id lived only in that
+                // process), so the remote shell is ended with the same
+                // `pty-close` the browser's close button sends. Before this an
+                // idle shell gave the bridge nothing to fail on, so the stream
+                // and the shell leaked on both ends until the peer refused new
+                // shells with "too many streams" (#927).
+                //
+                // A NAMED session (`keep`) is meant to be picked up by a later
+                // run, so its client going away DETACHES it instead: the
+                // bridge releases the stream and its `l2-close` makes the
+                // acceptor detach, which the idle and per-peer bounds cover.
+                let mut hung_up = false;
+                let end = tokio::select! {
+                    biased;
+                    end = &mut serve => end,
+                    _ = client_hung_up(probe.as_ref()) => {
+                        // Only while the stream is still ours: a stream the
+                        // peer already closed is a shell that exited, whose
+                        // client is simply leaving after reading the EOF.
+                        if ended.has_stream(sid).await {
+                            hung_up = true;
+                            if keep {
+                                ended.drop_stream(sid).await;
+                            } else {
+                                send_pty_hangup(&ended, &session, &log, &peer).await;
+                            }
+                        }
+                        // The acceptor answers by closing the stream, which
+                        // ends the bridge. Bounded: if it never does, release
+                        // our half, which closes it toward the peer too.
+                        match tokio::time::timeout(WARM_HANGUP_CONFIRM, &mut serve).await {
+                            Ok(end) => end,
+                            Err(_) => {
+                                ended.drop_stream(sid).await;
+                                tokio::time::timeout(WARM_HANGUP_CONFIRM, &mut serve)
+                                    .await
+                                    .unwrap_or(crate::l2::mux::StreamEnd {
+                                        close: Some(json!({ "type": "l2-close", "sid": sid })),
+                                        ended_here: true,
+                                    })
+                            }
+                        }
+                    }
+                };
+                // A client that died while its shell was WRITING: the bridge
+                // failed on the dead socket before the poll looked. Same
+                // hangup, and it must reach the peer BEFORE our `l2-close`,
+                // which on its own only detaches the session.
+                if !hung_up
+                    && end.ended_here
+                    && ended.transport().is_alive()
+                    && probe.as_ref().is_some_and(peer_hung_up)
+                {
+                    hung_up = true;
+                    if !keep {
+                        send_pty_hangup(&ended, &session, &log, &peer).await;
+                    }
+                }
+                if let Some(close) = &end.close {
+                    let _ = ended.transport().send_control(close).await;
+                }
                 watcher.abort();
                 let reason = ended.take_close_err(sid).await;
                 let recorded = reason.is_some();
-                if let Some(reason) = reason {
+                // A hung-up client will never ask how its session ended; parking
+                // an answer for it would only grow the map.
+                if let Some(reason) = reason.filter(|_| !hung_up) {
                     record_warm_pty_end(&session, reason);
                 }
-                if warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
+                if !hung_up && warm_pty_ended_by_exit(recorded, ended.transport().is_alive()) {
                     record_warm_pty_exit(&session);
                 }
                 // Bridge ended (shell exit / client gone / link drop): drop our
@@ -883,6 +954,73 @@ pub async fn handle_warm_pty(
             }
         }
     });
+}
+
+/// How long the warm bridge waits for the acceptor to close a hung-up client's
+/// stream before releasing its own half.
+#[cfg(unix)]
+const WARM_HANGUP_CONFIRM: Duration = Duration::from_secs(3);
+
+/// How often the warm bridge asks whether its client hung up. A hangup is
+/// noticed within this, so a closed terminal ends its remote shell promptly.
+#[cfg(unix)]
+const WARM_HANGUP_POLL: Duration = Duration::from_millis(500);
+
+/// A second descriptor for the client's socket, used only to poll it (never to
+/// read or write). `None` (descriptor exhaustion) leaves the old behaviour.
+#[cfg(unix)]
+pub fn hangup_probe_fd(sock: &tokio::net::UnixStream) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd;
+    sock.as_fd().try_clone_to_owned().ok()
+}
+
+/// Did the process on the far end of this unix stream socket go away?
+///
+/// A full close (the process exited or was killed, so the kernel closed its
+/// descriptor) shuts BOTH directions, which `poll` reports as `POLLHUP`. A
+/// half-close is NOT a hangup: a scripted one-shot shuts its write half at
+/// stdin EOF and keeps reading the command's output, and that leaves our send
+/// side open. Asking only about writability keeps the two apart on Linux and
+/// on the BSDs (where a read-side EOF alone would also raise `POLLHUP`).
+#[cfg(unix)]
+pub fn peer_hung_up(fd: &impl std::os::fd::AsRawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, zero timeout, the descriptor is owned by the
+    // caller for the duration of the call.
+    let r = unsafe { libc::poll(&mut p, 1, 0) };
+    r > 0 && (p.revents & (libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+/// Resolves once the warm bridge's client hung up; never without a probe.
+#[cfg(unix)]
+async fn client_hung_up(fd: Option<&std::os::fd::OwnedFd>) {
+    let Some(fd) = fd else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval(WARM_HANGUP_POLL);
+    loop {
+        tick.tick().await;
+        if peer_hung_up(fd) {
+            return;
+        }
+    }
+}
+
+/// End a hung-up warm client's remote session: `pty-close` by its client id,
+/// which the acceptor resolves only within this link's own PTY bindings.
+#[cfg(unix)]
+async fn send_pty_hangup(mux: &crate::l2::Mux, session: &str, log: &std::sync::Arc<dyn crate::host::LogSink>, peer: &str) {
+    log.debug(&format!(
+        "tunlion: warm pty client for '{peer}' hung up; ending the remote session"
+    ));
+    let _ = mux
+        .transport()
+        .send_control(&json!({ "type": "pty-close", "session": session }))
+        .await;
 }
 
 /// Warm-reuse: relay a window-size change to an already-open warm PTY (by session).
@@ -1124,6 +1262,24 @@ mod liveness_tests {
 
 #[cfg(test)]
 mod warm_pty_end_tests {
+    /// #927: the warm bridge tells a client that went away from one that only
+    /// finished sending. Negative controls: a live client, and a half-close (a
+    /// scripted one-shot at stdin EOF, still reading output), are not hangups.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_client_is_a_hangup_and_a_half_close_is_not() {
+        use super::{hangup_probe_fd, peer_hung_up};
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let probe = hangup_probe_fd(&ours).expect("dup");
+        assert!(!peer_hung_up(&probe), "a live client is not a hangup");
+        let theirs = theirs.into_std().unwrap();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!peer_hung_up(&probe), "a half-close is stdin EOF, not a hangup");
+        drop(theirs);
+        assert!(peer_hung_up(&probe), "a closed client is a hangup");
+        drop(ours);
+    }
+
     use super::*;
 
     /// A stream the peer closed on a live link is the shell exiting; a stream

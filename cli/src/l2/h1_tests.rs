@@ -989,3 +989,124 @@ async fn warm_reuse_client_first_link_passes_on_open_ack() {
     drop(client);
     s.await.expect("serve task panicked");
 }
+
+/// Spawn a real `cat` session under `id` for the eviction tests.
+async fn cat_session(sessions: &Arc<PtySessions>, id: &str, sid: u32) -> PtySessionHandle {
+    let guard = PtyGuard::try_acquire().expect("slot");
+    spawn_pty_session(
+        sessions.clone(),
+        id.to_string(),
+        CapTransport::new(),
+        sid,
+        80,
+        24,
+        "xterm-256color",
+        vec!["/bin/cat".to_string()],
+        guard,
+        None,
+        false,
+        None,
+    )
+    .await
+    .expect("spawn")
+}
+
+#[test]
+fn eviction_counts_are_the_per_peer_cap_and_one_slot() {
+    use super::pty_session::{Eviction, MAX_DETACHED_PER_PEER, evictions_due};
+    assert_eq!(evictions_due(0, Eviction::PerPeerCap), 0);
+    assert_eq!(evictions_due(MAX_DETACHED_PER_PEER, Eviction::PerPeerCap), 0);
+    assert_eq!(evictions_due(MAX_DETACHED_PER_PEER + 3, Eviction::PerPeerCap), 3);
+    assert_eq!(evictions_due(0, Eviction::ForSlot), 0);
+    assert_eq!(evictions_due(5, Eviction::ForSlot), 1);
+}
+
+/// #927: shells whose terminals went away without a goodbye are bounded per
+/// peer. Beyond `MAX_DETACHED_PER_PEER` the OLDEST detached ones end (and free
+/// their global slot before the call returns); attached sessions and another
+/// peer's detached sessions are never touched (the negative controls).
+#[tokio::test]
+async fn detached_sessions_are_bounded_per_peer_oldest_first() {
+    use super::pty_session::{Eviction, MAX_DETACHED_PER_PEER};
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let extra = 2;
+    let mut mine = Vec::new();
+    for n in 0..MAX_DETACHED_PER_PEER + extra {
+        let id = format!("phone\u{1}gone-{n}");
+        let h = cat_session(&sessions, &id, L2_SID_BASE | (40 + n as u32)).await;
+        h.detach();
+        // Distinct, ordered detach times.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        mine.push((id, h));
+    }
+    // Controls: one ATTACHED session of the same peer, and a detached session
+    // of ANOTHER peer, older than all of them would be if order were global.
+    let attached = cat_session(&sessions, "phone\u{1}live", L2_SID_BASE | 60).await;
+    let other = cat_session(&sessions, "laptop\u{1}gone", L2_SID_BASE | 61).await;
+    other.detach();
+    let before = LIVE_PTYS.load(Ordering::SeqCst);
+
+    let ended = sessions
+        .evict_detached("phone\u{1}new", Eviction::PerPeerCap)
+        .await;
+    assert_eq!(ended, extra, "only the excess over the per-peer cap ends");
+    assert_eq!(
+        LIVE_PTYS.load(Ordering::SeqCst),
+        before - extra,
+        "their global slots are free when the call returns"
+    );
+    for (n, (id, h)) in mine.iter().enumerate() {
+        let gone = sessions.get_live(id).await.is_none();
+        assert_eq!(gone, n < extra, "{id}: the OLDEST detached sessions end first");
+        assert_eq!(h.is_dead(), n < extra, "{id}");
+    }
+    assert!(sessions.get_live("phone\u{1}live").await.is_some(), "an attached shell is never evicted");
+    assert!(!attached.is_dead());
+    assert!(sessions.get_live("laptop\u{1}gone").await.is_some(), "another peer's shell is never evicted");
+
+    // A full cap takes exactly one more, the oldest remaining.
+    assert_eq!(sessions.evict_detached("phone\u{1}new", Eviction::ForSlot).await, 1);
+    assert!(sessions.get_live(&mine[extra].0).await.is_none());
+    assert!(sessions.get_live(&mine[extra + 1].0).await.is_some());
+    // The other peer cannot be made to give anything up by this peer.
+    assert_eq!(sessions.evict_detached("phone\u{1}new", Eviction::ForSlot).await, 1);
+    assert!(sessions.get_live("laptop\u{1}gone").await.is_some());
+
+    for (_, h) in &mine {
+        h.end();
+    }
+    attached.end();
+    other.end();
+    for h in mine.iter().map(|(_, h)| h).chain([&attached, &other]) {
+        assert!(h.wait_ended(Duration::from_secs(3)).await);
+    }
+}
+
+/// A reattached session is no longer detached, so it is never evicted.
+#[tokio::test]
+async fn a_reattached_session_leaves_the_eviction_pool() {
+    use super::pty_session::Eviction;
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let h = cat_session(&sessions, "phone\u{1}back", L2_SID_BASE | 70).await;
+    h.detach();
+    assert!(h.detached_since().is_some());
+    h.attach(CapTransport::new(), L2_SID_BASE | 71, None);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(h.detached_since().is_none(), "an attach clears the mark");
+    assert_eq!(sessions.evict_detached("phone\u{1}other", Eviction::ForSlot).await, 0);
+    assert!(!h.is_dead());
+    h.end();
+    assert!(h.wait_ended(Duration::from_secs(3)).await);
+}

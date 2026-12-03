@@ -70,6 +70,7 @@ on:
       - 'cli/tests/pty-resume-gates.sh'
       - 'cli/tests/term-restore-gates.sh'
       - 'cli/tests/shell-exit-gates.sh'
+      - 'cli/tests/shell-hangup-gates.sh'
       - 'cli/tests/exec-gates.sh'
       - 'cli/tests/sync-gates.sh'
       - 'cli/tests/fleet-cert-gates.sh'
@@ -231,6 +232,14 @@ jobs:
             # client's daemon dies: resumed intact, nothing on the terminal,
             # no staircase, the diagnostics in the session log).
             [cli/tests/shell-exit-gates.sh]=11
+            # 12 = I0 (the serving-side shell counter sees an open shell) + W0
+            # (warm control) + H1/H2 (SIGHUP / SIGKILL of a warm client ends
+            # its remote shell) + L1/L2 (10 open+close cycles leave nothing and
+            # a shell still opens, #927) + X1/X2 (exec releases its streams;
+            # SIGHUP ends a warm exec) + N1 (a half-closed one-shot is not a
+            # hangup) + N2 (a dropped link keeps the same shell) + H3/H4 (a cold
+            # client's SIGHUP / SIGTERM ends its shell).
+            [cli/tests/shell-hangup-gates.sh]=12
             [cli/tests/mount-revoke-gates.sh]=4
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
             [cli/tests/l2-revoke-gates.sh]=4
@@ -300,6 +309,7 @@ jobs:
                 cli/tests/pty-resume-gates.sh
                 cli/tests/term-restore-gates.sh
                 cli/tests/shell-exit-gates.sh
+                cli/tests/shell-hangup-gates.sh
               )
               ;;
             core-b)

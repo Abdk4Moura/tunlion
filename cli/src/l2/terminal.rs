@@ -480,6 +480,65 @@ async fn send_frames_chunked(
     Ok(())
 }
 
+/// #927: a deliberate end of THIS client process (SIGHUP when its terminal
+/// window closes, SIGTERM, SIGQUIT) is a hangup, not a dropped link. A dropped
+/// link keeps the remote shell for a reattach; a client that is going away
+/// will never reattach (its session id lives only in this process), so the
+/// shell it leaves behind is an orphan holding a PTY slot until the reaper.
+///
+/// The signal task asks the live cold attachment to send `pty-close` for the
+/// session (the same explicit end the browser's close button sends) and waits
+/// a bounded moment for it to go out before the process exits. With no cold
+/// attachment up (warm bridge, mid-reconnect) the process exits at once: the
+/// warm bridge's daemon sees its client's socket hang up and ends the session
+/// itself, and a session mid-reconnect is left to the detached bounds.
+#[derive(Clone)]
+struct Hangup {
+    req: tokio::sync::watch::Receiver<bool>,
+    /// True while a cold attachment can carry the `pty-close`.
+    attached: Arc<AtomicBool>,
+    /// Signalled once the `pty-close` went out and the peer answered (bounded).
+    sent: Arc<tokio::sync::Notify>,
+}
+
+/// Marks a cold attachment as able to carry a hangup for as long as it lives.
+struct AttachedMark<'a>(&'a AtomicBool);
+
+impl<'a> AttachedMark<'a> {
+    fn set(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        AttachedMark(flag)
+    }
+}
+
+impl Drop for AttachedMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The session name `TUNLION_SHELL_SESSION` gives, when it is a usable one.
+fn named_session_id() -> Option<String> {
+    std::env::var("TUNLION_SHELL_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+}
+
+/// Whether this client's session is named, i.e. meant to outlive the client.
+fn named_session() -> bool {
+    named_session_id().is_some()
+}
+
+/// A refusal for capacity (the peer's shell or stream limit), as opposed to
+/// one for permission. Every capacity reason keeps this wire prefix. Pure.
+fn is_capacity_refusal(reason: &str) -> bool {
+    reason.trim_start().starts_with("too many streams")
+}
+
+/// How long a hangup waits for the acceptor to confirm it ended the session.
+/// The `pty-close` is one control frame; the answer is the stream's close.
+const HANGUP_CONFIRM: Duration = Duration::from_millis(1500);
+
 /// One attach to the peer's PTY over a freshly-established link: open/reattach the
 /// `session_id`, bridge stdio, and return why it ended. Raw mode is owned by the
 /// caller (held across reconnects), so this only does size/resize/IO. `stdin_rx`
@@ -502,6 +561,7 @@ async fn pty_attach_once(
     pending: &mut Option<Vec<u8>>,
     received: &mut u64,
     cooked: &Arc<AtomicBool>,
+    hangup: &Hangup,
 ) -> Result<PtyOutcome> {
     // Bound the connect so an unreachable peer fails with a clear message
     // instead of hanging forever. Override with TUNLION_CONNECT_SECS.
@@ -688,8 +748,27 @@ async fn pty_attach_once(
     let mut stdin_done = false; // fd0 hit EOF: stop reading it, keep pumping stdout
     let dropped;
     let mut close_reason: Option<String> = None;
+    let mut hangup_req = hangup.req.clone();
+    // Cleared on every way out of this attach, `?` included.
+    let _attached = AttachedMark::set(&hangup.attached);
     loop {
         tokio::select! {
+            // #927: this client is being closed on purpose. End the remote
+            // session explicitly, wait (bounded) for the acceptor's close of
+            // this stream, then let the signal task exit the process.
+            Ok(()) = hangup_req.changed() => {
+                let _ = mux
+                    .transport()
+                    .send_control(&json!({ "type": "pty-close", "session": session_id }))
+                    .await;
+                let _ = tokio::time::timeout(HANGUP_CONFIRM, async {
+                    while let Some(Some(_)) = rx_pipe.recv().await {}
+                })
+                .await;
+                hangup.sent.notify_one();
+                // The signal task owns the exit (and its status code).
+                std::future::pending::<()>().await;
+            }
             item = rx_pipe.recv() => match item {
                 Some(Some(bytes)) => {
                     stdout.write_all(&bytes).await?;
@@ -725,6 +804,7 @@ async fn pty_attach_once(
         }
     }
 
+    drop(_attached);
     #[cfg(unix)]
     if let Some(w) = winch {
         w.abort();
@@ -826,7 +906,8 @@ async fn try_warm_pty(
     // send the caller down the cold path, which for a fleet peer dies at name
     // resolution and reports "can't reach ... may be offline" for a peer that is
     // demonstrably reachable and simply said no.
-    let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd).await {
+    let keep = named_session();
+    let sock = match crate::ctl::try_pty_reason(peer, session, cols, rows, term, cmd, keep).await {
         Ok(sock) => sock,
         Err(Some(reason)) if reason.starts_with("refused:") => {
             let why = reason.trim_start_matches("refused:").trim();
@@ -908,10 +989,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
     // device can pick a detached shell back up. The acceptor scopes every
     // session id to the device that proved itself on the link, so a name is
     // never a way into another device's shell.
-    let session_id = std::env::var("TUNLION_SHELL_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .unwrap_or_else(crate::fresh_secret);
+    let session_id = named_session_id().unwrap_or_else(crate::fresh_secret);
     let term = std::env::var("TERM")
         .ok()
         .filter(|s| !s.is_empty())
@@ -928,11 +1006,38 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
         // A terminal an earlier session left in mouse mode (or a different
         // client entirely) is fixed before anything else is shown.
         reset_terminal_modes(LocalTerminalReset::Entry);
-        tokio::spawn(async {
+    }
+    // #927: the same signals are a HANGUP of the remote session (see `Hangup`),
+    // for a scripted session too: its process is going away either way.
+    let (hangup_tx, hangup_rx) = tokio::sync::watch::channel(false);
+    let hangup = Hangup {
+        req: hangup_rx,
+        attached: Arc::new(AtomicBool::new(false)),
+        sent: Arc::new(tokio::sync::Notify::new()),
+    };
+    {
+        let hangup = hangup.clone();
+        tokio::spawn(async move {
             let code = crate::platform::termination_signal().await;
-            reset_terminal_modes(LocalTerminalReset::Exit);
-            let _ = crossterm::terminal::disable_raw_mode();
-            crate::ui::pty_session_end();
+            // A NAMED session is meant to be picked up by a later run: this
+            // client leaving only detaches it (the link's drop does that).
+            if !named_session()
+                && hangup.attached.load(Ordering::Acquire)
+                && hangup_tx.send(true).is_ok()
+            {
+                // Bounded above the confirm wait: a wedged link never holds
+                // the exit hostage.
+                let _ = tokio::time::timeout(
+                    HANGUP_CONFIRM + Duration::from_millis(500),
+                    hangup.sent.notified(),
+                )
+                .await;
+            }
+            if interactive {
+                reset_terminal_modes(LocalTerminalReset::Exit);
+                let _ = crossterm::terminal::disable_raw_mode();
+                crate::ui::pty_session_end();
+            }
             std::process::exit(code);
         });
     }
@@ -1045,6 +1150,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
             &mut pending,
             &mut received,
             &cooked,
+            &hangup,
         )
         .await
         {
@@ -1088,7 +1194,11 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         )
                     ),
                 };
-                crate::ui::problem(&format!("shell refused by '{peer}'"), &reason, &[hint]);
+                // A capacity refusal is not a missing grant: its reason already
+                // says what to do, and the grant hint would send the user to fix
+                // a permission they have (#927).
+                let steps = if is_capacity_refusal(&reason) { Vec::new() } else { vec![hint] };
+                crate::ui::problem(&format!("shell refused by '{peer}'"), &reason, &steps);
                 std::process::exit(1);
             }
             Ok(PtyOutcome::Unconfirmed(reason)) => {
@@ -1253,6 +1363,16 @@ mod reconnect_window_tests {
         assert!(window.expired(dropped_at + ReconnectWindow::limit() + Duration::from_secs(1)));
         // The old behavior, measured from process start, had already expired.
         assert!(ReconnectWindow::new(start).expired(dropped_at + Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn a_capacity_refusal_is_told_apart_from_a_permission_refusal() {
+        use super::is_capacity_refusal;
+        assert!(is_capacity_refusal(&filament_peerloop::l2::pty_capacity_reason()));
+        assert!(is_capacity_refusal(&filament_peerloop::l2::pty_link_full_reason()));
+        assert!(is_capacity_refusal("too many streams"), "an older peer's bare reason");
+        assert!(!is_capacity_refusal("shell capability not granted"));
+        assert!(!is_capacity_refusal(crate::capability::REVOKED_REASON));
     }
 
     #[test]

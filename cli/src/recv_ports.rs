@@ -225,6 +225,13 @@ impl PtyBackend for CliPty {
             && shell_root_note().is_empty()
             && shell_argv(None, shell_user.as_deref()).1
     }
+    async fn evict_detached(
+        &self,
+        session_id: &str,
+        why: filament_peerloop::recv::servers::shell::Eviction,
+    ) -> usize {
+        self.sessions.evict_detached(session_id, why).await
+    }
 }
 
 #[cfg(feature = "pty-server")]
