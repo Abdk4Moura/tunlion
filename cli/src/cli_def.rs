@@ -260,6 +260,9 @@ pub(crate) enum Cmd {
         /// Optional label for the passkey added via --add-passkey.
         #[arg(long, default_value = "passkey")]
         passkey_label: String,
+        /// Number of single-use join codes to generate (defaults to detected legacy devices).
+        #[arg(long, value_name = "N")]
+        join_codes: Option<usize>,
     },
     /// Inspect and manage owner credentials (passkeys, owner devices, recovery phrase).
     Owner {
@@ -486,6 +489,9 @@ pub(crate) enum Cmd {
         /// without this flag when stdin is not a terminal.
         #[arg(long)]
         nearby: bool,
+        /// Timeout in seconds when claiming a mesh join code (`tljoin1-...`).
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
     /// Tell the owner you are shutting down so it frees your slot now.
     /// Advisory only: if the owner is unreachable, the offline budget still
@@ -1384,6 +1390,29 @@ pub(crate) enum OwnerAction {
         key: String,
         #[command(flatten)]
         auth: OwnerAuthArgs,
+    },
+    /// Generate a single-use per-device join code (`tljoin1-...`) for this mesh.
+    JoinCode {
+        /// Human label for the device joining with this code.
+        #[arg(long = "for")]
+        label: Option<String>,
+        /// Validity period in seconds (default: 300).
+        #[arg(long, default_value_t = 300)]
+        expires_secs: u64,
+    },
+    /// Wait for devices running `tunlion join <code>`, sign Enrol once, and deliver the mesh bundle.
+    AcceptJoin {
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+        /// Wait until N devices verify (defaults to all currently active codes).
+        #[arg(long, value_name = "N")]
+        expect: Option<usize>,
+        /// Seconds to listen before timing out (default: 300).
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        /// Delete the legacy owner key (`identity.ed25519`) once the last code finishes.
+        #[arg(long)]
+        delete_legacy_key: bool,
     },
 }
 

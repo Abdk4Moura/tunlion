@@ -382,7 +382,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut loop_budget,
             run: RunArgs { daemon, .. },
-            reads: StoreReads { ref store_lane, ref access_cache, ref mut bootstrap_objects, .. },
+            reads: StoreReads { ref store_lane, ref access_cache, .. },
             #[cfg(feature = "mesh")]
             mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
@@ -398,14 +398,11 @@ impl RecvLoop<'_> {
         }
         *last_gossip = Instant::now();
         let config_dir = host.config_dir();
-        if config_dir.as_os_str().is_empty() {
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
             return;
         }
-        if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
-            bootstrap_objects.prune_expired(Instant::now());
-            return;
-        }
-        bootstrap_objects.clear();
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {

@@ -63,7 +63,6 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref store_lane,
-                ref mut bootstrap_objects,
                 ref recv_lane,
                 ref read_lane,
                 ref mut scan_in_flight,
@@ -883,9 +882,6 @@ impl RecvLoop<'_> {
                             l3.as_ref(),
                         )
                         .await;
-                    }
-                    if inserted > 0 {
-                        bootstrap_objects.clear();
                     }
                     #[cfg(feature = "mesh")]
                     if inserted > 0 {

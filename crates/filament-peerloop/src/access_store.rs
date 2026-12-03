@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::digest;
+use ring::hmac;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
@@ -67,8 +70,8 @@ const LOG_GEN_FILE: &str = "log.gen";
 const LOCAL_FILE: &str = "local.json";
 pub const ACTIVE_MARKER: &str = "active";
 
-/// Domain separator for legacy owner-key migration endorsements.
-pub const MIGRATION_ENDORSEMENT_DOMAIN: &[u8] = b"tunlion-access-migration-v1\0";
+pub const DEFAULT_JOIN_CODE_TTL_SECS: u64 = 300;
+pub const MESH_JOIN_CODE_PREFIX: &str = "tljoin1-";
 
 // ---- Canonical IDs ---------------------------------------------------------
 
@@ -129,86 +132,6 @@ pub struct TamperAlert {
     pub after_time: Option<u64>,
 }
 
-/// Legacy owner-key endorsement authorizing unset-up fleet siblings to adopt a
-/// migrated access mesh (`root`, `window`) signed by `user_pub`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationEndorsement {
-    pub root: String,
-    pub window: u64,
-    pub user_pub: String,
-    pub sig: String,
-}
-
-impl MigrationEndorsement {
-    pub fn signing_bytes(root: &Hash, window: u64, user_pub: &[u8; 32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MIGRATION_ENDORSEMENT_DOMAIN.len() + 32 + 8 + 32);
-        out.extend_from_slice(MIGRATION_ENDORSEMENT_DOMAIN);
-        out.extend_from_slice(root);
-        out.extend_from_slice(&window.to_be_bytes());
-        out.extend_from_slice(user_pub);
-        out
-    }
-
-    pub fn sign_with(
-        root: Hash,
-        window: u64,
-        user_pub: [u8; 32],
-        sign: impl FnOnce(&[u8]) -> Vec<u8>,
-    ) -> Self {
-        let msg = Self::signing_bytes(&root, window, &user_pub);
-        let sig = sign(&msg);
-        MigrationEndorsement {
-            root: hash_id(&root),
-            window,
-            user_pub: device_id(&user_pub),
-            sig: hex::encode(sig),
-        }
-    }
-
-    /// Verify signature and binding to `expected_root` and `trusted_user_pub`
-    /// using the endorsement's declared `window`.
-    pub fn verify_for_root(&self, expected_root: &Hash, trusted_user_pub: &[u8; 32]) -> bool {
-        if self.window == 0 {
-            return false;
-        }
-        self.verify(expected_root, self.window, trusted_user_pub)
-    }
-
-    /// Verify signature and binding to `(expected_root, expected_window, trusted_user_pub)`.
-    pub fn verify(
-        &self,
-        expected_root: &Hash,
-        expected_window: u64,
-        trusted_user_pub: &[u8; 32],
-    ) -> bool {
-        if self.window != expected_window || expected_window == 0 {
-            return false;
-        }
-        let Some(root) = parse_hash_id(&self.root) else {
-            return false;
-        };
-        if root != *expected_root {
-            return false;
-        }
-        let Some(user_pub) = parse_device_id(&self.user_pub) else {
-            return false;
-        };
-        if user_pub != *trusted_user_pub {
-            return false;
-        }
-        let Ok(sig_bytes) = hex::decode(&self.sig) else {
-            return false;
-        };
-        if sig_bytes.len() != 64 {
-            return false;
-        }
-        let msg = Self::signing_bytes(expected_root, expected_window, trusted_user_pub);
-        UnparsedPublicKey::new(&ED25519, trusted_user_pub)
-            .verify(&msg, &sig_bytes)
-            .is_ok()
-    }
-}
-
 /// Device-local access state (never altered by received objects).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalState {
@@ -231,12 +154,9 @@ pub struct LocalState {
     /// Own access history log has reached capacity (`MAX_OWN_HISTORY_ENTRIES`).
     #[serde(default)]
     pub history_full: bool,
-    /// Setup completed all initial steps (genesis, mesh, enrolment, posture, migration).
+    /// Setup completed all initial steps (genesis, mesh, enrolment, posture).
     #[serde(default)]
     pub setup_complete: bool,
-    /// Optional legacy owner-key endorsement for sibling bootstrap migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migration_endorsement: Option<MigrationEndorsement>,
 }
 
 impl LocalState {
@@ -878,6 +798,7 @@ pub fn audit_peer_history(
         store,
         peer,
         held,
+        None,
         reported,
         now_utc_secs(),
         HISTORY_RETENTION_SECS,
@@ -886,12 +807,13 @@ pub fn audit_peer_history(
 
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
 /// against our previously `held` head at `now` with `retention_secs`.
-/// Accepts a missing prefix below `held` only when the earliest retained entry
-/// is at or beyond the retention age boundary (`at <= now - retention_secs`).
+/// Accepts a missing prefix below `held` only when THIS device locally recorded
+/// that held head at least `retention_secs` ago (`held_recorded_at + retention_secs <= now`).
 pub fn audit_peer_history_at(
     store: &Store,
     peer: &DeviceKey,
     held: Option<Head>,
+    held_recorded_at: Option<u64>,
     reported: Option<Head>,
     now: u64,
     retention_secs: u64,
@@ -949,13 +871,9 @@ pub fn audit_peer_history_at(
                         }
                     }
                 } else {
-                    let earliest_at = store.get(&links[0].hash).and_then(|s| match &s.object {
-                        Object::History { at, .. } => Some(*at),
-                        _ => None,
-                    });
-                    let aged_boundary = earliest_at
-                        .is_some_and(|at| at <= now.saturating_sub(retention_secs));
-                    if !aged_boundary {
+                    let aged_out_locally = held_recorded_at
+                        .is_some_and(|recorded_at| recorded_at.saturating_add(retention_secs) <= now);
+                    if !aged_out_locally {
                         return HistoryAudit::Tampered {
                             seq: h.len - 1,
                             kind: "truncated",
@@ -1136,7 +1054,6 @@ pub enum GossipMsg {
         fp: Hash,
         count: u64,
         history_head: Option<Head>,
-        endorsement: Option<MigrationEndorsement>,
     },
     Buckets {
         root: Hash,
@@ -1155,7 +1072,6 @@ pub enum GossipMsg {
     Objects {
         root: Hash,
         objects: Vec<Vec<u8>>,
-        endorsement: Option<MigrationEndorsement>,
     },
 }
 
@@ -1178,19 +1094,13 @@ impl GossipMsg {
             }
         };
         match self {
-            GossipMsg::Fingerprint { root, fp, count, history_head, endorsement } => {
-                let mut v = json!({
-                    "type": GOSSIP_FP_TYPE,
-                    "root": hash_id(root),
-                    "fp": hash_id(fp),
-                    "count": count,
-                    "history_head": head_json(*history_head),
-                });
-                if let Some(end) = endorsement {
-                    v["endorsement"] = json!(end);
-                }
-                v
-            }
+            GossipMsg::Fingerprint { root, fp, count, history_head } => json!({
+                "type": GOSSIP_FP_TYPE,
+                "root": hash_id(root),
+                "fp": hash_id(fp),
+                "count": count,
+                "history_head": head_json(*history_head),
+            }),
             GossipMsg::Buckets { root, buckets, history_head } => json!({
                 "type": GOSSIP_BUCKETS_TYPE,
                 "root": hash_id(root),
@@ -1208,28 +1118,16 @@ impl GossipMsg {
                 "root": hash_id(root),
                 "hashes": hashes.iter().map(hash_id).collect::<Vec<_>>(),
             }),
-            GossipMsg::Objects { root, objects, endorsement } => {
-                let mut v = json!({
-                    "type": GOSSIP_OBJS_TYPE,
-                    "root": hash_id(root),
-                    "objects": objects.iter().map(|b| B64.encode(b)).collect::<Vec<_>>(),
-                });
-                if let Some(end) = endorsement {
-                    v["endorsement"] = json!(end);
-                }
-                v
-            }
+            GossipMsg::Objects { root, objects } => json!({
+                "type": GOSSIP_OBJS_TYPE,
+                "root": hash_id(root),
+                "objects": objects.iter().map(|b| B64.encode(b)).collect::<Vec<_>>(),
+            }),
         }
     }
 
     pub fn from_json(v: &Value) -> Option<GossipMsg> {
         let root = parse_hash_id(v.get("root")?.as_str()?)?;
-        let parse_endorsement = || -> Option<Option<MigrationEndorsement>> {
-            match v.get("endorsement") {
-                None | Some(Value::Null) => Some(None),
-                Some(val) => serde_json::from_value(val.clone()).ok().map(Some),
-            }
-        };
         let parse_head = |val: Option<&Value>| -> Option<Option<Head>> {
             match val {
                 None | Some(Value::Null) => Some(None),
@@ -1256,8 +1154,7 @@ impl GossipMsg {
                 let fp = parse_hash_id(v.get("fp")?.as_str()?)?;
                 let count = v.get("count")?.as_u64()?;
                 let history_head = parse_head(v.get("history_head"))?;
-                let endorsement = parse_endorsement()?;
-                Some(GossipMsg::Fingerprint { root, fp, count, history_head, endorsement })
+                Some(GossipMsg::Fingerprint { root, fp, count, history_head })
             }
             GOSSIP_BUCKETS_TYPE => {
                 let arr = v.get("buckets")?.as_array()?;
@@ -1296,8 +1193,7 @@ impl GossipMsg {
                     }
                     objects.push(raw);
                 }
-                let endorsement = parse_endorsement()?;
-                Some(GossipMsg::Objects { root, objects, endorsement })
+                Some(GossipMsg::Objects { root, objects })
             }
             _ => None,
         }
@@ -1322,23 +1218,12 @@ pub fn make_fingerprint_msg(
     scope: GossipPeerScope,
     now: u64,
 ) -> GossipMsg {
-    make_fingerprint_msg_with_endorsement(store, self_key, scope, now, None)
-}
-
-pub fn make_fingerprint_msg_with_endorsement(
-    store: &Store,
-    self_key: Option<&DeviceKey>,
-    scope: GossipPeerScope,
-    now: u64,
-    endorsement: Option<MigrationEndorsement>,
-) -> GossipMsg {
     let hashes = visible_hashes_at(store, scope, now);
     GossipMsg::Fingerprint {
         root: *store.root(),
         fp: gossip::fingerprint(&hashes),
         count: hashes.len() as u64,
         history_head: own_head_for_scope(store, self_key, scope),
-        endorsement,
     }
 }
 
@@ -1351,24 +1236,15 @@ pub struct GossipStep {
     pub exchange_valid: bool,
 }
 
-fn chunk_objects(
-    root: Hash,
-    mut raws: Vec<Vec<u8>>,
-    endorsement: Option<&MigrationEndorsement>,
-    out: &mut Vec<GossipMsg>,
-) {
+fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
     // Place safety objects first so rate-limited priority inspection only needs
     // to inspect index 0.
     raws.sort_by_key(|raw| {
         let is_safety = Signed::decode(raw).is_ok_and(|s| is_safety_object(&s.object));
         !is_safety
     });
-    for (idx, chunk) in raws.chunks(MAX_GOSSIP_OBJECTS_PER_MSG).enumerate() {
-        out.push(GossipMsg::Objects {
-            root,
-            objects: chunk.to_vec(),
-            endorsement: (idx == 0).then(|| endorsement.cloned()).flatten(),
-        });
+    for chunk in raws.chunks(MAX_GOSSIP_OBJECTS_PER_MSG) {
+        out.push(GossipMsg::Objects { root, objects: chunk.to_vec() });
     }
 }
 
@@ -1387,25 +1263,10 @@ pub fn handle_gossip_msg(
     verifier: &dyn Verifier,
     now: u64,
 ) -> GossipStep {
-    handle_gossip_msg_with_endorsement(store, self_key, scope, msg, verifier, now, None)
-}
-
-pub fn handle_gossip_msg_with_endorsement(
-    store: &mut Store,
-    self_key: Option<&DeviceKey>,
-    scope: GossipPeerScope,
-    msg: GossipMsg,
-    verifier: &dyn Verifier,
-    now: u64,
-    endorsement: Option<&MigrationEndorsement>,
-) -> GossipStep {
     let root = *store.root();
     if msg.root() != root {
         return GossipStep::default();
     }
-    let outbound_endorsement = endorsement
-        .filter(|e| parse_hash_id(&e.root) == Some(root))
-        .cloned();
 
     let mut step = GossipStep { exchange_valid: true, ..GossipStep::default() };
 
@@ -1475,7 +1336,7 @@ pub fn handle_gossip_msg_with_endorsement(
                     .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
                     .map(|(_, s)| s.encode())
                     .collect();
-                chunk_objects(root, raws, outbound_endorsement.as_ref(), &mut step.outgoing);
+                chunk_objects(root, raws, &mut step.outgoing);
             }
         }
         GossipMsg::Want { hashes, .. } => {
@@ -1487,7 +1348,7 @@ pub fn handle_gossip_msg_with_endorsement(
                 .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
                 .map(|(_, s)| s.encode())
                 .collect();
-            chunk_objects(root, raws, outbound_endorsement.as_ref(), &mut step.outgoing);
+            chunk_objects(root, raws, &mut step.outgoing);
         }
         GossipMsg::Objects { objects, .. } => {
             let before: BTreeSet<Hash> = store.iter().map(|(h, _)| *h).collect();
@@ -1510,35 +1371,42 @@ pub fn handle_gossip_msg_with_endorsement(
                 .collect();
             let inserted_membership = !matches!(scope, GossipPeerScope::Outsider(_))
                 && inserted.iter().any(|h| {
-                    store.get(h).is_some_and(|s| {
-                        matches!(
-                            s.object,
-                            Object::Genesis { .. }
-                                | Object::Mesh { .. }
-                                | Object::CredAdd { .. }
-                                | Object::CredRm { .. }
-                                | Object::Enrol { .. }
-                                | Object::AuthKey { .. }
-                                | Object::Redeem { .. }
-                                | Object::Unfreeze { .. }
-                        )
-                    })
+                    store.get(h).is_some_and(|s| is_membership_object(&s.object))
                 });
             step.inserted = inserted;
             step.refused = refused;
             if inserted_membership {
-                step.outgoing.push(make_fingerprint_msg_with_endorsement(
-                    store,
-                    self_key,
-                    scope,
-                    now,
-                    outbound_endorsement,
-                ));
+                step.outgoing
+                    .push(make_fingerprint_msg(store, self_key, scope, now));
             }
         }
     }
 
     step
+}
+
+fn is_membership_object(obj: &Object) -> bool {
+    match obj {
+        Object::Genesis { .. }
+        | Object::Mesh { .. }
+        | Object::CredAdd { .. }
+        | Object::CredRm { .. }
+        | Object::Enrol { .. }
+        | Object::AuthKey { .. }
+        | Object::Redeem { .. }
+        | Object::Unfreeze { .. } => true,
+        Object::Batch { items } => items.iter().any(|i| is_membership_object(&i.object)),
+        _ => false,
+    }
+}
+
+fn store_has_enrol(store: &Store, key: &DeviceKey) -> bool {
+    store
+        .of_kind(Kind::Enrol)
+        .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *key))
+        || store.of_kind(Kind::Batch).any(|(_, s)| {
+            matches!(&s.object, Object::Batch { items } if items.iter().any(|i| matches!(i.object, Object::Enrol { device, .. } if device == *key)))
+        })
 }
 
 fn is_safety_object(obj: &Object) -> bool {
@@ -1589,6 +1457,15 @@ pub fn privileged_signers(
             Object::Enrol { device, .. } => {
                 if engine.owner_enrolled(&device_id(device)) {
                     out.insert(PublicKey::ed25519(*device));
+                }
+            }
+            Object::Batch { items } => {
+                for it in items {
+                    if let Object::Enrol { device, .. } = &it.object {
+                        if engine.owner_enrolled(&device_id(device)) {
+                            out.insert(PublicKey::ed25519(*device));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1898,12 +1775,6 @@ pub fn build_gossip_fingerprints(
     peers: &[(String, [u8; 32])],
     now: u64,
 ) -> Vec<(String, Value)> {
-    let end = ps
-        .local_state()
-        .migration_endorsement
-        .as_ref()
-        .filter(|e| parse_hash_id(&e.root) == Some(*ps.store().root()))
-        .cloned();
     peers
         .iter()
         .filter_map(|(pid, pk)| {
@@ -1911,13 +1782,7 @@ pub fn build_gossip_fingerprints(
             if matches!(scope, GossipPeerScope::Outsider(_)) {
                 return None;
             }
-            let msg = make_fingerprint_msg_with_endorsement(
-                ps.store(),
-                self_key.as_ref(),
-                scope,
-                now,
-                end.clone(),
-            );
+            let msg = make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now);
             Some((pid.clone(), msg.to_json()))
         })
         .collect()
@@ -2231,9 +2096,7 @@ impl PersistentAccessStore {
     }
 
     pub fn is_self_enrolled(&self, self_key: &DeviceKey) -> bool {
-        self.store
-            .of_kind(Kind::Enrol)
-            .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key))
+        store_has_enrol(&self.store, self_key)
     }
 
     /// Atomically mark this access store active once genesis, mesh, self-enrol,
@@ -2519,8 +2382,7 @@ impl PersistentAccessStore {
     }
 
     /// Prune expired own history entries older than `retention_secs`, keeping
-    /// the latest head entry so `seq` and `prev` continue monotonically and the
-    /// highest-seq aged boundary anchor if newer entries already exist.
+    /// the latest head entry so `seq` and `prev` continue monotonically.
     fn compact_expired_history_unlocked(
         &mut self,
         self_key: &DeviceKey,
@@ -2532,19 +2394,10 @@ impl PersistentAccessStore {
             return Ok(0);
         };
         let tip_hash = tip.hash;
-        let boundary_anchor = links
-            .iter()
-            .rev()
-            .find(|l| {
-                self.store.get(&l.hash).is_some_and(|s| {
-                    matches!(&s.object, Object::History { at, .. } if at.saturating_add(retention_secs) <= now)
-                })
-            })
-            .map(|l| l.hash);
         let self_pk = PublicKey::ed25519(*self_key);
         let mut drop_hashes = BTreeSet::new();
         for (h, s) in self.store.of_kind(Kind::History) {
-            if s.signer != self_pk || *h == tip_hash || Some(*h) == boundary_anchor {
+            if s.signer != self_pk || *h == tip_hash {
                 continue;
             }
             if let Object::History { at, .. } = &s.object {
@@ -2701,15 +2554,14 @@ impl PersistentAccessStore {
         now: u64,
     ) -> (HistoryAudit, bool) {
         let pid = device_id(peer);
-        let held = self
-            .local_state
-            .held_heads
-            .get(&pid)
-            .and_then(|s| s.to_head());
+        let stored_head = self.local_state.held_heads.get(&pid);
+        let held = stored_head.and_then(|s| s.to_head());
+        let held_recorded_at = stored_head.map(|s| s.updated_at);
         let audit = audit_peer_history_at(
             &self.store,
             peer,
             held,
+            held_recorded_at,
             reported,
             now,
             HISTORY_RETENTION_SECS,
@@ -2752,15 +2604,13 @@ impl PersistentAccessStore {
         msg: GossipMsg,
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>)> {
-        let endorsement = self.local_state.migration_endorsement.clone();
-        let step = handle_gossip_msg_with_endorsement(
+        let step = handle_gossip_msg(
             &mut self.store,
             self_key,
             scope,
             msg,
             self.verifier.as_ref(),
             now,
-            endorsement.as_ref(),
         );
 
         if !step.inserted.is_empty() {
@@ -2854,18 +2704,11 @@ impl PersistentAccessStore {
                 .iter()
                 .any(|m| matches!(m, GossipMsg::Fingerprint { .. }))
             {
-                let end = self
-                    .local_state
-                    .migration_endorsement
-                    .as_ref()
-                    .filter(|e| parse_hash_id(&e.root) == Some(*self.store.root()))
-                    .cloned();
-                step.outgoing.push(make_fingerprint_msg_with_endorsement(
+                step.outgoing.push(make_fingerprint_msg(
                     &self.store,
                     self_key,
                     GossipPeerScope::OwnerEnrolled,
                     now,
-                    end,
                 ));
             }
         }
@@ -3058,12 +2901,6 @@ fn salvage_local_state_from_raw(raw: &[u8]) -> Result<(LocalState, Vec<String>)>
     if let Some(b) = obj.get("setup_complete").and_then(|x| x.as_bool()) {
         st.setup_complete = b;
     }
-    if let Some(end) = obj
-        .get("migration_endorsement")
-        .and_then(|x| serde_json::from_value::<Option<MigrationEndorsement>>(x.clone()).ok())
-    {
-        st.migration_endorsement = end;
-    }
     Ok((st, lost))
 }
 
@@ -3193,9 +3030,7 @@ pub fn repair_store(
 
     let valid_store = store.of_kind(Kind::Genesis).next().is_some()
         && store.of_kind(Kind::Mesh).next().is_some()
-        && store
-            .of_kind(Kind::Enrol)
-            .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key));
+        && store_has_enrol(&store, self_key);
 
     if was_active && !valid_store {
         bail!(
@@ -3238,29 +3073,267 @@ pub fn repair_store(
     })
 }
 
-/// Bootstrap and activate an uninitialized access store for `self_key` from
-/// gossip objects received from a verified fleet sibling, provided the new
-/// mesh root and window carry a valid `MigrationEndorsement` signed by
-/// `trusted_user_pub` (the device's already-trusted legacy owner key).
-/// Returns `Ok(None)` without writing files until endorsement, Genesis, Mesh,
-/// and a valid self `Enrol` object are all present and verified.
-pub fn try_bootstrap_from_objects(
+/// Single-use per-device join code binding an out-of-band `root` mesh
+/// fingerprint and a 128-bit secret for guided setup -> join migration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeshJoinCode {
+    pub root: Hash,
+    pub secret: [u8; 16],
+}
+
+impl std::fmt::Debug for MeshJoinCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshJoinCode")
+            .field("root", &hash_id(&self.root))
+            .finish_non_exhaustive()
+    }
+}
+
+impl MeshJoinCode {
+    pub fn generate(root: Hash) -> Result<Self> {
+        let mut secret = [0u8; 16];
+        getrandom::getrandom(&mut secret)
+            .map_err(|e| anyhow!("generate join code secret: {e}"))?;
+        Ok(MeshJoinCode { root, secret })
+    }
+
+    pub fn looks_like(s: &str) -> bool {
+        s.trim().starts_with(MESH_JOIN_CODE_PREFIX)
+    }
+
+    pub fn encode(&self) -> String {
+        format!(
+            "{MESH_JOIN_CODE_PREFIX}{}-{}",
+            hash_id(&self.root),
+            hex::encode(self.secret)
+        )
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let body = s
+            .trim()
+            .strip_prefix(MESH_JOIN_CODE_PREFIX)
+            .ok_or_else(|| anyhow!("join code must start with '{MESH_JOIN_CODE_PREFIX}'"))?;
+        let (root_hex, secret_hex) = body
+            .split_once('-')
+            .ok_or_else(|| anyhow!("invalid mesh join code format"))?;
+        let root = parse_hash_id(root_hex)
+            .ok_or_else(|| anyhow!("invalid mesh root fingerprint in join code"))?;
+        let sec_raw = hex::decode(secret_hex)
+            .map_err(|_| anyhow!("invalid secret bytes in join code"))?;
+        let secret: [u8; 16] = sec_raw
+            .try_into()
+            .map_err(|_| anyhow!("join code secret must be 16 bytes"))?;
+        Ok(MeshJoinCode { root, secret })
+    }
+
+    /// Signaling presence channel derived strictly from the one-time secret.
+    pub fn channel(&self) -> String {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"tunlion-mesh-join-chan-v1\0");
+        ctx.update(&self.secret);
+        hex::encode(ctx.finish().as_ref())
+    }
+
+    pub fn mac_key(&self) -> [u8; 32] {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"tunlion-mesh-join-mac-v1\0");
+        ctx.update(&self.root);
+        ctx.update(&self.secret);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ctx.finish().as_ref());
+        out
+    }
+
+    pub fn seal_key(&self) -> [u8; 32] {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"tunlion-mesh-join-seal-v1\0");
+        ctx.update(&self.root);
+        ctx.update(&self.secret);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ctx.finish().as_ref());
+        out
+    }
+}
+
+pub fn mesh_join_challenge_mac(code: &MeshJoinCode, owner_nonce: &[u8; 32]) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"challenge\0");
+    ctx.update(owner_nonce);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
+    out
+}
+
+pub fn verify_mesh_join_challenge_mac(
+    code: &MeshJoinCode,
+    owner_nonce: &[u8; 32],
+    mac: &[u8; 32],
+) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut data = Vec::with_capacity(10 + 32);
+    data.extend_from_slice(b"challenge\0");
+    data.extend_from_slice(owner_nonce);
+    hmac::verify(&key, &data, mac).is_ok()
+}
+
+pub fn mesh_join_device_signing_bytes(
+    root: &Hash,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + 32 + 32 + 32 + 32);
+    out.extend_from_slice(b"tunlion-mesh-join-device-v1\0");
+    out.extend_from_slice(root);
+    out.extend_from_slice(owner_nonce);
+    out.extend_from_slice(joiner_nonce);
+    out.extend_from_slice(device_pub);
+    out
+}
+
+pub fn mesh_join_proof_mac(
+    code: &MeshJoinCode,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    device_sig: &[u8; 64],
+) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"proof\0");
+    ctx.update(owner_nonce);
+    ctx.update(joiner_nonce);
+    ctx.update(device_pub);
+    ctx.update(device_sig);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
+    out
+}
+
+pub fn verify_mesh_join_proof(
+    code: &MeshJoinCode,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    device_sig: &[u8; 64],
+    joiner_mac: &[u8; 32],
+) -> Result<()> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut mac_msg = Vec::with_capacity(6 + 32 + 32 + 32 + 64);
+    mac_msg.extend_from_slice(b"proof\0");
+    mac_msg.extend_from_slice(owner_nonce);
+    mac_msg.extend_from_slice(joiner_nonce);
+    mac_msg.extend_from_slice(device_pub);
+    mac_msg.extend_from_slice(device_sig);
+    hmac::verify(&key, &mac_msg, joiner_mac)
+        .map_err(|_| anyhow!("join proof secret check failed"))?;
+
+    let sig_msg = mesh_join_device_signing_bytes(&code.root, owner_nonce, joiner_nonce, device_pub);
+    UnparsedPublicKey::new(&ED25519, device_pub)
+        .verify(&sig_msg, device_sig)
+        .map_err(|_| anyhow!("joiner device signature failed"))?;
+    Ok(())
+}
+
+fn mesh_join_bundle_aad(
+    root: &Hash,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(28 + 32 + 32 + 32 + 32);
+    aad.extend_from_slice(b"tunlion-mesh-join-bundle-v1\0");
+    aad.extend_from_slice(root);
+    aad.extend_from_slice(owner_nonce);
+    aad.extend_from_slice(joiner_nonce);
+    aad.extend_from_slice(device_pub);
+    aad
+}
+
+pub fn seal_mesh_join_bundle(
+    code: &MeshJoinCode,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    objects: &[Vec<u8>],
+) -> Result<([u8; 12], Vec<u8>)> {
+    let mut pt = Vec::new();
+    for raw in objects {
+        let len: u32 = raw
+            .len()
+            .try_into()
+            .map_err(|_| anyhow!("object exceeds u32 length"))?;
+        pt.extend_from_slice(&len.to_be_bytes());
+        pt.extend_from_slice(raw);
+    }
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|e| anyhow!("generate bundle nonce: {e}"))?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &code.seal_key())
+        .map_err(|_| anyhow!("invalid bundle key"))?;
+    let key = LessSafeKey::new(unbound);
+    let aad = mesh_join_bundle_aad(&code.root, owner_nonce, joiner_nonce, device_pub);
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(&aad),
+        &mut pt,
+    )
+    .map_err(|_| anyhow!("seal mesh join bundle failed"))?;
+    Ok((nonce_bytes, pt))
+}
+
+pub fn open_mesh_join_bundle(
+    code: &MeshJoinCode,
+    owner_nonce: &[u8; 32],
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Vec<Vec<u8>>> {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &code.seal_key())
+        .map_err(|_| anyhow!("invalid bundle key"))?;
+    let key = LessSafeKey::new(unbound);
+    let aad = mesh_join_bundle_aad(&code.root, owner_nonce, joiner_nonce, device_pub);
+    let mut buf = ciphertext.to_vec();
+    let pt = key
+        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(&aad), &mut buf)
+        .map_err(|_| anyhow!("failed to open mesh join bundle: wrong code or corrupted payload"))?;
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < pt.len() {
+        if pt.len() - pos < 4 {
+            bail!("truncated frame in mesh join bundle");
+        }
+        let len = u32::from_be_bytes([pt[pos], pt[pos + 1], pt[pos + 2], pt[pos + 3]]) as usize;
+        pos += 4;
+        if len == 0 || len > MAX_OBJECT || pt.len() - pos < len {
+            bail!("invalid frame length in mesh join bundle");
+        }
+        out.push(pt[pos..pos + len].to_vec());
+        pos += len;
+    }
+    Ok(out)
+}
+
+/// Activate an uninitialized access store for `self_key` after `tl join <code>`
+/// receives the initial bundle from the owner device. Fails closed with no files
+/// written unless Genesis verifies with `owner_fingerprint(cred.key) == expected_root`,
+/// Mesh exists, and a self `Enrol` object exists for `self_key`.
+pub fn activate_from_join_bundle(
     config_dir: &Path,
     self_key: &DeviceKey,
-    trusted_user_pub: &[u8; 32],
-    endorsement: &MigrationEndorsement,
-    root: Hash,
+    expected_root: Hash,
     objects: &[Vec<u8>],
     now: u64,
     verifier: &dyn Verifier,
-) -> Result<Option<PersistentAccessStore>> {
+) -> Result<PersistentAccessStore> {
     if PersistentAccessStore::exists(config_dir) || PersistentAccessStore::has_files(config_dir) {
-        return Ok(None);
+        bail!("access store already exists here; run `tunlion reset` first");
     }
-    if !endorsement.verify_for_root(&root, trusted_user_pub) {
-        return Ok(None);
-    }
-    let mut mem = Store::new(root);
+    let mut mem = Store::new(expected_root);
     let capped: Vec<&[u8]> = objects
         .iter()
         .take(MAX_STORE_OBJECTS)
@@ -3269,34 +3342,28 @@ pub fn try_bootstrap_from_objects(
     let _ = mem.insert_many(&capped, verifier);
     let _ = mem.insert_many(&capped, verifier);
 
-    let has_genesis = mem.of_kind(Kind::Genesis).any(|(_, s)| {
-        matches!(&s.object, Object::Genesis { cred } if tunlion_objects::owner_fingerprint(&cred.key) == root)
+    let has_matching_genesis = mem.of_kind(Kind::Genesis).any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } if tunlion_objects::owner_fingerprint(&cred.key) == expected_root)
     });
-    let mesh_window = mem.of_kind(Kind::Mesh).find_map(|(_, s)| match &s.object {
-        Object::Mesh { window, .. } => Some(*window),
-        _ => None,
-    });
-    let endorsement_valid = mesh_window
-        .is_some_and(|w| endorsement.verify(&root, w, trusted_user_pub));
-    let has_self_enrol = mem
-        .of_kind(Kind::Enrol)
-        .any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == *self_key));
-    if !has_genesis || !endorsement_valid || !has_self_enrol {
-        return Ok(None);
+    if !has_matching_genesis {
+        bail!("genesis fingerprint does not match join code");
+    }
+    if mem.of_kind(Kind::Mesh).next().is_none() {
+        bail!("mesh object missing from join bundle");
+    }
+    if !store_has_enrol(&mem, self_key) {
+        bail!("self enrolment missing from join bundle");
     }
 
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
-    ps.set_root(root)?;
+    ps.set_root(expected_root)?;
     let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
     let _ = ps.insert_many_raw(&frames)?;
-    ps.update_local_settings(|ls| {
-        ls.migration_endorsement = Some(endorsement.clone());
-    })?;
     if now > 0 {
         ps.record_heard(now)?;
     }
     ps.mark_setup_complete_and_activate(self_key)?;
-    Ok(Some(ps))
+    Ok(ps)
 }
 
 fn read_log_gen(path: &Path) -> Result<u64> {
@@ -3829,7 +3896,6 @@ mod tests {
             fp: [0u8; 32],
             count: 0,
             history_head: None,
-            endorsement: None,
         };
         let (step, _) = b
             .apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, wrong.clone(), 999)
@@ -4238,7 +4304,6 @@ mod tests {
             GossipMsg::Objects {
                 root,
                 objects: vec![other_hist.encode()],
-                endorsement: None,
             },
             &OwnerVerifier::tunlion(),
             100,
@@ -4760,7 +4825,6 @@ mod tests {
         let replay_msg = GossipMsg::Objects {
             root,
             objects: vec![held_freeze.encode()],
-            endorsement: None,
         };
         assert!(cache.unheld_privileged_safety_candidate(&replay_msg).is_none());
 
@@ -4768,7 +4832,6 @@ mod tests {
         let buried_msg = GossipMsg::Objects {
             root,
             objects: vec![held_freeze.encode(), new_freeze.encode()],
-            endorsement: None,
         };
         assert!(cache.unheld_privileged_safety_candidate(&buried_msg).is_none());
 
@@ -4776,7 +4839,6 @@ mod tests {
         let outsider_msg = GossipMsg::Objects {
             root,
             objects: vec![sign_ed(&out_kp, Object::Revoke { grant: [0x22; 32] }).encode()],
-            endorsement: None,
         };
         assert!(cache.unheld_privileged_safety_candidate(&outsider_msg).is_none());
 
@@ -4787,7 +4849,6 @@ mod tests {
         let forged_msg = GossipMsg::Objects {
             root,
             objects: vec![forged.encode()],
-            endorsement: None,
         };
         let cand = cache
             .unheld_privileged_safety_candidate(&forged_msg)
@@ -4810,7 +4871,6 @@ mod tests {
         let valid_msg = GossipMsg::Objects {
             root,
             objects: vec![new_freeze.encode(), held_freeze.encode()],
-            endorsement: None,
         };
         let cand = cache
             .unheld_privileged_safety_candidate(&valid_msg)
@@ -5075,7 +5135,7 @@ mod tests {
         assert_eq!(links[1].prev, links[0].hash);
 
         // Peer audit with previously held head at seq 4 continues cleanly across compacted prefix
-        // because retained earliest entry (seq 5 at base_t+11) is aged past retention window at next_t.
+        // because THIS device recorded that held head more than retention_secs ago.
         let peer_dir = TempDir::new("hist-audit-compacted");
         let mut peer_ps = PersistentAccessStore::open(&peer_dir.0).unwrap();
         let orig = PersistentAccessStore::open(&dir.0).unwrap();
@@ -5089,6 +5149,7 @@ mod tests {
                 peer_ps.store(),
                 &dev,
                 Some(Head { len: 5, hash: links[0].prev }),
+                Some(base_t + 10),
                 Some(tip),
                 next_t,
                 HISTORY_RETENTION_SECS,
@@ -5098,14 +5159,56 @@ mod tests {
     }
 
     #[test]
-    fn audit_flags_missing_held_head_when_earliest_retained_entry_is_within_retention_window() {
-        let dir = TempDir::new("hist-audit-recent-drop");
+    fn audit_accepts_compacted_prefix_when_local_held_head_aged_past_90_days() {
+        let dir = TempDir::new("hist-audit-aged-local-head");
         let (kp, dev) = gen_ed25519();
         let (_, peer) = gen_ed25519();
         let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
-        let t0 = 1_750_000_000u64;
-        for i in 0..3u64 {
+        let t0 = 1_700_000_000u64;
+        for i in 0..4u64 {
             ps.append_history(&dev, t0 + i, peer, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        assert_eq!(all.len(), 4);
+
+        // Retain only recent entry seq 3 (its `at` is recent: e.g. 1 day before now), while
+        // the audited peer compacted seq 0..=2 and THIS device recorded seq 1 91 days ago.
+        let recorded_at = t0 + 1;
+        let now = recorded_at + HISTORY_RETENTION_SECS + 86_400;
+        let mut subset = Store::new([0u8; 32]);
+        let seq3_signed = ps.store().get(&all[3].hash).unwrap().encode();
+        subset.insert(&seq3_signed, &OwnerVerifier::tunlion()).unwrap();
+
+        let held = Head { len: 2, hash: all[1].hash };
+        let reported = Head { len: 4, hash: all[3].hash };
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                Some(recorded_at),
+                Some(reported),
+                now,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Advanced(reported)
+        );
+    }
+
+    #[test]
+    fn audit_flags_compacted_prefix_when_local_held_head_was_recorded_recently() {
+        let dir = TempDir::new("hist-audit-recent-local-head");
+        let (kp, dev) = gen_ed25519();
+        let (_, peer) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        // Peer claims old `at` timestamps (t0 - 120d), while THIS device recorded seq 1 only 1 day ago.
+        let now = 1_750_000_000u64;
+        let old_peer_at = now - HISTORY_RETENTION_SECS - 30 * 86_400;
+        for i in 0..3u64 {
+            ps.append_history(&dev, old_peer_at + i, peer, "shell", "allowed", |m| {
                 kp.sign(m).as_ref().to_vec()
             })
             .unwrap();
@@ -5113,16 +5216,23 @@ mod tests {
         let all = ps.store().history(&dev);
         assert_eq!(all.len(), 3);
 
-        // Peer store holds only entry seq 2 (whose timestamp t0+2 is within retention window at t0+100),
-        // while previously held head was at len=2 (seq 1).
         let mut subset = Store::new([0u8; 32]);
         let seq2_signed = ps.store().get(&all[2].hash).unwrap().encode();
         subset.insert(&seq2_signed, &OwnerVerifier::tunlion()).unwrap();
 
         let held = Head { len: 2, hash: all[1].hash };
         let reported = Head { len: 3, hash: all[2].hash };
+        let recorded_at = now - 86_400;
         assert_eq!(
-            audit_peer_history_at(&subset, &dev, Some(held), Some(reported), t0 + 100, HISTORY_RETENTION_SECS),
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                Some(recorded_at),
+                Some(reported),
+                now,
+                HISTORY_RETENTION_SECS,
+            ),
             HistoryAudit::Tampered { seq: 1, kind: "truncated" }
         );
     }
@@ -5196,17 +5306,59 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_from_objects_activates_only_when_genesis_mesh_and_self_enrol_present() {
+    fn mesh_join_code_round_trip_and_proof_verification() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let root = owner_fingerprint(&phrase.signing_key().public_key());
+        let code = MeshJoinCode::generate(root).unwrap();
+        let encoded = code.encode();
+        assert!(MeshJoinCode::looks_like(&encoded));
+        let decoded = MeshJoinCode::parse(&encoded).unwrap();
+        assert_eq!(decoded, code);
+
+        let (joiner_kp, joiner_pub) = gen_ed25519();
+        let owner_nonce = [0x11u8; 32];
+        let joiner_nonce = [0x22u8; 32];
+
+        let chall_mac = mesh_join_challenge_mac(&decoded, &owner_nonce);
+        assert!(verify_mesh_join_challenge_mac(&code, &owner_nonce, &chall_mac));
+        let mut wrong_code = code.clone();
+        wrong_code.secret[0] ^= 0x01;
+        assert!(!verify_mesh_join_challenge_mac(&wrong_code, &owner_nonce, &chall_mac));
+
+        let sign_msg = mesh_join_device_signing_bytes(&code.root, &owner_nonce, &joiner_nonce, &joiner_pub);
+        let sig_vec = joiner_kp.sign(&sign_msg);
+        let sig: [u8; 64] = sig_vec.as_ref().try_into().unwrap();
+        let proof_mac = mesh_join_proof_mac(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &sig);
+
+        verify_mesh_join_proof(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac)
+            .expect("valid join proof verifies");
+        assert!(verify_mesh_join_proof(&wrong_code, &owner_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac).is_err());
+
+        let mut bad_nonce = owner_nonce;
+        bad_nonce[0] ^= 0x55;
+        assert!(verify_mesh_join_proof(&code, &bad_nonce, &joiner_nonce, &joiner_pub, &sig, &proof_mac).is_err());
+
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0xff;
+        let bad_sig_mac = mesh_join_proof_mac(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &bad_sig);
+        assert!(verify_mesh_join_proof(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &bad_sig, &bad_sig_mac).is_err());
+
+        let objs = vec![vec![1, 2, 3], vec![4, 5, 6, 7]];
+        let (nonce, ct) = seal_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &objs).unwrap();
+        let opened = open_mesh_join_bundle(&decoded, &owner_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).unwrap();
+        assert_eq!(opened, objs);
+        assert!(open_mesh_join_bundle(&wrong_code, &owner_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).is_err());
+        assert!(open_mesh_join_bundle(&code, &bad_nonce, &joiner_nonce, &joiner_pub, &nonce, &ct).is_err());
+    }
+
+    #[test]
+    fn activate_from_join_bundle_refuses_wrong_genesis_fingerprint_and_activates_on_match() {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
-        let (owner_kp, owner_pub) = gen_ed25519();
         let (_, self_dev) = gen_ed25519();
         let (_, other_dev) = gen_ed25519();
         let verifier = OwnerVerifier::tunlion();
-        let endorsement = MigrationEndorsement::sign_with(root, 86_400, owner_pub, |m| {
-            owner_kp.sign(m).as_ref().to_vec()
-        });
 
         let partial = vec![
             sign_phrase(
@@ -5220,99 +5372,30 @@ mod tests {
             sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }).encode(),
         ];
 
-        let dir = TempDir::new("bootstrap");
-        assert!(try_bootstrap_from_objects(
-            &dir.0,
-            &self_dev,
-            &owner_pub,
-            &endorsement,
-            root,
-            &partial,
-            200,
-            &verifier,
-        )
-        .unwrap()
-        .is_none());
+        // Missing self enrol leaves no files on disk.
+        let dir = TempDir::new("join-activate");
+        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &partial, 200, &verifier)
+            .err()
+            .expect("missing self enrol must fail");
+        assert!(err.to_string().contains("self enrolment"), "{err}");
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
         let mut complete = partial;
         complete.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
         complete.push(sign_phrase(&phrase, Object::Freeze { device: other_dev }).encode());
-        let ps = try_bootstrap_from_objects(
-            &dir.0,
-            &self_dev,
-            &owner_pub,
-            &endorsement,
-            root,
-            &complete,
-            300,
-            &verifier,
-        )
-        .unwrap()
-        .expect("bootstrap must activate once self enrol arrives");
-        assert!(PersistentAccessStore::exists(&dir.0));
-        assert!(is_device_cut(ps.store(), Some(&self_dev), ps.local_state(), &other_dev, 300));
-        assert_eq!(ps.local_state().migration_endorsement.as_ref(), Some(&endorsement));
-    }
 
-    #[test]
-    fn bootstrap_rejects_unendorsed_or_sibling_signed_genesis() {
-        let phrase = RecoveryPhrase::generate().unwrap();
-        let phrase_pk = phrase.signing_key().public_key();
-        let root = owner_fingerprint(&phrase_pk);
-        let (owner_kp, trusted_owner_pub) = gen_ed25519();
-        let (sibling_kp, sibling_pub) = gen_ed25519();
-        let (_, self_dev) = gen_ed25519();
-        let verifier = OwnerVerifier::tunlion();
-
-        let objects = vec![
-            sign_phrase(
-                &phrase,
-                Object::Genesis {
-                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
-                },
-            )
-            .encode(),
-            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }).encode(),
-            sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode(),
-        ];
-
-        // Sibling signs an endorsement with its own key instead of the legacy owner key.
-        let sibling_end = MigrationEndorsement::sign_with(root, 86_400, sibling_pub, |m| {
-            sibling_kp.sign(m).as_ref().to_vec()
-        });
-        let dir = TempDir::new("bootstrap-unendorsed");
-        assert!(try_bootstrap_from_objects(
-            &dir.0,
-            &self_dev,
-            &trusted_owner_pub,
-            &sibling_end,
-            root,
-            &objects,
-            300,
-            &verifier,
-        )
-        .unwrap()
-        .is_none());
-        assert!(!PersistentAccessStore::exists(&dir.0));
+        // Mismatched root fingerprint fails closed with no files written.
+        let wrong_root = [0x99u8; 32];
+        let err = activate_from_join_bundle(&dir.0, &self_dev, wrong_root, &complete, 300, &verifier)
+            .err()
+            .expect("wrong genesis fingerprint must fail");
+        assert!(err.to_string().contains("fingerprint"), "{err}");
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
-        // Legacy owner endorsement for a mismatched mesh window is also rejected.
-        let wrong_window = MigrationEndorsement::sign_with(root, 3600, trusted_owner_pub, |m| {
-            owner_kp.sign(m).as_ref().to_vec()
-        });
-        assert!(try_bootstrap_from_objects(
-            &dir.0,
-            &self_dev,
-            &trusted_owner_pub,
-            &wrong_window,
-            root,
-            &objects,
-            300,
-            &verifier,
-        )
-        .unwrap()
-        .is_none());
-        assert!(!PersistentAccessStore::exists(&dir.0));
+        // Matching bundle activates store and sets setup_complete.
+        let ps = activate_from_join_bundle(&dir.0, &self_dev, root, &complete, 300, &verifier).unwrap();
+        assert!(PersistentAccessStore::exists(&dir.0));
+        assert!(ps.local_state().setup_complete);
+        assert!(is_device_cut(ps.store(), Some(&self_dev), ps.local_state(), &other_dev, 300));
     }
 }

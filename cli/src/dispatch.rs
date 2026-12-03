@@ -569,6 +569,7 @@ pub(crate) async fn async_main() -> Result<()> {
             phrase_file,
             add_passkey,
             passkey_label,
+            join_codes,
         } => {
             crate::owner_proof::setup_cmd(
                 posture,
@@ -579,13 +580,14 @@ pub(crate) async fn async_main() -> Result<()> {
                 phrase_file,
                 add_passkey,
                 passkey_label,
+                join_codes,
                 ui_caps.json || cli.json,
                 cli.yes,
             )
             .await
         }
         Cmd::Owner { action } => {
-            crate::owner_proof::owner_cmd(action, ui_caps.json || cli.json, cli.yes).await
+            crate::owner_proof::owner_cmd(action, &server, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Pending { action } => {
             crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
@@ -1469,6 +1471,7 @@ pub(crate) async fn async_main() -> Result<()> {
             name,
             to,
             nearby,
+            timeout_secs,
         } => {
             // ONE VERB FOR THE PERSON HOLDING THE THING. They were handed a code
             // or a file; making them know WHICH, and then pick between `join
@@ -1504,6 +1507,16 @@ pub(crate) async fn async_main() -> Result<()> {
             if let Some(code) = code {
                 if invite_file.is_some() || invite_fd.is_some() {
                     crate::bail_usage!("give a code or an invitation file, not both");
+                }
+                if filament_peerloop::access_store::MeshJoinCode::looks_like(&code) {
+                    return crate::owner_proof::join_mesh_cmd(
+                        &server,
+                        &code,
+                        name,
+                        timeout_secs,
+                        ui_caps.json || cli.json,
+                    )
+                    .await;
                 }
                 // Same ceremony `add <code>` runs: accepting a code confers no
                 // membership by itself, the offering side decides that.

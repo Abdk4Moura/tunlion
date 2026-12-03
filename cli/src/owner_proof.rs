@@ -14,16 +14,19 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use filament_peerloop::access_store::{
-    HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, MigrationEndorsement, PersistentAccessStore,
-    bridge_store, cred_id, device_id, effective_now, hash_id, now_utc_secs, parse_device_id,
-    repair_store,
+    DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, MeshJoinCode,
+    PersistentAccessStore, activate_from_join_bundle, bridge_store, cred_id, device_id,
+    effective_now, hash_id, mesh_join_challenge_mac, mesh_join_device_signing_bytes,
+    mesh_join_proof_mac, now_utc_secs, open_mesh_join_bundle, parse_device_id, repair_store,
+    seal_mesh_join_bundle, verify_mesh_join_challenge_mac, verify_mesh_join_proof,
 };
-use ring::rand::SystemRandom;
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction, PendingAddAction};
 use crate::exit_codes::{ExitKind, err};
+use crate::net::{self, Ev};
 use crate::platform::SecretFile;
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
@@ -998,72 +1002,168 @@ fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
     }
 }
 
-fn collect_legacy_fleet_devices(
-    own_user_pub: Option<[u8; 32]>,
-    self_dev: [u8; 32],
-    records: &[Value],
-    now: u64,
-    is_key_revoked: impl Fn(&[u8; 32]) -> bool,
-) -> (Vec<(String, [u8; 32])>, Vec<(String, String)>) {
-    let Some(user_pub) = own_user_pub else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut enrolled = Vec::new();
-    let mut skipped = Vec::new();
+/// List existing durable device records from legacy `devices.json` that still need
+/// an explicit `tunlion join <code>`. Does NOT inspect legacy keys or enrol any peer.
+fn collect_legacy_device_hints(self_dev: [u8; 32], records: &[Value]) -> Vec<(String, String)> {
+    let mut hints = Vec::new();
     let mut seen = BTreeSet::new();
     for rec in records {
-        let Some(cert) = crate::identity::DeviceCert::from_json(&rec["deviceCert"]) else {
-            continue;
-        };
-        if cert.user_pub != user_pub || cert.device_pub == self_dev {
+        if rec["revoked"].as_bool().unwrap_or(false)
+            || rec["certRevoked"].as_bool().unwrap_or(false)
+            || rec["ephemeral"].as_bool().unwrap_or(false)
+            || rec["invitedAs"].as_str() == Some("person")
+        {
             continue;
         }
+        let dev_pub = crate::identity::DeviceCert::from_json(&rec["deviceCert"])
+            .map(|c| c.device_pub)
+            .or_else(|| rec["overlayPub"].as_str().and_then(parse_device_id));
+        let Some(pk) = dev_pub else {
+            continue;
+        };
+        if pk == self_dev || !seen.insert(pk) {
+            continue;
+        }
+        let id_hex = device_id(&pk);
         let name = rec["name"]
             .as_str()
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| device_id(&cert.device_pub)[..8].to_string());
-        if !seen.insert(cert.device_pub) {
-            continue;
-        }
+            .unwrap_or_else(|| id_hex[..8].to_string());
+        hints.push((name, id_hex));
+    }
+    hints
+}
 
-        let skip_reason: Option<String> = if rec["certRevoked"].as_bool().unwrap_or(false)
-            || rec["revoked"].as_bool().unwrap_or(false)
-            || is_key_revoked(&cert.device_pub)
-        {
-            Some("revoked".to_string())
-        } else if cert.verify(now).is_err() {
-            Some("expired_cert".to_string())
-        } else if rec["ephemeral"].as_bool().unwrap_or(false) {
-            Some("ephemeral".to_string())
-        } else if rec["invitedAs"].as_str() == Some("person") {
-            Some("guest".to_string())
-        } else if !rec["principalKind"].is_null() {
-            let kind = rec["principalKind"].as_str().unwrap_or("unknown");
-            Some(if kind == "delegated" {
-                "delegated".to_string()
-            } else {
-                format!("principal_kind:{kind}")
-            })
-        } else if rec.get("principalCeiling").is_some_and(|v| !v.is_null())
-            || rec.get("ceiling").is_some_and(|v| !v.is_null())
-        {
-            Some("ceiling".to_string())
-        } else if rec
-            .get("caps")
-            .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            Some("scoped_caps".to_string())
-        } else {
-            None
-        };
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredJoinCode {
+    id: String,
+    code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    created_at: u64,
+    expires_at: u64,
+    #[serde(default)]
+    used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_by: Option<String>,
+}
 
-        if let Some(reason) = skip_reason {
-            skipped.push((name, reason));
-        } else {
-            enrolled.push((name, cert.device_pub));
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct JoinCodesFile {
+    codes: Vec<StoredJoinCode>,
+}
+
+fn join_codes_path(config_dir: &Path) -> PathBuf {
+    access_dir(config_dir).join("join-codes.json")
+}
+
+fn load_join_codes(config_dir: &Path) -> Result<JoinCodesFile> {
+    let path = join_codes_path(config_dir);
+    if !path.exists() {
+        return Ok(JoinCodesFile::default());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+fn save_join_codes(config_dir: &Path, file: &JoinCodesFile) -> Result<()> {
+    let path = join_codes_path(config_dir);
+    let raw = serde_json::to_string_pretty(file)?;
+    SecretFile::write_str(&path, &raw)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn prune_expired_join_codes(file: &mut JoinCodesFile, now: u64) {
+    file.codes.retain(|c| !c.used && c.expires_at > now);
+}
+
+fn mint_stored_join_code(
+    root: Hash,
+    label: Option<String>,
+    now: u64,
+    ttl_secs: u64,
+) -> Result<StoredJoinCode> {
+    let code = MeshJoinCode::generate(root)?;
+    let mut id_bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut id_bytes)
+        .map_err(|_| anyhow!("random failed"))?;
+    Ok(StoredJoinCode {
+        id: hex::encode(id_bytes),
+        code: code.encode(),
+        label,
+        created_at: now,
+        expires_at: now.saturating_add(ttl_secs),
+        used: false,
+        used_by: None,
+    })
+}
+
+fn create_and_store_join_codes(
+    config_dir: &Path,
+    root: Hash,
+    count: usize,
+    hints: &[(String, String)],
+    now: u64,
+    ttl_secs: u64,
+) -> Result<Vec<StoredJoinCode>> {
+    let mut file = load_join_codes(config_dir)?;
+    prune_expired_join_codes(&mut file, now);
+    let mut minted = Vec::with_capacity(count);
+    for idx in 0..count {
+        let label = hints.get(idx).map(|(name, _)| name.clone());
+        let entry = mint_stored_join_code(root, label, now, ttl_secs)?;
+        file.codes.push(entry.clone());
+        minted.push(entry);
+    }
+    save_join_codes(config_dir, &file)?;
+    Ok(minted)
+}
+
+fn active_join_codes(config_dir: &Path, now: u64) -> Result<Vec<StoredJoinCode>> {
+    let mut file = load_join_codes(config_dir)?;
+    let before = file.codes.len();
+    prune_expired_join_codes(&mut file, now);
+    if file.codes.len() != before {
+        save_join_codes(config_dir, &file)?;
+    }
+    Ok(file.codes)
+}
+
+fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], now: u64) -> Result<usize> {
+    let mut file = load_join_codes(config_dir)?;
+    for entry in &mut file.codes {
+        if let Some((_, dev)) = used_ids_and_devs.iter().find(|(id, _)| id == &entry.id) {
+            entry.used = true;
+            entry.used_by = Some(dev.clone());
         }
     }
-    (enrolled, skipped)
+    prune_expired_join_codes(&mut file, now);
+    let remaining = file.codes.len();
+    save_join_codes(config_dir, &file)?;
+    Ok(remaining)
+}
+
+fn random_32() -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| anyhow!("random failed"))?;
+    Ok(out)
+}
+
+fn mk_join_uid() -> String {
+    let mut buf = [0u8; 6];
+    let _ = SystemRandom::new().fill(&mut buf);
+    format!("mj-{}", hex::encode(buf))
+}
+
+fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
+    let raw = hex::decode(s.trim()).with_context(|| format!("invalid hex for {what}"))?;
+    raw.try_into()
+        .map_err(|_| anyhow!("{what} must be {N} bytes"))
 }
 
 fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
@@ -1195,6 +1295,7 @@ pub(crate) async fn setup_cmd(
     phrase_file: Option<String>,
     add_passkey: Option<String>,
     passkey_label: String,
+    join_codes: Option<usize>,
     json_output: bool,
     yes: bool,
 ) -> Result<()> {
@@ -1314,7 +1415,7 @@ pub(crate) async fn setup_cmd(
         }
     } else if generated && interactive {
         ui::critical("");
-        ui::critical("Recovery phrase (write these 12 words down offline; tunlion never stores them):");
+        ui::critical("Recovery phrase (write these 12 words down offline; they are never stored on disk):");
         for (i, row) in phrase.words().chunks(4).enumerate() {
             let line = row
                 .iter()
@@ -1375,32 +1476,18 @@ pub(crate) async fn setup_cmd(
     )?;
 
     let now = now_utc_secs();
-    let legacy_user_key = crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
-        .ok()
-        .flatten();
-    let own_user_pub = legacy_user_key
-        .as_ref()
-        .map(|k| k.public_key_bytes())
-        .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
     let fleet_records = crate::devices_store::store().devices_records();
-    let (migrated_fleet, skipped_fleet) = collect_legacy_fleet_devices(
-        own_user_pub,
-        self_dev,
-        &fleet_records,
+    let legacy_hints = collect_legacy_device_hints(self_dev, &fleet_records);
+    let legacy_key_present = crate::identity::user_key_path(&crate::platform::PlatformKeyStore).exists();
+    let join_code_count = join_codes.unwrap_or(legacy_hints.len());
+    let minted_join_codes = create_and_store_join_codes(
+        &config_dir,
+        root,
+        join_code_count,
+        &legacy_hints,
         now,
-        |dk| crate::identity_state::cert_revoked_for(Some(dk)),
-    );
-    let mut migrated_fleet_names = Vec::new();
-    for (fname, fkey) in &migrated_fleet {
-        record_signed_object(
-            &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
-            Object::Enrol { device: *fkey, until: None },
-            &mut inserted_count,
-        )?;
-        migrated_fleet_names.push(fname.clone());
-    }
+        DEFAULT_JOIN_CODE_TTL_SECS,
+    )?;
 
     let mut grant_names = Vec::new();
     for v in posture.verbs() {
@@ -1498,19 +1585,7 @@ pub(crate) async fn setup_cmd(
         })?;
     }
 
-    if let Some(ref uk) = legacy_user_key {
-        let endorsement = MigrationEndorsement::sign_with(
-            root,
-            window_secs,
-            uk.public_key_bytes(),
-            |m| uk.keypair().sign(m).as_ref().to_vec(),
-        );
-        ps.update_local_settings(|ls| {
-            ls.migration_endorsement = Some(endorsement);
-        })?;
-    }
-
-    ps.record_heard(now_utc_secs())?;
+    ps.record_heard(now)?;
     ps.mark_setup_complete_and_activate(&self_dev)?;
     let _ = crate::ctl::try_access_sync().await;
 
@@ -1532,8 +1607,18 @@ pub(crate) async fn setup_cmd(
             "phrase_public_key": phrase_pub_hex,
             "passkey_added": passkey_hex,
             "objects_inserted": inserted_count,
-            "migrated_fleet_devices": migrated_fleet_names,
-            "skipped_fleet_devices": skipped_fleet.iter().map(|(n, reason)| json!({"name": n, "reason": reason})).collect::<Vec<_>>(),
+            "join_code_ttl_secs": DEFAULT_JOIN_CODE_TTL_SECS,
+            "join_codes": minted_join_codes.iter().map(|c| json!({
+                "code": c.code,
+                "label": c.label,
+                "expires_at": c.expires_at,
+            })).collect::<Vec<_>>(),
+            "legacy_devices": legacy_hints.iter().map(|(n, id)| json!({
+                "name": n,
+                "device_key": id,
+                "status": "needs_join",
+            })).collect::<Vec<_>>(),
+            "legacy_key_present": legacy_key_present,
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
             "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
@@ -1547,24 +1632,6 @@ pub(crate) async fn setup_cmd(
         ui::say(&format!("{} {heading} ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
         ui::say(&format!("  device:   {}", &dev_hex[..12]));
         ui::say(&format!("  posture:  {} ({})", posture.as_str(), grant_names.join(", ")));
-        if !migrated_fleet_names.is_empty() {
-            ui::say(&format!(
-                "  fleet:    enrolled {} existing device(s) ({})",
-                migrated_fleet_names.len(),
-                migrated_fleet_names.join(", ")
-            ));
-        }
-        if !skipped_fleet.is_empty() {
-            let desc: Vec<String> = skipped_fleet
-                .iter()
-                .map(|(n, r)| format!("{n} ({r})"))
-                .collect();
-            ui::say(&format!(
-                "  skipped:  {} legacy record(s) not enrolled ({})",
-                skipped_fleet.len(),
-                desc.join(", ")
-            ));
-        }
         if let Some(ref out_path) = phrase_out {
             if !resumed {
                 ui::say(&format!("  phrase:   written once to {}", out_path.display()));
@@ -1575,6 +1642,32 @@ pub(crate) async fn setup_cmd(
         }
         if let Some(ref pk) = passkey_hex {
             ui::say(&format!("  passkey added: {}", &pk[..12]));
+        }
+        if !legacy_hints.is_empty() {
+            ui::say(&format!(
+                "  legacy:   {} other device(s) still need `tunlion join <code>`:",
+                legacy_hints.len()
+            ));
+            for (n, _) in &legacy_hints {
+                ui::say(&format!("    * {n} -> still needs `tunlion join <code>`"));
+            }
+        }
+        if !minted_join_codes.is_empty() {
+            ui::say(&format!(
+                "  join codes (single-use, expires in {}m):",
+                DEFAULT_JOIN_CODE_TTL_SECS / 60
+            ));
+            for c in &minted_join_codes {
+                if let Some(ref label) = c.label {
+                    ui::say(&format!("    * [{label}] tunlion join {}", c.code));
+                } else {
+                    ui::say(&format!("    * tunlion join {}", c.code));
+                }
+            }
+            ui::say("  accept:   run `tunlion owner accept-join` here while those devices join");
+        }
+        if legacy_key_present {
+            ui::say("  note:     legacy identity.ed25519 kept until all devices finish joining");
         }
         if migration.exposed > 0 || migration.routes > 0 {
             ui::say(&format!(
@@ -1594,6 +1687,7 @@ pub(crate) async fn setup_cmd(
 
 pub(crate) async fn owner_cmd(
     action: Option<OwnerAction>,
+    server: &str,
     json_output: bool,
     yes: bool,
 ) -> Result<()> {
@@ -1777,7 +1871,7 @@ pub(crate) async fn owner_cmd(
                     let held = c
                         .held_on
                         .as_deref()
-                        .map(|d| format!(" on {}", &d[..8]))
+                        .map(|d| format!(" [on {}]", &d[..8]))
                         .unwrap_or_default();
                     ui::say(&format!(
                         "  [rank {}] {:<8} {:<18} {} ({}{})",
@@ -1961,7 +2055,662 @@ pub(crate) async fn owner_cmd(
             }
             Ok(())
         }
+        OwnerAction::JoinCode { label, expires_secs } => {
+            if expires_secs == 0 {
+                bail_usage!("--expires-secs must be greater than zero");
+            }
+            let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+            let root = *ps.store().root();
+            let now = now_utc_secs();
+            let mut file = load_join_codes(&config_dir)?;
+            prune_expired_join_codes(&mut file, now);
+            let entry = mint_stored_join_code(root, label.clone(), now, expires_secs)?;
+            file.codes.push(entry.clone());
+            save_join_codes(&config_dir, &file)?;
+
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "join-code",
+                    "mesh_id": hash_id(&root),
+                    "code": entry.code,
+                    "label": entry.label,
+                    "expires_at": entry.expires_at,
+                    "ttl_secs": expires_secs,
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Generated single-use join code (expires in {}s):",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    expires_secs
+                ));
+                if let Some(ref lbl) = entry.label {
+                    ui::say(&format!("  label: {}", lbl));
+                }
+                ui::say(&format!("  tunlion join {}", entry.code));
+                ui::say("  Run `tunlion owner accept-join` here to authorize joining device(s).");
+            }
+            Ok(())
+        }
+        OwnerAction::AcceptJoin {
+            auth,
+            expect,
+            timeout_secs,
+            delete_legacy_key,
+        } => {
+            if timeout_secs == 0 {
+                bail_usage!("--timeout-secs must be greater than zero");
+            }
+            let verifier = verifier_from_args(&auth)?;
+            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let root = *ps.store().root();
+            let self_dev = crate::overlay::overlay_pubkey_bytes()?;
+            let now = now_utc_secs();
+            let active = active_join_codes(&config_dir, now)?;
+            if active.is_empty() {
+                bail_usage!(
+                    "no active join codes found; generate one with `tunlion owner join-code`"
+                );
+            }
+            let target_count = match expect {
+                Some(0) => bail_usage!("--expect must be greater than zero"),
+                Some(n) => {
+                    if n > active.len() {
+                        bail_usage!(
+                            "--expect {n} exceeds {} active join code(s); generate more with `tunlion owner join-code`",
+                            active.len()
+                        );
+                    }
+                    n
+                }
+                None => active.len(),
+            };
+
+            struct PendingSlot {
+                entry: StoredJoinCode,
+                parsed: MeshJoinCode,
+                channel: String,
+                owner_nonce: [u8; 32],
+                claimed_by: Option<[u8; 32]>,
+            }
+            struct VerifiedJoiner {
+                slot_idx: usize,
+                peer_id: String,
+                channel: String,
+                owner_nonce: [u8; 32],
+                joiner_nonce: [u8; 32],
+                device_pub: [u8; 32],
+            }
+
+            let mut slots = Vec::with_capacity(active.len());
+            let mut channels = Vec::with_capacity(active.len());
+            let mut channel_to_slot: BTreeMap<String, usize> = BTreeMap::new();
+            for entry in active {
+                let parsed = MeshJoinCode::parse(&entry.code)?;
+                if parsed.root != root {
+                    continue;
+                }
+                let channel = parsed.channel();
+                channel_to_slot.insert(channel.clone(), slots.len());
+                channels.push(channel.clone());
+                slots.push(PendingSlot {
+                    entry,
+                    parsed,
+                    channel,
+                    owner_nonce: random_32()?,
+                    claimed_by: None,
+                });
+            }
+            if slots.len() < target_count {
+                bail_usage!("fewer than {target_count} matching active join codes available");
+            }
+
+            let transport_context = crate::transport_context::for_root(&config_dir)?;
+            let my_uid = mk_join_uid();
+            let solo_room = format!("mesh-accept-{}", &hash_id(&root)[..12]);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+            let sio = net::connect_signaling(&transport_context, server, tx.clone()).await?;
+            let join_payload = json!({
+                "room": solo_room,
+                "name": crate::display_name(),
+                "uid": my_uid,
+            });
+            sio.emit("join", join_payload.clone()).await.ok();
+
+            if !json_output {
+                ui::say(&format!(
+                    "Waiting up to {timeout_secs}s for {target_count} device(s) to run `tunlion join <code>`..."
+                ));
+            }
+
+            let started = Instant::now();
+            let deadline = Duration::from_secs(timeout_secs);
+            let mut joined = false;
+            let mut verified: Vec<VerifiedJoiner> = Vec::new();
+            let mut seen_devices: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+
+            let send_challenge = |pid: &str, slot: &PendingSlot| {
+                let mac = mesh_join_challenge_mac(&slot.parsed, &slot.owner_nonce);
+                json!({
+                    "type": "mesh-join-challenge",
+                    "channel": slot.channel,
+                    "owner_nonce": hex::encode(slot.owner_nonce),
+                    "challenge_mac": hex::encode(mac),
+                })
+            };
+
+            while verified.len() < target_count && started.elapsed() < deadline {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if !joined {
+                            sio.emit("join", join_payload.clone()).await.ok();
+                        } else {
+                            net::subscribe_with_ack(&sio, channels.clone(), tx.clone()).await;
+                        }
+                    }
+                    ev = rx.recv() => {
+                        let Some(ev) = ev else { break };
+                        match ev {
+                            Ev::Welcome(_) => {
+                                joined = true;
+                                net::subscribe_with_ack(&sio, channels.clone(), tx.clone()).await;
+                            }
+                            Ev::KnownPeer(v) => {
+                                if crate::is_self_uid(&my_uid, v["uid"].as_str()) {
+                                    continue;
+                                }
+                                let pid = v["id"].as_str().unwrap_or_default();
+                                let chan = v["channel"].as_str().unwrap_or_default();
+                                if pid.is_empty() {
+                                    continue;
+                                }
+                                if let Some(&idx) = channel_to_slot.get(chan) {
+                                    if slots[idx].claimed_by.is_none() {
+                                        let payload = send_challenge(pid, &slots[idx]);
+                                        sio.emit("signal", json!({ "to": pid, "data": payload })).await.ok();
+                                    }
+                                }
+                            }
+                            Ev::Signal(v) => {
+                                let from = v["from"].as_str().unwrap_or_default().to_string();
+                                let data = &v["data"];
+                                if from.is_empty() {
+                                    continue;
+                                }
+                                match data["type"].as_str() {
+                                    Some("mesh-join-hello") => {
+                                        let chan = data["channel"].as_str().unwrap_or_default();
+                                        if let Some(&idx) = channel_to_slot.get(chan) {
+                                            if slots[idx].claimed_by.is_none() {
+                                                let payload = send_challenge(&from, &slots[idx]);
+                                                sio.emit("signal", json!({ "to": from, "data": payload })).await.ok();
+                                            }
+                                        }
+                                    }
+                                    Some("mesh-join-proof") => {
+                                        let chan = data["channel"].as_str().unwrap_or_default();
+                                        let Some(&idx) = channel_to_slot.get(chan) else {
+                                            continue;
+                                        };
+                                        let Ok(ononce) = decode_hex_fixed::<32>(
+                                            data["owner_nonce"].as_str().unwrap_or_default(),
+                                            "owner_nonce",
+                                        ) else { continue };
+                                        if ononce != slots[idx].owner_nonce {
+                                            continue;
+                                        }
+                                        let Ok(jnonce) = decode_hex_fixed::<32>(
+                                            data["joiner_nonce"].as_str().unwrap_or_default(),
+                                            "joiner_nonce",
+                                        ) else { continue };
+                                        let Ok(dev_pub) = decode_hex_fixed::<32>(
+                                            data["device_pub"].as_str().unwrap_or_default(),
+                                            "device_pub",
+                                        ) else { continue };
+                                        let Ok(dev_sig) = decode_hex_fixed::<64>(
+                                            data["device_sig"].as_str().unwrap_or_default(),
+                                            "device_sig",
+                                        ) else { continue };
+                                        let Ok(pmac) = decode_hex_fixed::<32>(
+                                            data["proof_mac"].as_str().unwrap_or_default(),
+                                            "proof_mac",
+                                        ) else { continue };
+
+                                        if slots[idx].claimed_by == Some(dev_pub) {
+                                            if verify_mesh_join_proof(
+                                                &slots[idx].parsed,
+                                                &ononce,
+                                                &jnonce,
+                                                &dev_pub,
+                                                &dev_sig,
+                                                &pmac,
+                                            ).is_ok() {
+                                                let _ = sio.emit("signal", json!({
+                                                    "to": from,
+                                                    "data": { "type": "mesh-join-accepted", "channel": chan },
+                                                })).await;
+                                            }
+                                            continue;
+                                        }
+                                        if slots[idx].claimed_by.is_some() {
+                                            let _ = sio.emit("signal", json!({
+                                                "to": from,
+                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
+                                            })).await;
+                                            continue;
+                                        }
+
+                                        if verify_mesh_join_proof(
+                                            &slots[idx].parsed,
+                                            &ononce,
+                                            &jnonce,
+                                            &dev_pub,
+                                            &dev_sig,
+                                            &pmac,
+                                        ).is_err() {
+                                            let _ = sio.emit("signal", json!({
+                                                "to": from,
+                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "invalid join proof" },
+                                            })).await;
+                                            continue;
+                                        }
+                                        if !seen_devices.insert(dev_pub) {
+                                            continue;
+                                        }
+                                        slots[idx].claimed_by = Some(dev_pub);
+                                        if !json_output {
+                                            ui::say(&format!(
+                                                "  verified device {} ({}/{target_count})",
+                                                &device_id(&dev_pub)[..12],
+                                                verified.len() + 1
+                                            ));
+                                        }
+                                        let _ = sio.emit("signal", json!({
+                                            "to": from,
+                                            "data": { "type": "mesh-join-accepted", "channel": chan },
+                                        })).await;
+                                        verified.push(VerifiedJoiner {
+                                            slot_idx: idx,
+                                            peer_id: from,
+                                            channel: slots[idx].channel.clone(),
+                                            owner_nonce: ononce,
+                                            joiner_nonce: jnonce,
+                                            device_pub: dev_pub,
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Ev::SignalingDown(reason, _) => {
+                                bail!("signaling disconnected while accepting join: {reason}");
+                            }
+                            Ev::Interrupted => bail!("interrupted"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if verified.is_empty() {
+                bail!("timed out waiting for devices to join");
+            }
+            if expect.is_some() && verified.len() < target_count {
+                bail!(
+                    "timed out with {}/{target_count} verified joiner(s); aborting without enrolling",
+                    verified.len()
+                );
+            }
+
+            let sign_obj = if verified.len() == 1 {
+                Object::Enrol {
+                    device: verified[0].device_pub,
+                    until: None,
+                }
+            } else {
+                Object::Batch {
+                    items: verified
+                        .iter()
+                        .map(|j| BatchItem {
+                            queued_by: self_dev,
+                            object: Object::Enrol {
+                                device: j.device_pub,
+                                until: None,
+                            },
+                        })
+                        .collect(),
+                }
+            };
+
+            let (signed, counter_update) =
+                sign_with_owner_auth(&config_dir, sign_obj, &auth, true, &verifier)?;
+            persist_counter_update(&config_dir, counter_update)?;
+            ps.insert_signed(&signed)?;
+
+            let used_list: Vec<(String, String)> = verified
+                .iter()
+                .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                .collect();
+            let remaining_codes = burn_join_codes(&config_dir, &used_list, now_utc_secs())?;
+            let _ = crate::ctl::try_access_sync().await;
+
+            let all_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
+            for j in &verified {
+                let (nonce, ct) = seal_mesh_join_bundle(
+                    &slots[j.slot_idx].parsed,
+                    &j.owner_nonce,
+                    &j.joiner_nonce,
+                    &j.device_pub,
+                    &all_frames,
+                )?;
+                sio.emit(
+                    "signal",
+                    json!({
+                        "to": j.peer_id,
+                        "data": {
+                            "type": "mesh-join-bundle",
+                            "channel": j.channel,
+                            "nonce": hex::encode(nonce),
+                            "bundle": URL_SAFE_NO_PAD.encode(&ct),
+                        }
+                    }),
+                )
+                .await
+                .ok();
+            }
+
+            // Linger briefly so joiners can acknowledge receipt of their sealed bundle.
+            let mut acked: BTreeSet<String> = BTreeSet::new();
+            let ack_deadline = Instant::now() + Duration::from_secs(5);
+            while acked.len() < verified.len() && Instant::now() < ack_deadline {
+                let rem = ack_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Some(Ev::Signal(v))) => {
+                        if v["data"]["type"].as_str() == Some("mesh-join-ack") {
+                            if let Some(from) = v["from"].as_str() {
+                                acked.insert(from.to_string());
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+
+            let legacy_key_path =
+                crate::identity::user_key_path(&crate::platform::PlatformKeyStore);
+            let mut legacy_key_deleted = false;
+            let legacy_key_existed = legacy_key_path.exists();
+            if remaining_codes == 0 && legacy_key_existed {
+                let should_delete = if delete_legacy_key {
+                    true
+                } else if interactive_allowed() && !yes {
+                    confirm_yes_no(
+                        "  All pending devices joined. Delete legacy identity.ed25519 now? [y/N]: ",
+                        false,
+                    )?
+                } else {
+                    false
+                };
+                if should_delete {
+                    std::fs::remove_file(&legacy_key_path)
+                        .with_context(|| format!("remove {}", legacy_key_path.display()))?;
+                    legacy_key_deleted = true;
+                }
+            }
+
+            let enrolled_keys: Vec<String> =
+                verified.iter().map(|j| device_id(&j.device_pub)).collect();
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "accept-join",
+                    "mesh_id": hash_id(&root),
+                    "enrolled_devices": enrolled_keys,
+                    "remaining_join_codes": remaining_codes,
+                    "legacy_key_deleted": legacy_key_deleted,
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Enrolled {} device(s) in one confirmation",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    enrolled_keys.len()
+                ));
+                for dk in &enrolled_keys {
+                    ui::say(&format!("  enrolled: {}", &dk[..12]));
+                }
+                if legacy_key_deleted {
+                    ui::say("  deleted:  legacy identity.ed25519");
+                } else if remaining_codes > 0 {
+                    ui::say(&format!(
+                        "  pending:  {remaining_codes} unused join code(s) still remain"
+                    ));
+                } else if legacy_key_existed {
+                    ui::say(
+                        "  note:     all join codes finished; you can delete legacy identity.ed25519 (or pass --delete-legacy-key)",
+                    );
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+pub(crate) async fn join_mesh_cmd(
+    server: &str,
+    code_str: &str,
+    name: Option<String>,
+    timeout_secs: u64,
+    json_output: bool,
+) -> Result<()> {
+    if timeout_secs == 0 {
+        bail_usage!("--timeout-secs must be greater than zero");
+    }
+    let config_dir = crate::settings::config_dir();
+    if PersistentAccessStore::exists(&config_dir) || PersistentAccessStore::has_files(&config_dir) {
+        bail_usage!("access mesh is already initialized here; run `tunlion reset` first");
+    }
+
+    let code = MeshJoinCode::parse(code_str).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+    let channel = code.channel();
+    let overlay_id = crate::overlay::load_identity()?;
+    let self_dev = overlay_id.public_key_bytes();
+    let joiner_nonce = random_32()?;
+
+    let transport_context = crate::transport_context::for_root(&config_dir)?;
+    let my_uid = mk_join_uid();
+    let solo_room = format!("mesh-join-{}", &channel[..12]);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let sio = net::connect_signaling(&transport_context, server, tx.clone()).await?;
+    let join_payload = json!({
+        "room": solo_room,
+        "name": crate::display_name(),
+        "uid": my_uid,
+    });
+    sio.emit("join", join_payload.clone()).await.ok();
+
+    let started = Instant::now();
+    let deadline = Duration::from_secs(timeout_secs);
+    let mut joined = false;
+    let mut sent_proof_to: BTreeSet<String> = BTreeSet::new();
+    let mut owner_nonce_for_peer: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut activated_frames_len = 0usize;
+    let mut enrolled_by_owner = false;
+
+    while started.elapsed() < deadline && !enrolled_by_owner {
+        tokio::select! {
+            _ = tick.tick() => {
+                if !joined {
+                    sio.emit("join", join_payload.clone()).await.ok();
+                } else if sent_proof_to.is_empty() {
+                    net::subscribe_with_ack(&sio, vec![channel.clone()], tx.clone()).await;
+                }
+            }
+            ev = rx.recv() => {
+                let Some(ev) = ev else { break };
+                match ev {
+                    Ev::Welcome(_) => {
+                        joined = true;
+                        net::subscribe_with_ack(&sio, vec![channel.clone()], tx.clone()).await;
+                    }
+                    Ev::KnownPeer(v) => {
+                        if crate::is_self_uid(&my_uid, v["uid"].as_str()) {
+                            continue;
+                        }
+                        let pid = v["id"].as_str().unwrap_or_default();
+                        if !pid.is_empty() && !sent_proof_to.contains(pid) {
+                            let _ = sio.emit("signal", json!({
+                                "to": pid,
+                                "data": { "type": "mesh-join-hello", "channel": channel },
+                            })).await;
+                        }
+                    }
+                    Ev::Signal(v) => {
+                        let from = v["from"].as_str().unwrap_or_default().to_string();
+                        let data = &v["data"];
+                        if from.is_empty() || data["channel"].as_str() != Some(channel.as_str()) {
+                            continue;
+                        }
+                        match data["type"].as_str() {
+                            Some("mesh-join-challenge") => {
+                                if sent_proof_to.contains(&from) {
+                                    continue;
+                                }
+                                let ononce = decode_hex_fixed::<32>(
+                                    data["owner_nonce"].as_str().unwrap_or_default(),
+                                    "owner_nonce",
+                                )?;
+                                let cmac = decode_hex_fixed::<32>(
+                                    data["challenge_mac"].as_str().unwrap_or_default(),
+                                    "challenge_mac",
+                                )?;
+                                if !verify_mesh_join_challenge_mac(&code, &ononce, &cmac) {
+                                    return Err(err(
+                                        ExitKind::Denied,
+                                        "join challenge failed: wrong mesh fingerprint or secret",
+                                    ));
+                                }
+                                let sign_msg = mesh_join_device_signing_bytes(
+                                    &code.root,
+                                    &ononce,
+                                    &joiner_nonce,
+                                    &self_dev,
+                                );
+                                let dev_sig = overlay_id.sign(&sign_msg);
+                                let pmac = mesh_join_proof_mac(
+                                    &code,
+                                    &ononce,
+                                    &joiner_nonce,
+                                    &self_dev,
+                                    &dev_sig,
+                                );
+                                owner_nonce_for_peer.insert(from.clone(), ononce);
+                                sent_proof_to.insert(from.clone());
+                                sio.emit(
+                                    "signal",
+                                    json!({
+                                        "to": from,
+                                        "data": {
+                                            "type": "mesh-join-proof",
+                                            "channel": channel,
+                                            "owner_nonce": hex::encode(ononce),
+                                            "joiner_nonce": hex::encode(joiner_nonce),
+                                            "device_pub": hex::encode(self_dev),
+                                            "device_sig": hex::encode(dev_sig),
+                                            "proof_mac": hex::encode(pmac),
+                                        }
+                                    }),
+                                )
+                                .await
+                                .ok();
+                            }
+                            Some("mesh-join-rejected") => {
+                                let reason = data["reason"].as_str().unwrap_or("join rejected");
+                                return Err(err(ExitKind::Denied, reason));
+                            }
+                            Some("mesh-join-bundle") => {
+                                let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
+                                    continue;
+                                };
+                                let nonce = decode_hex_fixed::<12>(
+                                    data["nonce"].as_str().unwrap_or_default(),
+                                    "nonce",
+                                )?;
+                                let ct_b64 = data["bundle"].as_str().unwrap_or_default();
+                                let ct = URL_SAFE_NO_PAD
+                                    .decode(ct_b64)
+                                    .context("decode mesh join bundle")?;
+                                let frames = open_mesh_join_bundle(
+                                    &code,
+                                    &ononce,
+                                    &joiner_nonce,
+                                    &self_dev,
+                                    &nonce,
+                                    &ct,
+                                )?;
+                                let verifier = OwnerVerifier::tunlion();
+                                let _ps = activate_from_join_bundle(
+                                    &config_dir,
+                                    &self_dev,
+                                    code.root,
+                                    &frames,
+                                    now_utc_secs(),
+                                    &verifier,
+                                )?;
+                                activated_frames_len = frames.len();
+                                enrolled_by_owner = true;
+                                let _ = sio.emit(
+                                    "signal",
+                                    json!({
+                                        "to": from,
+                                        "data": { "type": "mesh-join-ack", "channel": channel },
+                                    }),
+                                ).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ev::SignalingDown(reason, _) => {
+                        bail!("signaling disconnected while joining: {reason}");
+                    }
+                    Ev::Interrupted => bail!("interrupted"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if !enrolled_by_owner {
+        return Err(err(
+            ExitKind::Network,
+            "timed out waiting for owner to accept join code; check that `tunlion owner accept-join` is running with matching code",
+        ));
+    }
+
+    if let Some(ref n) = name {
+        crate::config_set("name", n)?;
+    }
+    let _ = crate::ctl::try_access_sync().await;
+
+    let mesh_id = hash_id(&code.root);
+    let dev_hex = device_id(&self_dev);
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "mesh_id": mesh_id,
+            "device_key": dev_hex,
+            "objects_imported": activated_frames_len,
+        }));
+    } else {
+        ui::say(&format!(
+            "{} Joined mesh {} as {}",
+            ui::paint(ui::Tone::Ok, "ok"),
+            &mesh_id[..12],
+            &dev_hex[..12]
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn pending_cmd(
@@ -2684,62 +3433,14 @@ mod tests {
     }
 
     #[test]
-    fn collect_legacy_fleet_devices_enrols_verified_own_fleet_and_skips_guests_and_revoked() {
+    fn collect_legacy_device_hints_lists_non_self_durable_peers() {
         let now = now_utc_secs();
         let owner = crate::identity::UserKey::from_seed(&[0x31; 32]).unwrap();
-        let owner_pub = owner.public_key_bytes();
-        let foreign = crate::identity::UserKey::from_seed(&[0x32; 32]).unwrap();
-
         let (_, self_dev) = gen_ed();
         let (_, sibling_ok) = gen_ed();
         let (_, guest_dev) = gen_ed();
         let (_, revoked_dev) = gen_ed();
         let (_, eph_dev) = gen_ed();
-        let (_, foreign_dev) = gen_ed();
-
-        let make_cert = |uk: &crate::identity::UserKey, dev: [u8; 32]| {
-            crate::identity::DeviceCert::certify(uk, dev, now.saturating_sub(10), 3600)
-                .unwrap()
-                .to_json()
-        };
-        let records = vec![
-            json!({"name": "self-box", "deviceCert": make_cert(&owner, self_dev)}),
-            json!({"name": "sibling", "deviceCert": make_cert(&owner, sibling_ok)}),
-            json!({"name": "alice-laptop", "invitedAs": "person", "deviceCert": make_cert(&owner, guest_dev)}),
-            json!({"name": "revoked-sibling", "deviceCert": make_cert(&owner, revoked_dev)}),
-            json!({"name": "runner", "ephemeral": true, "deviceCert": make_cert(&owner, eph_dev)}),
-            json!({"name": "other-owner", "deviceCert": make_cert(&foreign, foreign_dev)}),
-        ];
-        let (fleet, skipped) = collect_legacy_fleet_devices(
-            Some(owner_pub),
-            self_dev,
-            &records,
-            now,
-            |dk| *dk == revoked_dev,
-        );
-        assert_eq!(fleet, vec![("sibling".to_string(), sibling_ok)]);
-        assert_eq!(
-            skipped,
-            vec![
-                ("alice-laptop".to_string(), "guest".to_string()),
-                ("revoked-sibling".to_string(), "revoked".to_string()),
-                ("runner".to_string(), "ephemeral".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn collect_legacy_fleet_devices_skips_delegated_and_capped_records() {
-        let now = now_utc_secs();
-        let owner = crate::identity::UserKey::from_seed(&[0x33; 32]).unwrap();
-        let owner_pub = owner.public_key_bytes();
-
-        let (_, self_dev) = gen_ed();
-        let (_, sibling_ok) = gen_ed();
-        let (_, indexed_fleet) = gen_ed();
-        let (_, delegated_dev) = gen_ed();
-        let (_, capped_dev) = gen_ed();
-        let (_, unknown_kind_dev) = gen_ed();
 
         let make_cert = |dev: [u8; 32]| {
             crate::identity::DeviceCert::certify(&owner, dev, now.saturating_sub(10), 3600)
@@ -2747,40 +3448,40 @@ mod tests {
                 .to_json()
         };
         let records = vec![
-            json!({"name": "fleet-a", "deviceCert": make_cert(sibling_ok)}),
-            json!({"name": "fleet-indexed", "caps": [], "deviceCert": make_cert(indexed_fleet)}),
-            json!({
-                "name": "ci-runner",
-                "principalKind": "delegated",
-                "principalCeiling": ["transfer"],
-                "caps": ["transfer"],
-                "deviceCert": make_cert(delegated_dev)
-            }),
-            json!({"name": "paired-restricted", "caps": ["transfer"], "deviceCert": make_cert(capped_dev)}),
-            json!({"name": "custom-kind", "principalKind": "service", "deviceCert": make_cert(unknown_kind_dev)}),
+            json!({"name": "self-box", "deviceCert": make_cert(self_dev)}),
+            json!({"name": "sibling", "deviceCert": make_cert(sibling_ok)}),
+            json!({"name": "alice-laptop", "invitedAs": "person", "deviceCert": make_cert(guest_dev)}),
+            json!({"name": "revoked-sibling", "revoked": true, "deviceCert": make_cert(revoked_dev)}),
+            json!({"name": "runner", "ephemeral": true, "deviceCert": make_cert(eph_dev)}),
         ];
-        let (fleet, skipped) = collect_legacy_fleet_devices(
-            Some(owner_pub),
-            self_dev,
-            &records,
-            now,
-            |_| false,
-        );
-        assert_eq!(
-            fleet,
-            vec![
-                ("fleet-a".to_string(), sibling_ok),
-                ("fleet-indexed".to_string(), indexed_fleet),
-            ]
-        );
-        assert_eq!(
-            skipped,
-            vec![
-                ("ci-runner".to_string(), "delegated".to_string()),
-                ("paired-restricted".to_string(), "scoped_caps".to_string()),
-                ("custom-kind".to_string(), "principal_kind:service".to_string()),
-            ]
-        );
+        let hints = collect_legacy_device_hints(self_dev, &records);
+        assert_eq!(hints, vec![("sibling".to_string(), device_id(&sibling_ok))]);
+    }
+
+    #[test]
+    fn join_codes_store_enforces_expiry_and_single_use() {
+        let dir = TempDir::new("join-codes");
+        let root = [0x44u8; 32];
+        let now = 1_700_000_000u64;
+        let hints = vec![("laptop".to_string(), "aa".repeat(32))];
+        let minted = create_and_store_join_codes(&dir.0, root, 2, &hints, now, 300).unwrap();
+        assert_eq!(minted.len(), 2);
+        assert_eq!(minted[0].label.as_deref(), Some("laptop"));
+        assert_eq!(minted[1].label, None);
+        assert_eq!(active_join_codes(&dir.0, now + 10).unwrap().len(), 2);
+
+        let rem = burn_join_codes(
+            &dir.0,
+            &[(minted[0].id.clone(), "bb".repeat(32))],
+            now + 20,
+        )
+        .unwrap();
+        assert_eq!(rem, 1);
+        let active = active_join_codes(&dir.0, now + 20).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, minted[1].id);
+
+        assert!(active_join_codes(&dir.0, now + 301).unwrap().is_empty());
     }
 
     #[test]

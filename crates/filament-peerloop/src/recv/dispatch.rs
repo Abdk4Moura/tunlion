@@ -1478,7 +1478,6 @@ async fn recv_run(
         crate::access_store::now_utc_secs(),
     );
     conn.set_access_cache(access_cache.clone());
-    let bootstrap_objects = BootstrapStaging::default();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1649,7 +1648,6 @@ async fn recv_run(
             read_losses,
             lane_watch,
             access_cache,
-            bootstrap_objects,
             gossip_rate,
             safety_probe_rate,
             denied_history_rate,
