@@ -80,6 +80,8 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ticks: Ticks {
@@ -711,6 +713,7 @@ impl RecvLoop<'_> {
                             #[cfg(feature = "mesh")]
                             for pid in &unrouted {
                                 l3_seen.remove(pid);
+                                l3_verified.remove(pid);
                                 if let Some(m) = l3.as_ref() {
                                     m.remove_by_pid(pid).await;
                                 }
@@ -771,6 +774,7 @@ impl RecvLoop<'_> {
                             #[cfg(feature = "mesh")]
                             {
                                 l3_seen.remove(&pid);
+                                l3_verified.remove(&pid);
                                 if let Some(m) = l3.as_ref() {
                                     m.remove_by_pid(&pid).await;
                                 }
@@ -849,6 +853,8 @@ impl RecvLoop<'_> {
                             #[cfg(feature = "mesh")]
                             l3_seen,
                             #[cfg(feature = "mesh")]
+                            l3_verified,
+                            #[cfg(feature = "mesh")]
                             l3.as_ref(),
                         )
                         .await;
@@ -888,6 +894,8 @@ impl RecvLoop<'_> {
                             fleet_deferred_offers,
                             #[cfg(feature = "mesh")]
                             l3_seen,
+                            #[cfg(feature = "mesh")]
+                            l3_verified,
                             #[cfg(feature = "mesh")]
                             l3.as_ref(),
                         )
@@ -947,13 +955,14 @@ async fn retire_cut_devices(
     fleet_standing: &mut fleet_bind::Standing,
     fleet_deferred_offers: &mut Vec<(String, DeferredControl, Instant)>,
     #[cfg(feature = "mesh")] l3_seen: &mut HashMap<String, Announce>,
+    #[cfg(feature = "mesh")] l3_verified: &mut HashMap<String, [u8; 32]>,
     #[cfg(feature = "mesh")] l3: Option<&Arc<dyn MeshTunnel>>,
 ) -> usize {
     let mut doomed: Vec<(String, String)> = Vec::new();
     for (pid, l) in &conn.links {
         let dk = l.identity_device_pub;
         #[cfg(feature = "mesh")]
-        let dk = dk.or_else(|| l3_seen.get(pid).map(|a| a.pubkey));
+        let dk = dk.or_else(|| l3_verified.get(pid).copied());
         if dk.is_some_and(|k| cut_keys.contains(&k)) {
             doomed.push((pid.clone(), l.shown().to_string()));
         }
@@ -980,6 +989,7 @@ async fn retire_cut_devices(
     #[cfg(feature = "mesh")]
     for (pid, _) in &doomed {
         l3_seen.remove(pid);
+        l3_verified.remove(pid);
         if let Some(m) = l3 {
             m.remove_by_pid(pid).await;
         }

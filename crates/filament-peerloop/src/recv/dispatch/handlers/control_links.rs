@@ -183,10 +183,14 @@ impl RecvLoop<'_> {
     }
 
     pub(in crate::recv::dispatch) fn peer_device_key(&self, pid: &str) -> Option<[u8; 32]> {
-        let key = self.conn.link(pid).and_then(|l| l.identity_device_pub);
         #[cfg(feature = "mesh")]
-        let key = key.or_else(|| self.mesh.l3_seen.get(pid).map(|a| a.pubkey));
-        key
+        let verified = self.mesh.l3_verified.get(pid).copied();
+        #[cfg(not(feature = "mesh"))]
+        let verified = None;
+        resolve_peer_device_key(
+            self.conn.link(pid).and_then(|l| l.identity_device_pub),
+            verified,
+        )
     }
 
     pub(in crate::recv::dispatch) fn connected_device_peers(&self) -> Vec<(String, [u8; 32])> {
@@ -377,4 +381,24 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
         let messages = crate::access_store::build_gossip_fingerprints(&ps, Some(self_key), &owner_peers, now);
         StoreDone::GossipOutbound { messages }
     });
+}
+
+pub(crate) fn resolve_peer_device_key(
+    identity_pub: Option<[u8; 32]>,
+    l3_verified_pub: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    identity_pub.or(l3_verified_pub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_peer_device_key;
+
+    #[test]
+    fn resolve_peer_device_key_ignores_unverified_announce_state() {
+        let member_key = [0x11u8; 32];
+        assert_eq!(resolve_peer_device_key(None, None), None);
+        assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));
+        assert_eq!(resolve_peer_device_key(None, Some(member_key)), Some(member_key));
+    }
 }

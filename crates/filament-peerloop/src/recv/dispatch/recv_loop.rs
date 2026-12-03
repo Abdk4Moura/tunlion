@@ -173,6 +173,8 @@ pub(super) struct MeshState {
     #[cfg(feature = "mesh")]
     pub(super) l3_seen: HashMap<String, Announce>,
     #[cfg(feature = "mesh")]
+    pub(super) l3_verified: HashMap<String, [u8; 32]>,
+    #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
     #[cfg(feature = "mesh")]

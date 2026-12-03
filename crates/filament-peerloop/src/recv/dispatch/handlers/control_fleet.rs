@@ -868,6 +868,8 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ..
@@ -1048,6 +1050,7 @@ impl RecvLoop<'_> {
                                     t.clone(),
                                 )
                                 .await;
+                                l3_verified.insert(pid.clone(), ann.pubkey);
                                 log.say_folded(&format!(
                                     "  {} L3 peer {who}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())

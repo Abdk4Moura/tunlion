@@ -34,6 +34,8 @@ impl RecvLoop<'_> {
             mesh: MeshState {
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ..
@@ -63,7 +65,10 @@ impl RecvLoop<'_> {
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
             #[cfg(feature = "mesh")]
-            l3_seen.remove(&pid);
+            {
+                l3_seen.remove(&pid);
+                l3_verified.remove(&pid);
+            }
             // Fleet auto-mesh: forget this peer's verification too. A
             // reconnect gets a NEW sid and must re-prove its certificate
             // on the new link's binding, so carrying the old sid's verdict

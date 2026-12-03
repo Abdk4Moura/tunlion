@@ -384,7 +384,7 @@ impl RecvLoop<'_> {
             run: RunArgs { daemon, .. },
             reads: StoreReads { ref store_lane, .. },
             #[cfg(feature = "mesh")]
-            mesh: MeshState { ref l3_seen, .. },
+            mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
                 ref mut last_gossip,
                 ref mut gossip_cursor,
@@ -410,7 +410,7 @@ impl RecvLoop<'_> {
             }
             let dk = l.identity_device_pub;
             #[cfg(feature = "mesh")]
-            let dk = dk.or_else(|| l3_seen.get(pid).map(|a| a.pubkey));
+            let dk = dk.or_else(|| l3_verified.get(pid).copied());
             if let Some(dk) = dk {
                 peers.push((pid.clone(), dk));
             }

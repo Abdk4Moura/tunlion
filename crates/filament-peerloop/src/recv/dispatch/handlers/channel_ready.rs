@@ -51,6 +51,8 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ..
@@ -427,6 +429,7 @@ impl RecvLoop<'_> {
                             let v4 = pending.addr_v4();
                             l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
                                 .await;
+                            l3_verified.insert(pid.clone(), pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`
                             let store = ports.store.clone();
                             let who_owned = who.to_string();

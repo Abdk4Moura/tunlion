@@ -68,7 +68,7 @@ impl RecvLoop<'_> {
                 #[cfg(unix)]
                 ref l3,
                 #[cfg(all(unix, feature = "mesh"))]
-                ref l3_seen,
+                ref l3_verified,
                 #[cfg(unix)]
                 ref mut l3_status_json,
                 ..
@@ -112,7 +112,7 @@ impl RecvLoop<'_> {
                         }
                         let dk = l.identity_device_pub;
                         #[cfg(feature = "mesh")]
-                        let dk = dk.or_else(|| l3_seen.get(pid).map(|a| a.pubkey));
+                        let dk = dk.or_else(|| l3_verified.get(pid).copied());
                         if let Some(dk) = dk {
                             connected.push((pid.clone(), dk));
                         }
