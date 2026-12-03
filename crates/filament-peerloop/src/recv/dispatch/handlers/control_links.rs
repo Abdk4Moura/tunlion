@@ -420,18 +420,18 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     store_lane.write(move || {
         let messages = match cache.with_store(&config_dir, |ps| {
             let now = crate::access_store::now_utc_secs();
-            let mut sign_failed = false;
+            let mut sign_err: Option<String> = None;
             let res = ps.append_history(&self_key, now, subject, verb, outcome, |m| {
                 match host.device_sign_bytes(m) {
-                    Some(sig) => sig.to_vec(),
-                    None => {
-                        sign_failed = true;
+                    Ok(sig) => sig.to_vec(),
+                    Err(e) => {
+                        sign_err = Some(e);
                         Vec::new()
                     }
                 }
             });
-            if sign_failed {
-                anyhow::bail!("device signing key unavailable");
+            if let Some(err) = sign_err {
+                anyhow::bail!("device signing failed: {err}");
             }
             res?;
             let owner_peers: Vec<(String, [u8; 32])> = connected

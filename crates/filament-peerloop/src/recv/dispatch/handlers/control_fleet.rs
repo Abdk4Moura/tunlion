@@ -1279,7 +1279,6 @@ impl RecvLoop<'_> {
             ref mut ports,
             reads: StoreReads {
                 ref store_lane,
-                ref access_cache,
                 ..
             },
             ..
@@ -1332,7 +1331,6 @@ impl RecvLoop<'_> {
             ref mut ports,
             reads: StoreReads {
                 ref store_lane,
-                ref access_cache,
                 ..
             },
             ..
@@ -1381,7 +1379,6 @@ impl RecvLoop<'_> {
             ref mut ports,
             reads: StoreReads {
                 ref store_lane,
-                ref access_cache,
                 ..
             },
             ..
