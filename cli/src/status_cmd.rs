@@ -153,6 +153,14 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         .as_ref()
         .and_then(crate::daemon_health::degraded_reason)
         .or_else(|| read_lane.as_ref().and_then(crate::daemon_health::read_lane_reason));
+    // The peers it holds a live link to: those links do not need the server,
+    // so while it is off the server they are what still works (#940).
+    let linked = if responding == Some(true) {
+        crate::daemon_health::linked_names(crate::ctl::try_list_warm().await.as_ref())
+    } else {
+        None
+    };
+    let off_server = signaling.as_ref().is_some_and(|s| s["state"] != "connected");
     // The verdict comes first, before anything is printed: the human text, the
     // JSON and the exit code are three renderings of ONE answer. `--json` used
     // to say `"ok": true` with exit 0 for a daemon that was down or frozen,
@@ -213,6 +221,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // not running or too old to say).
                 "read_lane": read_lane,
                 "degraded": degraded,
+                // The peers the daemon holds a live link to now (sorted
+                // names; null when no daemon answered). Established links
+                // do not need the server, so these stay reachable while
+                // `signaling` is not connected.
+                "linked": linked,
                 // The running daemon's build (up.version): pid, version,
                 // api_version, sha, supervised, and stale_binary when the
                 // file it started from was replaced. Null when no daemon runs
@@ -276,11 +289,16 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 ui::paint(ui::Tone::Err, ui::glyph_err()),
             ))
         }
-        Some(pid) if degraded.is_some() => ui::say(&format!(
-            "  {} up but degraded (pid {pid}): {}",
-            ui::paint(ui::Tone::Warn, "!"),
-            degraded.as_deref().unwrap_or_default()
-        )),
+        Some(pid) if degraded.is_some() => {
+            ui::say(&format!(
+                "  {} up but degraded (pid {pid}): {}",
+                ui::paint(ui::Tone::Warn, "!"),
+                degraded.as_deref().unwrap_or_default()
+            ));
+            if let Some(linked) = linked.as_ref().filter(|_| off_server) {
+                ui::say(&format!("    {}", crate::daemon_health::linked_line(linked)));
+            }
+        }
         Some(pid) => ui::say(&format!(
             "  {} up (pid {pid})",
             ui::paint(ui::Tone::Ok, ui::glyph_ok())
