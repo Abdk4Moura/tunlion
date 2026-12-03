@@ -29,7 +29,8 @@
 #                              server blocked meet over one switch (beacons),
 #                              a WireGuard tunnel (sweep) and a router
 #                              (remembered addresses), and re-dial a 1:1 NAT
-#                              peer at its last working path while both-NAT
+#                              peer at its last working path (learned over
+#                              direct QUIC, and over WebRTC) while both-NAT
 #                              stays down; a stranger learns nothing from the
 #                              beacons; lan off fails (sudo)
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
