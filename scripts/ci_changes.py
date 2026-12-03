@@ -38,14 +38,19 @@ _RUST_INSIDE_FRONTEND = ("frontend/src/pake/",)
 _CODE_TREES = ("cli/", "crates/", "pake/", "backend/", "proofs/", "scripts/", ".github/")
 
 
-def is_browser_only(path: str) -> bool:
-    """True when `path` cannot affect the CLI build, its tests or its gates."""
+def _strip_dot_slash(path: str) -> str:
     # Drop a leading "./" only. lstrip("./") strips a character SET, so it
     # turned ".github/x.md" into "github/x.md", which then missed the
     # ".github/" code tree and read as docs-only.
     p = path.strip()
     while p.startswith("./"):
         p = p[2:]
+    return p
+
+
+def is_browser_only(path: str) -> bool:
+    """True when `path` cannot affect the CLI build, its tests or its gates."""
+    p = _strip_dot_slash(path)
     if not p:
         return False
     if p.startswith(_RUST_INSIDE_FRONTEND):
@@ -69,6 +74,18 @@ def needs_rust(paths: list[str]) -> tuple[bool, str]:
         shown = ", ".join(rust[:5]) + (" ..." if len(rust) > 5 else "")
         return True, f"{len(rust)} of {len(paths)} changed paths touch the CLI's inputs: {shown}"
     return False, f"all {len(paths)} changed paths are browser-only or docs"
+
+
+def needs_core_web(paths: list[str]) -> tuple[bool, str]:
+    """(run the core-web gate shard?, why). Fails open on empty/unknown diffs."""
+    rust, why = needs_rust(paths)
+    if rust:
+        return True, why
+    frontend = [p for p in (x.strip() for x in paths) if p and _strip_dot_slash(p).startswith("frontend/")]
+    if frontend:
+        shown = ", ".join(frontend[:5]) + (" ..." if len(frontend) > 5 else "")
+        return True, f"{len(frontend)} of {len(paths)} changed paths touch frontend/: {shown}"
+    return False, "all changed paths are docs-only"
 
 
 def _git(*args: str) -> str:
@@ -130,19 +147,27 @@ def shard_outputs(paths: list[str] | None) -> dict[str, str]:
 
 def main() -> int:
     paths = None
+    core_web = True
     try:
         paths, source = changed_paths()
         if paths is None:
             rust, why = True, source
+            core_web, cw_why = True, source
         else:
             rust, why = needs_rust(paths)
+            core_web, cw_why = needs_core_web(paths)
             why = f"{source}: {why}"
             for p in paths:
                 print(f"  {'browser' if is_browser_only(p) else 'cli    '}  {p}")
     except Exception as e:  # fail open: an error must never skip tests
         rust, why = True, f"could not classify the change ({e!r}); running everything"
+        core_web, cw_why = True, why
     print(f"rust={'true' if rust else 'false'}: {why}")
-    lines = [f"rust={'true' if rust else 'false'}"]
+    print(f"core_web={'true' if core_web else 'false'}: {cw_why}")
+    lines = [
+        f"rust={'true' if rust else 'false'}",
+        f"core_web={'true' if core_web else 'false'}",
+    ]
     try:
         lines += [f"{k}={v}" for k, v in shard_outputs(paths).items()]
     except Exception as e:  # fail open: no shard output means the shard runs
