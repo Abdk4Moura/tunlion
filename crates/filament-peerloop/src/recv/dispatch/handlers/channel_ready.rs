@@ -55,6 +55,10 @@ impl RecvLoop<'_> {
                 ref mut l3_verified,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -419,6 +423,10 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "  l3-announce from {pid} ignored: its key is revoked here"
                             ));
+                        } else if super::control_links::check_peer_cut(access_cache, host, &pending.pubkey) {
+                            log.debug(&format!(
+                                "  l3-announce replay for {pid} refused: cut in access store"
+                            ));
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let who =
                                 conn.link(&pid).map(|l| l.shown()).unwrap_or_default();
@@ -590,6 +598,13 @@ impl RecvLoop<'_> {
             }
         }
         if let Some(dk) = self.peer_device_key(&pid) {
+            if super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk) {
+                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                self.conn.drop_link_after_refusal(&pid, f);
+                return Ok(());
+            }
             self.queue_gossip_hello(&pid, dk);
         }
         Ok(())

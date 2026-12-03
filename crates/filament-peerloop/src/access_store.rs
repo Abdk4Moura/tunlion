@@ -1105,8 +1105,9 @@ pub fn make_fingerprint_msg(
     store: &Store,
     self_key: Option<&DeviceKey>,
     scope: GossipPeerScope,
+    now: u64,
 ) -> GossipMsg {
-    let hashes = visible_hashes(store, scope);
+    let hashes = visible_hashes_at(store, scope, now);
     GossipMsg::Fingerprint {
         root: *store.root(),
         fp: gossip::fingerprint(&hashes),
@@ -1143,6 +1144,7 @@ pub fn handle_gossip_msg(
     scope: GossipPeerScope,
     msg: GossipMsg,
     verifier: &dyn Verifier,
+    now: u64,
 ) -> GossipStep {
     let root = *store.root();
     if msg.root() != root {
@@ -1156,7 +1158,7 @@ pub fn handle_gossip_msg(
             if scope == GossipPeerScope::OwnerEnrolled {
                 step.peer_reported_head = history_head;
             }
-            let visible = visible_hashes(store, scope);
+            let visible = visible_hashes_at(store, scope, now);
             let mine = gossip::fingerprint(&visible);
             if mine != fp {
                 step.outgoing.push(GossipMsg::Buckets {
@@ -1170,7 +1172,7 @@ pub fn handle_gossip_msg(
             if scope == GossipPeerScope::OwnerEnrolled {
                 step.peer_reported_head = history_head;
             }
-            let visible = visible_hashes(store, scope);
+            let visible = visible_hashes_at(store, scope, now);
             let mine = gossip::buckets(&visible);
             for b in gossip::differing(&mine, &theirs) {
                 let bh = bucket_hashes(&visible, b);
@@ -1201,7 +1203,7 @@ pub fn handle_gossip_msg(
             their_hashes.sort();
             their_hashes.dedup();
 
-            let visible = visible_hashes(store, scope);
+            let visible = visible_hashes_at(store, scope, now);
             let my_bucket = bucket_hashes(&visible, bucket as usize);
             let need = gossip::missing(&my_bucket, &their_hashes);
             if !need.is_empty() {
@@ -1209,20 +1211,24 @@ pub fn handle_gossip_msg(
             }
             let they_need = gossip::missing(&their_hashes, &my_bucket);
             if !they_need.is_empty() {
+                let retained = (scope == GossipPeerScope::OwnerEnrolled)
+                    .then(|| history_within_retention(store, now));
                 let raws: Vec<Vec<u8>> = they_need
                     .iter()
                     .filter_map(|h| store.get(h).map(|s| (h, s)))
-                    .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, None))
+                    .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
                     .map(|(_, s)| s.encode())
                     .collect();
                 chunk_objects(root, raws, &mut step.outgoing);
             }
         }
         GossipMsg::Want { hashes, .. } => {
+            let retained = (scope == GossipPeerScope::OwnerEnrolled)
+                .then(|| history_within_retention(store, now));
             let raws: Vec<Vec<u8>> = hashes
                 .iter()
                 .filter_map(|h| store.get(h).map(|s| (h, s)))
-                .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, None))
+                .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
                 .map(|(_, s)| s.encode())
                 .collect();
             chunk_objects(root, raws, &mut step.outgoing);
@@ -1452,16 +1458,31 @@ pub fn build_gossip_fingerprints(
             if matches!(scope, GossipPeerScope::Outsider(_)) {
                 return None;
             }
-            let hashes = visible_hashes_at(ps.store(), scope, now);
-            let msg = GossipMsg::Fingerprint {
-                root: *ps.store().root(),
-                fp: gossip::fingerprint(&hashes),
-                count: hashes.len() as u64,
-                history_head: own_head_for_scope(ps.store(), self_key.as_ref(), scope),
-            };
+            let msg = make_fingerprint_msg(ps.store(), self_key.as_ref(), scope, now);
             Some((pid.clone(), msg.to_json()))
         })
         .collect()
+}
+
+/// Check whether `peer` is admitted (not frozen/removed) by the persisted
+/// access store at `config_dir`. Returns `None` when no access store exists,
+/// `Some(true)` if admitted, and `Some(false)` if cut or the store is unreadable.
+pub fn check_peer_admitted(
+    cache: &SharedAccessStore,
+    config_dir: &Path,
+    self_key: Option<&DeviceKey>,
+    peer: &DeviceKey,
+    now: u64,
+) -> Option<bool> {
+    if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
+        return None;
+    }
+    match cache.with_store(config_dir, |ps| {
+        Ok(!is_device_cut(ps.store(), self_key, ps.local_state(), peer, now))
+    }) {
+        Ok(admitted) => Some(admitted),
+        Err(_) => Some(false),
+    }
 }
 
 pub struct PersistentAccessStore {
@@ -1809,7 +1830,14 @@ impl PersistentAccessStore {
         msg: GossipMsg,
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>)> {
-        let step = handle_gossip_msg(&mut self.store, self_key, scope, msg, self.verifier.as_ref());
+        let step = handle_gossip_msg(
+            &mut self.store,
+            self_key,
+            scope,
+            msg,
+            self.verifier.as_ref(),
+            now,
+        );
 
         if !step.inserted.is_empty() {
             let frames: Vec<Vec<u8>> = step
@@ -1896,6 +1924,7 @@ impl PersistentAccessStore {
                 &self.store,
                 self_key,
                 GossipPeerScope::OwnerEnrolled,
+                now,
             ));
         }
         Ok((step, audit, became_enrolled))
@@ -2369,7 +2398,7 @@ mod tests {
         scope_ba: GossipPeerScope,
         now: u64,
     ) -> (Vec<GossipMsg>, Option<HistoryAudit>) {
-        let mut queue_ab = vec![make_fingerprint_msg(a.store(), Some(a_key), scope_ab)];
+        let mut queue_ab = vec![make_fingerprint_msg(a.store(), Some(a_key), scope_ab, now)];
         let mut queue_ba = Vec::new();
         let mut seen_msgs = Vec::new();
         let mut last_audit = None;
@@ -2726,7 +2755,7 @@ mod tests {
         b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None })).unwrap();
 
         // Gossip Fingerprint with matching store and NO history (HistoryAudit::Unchanged).
-        let msg = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled);
+        let msg = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled, 12_345);
         b.apply_gossip_verified(Some(&b_dev), &a_dev, msg, 12_345).unwrap();
         drop(b);
 
@@ -2837,6 +2866,7 @@ mod tests {
                 GossipPeerScope::Outsider(outsider_dev),
                 GossipMsg::Hashes { root, bucket: b, hashes: Vec::new() },
                 &OwnerVerifier::tunlion(),
+                100,
             );
             out_replies.extend(step.outgoing);
         }
@@ -2862,6 +2892,7 @@ mod tests {
             GossipPeerScope::Outsider(outsider_dev),
             GossipMsg::Want { root, hashes: vec![enrol_hash] },
             &OwnerVerifier::tunlion(),
+            100,
         );
         assert!(want_step.outgoing.is_empty());
 
@@ -2884,6 +2915,7 @@ mod tests {
             GossipPeerScope::Outsider(outsider_dev),
             GossipMsg::Objects { root, objects: vec![rogue_hist.encode()] },
             &OwnerVerifier::tunlion(),
+            100,
         );
         assert!(drop_step.inserted.is_empty());
     }

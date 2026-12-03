@@ -920,7 +920,7 @@ pub async fn handle_exec_open(
     serving: bool,
     parked: &mut Vec<ParkedOpen>,
     process: Arc<dyn ExecProcess>,
-) {
+) -> bool {
     let admission = admit_exec_open(
         conn,
         pid,
@@ -947,7 +947,7 @@ pub async fn handle_exec_open(
             admitted_via_ceiling,
             plan,
         ),
-        ShellAdmission::Ignored => return,
+        ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
             let host = conn.host.clone();
@@ -978,7 +978,7 @@ pub async fn handle_exec_open(
             )
             .await
             {
-                return;
+                return false;
             }
             conn.log.say(&format!("l2: exec refused: {reason}"));
             // An access request is filed only when this open ASKS (the asker
@@ -997,7 +997,7 @@ pub async fn handle_exec_open(
                 _ => d.refusal,
             };
             let _ = d.transport.send_control(&refusal.close_frame(d.sid)).await;
-            return;
+            return false;
         }
     };
     // The shared mux is created only AFTER admission, so a refused exec no
@@ -1014,7 +1014,7 @@ pub async fn handle_exec_open(
         let _ = t
             .send_control(&json!({ "type": "l2-close", "sid": sid, "err": "too many streams" }))
             .await;
-        return;
+        return false;
     }
     // Collision-safe: refuse (don't displace) an already-live sid.
     let Some(stdin_rx) = mux.register_stream(sid).await else {
@@ -1023,7 +1023,7 @@ pub async fn handle_exec_open(
         let _ = t
             .send_control(&json!({ "type": "l2-close", "sid": sid, "err": "sid in use" }))
             .await;
-        return;
+        return false;
     };
     // Heartbeats and forwarded signals from the initiator, for this sid only.
     let exec_ctl = mux.register_exec_ctl(sid).await;
@@ -1064,6 +1064,7 @@ pub async fn handle_exec_open(
         host,
         log,
     ));
+    true
 }
 
 #[cfg(test)]

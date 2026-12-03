@@ -53,6 +53,8 @@ impl RecvLoop<'_> {
                 #[cfg(unix)]
                 ref read_lane,
                 #[cfg(unix)]
+                ref access_cache,
+                #[cfg(unix)]
                 ref mut read_seqs,
                 #[cfg(unix)]
                 ref mut held,
@@ -117,6 +119,7 @@ impl RecvLoop<'_> {
                             connected.push((pid.clone(), dk));
                         }
                     }
+                    let cache = access_cache.clone();
                     store_lane.write(move || {
                         if config_dir.as_os_str().is_empty()
                             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
@@ -127,37 +130,37 @@ impl RecvLoop<'_> {
                                 gossip_messages: Vec::new(),
                             };
                         }
-                        let Ok(ps) = crate::access_store::PersistentAccessStore::open(&config_dir) else {
-                            return StoreDone::AccessSynced {
+                        match cache.with_store(&config_dir, |ps| {
+                            let now = crate::access_store::now_utc_secs();
+                            let newly_cut_devices = crate::access_store::all_cut_devices(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                now,
+                            );
+                            let live: Vec<(String, [u8; 32])> = connected
+                                .into_iter()
+                                .filter(|(_, k)| !newly_cut_devices.contains(k))
+                                .collect();
+                            let gossip_messages =
+                                crate::access_store::build_gossip_fingerprints(
+                                    ps,
+                                    self_key,
+                                    &live,
+                                    now,
+                                );
+                            Ok((newly_cut_devices, gossip_messages))
+                        }) {
+                            Ok((newly_cut_devices, gossip_messages)) => StoreDone::AccessSynced {
+                                req,
+                                newly_cut_devices,
+                                gossip_messages,
+                            },
+                            Err(_) => StoreDone::AccessSynced {
                                 req,
                                 newly_cut_devices: Vec::new(),
                                 gossip_messages: Vec::new(),
-                            };
-                        };
-                        let now = crate::access_store::now_utc_secs();
-                        let candidates: Vec<[u8; 32]> = connected.iter().map(|(_, k)| *k).collect();
-                        let newly_cut_devices = crate::access_store::cut_devices(
-                            ps.store(),
-                            self_key.as_ref(),
-                            ps.local_state(),
-                            &candidates,
-                            now,
-                        );
-                        let live: Vec<(String, [u8; 32])> = connected
-                            .into_iter()
-                            .filter(|(_, k)| !newly_cut_devices.contains(k))
-                            .collect();
-                        let gossip_messages =
-                            crate::access_store::build_gossip_fingerprints(
-                                &ps,
-                                self_key,
-                                &live,
-                                now,
-                            );
-                        StoreDone::AccessSynced {
-                            req,
-                            newly_cut_devices,
-                            gossip_messages,
+                            },
                         }
                     });
                 } else if matches!(&req.kind, ReqKind::Depart) {

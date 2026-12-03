@@ -149,6 +149,9 @@ pub(super) struct StoreReads {
     pub(super) ctl_reads: held_reads::ReadBatch<Req>,
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
+    pub(super) access_cache: crate::access_store::SharedAccessStore,
+    pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    pub(super) denied_history_rate: HashMap<String, Instant>,
 }
 
 /// The signaling self-heal: when the server was last heard, the reconnect

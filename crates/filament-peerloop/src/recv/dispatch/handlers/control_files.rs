@@ -10,6 +10,10 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        let peer_dk = self.peer_device_key(&pid);
+        let peer_cut = peer_dk.is_some_and(|dk| {
+            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+        });
         let RecvLoop {
             ref log,
             ref host,
@@ -461,6 +465,38 @@ impl RecvLoop<'_> {
         let link_trusted = conn.link(&pid).map(|l| l.trusted).unwrap_or(false);
         // Consent only; the trust floor below still sees the real flag.
         let consent_trusted = link_trusted || lan_sender.is_some();
+        if peer_cut {
+            log.say(&log.paint(
+                Tone::Dim,
+                &format!("  declined {name} from {sender_name} (device access revoked or frozen)"),
+            ));
+            note_refusal(
+                &report,
+                daemon,
+                &name,
+                size,
+                "denied",
+                &format!("declined {name} from {sender_name} (device access revoked or frozen)"),
+                RefusalClass::Denied,
+            );
+            let mut decline = policy_decline_msg(&id, Some("device access revoked or frozen"));
+            crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None)
+                .annotate(&mut decline);
+            let r = t.send_control(&decline).await;
+            peer_step(daemon, &pid, "decline", r, log.as_ref())?;
+            if let Some(dk) = peer_dk {
+                if consent_trusted
+                    && super::control_links::allow_rate_limited(
+                        &mut self.reads.denied_history_rate,
+                        &pid,
+                        Duration::from_secs(10),
+                    )
+                {
+                    self.record_access_history(dk, "files", "denied");
+                }
+            }
+            return Ok(Step::NextPass);
+        }
         let consented =
             v["__consent"].as_str() == Some(ports.env.consent_token.as_str());
         // Legacy (pre-capability) decision, per mode.
@@ -548,8 +584,16 @@ impl RecvLoop<'_> {
                 .send_control(&policy_decline_msg(&id, Some(reason.as_str())))
                 .await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
-            if let Some(dk) = self.peer_device_key(&pid) {
-                self.record_access_history(dk, "files", "denied");
+            if let Some(dk) = peer_dk {
+                if consent_trusted
+                    && super::control_links::allow_rate_limited(
+                        &mut self.reads.denied_history_rate,
+                        &pid,
+                        Duration::from_secs(10),
+                    )
+                {
+                    self.record_access_history(dk, "files", "denied");
+                }
             }
             return Ok(Step::NextPass);
         }

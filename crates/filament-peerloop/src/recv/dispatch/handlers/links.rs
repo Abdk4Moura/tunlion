@@ -38,6 +38,11 @@ impl RecvLoop<'_> {
                 ref mut l3_verified,
                 ..
             },
+            reads: StoreReads {
+                ref mut gossip_rate,
+                ref mut denied_history_rate,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -64,6 +69,8 @@ impl RecvLoop<'_> {
             // stale route just drops datagrams (the inner TCP pauses) until
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
+            gossip_rate.remove(&pid);
+            denied_history_rate.remove(&pid);
             #[cfg(feature = "mesh")]
             {
                 l3_seen.remove(&pid);

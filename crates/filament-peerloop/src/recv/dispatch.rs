@@ -1471,6 +1471,9 @@ async fn recv_run(
     let last_roster_push = Instant::now();
     let last_gossip = Instant::now();
     let gossip_cursor: usize = 0;
+    let access_cache = crate::access_store::SharedAccessStore::new();
+    let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let denied_history_rate: HashMap<String, Instant> = HashMap::new();
 
     // The single linearized readiness edge: published exactly once, immediately
     // before dispatch, after every required initialization. It is deliberately
@@ -1637,6 +1640,9 @@ async fn recv_run(
             ctl_reads,
             read_losses,
             lane_watch,
+            access_cache,
+            gossip_rate,
+            denied_history_rate,
         },
         sig: SignalingHeal {
             last_signaling,

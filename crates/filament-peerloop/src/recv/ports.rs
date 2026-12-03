@@ -347,7 +347,7 @@ pub trait RecvServers: Send + Sync {
         muxes: &mut HashMap<String, Arc<Mux>>,
         l2_enabled: bool,
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
-    );
+    ) -> bool;
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn ssh_sign(
@@ -817,7 +817,8 @@ pub mod test_support {
             _: &mut HashMap<String, Arc<Mux>>,
             _: bool,
             _: &mut Vec<ParkedOpen>,
-        ) {
+        ) -> bool {
+            false
         }
         async fn ssh_sign(
             &mut self,

@@ -382,7 +382,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut loop_budget,
             run: RunArgs { daemon, .. },
-            reads: StoreReads { ref store_lane, .. },
+            reads: StoreReads { ref store_lane, ref access_cache, .. },
             #[cfg(feature = "mesh")]
             mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
@@ -429,16 +429,18 @@ impl RecvLoop<'_> {
         *gossip_cursor = (start + pick_count) % n;
 
         let self_key = host.device_pubkey_bytes();
+        let cache = access_cache.clone();
         store_lane.write(move || {
-            let messages = match crate::access_store::PersistentAccessStore::open(&config_dir) {
-                Ok(ps) => crate::access_store::build_gossip_fingerprints(
-                    &ps,
-                    self_key,
-                    &selected,
-                    crate::access_store::now_utc_secs(),
-                ),
-                Err(_) => Vec::new(),
-            };
+            let messages = cache
+                .with_store(&config_dir, |ps| {
+                    Ok(crate::access_store::build_gossip_fingerprints(
+                        ps,
+                        self_key,
+                        &selected,
+                        crate::access_store::now_utc_secs(),
+                    ))
+                })
+                .unwrap_or_default();
             StoreDone::GossipOutbound { messages }
         });
     }
