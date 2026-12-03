@@ -40,8 +40,10 @@
 #            (`path` in lan-peers.json, #931): path-kept, reach-lan, send-lan.
 #            Then B's inbound is closed too, so both sides are behind NAT, and
 #            nothing reconnects (both-nat): that case needs a rendezvous.
-#   natrtc   the nat topology, but the first link is WebRTC (direct QUIC off,
-#            TUNLION_DIRECT=0) over ICE with a local STUN server that sees B
+#   natrtc   the nat topology, but the first link is WebRTC (the direct-QUIC
+#            race forced to fail, TUNLION_DIRECT_TEST_BLOCK=1; a daemon takes
+#            direct QUIC whatever TUNLION_DIRECT says, to avoid glare) over
+#            ICE with a local STUN server that sees B
 #            at its public address: B's server-reflexive candidate is the
 #            only pair that works (on-webrtc). The far address of that ICE
 #            pair is kept as the path too (#941), and the server-blocked
@@ -400,8 +402,9 @@ run_scenario() {
 
   say "$name: learn (server up)"
   unblock_server
-  # natrtc: no direct QUIC in the learn phase, so the link is WebRTC.
-  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT=0; else start_daemons; fi
+  # natrtc: the direct-QUIC race fails in the learn phase, so the link is
+  # WebRTC (on-webrtc checks it).
+  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT_TEST_BLOCK=1; else start_daemons; fi
   if learned; then ok "$name/learn: both sides remembered the other (key + addresses)"; else bad "$name/learn: no lan hello was exchanged"; fi
   if [ "$name" = nat ] || [ "$name" = natrtc ]; then
     if path_kept; then
