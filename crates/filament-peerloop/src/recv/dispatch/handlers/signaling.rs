@@ -832,6 +832,10 @@ impl RecvLoop<'_> {
                 ref mut forgotten_channels,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -1268,6 +1272,12 @@ impl RecvLoop<'_> {
                 if recv_code_path {
                     if let Some(l) = conn.link_mut(&from) {
                         crate::identity::resolve_peer_identity(l);
+                    }
+                    if let Some(dk) = conn.link(&from).and_then(|l| l.identity_device_pub) {
+                        if super::control_links::check_peer_cut(access_cache, &dk) {
+                            super::control_links::drop_cut_link_on_bind(conn, &from, log.as_ref());
+                            return Ok(Step::NextPass);
+                        }
                     }
                     let (idev_known, proven) = conn
                         .link(&from)

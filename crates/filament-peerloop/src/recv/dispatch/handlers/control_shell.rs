@@ -418,7 +418,7 @@ impl RecvLoop<'_> {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
         if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
         }) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
@@ -431,7 +431,7 @@ impl RecvLoop<'_> {
             if let Some(dk) = peer_dk {
                 if super::control_links::allow_rate_limited(
                     &mut self.reads.denied_history_rate,
-                    &pid,
+                    &dk,
                     Duration::from_secs(10),
                 ) {
                     self.record_access_history(dk, "shell", "denied");
@@ -480,7 +480,7 @@ impl RecvLoop<'_> {
             } else if !parked
                 && super::control_links::allow_rate_limited(
                     &mut self.reads.denied_history_rate,
-                    &pid,
+                    &dk,
                     Duration::from_secs(10),
                 )
             {
@@ -582,7 +582,7 @@ impl RecvLoop<'_> {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
         if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
         }) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
@@ -595,7 +595,7 @@ impl RecvLoop<'_> {
             if let Some(dk) = peer_dk {
                 if super::control_links::allow_rate_limited(
                     &mut self.reads.denied_history_rate,
-                    &pid,
+                    &dk,
                     Duration::from_secs(10),
                 ) {
                     self.record_access_history(dk, "shell", "denied");
@@ -638,7 +638,7 @@ impl RecvLoop<'_> {
             } else if !parked
                 && super::control_links::allow_rate_limited(
                     &mut self.reads.denied_history_rate,
-                    &pid,
+                    &dk,
                     Duration::from_secs(10),
                 )
             {

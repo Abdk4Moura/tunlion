@@ -10,6 +10,57 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        let msg_ty = v["type"].as_str();
+        if msg_ty.is_some_and(|ty| {
+            matches!(
+                ty,
+                "l2-open"
+                    | "mount-open"
+                    | "sync-open"
+                    | "ssh-sign-request"
+                    | "shell-bootstrap"
+                    | "identity-cert-renew-request"
+                    | "identity-auth-key-enroll-request"
+            )
+        }) {
+            if let Some(dk) = self.peer_device_key(&pid) {
+                if self.reads.access_cache.is_peer_cut(&dk) {
+                    if let Some(t) = self.conn.transport_of(&pid) {
+                        let refusal = crate::refusal::Refusal::new(
+                            crate::refusal::Code::CertRevoked,
+                            None,
+                        );
+                        let mut f = match msg_ty {
+                            Some("shell-bootstrap") => json!({
+                                "type": "shell-bootstrap-deny",
+                                "reason": refusal.reason,
+                            }),
+                            Some("identity-cert-renew-request") => json!({
+                                "type": "identity-cert-renew-error",
+                                "reason": refusal.reason,
+                            }),
+                            Some("identity-auth-key-enroll-request") => json!({
+                                "type": "identity-auth-key-enroll-response",
+                                "accepted": false,
+                                "reason": refusal.reason,
+                            }),
+                            _ => {
+                                let sid = l2::wire_sid(&v).unwrap_or(0);
+                                json!({
+                                    "type": "l2-close",
+                                    "sid": sid,
+                                    "err": refusal.reason,
+                                })
+                            }
+                        };
+                        refusal.annotate(&mut f);
+                        let _ = t.send_control(&f).await;
+                    }
+                    let _ = self.enforce_peer_not_cut(&pid, &dk).await;
+                    return Ok(Step::NextPass);
+                }
+            }
+        }
         Ok(match {
             // A sender reads these link-wide frames too: copy them to any
             // warm send riding this link (`l2::warm_send`).

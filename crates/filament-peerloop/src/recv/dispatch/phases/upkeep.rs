@@ -431,16 +431,36 @@ impl RecvLoop<'_> {
         let self_key = host.device_pubkey_bytes();
         let cache = access_cache.clone();
         store_lane.write(move || {
-            let messages = cache
-                .with_store(&config_dir, |ps| {
-                    Ok(crate::access_store::build_gossip_fingerprints(
+            let messages = match cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                    crate::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                    .into_iter()
+                    .collect();
+                Ok((
+                    cuts,
+                    crate::access_store::build_gossip_fingerprints(
                         ps,
                         self_key,
                         &selected,
-                        crate::access_store::now_utc_secs(),
-                    ))
-                })
-                .unwrap_or_default();
+                        now,
+                    ),
+                ))
+            }) {
+                Ok((cuts, msgs)) => {
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(cuts));
+                    msgs
+                }
+                Err(_) => {
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    Vec::new()
+                }
+            };
             StoreDone::GossipOutbound { messages }
         });
     }

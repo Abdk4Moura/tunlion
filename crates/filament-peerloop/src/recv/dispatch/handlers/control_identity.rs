@@ -528,6 +528,10 @@ impl RecvLoop<'_> {
                 ref mut identity_nonces,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -605,6 +609,11 @@ impl RecvLoop<'_> {
                                                                     l.identity_binding = cap::BindingStrength::Proven;
                                                                     l.identity_state = cap::IdentityState::Resolved;
                                                                     l.identity_cert_expires = Some(cert.expires);
+                                                                }
+                                                                if super::control_links::check_peer_cut(access_cache, &cert.device_pub) {
+                                                                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                                                                    identity_nonces.remove(&pid);
+                                                                    return Ok(());
                                                                 }
                                                                 // The peer by name, not its raw signaling id.
                                                                 let who = conn.link(&pid).map(|l| l.label().to_string()).unwrap_or_else(|| pid.to_string());

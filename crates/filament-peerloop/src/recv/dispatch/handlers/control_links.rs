@@ -223,13 +223,15 @@ impl RecvLoop<'_> {
         let Some(peer_key) = self.peer_device_key(&pid) else {
             return;
         };
-        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
-            self.log.debug(&format!("access gossip: rate-limited {pid}"));
-            return;
-        }
         let Some(msg) = crate::access_store::GossipMsg::from_json(&v) else {
             return;
         };
+        if !crate::access_store::gossip_msg_has_safety_object(&msg)
+            && !allow_gossip_rate(&mut self.reads.gossip_rate, &pid)
+        {
+            self.log.debug(&format!("access gossip: rate-limited {pid}"));
+            return;
+        }
         let config_dir = self.host.config_dir();
         if config_dir.as_os_str().is_empty()
             || !crate::access_store::PersistentAccessStore::exists(&config_dir)
@@ -244,15 +246,26 @@ impl RecvLoop<'_> {
             let res = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
                 let (step, audit, _) = ps.apply_gossip_verified(self_key.as_ref(), &peer_key, msg, now)?;
+                if ps.last_truncated_bytes() > 0 {
+                    log.say(&format!(
+                        "access store: trimmed {} trailing bytes in {}",
+                        ps.last_truncated_bytes(),
+                        ps.dir().display()
+                    ));
+                }
                 let inserted = step.inserted.len();
                 let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
                 let newly_cut_devices = if inserted > 0 {
-                    crate::access_store::all_cut_devices(
+                    let cuts = crate::access_store::all_cut_devices(
                         ps.store(),
                         self_key.as_ref(),
                         ps.local_state(),
                         now,
-                    )
+                    );
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+                        cuts.iter().copied().collect(),
+                    ));
+                    cuts
                 } else {
                     Vec::new()
                 };
@@ -286,11 +299,49 @@ impl RecvLoop<'_> {
             match res {
                 Ok(done) => done,
                 Err(e) => {
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
                     log.debug(&format!("access gossip failed: {e}"));
                     StoreDone::GossipOutbound { messages: Vec::new() }
                 }
             }
         });
+    }
+
+    pub(in crate::recv::dispatch) async fn enforce_peer_not_cut(
+        &mut self,
+        pid: &str,
+        peer_key: &[u8; 32],
+    ) -> bool {
+        if !self.reads.access_cache.is_peer_cut(peer_key) {
+            return false;
+        }
+        drop_cut_link_on_bind(self.conn, pid, self.log.as_ref());
+        #[cfg(feature = "pty-server")]
+        crate::recv::servers::shell::retire_link(
+            &self.ports,
+            pid,
+            &mut self.l2_muxes,
+            &mut self.pty_bindings,
+        )
+        .await;
+        #[cfg(not(feature = "pty-server"))]
+        self.l2_muxes.remove(pid);
+        self.fleet.fleet_pending.remove(pid);
+        self.fleet.fleet_verified.remove(pid);
+        self.fleet.fleet_standing.forget(pid);
+        self.fleet.fleet_deferred_offers.retain(|(p, _, _)| p != pid);
+        self.sync_tasks
+            .cancel_sync_for_pid(pid, self.log.as_ref())
+            .await;
+        #[cfg(feature = "mesh")]
+        {
+            self.mesh.l3_seen.remove(pid);
+            self.mesh.l3_verified.remove(pid);
+            if let Some(l3) = self.mesh.l3.as_ref() {
+                l3.remove_by_pid(pid).await;
+            }
+        }
+        true
     }
 
     /// Append a metadata-only entry to this device's hash-chained history off the loop.
@@ -313,22 +364,25 @@ impl RecvLoop<'_> {
     }
 }
 
+pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
+    conn: &mut Conn,
+    pid: &str,
+    log: &dyn LogSink,
+) {
+    let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+    let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+    refusal.annotate(&mut f);
+    conn.drop_link_after_refusal(pid, f);
+    log.say(&format!(
+        "closed the link to '{pid}': frozen or removed in access store"
+    ));
+}
+
 pub(in crate::recv::dispatch) fn check_peer_cut(
     access_cache: &crate::access_store::SharedAccessStore,
-    host: &Arc<dyn HostServices>,
     peer_key: &[u8; 32],
 ) -> bool {
-    let config_dir = host.config_dir();
-    if config_dir.as_os_str().is_empty() {
-        return false;
-    }
-    crate::access_store::check_peer_admitted(
-        access_cache,
-        &config_dir,
-        host.device_pubkey_bytes().as_ref(),
-        peer_key,
-        crate::access_store::now_utc_secs(),
-    ) == Some(false)
+    access_cache.is_peer_cut(peer_key)
 }
 
 pub(in crate::recv::dispatch) fn allow_gossip_rate(
@@ -351,15 +405,21 @@ pub(in crate::recv::dispatch) fn allow_gossip_rate(
 }
 
 pub(in crate::recv::dispatch) fn allow_rate_limited(
-    map: &mut HashMap<String, Instant>,
-    pid: &str,
+    map: &mut HashMap<[u8; 32], Instant>,
+    peer_key: &[u8; 32],
     window: Duration,
 ) -> bool {
     let now = Instant::now();
-    if map.get(pid).is_some_and(|last| now.duration_since(*last) < window) {
+    if map.len() > 4096 {
+        map.retain(|_, last| now.duration_since(*last) < Duration::from_secs(60));
+    }
+    if map
+        .get(peer_key)
+        .is_some_and(|last| now.duration_since(*last) < window)
+    {
         return false;
     }
-    map.insert(pid.to_string(), now);
+    map.insert(*peer_key, now);
     true
 }
 

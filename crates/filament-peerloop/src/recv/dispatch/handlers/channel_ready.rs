@@ -126,6 +126,12 @@ impl RecvLoop<'_> {
             if let Some(l) = conn.link_mut(&pid) {
                 crate::identity::resolve_peer_identity(l);
             }
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+                if super::control_links::check_peer_cut(access_cache, &dk) {
+                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    return Ok(());
+                }
+            }
             let (idev_known, proven) = conn
                 .link(&pid)
                 .map(|l| {
@@ -423,7 +429,7 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "  l3-announce from {pid} ignored: its key is revoked here"
                             ));
-                        } else if super::control_links::check_peer_cut(access_cache, host, &pending.pubkey) {
+                        } else if super::control_links::check_peer_cut(access_cache, &pending.pubkey) {
                             log.debug(&format!(
                                 "  l3-announce replay for {pid} refused: cut in access store"
                             ));
@@ -598,11 +604,7 @@ impl RecvLoop<'_> {
             }
         }
         if let Some(dk) = self.peer_device_key(&pid) {
-            if super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk) {
-                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                refusal.annotate(&mut f);
-                self.conn.drop_link_after_refusal(&pid, f);
+            if self.enforce_peer_not_cut(&pid, &dk).await {
                 return Ok(());
             }
             self.queue_gossip_hello(&pid, dk);
