@@ -298,10 +298,10 @@ def validate(
         errors.append(f"{path}: active registry entry is not executable or has no shebang")
 
     workflows = ""
-    wf_dir = root / ".github" / "workflows"
-    if wf_dir.is_dir():
-        for wf in sorted(wf_dir.glob("*.y*ml")):
-            workflows += wf.read_text(encoding="utf-8", errors="replace")
+    for ci_dir in (root / ".github" / "workflows", root / ".github" / "actions"):
+        if ci_dir.is_dir():
+            for wf in sorted(ci_dir.rglob("*.y*ml")):
+                workflows += wf.read_text(encoding="utf-8", errors="replace")
     required = {
         path for path, entry in entries.items() if entry.get("disposition") == "required"
     }
