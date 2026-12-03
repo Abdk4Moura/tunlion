@@ -19,6 +19,7 @@ pub(crate) const EXAMPLES: &str = "\
 COMMANDS
   Start
     init                   create your Tunlion identity and first device
+    setup                  set up your mesh access root, owner keys, and posture
     add                    offer: a code, or an invitation file with --out
     add --for device       ...and enrol them into your mesh (--for person to not)
     join                   accept: join <code>, or join --invite-file <path>
@@ -42,6 +43,8 @@ COMMANDS
     reset                  wipe this machine's state (destructive)
   Devices
     devices                list your known devices
+    owner                  inspect or manage owner credentials (passkeys, phrase)
+    pending                review and confirm queued owner changes
     requests               approve or deny access others asked for
     dashboard              devices, people, codes and asks in your browser
     promote / demote       move a device a step: cut off, paired, your device, + shell
@@ -179,7 +182,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests and update. Any other command refuses
+    /// devices, skill, dashboard, requests, setup, owner, pending and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -187,7 +190,7 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
     /// Auto-confirm prompts: down, reset, revoke, demote, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
-    /// authority, and init. Required for these from a non-TTY; a TTY
+    /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
@@ -224,6 +227,49 @@ pub(crate) enum Cmd {
         /// Leave the always-on receive service off.
         #[arg(long, conflicts_with = "background")]
         no_background: bool,
+    },
+    /// Create your mesh access root, initial credentials, and sharing posture.
+    ///
+    /// Never stores the recovery phrase on disk. Without a terminal it asks
+    /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file
+    /// <path>`):
+    ///   tunlion setup --posture files --phrase-out ./recovery-phrase.txt --yes
+    Setup {
+        /// Initial sharing posture between your devices: files, folders, or shell.
+        #[arg(long, value_parser = ["files", "folders", "shell"])]
+        posture: Option<String>,
+        /// Optional device display name to record for this machine.
+        #[arg(long)]
+        name: Option<String>,
+        /// Also add a rank-1 owner-device key held on this device.
+        #[arg(long)]
+        owner_device: bool,
+        /// Fail-closed window for outside peers in seconds (default: 86400).
+        #[arg(long, default_value_t = 86_400)]
+        window_secs: u64,
+        /// Write the generated 12-word recovery phrase to a new owner-only file
+        /// outside the tunlion config directory.
+        #[arg(long, value_name = "PATH", conflicts_with = "phrase_file")]
+        phrase_out: Option<PathBuf>,
+        /// Use an existing 12-word recovery phrase from a file ('-' for stdin).
+        #[arg(long, value_name = "PATH", conflicts_with = "phrase_out")]
+        phrase_file: Option<String>,
+        /// Also add a P-256 passkey credential at setup (33-byte SEC1 compressed hex).
+        #[arg(long, value_name = "HEX")]
+        add_passkey: Option<String>,
+        /// Optional label for the passkey added via --add-passkey.
+        #[arg(long, default_value = "passkey")]
+        passkey_label: String,
+    },
+    /// Inspect and manage owner credentials (passkeys, owner devices, recovery phrase).
+    Owner {
+        #[command(subcommand)]
+        action: Option<OwnerAction>,
+    },
+    /// Queue and batch-confirm owner access changes (never credentials).
+    Pending {
+        #[command(subcommand)]
+        action: Option<PendingAction>,
     },
     // ── Share ───────────────────────────────────────────────────────
     /// Send files or directories to a peer (browser or CLI).
@@ -1266,6 +1312,161 @@ pub(crate) enum DevicesAction {
     /// Vouch between two known devices: mints a fresh secret and delivers it
     /// to both over verified channels (run on the device that knows both)
     Vouch { a: String, b: String },
+}
+
+/// Shared owner-proof authentication flags for `owner` and `pending confirm`.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct OwnerAuthArgs {
+    /// Read the 12-word recovery phrase from a file ('-' for stdin).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) phrase_file: Option<String>,
+    /// Sign using this device's rank-1 owner-device key.
+    #[arg(long, conflicts_with_all = ["phrase_file", "assertion_file"])]
+    pub(crate) owner_device: bool,
+    /// Sign using a WebAuthn P-256 assertion JSON file.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["phrase_file", "owner_device"])]
+    pub(crate) assertion_file: Option<PathBuf>,
+    /// WebAuthn relying-party domain (self-hosters; default: tunlion.autumated.com).
+    #[arg(long, value_name = "HOST")]
+    pub(crate) rp_id: Option<String>,
+    /// Additional allowed WebAuthn origin URL.
+    #[arg(long, value_name = "URL")]
+    pub(crate) origin: Option<String>,
+    /// Require WebAuthn user verification (PIN/biometric) in addition to touch.
+    #[arg(long)]
+    pub(crate) require_uv: bool,
+    /// Print the WebAuthn challenge for this action without modifying the store.
+    #[arg(long)]
+    pub(crate) challenge: bool,
+    /// Passkey P-256 public key (33-byte SEC1 compressed hex) when computing --challenge.
+    #[arg(long, value_name = "HEX")]
+    pub(crate) passkey: Option<String>,
+}
+
+/// `tunlion owner ...`: credential management (never batched).
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum OwnerAction {
+    /// List owner credentials and whether the recovery phrase can be removed.
+    List,
+    /// Show access store status, credentials summary, and history capacity.
+    Status,
+    /// Scan and rewrite the local access object log, dropping corrupt frames.
+    Repair,
+    /// Add a rank-2 P-256 passkey or security key credential (requires rank-2 proof).
+    AddPasskey {
+        /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars).
+        #[arg(value_name = "HEX")]
+        public_key: String,
+        /// Human label for this passkey or security key.
+        #[arg(long, default_value = "passkey")]
+        label: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Add a rank-1 owner-device credential.
+    AddDevice {
+        /// Human label for this owner device.
+        #[arg(long, default_value = "owner-device")]
+        label: String,
+        /// Target device Ed25519 key (64 hex chars; defaults to this device).
+        #[arg(long, value_name = "HEX")]
+        device_key: Option<String>,
+        /// Existing Ed25519 public key (64 hex chars) for a remote device.
+        #[arg(long, value_name = "HEX")]
+        public_key: Option<String>,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Remove an owner credential (requires another rank-2 owner key).
+    Remove {
+        /// Credential public key hex (64 hex Ed25519 or 66 hex compressed P-256).
+        #[arg(value_name = "HEX")]
+        key: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+}
+
+/// `tunlion pending ...`: queued owner changes signed together as a batch.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum PendingAction {
+    /// List queued owner changes and whether remote review is default.
+    List,
+    /// Queue an owner-proof change (credentials are refused).
+    Add {
+        /// Device key (64 hex chars) of the queuing device (defaults to this device).
+        #[arg(long, value_name = "HEX")]
+        queued_by: Option<String>,
+        /// Optional friendly name of the queuing device.
+        #[arg(long)]
+        queued_by_name: Option<String>,
+        #[command(subcommand)]
+        action: PendingAddAction,
+    },
+    /// Review and confirm queued changes together as one signed batch.
+    Confirm {
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+        /// Inspect every item individually before confirming.
+        #[arg(long)]
+        review: bool,
+    },
+    /// Discard all queued pending changes.
+    Clear,
+}
+
+/// Operations that may be placed in the pending batch queue.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum PendingAddAction {
+    /// Queue a grant (`all`, `group:<name>`, `device:<hex>`, or `mesh:<hex>`).
+    Grant {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        verb: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        until: Option<u64>,
+    },
+    /// Queue tagging a device into a group.
+    Tag {
+        #[arg(value_name = "DEVICE_HEX")]
+        device_key: String,
+        #[arg(value_name = "GROUP")]
+        group: String,
+    },
+    /// Queue enrolling a device into the mesh with owner proof.
+    Enrol {
+        #[arg(value_name = "DEVICE_HEX")]
+        device_key: String,
+        #[arg(long)]
+        until: Option<u64>,
+    },
+    /// Queue freezing a device.
+    Freeze {
+        #[arg(value_name = "DEVICE_HEX")]
+        device_key: String,
+    },
+    /// Queue a remote `never` switch for a device and verb (`files`, `folders`, `shell`).
+    Never {
+        #[arg(value_name = "DEVICE_HEX")]
+        device_key: String,
+        #[arg(value_name = "VERB")]
+        verb: String,
+    },
+    /// Queue revoking a grant by its 64-hex object hash.
+    Revoke {
+        #[arg(value_name = "HASH_HEX")]
+        grant_hash: String,
+    },
+    /// Queue any batchable object by kind and canonical CBOR body hex.
+    Object {
+        #[arg(value_name = "KIND")]
+        kind: String,
+        #[arg(value_name = "BODY_CBOR_HEX")]
+        body_cbor_hex: String,
+    },
 }
 
 #[cfg(test)]

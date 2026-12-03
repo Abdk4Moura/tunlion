@@ -560,6 +560,36 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             out
         }
+        Cmd::Setup {
+            posture,
+            name,
+            owner_device,
+            window_secs,
+            phrase_out,
+            phrase_file,
+            add_passkey,
+            passkey_label,
+        } => {
+            crate::owner_proof::setup_cmd(
+                posture,
+                name,
+                owner_device,
+                window_secs,
+                phrase_out,
+                phrase_file,
+                add_passkey,
+                passkey_label,
+                ui_caps.json || cli.json,
+                cli.yes,
+            )
+            .await
+        }
+        Cmd::Owner { action } => {
+            crate::owner_proof::owner_cmd(action, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Pending { action } => {
+            crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
+        }
         Cmd::Send {
             paths,
             code,

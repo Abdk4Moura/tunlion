@@ -432,6 +432,7 @@ const UP_CODES: &[i32] = &[0, 1, 2, 4, 7, 9, 10, 12, 13, 14, 15, 16, 130, 143];
 const LOGS_CODES: &[i32] = &[0, 1, 2, 130, 143];
 const DOWN_CODES: &[i32] = &[0, 1, 2, 6];
 const PAIRING_CODES: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 130, 143];
+const ACCESS_CODES: &[i32] = &[0, 1, 2, 3, 4, 9, 12, 130, 143];
 const LOCAL_CODES: &[i32] = &[0, 1, 2, 3, 9, 12];
 /// `skill`: a refused or unresolvable target is 2, a full disk 12.
 const SKILL_CODES: &[i32] = &[0, 1, 2, 12];
@@ -455,6 +456,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" | "grant" | "revoke" | "promote" | "demote" => PAIRING_CODES,
+        "setup" | "owner" | "pending" => ACCESS_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
         "demo" => DEMO_CODES,

@@ -1,0 +1,2446 @@
+//! Owner-proof CLI: `tunlion setup`, `tunlion owner`, and `tunlion pending`
+//! (docs/design-access.md sections 4 and 7, CONTRACT.md A2, A3, and A11).
+//!
+//! Functional core, imperative shell:
+//! - Pure batch decoding, object summary rendering, credential liveness /
+//!   phrase-until-passkey checks, and WebAuthn assertion verification.
+//! - Imperative I/O isolated to `<config_dir>/access/` (`pending.json`,
+//!   `owner-device.pkcs8`, `webauthn-counters.json`) and `PersistentAccessStore`.
+//! - The 12-word recovery phrase is never written to `config_dir` and never
+//!   logged or printed in `--json`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use filament_peerloop::access_store::{
+    HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, PersistentAccessStore, bridge_store, cred_id,
+    device_id, effective_now, hash_id, now_utc_secs, parse_device_id, repair_store,
+};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tunlion_access::{Engine, Signer as AccessSigner};
+use tunlion_objects::{
+    Alg, BatchItem, CredKind, Credential, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
+    Kind, Object, Prefix, PublicKey, Signed, Store, Target, Verb, cbor, owner_fingerprint,
+};
+use tunlion_owner_proof::phrase::RecoveryPhrase;
+use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
+use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
+use zeroize::Zeroizing;
+
+use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction, PendingAddAction};
+use crate::exit_codes::{ExitKind, err};
+use crate::platform::SecretFile;
+use crate::policy::interactive_allowed;
+use crate::{bail_usage, ui};
+
+const ACCESS_DIR: &str = "access";
+const OWNER_DEVICE_KEY_FILE: &str = "owner-device.pkcs8";
+const PENDING_FILE: &str = "pending.json";
+const WEBAUTHN_COUNTERS_FILE: &str = "webauthn-counters.json";
+
+const DEFAULT_FAIL_CLOSED_WINDOW_SECS: u64 = 86_400;
+
+// ---- Pure Core --------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Posture {
+    Files,
+    Folders,
+    Shell,
+}
+
+impl Posture {
+    pub(crate) fn parse(s: &str) -> Result<Posture> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "files" | "1" => Ok(Posture::Files),
+            "folders" | "files-and-folders" | "2" => Ok(Posture::Folders),
+            "shell" | "everything" | "3" => Ok(Posture::Shell),
+            other => bail_usage!("unknown posture '{other}': choose files, folders, or shell"),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Posture::Files => "files",
+            Posture::Folders => "folders",
+            Posture::Shell => "shell",
+        }
+    }
+
+    pub(crate) fn verbs(self) -> Vec<Verb> {
+        match self {
+            Posture::Files => vec![Verb::Files],
+            Posture::Folders => vec![Verb::Files, Verb::Folders],
+            Posture::Shell => vec![Verb::Files, Verb::Folders, Verb::Shell],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingEntry {
+    pub(crate) queued_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_by_name: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) body_cbor_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchPlan {
+    pub(crate) items: Vec<BatchItem>,
+    pub(crate) queuers: Vec<Option<String>>,
+    pub(crate) batch_object: Object,
+    pub(crate) needs_review: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WebAuthnAssertionInput {
+    /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars).
+    pub(crate) public_key: String,
+    /// Base64url (no padding) WebAuthn authenticatorData bytes.
+    pub(crate) authenticator_data: String,
+    /// Base64url (no padding) WebAuthn clientDataJSON bytes.
+    pub(crate) client_data_json: String,
+    /// Base64url (no padding) ASN.1 DER ECDSA signature bytes.
+    pub(crate) signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CredentialSummary {
+    pub(crate) kind: CredKind,
+    pub(crate) rank: u8,
+    pub(crate) label: String,
+    pub(crate) key: PublicKey,
+    pub(crate) key_hex: String,
+    pub(crate) alg: &'static str,
+    pub(crate) held_on: Option<String>,
+    pub(crate) live: bool,
+    pub(crate) removed: bool,
+}
+
+pub(crate) fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32]> {
+    let raw = hex::decode(s.trim()).with_context(|| format!("invalid hex for {label}"))?;
+    if raw.len() != 32 {
+        bail_usage!("{label} must be 32 bytes (64 hex chars), got {} bytes", raw.len());
+    }
+    Ok(raw.try_into().expect("checked length 32"))
+}
+
+pub(crate) fn decode_p256_compressed_hex(s: &str, label: &str) -> Result<[u8; 33]> {
+    let raw = hex::decode(s.trim()).with_context(|| format!("invalid hex for {label}"))?;
+    if raw.len() != 33 {
+        bail_usage!("{label} must be 33-byte SEC1 compressed P-256 hex (66 hex chars), got {} bytes", raw.len());
+    }
+    webauthn::public_key(&raw).map_err(|e| err(ExitKind::Usage, format!("{label}: {e}")))?;
+    Ok(raw.try_into().expect("checked length 33"))
+}
+
+pub(crate) fn decode_cred_public_key_hex(s: &str) -> Result<PublicKey> {
+    let raw = hex::decode(s.trim()).context("invalid credential public key hex")?;
+    match raw.len() {
+        32 => Ok(PublicKey { alg: Alg::Ed25519, key: raw }),
+        33 => {
+            webauthn::public_key(&raw).map_err(|e| err(ExitKind::Usage, format!("invalid P-256 key: {e}")))?;
+            Ok(PublicKey { alg: Alg::P256, key: raw })
+        }
+        other => bail_usage!(
+            "credential key must be 32 bytes (Ed25519) or 33 bytes (SEC1 compressed P-256), got {other} bytes"
+        ),
+    }
+}
+
+pub(crate) fn build_pending_entry(
+    obj: &Object,
+    queued_by: DeviceKey,
+    queued_by_name: Option<String>,
+) -> Result<PendingEntry> {
+    let kind = obj.kind();
+    batch::batchable(kind).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
+    let body_bytes = cbor::encode(&obj.body());
+    Ok(PendingEntry {
+        queued_by: device_id(&queued_by),
+        queued_by_name,
+        kind: kind.name().to_string(),
+        body_cbor_hex: hex::encode(body_bytes),
+    })
+}
+
+pub(crate) fn decode_pending_entry(entry: &PendingEntry) -> Result<BatchItem> {
+    let queued_by = parse_device_id(&entry.queued_by)
+        .ok_or_else(|| anyhow!("corrupt pending entry: invalid queued_by '{}'", entry.queued_by))?;
+    let kind = Kind::parse(&entry.kind)
+        .ok_or_else(|| anyhow!("corrupt pending entry: unknown kind '{}'", entry.kind))?;
+    batch::batchable(kind).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
+    let raw_body = hex::decode(&entry.body_cbor_hex)
+        .with_context(|| format!("corrupt pending entry for kind '{}': bad body hex", entry.kind))?;
+    let val = cbor::decode(&raw_body)
+        .map_err(|r| anyhow!("corrupt pending entry for kind '{}': {}", entry.kind, r.as_str()))?;
+    if cbor::encode(&val) != raw_body {
+        bail!("corrupt pending entry for kind '{}': noncanonical CBOR body", entry.kind);
+    }
+    let object = Object::from_body(kind, &val)
+        .map_err(|r| anyhow!("corrupt pending entry for kind '{}': {}", entry.kind, r.as_str()))?;
+    Ok(BatchItem { queued_by, object })
+}
+
+pub(crate) fn build_batch_plan(
+    entries: &[PendingEntry],
+    confirming_device: &DeviceKey,
+) -> Result<BatchPlan> {
+    let mut items = Vec::with_capacity(entries.len());
+    let mut queuers = Vec::with_capacity(entries.len());
+    for e in entries {
+        items.push(decode_pending_entry(e)?);
+        queuers.push(e.queued_by_name.clone());
+    }
+    let batch_object = batch::batch(&items).map_err(|e| match e {
+        tunlion_owner_proof::Error::BatchCredential => err(ExitKind::Denied, e.to_string()),
+        tunlion_owner_proof::Error::BatchEmpty | tunlion_owner_proof::Error::BatchDuplicate => {
+            err(ExitKind::Usage, e.to_string())
+        }
+        other => anyhow!(other),
+    })?;
+    let needs_review = batch::needs_review(&items, confirming_device);
+    Ok(BatchPlan { items, queuers, batch_object, needs_review })
+}
+
+pub(crate) fn describe_object(obj: &Object) -> String {
+    let short_dev = |dk: &DeviceKey| -> String {
+        let h = device_id(dk);
+        h[..8].to_string()
+    };
+    let short_hash = |h: &Hash| -> String {
+        let s = hash_id(h);
+        s[..10].to_string()
+    };
+    let fmt_grantee = |g: &Grantee| -> String {
+        match g {
+            Grantee::Device(d) => short_dev(d),
+            Grantee::Group(name) => format!("group:{name}"),
+            Grantee::All => "everyone".to_string(),
+            Grantee::Mesh(m) => format!("mesh:{}", short_hash(m)),
+        }
+    };
+    let fmt_target = |t: &Target| -> String {
+        match t {
+            Target::Device(d) => short_dev(d),
+            Target::All => "all-devices".to_string(),
+            Target::Group(name) => format!("group:{name}"),
+            Target::Service(d, svc) => format!("{}/{svc}", short_dev(d)),
+            Target::ServiceGroup(name) => format!("svcgroup:{name}"),
+        }
+    };
+    let fmt_verb = |v: &GrantVerb| -> String {
+        match v {
+            GrantVerb::Use(Verb::Files) => "files".to_string(),
+            GrantVerb::Use(Verb::Folders) => "folders".to_string(),
+            GrantVerb::Use(Verb::Shell) => "shell".to_string(),
+            GrantVerb::Connect => "connect".to_string(),
+            GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+        }
+    };
+    let fmt_until = |u: Option<u64>| -> String {
+        match u {
+            Some(ts) => format!("until {ts}"),
+            None => "until revoked".to_string(),
+        }
+    };
+    match obj {
+        Object::Genesis { cred } => format!("genesis {} ({})", cred.label, cred_kind_name(cred.kind)),
+        Object::Mesh { window, until } => {
+            format!("mesh window {window}s ({})", fmt_until(*until))
+        }
+        Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
+        Object::CredRm { key } => format!("remove credential {}", cred_id(key)),
+        Object::Enrol { device, until } => format!("enrol {} ({})", short_dev(device), fmt_until(*until)),
+        Object::Remove { device } => format!("remove device {}", short_dev(device)),
+        Object::Freeze { device } => format!("freeze {}", short_dev(device)),
+        Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
+        Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
+        Object::SvcTag { device, service, group } => {
+            format!("tag service {}/{service} in {group}", short_dev(device))
+        }
+        Object::Link { mesh, petname, until } => {
+            format!("link mesh {petname} ({}, {})", short_hash(mesh), fmt_until(*until))
+        }
+        Object::Grant(g) => format!(
+            "allow {} -> {} on {} ({})",
+            fmt_grantee(&g.from),
+            fmt_verb(&g.verb),
+            fmt_target(&g.target),
+            fmt_until(g.until)
+        ),
+        Object::Revoke { grant } => format!("revoke grant {}", short_hash(grant)),
+        Object::Never { device, verb } => {
+            let v = match verb {
+                Verb::Files => "files",
+                Verb::Folders => "folders",
+                Verb::Shell => "shell",
+            };
+            format!("never {v} on {}", short_dev(device))
+        }
+        Object::Exception { device, subject, verb, until } => {
+            let v = match verb {
+                Verb::Files => "files",
+                Verb::Folders => "folders",
+                Verb::Shell => "shell",
+            };
+            format!(
+                "exception {v} on {} for {} until {until}",
+                short_dev(device),
+                short_dev(subject)
+            )
+        }
+        Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
+            "create auth key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
+            hex::encode(key_id),
+            groups.join(","),
+            uses
+        ),
+        Object::KeyRevoke { key_id, at } => {
+            format!("revoke auth key {} at {at}", hex::encode(key_id))
+        }
+        Object::Answer { request, scope } => match scope {
+            Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),
+            None => format!("decline request {}", short_hash(request)),
+        },
+        other => format!("{}", other.kind().name()),
+    }
+}
+
+fn cred_kind_name(k: CredKind) -> &'static str {
+    match k {
+        CredKind::Passkey => "passkey",
+        CredKind::Phrase => "phrase",
+        CredKind::Device => "device",
+    }
+}
+
+pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> {
+    let mut rp = match &auth.rp_id {
+        Some(host) => RelyingParty::new(host.trim())
+            .map_err(|e| err(ExitKind::Usage, format!("invalid --rp-id '{}': {e}", host)))?,
+        None => RelyingParty::tunlion(),
+    };
+    if let Some(origin) = &auth.origin {
+        rp = rp.with_origin(origin.trim());
+    }
+    Ok(if auth.require_uv {
+        OwnerVerifier::requiring_verification(rp)
+    } else {
+        OwnerVerifier::new(rp)
+    })
+}
+
+pub(crate) fn verify_and_encode_assertion(
+    verifier: &OwnerVerifier,
+    signing_bytes: &[u8],
+    input: &WebAuthnAssertionInput,
+    stored_counter: u32,
+) -> Result<(PublicKey, Vec<u8>, u32)> {
+    let pub_bytes = decode_p256_compressed_hex(&input.public_key, "assertion public_key")?;
+    let authenticator_data = URL_SAFE_NO_PAD
+        .decode(input.authenticator_data.trim())
+        .context("invalid base64url authenticator_data")?;
+    let client_data_json = URL_SAFE_NO_PAD
+        .decode(input.client_data_json.trim())
+        .context("invalid base64url client_data_json")?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(input.signature.trim())
+        .context("invalid base64url signature")?;
+
+    let assertion = Assertion { authenticator_data, client_data_json, signature };
+    let ch = challenge(signing_bytes);
+    let auth_data = webauthn::verify_assertion(&verifier.rp, &pub_bytes, &ch, &assertion, verifier.check)
+        .map_err(|e| err(ExitKind::Denied, format!("passkey assertion refused: {e}")))?;
+    let next_count = webauthn::next_sign_count(stored_counter, auth_data.sign_count)
+        .map_err(|e| err(ExitKind::Denied, format!("passkey assertion refused: {e}")))?;
+    let encoded = assertion
+        .encode()
+        .map_err(|e| err(ExitKind::Usage, format!("encode passkey assertion: {e}")))?;
+    Ok((PublicKey { alg: Alg::P256, key: pub_bytes.to_vec() }, encoded, next_count))
+}
+
+pub(crate) fn collect_credentials(
+    store: &Store,
+    self_key: Option<&DeviceKey>,
+    local_state: &filament_peerloop::access_store::LocalState,
+    now: u64,
+) -> Vec<CredentialSummary> {
+    let now = effective_now(now, store, self_key, local_state);
+    let b = bridge_store(
+        store,
+        self_key,
+        local_state,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        now,
+    );
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+
+    let mut explicitly_removed: BTreeSet<PublicKey> = BTreeSet::new();
+    for (_, s) in store.of_kind(Kind::CredRm) {
+        if let Object::CredRm { key } = &s.object {
+            explicitly_removed.insert(key.clone());
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (_, s) in store.iter() {
+        let cred = match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => cred,
+            _ => continue,
+        };
+        if !seen.insert(cred.key.clone()) {
+            continue;
+        }
+        let cid = cred_id(&cred.key);
+        let live = engine.cred_ok(&AccessSigner::Credential(cid));
+        let removed = !live && explicitly_removed.contains(&cred.key);
+        out.push(CredentialSummary {
+            kind: cred.kind,
+            rank: cred.kind.rank(),
+            label: cred.label.clone(),
+            key_hex: hex::encode(&cred.key.key),
+            alg: match cred.key.alg {
+                Alg::Ed25519 => "ed25519",
+                Alg::P256 => "p256",
+            },
+            held_on: cred.held_on.as_ref().map(device_id),
+            key: cred.key.clone(),
+            live,
+            removed,
+        });
+    }
+    out
+}
+
+pub(crate) fn phrase_removal_allowed(creds: &[CredentialSummary]) -> bool {
+    creds.iter().any(|c| c.live && c.kind == CredKind::Passkey)
+}
+
+pub(crate) fn check_cred_removal_allowed(
+    store: &Store,
+    self_key: Option<&DeviceKey>,
+    local_state: &filament_peerloop::access_store::LocalState,
+    target_key: &PublicKey,
+    signer_key: &PublicKey,
+    now: u64,
+) -> Result<()> {
+    let creds = collect_credentials(store, self_key, local_state, now);
+    let Some(target) = creds.iter().find(|c| &c.key == target_key) else {
+        bail_usage!("credential {} is not in this mesh store", cred_id(target_key));
+    };
+    if !target.live {
+        return Err(err(
+            ExitKind::Denied,
+            format!("credential {} is already inactive or removed", target.label),
+        ));
+    }
+    let Some(signer) = creds.iter().find(|c| &c.key == signer_key) else {
+        return Err(err(ExitKind::Denied, "signing credential is not in this mesh store"));
+    };
+    if !signer.live {
+        return Err(err(ExitKind::Denied, "signing credential is no longer live"));
+    }
+    if signer.rank < 2 {
+        return Err(err(
+            ExitKind::Denied,
+            "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey or recovery phrase (rank 2)",
+        ));
+    }
+    if signer_key == target_key {
+        return Err(err(
+            ExitKind::Denied,
+            "a credential cannot remove itself; sign with another rank-2 owner key",
+        ));
+    }
+    if target.kind == CredKind::Phrase && !phrase_removal_allowed(&creds) {
+        return Err(err(
+            ExitKind::Denied,
+            "cannot remove the recovery phrase until at least one passkey exists",
+        ));
+    }
+    if target.rank == 2 {
+        let remaining_rank2 = creds
+            .iter()
+            .filter(|c| c.live && c.rank == 2 && &c.key != target_key)
+            .count();
+        if remaining_rank2 == 0 {
+            return Err(err(
+                ExitKind::Denied,
+                "cannot remove the last rank-2 owner credential",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_grantee(s: &str) -> Result<Grantee> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") {
+        return Ok(Grantee::All);
+    }
+    if let Some(name) = s.strip_prefix("group:") {
+        if name.is_empty() {
+            bail_usage!("group grantee needs a name: group:<name>");
+        }
+        return Ok(Grantee::Group(name.to_string()));
+    }
+    if let Some(h) = s.strip_prefix("mesh:") {
+        return Ok(Grantee::Mesh(decode_hex_32(h, "mesh hash")?));
+    }
+    let hex_part = s.strip_prefix("device:").unwrap_or(s);
+    Ok(Grantee::Device(decode_hex_32(hex_part, "grantee device_key")?))
+}
+
+fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
+    let s = s.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "files" => Ok(GrantVerb::Use(Verb::Files)),
+        "folders" => Ok(GrantVerb::Use(Verb::Folders)),
+        "shell" => Ok(GrantVerb::Use(Verb::Shell)),
+        "connect" => Ok(GrantVerb::Connect),
+        _ if s.starts_with("route:") => {
+            let cidr = &s["route:".len()..];
+            let (addr_s, len_s) = cidr
+                .split_once('/')
+                .ok_or_else(|| err(ExitKind::Usage, "route verb needs CIDR: route:<ip>/<len>"))?;
+            let addr: IpAddr = addr_s
+                .parse()
+                .map_err(|_| err(ExitKind::Usage, format!("invalid CIDR address '{addr_s}'")))?;
+            let len: u8 = len_s
+                .parse()
+                .map_err(|_| err(ExitKind::Usage, format!("invalid CIDR prefix length '{len_s}'")))?;
+            let p = Prefix::new(addr, len)
+                .ok_or_else(|| err(ExitKind::Usage, format!("CIDR prefix '{cidr}' has host bits set or invalid length")))?;
+            Ok(GrantVerb::Route(p))
+        }
+        _ => bail_usage!(
+            "unknown verb '{s}': expected files, folders, shell, connect, or route:<ip>/<len>"
+        ),
+    }
+}
+
+fn parse_target(s: &str) -> Result<Target> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("all") {
+        return Ok(Target::All);
+    }
+    if let Some(name) = s.strip_prefix("group:") {
+        if name.is_empty() {
+            bail_usage!("group target needs a name: group:<name>");
+        }
+        return Ok(Target::Group(name.to_string()));
+    }
+    if let Some(name) = s.strip_prefix("svcgroup:") {
+        if name.is_empty() {
+            bail_usage!("service group target needs a name: svcgroup:<name>");
+        }
+        return Ok(Target::ServiceGroup(name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("service:") {
+        let (dk_s, svc) = rest
+            .split_once(':')
+            .ok_or_else(|| err(ExitKind::Usage, "service target needs service:<device_hex>:<service>"))?;
+        if svc.is_empty() {
+            bail_usage!("service target needs a service name");
+        }
+        return Ok(Target::Service(decode_hex_32(dk_s, "target device_key")?, svc.to_string()));
+    }
+    let hex_part = s.strip_prefix("device:").unwrap_or(s);
+    Ok(Target::Device(decode_hex_32(hex_part, "target device_key")?))
+}
+
+fn parse_use_verb(s: &str) -> Result<Verb> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "files" => Ok(Verb::Files),
+        "folders" => Ok(Verb::Folders),
+        "shell" => Ok(Verb::Shell),
+        other => bail_usage!("unknown verb '{other}': expected files, folders, or shell"),
+    }
+}
+
+pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
+    match action {
+        PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
+            from: parse_grantee(from)?,
+            verb: parse_grant_verb(verb)?,
+            target: parse_target(target)?,
+            until: *until,
+        })),
+        PendingAddAction::Tag { device_key, group } => {
+            if group.trim().is_empty() {
+                bail_usage!("group name cannot be empty");
+            }
+            Ok(Object::Tag {
+                device: decode_hex_32(device_key, "device_key")?,
+                group: group.trim().to_string(),
+            })
+        }
+        PendingAddAction::Enrol { device_key, until } => Ok(Object::Enrol {
+            device: decode_hex_32(device_key, "device_key")?,
+            until: *until,
+        }),
+        PendingAddAction::Freeze { device_key } => {
+            Ok(Object::Freeze { device: decode_hex_32(device_key, "device_key")? })
+        }
+        PendingAddAction::Never { device_key, verb } => Ok(Object::Never {
+            device: decode_hex_32(device_key, "device_key")?,
+            verb: parse_use_verb(verb)?,
+        }),
+        PendingAddAction::Revoke { grant_hash } => {
+            Ok(Object::Revoke { grant: decode_hex_32(grant_hash, "grant_hash")? })
+        }
+        PendingAddAction::Object { kind, body_cbor_hex } => {
+            let k = Kind::parse(kind.trim())
+                .ok_or_else(|| err(ExitKind::Usage, format!("unknown object kind '{}'", kind)))?;
+            batch::batchable(k).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
+            let raw = hex::decode(body_cbor_hex.trim()).context("invalid body CBOR hex")?;
+            let val = cbor::decode(&raw)
+                .map_err(|r| err(ExitKind::Usage, format!("invalid CBOR body: {}", r.as_str())))?;
+            if cbor::encode(&val) != raw {
+                bail_usage!("body CBOR is not canonical");
+            }
+            Object::from_body(k, &val)
+                .map_err(|r| err(ExitKind::Usage, format!("invalid {} body: {}", k.name(), r.as_str())))
+        }
+    }
+}
+
+// ---- Imperative Shell: Paths & Storage Helpers ------------------------------
+
+fn access_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(ACCESS_DIR)
+}
+
+fn owner_device_key_path(config_dir: &Path) -> PathBuf {
+    access_dir(config_dir).join(OWNER_DEVICE_KEY_FILE)
+}
+
+fn pending_path(config_dir: &Path) -> PathBuf {
+    access_dir(config_dir).join(PENDING_FILE)
+}
+
+fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
+    access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
+}
+
+fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
+    let path = pending_path(config_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .with_context(|| format!("corrupt pending queue {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
+    let path = pending_path(config_dir);
+    let raw = serde_json::to_string_pretty(entries)?;
+    SecretFile::write_str(&path, &raw)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn load_webauthn_counters(config_dir: &Path) -> Result<BTreeMap<String, u32>> {
+    let path = webauthn_counters_path(config_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .with_context(|| format!("corrupt webauthn counters {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn save_webauthn_counters(config_dir: &Path, counters: &BTreeMap<String, u32>) -> Result<()> {
+    let path = webauthn_counters_path(config_dir);
+    let raw = serde_json::to_string_pretty(counters)?;
+    SecretFile::write_str(&path, &raw)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn generate_and_store_owner_device_key(config_dir: &Path) -> Result<(Ed25519KeyPair, [u8; 32])> {
+    let path = owner_device_key_path(config_dir);
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow!("generate owner-device keypair"))?;
+    let pkcs8_bytes = Zeroizing::new(pkcs8.as_ref().to_vec());
+    SecretFile::write(&path, &pkcs8_bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
+        .map_err(|_| anyhow!("parse generated owner-device key"))?;
+    let pub_bytes: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("Ed25519 public key is 32 bytes");
+    Ok((kp, pub_bytes))
+}
+
+fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
+    let path = owner_device_key_path(config_dir);
+    let raw = Zeroizing::new(
+        std::fs::read(&path)
+            .with_context(|| format!("owner-device key not found at {}", path.display()))?,
+    );
+    Ed25519KeyPair::from_pkcs8(&raw)
+        .map_err(|_| anyhow!("corrupt owner-device key at {}", path.display()))
+}
+
+fn read_phrase_input(path: &str) -> Result<RecoveryPhrase> {
+    let raw = if path == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("read recovery phrase from stdin")?;
+        Zeroizing::new(s)
+    } else {
+        Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read recovery phrase from {path}"))?,
+        )
+    };
+    RecoveryPhrase::parse(&raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
+}
+
+fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().map(|c| c.join(dir)).unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let abs_cand = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir().map(|c| c.join(candidate)).unwrap_or_else(|_| candidate.to_path_buf())
+    };
+    let norm_dir = std::fs::canonicalize(&abs_dir).unwrap_or(abs_dir);
+    let norm_cand = match abs_cand.parent() {
+        Some(p) => std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .join(abs_cand.file_name().unwrap_or_default()),
+        None => abs_cand,
+    };
+    norm_cand.starts_with(&norm_dir)
+}
+
+fn read_prompt_line(prompt: &str) -> Result<String> {
+    let mut err_out = std::io::stderr().lock();
+    err_out.write_all(prompt.as_bytes())?;
+    err_out.flush()?;
+    drop(err_out);
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    let ans = read_prompt_line(prompt)?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    match ans.to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(true),
+        "n" | "no" => Ok(false),
+        _ => Ok(false),
+    }
+}
+
+fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
+    Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
+}
+
+fn sign_with_owner_auth(
+    config_dir: &Path,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    allow_rank1: bool,
+    verifier: &OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    if let Some(ref assertion_path) = auth.assertion_file {
+        let raw = std::fs::read_to_string(assertion_path)
+            .with_context(|| format!("read passkey assertion {}", assertion_path.display()))?;
+        let input: WebAuthnAssertionInput = serde_json::from_str(&raw)
+            .with_context(|| format!("parse passkey assertion JSON {}", assertion_path.display()))?;
+        let pub_bytes = decode_p256_compressed_hex(&input.public_key, "assertion public_key")?;
+        let pk = PublicKey { alg: Alg::P256, key: pub_bytes.to_vec() };
+        let signing_bytes = signing_bytes_for(&object, &pk);
+        let counters = load_webauthn_counters(config_dir)?;
+        let key_hex = hex::encode(pub_bytes);
+        let stored = counters.get(&key_hex).copied().unwrap_or(0);
+        let (signer_pk, sig, next_count) =
+            verify_and_encode_assertion(verifier, &signing_bytes, &input, stored)?;
+        return Ok((Signed { object, signer: signer_pk, sig }, Some((key_hex, next_count))));
+    }
+
+    if auth.owner_device {
+        if !allow_rank1 {
+            return Err(err(
+                ExitKind::Denied,
+                "an owner-device key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
+            ));
+        }
+        let kp = load_owner_device_key(config_dir)?;
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+        let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
+            kp.sign(m).as_ref().to_vec()
+        });
+        return Ok((signed, None));
+    }
+
+    if let Some(ref phrase_path) = auth.phrase_file {
+        let phrase = read_phrase_input(phrase_path)?;
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
+        return Ok((signed, None));
+    }
+
+    if let Ok(env_phrase) = std::env::var("TUNLION_PHRASE") {
+        let env_phrase = Zeroizing::new(env_phrase);
+        let phrase = RecoveryPhrase::parse(&env_phrase)
+            .map_err(|e| err(ExitKind::Usage, format!("TUNLION_PHRASE: {e}")))?;
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
+        return Ok((signed, None));
+    }
+
+    if interactive_allowed() {
+        let has_dev_key = owner_device_key_path(config_dir).exists();
+        if allow_rank1 && has_dev_key {
+            if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
+                let kp = load_owner_device_key(config_dir)?;
+                let pub_bytes: [u8; 32] =
+                    kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
+                    kp.sign(m).as_ref().to_vec()
+                });
+                return Ok((signed, None));
+            }
+        }
+        let words = Zeroizing::new(read_prompt_line("  Enter 12-word recovery phrase: ")?);
+        let phrase = RecoveryPhrase::parse(&words)
+            .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
+        return Ok((signed, None));
+    }
+
+    if allow_rank1 {
+        bail_usage!(
+            "owner proof required in non-interactive mode: pass --phrase-file <path>, --owner-device, or --assertion-file <path>"
+        );
+    } else {
+        bail_usage!(
+            "rank-2 owner proof required in non-interactive mode: pass --phrase-file <path> or --assertion-file <path>"
+        );
+    }
+}
+
+fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
+    if let Some((key_hex, next_count)) = update {
+        let mut counters = load_webauthn_counters(config_dir)?;
+        counters.insert(key_hex, next_count);
+        save_webauthn_counters(config_dir, &counters)?;
+    }
+    Ok(())
+}
+
+fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
+    if !PersistentAccessStore::exists(config_dir) {
+        return Err(err(
+            ExitKind::NoIdentity,
+            "access store is not initialized yet; run `tunlion setup` first",
+        ));
+    }
+    let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(verifier))?;
+    if ps.store().of_kind(Kind::Genesis).next().is_none() {
+        return Err(err(
+            ExitKind::NoIdentity,
+            "access store has no genesis credential yet; run `tunlion setup` first",
+        ));
+    }
+    Ok(ps)
+}
+
+fn print_or_json_challenge(
+    object: &Object,
+    ps: Option<&PersistentAccessStore>,
+    auth: &OwnerAuthArgs,
+    verifier: &OwnerVerifier,
+    json_out: bool,
+    extra_items: Option<&[(&BatchItem, Option<String>)]>,
+    needs_review: Option<bool>,
+) -> Result<()> {
+    let pub_bytes = if let Some(ref hex_str) = auth.passkey {
+        decode_p256_compressed_hex(hex_str, "--passkey")?
+    } else if let Some(store_ref) = ps {
+        let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+        let now = now_utc_secs();
+        let creds = collect_credentials(
+            store_ref.store(),
+            self_dev.as_ref(),
+            store_ref.local_state(),
+            now,
+        );
+        let first_passkey = creds
+            .into_iter()
+            .find(|c| c.live && c.kind == CredKind::Passkey)
+            .ok_or_else(|| {
+                err(
+                    ExitKind::Usage,
+                    "no live passkey in store; pass --passkey <66-hex-compressed-p256>",
+                )
+            })?;
+        first_passkey.key.key.try_into().expect("P256 compressed is 33 bytes")
+    } else {
+        bail_usage!("--challenge requires --passkey <66-hex-compressed-p256> or an initialized store");
+    };
+
+    let pk = PublicKey { alg: Alg::P256, key: pub_bytes.to_vec() };
+    let signing_bytes = signing_bytes_for(object, &pk);
+    let ch = challenge(&signing_bytes);
+    let ch_hex = hex::encode(ch);
+    let ch_b64 = URL_SAFE_NO_PAD.encode(ch);
+
+    if json_out {
+        let mut payload = json!({
+            "ok": true,
+            "kind": object.kind().name(),
+            "public_key": hex::encode(pub_bytes),
+            "rp_id": verifier.rp.rp_id(),
+            "challenge_hex": ch_hex,
+            "challenge_b64url": ch_b64,
+            "signing_bytes_hex": hex::encode(&signing_bytes),
+        });
+        if let Some(items) = extra_items {
+            payload["items"] = Value::Array(
+                items
+                    .iter()
+                    .map(|(it, name)| {
+                        json!({
+                            "kind": it.object.kind().name(),
+                            "summary": describe_object(&it.object),
+                            "queued_by": device_id(&it.queued_by),
+                            "queued_by_name": name,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(nr) = needs_review {
+            payload["needs_review"] = json!(nr);
+        }
+        ui::json_out(&payload);
+    } else {
+        ui::say(&format!("WebAuthn challenge ({}):", object.kind().name()));
+        ui::say(&format!("  rp_id:      {}", verifier.rp.rp_id()));
+        ui::say(&format!("  passkey:    {}", hex::encode(pub_bytes)));
+        ui::say(&format!("  challenge:  {ch_b64}"));
+        ui::say(&format!("  hex:        {ch_hex}"));
+    }
+    Ok(())
+}
+
+// ---- Command Entry Points ---------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MigrationSummary {
+    pub(crate) exposed: usize,
+    pub(crate) routes: usize,
+    pub(crate) skipped_expose_peers: Vec<(u16, String)>,
+}
+
+fn record_signed_object(
+    ps: &mut PersistentAccessStore,
+    signer_pk: &PublicKey,
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    obj: Object,
+    inserted_count: &mut usize,
+) -> Result<()> {
+    let s = Signed::sign(obj, signer_pk.clone(), sign);
+    if matches!(ps.insert_signed(&s)?, Inserted::New(_)) {
+        *inserted_count += 1;
+    }
+    Ok(())
+}
+
+fn parse_cidr_prefix(s: &str) -> Option<Prefix> {
+    let (addr_str, len_str) = s.trim().split_once('/')?;
+    let addr: IpAddr = addr_str.trim().parse().ok()?;
+    let len: u8 = len_str.trim().parse().ok()?;
+    Prefix::new(addr, len)
+}
+
+fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
+    let trimmed = peer.trim();
+    if let Some(dk) = parse_device_id(trimmed) {
+        return Some(dk);
+    }
+    crate::devices_store::store()
+        .devices_records()
+        .into_iter()
+        .find(|d| d["name"].as_str() == Some(trimmed))
+        .and_then(|d| {
+            d["deviceCert"]["devicePub"]
+                .as_str()
+                .and_then(parse_device_id)
+                .or_else(|| d["devicePub"].as_str().and_then(parse_device_id))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn migrate_legacy_config_into_store(
+    ps: &mut PersistentAccessStore,
+    self_dev: [u8; 32],
+    sign_device: impl Fn(&[u8]) -> Vec<u8>,
+    owner_pk: &PublicKey,
+    sign_owner: impl Fn(&[u8]) -> Vec<u8>,
+    expose_bindings: &[crate::expose::Binding],
+    advertised_routes: &[String],
+    explicit_only_setting: Option<bool>,
+    resolve_peer: impl Fn(&str) -> Option<[u8; 32]>,
+    inserted_count: &mut usize,
+) -> Result<MigrationSummary> {
+    let mut summary = MigrationSummary::default();
+    let self_pk = PublicKey::ed25519(self_dev);
+
+    for binding in expose_bindings {
+        let svc = format!("port-{}", binding.port);
+        record_signed_object(
+            ps,
+            &self_pk,
+            &sign_device,
+            Object::Publish { service: svc.clone(), port: binding.port },
+            inserted_count,
+        )?;
+        match &binding.peers {
+            Some(peers) if !peers.is_empty() => {
+                for peer in peers {
+                    if let Some(pk) = resolve_peer(peer) {
+                        record_signed_object(
+                            ps,
+                            owner_pk,
+                            &sign_owner,
+                            Object::Grant(Grant {
+                                from: Grantee::Device(pk),
+                                verb: GrantVerb::Connect,
+                                target: Target::Service(self_dev, svc.clone()),
+                                until: None,
+                            }),
+                            inserted_count,
+                        )?;
+                    } else {
+                        summary.skipped_expose_peers.push((binding.port, peer.clone()));
+                    }
+                }
+            }
+            _ => {
+                record_signed_object(
+                    ps,
+                    owner_pk,
+                    &sign_owner,
+                    Object::Grant(Grant {
+                        from: Grantee::All,
+                        verb: GrantVerb::Connect,
+                        target: Target::Service(self_dev, svc),
+                        until: None,
+                    }),
+                    inserted_count,
+                )?;
+            }
+        }
+        summary.exposed += 1;
+    }
+
+    for cidr in advertised_routes {
+        let Some(prefix) = parse_cidr_prefix(cidr) else {
+            continue;
+        };
+        record_signed_object(
+            ps,
+            owner_pk,
+            &sign_owner,
+            Object::Grant(Grant {
+                from: Grantee::All,
+                verb: GrantVerb::Route(prefix),
+                target: Target::Device(self_dev),
+                until: None,
+            }),
+            inserted_count,
+        )?;
+        summary.routes += 1;
+    }
+
+    if let Some(exp) = explicit_only_setting {
+        ps.update_local_settings(|ls| {
+            if ls.explicit_only.is_none() {
+                ls.explicit_only = Some(exp);
+            }
+        })?;
+    }
+
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn setup_cmd(
+    posture_arg: Option<String>,
+    name: Option<String>,
+    owner_device: bool,
+    window_secs: u64,
+    phrase_out: Option<PathBuf>,
+    phrase_file: Option<String>,
+    add_passkey: Option<String>,
+    passkey_label: String,
+    json_output: bool,
+    yes: bool,
+) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    if window_secs == 0 {
+        bail_usage!("--window-secs must be greater than zero");
+    }
+
+    if let Some(ref out) = phrase_out {
+        if out == Path::new("-") {
+            bail_usage!("--phrase-out expects a file path, not '-'");
+        }
+        if is_inside_dir(out, &config_dir) {
+            bail_usage!(
+                "--phrase-out cannot point inside {}; the recovery phrase must never be stored in the config directory",
+                config_dir.display()
+            );
+        }
+    }
+
+    if PersistentAccessStore::exists(&config_dir) {
+        bail_usage!(
+            "access mesh is already set up here; run `tunlion owner status` or `tunlion reset` to start over"
+        );
+    }
+
+    let verifier = Arc::new(OwnerVerifier::tunlion());
+    let mut ps = PersistentAccessStore::open_with_verifier(&config_dir, verifier)?;
+    if ps.store().of_kind(Kind::Genesis).next().is_some() {
+        bail_usage!(
+            "access store already contains a genesis credential; run `tunlion owner repair` or `tunlion reset`"
+        );
+    }
+
+    let interactive = interactive_allowed() && !yes;
+
+    if !interactive {
+        let mut missing = Vec::new();
+        if !yes {
+            missing.push("--yes");
+        }
+        if phrase_out.is_none() && phrase_file.is_none() {
+            missing.push("--phrase-out <path> (or --phrase-file <path>)");
+        }
+        if !missing.is_empty() {
+            bail_usage!(
+                "non-interactive setup requires {}",
+                missing.join(" and ")
+            );
+        }
+    }
+
+    let posture = if let Some(ref p) = posture_arg {
+        Posture::parse(p)?
+    } else if interactive {
+        ui::say("");
+        ui::say("What should your devices be able to do with each other?");
+        ui::say("  1. Send files (recommended)  [default]");
+        ui::say("  2. Files and shared folders");
+        ui::say("  3. Everything, including shell (homelabs)");
+        let ans = read_prompt_line("  Choice [1]: ")?;
+        if ans.is_empty() {
+            Posture::Files
+        } else {
+            Posture::parse(&ans)?
+        }
+    } else {
+        Posture::Files
+    };
+
+    let (phrase, generated) = match phrase_file {
+        Some(ref p) => (read_phrase_input(p)?, false),
+        None => (
+            RecoveryPhrase::generate().map_err(|e| anyhow!("generate recovery phrase: {e}"))?,
+            true,
+        ),
+    };
+    let words_joined = Zeroizing::new(phrase.words().join(" "));
+
+    if let Some(ref out_path) = phrase_out {
+        crate::write_owner_only_file(out_path, &words_joined)
+            .with_context(|| format!("write recovery phrase to {}", out_path.display()))?;
+    } else if generated && interactive {
+        ui::critical("");
+        ui::critical("Recovery phrase (write these 12 words down offline; tunlion never stores them):");
+        for (i, row) in phrase.words().chunks(4).enumerate() {
+            let line = row
+                .iter()
+                .enumerate()
+                .map(|(j, w)| format!("{:>2}. {:<10}", i * 4 + j + 1, w))
+                .collect::<Vec<_>>()
+                .join("  ");
+            ui::critical(&format!("  {line}"));
+        }
+        ui::critical("");
+        let _ = read_prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
+    }
+
+    if let Some(ref n) = name {
+        crate::config_set("name", n)?;
+    }
+
+    let overlay_id = crate::overlay::load_identity()
+        .context("load or create local overlay device key")?;
+    let self_dev = overlay_id.public_key_bytes();
+    let sk = phrase.signing_key();
+    let genesis_pk = sk.public_key();
+    let root = owner_fingerprint(&genesis_pk);
+    ps.set_root(root)?;
+
+    let mut inserted_count = 0usize;
+    let sign_phrase_fn = |m: &[u8]| sk.sign(m).to_vec();
+
+    record_signed_object(
+        &mut ps,
+        &genesis_pk,
+        sign_phrase_fn,
+        Object::Genesis {
+            cred: Credential {
+                kind: CredKind::Phrase,
+                key: genesis_pk.clone(),
+                label: "recovery-phrase".to_string(),
+                held_on: None,
+            },
+        },
+        &mut inserted_count,
+    )?;
+    record_signed_object(
+        &mut ps,
+        &genesis_pk,
+        sign_phrase_fn,
+        Object::Mesh { window: window_secs, until: None },
+        &mut inserted_count,
+    )?;
+    record_signed_object(
+        &mut ps,
+        &genesis_pk,
+        sign_phrase_fn,
+        Object::Enrol { device: self_dev, until: None },
+        &mut inserted_count,
+    )?;
+
+    let mut grant_names = Vec::new();
+    for v in posture.verbs() {
+        grant_names.push(match v {
+            Verb::Files => "files",
+            Verb::Folders => "folders",
+            Verb::Shell => "shell",
+        });
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::Grant(Grant {
+                from: Grantee::All,
+                verb: GrantVerb::Use(v),
+                target: Target::All,
+                until: None,
+            }),
+            &mut inserted_count,
+        )?;
+    }
+
+    let mut owner_device_pub_hex: Option<String> = None;
+    if owner_device {
+        let (_kp, pub_bytes) = generate_and_store_owner_device_key(&config_dir)?;
+        let pub_hex = hex::encode(pub_bytes);
+        owner_device_pub_hex = Some(pub_hex);
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Device,
+                    key: PublicKey::ed25519(pub_bytes),
+                    label: crate::display_name(),
+                    held_on: Some(self_dev),
+                },
+            },
+            &mut inserted_count,
+        )?;
+    }
+
+    let mut passkey_hex: Option<String> = None;
+    if let Some(ref pk_hex) = add_passkey {
+        let pk_bytes = decode_p256_compressed_hex(pk_hex, "--add-passkey")?;
+        passkey_hex = Some(hex::encode(pk_bytes));
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
+                    label: passkey_label,
+                    held_on: None,
+                },
+            },
+            &mut inserted_count,
+        )?;
+    }
+
+    let expose_bindings = crate::expose::load();
+    let advertised_routes = crate::l3::advertised_prefixes();
+    let explicit_only_setting = match crate::settings::get_str("explicit-only", None).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    let migration = migrate_legacy_config_into_store(
+        &mut ps,
+        self_dev,
+        |m| overlay_id.sign(m).to_vec(),
+        &genesis_pk,
+        sign_phrase_fn,
+        &expose_bindings,
+        &advertised_routes,
+        explicit_only_setting,
+        resolve_expose_peer_device_key,
+        &mut inserted_count,
+    )?;
+
+    if owner_device {
+        ps.update_local_settings(|ls| {
+            // Owner devices default to explicit exposure (design section 3 rule 6).
+            if ls.explicit_only.is_none() {
+                ls.explicit_only = Some(true);
+            }
+        })?;
+    }
+
+    ps.record_heard(now_utc_secs())?;
+    ps.activate()?;
+    let _ = crate::ctl::try_access_sync().await;
+
+    let mesh_id = hash_id(&root);
+    let dev_hex = device_id(&self_dev);
+    let phrase_pub_hex = hex::encode(&genesis_pk.key);
+
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "mesh_id": mesh_id,
+            "device_key": dev_hex,
+            "posture": posture.as_str(),
+            "grants": grant_names,
+            "window_secs": window_secs,
+            "owner_device": owner_device,
+            "owner_device_key": owner_device_pub_hex,
+            "phrase_public_key": phrase_pub_hex,
+            "passkey_added": passkey_hex,
+            "objects_inserted": inserted_count,
+            "migrated_exposed": migration.exposed,
+            "migrated_routes": migration.routes,
+            "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
+        }));
+    } else {
+        ui::say(&format!("{} Mesh initialized ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
+        ui::say(&format!("  device:   {}", &dev_hex[..12]));
+        ui::say(&format!("  posture:  {} ({})", posture.as_str(), grant_names.join(", ")));
+        if let Some(ref out_path) = phrase_out {
+            ui::say(&format!("  phrase:   written once to {}", out_path.display()));
+        }
+        if let Some(ref od) = owner_device_pub_hex {
+            ui::say(&format!("  owner device key added: {}", &od[..12]));
+        }
+        if let Some(ref pk) = passkey_hex {
+            ui::say(&format!("  passkey added: {}", &pk[..12]));
+        }
+        if migration.exposed > 0 || migration.routes > 0 {
+            ui::say(&format!(
+                "  migrated: {} exposed port(s), {} advertised route(s)",
+                migration.exposed, migration.routes
+            ));
+        }
+        for (port, peer) in &migration.skipped_expose_peers {
+            ui::say(&format!(
+                "  warning:  skipped unresolved expose peer '{peer}' for port {port}"
+            ));
+        }
+        ui::say("  next: tunlion owner list");
+    }
+    Ok(())
+}
+
+pub(crate) async fn owner_cmd(
+    action: Option<OwnerAction>,
+    json_output: bool,
+    yes: bool,
+) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    match action.unwrap_or(OwnerAction::List) {
+        OwnerAction::Status => {
+            if !PersistentAccessStore::exists(&config_dir) {
+                let has_files = PersistentAccessStore::has_files(&config_dir);
+                if json_output {
+                    ui::json_out(&json!({
+                        "ok": true,
+                        "active": false,
+                        "has_files": has_files,
+                    }));
+                } else if has_files {
+                    ui::say(
+                        "Access store: inactive (partial files present; run `tunlion owner repair` or `tunlion setup`)",
+                    );
+                } else {
+                    ui::say("Access store: inactive (run `tunlion setup` to initialize)");
+                }
+                return Ok(());
+            }
+            let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            let now = now_utc_secs();
+            let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
+            let live_creds = creds.iter().filter(|c| c.live).count();
+            let phrase_removable = phrase_removal_allowed(&creds);
+            let own_history_count = self_dev
+                .as_ref()
+                .map(|d| ps.store().history(d).len())
+                .unwrap_or(0);
+            let ls = ps.local_state();
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "active": true,
+                    "mesh_id": ls.root,
+                    "object_count": ps.store().len(),
+                    "credential_count": creds.len(),
+                    "live_credential_count": live_creds,
+                    "phrase_removable": phrase_removable,
+                    "own_history_count": own_history_count,
+                    "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
+                    "denied_history_cap": HISTORY_DENIED_CAP,
+                    "history_full": ls.history_full,
+                    "last_heard": ls.last_heard,
+                    "tamper_alerts": ls.tamper_alerts.len(),
+                }));
+            } else {
+                let mesh_short = ls
+                    .root
+                    .as_deref()
+                    .map(|r| &r[..12.min(r.len())])
+                    .unwrap_or("-");
+                ui::say(&format!("Access store: active (mesh {mesh_short})"));
+                ui::say(&format!("  objects:      {}", ps.store().len()));
+                ui::say(&format!(
+                    "  credentials:  {}/{} live (phrase {})",
+                    live_creds,
+                    creds.len(),
+                    if phrase_removable { "removable" } else { "required" }
+                ));
+                ui::say(&format!(
+                    "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
+                ));
+                ui::say(&format!("  last heard:   {}", ls.last_heard));
+                if ls.history_full {
+                    ui::say("  warning:      own history capacity reached");
+                }
+                if !ls.tamper_alerts.is_empty() {
+                    ui::say(&format!(
+                        "  warning:      {} peer history alert(s) recorded",
+                        ls.tamper_alerts.len()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        OwnerAction::Repair => {
+            if !yes {
+                if !interactive_allowed() {
+                    bail_usage!(
+                        "repairing the access store in non-interactive mode requires --yes"
+                    );
+                }
+                if !confirm_yes_no(
+                    "  Scan and rewrite the access object log, dropping corrupt frames? [y/N]: ",
+                    false,
+                )? {
+                    bail!("cancelled");
+                }
+            }
+            let report = repair_store(&config_dir, &OwnerVerifier::tunlion())?;
+            let _ = crate::ctl::try_access_sync().await;
+            let mesh_id = report.root.map(|r| hash_id(&r));
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "repair",
+                    "kept_objects": report.kept_objects,
+                    "dropped_frames": report.dropped_frames,
+                    "active": report.active,
+                    "mesh_id": mesh_id,
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Repaired access store ({} objects kept, {} frames dropped, active={})",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    report.kept_objects,
+                    report.dropped_frames,
+                    report.active
+                ));
+            }
+            Ok(())
+        }
+        OwnerAction::List => {
+            let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            let now = now_utc_secs();
+            let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
+            let phrase_removable = phrase_removal_allowed(&creds);
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "mesh_id": ps.local_state().root,
+                    "phrase_removable": phrase_removable,
+                    "credentials": creds.iter().map(|c| json!({
+                        "kind": cred_kind_name(c.kind),
+                        "rank": c.rank,
+                        "label": c.label,
+                        "alg": c.alg,
+                        "public_key": c.key_hex,
+                        "held_on": c.held_on,
+                        "live": c.live,
+                        "removed": c.removed,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                ui::say(&format!(
+                    "Owner keys (mesh {})",
+                    ps.local_state().root.as_deref().map(|r| &r[..12.min(r.len())]).unwrap_or("-")
+                ));
+                for c in &creds {
+                    let state = if c.live {
+                        "live"
+                    } else if c.removed {
+                        "removed"
+                    } else {
+                        "cut"
+                    };
+                    let held = c
+                        .held_on
+                        .as_deref()
+                        .map(|d| format!(" on {}", &d[..8]))
+                        .unwrap_or_default();
+                    ui::say(&format!(
+                        "  [rank {}] {:<8} {:<18} {} ({}{})",
+                        c.rank,
+                        cred_kind_name(c.kind),
+                        c.label,
+                        &c.key_hex[..16],
+                        state,
+                        held
+                    ));
+                }
+                if !phrase_removable {
+                    ui::say("  recovery phrase stays required until at least one passkey exists");
+                }
+            }
+            Ok(())
+        }
+        OwnerAction::AddPasskey { public_key, label, auth } => {
+            let verifier = verifier_from_args(&auth)?;
+            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let pk_bytes = decode_p256_compressed_hex(&public_key, "<HEX>")?;
+            let obj = Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
+                    label: label.clone(),
+                    held_on: None,
+                },
+            };
+            if auth.challenge {
+                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
+            }
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+            persist_counter_update(&config_dir, counter_upd)?;
+            let _ = crate::ctl::try_access_sync().await;
+            let key_hex = hex::encode(pk_bytes);
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "add-passkey",
+                    "object_hash": hash_id(&signed.hash()),
+                    "label": label,
+                    "public_key": key_hex,
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Added passkey '{}' ({})",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    label,
+                    &key_hex[..16]
+                ));
+            }
+            Ok(())
+        }
+        OwnerAction::AddDevice { label, device_key, public_key, auth } => {
+            let verifier = verifier_from_args(&auth)?;
+            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let target_dev = match device_key {
+                Some(ref h) => decode_hex_32(h, "--device-key")?,
+                None => crate::overlay::overlay_pubkey_bytes()?,
+            };
+            let local_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            let is_local = local_dev == Some(target_dev) && public_key.is_none();
+
+            if auth.challenge {
+                let pk_hex = public_key.as_deref().ok_or_else(|| {
+                    err(
+                        ExitKind::Usage,
+                        "--challenge with add-device requires --public-key <64-hex>",
+                    )
+                })?;
+                let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
+                let obj = Object::CredAdd {
+                    cred: Credential {
+                        kind: CredKind::Device,
+                        key: PublicKey::ed25519(pub_bytes),
+                        label: label.clone(),
+                        held_on: Some(target_dev),
+                    },
+                };
+                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
+            }
+
+            let pub_bytes = match public_key {
+                Some(ref pk_hex) => decode_hex_32(pk_hex, "--public-key")?,
+                None => {
+                    if !is_local {
+                        bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
+                    }
+                    let (_kp, pk) = generate_and_store_owner_device_key(&config_dir)?;
+                    pk
+                }
+            };
+
+            let obj = Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Device,
+                    key: PublicKey::ed25519(pub_bytes),
+                    label: label.clone(),
+                    held_on: Some(target_dev),
+                },
+            };
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, true, &verifier)?;
+            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+            persist_counter_update(&config_dir, counter_upd)?;
+            if is_local {
+                ps.update_local_settings(|ls| {
+                    if ls.explicit_only.is_none() {
+                        ls.explicit_only = Some(true);
+                    }
+                })?;
+            }
+            let _ = crate::ctl::try_access_sync().await;
+            let key_hex = hex::encode(pub_bytes);
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "add-device",
+                    "object_hash": hash_id(&signed.hash()),
+                    "label": label,
+                    "public_key": key_hex,
+                    "held_on": device_id(&target_dev),
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Added owner-device key '{}' ({}) on {}",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    label,
+                    &key_hex[..16],
+                    &device_id(&target_dev)[..8]
+                ));
+            }
+            Ok(())
+        }
+        OwnerAction::Remove { key, auth } => {
+            let verifier = verifier_from_args(&auth)?;
+            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let target_pk = decode_cred_public_key_hex(&key)?;
+            let obj = Object::CredRm { key: target_pk.clone() };
+            if auth.challenge {
+                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
+            }
+
+            if !yes {
+                if !interactive_allowed() {
+                    bail_usage!("removing an owner credential in non-interactive mode requires --yes");
+                }
+                if !confirm_yes_no(&format!("  Remove owner credential {}? [y/N]: ", cred_id(&target_pk)), false)? {
+                    bail!("cancelled");
+                }
+            }
+
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            let now = now_utc_secs();
+            check_cred_removal_allowed(
+                ps.store(),
+                self_dev.as_ref(),
+                ps.local_state(),
+                &target_pk,
+                &signed.signer,
+                now,
+            )?;
+            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+            persist_counter_update(&config_dir, counter_upd)?;
+            let _ = crate::ctl::try_access_sync().await;
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "remove",
+                    "object_hash": hash_id(&signed.hash()),
+                    "removed_key": cred_id(&target_pk),
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Removed owner credential {}",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    cred_id(&target_pk)
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) async fn pending_cmd(
+    action: Option<PendingAction>,
+    json_output: bool,
+    yes: bool,
+) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    match action.unwrap_or(PendingAction::List) {
+        PendingAction::List => {
+            let entries = load_pending_entries(&config_dir)?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes()?;
+            let items: Vec<(BatchItem, Option<String>)> = entries
+                .iter()
+                .map(|e| Ok((decode_pending_entry(e)?, e.queued_by_name.clone())))
+                .collect::<Result<_>>()?;
+            let raw_items: Vec<BatchItem> = items.iter().map(|(i, _)| i.clone()).collect();
+            let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
+
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "count": items.len(),
+                    "needs_review": needs_review,
+                    "items": items.iter().map(|(it, name)| json!({
+                        "kind": it.object.kind().name(),
+                        "summary": describe_object(&it.object),
+                        "queued_by": device_id(&it.queued_by),
+                        "queued_by_name": name,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else if items.is_empty() {
+                ui::say("No pending changes.");
+            } else {
+                ui::say(&format!("Pending changes ({}):", items.len()));
+                for (it, name) in &items {
+                    let who = name
+                        .as_deref()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
+                    ui::say(&format!("  * {:<48} from {who}", describe_object(&it.object)));
+                }
+                if needs_review {
+                    ui::say("  Default action on confirm: Review (another device queued changes).");
+                }
+                ui::say("  Run `tunlion pending confirm` to review and sign.");
+            }
+            Ok(())
+        }
+        PendingAction::Add { queued_by, queued_by_name, action } => {
+            let obj = build_pending_object(&action)?;
+            let qb = match queued_by {
+                Some(ref h) => decode_hex_32(h, "--queued-by")?,
+                None => crate::overlay::overlay_pubkey_bytes()?,
+            };
+            let qb_name = queued_by_name.or_else(|| Some(crate::display_name()));
+            let entry = build_pending_entry(&obj, qb, qb_name)?;
+            let mut entries = load_pending_entries(&config_dir)?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes().unwrap_or(qb);
+            entries.push(entry.clone());
+            let plan = build_batch_plan(&entries, &self_dev)?;
+            save_pending_entries(&config_dir, &entries)?;
+            let summary = describe_object(&obj);
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "action": "queued",
+                    "kind": entry.kind,
+                    "summary": summary,
+                    "count": entries.len(),
+                    "needs_review": plan.needs_review,
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Queued: {} ({} pending)",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    summary,
+                    entries.len()
+                ));
+            }
+            Ok(())
+        }
+        PendingAction::Confirm { auth, review } => {
+            let entries = load_pending_entries(&config_dir)?;
+            if entries.is_empty() {
+                bail_usage!("no pending changes to confirm");
+            }
+            let self_dev = crate::overlay::overlay_pubkey_bytes()?;
+            let plan = build_batch_plan(&entries, &self_dev)?;
+            let verifier = verifier_from_args(&auth)?;
+            let ps_opt = open_initialized_store(&config_dir, verifier.clone()).ok();
+
+            if auth.challenge {
+                let paired: Vec<(&BatchItem, Option<String>)> =
+                    plan.items.iter().zip(plan.queuers.iter().cloned()).collect();
+                return print_or_json_challenge(
+                    &plan.batch_object,
+                    ps_opt.as_ref(),
+                    &auth,
+                    &verifier,
+                    json_output,
+                    Some(&paired),
+                    Some(plan.needs_review),
+                );
+            }
+
+            let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let interactive = interactive_allowed();
+
+            if !yes && !interactive {
+                bail_usage!("confirming pending changes in non-interactive mode requires --yes");
+            }
+
+            if !yes && interactive {
+                ui::say(&format!("Pending changes ({}):", plan.items.len()));
+                for (it, qname) in plan.items.iter().zip(&plan.queuers) {
+                    let who = qname
+                        .as_deref()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
+                    ui::say(&format!("  * {:<48} from {who}", describe_object(&it.object)));
+                }
+                let do_review = if review || plan.needs_review {
+                    // Design section 4 / A11: when any item came from another device,
+                    // Review is the default action; pressing Enter inspects items.
+                    confirm_yes_no("  [Review] Inspect each item before signing? [Y/n]: ", true)?
+                } else {
+                    false
+                };
+                if do_review {
+                    for (idx, (it, qname)) in plan.items.iter().zip(&plan.queuers).enumerate() {
+                        let who = qname
+                            .as_deref()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
+                        ui::say(&format!(
+                            "  [{}/{}] {} (from {who})",
+                            idx + 1,
+                            plan.items.len(),
+                            describe_object(&it.object)
+                        ));
+                    }
+                    if !confirm_yes_no("  Sign and apply this batch? [y/N]: ", false)? {
+                        bail!("cancelled");
+                    }
+                } else if !confirm_yes_no("  Confirm and apply these changes? [Y/n]: ", true)? {
+                    bail!("cancelled");
+                }
+            }
+
+            let (signed, counter_upd) =
+                sign_with_owner_auth(&config_dir, plan.batch_object.clone(), &auth, true, &verifier)?;
+            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+            persist_counter_update(&config_dir, counter_upd)?;
+            save_pending_entries(&config_dir, &[])?;
+            let _ = crate::ctl::try_access_sync().await;
+            let bhash = hash_id(&signed.hash());
+            if json_output {
+                ui::json_out(&json!({
+                    "ok": true,
+                    "batch_hash": bhash,
+                    "items_confirmed": plan.items.len(),
+                    "needs_review": plan.needs_review,
+                    "signer_alg": match signed.signer.alg {
+                        Alg::Ed25519 => "ed25519",
+                        Alg::P256 => "p256",
+                    },
+                }));
+            } else {
+                ui::say(&format!(
+                    "{} Applied batch ({} items, hash {})",
+                    ui::paint(ui::Tone::Ok, "ok"),
+                    plan.items.len(),
+                    &bhash[..12]
+                ));
+            }
+            Ok(())
+        }
+        PendingAction::Clear => {
+            if !yes {
+                if !interactive_allowed() {
+                    bail_usage!("clearing pending changes in non-interactive mode requires --yes");
+                }
+                if !confirm_yes_no("  Discard all pending changes? [y/N]: ", false)? {
+                    bail!("cancelled");
+                }
+            }
+            save_pending_entries(&config_dir, &[])?;
+            if json_output {
+                ui::json_out(&json!({ "ok": true, "cleared": true }));
+            } else {
+                ui::say("Pending changes cleared.");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+    use sha2::{Digest, Sha256};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let mut b = [0u8; 8];
+            getrandom::getrandom(&mut b).unwrap();
+            let p = std::env::temp_dir()
+                .join(format!("tunlion-owner-proof-cli-{label}-{}", u64::from_le_bytes(b)));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gen_ed() -> (Ed25519KeyPair, [u8; 32]) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pk)
+    }
+
+    fn gen_p256() -> (EcdsaKeyPair, [u8; 33]) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let uncomp = kp.public_key().as_ref();
+        assert_eq!(uncomp.len(), 65);
+        assert_eq!(uncomp[0], 0x04);
+        let mut comp = [0u8; 33];
+        comp[0] = if uncomp[64] & 1 == 1 { 0x03 } else { 0x02 };
+        comp[1..33].copy_from_slice(&uncomp[1..33]);
+        (kp, comp)
+    }
+
+    fn sign_webauthn_assertion(
+        kp: &EcdsaKeyPair,
+        pub_comp: &[u8; 33],
+        rp_id: &str,
+        origin: &str,
+        challenge_bytes: &[u8; 32],
+        flags: u8,
+        sign_count: u32,
+    ) -> WebAuthnAssertionInput {
+        let rng = SystemRandom::new();
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+        let cdj = serde_json::to_vec(&json!({
+            "type": "webauthn.get",
+            "challenge": URL_SAFE_NO_PAD.encode(challenge_bytes),
+            "origin": origin,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let mut msg = Vec::with_capacity(auth_data.len() + 32);
+        msg.extend_from_slice(&auth_data);
+        msg.extend_from_slice(&Sha256::digest(&cdj));
+        let sig = kp.sign(&rng, &msg).unwrap();
+        WebAuthnAssertionInput {
+            public_key: hex::encode(pub_comp),
+            authenticator_data: URL_SAFE_NO_PAD.encode(&auth_data),
+            client_data_json: URL_SAFE_NO_PAD.encode(&cdj),
+            signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
+        }
+    }
+
+    fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    #[test]
+    fn phrase_until_passkey_and_rank_enforcement() {
+        let dir = TempDir::new("rank");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_dev_kp, dev_key) = gen_ed();
+        let (owner_kp, owner_pub) = gen_ed();
+        let owner_pk = PublicKey::ed25519(owner_pub);
+        let (_pk_kp, passkey_comp) = gen_p256();
+        let passkey_pk = PublicKey { alg: Alg::P256, key: passkey_comp.to_vec() };
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: phrase_pk.clone(),
+                    label: "paper".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Device,
+                    key: owner_pk.clone(),
+                    label: "laptop".into(),
+                    held_on: Some(dev_key),
+                },
+            },
+        ))
+        .unwrap();
+
+        // Denied: cannot remove phrase while no passkey exists.
+        let creds = collect_credentials(ps.store(), Some(&dev_key), ps.local_state(), 100);
+        assert!(!phrase_removal_allowed(&creds));
+
+        // Denied: rank-1 owner device cannot add a rank-2 passkey.
+        let add_pk_by_r1 = Signed::sign(
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: passkey_pk.clone(),
+                    label: "yubikey".into(),
+                    held_on: None,
+                },
+            },
+            owner_pk.clone(),
+            |m| owner_kp.sign(m).as_ref().to_vec(),
+        );
+        assert!(ps.insert_signed(&add_pk_by_r1).is_err());
+
+        // Allowed: rank-2 phrase adds passkey.
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: passkey_pk.clone(),
+                    label: "yubikey".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+
+        // Denied: phrase cannot remove itself.
+        let err_self = check_cred_removal_allowed(
+            ps.store(),
+            Some(&dev_key),
+            ps.local_state(),
+            &phrase_pk,
+            &phrase_pk,
+            100,
+        )
+        .unwrap_err();
+        assert!(err_self.to_string().contains("cannot remove itself"));
+
+        // Denied: rank-1 cannot remove phrase either.
+        let err_r1 = check_cred_removal_allowed(
+            ps.store(),
+            Some(&dev_key),
+            ps.local_state(),
+            &phrase_pk,
+            &owner_pk,
+            100,
+        )
+        .unwrap_err();
+        assert!(err_r1.to_string().contains("rank 1"));
+
+        // Allowed: passkey (another rank-2 key) removes phrase once passkey exists.
+        check_cred_removal_allowed(
+            ps.store(),
+            Some(&dev_key),
+            ps.local_state(),
+            &phrase_pk,
+            &passkey_pk,
+            100,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn webauthn_passkey_assertion_verifies_up_and_refuses_bad_proofs() {
+        let dir = TempDir::new("webauthn");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_dev_kp, dev_key) = gen_ed();
+        let (_other_kp, other_key) = gen_ed();
+        let (pk_kp, passkey_comp) = gen_p256();
+        let passkey_pk = PublicKey { alg: Alg::P256, key: passkey_comp.to_vec() };
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: phrase_pk,
+                    label: "paper".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: passkey_pk.clone(),
+                    label: "touch-id".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+
+        let tag_obj = Object::Tag { device: other_key, group: "servers".into() };
+        let entry = build_pending_entry(&tag_obj, other_key, Some("remote".into())).unwrap();
+        let plan = build_batch_plan(&[entry], &dev_key).unwrap();
+        assert!(plan.needs_review, "item queued by another device needs review");
+
+        let sb = signing_bytes_for(&plan.batch_object, &passkey_pk);
+        let ch = challenge(&sb);
+
+        // UP only (0x01): accepted by default OwnerVerifier::tunlion().
+        let assertion_up = sign_webauthn_assertion(
+            &pk_kp,
+            &passkey_comp,
+            "tunlion.autumated.com",
+            "https://tunlion.autumated.com",
+            &ch,
+            0x01,
+            5,
+        );
+        let default_v = OwnerVerifier::tunlion();
+        let (signer, sig_bytes, next_cnt) =
+            verify_and_encode_assertion(&default_v, &sb, &assertion_up, 0).unwrap();
+        assert_eq!(next_cnt, 5);
+        assert!(matches!(
+            ps.insert_signed(&Signed {
+                object: plan.batch_object.clone(),
+                signer,
+                sig: sig_bytes,
+            })
+            .unwrap(),
+            Inserted::New(_)
+        ));
+
+        // Denied arm 1: UV required refuses UP-only assertion.
+        let strict_v = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
+        assert!(verify_and_encode_assertion(&strict_v, &sb, &assertion_up, 0).is_err());
+
+        // Denied arm 2: regressed counter is refused.
+        assert!(verify_and_encode_assertion(&default_v, &sb, &assertion_up, 5).is_err());
+
+        // Denied arm 3: wrong origin is refused.
+        let bad_origin = sign_webauthn_assertion(
+            &pk_kp,
+            &passkey_comp,
+            "tunlion.autumated.com",
+            "https://evil.example",
+            &ch,
+            0x01,
+            6,
+        );
+        assert!(verify_and_encode_assertion(&default_v, &sb, &bad_origin, 5).is_err());
+    }
+
+    #[test]
+    fn pending_queue_rejects_credential_changes_and_duplicates() {
+        let (_kp, dev) = gen_ed();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let pk = phrase.signing_key().public_key();
+        let cred_add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Passkey, key: pk, label: "x".into(), held_on: None },
+        };
+        let e = build_pending_entry(&cred_add, dev, None).unwrap_err();
+        assert!(e.to_string().contains("never batched"), "{e}");
+
+        let tag = Object::Tag { device: dev, group: "ci".into() };
+        let e1 = build_pending_entry(&tag, dev, Some("mac".into())).unwrap();
+        let dup_err = build_batch_plan(&[e1.clone(), e1.clone()], &dev).unwrap_err();
+        assert!(dup_err.to_string().contains("twice"), "{dup_err}");
+
+        let plan = build_batch_plan(&[e1], &dev).unwrap();
+        assert!(!plan.needs_review);
+    }
+
+    #[test]
+    fn atomic_activation_requires_genesis_mesh_enrol_and_marker() {
+        let dir = TempDir::new("activate");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let root = owner_fingerprint(&pk);
+        let (_dev_kp, dev_key) = gen_ed();
+
+        assert!(!PersistentAccessStore::exists(&dir.0));
+        assert!(!PersistentAccessStore::has_files(&dir.0));
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        assert!(PersistentAccessStore::has_files(&dir.0));
+        assert!(!PersistentAccessStore::exists(&dir.0));
+
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: pk.clone(),
+                    label: "phrase".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        // Missing Mesh + Enrol -> activate() must refuse.
+        assert!(ps.activate().is_err());
+        assert!(!PersistentAccessStore::exists(&dir.0));
+
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+            .unwrap();
+        ps.activate().unwrap();
+        assert!(PersistentAccessStore::exists(&dir.0));
+    }
+
+    #[test]
+    fn legacy_expose_and_routes_migrate_into_signed_store_objects() {
+        let dir = TempDir::new("migrate");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let owner_pk = sk.public_key();
+        let root = owner_fingerprint(&owner_pk);
+        let (self_kp, self_dev) = gen_ed();
+        let (_peer_kp, peer_ok) = gen_ed();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: owner_pk.clone(),
+                    label: "phrase".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: peer_ok, until: None }))
+            .unwrap();
+
+        let bindings = vec![
+            crate::expose::Binding {
+                port: 8080,
+                target: "127.0.0.1:8080".into(),
+                peers: None,
+            },
+            crate::expose::Binding {
+                port: 9090,
+                target: "127.0.0.1:9090".into(),
+                peers: Some(vec!["nas".into(), "missing-peer".into()]),
+            },
+        ];
+        let routes = vec!["10.42.0.0/24".to_string()];
+        let mut inserted = 0usize;
+        let summary = migrate_legacy_config_into_store(
+            &mut ps,
+            self_dev,
+            |m| self_kp.sign(m).as_ref().to_vec(),
+            &owner_pk,
+            |m| sk.sign(m).to_vec(),
+            &bindings,
+            &routes,
+            Some(true),
+            |name| (name == "nas").then_some(peer_ok),
+            &mut inserted,
+        )
+        .unwrap();
+
+        assert_eq!(summary.exposed, 2);
+        assert_eq!(summary.routes, 1);
+        assert_eq!(summary.skipped_expose_peers, vec![(9090, "missing-peer".to_string())]);
+        assert!(inserted >= 5);
+
+        ps.record_heard(100).unwrap();
+        ps.activate().unwrap();
+
+        let self_id = device_id(&self_dev);
+        let peer_id = device_id(&peer_ok);
+        let mut listening = BTreeMap::new();
+        listening.insert(
+            self_id.clone(),
+            tunlion_access::Ports::Only([8080, 9090].into_iter().collect()),
+        );
+        let mut interfaces = BTreeMap::new();
+        interfaces.insert(
+            self_id.clone(),
+            tunlion_access::Interfaces {
+                addrs: vec!["100.64.0.1".parse().unwrap()],
+                subnets: vec!["10.42.0.0/24".parse().unwrap()],
+            },
+        );
+        let overlays = vec!["100.64.0.0/10".parse().unwrap()];
+
+        let bridged = bridge_store(
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+            listening.clone(),
+            interfaces.clone(),
+            overlays.clone(),
+            100,
+        );
+        let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, 100);
+        let (_other_kp, other_dev) = gen_ed();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: other_dev, until: None }))
+            .unwrap();
+        let bridged2 = bridge_store(
+            ps.store(),
+            Some(&self_dev),
+            ps.local_state(),
+            listening,
+            interfaces,
+            overlays,
+            100,
+        );
+        let eng2 = Engine::new(&bridged2.objects, &bridged2.local, &bridged2.world, 100);
+        let other_id = device_id(&other_dev);
+
+        assert!(eng.port_allowed(&self_id, &peer_id, 8080).0);
+        assert!(eng.port_allowed(&self_id, &peer_id, 9090).0);
+        assert!(!eng2.port_allowed(&self_id, &other_id, 9090).0);
+        assert!(eng.decide(&self_id, &peer_id, &tunlion_access::Ask::Route("10.42.0.5".parse().unwrap())).0);
+    }
+
+    #[test]
+    fn repair_store_recovers_valid_objects_and_restores_active_marker() {
+        let dir = TempDir::new("repair");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&pk);
+        let (_dev_kp, dev_key) = gen_ed();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: pk,
+                    label: "phrase".into(),
+                    held_on: None,
+                },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
+            .unwrap();
+        ps.activate().unwrap();
+        drop(ps);
+
+        let log_path = dir.0.join("access").join("objects.log");
+        let mut raw = std::fs::read(&log_path).unwrap();
+        // Append a malformed frame with non-zero length that fails CBOR decode.
+        raw.extend_from_slice(&5u32.to_be_bytes());
+        raw.extend_from_slice(&[0xff, 0x00, 0x01, 0x02, 0x03]);
+        std::fs::write(&log_path, raw).unwrap();
+
+        let verifier = OwnerVerifier::tunlion();
+        assert!(PersistentAccessStore::open_with_verifier(&dir.0, Arc::new(verifier.clone())).is_err());
+
+        let report = repair_store(&dir.0, &verifier).unwrap();
+        assert_eq!(report.kept_objects, 3);
+        assert!(report.dropped_frames >= 1);
+        assert!(report.active);
+        assert!(PersistentAccessStore::exists(&dir.0));
+        let reopened = open_initialized_store(&dir.0, verifier).unwrap();
+        assert_eq!(reopened.store().len(), 3);
+    }
+}

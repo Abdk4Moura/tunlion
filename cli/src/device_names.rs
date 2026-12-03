@@ -268,6 +268,25 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             background,
             no_background,
         },
+        Cmd::Setup {
+            posture,
+            name,
+            owner_device,
+            window_secs,
+            phrase_out,
+            phrase_file,
+            add_passkey,
+            passkey_label,
+        } => Cmd::Setup {
+            posture,
+            name: name.map(|n| normalize_new_name(&n)).transpose()?,
+            owner_device,
+            window_secs,
+            phrase_out,
+            phrase_file,
+            add_passkey,
+            passkey_label,
+        },
         Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key } => {
             let to = opt(to, &mut known)?;
             let remember = remember.map(|r| normalize_new_name(&r)).transpose()?;
