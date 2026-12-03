@@ -31,7 +31,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 sys.path.insert(0, str(ROOT / "scripts"))
-from ci_changes import is_browser_only, needs_rust  # noqa: E402
+from ci_changes import is_browser_only, needs_core_web, needs_rust  # noqa: E402
 
 # Branch protection on main (gh api repos/Abdk4Moura/tunlion/branches/main/protection).
 # Keep in sync when protection changes; a name here with no job behind it fails.
@@ -205,6 +205,10 @@ def self_test() -> int:
     expect(needs_rust([".github/workflows/browser-gates.yml"])[0] is True, "a workflow change must run everything")
     expect(needs_rust(["frontend/src/App.jsx", "Cargo.lock"])[0] is True, "a mixed diff must run Rust")
     expect(needs_rust([])[0] is True, "an empty or unknown diff must run Rust (fail open)")
+    expect(needs_core_web(["frontend/src/ui/Tunlion.jsx"])[0] is True, "frontend UI change must run core-web")
+    expect(needs_core_web(["docs/design-ux-from-jobs.md"])[0] is False, "docs-only diff must skip core-web")
+    expect(needs_core_web(["README.md"])[0] is False, "root README-only diff must skip core-web")
+    expect(needs_core_web([])[0] is True, "an empty diff must run core-web (fail open)")
     expect(is_browser_only("frontend/package.json"), "frontend deps are browser-only")
     expect(not is_browser_only("scripts/ci_changes.py"), "scripts are not browser-only")
     expect(not is_browser_only(".github/CODEOWNERS.md"), "markdown under .github/ is not docs-only")
