@@ -19,15 +19,30 @@ function loadTheme() {
   }
 }
 
-// A shared link carries the code after the #, so it never reaches a server or a
-// referrer. Read it once, then clear it from the address bar so a reload or a
-// copied URL does not carry a spent code around.
+// A shared link carries the code in the hash (#code), query (?code=), or path
+// (/code or /c/code). Read it once, then clear it from the address bar so a
+// reload or a copied URL does not carry a spent code around.
 function takeCodeFromLink() {
   try {
     const h = decodeURIComponent((window.location.hash || '').slice(1)).trim()
-    if (!h || !CODE_IN_LINK.test(h)) return ''
-    window.history.replaceState(null, '', window.location.pathname + window.location.search)
-    return h.toUpperCase()
+    if (h && CODE_IN_LINK.test(h)) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+      return h.toUpperCase()
+    }
+    const params = new URLSearchParams(window.location.search || '')
+    const q = (params.get('code') || '').trim()
+    if (q && CODE_IN_LINK.test(q)) {
+      params.delete('code')
+      const qs = params.toString()
+      window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''))
+      return q.toUpperCase()
+    }
+    const seg = decodeURIComponent((window.location.pathname || '').replace(/^\/(?:c\/)?/, '').replace(/\/+$/, '')).trim()
+    if (seg && CODE_IN_LINK.test(seg)) {
+      window.history.replaceState(null, '', '/' + (window.location.search || ''))
+      return seg.toUpperCase()
+    }
+    return ''
   } catch {
     return ''
   }

@@ -66,8 +66,11 @@ pub(crate) fn read_lane_reason(lane: &Value) -> Option<String> {
 pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
     let secs = sig["for_secs"].as_u64().unwrap_or(0);
     match sig["state"].as_str()? {
+        // Established links do not ride the server (shell and send were
+        // verified over them with the server blocked, #940): only a new
+        // connection or pairing waits for it.
         "reconnecting" => Some(format!(
-            "not connected to the tunlion server (for {secs}s{}); it keeps retrying with backoff, and peers cannot reach it until it reconnects",
+            "not connected to the tunlion server (for {secs}s{}); it keeps retrying with backoff. New connections and pairings need the server; established links keep working",
             sig["last_reason"].as_str().map(|r| format!(", last: {r}")).unwrap_or_default()
         )),
         "flapping" => Some(format!(
@@ -76,6 +79,26 @@ pub(crate) fn degraded_reason(sig: &Value) -> Option<String> {
             sig["redials_window_secs"].as_u64().unwrap_or(120)
         )),
         _ => None,
+    }
+}
+
+/// The peers the daemon holds a live link to now, sorted, from its
+/// `list-warm` reply (passive: listing never dials or wakes a peer). None
+/// when no daemon answered. Pure.
+pub(crate) fn linked_names(warm: Option<&Value>) -> Option<Vec<String>> {
+    let warm = warm?;
+    let mut names: Vec<String> = crate::warm_device_names(Some(warm)).into_iter().collect();
+    names.sort();
+    Some(names)
+}
+
+/// The line `status` prints under a daemon that is off the server: which
+/// peers its established links still reach. Pure.
+pub(crate) fn linked_line(linked: &[String]) -> String {
+    if linked.is_empty() {
+        "no peer is linked now, so none is reachable until the server is back".into()
+    } else {
+        format!("linked now, and still reachable: {}", linked.join(", "))
     }
 }
 
@@ -212,6 +235,32 @@ mod tests {
         }});
         let r = read_lane_reason(&failing).unwrap();
         assert!(r.contains("3 in a row (boom)"), "{r}");
+    }
+
+    /// #940: off the server, established links keep working (shell and send
+    /// were verified over them); only new connections and pairings wait. The
+    /// reason must say so, not that peers cannot reach the device.
+    #[test]
+    fn off_the_server_established_links_are_said_to_keep_working() {
+        let r = degraded_reason(&json!({"state": "reconnecting", "for_secs": 31, "last_reason": "silent for 30s"})).unwrap();
+        assert!(!r.contains("cannot reach"), "{r}");
+        assert!(r.contains("New connections and pairings need the server"), "{r}");
+        assert!(r.contains("established links keep working"), "{r}");
+    }
+
+    #[test]
+    fn linked_peers_come_from_the_daemons_live_links() {
+        assert_eq!(linked_names(None), None, "no daemon answered: nothing is asserted");
+        let warm = json!({"ok": true, "links": [
+            {"name": "sd-b", "warm": true},
+            {"name": "laptop", "warm": true},
+            {"name": "cold", "warm": false},
+        ]});
+        let names = linked_names(Some(&warm)).unwrap();
+        assert_eq!(names, vec!["laptop".to_string(), "sd-b".to_string()]);
+        assert_eq!(linked_line(&names), "linked now, and still reachable: laptop, sd-b");
+        assert_eq!(linked_names(Some(&json!({"ok": true, "links": []}))), Some(vec![]));
+        assert!(linked_line(&[]).starts_with("no peer is linked now"));
     }
 
     #[test]

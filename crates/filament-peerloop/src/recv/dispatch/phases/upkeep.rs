@@ -375,6 +375,113 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
+    pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
+        let RecvLoop {
+            ref host,
+            ref mut conn,
+            ref mut loop_budget,
+            run: RunArgs { daemon, .. },
+            reads: StoreReads { ref store_lane, ref access_cache, .. },
+            #[cfg(feature = "mesh")]
+            mesh: MeshState { ref l3_verified, .. },
+            ticks: Ticks {
+                ref mut last_gossip,
+                ref mut gossip_cursor,
+                ..
+            },
+            ..
+        } = *self;
+        loop_budget.enter("object-gossip");
+        if !daemon || last_gossip.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        *last_gossip = Instant::now();
+        let config_dir = host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let mut peers: Vec<(String, [u8; 32])> = Vec::new();
+        for (pid, l) in &conn.links {
+            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                continue;
+            }
+            let dk = l.identity_device_pub;
+            #[cfg(feature = "mesh")]
+            let dk = dk.or_else(|| l3_verified.get(pid).copied());
+            if let Some(dk) = dk {
+                peers.push((pid.clone(), dk));
+            }
+        }
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = peers.len();
+        let start = *gossip_cursor % n;
+        let pick_count = n.min(2);
+        let mut selected = Vec::with_capacity(pick_count);
+        for i in 0..pick_count {
+            selected.push(peers[(start + i) % n].clone());
+        }
+        *gossip_cursor = (start + pick_count) % n;
+
+        let self_key = host.device_pubkey_bytes();
+        let cache = access_cache.clone();
+        store_lane.write(move || {
+            let messages = match cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                    crate::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                    .into_iter()
+                    .collect();
+                let privs = crate::access_store::privileged_signers(
+                    ps.store(),
+                    self_key.as_ref(),
+                    ps.local_state(),
+                    now,
+                );
+                let held = crate::access_store::held_hashes_from_store(ps.store());
+                Ok((
+                    cuts,
+                    privs,
+                    held,
+                    ps.revision(),
+                    now,
+                    crate::access_store::build_gossip_fingerprints(
+                        ps,
+                        self_key,
+                        &selected,
+                        now,
+                    ),
+                ))
+            }) {
+                Ok((cuts, privs, held, rev, now, msgs)) => {
+                    cache.set_snapshots_for_rev(
+                        crate::access_store::CutSnapshot::Active(cuts),
+                        privs,
+                        held,
+                        rev,
+                        now,
+                    );
+                    msgs
+                }
+                Err(_) => {
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
+                    Vec::new()
+                }
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
     /// Mount health (budget phase `mount-health`).
     pub(in crate::recv::dispatch) async fn mount_health(&mut self) {
         let RecvLoop {
@@ -439,10 +546,23 @@ impl RecvLoop<'_> {
         {
             *last_lan_dial = Some(Instant::now());
             // A temp-file write with an fsync: off the loop, one at a time.
+            // The same job keeps the far address of every working direct
+            // link to a paired device, direct QUIC or WebRTC, the path a
+            // re-dial without the server tries (`LanStore::learn_path`).
             if let Some(l) = conn.lan.as_ref() {
                 if lan_state_job.as_ref().is_none_or(|j| j.is_finished()) {
                     let (l, dir) = (l.clone(), host.config_dir());
-                    *lan_state_job = Some(tokio::task::spawn_blocking(move || l.write_state(&dir)));
+                    let paths = crate::lan_glue::direct_paths(conn);
+                    *lan_state_job = Some(tokio::spawn(async move {
+                        let paths = crate::lan_glue::far_ips(paths).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for (name, ip) in paths {
+                                l.store.learn_path(&name, ip);
+                            }
+                            l.write_state(&dir)
+                        })
+                        .await;
+                    }));
                 }
             }
             let offline = signaling_down_since.is_some();

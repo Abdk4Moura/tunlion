@@ -8586,3 +8586,116 @@ async fn an_unproven_uid_claim_maps_to_no_device() {
     conn.start_direct_fleet("sid-fl2", "fleet-rv").await;
     assert!(conn.direct_pending.contains_key("sid-fl2"), "another device's proof cooled this uid");
 }
+
+/// A live link whose far end is at `remote`.
+struct AtAddr(std::net::SocketAddr, bool);
+#[async_trait::async_trait]
+impl Transport for AtAddr {
+    async fn send_control(&self, _msg: &Value) -> Result<()> {
+        Ok(())
+    }
+    async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    fn max_payload(&self) -> usize {
+        1024
+    }
+    fn is_alive(&self) -> bool {
+        self.1
+    }
+    fn is_dead(&self) -> bool {
+        !self.1
+    }
+    fn idle_ms(&self) -> u64 {
+        0
+    }
+    fn force_close(&self) {}
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.0)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// #931: the path a re-dial without the server tries is the far address of
+/// a live, direct, trusted link to a paired device, and nothing else: not a
+/// relay's address, not a LAN link (its address came from the store), not a
+/// fleet link (no LAN key to re-dial with), not a dead link.
+#[tokio::test]
+async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let at = |a: &str, alive: bool| -> Arc<dyn Transport> { Arc::new(AtAddr(a.parse().unwrap(), alive)) };
+    conn.links.insert("p-vps".into(), direct_link("p-vps", "vps", "vps", at("203.0.113.7:51320", true)));
+    conn.links.insert("p-relay".into(), relay_link("p-relay", "laptop", "laptop", at("198.51.100.9:3478", true)));
+    let mut lan = direct_link("p-lan", "desk", "desk", at("192.168.1.4:47821", true));
+    lan.direct_route = filament_transport::lan::ROUTE_LAN;
+    conn.links.insert("p-lan".into(), lan);
+    let mut fleet = direct_link("p-fleet", "sibling", "sibling", at("198.51.100.20:4000", true));
+    fleet.trusted = false;
+    conn.links.insert("p-fleet".into(), fleet);
+    conn.links.insert("p-dead".into(), direct_link("p-dead", "gone", "gone", at("203.0.113.8:4000", false)));
+    let paths = crate::lan_glue::far_ips(crate::lan_glue::direct_paths(&conn)).await;
+    assert_eq!(paths, vec![("vps".to_string(), "203.0.113.7".parse::<std::net::IpAddr>().unwrap())]);
+}
+
+#[tokio::test]
+async fn adopt_direct_rejects_and_drops_cut_peer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-cut-adopt";
+    let existing = Rec::new("existing", &log);
+    let mut link = relay_link(pid, "peer", "peer", existing);
+    let cut_key = [0x66u8; 32];
+    link.identity_device_pub = Some(cut_key);
+    link.identity_user_pub = Some([0x77u8; 32]);
+    conn.links.insert(pid.into(), link);
+
+    let cache = crate::access_store::SharedAccessStore::new();
+    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+        std::iter::once(cut_key).collect(),
+    ));
+    conn.set_access_cache(cache);
+
+    let attempt = net::AttemptId::next();
+    conn.direct_pending
+        .insert(pid.into(), promote_pending(attempt, pid, "secret"));
+    let direct_t = Rec::with_attempt("direct", &log, attempt);
+    let verdict = conn.adopt_direct(pid, direct_t.clone(), "direct-quic");
+    assert_eq!(verdict, DirectAdoption::Rejected);
+    assert!(conn.link(pid).is_none(), "cut peer link must be dropped on direct adoption");
+    for _ in 0..60 {
+        if direct_t.is_dead() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(direct_t.is_dead(), "cut peer transport must be closed after refusal");
+}
+
+/// #941: a WebRTC link's path is its ICE-selected pair. The peer's address
+/// is kept for a host, server-reflexive or peer-reflexive candidate, the
+/// same as a direct-QUIC link's; never for a pair either end relays, whose
+/// address is the TURN server's.
+#[test]
+fn a_webrtc_pair_gives_the_peer_address_unless_relayed() {
+    use crate::lan_glue::ice_far_ip;
+    let pair = |local: &str, remote: &str, ip: &str| net::PathPair {
+        local_ip: "10.88.1.1".into(),
+        local_typ: local.into(),
+        remote_ip: ip.into(),
+        remote_port: 50123,
+        remote_typ: remote.into(),
+        relayed: local == "relay" || remote == "relay",
+    };
+    let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(ice_far_ip(&pair("host", "srflx", "203.0.113.7")), ip("203.0.113.7"));
+    assert_eq!(ice_far_ip(&pair("srflx", "prflx", "198.51.100.4")), ip("198.51.100.4"));
+    assert_eq!(ice_far_ip(&pair("host", "host", "192.168.1.4")), ip("192.168.1.4"));
+    assert_eq!(ice_far_ip(&pair("relay", "srflx", "203.0.113.7")), None, "our side relays");
+    assert_eq!(ice_far_ip(&pair("host", "relay", "198.51.100.9")), None, "their side relays");
+    assert_eq!(ice_far_ip(&pair("host", "host", "abcd.local")), None, "an mDNS name is no address");
+}

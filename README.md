@@ -134,4 +134,13 @@ cd backend && pip install -r requirements.txt && python app.py
 cd frontend && npm install && npm run dev
 ```
 
-License: MIT ([LICENSE](LICENSE)).
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/CODE-MAP.md](docs/CODE-MAP.md) for a map of crates, directories, and entry points.
+
+**How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
+
+## License
+
+- **MIT License** ([LICENSE](LICENSE)): CLI (`cli/`), shared Rust crates (`crates/`, `pake/`), browser UI (`frontend/`), desktop app (`desktop/`), Android bindings (`android/`), and install/packaging scripts.
+- **GNU Affero General Public License v3.0 (AGPLv3)**: server components (`backend/LICENSE`, `deploy/LICENSE`, `edge/LICENSE`, and any future `hub/` server components). Every version of the server components is released under AGPLv3, and the AGPLv3 version will remain available. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md) for contributor terms.

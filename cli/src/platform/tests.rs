@@ -271,6 +271,43 @@ fn a_copied_config_dir_does_not_inherit_the_daemon() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #917 for the daemon's election lock: a child forked while the lock is held
+/// (another thread's spawn, before its exec) keeps a copy of the descriptor.
+/// The guard's drop must still free the lock at once. The child only blocks
+/// in `pause` (async-signal-safe), the fork-to-exec window held open.
+#[cfg(unix)]
+#[test]
+fn a_dropped_instance_lock_is_free_while_a_forked_child_holds_its_descriptor() {
+    let dir = std::env::temp_dir().join(format!("tl-lockfork-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = dir.join("up.lock");
+    let held = InstanceLock::try_acquire(&lock).unwrap().expect("lock");
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork failed");
+    if child == 0 {
+        loop {
+            unsafe { libc::pause() };
+        }
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(InstanceLock::try_acquire(&lock).unwrap().is_none(), "the lock is held");
+        drop(held);
+        assert!(
+            InstanceLock::try_acquire(&lock).unwrap().is_some(),
+            "a dropped lock must be free although a forked child still holds a copy of its descriptor"
+        );
+    }));
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+}
+
 /// A held instance lock must be found while OTHER locks on the machine come
 /// and go. /proc/locks re-walks the kernel's list from an index on every
 /// read(); `read_to_string` read it 32 bytes at a time, so a lock released

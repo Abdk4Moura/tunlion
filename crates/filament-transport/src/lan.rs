@@ -314,6 +314,21 @@ impl LanStore {
         self.update(name, |r| r.learn(h, unix_now()));
     }
 
+    /// A direct link to `name` is working with its far end at `ip`: keep it
+    /// as the path to re-dial when the server is unreachable. Only for a
+    /// device whose hello was learned (a paired device with a listener
+    /// port), and written only when it changed (`Record::learn_path`).
+    pub fn learn_path(&self, name: &str, ip: IpAddr) {
+        let mut m = self.load();
+        let Some(r) = m.get_mut(&name.to_ascii_lowercase()) else { return };
+        if r.port == 0 || !r.learn_path(ip, unix_now()) {
+            return;
+        }
+        if let Err(e) = self.save(&m) {
+            crate::hooks::debug(&format!("lan: could not save the path to {name}: {e:#}"));
+        }
+    }
+
     pub fn mark_ok(&self, name: &str, addr: SocketAddr) {
         self.update(name, |r| r.mark_ok(canonical(addr), unix_now()));
     }

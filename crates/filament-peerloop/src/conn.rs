@@ -584,6 +584,19 @@ impl Link {
         matches!(&self.principal_kind, PrincipalKind::FleetSibling) && !self.trusted
     }
 
+    /// How this peer stands with us, for the overlay's inbound gate: a fleet
+    /// device enrolled with owner proof, a device that joined with an
+    /// invitation, or a peer we paired.
+    pub fn l3_relation(&self) -> PeerRelation {
+        if self.fleet_proven() {
+            PeerRelation::Member
+        } else if matches!(&self.principal_kind, PrincipalKind::Delegated { .. }) {
+            PeerRelation::KeyJoined
+        } else {
+            PeerRelation::Paired
+        }
+    }
+
     pub fn fleet_proven(&self) -> bool {
         // The rule lives in the crate (written once, shared with
         // `shell_gate::fleet_link_proven`); this is only the field extraction.
@@ -619,6 +632,17 @@ impl Link {
         // would leak into legacy_ok for gates that read it directly (e.g. mount),
         // handing an ephemeral borrower an unbounded, un-ceilinged grant.
     }
+}
+
+/// How a peer stands with this device, for the overlay's inbound gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerRelation {
+    /// A fleet device enrolled with owner proof.
+    Member,
+    /// A device that joined the fleet with an invitation (an auth key).
+    KeyJoined,
+    /// Paired with this device, not in its fleet.
+    Paired,
 }
 
 /// The CLI half of the petname rule: the two fields `filament_peerloop`'s
@@ -902,6 +926,7 @@ pub struct Conn {
     /// it when dropped, so a view never outlives the handler it was read for
     /// (nothing else the loop runs, `pump_builds` say, can see it).
     store_view: Arc<std::sync::Mutex<Option<Arc<StoreView>>>>,
+    access_cache: crate::access_store::SharedAccessStore,
 }
 
 /// The scope of a [`StoreView`] set on a [`Conn`]: dropping it clears the
@@ -1237,7 +1262,16 @@ impl Conn {
             host,
             present: Arc::new(NoScreen),
             store_view: Default::default(),
+            access_cache: crate::access_store::SharedAccessStore::new(),
         }
+    }
+
+    pub fn set_access_cache(&mut self, cache: crate::access_store::SharedAccessStore) {
+        self.access_cache = cache;
+    }
+
+    pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {
+        self.access_cache.is_peer_cut(device_pub)
     }
 
     /// Install the session's terminal presentation. The constructor leaves the

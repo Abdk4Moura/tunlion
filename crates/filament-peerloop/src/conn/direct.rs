@@ -491,8 +491,10 @@ async fn gather_and_offer(job: GatherJob) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    // transport-offer rides the OPAQUE signaling relay (same channel as ICE
-    // signals); the server cannot read or forge it without failing the MAC.
+    // transport-offer rides the signaling relay (same channel as ICE
+    // signals) in plaintext: the server CAN read it, including every
+    // interface address it lists. It cannot forge one: a tampered offer
+    // fails the MAC after connect.
     let mut offer = json!({ "type": "transport-offer", "v": 1, "proto": 2, "addrs": cands });
     // The meeting place this dial is for. A daemon that has since FORGOTTEN
     // the secret behind it can then answer "not recognized" at once instead
@@ -2293,6 +2295,17 @@ impl Conn {
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
             }
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
+            if existing
+                .identity_device_pub
+                .is_some_and(|dk| self.access_cache.is_peer_cut(&dk))
+            {
+                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                self.drop_link_after_refusal(pid, f);
+                self.discard_held(pid, "peer is frozen or removed");
+                return DirectAdoption::Rejected;
+            }
             if expected_secret.is_some() {
                 existing.expected_secret = expected_secret;
             }
@@ -2358,6 +2371,19 @@ impl Conn {
             // record must get its ceiling before anything can be gated on it.
             if let Some(link) = self.links.get_mut(pid) {
                 crate::identity::resolve_peer_identity_in(link, crate::conn::slot_view(&self.store_view).as_deref());
+            }
+            if self
+                .links
+                .get(pid)
+                .and_then(|l| l.identity_device_pub)
+                .is_some_and(|dk| self.is_peer_cut(&dk))
+            {
+                let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                refusal.annotate(&mut f);
+                self.drop_link_after_refusal(pid, f);
+                self.discard_held(pid, "peer is frozen or removed");
+                return DirectAdoption::Rejected;
             }
         }
         // Replay anything the standby buffered before adoption. The tags remain,

@@ -64,7 +64,7 @@ impl RecvLoop<'_> {
                 conn.note_completed_transfer(&pid, sender.as_deref());
                 return Ok(Step::NextPass);
             }
-            let from = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+            let from = conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default();
             start_completion(
                 st,
                 &recv_lane,
@@ -156,7 +156,7 @@ impl RecvLoop<'_> {
         };
         if let Some(wf) = failed {
             if let Some(inc) = st.by_sid.remove(&(pid.clone(), sid)) {
-                let from = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+                let from = conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default();
                 st.verify_fails.remove(&inc.id);
                 let (fid, token, msg) = refuse_failed_write(
                     inc,

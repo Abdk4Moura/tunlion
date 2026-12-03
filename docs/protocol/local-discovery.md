@@ -249,12 +249,31 @@ Recommended JSON (the CLI's `lan-peers.json` maps device name to this):
 
 ```json
 {"v":1,"pk":"<64 hex>","port":47821,
- "addrs":[{"ip":"10.8.0.2","port":47821,"class":"p2p","seen":1800000000,"ok":1800000100}]}
+ "addrs":[{"ip":"10.8.0.2","port":47821,"class":"p2p","seen":1800000000,"ok":1800000100}],
+ "path":{"ip":"203.0.113.7","seen":1800000200}}
 ```
 
+`path` is the far address of the last working direct link to the peer,
+however that link was built (usually through the server): the socket address
+of a direct-QUIC link, or the peer's candidate on a WebRTC link's selected ICE
+pair (host, server-reflexive or peer-reflexive). A relayed link records
+nothing, since its far address is the TURN server's. It is what an
+interface list cannot know: a cloud VM's public address behind a one-to-one
+NAT, or a port forward. Only the IP is kept; it is dialed at the peer's
+listener `port`. A device notes it while the link works, for peers whose hello
+it holds, and forgets it after 30 days unseen.
+
+What this reaches, honestly: a peer whose `path` accepts an inbound connection
+on its listener port (a VPS, a VM with that port open, a forwarded port), and
+peers on a shared network through the hello's own addresses. Two peers that
+are both behind NAT, or behind firewalls that drop unsolicited inbound
+traffic, cannot reach each other this way; reconnecting them needs a
+rendezvous (the signaling server).
+
 Dialing: a device dials the best 8 remembered addresses of each peer it wants
-(highest `ok`, then highest `seen`), plus any address discovered from a beacon,
-staggered 250 ms apart, the first to authenticate winning. It does so whenever
+(highest `ok` first, then `path`, then highest `seen`), plus any address
+discovered from a beacon, staggered 250 ms apart, the first to authenticate
+winning. It does so whenever
 the signaling server is unreachable. Beside a working server it SHOULD first
 give signaling a short grace (the CLI uses 8 s after start) and then dial only
 the peers signaling has not linked, so the two paths do not race into

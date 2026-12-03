@@ -875,6 +875,8 @@ async fn recv_run(
     // (review fix #3).
     #[cfg(feature = "mesh")]
     let l3_seen: HashMap<String, Announce> = HashMap::new();
+    #[cfg(feature = "mesh")]
+    let l3_verified: HashMap<String, [u8; 32]> = HashMap::new();
     // The live state published to siblings. `ready` is set only from the Ok arm
     // of `l3_start`, i.e. only when there is a real endpoint to bind/dial.
     #[cfg(feature = "mesh")]
@@ -1467,6 +1469,18 @@ async fn recv_run(
     // Owner-only roster push: mint + push the mesh roster on membership change,
     // validity refresh, or a newly-established link.
     let last_roster_push = Instant::now();
+    let last_gossip = Instant::now();
+    let gossip_cursor: usize = 0;
+    let access_cache = crate::access_store::SharedAccessStore::new();
+    let _ = access_cache.refresh_cut_snapshot(
+        &host.config_dir(),
+        host.device_pubkey_bytes().as_ref(),
+        crate::access_store::now_utc_secs(),
+    );
+    conn.set_access_cache(access_cache.clone());
+    let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
 
     // The single linearized readiness edge: published exactly once, immediately
     // before dispatch, after every required initialization. It is deliberately
@@ -1633,6 +1647,10 @@ async fn recv_run(
             ctl_reads,
             read_losses,
             lane_watch,
+            access_cache,
+            gossip_rate,
+            safety_probe_rate,
+            denied_history_rate,
         },
         sig: SignalingHeal {
             last_signaling,
@@ -1651,6 +1669,8 @@ async fn recv_run(
             l3,
             #[cfg(feature = "mesh")]
             l3_seen,
+            #[cfg(feature = "mesh")]
+            l3_verified,
             #[cfg(feature = "mesh")]
             l3_status,
             l3_status_json,
@@ -1686,6 +1706,8 @@ async fn recv_run(
             last_route_reconcile,
             last_wg_check,
             last_roster_push,
+            last_gossip,
+            gossip_cursor,
             settle_ticks,
         },
     };

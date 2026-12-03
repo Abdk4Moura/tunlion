@@ -166,6 +166,7 @@ pub(crate) use first_screen::{classify_bare_token, first_screen_actions};
 /// `tunlion update`.
 mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
+mod owner_proof;
 /// Device lookups and views.
 mod device_view;
 mod device_perms;

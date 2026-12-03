@@ -116,6 +116,9 @@ filament-signal = { package = "tunlion-signal", path = "../filament-signal", ver
 filament-transfer = { package = "tunlion-transfer", path = "../filament-transfer", version = "0.1.0" }
 filament-transport = { package = "tunlion-transport", path = "../filament-transport", version = "0.2.0" }
 tunlion-lan = { path = "../tunlion-lan", version = "0.1.0" }
+tunlion-access = { path = "../tunlion-access", version = "0.1.0" }
+tunlion-objects = { path = "../tunlion-objects", version = "0.1.0" }
+tunlion-owner-proof = { path = "../tunlion-owner-proof", version = "0.1.0" }
 ring = "0.17"
 getrandom = "0.2"
 # The same owner-only atomic writer the CLI's store used. The store module's

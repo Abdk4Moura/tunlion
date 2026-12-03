@@ -401,21 +401,32 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) {
+        {
+            let RecvLoop {
+                ref mut ports,
+                ref mut conn,
+                ..
+            } = *self;
+            let conn = &mut **conn;
+            // Daemon receives the enrollment response with possession proofs.
+            // Must have a pending challenge nonce for this peer.
+            ports
+                .identity
+                .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
+                .await;
+        }
+        if let Some(dk) = self.peer_device_key(&pid) {
+            if self.enforce_peer_not_cut(&pid, &dk).await {
+                return;
+            }
+        }
         let RecvLoop {
             ref host,
-            ref mut ports,
-            ref mut conn,
+            ref ports,
             ref mut sess,
             ref mut devices,
             ..
         } = *self;
-        let conn = &mut **conn;
-        // Daemon receives the enrollment response with possession proofs.
-        // Must have a pending challenge nonce for this peer.
-        ports
-            .identity
-            .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
-            .await;
         // A successful join adds a reconnect secret. Refresh the
         // daemon's live channel set immediately; waiting for restart
         // would make the persisted ceiling correct but unreachable.
@@ -528,6 +539,10 @@ impl RecvLoop<'_> {
                 ref mut identity_nonces,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -605,6 +620,11 @@ impl RecvLoop<'_> {
                                                                     l.identity_binding = cap::BindingStrength::Proven;
                                                                     l.identity_state = cap::IdentityState::Resolved;
                                                                     l.identity_cert_expires = Some(cert.expires);
+                                                                }
+                                                                if super::control_links::check_peer_cut(access_cache, &cert.device_pub) {
+                                                                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                                                                    identity_nonces.remove(&pid);
+                                                                    return Ok(());
                                                                 }
                                                                 // The peer by name, not its raw signaling id.
                                                                 let who = conn.link(&pid).map(|l| l.label().to_string()).unwrap_or_else(|| pid.to_string());

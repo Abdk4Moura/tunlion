@@ -68,7 +68,7 @@ pub async fn open_exec(
     l2_enabled: bool,
     parked: &mut Vec<ParkedOpen>,
     process: Arc<dyn crate::shell::exec::ExecProcess>,
-) {
+) -> bool {
     crate::shell::exec_server::handle_exec_open(
         conn, pid, v, policy, shell_user, muxes, l2_enabled, parked, process,
     )

@@ -51,6 +51,12 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                ..
+            },
+            reads: StoreReads {
+                ref access_cache,
                 ..
             },
             ..
@@ -119,6 +125,12 @@ impl RecvLoop<'_> {
         if consent_identity {
             if let Some(l) = conn.link_mut(&pid) {
                 crate::identity::resolve_peer_identity(l);
+            }
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+                if super::control_links::check_peer_cut(access_cache, &dk) {
+                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    return Ok(());
+                }
             }
             let (idev_known, proven) = conn
                 .link(&pid)
@@ -417,12 +429,21 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "  l3-announce from {pid} ignored: its key is revoked here"
                             ));
+                        } else if super::control_links::check_peer_cut(access_cache, &pending.pubkey) {
+                            log.debug(&format!(
+                                "  l3-announce replay for {pid} refused: cut in access store"
+                            ));
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
                             let who =
                                 conn.link(&pid).map(|l| l.shown()).unwrap_or_default();
+                            let relation = conn
+                                .link(&pid)
+                                .map(|l| l.l3_relation())
+                                .unwrap_or(crate::conn::PeerRelation::Paired);
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), t.clone())
+                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
                                 .await;
+                            l3_verified.insert(pid.clone(), pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`
                             let store = ports.store.clone();
                             let who_owned = who.to_string();
@@ -581,6 +602,12 @@ impl RecvLoop<'_> {
                         .get_or_insert_with(|| Instant::now() + recv_pake_budget);
                 }
             }
+        }
+        if let Some(dk) = self.peer_device_key(&pid) {
+            if self.enforce_peer_not_cut(&pid, &dk).await {
+                return Ok(());
+            }
+            self.queue_gossip_hello(&pid, dk);
         }
         Ok(())
     }

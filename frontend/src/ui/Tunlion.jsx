@@ -771,8 +771,19 @@ export default function Tunlion(props) {
   const connectedNames = peers.filter((p) => p.status === 'ready').map(peerName)
   const onToggleTheme = ui.onToggleTheme
 
+  const isDeepLink = !!initialCode || state.scope === 'link'
   const [toast, showToast] = useToast()
-  const [screen, setScreen] = useState('home')
+  const [screen, setScreen] = useState(() => {
+    try {
+      return !isDeepLink && localStorage.getItem('tunlion.connected') === '1' ? 'devices' : 'home'
+    } catch {
+      return 'home'
+    }
+  })
+
+  useEffect(() => {
+    if (isDeepLink) setScreen('home')
+  }, [isDeepLink])
 
   // Responsive: measure our own width so the same component works on desktop
   // and inside a phone frame. ui.forceMobile lets a host pin the phone layout.
@@ -1079,49 +1090,69 @@ export default function Tunlion(props) {
       <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, color: T.sub }}>
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>About</a>
         <a className="tl-focus" href="/faq" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>FAQ</a>
+        <a className="tl-focus" href="/demos" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>Demos</a>
         <a className="tl-focus" href="https://github.com/Abdk4Moura/tunlion" target="_blank" rel="noreferrer" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>GitHub (MIT)</a>
       </div>
     </section>
   )
 
   const page = (children) => (
-    <div style={{ padding: narrow ? '18px 16px 28px' : '32px 40px 40px', maxWidth: 720, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 18 }}>{children}</div>
+    <div style={{ padding: narrow ? '18px 16px 28px' : '32px 40px 40px', maxWidth: 860, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 18 }}>{children}</div>
   )
 
-  const home = page(
-    <>
-      <div style={{ display: 'grid', gap: 6 }}>
-        <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600, textWrap: 'balance' }}>
-          {knownDevices.length ? 'Welcome back' : 'Give anyone access to your machine by saying a code.'}
-        </h1>
-        <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>
-          They need a browser, not an account. Send files, open a shell, or forward ports peer to peer. Access expires when you say, and no company in the middle holds the keys.
-        </p>
-      </div>
-      <DeviceNameField name={localName} onRename={onRenameSelf} T={T} narrow={narrow} />
-      {keepBanners}
-      {pakeKeepBanners}
-      <SessionsStrip sessions={sessionChips} activeId={activeSessionId} onSwitch={switchSession} onClose={closeSession} T={T} narrow={narrow} />
+  useEffect(() => {
+    if (readyPeers.length > 0 || state.pairStatus === 'paired' || state.pairStatus === 'connected') {
+      try { localStorage.setItem('tunlion.connected', '1') } catch {}
+    }
+  }, [readyPeers.length, state.pairStatus])
+
+  const codeEntryBlock = (
+    <div style={{ display: 'grid', gap: 12 }}>
       {scope === 'code' && state.roomCode
         ? <CodeCard code={state.roomCode} onDone={onUseAutoRoom || (() => {})} T={T} narrow={narrow} toast={showToast} />
         : <CodeBox state={state} onPairWithCode={onPairWithCode || (() => {})} onReceiveWithCode={onReceiveWithCode || (() => {})}
             initialCode={initialCode} openEntryNonce={pairEntryNonce} T={T} narrow={narrow} />}
-      <input ref={pickRef} type="file" multiple style={{ display: 'none' }} tabIndex={-1} aria-hidden="true"
-        onChange={(e) => { stageFiles(e.target.files); e.target.value = '' }} />
-      {dropZone}
-      {stagedCard}
       {scope !== 'code' && !(staged.length > 0 && !readyPeers.length) && (customizing
         ? <CustomCodeEntry onCreate={createCustom} onCancel={() => setCustomizing(false)} T={T} narrow={narrow} />
         : (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Btn T={T} narrow={narrow} onClick={() => onGenerateCode && onGenerateCode()} testid="create-code">Create a code</Btn>
             <Btn kind="ghost" T={T} narrow={narrow} onClick={() => setCustomizing(true)}>Choose your own words</Btn>
-            <span style={{ fontSize: 13.5, color: T.sub, flexBasis: narrow ? '100%' : 'auto' }}>so someone in another browser can connect to this one for files or a shell</span>
           </div>
         ))}
+    </div>
+  )
+
+  const home = page(
+    <>
+      {isDeepLink ? (
+        codeEntryBlock
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1.05fr 1fr', gap: narrow ? 16 : 24, alignItems: 'start' }}>
+          <div style={{ display: 'grid', gap: 8 }}>
+            <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600, textWrap: 'balance' }}>
+              {knownDevices.length ? 'Welcome back' : 'Give anyone access to your machine by saying a code.'}
+            </h1>
+            <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>
+              They need a browser, not an account. Send files, open a shell, or forward ports peer to peer. Access expires when you say, and no company in the middle holds the keys.
+            </p>
+          </div>
+          <div style={{ padding: '14px 16px', borderRadius: 10, border: '1px solid ' + T.rule, background: T.surf }}>
+            {codeEntryBlock}
+          </div>
+        </div>
+      )}
+      <DeviceNameField name={localName} onRename={onRenameSelf} T={T} narrow={narrow} />
+      {keepBanners}
+      {pakeKeepBanners}
+      <SessionsStrip sessions={sessionChips} activeId={activeSessionId} onSwitch={switchSession} onClose={closeSession} T={T} narrow={narrow} />
+      <input ref={pickRef} type="file" multiple style={{ display: 'none' }} tabIndex={-1} aria-hidden="true"
+        onChange={(e) => { stageFiles(e.target.files); e.target.value = '' }} />
+      {dropZone}
+      {stagedCard}
       {roomBlock}
       {transfersBlock}
-      {pillarsBlock}
+      {!isDeepLink && pillarsBlock}
     </>,
   )
 
@@ -1161,6 +1192,7 @@ export default function Tunlion(props) {
   const devices = page(
     <>
       <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600 }}>Devices</h1>
+      <DeviceNameField name={localName} onRename={onRenameSelf} T={T} narrow={narrow} />
       {knownDevices.length ? (
         <div>
           <Section T={T}>Remembered on this browser</Section>
@@ -1172,8 +1204,10 @@ export default function Tunlion(props) {
           <div><Btn T={T} narrow={narrow} onClick={() => setScreen('home')}>Enter a code</Btn></div>
         </div>
       )}
+      {peers.length > 0 && roomBlock}
       <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: T.sub }}>
-        Remembered devices are stored only in this browser. Clearing site data forgets them. What each device lets this browser do is decided on that device.
+        Remembered devices are stored only in this browser. Clearing site data forgets them. What each device lets this browser do is decided on that device.{' '}
+        <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>What is tunlion?</a>
       </p>
     </>,
   )

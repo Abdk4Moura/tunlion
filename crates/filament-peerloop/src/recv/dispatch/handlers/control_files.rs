@@ -10,6 +10,10 @@ impl RecvLoop<'_> {
         v: Value,
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
+        let peer_dk = self.peer_device_key(&pid);
+        let peer_cut = peer_dk.is_some_and(|dk| {
+            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
+        });
         let RecvLoop {
             ref log,
             ref host,
@@ -230,7 +234,7 @@ impl RecvLoop<'_> {
                     Tone::Err,
                     &format!(
                         "  refused {name} from {}: {reason}",
-                        conn.link(&pid).map(|l| l.name.as_str()).unwrap_or_default()
+                        conn.link(&pid).map(|l| l.shown()).unwrap_or_default()
                     ),
                 ));
                 note_refusal(
@@ -457,10 +461,42 @@ impl RecvLoop<'_> {
         let lan_sender = conn.authenticated_lan_peer(&pid);
         let sender_name = lan_sender
             .clone()
-            .unwrap_or_else(|| conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default());
+            .unwrap_or_else(|| conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default());
         let link_trusted = conn.link(&pid).map(|l| l.trusted).unwrap_or(false);
         // Consent only; the trust floor below still sees the real flag.
         let consent_trusted = link_trusted || lan_sender.is_some();
+        if peer_cut {
+            log.say(&log.paint(
+                Tone::Dim,
+                &format!("  declined {name} from {sender_name} (device access revoked or frozen)"),
+            ));
+            note_refusal(
+                &report,
+                daemon,
+                &name,
+                size,
+                "denied",
+                &format!("declined {name} from {sender_name} (device access revoked or frozen)"),
+                RefusalClass::Denied,
+            );
+            let mut decline = policy_decline_msg(&id, Some("device access revoked or frozen"));
+            crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None)
+                .annotate(&mut decline);
+            let r = t.send_control(&decline).await;
+            peer_step(daemon, &pid, "decline", r, log.as_ref())?;
+            if let Some(dk) = peer_dk {
+                if consent_trusted
+                    && super::control_links::allow_rate_limited(
+                        &mut self.reads.denied_history_rate,
+                        &dk,
+                        Duration::from_secs(10),
+                    )
+                {
+                    self.record_access_history(dk, "files", "denied");
+                }
+            }
+            return Ok(Step::NextPass);
+        }
         let consented =
             v["__consent"].as_str() == Some(ports.env.consent_token.as_str());
         // Legacy (pre-capability) decision, per mode.
@@ -548,6 +584,17 @@ impl RecvLoop<'_> {
                 .send_control(&policy_decline_msg(&id, Some(reason.as_str())))
                 .await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
+            if let Some(dk) = peer_dk {
+                if consent_trusted
+                    && super::control_links::allow_rate_limited(
+                        &mut self.reads.denied_history_rate,
+                        &dk,
+                        Duration::from_secs(10),
+                    )
+                {
+                    self.record_access_history(dk, "files", "denied");
+                }
+            }
             return Ok(Step::NextPass);
         }
         if !ok {
@@ -1078,6 +1125,8 @@ impl RecvLoop<'_> {
         let r = t.send_control(&protocol::accept_msg(&id, offset)).await;
         if peer_step(daemon, &pid, "accept", r, log.as_ref())?.is_none() {
             st.by_sid.remove(&(pid.clone(), sid));
+        } else if let Some(dk) = self.peer_device_key(&pid) {
+            self.record_access_history(dk, "files", "allowed");
         }
         Ok(Step::Proceed)
     }
@@ -1315,7 +1364,7 @@ impl RecvLoop<'_> {
             conn.note_completed_transfer(&pid, sender.as_deref());
             return Ok(Step::NextPass);
         }
-        let from = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+        let from = conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default();
         start_completion(
             st,
             &recv_lane,

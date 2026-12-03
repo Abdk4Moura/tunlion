@@ -104,6 +104,10 @@ impl RecvLoop<'_> {
                 ref mut unrecognized_pids,
                 ..
             },
+            reads: StoreReads {
+                ref access_cache,
+                ..
+            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -151,6 +155,12 @@ impl RecvLoop<'_> {
                 l.expected_secret = Some((n.clone(), secret.clone()));
                 crate::identity::resolve_peer_identity(l);
             }
+            if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {
+                if super::control_links::check_peer_cut(access_cache, &dk) {
+                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
+                    return Ok(Step::NextPass);
+                }
+            }
             // #892: the MAC just checked covers the uid this peer ANNOUNCED
             // (it is bound to the proof, not proven to be the install id):
             // only a holder of `n`'s pair secret could have produced a proof
@@ -158,6 +168,14 @@ impl RecvLoop<'_> {
             // honours `n`'s flap cooldown. Binding it to a cert-verified
             // identity instead is #900.
             conn.note_proven_uid(&peer_uid, n);
+            // Local discovery (spec section 8): ChannelReady sends the lan
+            // hello only to a link already proven, which a WebRTC link is
+            // not yet; it is proven here. Our own pair-proof went out at
+            // ChannelReady, before this, on the same ordered channel, so
+            // the peer has verified us by the time it reads the hello.
+            if let (Some(svc), Some(t)) = (conn.lan.as_ref(), conn.transport_of(&pid)) {
+                let _ = t.send_control(&svc.hello_json()).await;
+            }
             // #39: identity just RESOLVED on the WebRTC/relay path — verified_name
             // is set above and resolve_peer_identity populated device_pub. This is
             // the resolution point for NON-direct links (ChannelReady fired before
