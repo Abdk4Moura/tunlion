@@ -1407,6 +1407,10 @@ pub(crate) enum OwnerAction {
         /// Wait until N devices verify (defaults to all currently active codes).
         #[arg(long, value_name = "N")]
         expect: Option<usize>,
+        /// Expected joining device key fingerprint (64-hex, repeatable).
+        /// Required when the interactive confirmation prompt cannot be shown, unless --yes is passed.
+        #[arg(long = "expect-key", value_name = "HEX")]
+        expect_keys: Vec<String>,
         /// Seconds to listen before timing out (default: 300).
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,

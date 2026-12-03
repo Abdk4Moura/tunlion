@@ -3253,6 +3253,16 @@ fn mesh_join_bundle_aad(
     aad
 }
 
+/// Compute the sealed ciphertext byte length (including AEAD tag) for `objects`
+/// plus `extra_framed_bytes` of additional framed objects, returning `None` on overflow.
+pub fn mesh_join_bundle_sealed_len(objects: &[Vec<u8>], extra_framed_bytes: usize) -> Option<usize> {
+    let tag_len = CHACHA20_POLY1305.tag_len();
+    let base = objects
+        .iter()
+        .try_fold(0usize, |acc, raw| acc.checked_add(4)?.checked_add(raw.len()))?;
+    base.checked_add(extra_framed_bytes)?.checked_add(tag_len)
+}
+
 pub fn seal_mesh_join_bundle(
     code: &MeshJoinCode,
     owner_nonce: &[u8; 32],
@@ -3260,15 +3270,10 @@ pub fn seal_mesh_join_bundle(
     device_pub: &DeviceKey,
     objects: &[Vec<u8>],
 ) -> Result<([u8; 12], Vec<u8>)> {
-    let tag_len = CHACHA20_POLY1305.tag_len();
-    let total_pt_len: usize = objects
-        .iter()
-        .try_fold(0usize, |acc, raw| acc.checked_add(4)?.checked_add(raw.len()))
+    let total_sealed_len = mesh_join_bundle_sealed_len(objects, 0)
+        .filter(|&len| len <= MAX_MESH_JOIN_BUNDLE_BYTES)
         .ok_or_else(|| anyhow!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes"))?;
-    if total_pt_len.saturating_add(tag_len) > MAX_MESH_JOIN_BUNDLE_BYTES {
-        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
-    }
-    let mut pt = Vec::with_capacity(total_pt_len + tag_len);
+    let mut pt = Vec::with_capacity(total_sealed_len);
     for raw in objects {
         let len: u32 = raw
             .len()
@@ -5417,6 +5422,12 @@ mod tests {
         let owner_nonce = [0x33u8; 32];
         let joiner_nonce = [0x44u8; 32];
         let (_, joiner_pub) = gen_ed25519();
+
+        let near_cap = vec![vec![0xabu8; MAX_MESH_JOIN_BUNDLE_BYTES - 128]];
+        let projected_ok = mesh_join_bundle_sealed_len(&near_cap, 64).unwrap();
+        assert!(projected_ok <= MAX_MESH_JOIN_BUNDLE_BYTES);
+        let projected_over = mesh_join_bundle_sealed_len(&near_cap, 256).unwrap();
+        assert!(projected_over > MAX_MESH_JOIN_BUNDLE_BYTES);
 
         let oversized_objs = vec![vec![0xabu8; MAX_MESH_JOIN_BUNDLE_BYTES]];
         let err = seal_mesh_join_bundle(&code, &owner_nonce, &joiner_nonce, &joiner_pub, &oversized_objs)
