@@ -1256,6 +1256,82 @@
           "topology": "model-checker"
         }
       ]
+    },
+    {
+      "path": "scripts/demo/access-filter.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/demo/access-filter.sh HOST_A HOST_B BIN",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": [
+        "scripts/demo/recordings/access-filter.sh"
+      ]
+    },
+    {
+      "path": "scripts/demo/recordings/access-filter.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/demo/recordings/access-filter.sh HOST_A HOST_B BIN OUT.cast",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "scripts/demo/recordings/pairing-shell.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/demo/recordings/pairing-shell.sh HOST_A HOST_B BIN OUT.cast",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "scripts/demo/recordings/forward-panel.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/demo/recordings/forward-panel.sh HOST_A HOST_B BIN OUT.cast",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "scripts/demo/recordings/render.sh",
+      "disposition": "operational",
+      "entrypoint": "bash scripts/demo/recordings/render.sh IN.cast OUT_BASE",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "scripts/demo/recordings/lib.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "scripts/demo/recordings/access-filter.sh",
+        "scripts/demo/recordings/forward-panel.sh",
+        "scripts/demo/recordings/pairing-shell.sh"
+      ]
     }
   ],
   "verdict_debt": [
