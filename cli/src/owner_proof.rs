@@ -828,7 +828,7 @@ fn sign_with_owner_auth(
             }
         }
         let words = Zeroizing::new(
-            crate::platform::panel_term::read_secret_line("  Enter 12-word recovery phrase: ")?,
+            crate::platform::read_secret_line("  Enter 12-word recovery phrase: ")?,
         );
         let phrase = RecoveryPhrase::parse(&words)
             .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
@@ -1468,7 +1468,7 @@ pub(crate) async fn setup_cmd(
         let p = match phrase_file {
             Some(ref path) => read_phrase_input(path)?,
             None => {
-                let words = Zeroizing::new(crate::platform::panel_term::read_secret_line(
+                let words = Zeroizing::new(crate::platform::read_secret_line(
                     "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
                 )?);
                 RecoveryPhrase::parse(&words)
