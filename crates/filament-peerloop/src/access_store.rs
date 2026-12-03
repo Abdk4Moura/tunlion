@@ -569,6 +569,8 @@ fn convert_object(
             })
         }
         Object::Batch { items } => {
+            let mut batch_groups = BTreeSet::new();
+            let mut batch_windows = Vec::new();
             let mut converted = Vec::with_capacity(items.len());
             for BatchItem { object: item, .. } in items {
                 // Batch items take the batch's signer; credential changes in a
@@ -577,10 +579,20 @@ fn convert_object(
                     return None;
                 }
                 // All-or-nothing (A11): if any item cannot convert yet (e.g. a
-                // Revoke/Unfreeze whose target has not arrived), drop the whole batch.
-                let c = convert_object(store, item, signer_pk, creds, device_groups, mesh_windows)?;
+                // Revoke/Unfreeze whose target has not arrived), stage side
+                // effects locally and drop the whole batch on failure.
+                let c = convert_object(
+                    store,
+                    item,
+                    signer_pk,
+                    creds,
+                    &mut batch_groups,
+                    &mut batch_windows,
+                )?;
                 converted.push(c);
             }
+            device_groups.extend(batch_groups);
+            mesh_windows.extend(batch_windows);
             Some(AccessObject::Batch { items: converted, signer })
         }
         Object::Answer { request, scope: Some(g) } => {
@@ -1234,10 +1246,19 @@ pub fn handle_gossip_msg(
             chunk_objects(root, raws, &mut step.outgoing);
         }
         GossipMsg::Objects { objects, .. } => {
-            let filtered = filter_gossip_incoming_objects(store, scope, &objects);
-            let refs: Vec<&[u8]> = filtered.iter().map(|b| b.as_slice()).collect();
             let before: BTreeSet<Hash> = store.iter().map(|(h, _)| *h).collect();
-            let refused = store.insert_many(&refs, verifier);
+            let p1 = filter_gossip_incoming_objects(store, scope, &objects, true);
+            let mut refused = if p1.is_empty() {
+                Vec::new()
+            } else {
+                let refs: Vec<&[u8]> = p1.iter().map(|b| b.as_slice()).collect();
+                store.insert_many(&refs, verifier)
+            };
+            let p2 = filter_gossip_incoming_objects(store, scope, &objects, false);
+            if !p2.is_empty() {
+                let refs: Vec<&[u8]> = p2.iter().map(|b| b.as_slice()).collect();
+                refused.extend(store.insert_many(&refs, verifier));
+            }
             let inserted: Vec<Hash> = store
                 .iter()
                 .map(|(h, _)| *h)
@@ -1264,10 +1285,34 @@ fn is_safety_object(obj: &Object) -> bool {
     )
 }
 
+fn is_phase1_gossip_object(obj: &Object) -> bool {
+    matches!(
+        obj,
+        Object::Genesis { .. }
+            | Object::Mesh { .. }
+            | Object::CredAdd { .. }
+            | Object::CredRm { .. }
+            | Object::Enrol { .. }
+            | Object::Remove { .. }
+            | Object::Freeze { .. }
+            | Object::Unfreeze { .. }
+            | Object::Tag { .. }
+            | Object::SvcTag { .. }
+            | Object::Link { .. }
+            | Object::Never { .. }
+            | Object::Exception { .. }
+            | Object::AuthKey { .. }
+            | Object::Redeem { .. }
+            | Object::KeyRevoke { .. }
+            | Object::Batch { .. }
+    )
+}
+
 fn filter_gossip_incoming_objects<'a>(
     store: &Store,
     scope: GossipPeerScope,
     objects: &'a [Vec<u8>],
+    phase1: bool,
 ) -> Vec<&'a Vec<u8>> {
     let empty_local = LocalState::default();
     let now = effective_now(0, store, None, &empty_local);
@@ -1296,6 +1341,9 @@ fn filter_gossip_incoming_objects<'a>(
         let Ok(decoded) = Signed::decode(raw) else {
             continue;
         };
+        if is_phase1_gossip_object(&decoded.object) != phase1 {
+            continue;
+        }
         let safety = is_safety_object(&decoded.object);
         if current_len >= MAX_STORE_OBJECTS && !safety {
             continue;
@@ -2455,10 +2503,12 @@ mod tests {
         );
         let enrol_a = sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None });
         let enrol_b = sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None });
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
 
         let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
         a.set_root(root).unwrap();
         a.insert_signed(&genesis).unwrap();
+        a.insert_signed(&mesh).unwrap();
         a.insert_signed(&enrol_a).unwrap();
         a.append_history(&a_dev, 100, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
             .unwrap();
@@ -2466,6 +2516,7 @@ mod tests {
         let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
         b.set_root(root).unwrap();
         b.insert_signed(&genesis).unwrap();
+        b.insert_signed(&mesh).unwrap();
         b.insert_signed(&enrol_b).unwrap();
 
         // Owner-enrolled A <-> B converges everything including History, updates last_heard & held_heads.
@@ -2490,6 +2541,7 @@ mod tests {
         let mut c = PersistentAccessStore::open(&dir_c.0).unwrap();
         c.set_root(root).unwrap();
         c.insert_signed(&genesis).unwrap();
+        c.insert_signed(&mesh).unwrap();
 
         let (msgs, _) = exchange_until_settled(
             &mut a,
@@ -2646,6 +2698,8 @@ mod tests {
             },
         ))
         .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(2_000_000_000) }))
             .unwrap();
         ps.append_history(&dev, 5000, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
@@ -2686,6 +2740,8 @@ mod tests {
             },
         ))
         .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
+            .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: srv_dev, until: Some(2_000_000_000) }))
             .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: mac_dev, until: Some(2_000_000_000) }))
@@ -2714,6 +2770,7 @@ mod tests {
             },
         );
         let _ = ps.insert_signed(&rogue_hist);
+        assert_eq!(trusted_time_floor(ps.store(), Some(&srv_dev), ps.local_state()), 0);
 
         // Both a working clock and an RTC-less clock (100) must stay unaffected.
         assert_eq!(
@@ -2745,12 +2802,15 @@ mod tests {
         let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
         a.set_root(root).unwrap();
         a.insert_signed(&genesis).unwrap();
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        a.insert_signed(&mesh).unwrap();
         a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
         a.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None })).unwrap();
 
         let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
         b.set_root(root).unwrap();
         b.insert_signed(&genesis).unwrap();
+        b.insert_signed(&mesh).unwrap();
         b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None })).unwrap();
         b.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: b_dev, until: None })).unwrap();
 
