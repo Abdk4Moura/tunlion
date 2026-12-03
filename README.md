@@ -134,6 +134,12 @@ cd backend && pip install -r requirements.txt && python app.py
 cd frontend && npm install && npm run dev
 ```
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/CODE-MAP.md](docs/CODE-MAP.md) for a map of crates, directories, and entry points.
+
+**How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
+
 ## License
 
 - **MIT License** ([LICENSE](LICENSE)): CLI (`cli/`), shared Rust crates (`crates/`, `pake/`), browser UI (`frontend/`), desktop app (`desktop/`), Android bindings (`android/`), and install/packaging scripts.
