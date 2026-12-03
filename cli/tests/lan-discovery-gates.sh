@@ -40,6 +40,12 @@
 #            (`path` in lan-peers.json, #931): path-kept, reach-lan, send-lan.
 #            Then B's inbound is closed too, so both sides are behind NAT, and
 #            nothing reconnects (both-nat): that case needs a rendezvous.
+#   natrtc   the nat topology, but the first link is WebRTC (direct QUIC off,
+#            TUNLION_DIRECT=0) over ICE with a local STUN server that sees B
+#            at its public address: B's server-reflexive candidate is the
+#            only pair that works (on-webrtc). The far address of that ICE
+#            pair is kept as the path too (#941), and the server-blocked
+#            re-dial reaches it the same way: path-kept, reach-lan, send-lan.
 #
 # Needs root (sudo) for namespaces; daemons run as the invoking user, so the
 # L3 overlay is the userspace one and nothing outside $WORK is touched.
@@ -56,7 +62,12 @@ PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${LAN_GATE_TMP:-${TMPDIR:-/tmp}}/wt-lan.XXXXXX")"
 DA="$WORK/A"; DB="$WORK/B"
 U="$(id -un)"
-SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(lan wg routed nat)
+SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(lan wg routed nat natrtc)
+# The ICE servers the local server hands out: the natrtc STUN server, which
+# runs only in that scenario (elsewhere nothing answers there, as with the
+# default public STUN from inside a namespace).
+STUN_PORT=3478
+export FIL_ICE_SERVERS="[{\"urls\": \"stun:10.88.2.254:$STUN_PORT\"}]"
 
 source "$HERE/lib/fixture.sh"
 
@@ -75,6 +86,7 @@ cleanup() {
   $SUDO ip link del va0 2>/dev/null; $SUDO ip link del vb0 2>/dev/null
   $SUDO iptables -D FORWARD -j LANGATE 2>/dev/null; $SUDO iptables -F LANGATE 2>/dev/null; $SUDO iptables -X LANGATE 2>/dev/null
   nat_rules -D 2>/dev/null
+  stun_rules -D 2>/dev/null
   fixture_cleanup
 }
 trap cleanup EXIT
@@ -213,6 +225,67 @@ topo_nat() {
 move_nat() { :; }
 # Close B's public address: now both sides are behind NAT.
 close_nat() { $SUDO iptables -D LANGATE -s 10.88.1.0/24 -d 10.88.2.1 -m conntrack --ctstate DNAT -j ACCEPT; }
+# natrtc: the nat topology plus a STUN server in the root namespace. B's
+# queries to it are source-NATed to B's public address, as a home or cloud
+# NAT would map them, so B's server-reflexive candidate is 10.66.0.2.
+stun_rules() { # $1 = -A or -D
+  $SUDO iptables -t nat "$1" INPUT -s 10.88.2.1 -p udp --dport "$STUN_PORT" -j SNAT --to-source "$NAT_PUB"
+}
+STUN_PID=""
+topo_natrtc() {
+  topo_nat
+  stun_rules -D 2>/dev/null
+  stun_rules -A
+  [ -n "$STUN_PID" ] && $SUDO kill "$STUN_PID" 2>/dev/null
+  # A minimal RFC 5389 server: a Binding success with XOR-MAPPED-ADDRESS.
+  "$PYV" -I -c '
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+while True:
+    d, (ip, port) = s.recvfrom(2048)
+    if len(d) < 20 or struct.unpack("!H", d[:2])[0] != 0x0001 or d[4:8] != b"\x21\x12\xa4\x42":
+        continue
+    addr = struct.unpack("!I", socket.inet_aton(ip))[0] ^ 0x2112A442
+    attr = struct.pack("!HHBBHI", 0x0020, 8, 0, 1, port ^ 0x2112, addr)
+    s.sendto(struct.pack("!HH", 0x0101, len(attr)) + d[4:20] + attr, (ip, port))
+' "$STUN_PORT" &
+  STUN_PID=$!; PIDS+=("$STUN_PID"); sleep 0.5
+  # The instrument: STUN from B maps to B's public address, from A to A's own.
+  local q='import os,socket,struct,sys
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3)
+s.sendto(struct.pack("!HHI",1,0,0x2112A442)+os.urandom(12),("10.88.2.254",int(sys.argv[1])))
+d=s.recv(2048);print(socket.inet_ntoa(struct.pack("!I",struct.unpack("!I",d[28:32])[0]^0x2112A442)))'
+  local mb ma
+  mb=$(nsx lanB "$PYV" -I -c "$q" "$STUN_PORT" 2>&1)
+  ma=$(nsx lanA "$PYV" -I -c "$q" "$STUN_PORT" 2>&1)
+  [ "$mb" = "$NAT_PUB" ] || refuse "natrtc: STUN does not map B to its public address ($mb)"
+  [ "$ma" = 10.88.1.1 ] || refuse "natrtc: STUN does not map A to its own address ($ma)"
+}
+move_natrtc() { :; }
+# The learn phase's link is WebRTC, not relayed: A's daemon describes its
+# path by an ICE candidate pair (only a WebRTC link has one) to B's public
+# address.
+on_webrtc() {
+  asA timeout 15 "$BIN" reach boxb --timeout 5 --json > "$WORK/natrtc-reach.json" 2>&1
+  "$PYV" -I - "$WORK/natrtc-reach.json" "$NAT_PUB" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+docs = [json.loads(l) for l in raw.splitlines() if l.strip().startswith("{")]
+def walk(v):
+    if isinstance(v, dict):
+        yield v
+        for x in v.values():
+            yield from walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from walk(x)
+paths = [d for doc in docs for d in walk(doc) if "cand" in d]
+good = [p for p in paths if not p.get("relay") and "srflx" in p["cand"] and sys.argv[2] in str(p.get("remote"))]
+print(good[0]["cand"] + " to " + str(good[0]["remote"]) if good else "no unrelayed ICE pair to %s in: %s" % (sys.argv[2], raw.strip()[:400]))
+sys.exit(0 if good else 1)
+PY
+}
 # A's record of boxb holds the public address of the working path.
 path_kept() {
   local deadline=$(( $(date +%s) + 60 ))
@@ -327,20 +400,25 @@ run_scenario() {
 
   say "$name: learn (server up)"
   unblock_server
-  start_daemons
+  # natrtc: no direct QUIC in the learn phase, so the link is WebRTC.
+  if [ "$name" = natrtc ]; then start_daemons TUNLION_DIRECT=0; else start_daemons; fi
   if learned; then ok "$name/learn: both sides remembered the other (key + addresses)"; else bad "$name/learn: no lan hello was exchanged"; fi
-  if [ "$name" = nat ]; then
+  if [ "$name" = nat ] || [ "$name" = natrtc ]; then
     if path_kept; then
-      ok "nat/path-kept: A remembered boxb's public address $NAT_PUB, which B's hello never listed"
+      ok "$name/path-kept: A remembered boxb's public address $NAT_PUB, which B's hello never listed"
     else
-      bad "nat/path-kept: no path to $NAT_PUB in A's lan-peers.json"
-      grep -h "direct\|warm-hold" "$WORK/upA.log" | tail -5 | sed 's/^/  upA: /'
+      bad "$name/path-kept: no path to $NAT_PUB in A's lan-peers.json"
+      grep -h "direct\|warm-hold\|route:" "$WORK/upA.log" | tail -5 | sed 's/^/  upA: /'
     fi
     if grep -q "\"$NAT_PUB\"" "$DA/lan-peers.json" && "$PYV" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(1 if any(a["ip"]==sys.argv[2] for a in v["boxb"]["addrs"]) else 0)' "$DA/lan-peers.json" "$NAT_PUB"; then
-      ok "nat/not-in-hello: the public address is only the path, not a hello address"
+      ok "$name/not-in-hello: the public address is only the path, not a hello address"
     else
-      bad "nat/not-in-hello: the public address is not (only) the remembered path"
+      bad "$name/not-in-hello: the public address is not (only) the remembered path"
     fi
+  fi
+  if [ "$name" = natrtc ]; then
+    if w=$(on_webrtc); then ok "natrtc/on-webrtc: the link the path came from is WebRTC, ICE $w"
+    else bad "natrtc/on-webrtc: the learn-phase link was not an unrelayed WebRTC link ($w)"; fi
   fi
   stop_daemons
 
