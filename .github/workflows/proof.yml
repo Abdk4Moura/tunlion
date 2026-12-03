@@ -72,6 +72,8 @@ jobs:
         run: python3 proofs/lan_discovery_model.py --self-test
       - name: Local discovery vectors match the independent Python implementation
         run: python3 crates/tunlion-lan/vectors/gen_vectors.py | diff - crates/tunlion-lan/vectors/v1.json
+      - name: Owner-proof vectors match the independent Python implementation
+        run: python3 crates/tunlion-owner-proof/vectors/gen_vectors.py | diff - crates/tunlion-owner-proof/vectors/v1.json
       - name: Bootstrap card (fc1) reference codec and vectors
         run: python3 proofs/card_vectors.py --check
       - name: Access objects reference codec and vectors (tunlion-objects replays them)

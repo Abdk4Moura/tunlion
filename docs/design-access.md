@@ -130,8 +130,11 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 Any one of these is enough:
 
 1. **Passkeys or security keys**, as many as you like (Mac Touch ID, iPhone,
-   iPad, YubiKey). Each use needs your fingerprint or face. An iCloud-synced
-   passkey counts as one key, and the UI says so.
+   iPad, YubiKey). Each use needs a touch (user presence); a PIN or
+   biometric (user verification) is accepted but not required, because
+   physical access to the key is the boundary and anything more is theatre
+   (a self-hoster may opt in to requiring it). An iCloud-synced passkey
+   counts as one key, and the UI says so.
 2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
    an owner key, protected by their login.
 3. **Recovery phrase**, on paper. It is **required until at least one passkey
