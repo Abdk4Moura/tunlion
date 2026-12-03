@@ -446,25 +446,26 @@ pub(crate) async fn send_cmd(
         }
     }
 
-    // A send to a paired device first asks the local daemon for its live
-    // direct link to that device (send_warm.rs). When there is one, the send
-    // rides it and builds no link of its own unless that link fails; when
-    // there is not, nothing changes. Fleet siblings, codes and --relay keep
-    // their own paths. Asked before anything is offered, so a miss is free.
+    // A send to a device, paired or a fleet sibling, first asks the local
+    // daemon for its live direct link to that device (send_warm.rs). When
+    // there is one, the send rides it and builds no link of its own unless
+    // that link fails; when there is not, nothing changes. Codes and --relay
+    // keep their own paths. Asked before anything is offered, so a miss is
+    // free.
+    let warm_name: Option<String> = to
+        .as_deref()
+        .filter(|_| !use_code && !relay)
+        .and_then(|t| daemon_link_name(t, &devices_load(), fleet_indexed_name));
+    let send_ids: Vec<String> = outgoing.iter().map(|o| o.id.clone()).collect();
     let mut warm: Option<crate::send_warm::WarmSendLink> = None;
-    if let Some(t) = to.as_deref().filter(|t| !use_code && !relay && !fleet_indexed_name(t)) {
-        if let Some((n, _)) = devices_load().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(t)) {
-            let ids: Vec<String> = outgoing.iter().map(|o| o.id.clone()).collect();
-            warm = crate::send_warm::try_send_link(&n, &ids, false).await;
-            if let Some(w) = warm.as_ref() {
-                // The daemon's link may carry other sends to the same device:
-                // its own sid range keeps the receiver from mixing streams.
-                for (i, o) in outgoing.iter_mut().enumerate() {
-                    o.sid = w.sid_base + i as u32;
-                }
-            }
-        }
+    if let Some(n) = warm_name.as_deref() {
+        warm = crate::send_warm::try_send_link(n, &send_ids, false).await;
     }
+    // The daemon may hold a link that is not direct (a relay). Only direct
+    // links are taken while the server works, because the send's own build
+    // may do better; with the server unreachable it cannot build anything,
+    // so that link is asked for below instead of giving up (#930).
+    let may_ride_any = warm.is_none() && warm_name.is_some() && ctl::daemon_present().await;
     // What "nobody connected" means depends on who we were waiting for. Only a
     // code can be opened in a browser; a device name is another tunlion.
     let peer_hint = no_peer_hint(to.as_deref(), use_code, room.as_deref());
@@ -492,16 +493,26 @@ pub(crate) async fn send_cmd(
     // the local network while the server works.
     let mut lan_svc: Option<filament_transport::lan::LanService> = None;
     let mut lan_offline = false;
-    // Bounded when something else can reach the device without the server:
-    // its remembered local addresses, or the daemon's warm link.
-    let server_optional = lan_target.is_some() || warm.is_some();
+    // Bounded when something else may reach the device without the server:
+    // its remembered local addresses, or a link the local daemon holds.
+    let server_optional = lan_target.is_some() || warm.is_some() || may_ride_any;
     let bounded = |d: u64| Duration::from_secs(if server_optional { d } else { 3600 });
+    // Why the server could not be used, kept for the case where nothing else
+    // reaches the device either: then it is this send's error, as before.
+    let mut server_err: Option<anyhow::Error> = None;
     let room = match room {
         Some(r) => r,
         None => match tokio::time::timeout(bounded(5), net::fetch_auto_room(&transport_context, server)).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) | Err(_) if server_optional => {
+            Ok(Err(e)) if server_optional => {
                 ui::debug("lan: no room from the server; trying the local network too");
+                server_err = Some(e);
+                lan_offline = true;
+                String::new()
+            }
+            Err(_) if server_optional => {
+                ui::debug("lan: no room from the server; trying the local network too");
+                server_err = Some(anyhow::anyhow!("the tunlion server did not answer"));
                 lan_offline = true;
                 String::new()
             }
@@ -511,13 +522,37 @@ pub(crate) async fn send_cmd(
     };
     let mut sio = match tokio::time::timeout(bounded(12), net::connect_signaling(&transport_context, server, tx.clone())).await {
         Ok(Ok(c)) => c,
-        Ok(Err(_)) | Err(_) if server_optional => {
+        Ok(Err(e)) if server_optional => {
+            server_err.get_or_insert(e);
+            lan_offline = true;
+            filament_signal::Client::offline().await?
+        }
+        Err(_) if server_optional => {
+            server_err.get_or_insert_with(|| anyhow::anyhow!("the tunlion server did not answer"));
             lan_offline = true;
             filament_signal::Client::offline().await?
         }
         Ok(Err(e)) => return Err(e),
         Err(_) => anyhow::bail!("the tunlion server did not answer"),
     };
+    if lan_offline && may_ride_any {
+        if let Some(n) = warm_name.as_deref() {
+            warm = crate::send_warm::try_send_link(n, &send_ids, true).await;
+        }
+    }
+    if let Some(w) = warm.as_ref() {
+        // The daemon's link may carry other sends to the same device: its own
+        // sid range keeps the receiver from mixing streams.
+        for (i, o) in outgoing.iter_mut().enumerate() {
+            o.sid = w.sid_base + i as u32;
+        }
+    }
+    if lan_offline && warm.is_none() && lan_target.is_none() {
+        // Nothing reaches the device without the server.
+        if let Some(e) = server_err {
+            return Err(e);
+        }
+    }
     // Started on the offline stand-in: re-dial the server until it answers,
     // so its return is seen (send_redial.rs).
     let mut redial = crate::send_redial::Redial::new(lan_offline, Instant::now());
@@ -818,7 +853,10 @@ pub(crate) async fn send_cmd(
     let mut warm_link: Option<Arc<crate::send_warm::WarmSendTransport>> = None;
     if let Some(w) = warm.take() {
         match &known_target {
-            Some((n, sec)) if brokered_target.is_none() && !fleet_target => {
+            // A fleet sibling rides it on its brokered secret, which is what a
+            // send that loses the link falls back to; only the experimental
+            // shared fleet channel never adopts it.
+            Some((n, sec)) if !fleet_target => {
                 let t: Arc<dyn Transport> = w.transport.clone();
                 if conn.adopt_warm_link(&w.pid, t.clone(), n, sec, w.route) {
                     w.transport.start(w.pid.clone(), tx.clone());
@@ -3740,6 +3778,17 @@ fn answer_owed(out: &[Outgoing], offered: &mut std::collections::HashSet<String>
     !offered.is_empty() || out.iter().any(|o| o.sent && open(o))
 }
 
+/// The device name to ask the local daemon for a link to, when `to` names a
+/// device it may hold one to: a paired device (its stored name) or a fleet
+/// sibling. Both ride the daemon's link the same way (#930).
+fn daemon_link_name(to: &str, devices: &[(String, String)], fleet_indexed: impl Fn(&str) -> bool) -> Option<String> {
+    devices
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(to))
+        .map(|(n, _)| n.clone())
+        .or_else(|| fleet_indexed(to).then(|| to.to_string()))
+}
+
 #[cfg(test)]
 mod answer_owed_tests {
     use super::{answer_owed, Outgoing};
@@ -3950,5 +3999,22 @@ mod exit_drain_tests {
         let (t, drains) = slow_tail();
         assert!(!finishes_within(&[], &t, Duration::from_millis(300)).await);
         assert_eq!(drains.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod daemon_link_name_tests {
+    use super::daemon_link_name;
+
+    /// A fleet sibling, which holds no pair secret, is a device the daemon
+    /// may hold a link to, exactly like a paired one (#930). Before, a fleet
+    /// sibling never asked and met its peer on the server.
+    #[test]
+    fn paired_devices_and_fleet_siblings_both_ask_the_daemon() {
+        let devices = vec![("Laptop".to_string(), "ab".repeat(32))];
+        let fleet = |n: &str| n.eq_ignore_ascii_case("charlie");
+        assert_eq!(daemon_link_name("laptop", &devices, fleet).as_deref(), Some("Laptop"), "the stored name");
+        assert_eq!(daemon_link_name("charlie", &devices, fleet).as_deref(), Some("charlie"));
+        assert_eq!(daemon_link_name("stranger", &devices, fleet), None);
     }
 }

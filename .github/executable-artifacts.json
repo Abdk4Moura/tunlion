@@ -133,6 +133,17 @@
       ]
     },
     {
+      "path": "cli/tests/fleet-send-serverless-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/fuzz/tunlion bash cli/tests/fleet-send-serverless-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/send-warm-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/fuzz/tunlion bash cli/tests/send-warm-gates.sh",
@@ -638,6 +649,7 @@
         "cli/tests/expiry-race-gates.sh",
         "cli/tests/fleet-automesh-gates.sh",
         "cli/tests/fleet-cert-gates.sh",
+        "cli/tests/fleet-send-serverless-gates.sh",
         "cli/tests/fleet-trust-gates.sh",
         "cli/tests/forward-refusal-gates.sh",
         "cli/tests/access-length-gates.sh",
