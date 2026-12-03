@@ -1206,6 +1206,63 @@ fn is_queued_claim(c: &StoredJoinCode) -> bool {
 /// Turn this run's claims into queued claims: still bound to the same device,
 /// no longer released by this run, and usable for up to a day so the device
 /// can fetch its bundle once its Enrol is confirmed.
+/// How often an unacknowledged join bundle is sent again, and how long the
+/// owner keeps trying before it reports the device as not delivered.
+pub(crate) const BUNDLE_RESEND_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const BUNDLE_DELIVERY_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a joiner stays after acknowledging, to answer a resent bundle
+/// whose first acknowledgement was lost.
+pub(crate) const JOIN_ACK_LINGER: Duration = Duration::from_secs(6);
+
+/// A sealed join bundle on its way to one joiner (signaling peer `peer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BundleDelivery {
+    pub(crate) peer: String,
+    /// Names this exact bundle; the joiner's acknowledgement must repeat it.
+    pub(crate) id: String,
+    pub(crate) acked: bool,
+}
+
+/// The name of one sealed bundle: a hash of its nonce and ciphertext. Pure.
+pub(crate) fn bundle_id(nonce: &[u8; 12], ct: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tunlion/mesh-join-bundle-id/v1\0");
+    h.update(nonce);
+    h.update(ct);
+    hex::encode(&h.finalize()[..16])
+}
+
+/// Mark the delivery an acknowledgement is for: from that joiner, naming that
+/// bundle. Anything else binds nothing. Pure.
+pub(crate) fn bind_join_ack(deliveries: &mut [BundleDelivery], from: &str, data: &Value) -> bool {
+    if data["type"].as_str() != Some("mesh-join-ack") {
+        return false;
+    }
+    let Some(id) = data["bundle"].as_str() else { return false };
+    match deliveries.iter_mut().find(|d| d.peer == from && d.id == id) {
+        Some(d) => {
+            d.acked = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Which deliveries to send again when the resend interval has passed. Pure.
+pub(crate) fn bundles_to_resend(deliveries: &[BundleDelivery], since_last_send: Duration) -> Vec<usize> {
+    if since_last_send < BUNDLE_RESEND_EVERY {
+        return Vec::new();
+    }
+    deliveries.iter().enumerate().filter(|(_, d)| !d.acked).map(|(i, _)| i).collect()
+}
+
+/// Whether a joiner that activated may stop: only after its linger, so a
+/// resent bundle (its acknowledgement lost) is still answered. Pure.
+pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, now: Instant) -> bool {
+    activated && linger_until.is_some_and(|t| now >= t)
+}
+
 fn queue_join_code_claims(
     config_dir: &Path,
     claimed: &[(String, String)],
@@ -2872,19 +2929,11 @@ pub(crate) async fn owner_cmd(
                 .ok();
             }
 
-            let remaining_codes = if to_deliver.is_empty() {
-                active_join_codes(&config_dir, now_utc_secs())?.len()
-            } else {
-                let used_list: Vec<(String, String)> = to_deliver
-                    .iter()
-                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                    .collect();
-                let remaining = burn_join_codes(&config_dir, &used_list, now_utc_secs())?;
-                let _ = crate::ctl::try_access_sync().await;
-                remaining
-            };
-
+            // Seal each bundle once; send it, and send it again until the
+            // joiner acknowledges THAT bundle or the deadline passes.
             let all_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
+            let mut deliveries: Vec<BundleDelivery> = Vec::with_capacity(to_deliver.len());
+            let mut messages: Vec<Value> = Vec::with_capacity(to_deliver.len());
             for j in &to_deliver {
                 let (nonce, ct) = seal_mesh_join_bundle(
                     &slots[j.slot_idx].parsed,
@@ -2893,38 +2942,75 @@ pub(crate) async fn owner_cmd(
                     &j.device_pub,
                     &all_frames,
                 )?;
-                sio.emit(
-                    "signal",
-                    json!({
-                        "to": j.peer_id,
-                        "data": {
-                            "type": "mesh-join-bundle",
-                            "channel": j.channel,
-                            "nonce": hex::encode(nonce),
-                            "bundle": URL_SAFE_NO_PAD.encode(&ct),
-                        }
-                    }),
-                )
-                .await
-                .ok();
+                let id = bundle_id(&nonce, &ct);
+                messages.push(json!({
+                    "to": j.peer_id,
+                    "data": {
+                        "type": "mesh-join-bundle",
+                        "channel": j.channel,
+                        "id": id,
+                        "nonce": hex::encode(nonce),
+                        "bundle": URL_SAFE_NO_PAD.encode(&ct),
+                    }
+                }));
+                deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, acked: false });
             }
-
-            // Linger briefly so joiners can acknowledge receipt of their sealed bundle.
-            let mut acked: BTreeSet<String> = BTreeSet::new();
-            let ack_deadline = Instant::now() + Duration::from_secs(5);
-            while acked.len() < to_deliver.len() && Instant::now() < ack_deadline {
-                let rem = ack_deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(rem, rx.recv()).await {
+            for m in &messages {
+                sio.emit("signal", m.clone()).await.ok();
+            }
+            let delivery_deadline = Instant::now() + BUNDLE_DELIVERY_DEADLINE;
+            let mut last_send = Instant::now();
+            while deliveries.iter().any(|d| !d.acked) && Instant::now() < delivery_deadline {
+                let wait = BUNDLE_RESEND_EVERY
+                    .min(delivery_deadline.saturating_duration_since(Instant::now()));
+                match tokio::time::timeout(wait, rx.recv()).await {
                     Ok(Some(Ev::Signal(v))) => {
-                        if v["data"]["type"].as_str() == Some("mesh-join-ack") {
-                            if let Some(from) = v["from"].as_str() {
-                                acked.insert(from.to_string());
-                            }
+                        if let Some(from) = v["from"].as_str() {
+                            bind_join_ack(&mut deliveries, from, &v["data"]);
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(Some(_)) | Err(_) => {}
+                    Ok(None) => break,
                 }
+                let resend = bundles_to_resend(&deliveries, last_send.elapsed());
+                if !resend.is_empty() {
+                    for i in resend {
+                        sio.emit("signal", messages[i].clone()).await.ok();
+                    }
+                    last_send = Instant::now();
+                }
+            }
+            let delivered: Vec<&VerifiedJoiner> = to_deliver
+                .iter()
+                .zip(&deliveries)
+                .filter(|(_, d)| d.acked)
+                .map(|(j, _)| *j)
+                .collect();
+            let undelivered: Vec<&VerifiedJoiner> = to_deliver
+                .iter()
+                .zip(&deliveries)
+                .filter(|(_, d)| !d.acked)
+                .map(|(j, _)| *j)
+                .collect();
+            // A delivered code is spent. An undelivered one stays reserved for
+            // its device: its Enrol is signed, so a rerun of `tunlion join`
+            // gets the bundle without signing again.
+            let reserve: Vec<(String, String)> = undelivered
+                .iter()
+                .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                .collect();
+            queue_join_code_claims(&config_dir, &reserve, &run_token, now_utc_secs())?;
+            let remaining_codes = if delivered.is_empty() {
+                active_join_codes(&config_dir, now_utc_secs())?.len()
+            } else {
+                let used_list: Vec<(String, String)> = delivered
+                    .iter()
+                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                    .collect();
+                burn_join_codes(&config_dir, &used_list, now_utc_secs())?
+            };
+            if !to_deliver.is_empty() {
+                let _ = crate::ctl::try_access_sync().await;
             }
 
             let details = |js: &[&VerifiedJoiner]| -> Vec<Value> {
@@ -2936,25 +3022,38 @@ pub(crate) async fn owner_cmd(
                 to_queue.iter().chain(to_wait.iter()).copied().collect();
             if json_output {
                 ui::json_out(&json!({
-                    "ok": true,
+                    "ok": undelivered.is_empty(),
                     "action": "accept-join",
                     "mesh_id": hash_id(&root),
-                    "enrolled_devices": to_deliver.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
-                    "enrolled_details": details(&to_deliver),
+                    "enrolled_devices": delivered.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
+                    "enrolled_details": details(&delivered),
+                    "undelivered_details": details(&undelivered),
                     "queued_details": details(&awaiting),
                     "newly_queued": queued_now.iter().map(device_id).collect::<Vec<_>>(),
                     "remaining_join_codes": remaining_codes,
                 }));
             } else {
-                if !to_deliver.is_empty() {
+                if !delivered.is_empty() {
                     ui::say(&format!(
                         "{} Enrolled {} device(s)",
                         ui::paint(ui::Tone::Ok, "ok"),
-                        to_deliver.len()
+                        delivered.len()
                     ));
-                    for j in &to_deliver {
+                    for j in &delivered {
                         ui::say(&format!("  enrolled: {} ({})", j.name, device_id(&j.device_pub)));
                     }
+                }
+                if !undelivered.is_empty() {
+                    ui::say(&format!(
+                        "{} {} device(s) did not confirm receiving their bundle:",
+                        ui::paint(ui::Tone::Warn, "not delivered"),
+                        undelivered.len()
+                    ));
+                    for j in &undelivered {
+                        ui::say(&format!("  {} ({})", j.name, device_id(&j.device_pub)));
+                    }
+                    ui::say("  Their codes stay reserved for them: run `tunlion join <code>` again on each,");
+                    ui::say("  with `tunlion owner accept-join` running here.");
                 }
                 if !awaiting.is_empty() {
                     ui::say(&format!(
@@ -2972,6 +3071,10 @@ pub(crate) async fn owner_cmd(
                         "  pending:  {remaining_codes} join code(s) still open"
                     ));
                 }
+            }
+            if !undelivered.is_empty() {
+                // Said above (or in the JSON): exit as a delivery that did not land.
+                return Err(crate::exit_codes::reported(ExitKind::Network));
             }
             Ok(())
         }
@@ -3029,8 +3132,15 @@ pub(crate) async fn join_mesh_cmd(
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut activated_frames_len = 0usize;
     let mut enrolled_by_owner = false;
+    // The bundle we activated from, and when we may leave: we stay a few
+    // seconds to acknowledge it again if the owner resends (the first
+    // acknowledgement can be lost).
+    let mut activated_bundle: Option<(String, String)> = None;
+    let mut linger_until: Option<Instant> = None;
 
-    while started.elapsed() < deadline && !enrolled_by_owner {
+    while (started.elapsed() < deadline || enrolled_by_owner)
+        && !joiner_may_leave(enrolled_by_owner, linger_until, Instant::now())
+    {
         tokio::select! {
             _ = tick.tick() => {
                 if !joined {
@@ -3133,6 +3243,21 @@ pub(crate) async fn join_mesh_cmd(
                                 ));
                             }
                             Some("mesh-join-bundle") => {
+                                let id = data["id"].as_str().unwrap_or_default().to_string();
+                                if let Some((ref peer, ref got)) = activated_bundle {
+                                    // A resend of the bundle we already hold:
+                                    // acknowledge it again, nothing else.
+                                    if *peer == from && *got == id {
+                                        let _ = sio.emit(
+                                            "signal",
+                                            json!({
+                                                "to": from,
+                                                "data": { "type": "mesh-join-ack", "channel": channel, "bundle": id },
+                                            }),
+                                        ).await;
+                                    }
+                                    continue;
+                                }
                                 let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
                                     continue;
                                 };
@@ -3171,9 +3296,11 @@ pub(crate) async fn join_mesh_cmd(
                                     "signal",
                                     json!({
                                         "to": from,
-                                        "data": { "type": "mesh-join-ack", "channel": channel },
+                                        "data": { "type": "mesh-join-ack", "channel": channel, "bundle": id },
                                     }),
                                 ).await;
+                                activated_bundle = Some((from.clone(), id));
+                                linger_until = Some(Instant::now() + JOIN_ACK_LINGER);
                             }
                             _ => {}
                         }
@@ -4282,5 +4409,33 @@ mod tests {
         assert_eq!(pending_note(&e, 1_000 + 7200).as_deref(), Some("queued 2h ago"));
         e.queued_at = None;
         assert_eq!(pending_note(&e, 5), None);
+    }
+
+    #[test]
+    fn join_bundle_delivery_needs_a_bound_ack_resends_and_lingers() {
+        let mut ds = vec![
+            BundleDelivery { peer: "p1".into(), id: "b1".into(), acked: false },
+            BundleDelivery { peer: "p2".into(), id: "b2".into(), acked: false },
+        ];
+        // Unbound acknowledgements bind nothing: no id, another bundle's id,
+        // the right id from another peer, or another message type.
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b2"})));
+        assert!(!bind_join_ack(&mut ds, "p2", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-pending", "bundle": "b1"})));
+        assert!(ds.iter().all(|d| !d.acked), "nothing reported delivered without its ack");
+        // Unacked bundles are sent again once the interval passed, not before.
+        assert!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY / 2).is_empty());
+        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![0, 1]);
+        assert!(bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
+        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![1]);
+        // A joiner that activated stays until its linger passes.
+        let now = Instant::now();
+        assert!(!joiner_may_leave(false, None, now));
+        assert!(!joiner_may_leave(true, Some(now + JOIN_ACK_LINGER), now));
+        assert!(joiner_may_leave(true, Some(now), now));
+        // Bundle ids name the exact bytes.
+        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
+        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));
     }
 }
