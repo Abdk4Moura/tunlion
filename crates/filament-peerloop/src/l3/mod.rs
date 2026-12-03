@@ -858,6 +858,7 @@ impl L3 {
         peer_ip: IpAddr,
         peer_ip_v4: Option<IpAddr>,
         relation: PeerRelation,
+        device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
         if !t.supports_datagrams() {
@@ -889,7 +890,7 @@ impl L3 {
             self.refresh_hosts().await;
         }
         // The gate learns the peer before its first packet can arrive.
-        self.gate.peer_up(pid, petname, ips.clone(), relation);
+        self.gate.peer_up(pid, petname, ips.clone(), relation, device_key);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
         // each packet passes the inbound gate, then the TUN demuxes by dest).
         let tun = self.tun.clone();
@@ -1314,9 +1315,10 @@ impl MeshTunnel for L3 {
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
         relation: PeerRelation,
+        device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
-        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), relation, t).await
+        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), relation, device_key, t).await
     }
     fn set_peer_relation(&self, pid: &str, relation: PeerRelation) {
         self.gate.set_relation(pid, relation)
@@ -2387,7 +2389,7 @@ mod tests {
         let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
 
         // A verified dual-stack peer installs BOTH families, one pump for the link.
-        l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, None, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(map.contains_host(&v6), "v6 route installed");
@@ -2399,7 +2401,7 @@ mod tests {
         // retracted and only the new pair remains, still one pump.
         let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
         let v4b: IpAddr = "198.18.9.9".parse().unwrap();
-        l3.add_peer("pidA", "alice", v6b, Some(v4b), PeerRelation::Member, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6b, Some(v4b), PeerRelation::Member, None, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(!map.contains_host(&v6) && !map.contains_host(&v4), "stale pair retracted on re-key");
@@ -2440,14 +2442,14 @@ mod tests {
             let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
             let v4: IpAddr = "198.18.5.6".parse().unwrap();
             let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, t).await;
+            l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, None, t).await;
             // addr_of returns v6; addr_v4_of returns v4
             assert_eq!(l3.addr_of("alice").await, Some("fdf1:1af7:c30d::1".parse().unwrap()));
             assert_eq!(l3.addr_v4_of("alice").await, Some("198.18.5.6".parse().unwrap()));
             // v6-only peer: addr_v4_of returns None
             let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
             let t2: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidB", "bob", v6b, None, PeerRelation::Member, t2).await;
+            l3.add_peer("pidB", "bob", v6b, None, PeerRelation::Member, None, t2).await;
             assert_eq!(l3.addr_v4_of("bob").await, None);
         });
     }
@@ -2466,8 +2468,8 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Both registered under same name, different pids
-            l3.add_peer("pidA", "host1", v6a, Some(v4a), PeerRelation::Member, ta).await;
-            l3.add_peer("pidB", "host1", v6b, Some(v4b), PeerRelation::Member, tb).await;
+            l3.add_peer("pidA", "host1", v6a, Some(v4a), PeerRelation::Member, None, ta).await;
+            l3.add_peer("pidB", "host1", v6b, Some(v4b), PeerRelation::Member, None, tb).await;
             // Both addresses are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
@@ -2501,8 +2503,8 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Different case names
-            l3.add_peer("pidA", "Host1", v6a, None, PeerRelation::Member, ta).await;
-            l3.add_peer("pidB", "host1", v6b, None, PeerRelation::Member, tb).await;
+            l3.add_peer("pidA", "Host1", v6a, None, PeerRelation::Member, None, ta).await;
+            l3.add_peer("pidB", "host1", v6b, None, PeerRelation::Member, None, tb).await;
             // Both are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
@@ -2632,8 +2634,8 @@ mod peerlink_tests {
         assert!(a.is_userspace() && b.is_userspace());
 
         let (ab, ba) = TestLink::pair();
-        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, PeerRelation::Member, ab).await;
-        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, PeerRelation::Member, ba).await;
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, PeerRelation::Member, None, ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, PeerRelation::Member, None, ba).await;
 
         // A real listener on B's overlay address, accepting exactly one request
         // and answering 401 Unauthorized.

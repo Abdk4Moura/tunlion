@@ -849,8 +849,9 @@ impl RecvServers for CoreServers {
         _muxes: &mut HashMap<String, Arc<Mux>>,
         _l2_enabled: bool,
         _parked: &mut Vec<filament_peerloop::recv::dispatch::ParkedOpen>,
-    ) {
+    ) -> bool {
         refuse_control(conn, &pid, v, "exec-open").await;
+        false
     }
     async fn ssh_sign(
         &mut self,

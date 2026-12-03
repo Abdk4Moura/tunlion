@@ -36,6 +36,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
         _v6: IpAddr,
         _v4: Option<Ipv4Addr>,
         _relation: crate::conn::PeerRelation,
+        _device_key: Option<[u8; 32]>,
         _t: Arc<dyn Transport>,
     ) {
     }

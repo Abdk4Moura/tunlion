@@ -49,7 +49,11 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 #[cfg(unix)]
+                ref store_lane,
+                #[cfg(unix)]
                 ref read_lane,
+                #[cfg(unix)]
+                ref access_cache,
                 #[cfg(unix)]
                 ref mut read_seqs,
                 #[cfg(unix)]
@@ -65,6 +69,8 @@ impl RecvLoop<'_> {
             mesh: MeshState {
                 #[cfg(unix)]
                 ref l3,
+                #[cfg(all(unix, feature = "mesh"))]
+                ref l3_verified,
                 #[cfg(unix)]
                 ref mut l3_status_json,
                 ..
@@ -98,6 +104,65 @@ impl RecvLoop<'_> {
                     // scan below), so the reply means it is done.
                     *revocation_sweep_now = true;
                     revocation_waiters.push(req);
+                } else if matches!(&req.kind, ReqKind::AccessSync) {
+                    let config_dir = host.config_dir();
+                    let self_key = host.device_pubkey_bytes();
+                    let mut connected: Vec<(String, [u8; 32])> = Vec::new();
+                    for (pid, l) in &conn.links {
+                        if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                            continue;
+                        }
+                        let dk = l.identity_device_pub;
+                        #[cfg(feature = "mesh")]
+                        let dk = dk.or_else(|| l3_verified.get(pid).copied());
+                        if let Some(dk) = dk {
+                            connected.push((pid.clone(), dk));
+                        }
+                    }
+                    let cache = access_cache.clone();
+                    store_lane.write(move || {
+                        if config_dir.as_os_str().is_empty()
+                            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+                        {
+                            return StoreDone::AccessSynced {
+                                req,
+                                newly_cut_devices: Vec::new(),
+                                gossip_messages: Vec::new(),
+                            };
+                        }
+                        match cache.with_store(&config_dir, |ps| {
+                            let now = crate::access_store::now_utc_secs();
+                            let newly_cut_devices = crate::access_store::all_cut_devices(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                now,
+                            );
+                            let live: Vec<(String, [u8; 32])> = connected
+                                .into_iter()
+                                .filter(|(_, k)| !newly_cut_devices.contains(k))
+                                .collect();
+                            let gossip_messages =
+                                crate::access_store::build_gossip_fingerprints(
+                                    ps,
+                                    self_key,
+                                    &live,
+                                    now,
+                                );
+                            Ok((newly_cut_devices, gossip_messages))
+                        }) {
+                            Ok((newly_cut_devices, gossip_messages)) => StoreDone::AccessSynced {
+                                req,
+                                newly_cut_devices,
+                                gossip_messages,
+                            },
+                            Err(_) => StoreDone::AccessSynced {
+                                req,
+                                newly_cut_devices: Vec::new(),
+                                gossip_messages: Vec::new(),
+                            },
+                        }
+                    });
                 } else if matches!(&req.kind, ReqKind::Depart) {
                     // `down` on an ephemeral device: tell the owner it
                     // is leaving over the links held here, so the owner

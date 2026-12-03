@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tunlion_access::filter::{self, Conntrack, Drop, Own};
@@ -32,12 +32,23 @@ use tunlion_access::{
     World, FOREVER,
 };
 
+use crate::access_store::{self, LocalState};
 pub use crate::conn::PeerRelation;
 
 /// The host facts the gate reads, refreshed every few seconds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct HostAccess {
-    /// This device is in a fleet (owner, or a device enrolled into one).
+    /// This device's 32-byte Ed25519 key.
+    pub self_key: Option<[u8; 32]>,
+    /// Verified signed object store. When `Some`, the gate evaluates directly
+    /// from these objects via `access_store::bridge_store`.
+    pub store: Option<Arc<tunlion_objects::Store>>,
+    /// Device-local access state (`last_heard`, `explicit_only`, `never`, etc.).
+    pub local: LocalState,
+    /// Current UTC epoch seconds (combined with `time_floor`).
+    pub now_utc: u64,
+    /// Pre-migration inputs (used only when `store` is `None`, until Step 4
+    /// `tl setup` migrates existing hosts and deletes them).
     pub in_fleet: bool,
     /// This device holds the owner key.
     pub owner_device: bool,
@@ -58,10 +69,13 @@ struct Peer {
     name: String,
     addrs: Vec<IpAddr>,
     relation: PeerRelation,
+    device_key: Option<[u8; 32]>,
 }
 
 /// The engine's inputs, rebuilt whenever a peer or a host fact changes.
 struct View {
+    self_id: String,
+    store_backed: bool,
     objects: Vec<Object>,
     world: World,
     local: BTreeMap<String, Local>,
@@ -94,7 +108,71 @@ pub struct Gate {
 }
 
 impl View {
-    fn build(st: &State, now: i64) -> View {
+    fn build(st: &State, now_mono: i64) -> View {
+        if let Some(store) = &st.host.store {
+            let Some(self_key) = st.host.self_key else {
+                // Present store with unreadable local key fails closed rather
+                // than falling back to legacy host inputs.
+                return View {
+                    self_id: String::new(),
+                    store_backed: true,
+                    objects: Vec::new(),
+                    world: World {
+                        own_mesh: String::new(),
+                        owner_devices: Default::default(),
+                        held_on: Default::default(),
+                        device_groups: Default::default(),
+                        listening: Default::default(),
+                        interfaces: Default::default(),
+                        overlays: st.own.overlays.clone(),
+                        window: 0,
+                    },
+                    local: BTreeMap::new(),
+                    now: 0,
+                };
+            };
+            let self_id = access_store::device_id(&self_key);
+            let now = access_store::effective_now(
+                st.host.now_utc,
+                store,
+                Some(&self_key),
+                &st.host.local,
+            );
+            let listening = [(self_id.clone(), Ports::Any)].into();
+            let interfaces = [(
+                self_id.clone(),
+                Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() },
+            )]
+            .into();
+            let mut b = access_store::bridge_store(
+                store,
+                Some(&self_key),
+                &st.host.local,
+                listening,
+                interfaces,
+                st.own.overlays.clone(),
+                now,
+            );
+            if now == 0 {
+                // Neither RTC nor trusted store floor is available: keep
+                // outsiders fail-closed without mixing uptime and UTC epochs.
+                if let Some(local) = b.local.get_mut(&self_id) {
+                    local.last_heard = -(b.world.window.saturating_add(1));
+                }
+            }
+            return View {
+                self_id,
+                store_backed: true,
+                objects: b.objects,
+                world: b.world,
+                local: b.local,
+                now: now.min(i64::MAX as u64) as i64,
+            };
+        }
+        Self::build_legacy(st, now_mono)
+    }
+
+    fn build_legacy(st: &State, now: i64) -> View {
         let owner = Signer::Credential(OWNER.into());
         let me = Signer::Device(ME.into());
         let mut objects = vec![
@@ -191,14 +269,22 @@ impl View {
             Local { last_heard: now, explicit_only: st.host.explicit_only, ..Local::default() },
         )]
         .into();
-        View { objects, world, local, now }
+        View { self_id: ME.to_string(), store_backed: false, objects, world, local, now }
     }
 
-    fn decide(&self, pid: &str, key: Key) -> bool {
+    fn decide(&self, pid: &str, peer_key: Option<[u8; 32]>, key: Key) -> bool {
+        let subject = if self.store_backed {
+            let Some(dk) = peer_key else {
+                return false;
+            };
+            access_store::device_id(&dk)
+        } else {
+            pid.to_string()
+        };
         let e = Engine::new(&self.objects, &self.local, &self.world, self.now);
         match key {
-            Key::Port(p) => e.port_allowed(ME, pid, p).0,
-            Key::Route(a) => e.decide(ME, pid, &Ask::Route(a)).0,
+            Key::Port(p) => e.port_allowed(&self.self_id, &subject, p).0,
+            Key::Route(a) => e.decide(&self.self_id, &subject, &Ask::Route(a)).0,
         }
     }
 }
@@ -239,9 +325,19 @@ impl Gate {
         st.cache.clear();
     }
 
-    pub fn peer_up(&self, pid: &str, name: &str, addrs: Vec<IpAddr>, relation: PeerRelation) {
+    pub fn peer_up(
+        &self,
+        pid: &str,
+        name: &str,
+        addrs: Vec<IpAddr>,
+        relation: PeerRelation,
+        device_key: Option<[u8; 32]>,
+    ) {
         let mut st = self.lock();
-        st.peers.insert(pid.to_string(), Peer { name: crate::mesh::sanitize_host(name), addrs, relation });
+        st.peers.insert(
+            pid.to_string(),
+            Peer { name: crate::mesh::sanitize_host(name), addrs, relation, device_key },
+        );
         Self::invalidate(&mut st);
     }
 
@@ -302,6 +398,8 @@ impl Gate {
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
                 Some(peer) => {
+                    let peer_addrs = peer.addrs.clone();
+                    let peer_key = peer.device_key;
                     if st.view.is_none() {
                         st.view = Some(View::build(st, now as i64));
                     }
@@ -311,11 +409,14 @@ impl Gate {
                     }
                     let cache = RefCell::new(std::mem::take(&mut st.cache));
                     let ask = |k: Key| {
-                        *cache.borrow_mut().entry((pid.to_string(), k)).or_insert_with(|| view.decide(pid, k))
+                        *cache
+                            .borrow_mut()
+                            .entry((pid.to_string(), k))
+                            .or_insert_with(|| view.decide(pid, peer_key, k))
                     };
                     let v = filter::check(
                         &pid.to_string(),
-                        &peer.addrs,
+                        &peer_addrs,
                         &p,
                         &st.ct,
                         &st.own,
@@ -420,7 +521,7 @@ mod tests {
     fn gate(host: HostAccess, relation: PeerRelation) -> Gate {
         let g = Gate::new(vec![a(ME4)]);
         g.refresh(host, (vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
-        g.peer_up("pid1", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], relation);
+        g.peer_up("pid1", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], relation, None);
         g
     }
 
@@ -489,5 +590,219 @@ mod tests {
         let r = g.report();
         assert_eq!(r["drops"]["laptop"]["source"], 1);
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
+    }
+
+    #[test]
+    fn store_backed_gate_enforces_enrol_publish_grant_route_freeze_and_fail_closed() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{
+            authkey_seed, owner_fingerprint, redeem_bytes, CredKind, Credential, Grant,
+            GrantVerb, Grantee, KeyId, Object, Prefix as ObjPrefix, PublicKey, Signed, Store,
+            Target,
+        };
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        use tunlion_owner_proof::OwnerVerifier;
+
+        fn gen_kp() -> (Ed25519KeyPair, [u8; 32]) {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        }
+        fn sign_p(p: &RecoveryPhrase, obj: Object) -> Vec<u8> {
+            let sk = p.signing_key();
+            Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode()
+        }
+        fn sign_d(kp: &Ed25519KeyPair, dk: [u8; 32], obj: Object) -> Vec<u8> {
+            Signed::sign(obj, PublicKey::ed25519(dk), |m| kp.sign(m).as_ref().to_vec()).encode()
+        }
+
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let root = owner_fingerprint(&phrase.signing_key().public_key());
+        let (me_kp, me_dev) = gen_kp();
+        let (_mem_kp, mem_dev) = gen_kp();
+        let (_ci_kp, ci_dev) = gen_kp();
+        let (_out_kp, out_dev) = gen_kp();
+
+        let v = OwnerVerifier::tunlion();
+        let mut store = Store::new(root);
+        store
+            .insert(
+                &sign_p(
+                    &phrase,
+                    Object::Genesis {
+                        cred: Credential {
+                            kind: CredKind::Phrase,
+                            key: phrase.signing_key().public_key(),
+                            label: "paper".into(),
+                            held_on: None,
+                        },
+                    },
+                ),
+                &v,
+            )
+            .unwrap();
+        store.insert(&sign_p(&phrase, Object::Mesh { window: 3600, until: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: me_dev, until: None }), &v).unwrap();
+        store.insert(&sign_p(&phrase, Object::Enrol { device: mem_dev, until: None }), &v).unwrap();
+
+        // Publish 8096 and grant connect to ci group and outsider.
+        store
+            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), port: 8096 }), &v)
+            .unwrap();
+        store
+            .insert(
+                &sign_d(
+                    &me_kp,
+                    me_dev,
+                    Object::Grant(Grant {
+                        from: Grantee::Group("ci".into()),
+                        verb: GrantVerb::Connect,
+                        target: Target::Service(me_dev, "jellyfin".into()),
+                        until: None,
+                    }),
+                ),
+                &v,
+            )
+            .unwrap();
+        store
+            .insert(&sign_d(&me_kp, me_dev, Object::Pair { subject: out_dev, until: None, introduced_by: None }), &v)
+            .unwrap();
+        store
+            .insert(
+                &sign_d(
+                    &me_kp,
+                    me_dev,
+                    Object::Grant(Grant {
+                        from: Grantee::Device(out_dev),
+                        verb: GrantVerb::Connect,
+                        target: Target::Service(me_dev, "jellyfin".into()),
+                        until: None,
+                    }),
+                ),
+                &v,
+            )
+            .unwrap();
+
+        // Route grant for Everyone (owner-enrolled mem_dev).
+        store
+            .insert(
+                &sign_d(
+                    &me_kp,
+                    me_dev,
+                    Object::Grant(Grant {
+                        from: Grantee::All,
+                        verb: GrantVerb::Route(ObjPrefix::new("10.66.0.0".parse().unwrap(), 24).unwrap()),
+                        target: Target::Device(me_dev),
+                        until: None,
+                    }),
+                ),
+                &v,
+            )
+            .unwrap();
+
+        // AuthKey + real Ed25519 redemption for ci_dev.
+        let key_id: KeyId = [3u8; 8];
+        let secret = [4u8; 16];
+        let ak_kp = Ed25519KeyPair::from_seed_unchecked(&authkey_seed(&key_id, &secret)).unwrap();
+        let ak_pub: [u8; 32] = ak_kp.public_key().as_ref().try_into().unwrap();
+        store
+            .insert(
+                &sign_p(
+                    &phrase,
+                    Object::AuthKey {
+                        key_id,
+                        public: ak_pub,
+                        groups: vec!["ci".into()],
+                        uses: Some(1),
+                        expires: 100_000,
+                        ephemeral: false,
+                    },
+                ),
+                &v,
+            )
+            .unwrap();
+        let proof: [u8; 64] = ak_kp
+            .sign(&redeem_bytes(&key_id, &ci_dev, 11, 1000))
+            .as_ref()
+            .try_into()
+            .unwrap();
+        store
+            .insert(
+                &sign_d(
+                    &me_kp,
+                    me_dev,
+                    Object::Redeem { key_id, device: ci_dev, nonce: 11, at: 1000, proof },
+                ),
+                &v,
+            )
+            .unwrap();
+
+        let g = Gate::new(vec![a(ME4)]);
+        let local = LocalState { last_heard: 2000, ..Default::default() };
+        let host = HostAccess {
+            self_key: Some(me_dev),
+            store: Some(Arc::new(store.clone())),
+            local: local.clone(),
+            now_utc: 2500,
+            ..Default::default()
+        };
+        let ifaces = (
+            vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")],
+            vec!["192.168.1.0/24".parse().unwrap()],
+        );
+        g.refresh(host.clone(), ifaces.clone(), &[a(ME4)]);
+        g.peer_up("mem", "member", vec![a(PEER4)], PeerRelation::Member, Some(mem_dev));
+        g.peer_up("ci", "runner", vec![a("198.18.0.8")], PeerRelation::KeyJoined, Some(ci_dev));
+        g.peer_up("out", "guest", vec![a("198.18.0.9")], PeerRelation::Paired, Some(out_dev));
+        g.peer_up("nokey", "nokey", vec![a("198.18.0.10")], PeerRelation::Paired, None);
+
+        // Owner-enrolled member reaches LAN port 22 and granted route 10.66.0.5.
+        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
+        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("192.168.1.255"), 80)));
+
+        // Key-joined peer reaches granted 8096, denied port 22 and routes.
+        assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)));
+        assert!(!g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 22)));
+        assert!(!g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a("10.66.0.5"), 80)));
+
+        // Paired outsider reaches granted 8096 while heard recently, never routes.
+        assert!(g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a(ME4), 8096)));
+        assert!(!g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a("10.66.0.5"), 80)));
+
+        // Peer without device_key fails closed when store is active.
+        assert!(!g.inbound("nokey", &build::tcp(a("198.18.0.10"), 40000, a(ME4), 8096)));
+
+        // Fail-closed for outsiders when last_heard is older than window (3600s).
+        g.refresh(HostAccess { now_utc: 7000, ..host.clone() }, ifaces.clone(), &[a(ME4)]);
+        assert!(!g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a(ME4), 8096)));
+        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
+
+        // Freeze mem_dev -> all packets from mem are dropped immediately.
+        store.insert(&sign_p(&phrase, Object::Freeze { device: mem_dev }), &v).unwrap();
+        g.refresh(HostAccess { store: Some(Arc::new(store.clone())), ..host.clone() }, ifaces.clone(), &[a(ME4)]);
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
+
+        // When a store is present without self_key, build a fail-closed empty view.
+        let g_nokey = Gate::new(vec![a(ME4)]);
+        g_nokey.refresh(
+            HostAccess {
+                self_key: None,
+                store: Some(Arc::new(store)),
+                in_fleet: true,
+                exposed: [(8096, None)].into_iter().collect(),
+                ..Default::default()
+            },
+            ifaces,
+            &[a(ME4)],
+        );
+        g_nokey.peer_up("mem", "member", vec![a(PEER4)], PeerRelation::Member, Some(mem_dev));
+        assert!(
+            !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
+            "present store without self_key must fail closed, never fall back to legacy"
+        );
     }
 }

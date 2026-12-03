@@ -537,6 +537,14 @@ pub trait HostServices: Send + Sync + 'static {
     fn device_known(&self, _device_pub: &[u8; 32]) -> bool {
         false
     }
+    /// This device's 32-byte Ed25519 public key (used by signed access objects).
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Sign `msg` with this device's Ed25519 private key.
+    fn device_sign_bytes(&self, _msg: &[u8]) -> Result<[u8; 64], String> {
+        Err("no device key".into())
+    }
     /// Seed the owner's self genesis capability header and its ratchet when
     /// this machine has an owner key and the store lacks them. A store WRITE,
     /// so it belongs here; returns whether anything was written.

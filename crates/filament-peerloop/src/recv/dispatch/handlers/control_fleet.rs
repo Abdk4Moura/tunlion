@@ -189,6 +189,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref store_lane,
+                ref access_cache,
                 ..
             },
             mesh: MeshState {
@@ -693,6 +694,30 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
+                        if super::control_links::check_peer_cut(access_cache, host, &ok.device_pub) {
+                            let refusal = crate::refusal::Refusal::new(
+                                crate::refusal::Code::CertRevoked,
+                                None,
+                            );
+                            let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                            refusal.annotate(&mut f);
+                            conn.drop_link_after_refusal(&pid, f);
+                            fleet_pending.remove(&pid);
+                            fleet_verified.remove(&pid);
+                            fleet_standing.forget(&pid);
+                            fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
+                            log.say(&format!(
+                                "refused fleet-hello from {pid}: frozen or removed in access store"
+                            ));
+                            return;
+                        }
+                        super::control_links::queue_gossip_hello_with(
+                            host,
+                            store_lane,
+                            access_cache,
+                            &pid,
+                            ok.device_pub,
+                        );
                     }
                     Err(e) => {
                         log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
@@ -862,6 +887,12 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                ..
+            },
+            reads: StoreReads {
+                ref access_cache,
                 ..
             },
             ..
@@ -923,6 +954,10 @@ impl RecvLoop<'_> {
                                 if overlay_key_refused(
                                     &ports,
                                     host.as_ref(),
+                                    &ann.pubkey,
+                                ) || super::control_links::check_peer_cut(
+                                    access_cache,
+                                    host,
                                     &ann.pubkey,
                                 ) {
                                     log.debug(&format!(
@@ -1038,9 +1073,11 @@ impl RecvLoop<'_> {
                                     ip.into(),
                                     Some(v4.into()),
                                     relation,
+                                    Some(ann.pubkey),
                                     t.clone(),
                                 )
                                 .await;
+                                l3_verified.insert(pid.clone(), ann.pubkey);
                                 log.say_folded(&format!(
                                     "  {} L3 peer {who}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
