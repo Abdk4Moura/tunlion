@@ -415,6 +415,31 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) {
+        let peer_dk = self.peer_device_key(&pid);
+        let sid = l2::wire_sid(&v);
+        if peer_dk.is_some_and(|dk| {
+            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+        }) {
+            if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
+                let refusal =
+                    crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                let mut f =
+                    json!({ "type": "l2-close", "sid": sid, "err": refusal.reason });
+                refusal.annotate(&mut f);
+                let _ = t.send_control(&f).await;
+            }
+            if let Some(dk) = peer_dk {
+                if super::control_links::allow_rate_limited(
+                    &mut self.reads.denied_history_rate,
+                    &pid,
+                    Duration::from_secs(10),
+                ) {
+                    self.record_access_history(dk, "shell", "denied");
+                }
+            }
+            return;
+        }
+        let parked_before = self.parked_opens.len();
         let RecvLoop {
             ref mut ports,
             ref mut conn,
@@ -443,6 +468,25 @@ impl RecvLoop<'_> {
             &mut *parked_opens,
         )
         .await;
+        let opened = sid.is_some_and(|s| {
+            self.pty_bindings
+                .get(&pid)
+                .is_some_and(|m| m.contains_key(&s))
+        });
+        let parked = !opened && self.parked_opens.len() > parked_before;
+        if let Some(dk) = peer_dk {
+            if opened {
+                self.record_access_history(dk, "shell", "allowed");
+            } else if !parked
+                && super::control_links::allow_rate_limited(
+                    &mut self.reads.denied_history_rate,
+                    &pid,
+                    Duration::from_secs(10),
+                )
+            {
+                self.record_access_history(dk, "shell", "denied");
+            }
+        }
     }
 
     /// `Some("exec-open-ack") | Some("exec-close") | Some("exec-alive-ack")`.
@@ -535,6 +579,31 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) -> Result<Step> {
+        let peer_dk = self.peer_device_key(&pid);
+        let sid = l2::wire_sid(&v);
+        if peer_dk.is_some_and(|dk| {
+            super::control_links::check_peer_cut(&self.reads.access_cache, &self.host, &dk)
+        }) {
+            if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
+                let refusal =
+                    crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+                let mut f =
+                    json!({ "type": "l2-close", "sid": sid, "err": refusal.reason });
+                refusal.annotate(&mut f);
+                let _ = t.send_control(&f).await;
+            }
+            if let Some(dk) = peer_dk {
+                if super::control_links::allow_rate_limited(
+                    &mut self.reads.denied_history_rate,
+                    &pid,
+                    Duration::from_secs(10),
+                ) {
+                    self.record_access_history(dk, "shell", "denied");
+                }
+            }
+            return Ok(Step::NextPass);
+        }
+        let parked_before = self.parked_opens.len();
         let RecvLoop {
             ref mut ports,
             ref mut conn,
@@ -549,7 +618,7 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        ports
+        let opened = ports
             .servers
             .open_exec(
                 &mut *conn,
@@ -562,6 +631,20 @@ impl RecvLoop<'_> {
                 &mut *parked_opens,
             )
             .await;
+        let parked = !opened && self.parked_opens.len() > parked_before;
+        if let Some(dk) = peer_dk {
+            if opened {
+                self.record_access_history(dk, "shell", "allowed");
+            } else if !parked
+                && super::control_links::allow_rate_limited(
+                    &mut self.reads.denied_history_rate,
+                    &pid,
+                    Duration::from_secs(10),
+                )
+            {
+                self.record_access_history(dk, "shell", "denied");
+            }
+        }
         Ok(Step::NextPass)
     }
 

@@ -116,6 +116,9 @@ pub enum ReqKind {
     /// the links it ends, and reply `{"ok":true,"closed":<n>}` once done
     /// (see revocation_live.rs). Handled inline in the daemon loop.
     RevocationSync,
+    /// The persistent access object store changed: re-read it, cut any newly
+    /// frozen/removed peers, refresh the L3 gate, and gossip the new objects.
+    AccessSync,
     /// Gracefully restart to pick up an updated binary (`tunlion update`).
     /// Handled INLINE: if supervised (systemd), reply then self-SIGTERM so the
     /// supervisor restarts us cleanly; otherwise decline (don't exit into down).
@@ -175,6 +178,7 @@ impl ReqKind {
             ReqKind::L3State => "L3State",
             ReqKind::Wake => "Wake",
             ReqKind::RevocationSync => "RevocationSync",
+            ReqKind::AccessSync => "AccessSync",
             ReqKind::Reload => "Reload",
             ReqKind::Mount { .. } => "Mount",
             ReqKind::Unmount { .. } => "Unmount",

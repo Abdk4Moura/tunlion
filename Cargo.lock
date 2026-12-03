@@ -3956,7 +3956,9 @@ dependencies = [
  "tokio",
  "tunlion-fleet",
  "tunlion-lan",
+ "tunlion-objects",
  "tunlion-overlay",
+ "tunlion-owner-proof",
  "tunlion-peerloop",
  "tunlion-proto",
  "tunlion-signal",
@@ -3969,6 +3971,15 @@ dependencies = [
  "winfsp-sys",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "tunlion-access"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "sha2 0.11.0",
 ]
 
 [[package]]
@@ -4015,6 +4026,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunlion-objects"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ring",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "tunlion-overlay"
 version = "0.1.0"
 dependencies = [
@@ -4023,6 +4044,23 @@ dependencies = [
  "ring",
  "serde_json",
  "sha2 0.11.0",
+]
+
+[[package]]
+name = "tunlion-owner-proof"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bip39",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
+ "p256",
+ "ring",
+ "serde_json",
+ "sha2 0.10.9",
+ "tunlion-objects",
+ "zeroize",
 ]
 
 [[package]]
@@ -4049,9 +4087,12 @@ dependencies = [
  "sha2 0.11.0",
  "smoltcp",
  "tokio",
+ "tunlion-access",
  "tunlion-fleet",
  "tunlion-lan",
+ "tunlion-objects",
  "tunlion-overlay",
+ "tunlion-owner-proof",
  "tunlion-proto",
  "tunlion-signal",
  "tunlion-transfer",

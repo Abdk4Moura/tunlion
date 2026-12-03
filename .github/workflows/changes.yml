@@ -21,6 +21,9 @@ on:
       rust:
         description: "'false' only when the change provably cannot affect the CLI"
         value: ${{ jobs.classify.outputs.rust }}
+      core_web:
+        description: "'false' only when the change provably cannot affect the CLI or frontend"
+        value: ${{ jobs.classify.outputs.core_web }}
       # test.yml's crate shards (scripts/ci_impact.py). 'false' only when the
       # change provably cannot reach that shard's crates; callers test != 'false'.
       peerloop:
@@ -39,6 +42,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.c.outputs.rust }}
+      core_web: ${{ steps.c.outputs.core_web }}
       peerloop: ${{ steps.c.outputs.peerloop }}
       crates_rest: ${{ steps.c.outputs.crates_rest }}
       windows_crates: ${{ steps.c.outputs.windows_crates }}

@@ -350,25 +350,14 @@ pub async fn spawn_pty_session(
         let mut revoked_reason: Option<String> = None;
 
         loop {
+            // `biased`: a command is applied before output produced after it
+            // was sent. detach(), attach() and feed_input() are messages, so the
+            // shell can answer the fed input while the Detach still waits in
+            // `cmd_rx`; a random pick then routed that answer to the link the
+            // caller had already let go (#918). Commands and ticks are rare, so
+            // polling output last starves nothing.
             tokio::select! {
-                out = orx.recv() => match out {
-                    Some(bytes) => {
-                        push_ring(&mut ring, &bytes, SESSION_BUFFER_CAP);
-                        out_total += bytes.len() as u64;
-                        if let Some(b) = &bind {
-                            for chunk in bytes.chunks(b.transport.max_payload().max(1)) {
-                                if b.transport.send_frame(b.sid, 0, chunk).await.is_err() {
-                                    // The link died under us; treat as a detach so
-                                    // output keeps buffering for a reattach.
-                                    detached_since = Some(Instant::now());
-                                    bind = None;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    None => break, // shell exited
-                },
+                biased;
                 cmd = cmd_rx.recv() => match cmd {
                     Some(SessionCmd::Attach { transport, sid, resume_from }) => {
                         // Replay the buffered output the client has not seen to
@@ -464,6 +453,24 @@ pub async fn spawn_pty_session(
                         break;
                     }
                 }
+                out = orx.recv() => match out {
+                    Some(bytes) => {
+                        push_ring(&mut ring, &bytes, SESSION_BUFFER_CAP);
+                        out_total += bytes.len() as u64;
+                        if let Some(b) = &bind {
+                            for chunk in bytes.chunks(b.transport.max_payload().max(1)) {
+                                if b.transport.send_frame(b.sid, 0, chunk).await.is_err() {
+                                    // The link died under us; treat as a detach so
+                                    // output keeps buffering for a reattach.
+                                    detached_since = Some(Instant::now());
+                                    bind = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => break, // shell exited
+                },
             }
         }
 

@@ -149,6 +149,9 @@ pub(super) struct StoreReads {
     pub(super) ctl_reads: held_reads::ReadBatch<Req>,
     pub(super) read_losses: held_reads::ReadLosses,
     pub(super) lane_watch: held_reads::LaneWatch,
+    pub(super) access_cache: crate::access_store::SharedAccessStore,
+    pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
+    pub(super) denied_history_rate: HashMap<String, Instant>,
 }
 
 /// The signaling self-heal: when the server was last heard, the reconnect
@@ -172,6 +175,8 @@ pub(super) struct MeshState {
     pub(super) l3: Option<Arc<dyn MeshTunnel>>,
     #[cfg(feature = "mesh")]
     pub(super) l3_seen: HashMap<String, Announce>,
+    #[cfg(feature = "mesh")]
+    pub(super) l3_verified: HashMap<String, [u8; 32]>,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     pub(super) l3_status_json: Value,
@@ -209,6 +214,8 @@ pub(super) struct Ticks {
     pub(super) last_route_reconcile: Instant,
     pub(super) last_wg_check: Instant,
     pub(super) last_roster_push: Instant,
+    pub(super) last_gossip: Instant,
+    pub(super) gossip_cursor: usize,
     pub(super) settle_ticks: u32,
 }
 
@@ -304,6 +311,7 @@ impl RecvLoop<'_> {
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.roster_push();
+        self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
         self.warm_hold().await;

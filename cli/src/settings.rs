@@ -77,6 +77,7 @@ pub struct Setting {
 
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
+const EXPLICIT_ONLY_VALS: &[&str] = &["auto", "on", "off"];
 
 pub fn registry() -> &'static [Setting] {
     static R: &[Setting] = &[
@@ -302,6 +303,19 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "L3 backend: auto (kernel TUN when privileged, else userspace netstack), kernel (require the TUN), userspace (zero-privilege netstack; host firewall NOT enforced, expose honored)",
+        },
+        Setting {
+            key: "explicit-only",
+            aliases: &[],
+            store: "explicit-only",
+            kind: Kind::Enum(EXPLICIT_ONLY_VALS),
+            // auto: on for an owner device (the one holding the owner key),
+            // off for the rest of the fleet.
+            default: "auto",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for an owner device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
         },
         Setting {
             key: "warm-peers",

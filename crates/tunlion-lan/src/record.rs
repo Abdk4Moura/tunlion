@@ -5,6 +5,13 @@
 //! work without knowing what it is: whenever two peers link, each tells the
 //! other every address it has on every interface; each keeps those, and later
 //! dials them directly when the server is unreachable.
+//!
+//! An interface list cannot know an address the peer is reached at through a
+//! one-to-one NAT (a cloud VM's public address) or a port forward. So the
+//! record also keeps the far address of the last working direct link to the
+//! peer, its `path`, and dials it at the peer's listener port. That reaches a
+//! peer whose address accepts inbound connections. Two peers that are both
+//! behind NAT still need a rendezvous: neither can be dialed unsolicited.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -18,6 +25,8 @@ pub const MAX_ADDRS: usize = 16;
 pub const MAX_DIAL: usize = 8;
 /// Forget an address not seen or used for this long.
 pub const FORGET_SECS: u64 = 30 * 24 * 3600;
+/// A path seen again within this long is not rewritten to disk.
+pub const PATH_REFRESH_SECS: u64 = 3600;
 
 pub const HELLO_TYPE: &str = "lan-hello";
 
@@ -98,6 +107,9 @@ pub struct Record {
     pub presence_key: Option<[u8; 32]>,
     pub port: u16,
     pub addrs: Vec<Remembered>,
+    /// The far address of the last working direct link to the peer, and
+    /// when it was last seen working (unix seconds). Dialed at `port`.
+    pub path: Option<(IpAddr, u64)>,
 }
 
 impl Record {
@@ -131,33 +143,66 @@ impl Record {
         self.prune(now);
     }
 
+    /// A direct link to the peer is working with its far end at `ip`, at
+    /// `now`. Returns whether the record changed enough to be saved: a new
+    /// address, or the same one last noted more than `PATH_REFRESH_SECS` ago.
+    pub fn learn_path(&mut self, ip: IpAddr, now: u64) -> bool {
+        let ip = ip.to_canonical();
+        if !advertisable(&ip) {
+            return false;
+        }
+        match self.path {
+            Some((p, seen)) if p == ip && now.saturating_sub(seen) < PATH_REFRESH_SECS => false,
+            _ => {
+                self.path = Some((ip, now));
+                true
+            }
+        }
+    }
+
     fn rank(&mut self) {
         self.addrs.sort_by(|a, b| b.ok.cmp(&a.ok).then(b.seen.cmp(&a.seen)).then(a.ip.cmp(&b.ip)));
     }
 
     pub fn prune(&mut self, now: u64) {
         self.addrs.retain(|r| r.seen.max(r.ok) + FORGET_SECS >= now);
+        if self.path.is_some_and(|(_, seen)| seen + FORGET_SECS < now) {
+            self.path = None;
+        }
         self.rank();
         self.addrs.truncate(MAX_ADDRS);
     }
 
-    /// What to dial, best first: proven addresses, then the most recently
-    /// learned.
+    /// What to dial, best first: proven addresses, then the last working
+    /// path at the listener port, then the most recently learned.
     pub fn dial_order(&self) -> Vec<SocketAddr> {
         let mut r = self.clone();
         r.rank();
-        r.addrs.iter().take(MAX_DIAL).map(|a| SocketAddr::new(a.ip, a.port)).collect()
+        let mut out: Vec<SocketAddr> = r.addrs.iter().map(|a| SocketAddr::new(a.ip, a.port)).collect();
+        if let (Some((ip, _)), true) = (r.path, r.port != 0) {
+            let a = SocketAddr::new(ip, r.port);
+            if !out.contains(&a) {
+                let proven = r.addrs.iter().take_while(|a| a.ok > 0).count();
+                out.insert(proven, a);
+            }
+        }
+        out.truncate(MAX_DIAL);
+        out
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "v": 1,
             "pk": self.presence_key.map(hex::encode),
             "port": self.port,
             "addrs": self.addrs.iter().map(|a| json!({
                 "ip": a.ip.to_string(), "port": a.port, "class": a.class.as_str(), "seen": a.seen, "ok": a.ok,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some((ip, seen)) = self.path {
+            v["path"] = json!({ "ip": ip.to_string(), "seen": seen });
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Option<Record> {
@@ -185,7 +230,12 @@ impl Record {
                     .collect()
             })
             .unwrap_or_default();
-        Some(Record { presence_key, port, addrs })
+        let path = v["path"]["ip"]
+            .as_str()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .filter(advertisable)
+            .map(|ip| (ip, v["path"]["seen"].as_u64().unwrap_or(0)));
+        Some(Record { presence_key, port, addrs, path })
     }
 }
 

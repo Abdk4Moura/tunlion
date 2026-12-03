@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Tunlion Demos</title>
+<meta name="description" content="Recordings of Tunlion in use." />
+<link rel="canonical" href="https://tunlion.autumated.com/demos" />
+<style>
+  body{background:#0A0B0C;color:#D9DEE3;font:15px/1.7 ui-monospace,'JetBrains Mono',monospace;max-width:960px;margin:0 auto;padding:40px 20px}
+  h1,h2{color:#fff;letter-spacing:-.01em}
+  a{color:#7CF6C8}
+  .meta{font-size:12px;color:#9AA1A8;margin-bottom:10px}
+  .card{border:1px solid #1E2227;background:#111316;border-radius:8px;padding:18px;margin:20px 0}
+  video{width:100%;max-width:100%;border-radius:6px;border:1px solid #1E2227;background:#000;display:block}
+  .caption{margin-top:12px;color:#D9DEE3;font-size:14px;line-height:1.6}
+  .note{margin-top:6px;color:#9AA1A8;font-size:12px}
+</style>
+</head>
+<body>
+<h1>Tunlion Demos</h1>
+
+<div class="card" data-demo-id="browser-demo">
+  <h2>Browser pairing, file transfer, and live shell</h2>
+  <div class="meta">Version: <code>0.9.4</code> | Commit: <code>430f071</code></div>
+  <video controls preload="metadata" playsinline>
+    <source src="/demos/browser-demo.webm" type="video/webm" />
+  </video>
+  <p class="caption">A web browser joined a Linux machine using a one-time code. Nothing was installed and no account was created. The terminal runs on the remote machine, and the file sent from the browser arrived intact (its checksum is shown). The link is direct, not relayed.</p>
+</div>
+
+<div class="card" data-demo-id="pairing-shell">
+  <h2>Spoken-code pairing, shell, and expiring access</h2>
+  <div class="meta">Version: <code>0.9.4</code> | Commit: <code>f640f77</code></div>
+  <video controls preload="metadata" playsinline>
+    <source src="/demos/pairing-shell.webm" type="video/webm" />
+  </video>
+  <p class="caption">Two Linux machines pair with a one-time code, with no account and no coordination server holding keys. One opens a shell on the other over a direct link. The access was granted for one minute; when it ends, the next shell is refused and the device shows no access.</p>
+  <p class="note">Waits are shortened: idle stretches longer than 2 s (including the 35 s wait for the 1-minute expiry) are cut to 2 s.</p>
+</div>
+
+<div class="card" data-demo-id="access-filter">
+  <h2>The network filter</h2>
+  <div class="meta">Version: <code>0.9.4</code> | Commit: <code>f640f77</code></div>
+  <video controls preload="metadata" playsinline>
+    <source src="/demos/access-filter.webm" type="video/webm" />
+  </video>
+  <p class="caption">The network filter. Machine B reaches the port that A shares, but not a port A did not share, even though it is listening. A counts the dropped packets. When A switches the filter off, the same port answers, which shows the refusal came from the filter.</p>
+  <p class="note">Waits are shortened: idle stretches longer than 2 s (the ~10 s daemon startup and 4 s curl timeouts) are cut to 2 s.</p>
+</div>
+
+<div class="card" data-demo-id="forward-panel">
+  <h2>Port forwarding and live status panel</h2>
+  <div class="meta">Version: <code>0.9.4</code> | Commit: <code>f640f77</code></div>
+  <video controls preload="metadata" playsinline>
+    <source src="/demos/forward-panel.webm" type="video/webm" />
+  </video>
+  <p class="caption">Forwarding a port between two machines. The status panel shows the route and live traffic while 200 MB passes through it.</p>
+  <p class="note">Waits are shortened: idle pauses longer than 2 s are cut to 2 s.</p>
+</div>
+
+<p><a href="/">Open Tunlion</a> | <a href="/about">About</a> | <a href="/faq">FAQ</a></p>
+</body>
+</html>

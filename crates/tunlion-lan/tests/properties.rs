@@ -284,3 +284,43 @@ fn remembered_addresses_rank_and_expire() {
     assert_eq!(r.addrs.len(), record::MAX_ADDRS);
     assert!(r.dial_order().len() <= record::MAX_DIAL);
 }
+
+/// The far address of the last working direct link (a public address no
+/// interface lists) is kept, survives the file, is dialed at the listener
+/// port after the proven addresses, and is forgotten after 30 days (#931).
+#[test]
+fn the_last_working_path_is_remembered_and_dialed() {
+    let mut r = Record::default();
+    r.learn(
+        &Hello { presence_key: [5; 32], port: 47821, addrs: vec![HelloAddr { ip: "10.1.0.21".parse().unwrap(), class: Class::Shared }] },
+        1000,
+    );
+    let public: IpAddr = "20.57.126.193".parse().unwrap();
+    assert!(r.learn_path(public, 1000), "a new path is saved");
+    assert!(!r.learn_path(public, 1000 + record::PATH_REFRESH_SECS - 1), "the same path within the hour is not rewritten");
+    assert!(r.learn_path(public, 1000 + record::PATH_REFRESH_SECS), "the same path an hour later refreshes its seen time");
+    let at_port: SocketAddr = "20.57.126.193:47821".parse().unwrap();
+    assert!(r.dial_order().contains(&at_port), "the path is dialed at the listener port: {:?}", r.dial_order());
+    let back = Record::from_json(&r.to_json()).unwrap();
+    assert_eq!(back, r, "the path survives lan-peers.json");
+    // A proven address stays first; the path comes before unproven ones.
+    r.learn(
+        &Hello { presence_key: [5; 32], port: 47821, addrs: vec![HelloAddr { ip: "192.168.7.7".parse().unwrap(), class: Class::Shared }] },
+        5000,
+    );
+    r.mark_ok("10.1.0.21:47821".parse().unwrap(), 6000);
+    let order = r.dial_order();
+    assert_eq!(order[0], "10.1.0.21:47821".parse::<SocketAddr>().unwrap());
+    assert_eq!(order[1], at_port, "{order:?}");
+    // A v4-mapped address is the same path; loopback is never one.
+    assert!(!r.learn_path("::ffff:20.57.126.193".parse().unwrap(), 6000 + 1));
+    assert!(!r.learn_path("127.0.0.1".parse().unwrap(), 6000));
+    // Forgotten after 30 days unseen.
+    let seen = r.path.unwrap().1;
+    r.prune(seen + record::FORGET_SECS + 1);
+    assert_eq!(r.path, None);
+    // No listener port known: nothing to dial it at.
+    let mut bare = Record::default();
+    assert!(bare.learn_path(public, 1));
+    assert!(bare.dial_order().is_empty());
+}

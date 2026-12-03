@@ -249,6 +249,14 @@ impl HostServices for CliHost {
     fn overlay_sign_possession(&self, msg: &[u8]) -> Result<[u8; 64], String> {
         crate::overlay::overlay_sign_possession(msg).map_err(|e| e.to_string())
     }
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        crate::overlay::overlay_pubkey_bytes().ok()
+    }
+    fn device_sign_bytes(&self, msg: &[u8]) -> Result<[u8; 64], String> {
+        crate::overlay::load_identity()
+            .map(|id| id.sign(msg))
+            .map_err(|e| e.to_string())
+    }
     #[cfg(l3)]
     fn l3_start(
         &self,
@@ -268,6 +276,7 @@ impl HostServices for CliHost {
             signaling_addrs: crate::exit_route::signaling_addrs(),
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
+            access: Arc::new(crate::l3::access_inputs),
         };
         let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
             .map_err(|e| e.to_string())?;

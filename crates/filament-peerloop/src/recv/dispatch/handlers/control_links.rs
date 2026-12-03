@@ -181,4 +181,305 @@ impl RecvLoop<'_> {
             log.say(&conn.roster(&pid, log.glyph_ok(), Tone::Ok, "back", &n));
         }
     }
+
+    pub(in crate::recv::dispatch) fn peer_device_key(&self, pid: &str) -> Option<[u8; 32]> {
+        #[cfg(feature = "mesh")]
+        let verified = self.mesh.l3_verified.get(pid).copied();
+        #[cfg(not(feature = "mesh"))]
+        let verified = None;
+        resolve_peer_device_key(
+            self.conn.link(pid).and_then(|l| l.identity_device_pub),
+            verified,
+        )
+    }
+
+    pub(in crate::recv::dispatch) fn connected_device_peers(&self) -> Vec<(String, [u8; 32])> {
+        let mut out = Vec::new();
+        for (pid, l) in &self.conn.links {
+            if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
+                continue;
+            }
+            if let Some(dk) = self.peer_device_key(pid) {
+                out.push((pid.clone(), dk));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Queue a gossip fingerprint exchange with `pid` off the event loop.
+    pub(in crate::recv::dispatch) fn queue_gossip_hello(&self, pid: &str, peer_key: [u8; 32]) {
+        queue_gossip_hello_with(
+            &self.host,
+            &self.reads.store_lane,
+            &self.reads.access_cache,
+            pid,
+            peer_key,
+        );
+    }
+
+    /// Handle an incoming access-object anti-entropy gossip message off the loop.
+    pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
+        let Some(peer_key) = self.peer_device_key(&pid) else {
+            return;
+        };
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+            self.log.debug(&format!("access gossip: rate-limited {pid}"));
+            return;
+        }
+        let Some(msg) = crate::access_store::GossipMsg::from_json(&v) else {
+            return;
+        };
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let self_key = self.host.device_pubkey_bytes();
+        let connected = self.connected_device_peers();
+        let log = self.log.clone();
+        let cache = self.reads.access_cache.clone();
+        self.reads.store_lane.write(move || {
+            let res = cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                let (step, audit, _) = ps.apply_gossip_verified(self_key.as_ref(), &peer_key, msg, now)?;
+                let inserted = step.inserted.len();
+                let outgoing = step.outgoing.into_iter().map(|m| m.to_json()).collect();
+                let newly_cut_devices = if inserted > 0 {
+                    crate::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let propagate_to = if inserted > 0 {
+                    let others: Vec<(String, [u8; 32])> = connected
+                        .into_iter()
+                        .filter(|(p, k)| *p != pid && !newly_cut_devices.contains(k))
+                        .take(2)
+                        .collect();
+                    crate::access_store::build_gossip_fingerprints(&ps, self_key, &others, now)
+                } else {
+                    Vec::new()
+                };
+                let tamper_alert = match audit {
+                    Some(crate::access_store::HistoryAudit::Tampered { seq, kind }) => Some((
+                        crate::access_store::device_id(&peer_key),
+                        kind.to_string(),
+                        seq,
+                    )),
+                    _ => None,
+                };
+                Ok(StoreDone::GossipApplied {
+                    pid: pid.clone(),
+                    outgoing,
+                    inserted,
+                    newly_cut_devices,
+                    tamper_alert,
+                    propagate_to,
+                })
+            });
+            match res {
+                Ok(done) => done,
+                Err(e) => {
+                    log.debug(&format!("access gossip failed: {e}"));
+                    StoreDone::GossipOutbound { messages: Vec::new() }
+                }
+            }
+        });
+    }
+
+    /// Append a metadata-only entry to this device's hash-chained history off the loop.
+    pub(in crate::recv::dispatch) fn record_access_history(
+        &self,
+        subject: [u8; 32],
+        verb: &'static str,
+        outcome: &'static str,
+    ) {
+        record_access_history_with(
+            &self.host,
+            &self.reads.store_lane,
+            &self.reads.access_cache,
+            &self.log,
+            self.connected_device_peers(),
+            subject,
+            verb,
+            outcome,
+        );
+    }
+}
+
+pub(in crate::recv::dispatch) fn check_peer_cut(
+    access_cache: &crate::access_store::SharedAccessStore,
+    host: &Arc<dyn HostServices>,
+    peer_key: &[u8; 32],
+) -> bool {
+    let config_dir = host.config_dir();
+    if config_dir.as_os_str().is_empty() {
+        return false;
+    }
+    crate::access_store::check_peer_admitted(
+        access_cache,
+        &config_dir,
+        host.device_pubkey_bytes().as_ref(),
+        peer_key,
+        crate::access_store::now_utc_secs(),
+    ) == Some(false)
+}
+
+pub(in crate::recv::dispatch) fn allow_gossip_rate(
+    map: &mut HashMap<String, (Instant, u32)>,
+    pid: &str,
+) -> bool {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const MAX_PER_WINDOW: u32 = 16;
+    let now = Instant::now();
+    let entry = map.entry(pid.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= WINDOW {
+        *entry = (now, 1);
+        return true;
+    }
+    if entry.1 >= MAX_PER_WINDOW {
+        return false;
+    }
+    entry.1 += 1;
+    true
+}
+
+pub(in crate::recv::dispatch) fn allow_rate_limited(
+    map: &mut HashMap<String, Instant>,
+    pid: &str,
+    window: Duration,
+) -> bool {
+    let now = Instant::now();
+    if map.get(pid).is_some_and(|last| now.duration_since(*last) < window) {
+        return false;
+    }
+    map.insert(pid.to_string(), now);
+    true
+}
+
+pub(in crate::recv::dispatch) fn queue_gossip_hello_with(
+    host: &Arc<dyn HostServices>,
+    store_lane: &StoreLane,
+    access_cache: &crate::access_store::SharedAccessStore,
+    pid: &str,
+    peer_key: [u8; 32],
+) {
+    let config_dir = host.config_dir();
+    if config_dir.as_os_str().is_empty()
+        || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+    {
+        return;
+    }
+    let self_key = host.device_pubkey_bytes();
+    let pid = pid.to_string();
+    let cache = access_cache.clone();
+    store_lane.write(move || {
+        let messages = cache
+            .with_store(&config_dir, |ps| {
+                Ok(crate::access_store::build_gossip_fingerprints(
+                    ps,
+                    self_key,
+                    &[(pid.clone(), peer_key)],
+                    crate::access_store::now_utc_secs(),
+                ))
+            })
+            .unwrap_or_default();
+        StoreDone::GossipOutbound { messages }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::recv::dispatch) fn record_access_history_with(
+    host: &Arc<dyn HostServices>,
+    store_lane: &StoreLane,
+    access_cache: &crate::access_store::SharedAccessStore,
+    log: &Arc<dyn LogSink>,
+    connected: Vec<(String, [u8; 32])>,
+    subject: [u8; 32],
+    verb: &'static str,
+    outcome: &'static str,
+) {
+    let config_dir = host.config_dir();
+    if config_dir.as_os_str().is_empty()
+        || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+    {
+        return;
+    }
+    let Some(self_key) = host.device_pubkey_bytes() else {
+        return;
+    };
+    let host = host.clone();
+    let cache = access_cache.clone();
+    let log = log.clone();
+    store_lane.write(move || {
+        let messages = match cache.with_store(&config_dir, |ps| {
+            let now = crate::access_store::now_utc_secs();
+            let mut sign_err: Option<String> = None;
+            let res = ps.append_history(&self_key, now, subject, verb, outcome, |m| {
+                match host.device_sign_bytes(m) {
+                    Ok(sig) => sig.to_vec(),
+                    Err(e) => {
+                        sign_err = Some(e);
+                        Vec::new()
+                    }
+                }
+            });
+            if let Some(err) = sign_err {
+                anyhow::bail!("device signing failed: {err}");
+            }
+            res?;
+            let owner_peers: Vec<(String, [u8; 32])> = connected
+                .into_iter()
+                .filter(|(_, k)| {
+                    crate::access_store::is_owner_enrolled(
+                        ps.store(),
+                        Some(&self_key),
+                        ps.local_state(),
+                        k,
+                        now,
+                    )
+                })
+                .take(2)
+                .collect();
+            Ok(crate::access_store::build_gossip_fingerprints(
+                ps,
+                Some(self_key),
+                &owner_peers,
+                now,
+            ))
+        }) {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                log.debug(&format!("access history failed: {e}"));
+                Vec::new()
+            }
+        };
+        StoreDone::GossipOutbound { messages }
+    });
+}
+
+pub(crate) fn resolve_peer_device_key(
+    identity_pub: Option<[u8; 32]>,
+    l3_verified_pub: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    identity_pub.or(l3_verified_pub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_peer_device_key;
+
+    #[test]
+    fn peer_key_comes_from_verified_announce() {
+        let member_key = [0x11u8; 32];
+        assert_eq!(resolve_peer_device_key(None, None), None);
+        assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));
+        assert_eq!(resolve_peer_device_key(None, Some(member_key)), Some(member_key));
+    }
 }

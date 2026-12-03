@@ -189,6 +189,7 @@ impl RecvLoop<'_> {
             },
             reads: StoreReads {
                 ref store_lane,
+                ref access_cache,
                 ..
             },
             mesh: MeshState {
@@ -470,9 +471,14 @@ impl RecvLoop<'_> {
                         // Re-announce our overlay address: an announce
                         // that arrived while this link was unverified
                         // was DROPPED (below), so without this the
-                        // route would never form.
+                        // route would never form. A route installed
+                        // before this admission learns that the peer is
+                        // a fleet device now.
                         #[cfg(feature = "mesh")]
                         if let Some(l3) = l3.as_ref() {
+                            if let Some(l) = conn.link(&pid) {
+                                l3.set_peer_relation(&pid, l.l3_relation());
+                            }
                             if let Some(t) = conn.transport_of(&pid) {
                                 if let Some(sign_cb) = signing_binding(
                                     &t,
@@ -688,6 +694,30 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
+                        if super::control_links::check_peer_cut(access_cache, host, &ok.device_pub) {
+                            let refusal = crate::refusal::Refusal::new(
+                                crate::refusal::Code::CertRevoked,
+                                None,
+                            );
+                            let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                            refusal.annotate(&mut f);
+                            conn.drop_link_after_refusal(&pid, f);
+                            fleet_pending.remove(&pid);
+                            fleet_verified.remove(&pid);
+                            fleet_standing.forget(&pid);
+                            fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
+                            log.say(&format!(
+                                "refused fleet-hello from {pid}: frozen or removed in access store"
+                            ));
+                            return;
+                        }
+                        super::control_links::queue_gossip_hello_with(
+                            host,
+                            store_lane,
+                            access_cache,
+                            &pid,
+                            ok.device_pub,
+                        );
                     }
                     Err(e) => {
                         log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
@@ -857,6 +887,12 @@ impl RecvLoop<'_> {
                 ref l3,
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                ..
+            },
+            reads: StoreReads {
+                ref access_cache,
                 ..
             },
             ..
@@ -918,6 +954,10 @@ impl RecvLoop<'_> {
                                 if overlay_key_refused(
                                     &ports,
                                     host.as_ref(),
+                                    &ann.pubkey,
+                                ) || super::control_links::check_peer_cut(
+                                    access_cache,
+                                    host,
                                     &ann.pubkey,
                                 ) {
                                     log.debug(&format!(
@@ -1023,14 +1063,21 @@ impl RecvLoop<'_> {
                                     l3.set_peer_subnets(&pid, &t, &[]).await;
                                     return Ok(Step::NextPass);
                                 }
+                                let relation = conn
+                                    .link(&pid)
+                                    .map(|l| l.l3_relation())
+                                    .unwrap_or(crate::conn::PeerRelation::Paired);
                                 l3.add_peer(
                                     &pid,
                                     &who,
                                     ip.into(),
                                     Some(v4.into()),
+                                    relation,
+                                    Some(ann.pubkey),
                                     t.clone(),
                                 )
                                 .await;
+                                l3_verified.insert(pid.clone(), ann.pubkey);
                                 log.say_folded(&format!(
                                     "  {} L3 peer {who}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())

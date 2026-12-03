@@ -16,8 +16,180 @@ pub fn advertised_prefixes() -> Vec<String> {
     )
 }
 
+pub(crate) fn access_inputs_for(
+    cache: &filament_peerloop::access_store::SharedAccessStore,
+    config_dir: &std::path::Path,
+    self_key: Option<[u8; 32]>,
+    has_local_user_key: bool,
+    now_utc: u64,
+) -> HostAccess {
+    if filament_peerloop::access_store::PersistentAccessStore::exists(config_dir) {
+        return match cache.with_store(config_dir, |ps| {
+            let mut local = ps.local_state().clone();
+            if local.explicit_only.is_none() && has_local_user_key {
+                local.explicit_only = Some(true);
+            }
+            Ok(HostAccess {
+                self_key,
+                store: Some(std::sync::Arc::new(ps.store().clone())),
+                local,
+                now_utc,
+                ..HostAccess::default()
+            })
+        }) {
+            Ok(host) => host,
+            Err(_) => HostAccess {
+                self_key,
+                // Fail closed when a persisted access store is corrupt.
+                store: Some(std::sync::Arc::new(tunlion_objects::Store::new([0u8; 32]))),
+                now_utc,
+                ..HostAccess::default()
+            },
+        };
+    }
+    let in_fleet = has_local_user_key || crate::identity_flow::local_device_cert().is_some();
+    let explicit_only = match crate::settings::get_str("explicit-only", None).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    HostAccess {
+        in_fleet,
+        owner_device: has_local_user_key,
+        explicit_only,
+        exposed: crate::expose::load().into_iter().map(|b| (b.port, b.peers)).collect(),
+        advertised: advertised_prefixes(),
+        ..HostAccess::default()
+    }
+}
+
+/// The inbound gate's inputs from this host: its fleet role, the
+/// `explicit-only` setting, the exposed ports and the advertised prefixes.
+/// Read every few seconds by the daemon, so a change applies without a restart.
+pub fn access_inputs() -> HostAccess {
+    static ACCESS_CACHE: std::sync::OnceLock<filament_peerloop::access_store::SharedAccessStore> =
+        std::sync::OnceLock::new();
+    let cache = ACCESS_CACHE.get_or_init(filament_peerloop::access_store::SharedAccessStore::new);
+    let config_dir = crate::platform::Paths::config_dir();
+    let has_local_user_key = matches!(
+        crate::identity::UserKey::load(&crate::platform::PlatformKeyStore),
+        Ok(Some(_))
+    );
+    if filament_peerloop::access_store::PersistentAccessStore::exists(&config_dir) {
+        let self_key = crate::overlay::overlay_pubkey_bytes().ok();
+        let now_utc = crate::identity::now_secs();
+        return access_inputs_for(cache, &config_dir, self_key, has_local_user_key, now_utc);
+    }
+    access_inputs_for(cache, &config_dir, None, has_local_user_key, 0)
+}
+
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the
 /// forward-to-self check). Asks the OS through the CLI's platform adapter.
 pub fn hostname() -> String {
     filament_peerloop::mesh::short_host_label(&crate::platform::os_hostname().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::access_inputs_for;
+    use filament_peerloop::access_store::{PersistentAccessStore, SharedAccessStore};
+    use filament_peerloop::l3::gate::{Gate, PeerRelation};
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::net::IpAddr;
+    use std::path::PathBuf;
+    use tunlion_objects::{owner_fingerprint, CredKind, Credential, Object, Signed};
+
+    fn tcp_v4(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x02;
+        pkt
+    }
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let mut b = [0u8; 8];
+            getrandom::getrandom(&mut b).unwrap();
+            let p = std::env::temp_dir().join(format!("tunlion-cli-l3-{label}-{}", u64::from_le_bytes(b)));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gen_dev() -> [u8; 32] {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        kp.public_key().as_ref().try_into().unwrap()
+    }
+
+    fn ip(a: [u8; 4]) -> IpAddr {
+        IpAddr::V4(a.into())
+    }
+
+    #[test]
+    fn access_inputs_corrupt_and_missing_self_key_fail_closed_and_user_key_defaults_explicit_only() {
+        let dir = TempDir::new("inputs");
+        let cache = SharedAccessStore::new();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let root = owner_fingerprint(&pk);
+        let me = gen_dev();
+        let mem = gen_dev();
+        let me_ip = [100, 64, 0, 1];
+        let mem_ip = [100, 64, 0, 2];
+
+        {
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            let sign = |obj: Object| Signed::sign(obj, pk.clone(), |m| sk.sign(m).to_vec());
+            ps.insert_signed(&sign(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None },
+            }))
+            .unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: mem, until: None })).unwrap();
+            ps.record_heard(2000).unwrap();
+        }
+
+        // With a local user key, explicit_only defaults to Some(true), blocking unlisted ports.
+        let host_owner = access_inputs_for(&cache, &dir.0, Some(me), true, 2500);
+        assert_eq!(host_owner.local.explicit_only, Some(true));
+        let g = Gate::new(vec![ip(me_ip)]);
+        g.refresh(host_owner, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
+        g.peer_up("mem", "member", vec![ip(mem_ip)], PeerRelation::Member, Some(mem));
+        assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
+
+        // When a store is present without self_key, the gate fails closed.
+        let host_nokey = access_inputs_for(&cache, &dir.0, None, false, 2500);
+        g.refresh(host_nokey, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
+        assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
+
+        // Corrupt local.json -> access_inputs returns fail-closed empty store.
+        std::fs::write(dir.0.join("access").join("local.json"), "{corrupt").unwrap();
+        cache.invalidate();
+        let host_corrupt = access_inputs_for(&cache, &dir.0, Some(me), false, 2500);
+        assert!(host_corrupt.store.as_ref().unwrap().is_empty());
+        g.refresh(host_corrupt, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
+        assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
+    }
 }

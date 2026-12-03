@@ -28,8 +28,11 @@
 #   lan-discovery-gates.sh     two paired daemons in namespaces with the
 #                              server blocked meet over one switch (beacons),
 #                              a WireGuard tunnel (sweep) and a router
-#                              (remembered addresses); a stranger learns
-#                              nothing from the beacons; lan off fails (sudo)
+#                              (remembered addresses), and re-dial a 1:1 NAT
+#                              peer at its last working path (learned over
+#                              direct QUIC, and over WebRTC) while both-NAT
+#                              stays down; a stranger learns nothing from the
+#                              beacons; lan off fails (sudo)
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
@@ -192,7 +195,9 @@ on:
       - 'cli/tests/promote-mbb-gates.sh'
       - 'cli/tests/pair-bystander.js'
       - 'backend/**'
+      - 'frontend/**'
       - 'scripts/cargo-locked.sh'
+      - '.github/actions/gate-suite/**'
       - '.github/workflows/gate-suite.yml'
   workflow_dispatch: {}
 
@@ -216,297 +221,27 @@ jobs:
     name: gate suite (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     # The suite now includes the Windows-follow-up gates plus slower cold fixtures;
-    # keep headroom while sharded across 4 parallel runners.
+    # keep headroom while sharded across parallel runners.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: [lan-discovery, lan-pairing, core-web, daemon]
+        shard: [lan-discovery, lan-pairing, daemon]
+
     steps:
       - uses: actions/checkout@v4
-
-      # Cheap and first, outside the gates' PASS accounting: the helper that
-      # describes a failed lan-discovery class check must never echo the
-      # document's content (doctor_shape.py --self-test plants secrets).
-      - name: Doctor shape self-test
-        run: python3 -I cli/tests/doctor_shape.py --self-test
-
-      - name: Run sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Fall back to uncached builds if the cache backend is down
-        shell: bash
-        run: |
-          # The Actions cache backend can refuse service ("Egress is over the
-          # account limit"), and with RUSTC_WRAPPER=sccache every compile then
-          # fails. A slower uncached build beats a red job that tested nothing.
-          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
-            echo "::warning::sccache unavailable; building without it"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-          else
-            {
-              echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
-              echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
-              echo "CC=sccache cc"
-              echo "CXX=sccache c++"
-            } >> "$GITHUB_ENV"
-          fi
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: ./.github/actions/gate-suite
         with:
-          python-version: '3.11'
+          shard: ${{ matrix.shard }}
 
-      - name: Install Python deps
-        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-
-      # pair-bystander-gates.sh drives the REAL web app in Chromium against the
-      # CLI, so it needs the built app (served by the fixture backend) and a
-      # browser. Same Node and Playwright the browser gates use.
-      - name: Setup Node
-        if: matrix.shard == 'core-web'
-        uses: actions/setup-node@v4
+  gate-suite-core-web:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false') }}
+    name: gate suite (ubuntu, core-web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gate-suite
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Build the web app and install Chromium
-        if: matrix.shard == 'core-web'
-        working-directory: frontend
-        run: |
-          npm ci --no-audit --no-fund
-          VITE_TUNLION_API= npm run build
-          npx playwright install --with-deps chromium
-
-      # The mount arm mounts a real FUSE filesystem and unmounts it in its trap,
-      # and mold+clang accelerate linking the test binaries.
-      - name: Install FUSE and fast linker (mold)
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 mold clang
-          echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-
-      # The lan gate's tunnel topology is WireGuard (it falls back to ipip and
-      # says so when wg is missing).
-      - name: Install WireGuard tools
-        if: matrix.shard == 'lan-discovery' || matrix.shard == 'lan-pairing'
-        run: command -v wg || sudo apt-get install -y -qq wireguard-tools
-
-      # The whoami arm proves its claim ON THE WIRE, and core-receive-relay-nat
-      # captures coturn relay packets with tcpdump.
-      - name: Allow the wire capture
-        if: matrix.shard == 'lan-discovery' || matrix.shard == 'lan-pairing' || matrix.shard == 'core-web'
-        run: |
-          command -v tcpdump || sudo apt-get install -y -qq tcpdump
-          sudo setcap cap_net_raw,cap_net_admin+eip "$(command -v tcpdump)"
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
-
-      - name: Cache target dir (ci-test deps + fingerprints)
-        uses: actions/cache@v4
-        with:
-          path: |
-            target/ci-test/.fingerprint/
-            target/ci-test/deps/
-            target/ci-test/build/
-          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-target-ci-test-
-
-      - name: Build tunlion
-        working-directory: cli
-        run: cargo build --profile ci-test --locked
-
-      # The library receiver, sender and joiner arms of the core E2E gates
-      # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`),
-      # built only in the core-web shard.
-      - name: Build Core E2E helpers
-        if: matrix.shard == 'core-web'
-        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
-
-      - name: Run gates
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/ci-test/tunlion
-          TUNLION_CORE_BIN: ${{ github.workspace }}/target/ci-test/receive-code
-          TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
-          TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
-        run: |
-          set -uo pipefail
-          declare -A EXPECT=(
-            # 4: D (an already-covered grant exits 0) joined A/B/C.
-            [cli/tests/cap-verbs-gates.sh]=4
-            [cli/tests/devices-write-race-gates.sh]=2
-            [cli/tests/roster-gates.sh]=8
-            [cli/tests/shell-gates.sh]=12
-            [cli/tests/whoami-candidate-gates.sh]=8
-            [cli/tests/warm-hold-idle-gates.sh]=9
-            # 15: per topology learn, reach-lan, send-lan, denied; plus
-            # lan/stranger-blind, wg/on-tunnel, wg/p2p-class.
-            [cli/tests/lan-discovery-gates.sh]=15
-            # 8: pair/join over LAN with the server blocked, the secret on both
-            # sides, server-blocked reach and send, wrong code, and lan off.
-            [cli/tests/lan-pairing-gates.sh]=8
-            [cli/tests/hostile-env-gates.sh]=17
-            # 4: A2 (serving off still advises the re-enrolment) joined A/B/C.
-            [cli/tests/reenrol-advice-gates.sh]=4
-            [cli/tests/daemon-stop-gates.sh]=4
-            [cli/tests/signaling-freeze-gates.sh]=5
-            [cli/tests/config-scope-gates.sh]=4
-            [cli/tests/identity-relink-gates.sh]=3
-            # 12: J6 (send --json progress events before the result line) joined.
-            [cli/tests/scripting-contract-gates.sh]=12
-            [cli/tests/net-blockers-gates.sh]=14
-            [cli/tests/daemon-path-gates.sh]=8
-            # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
-            # the enrollment UX change: no trace lines at default verbosity).
-            [cli/tests/state-ux-gates.sh]=8
-            # 6: U N A M R S (fix/rc-polish, the RC lab verification).
-            [cli/tests/rc-polish-gates.sh]=6
-            # 7: C1 C2 C3 C4 C5 H J (fix/concurrent-code-sends, the RC lab pass).
-            [cli/tests/concurrent-code-gates.sh]=7
-            # 5: P1 sender delivery, P2 inbox bytes, P3 summary, P4 code not
-            # logged, P5 receiver exit 0.
-            [cli/tests/core-receive-e2e-gates.sh]=5
-            # 8: R1 sender delivery, R2 inbox bytes, R3 summary, R4 relay route,
-            # R5 ALLOCATE + relay packets, R6 cross-subnet blocked, R7 both NAT
-            # rules moved, R8 exit/no code.
-            [cli/tests/core-receive-relay-nat-gates.sh]=8
-            # 5: P1 library delivery, P2 CLI receiver exit, P3 inbox bytes,
-            # P4 code not logged by the library sender, P5 code path ran.
-            [cli/tests/core-send-e2e-gates.sh]=5
-            # 4: P1 preview, J1 join, J2 local cert/name and no owner key,
-            # J3 the owner records the same transfer-only ceiling.
-            [cli/tests/core-invitation-join-gates.sh]=4
-            # 12: H O S U A W I G C C2 J X (feat/dashboard; C2: the owner holds a
-            # code claimer's certificate; J: dashboard --json, one line; U: another
-            # local user is refused).
-            [cli/tests/dashboard-gates.sh]=12
-            # 6: A T I C N Z (feat/demo-command: the offline guided tour).
-            [cli/tests/demo-gates.sh]=6
-            # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
-            [cli/tests/pair-bystander-gates.sh]=3
-            # 4: M1 M2 M3 M4 (fix/direct-promote-make-before-break: the code
-            # transfer starts on the authenticated WebRTC link, not after QUIC).
-            [cli/tests/promote-mbb-gates.sh]=4
-            # 14: central fixture normal/failure, a real inline gate
-            # normal/failure, cargo-locked fd 9, and the PID-reuse guard.
-            [cli/tests/fixture-cleanup-gates.sh]=14
-            # 3: plain one-line shape, --until-direct stops on the direct
-            # route with exit 0, and --json carries direct:true.
-            [cli/tests/reach-until-direct-gates.sh]=3
-            # 3: W1 W2 C1 (exec streams a large output to a slow reader whole).
-            [cli/tests/exec-stream-gates.sh]=3
-          )
-          # Per-gate bound overrides (seconds); everything else gets 300. The
-          # warm-hold idle gate measures a deliberate 180s idle window on top
-          # of its setup and a final round trip, so 300 would cut it short.
-          declare -A BOUND=(
-            [cli/tests/warm-hold-idle-gates.sh]=420
-            [cli/tests/lan-discovery-gates.sh]=900
-            [cli/tests/lan-pairing-gates.sh]=900
-            [cli/tests/daemon-path-gates.sh]=420
-            [cli/tests/core-receive-relay-nat-gates.sh]=420
-          )
-          # MODE MATTERS HERE, and it is not a formality: `[ -x "$g" ]` below
-          # fails the gate when the file is not executable, which is how this
-          # workflow first went red on three scripts that were 0644 in the tree
-          # (a local `bash cli/tests/x.sh` run cannot see that, because bash does
-          # not need the bit). The revoke-gates family is all 0755, so copying its
-          # precheck is only safe if the scripts you wire are too: `git
-          # update-index --chmod=+x <path>` fixes the index, and `chmod +x` the
-          # working tree. Note that MOST `required` artifacts in the registry are
-          # 0644 and work fine, because their entrypoints name the interpreter
-          # (`bash x`, `python3 x`) -- this precheck is stricter than the registry.
-          rc=0
-          case "${{ matrix.shard }}" in
-            lan-discovery)
-              SHARD_GATES=(
-                cli/tests/lan-discovery-gates.sh
-                cli/tests/whoami-candidate-gates.sh
-                cli/tests/reach-until-direct-gates.sh
-                cli/tests/daemon-stop-gates.sh
-              )
-              ;;
-            lan-pairing)
-              SHARD_GATES=(
-                cli/tests/lan-pairing-gates.sh
-                cli/tests/net-blockers-gates.sh
-                cli/tests/signaling-freeze-gates.sh
-              )
-              ;;
-            core-web)
-              SHARD_GATES=(
-                cli/tests/warm-hold-idle-gates.sh
-                cli/tests/core-receive-relay-nat-gates.sh
-                cli/tests/core-receive-e2e-gates.sh
-                cli/tests/core-send-e2e-gates.sh
-                cli/tests/core-invitation-join-gates.sh
-                cli/tests/pair-bystander-gates.sh
-                cli/tests/promote-mbb-gates.sh
-                cli/tests/dashboard-gates.sh
-                cli/tests/demo-gates.sh
-                cli/tests/concurrent-code-gates.sh
-                cli/tests/rc-polish-gates.sh
-              )
-              ;;
-            daemon)
-              SHARD_GATES=(
-                cli/tests/daemon-path-gates.sh
-                cli/tests/hostile-env-gates.sh
-                cli/tests/cap-verbs-gates.sh
-                cli/tests/fixture-cleanup-gates.sh
-                cli/tests/devices-write-race-gates.sh
-                cli/tests/roster-gates.sh
-                cli/tests/shell-gates.sh
-                cli/tests/reenrol-advice-gates.sh
-                cli/tests/config-scope-gates.sh
-                cli/tests/identity-relink-gates.sh
-                cli/tests/scripting-contract-gates.sh
-                cli/tests/state-ux-gates.sh
-                cli/tests/exec-stream-gates.sh
-              )
-              ;;
-            *)
-              echo "::error::unknown shard ${{ matrix.shard }}"
-              exit 1
-              ;;
-          esac
-          for g in "${SHARD_GATES[@]}"; do
-            echo "::group::$g"
-            [ -x "$g" ] || { echo "MISSING or not executable: $g"; rc=1; echo "::endgroup::"; continue; }
-            # The runner invokes this step with `bash -e`, so a bare
-            # `out=$(...); code=$?` is a trap: a FAILING gate makes the
-            # assignment itself fail and errexit kills the step before the
-            # output is printed. `|| code=$?` keeps the status without errexit.
-            code=0
-            # A PER-GATE BOUND. One hanging gate used to consume the whole 40-minute job budget
-            # and hide every gate after it in the loop: on 2026-09-18 the roster hang meant
-            # shell-gates and whoami-candidate-gates never ran at all, so two more gates went
-            # silently unexercised. 300s is generous for these fixtures and short enough that a
-            # hang fails THIS gate, prints its partial output, and lets the rest of the suite run.
-            # Note that this capture is also why a running gate prints nothing until it returns:
-            # silence in this log means "still running", not "nothing happened yet".
-            bound=${BOUND[$g]:-300}
-            out="$(timeout "$bound" bash "$g" 2>&1)" || code=$?
-            echo "$out"
-            echo "::endgroup::"
-            got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
-            want=${EXPECT[$g]}
-            if [ "$code" -eq 124 ]; then
-              echo "::error::$g HUNG: killed by the ${bound}s per-gate timeout, so the output above is partial and every gate after it in this suite still ran"; rc=1
-            elif [ "$code" -ne 0 ]; then
-              echo "::error::$g exited $code"; rc=1
-            elif [ "$got" -ne "$want" ]; then
-              echo "::error::$g passed $got gates but $want were expected; a gate did not run"; rc=1
-            else
-              echo "$g: $got/$want gates passed"
-            fi
-          done
-          exit $rc
+          shard: core-web

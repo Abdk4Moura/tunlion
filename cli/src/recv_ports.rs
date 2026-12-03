@@ -541,7 +541,7 @@ impl RecvServers for CliRecv {
         muxes: &mut HashMap<String, Arc<Mux>>,
         l2_enabled: bool,
         parked: &mut Vec<ParkedOpen>,
-    ) {
+    ) -> bool {
         #[cfg(feature = "exec-server")]
         {
             filament_peerloop::recv::servers::exec::open_exec(
@@ -560,7 +560,8 @@ impl RecvServers for CliRecv {
         #[cfg(not(feature = "exec-server"))]
         {
             let _ = (policy, shell_user, muxes, l2_enabled, parked);
-            filament_peerloop::recv::servers::exec::open_exec_unavailable(conn, &pid, v).await
+            filament_peerloop::recv::servers::exec::open_exec_unavailable(conn, &pid, v).await;
+            false
         }
     }
 

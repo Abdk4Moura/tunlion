@@ -130,8 +130,11 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 Any one of these is enough:
 
 1. **Passkeys or security keys**, as many as you like (Mac Touch ID, iPhone,
-   iPad, YubiKey). Each use needs your fingerprint or face. An iCloud-synced
-   passkey counts as one key, and the UI says so.
+   iPad, YubiKey). Each use needs a touch (user presence); a PIN or
+   biometric (user verification) is accepted but not required, because
+   physical access to the key is the boundary and anything more is theatre
+   (a self-hoster may opt in to requiring it). An iCloud-synced passkey
+   counts as one key, and the UI says so.
 2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
    an owner key, protected by their login.
 3. **Recovery phrase**, on paper. It is **required until at least one passkey
@@ -699,6 +702,27 @@ No compatibility is kept; there are no other users.
 | Helpers (and the earlier "admin" role) | nothing: passkeys make them unnecessary; runners join by auth key |
 | The "multiple primaries" design | this document |
 | The PIN/PAKE gate, 2-of-3 voting, keep-list timelines, `tl why`, built-in groups, yearly renewals, attestation and key badges, "most restrictive wins", a general "two stories" claim | cut |
+
+Proof models retire with the code they model, in the migration PR (step 4).
+They stay as CI gates until that code is deleted:
+
+| Model | Becomes |
+|---|---|
+| `proofs/capability_ledger_model.py` (capability ledger laws) | `proofs/access_model.py` |
+| `proofs/fleet_trust_model.py` (fleet grant sets) | `proofs/access_model.py` |
+| `proofs/two_store_end_model.py` (an end held in two stores) | nothing: there is one store |
+
+Two models are rewritten in steps 3 and 4 rather than deleted:
+
+- `proofs/fleet_automesh_model.py` models Roster v1 and DeviceCert sibling
+  generations. Auto-mesh behaviour stays, so it is remodelled on `Enrol`,
+  `Remove` and `Freeze` objects.
+- `proofs/identity_expose_model.py` models certificate delivery after SPAKE2.
+  Delivery stays; it is updated to the new `Pair` and `Enrol` objects.
+
+Unaffected: the transport models (establishment, lifecycle, upgrade, link
+manager, stall ladder, local discovery) and `proofs/card_vectors.py` (an fc1
+card is reachability, not authority).
 
 Kept: every signed object is verified locally before it counts; a uid alone is
 never authority; nothing received changes a local setting.

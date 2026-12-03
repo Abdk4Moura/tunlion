@@ -34,6 +34,13 @@ impl RecvLoop<'_> {
             mesh: MeshState {
                 #[cfg(feature = "mesh")]
                 ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
+                ..
+            },
+            reads: StoreReads {
+                ref mut gossip_rate,
+                ref mut denied_history_rate,
                 ..
             },
             ..
@@ -62,8 +69,13 @@ impl RecvLoop<'_> {
             // stale route just drops datagrams (the inner TCP pauses) until
             // the swap. The cached announce is dropped so the peer's next
             // announce is treated fresh.
+            gossip_rate.remove(&pid);
+            denied_history_rate.remove(&pid);
             #[cfg(feature = "mesh")]
-            l3_seen.remove(&pid);
+            {
+                l3_seen.remove(&pid);
+                l3_verified.remove(&pid);
+            }
             // Fleet auto-mesh: forget this peer's verification too. A
             // reconnect gets a NEW sid and must re-prove its certificate
             // on the new link's binding, so carrying the old sid's verdict
