@@ -1264,8 +1264,28 @@ pub fn handle_gossip_msg(
                 .map(|(h, _)| *h)
                 .filter(|h| !before.contains(h))
                 .collect();
+            let inserted_membership = !matches!(scope, GossipPeerScope::Outsider(_))
+                && inserted.iter().any(|h| {
+                    store.get(h).is_some_and(|s| {
+                        matches!(
+                            s.object,
+                            Object::Genesis { .. }
+                                | Object::Mesh { .. }
+                                | Object::CredAdd { .. }
+                                | Object::CredRm { .. }
+                                | Object::Enrol { .. }
+                                | Object::AuthKey { .. }
+                                | Object::Redeem { .. }
+                                | Object::Unfreeze { .. }
+                        )
+                    })
+                });
             step.inserted = inserted;
             step.refused = refused;
+            if inserted_membership {
+                step.outgoing
+                    .push(make_fingerprint_msg(store, self_key, scope, now));
+            }
         }
     }
 
@@ -1968,12 +1988,18 @@ impl PersistentAccessStore {
             if local_dirty || audit_dirty {
                 write_local_state(&self.local_path, &self.local_state)?;
             }
-            step.outgoing.push(make_fingerprint_msg(
-                &self.store,
-                self_key,
-                GossipPeerScope::OwnerEnrolled,
-                now,
-            ));
+            if !step
+                .outgoing
+                .iter()
+                .any(|m| matches!(m, GossipMsg::Fingerprint { .. }))
+            {
+                step.outgoing.push(make_fingerprint_msg(
+                    &self.store,
+                    self_key,
+                    GossipPeerScope::OwnerEnrolled,
+                    now,
+                ));
+            }
         }
         Ok((step, audit, became_enrolled))
     }
