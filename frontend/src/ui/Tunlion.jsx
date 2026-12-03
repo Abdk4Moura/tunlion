@@ -1069,21 +1069,21 @@ export default function Tunlion(props) {
       <Section T={T}>How it works</Section>
       <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>A browser, not an account</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>One-step browser guest</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Open this page, say a one-time code, and connect. Send files or open a live shell from any browser, with nothing installed on the other side.
+            A guest joins in one step from any browser using a spoken code, with nothing installed. Run a live shell or send files peer to peer.
           </span>
         </div>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Access expires when you say</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Ends by itself, freezes anytime</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Grant file, shell, or port access with an expiry in the CLI or revoke it anytime. Coming: passkey owner proof, auth keys, groups, and access requests.
+            Grant file, shell, or port access with an expiry and revoke anytime. Coming: passkey owner proof, auth keys, groups, and access requests.
           </span>
         </div>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>No central keys</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>No outside company holds the keys</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Signaling only introduces your devices and cannot read your traffic. Keys stay on your hardware, and the whole stack self-hosts.
+            Reach machines behind NAT/CGNAT without port forwarding. Signaling is blind PAKE, and the whole stack self-hosts.
           </span>
         </div>
       </div>
@@ -1131,10 +1131,10 @@ export default function Tunlion(props) {
         <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1.05fr 1fr', gap: narrow ? 16 : 24, alignItems: 'start' }}>
           <div style={{ display: 'grid', gap: 8 }}>
             <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600, textWrap: 'balance' }}>
-              {knownDevices.length ? 'Welcome back' : 'Give anyone access to your machine by saying a code.'}
+              {knownDevices.length ? 'Welcome back' : 'Temporary access to your machine from any browser.'}
             </h1>
             <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>
-              They need a browser, not an account. Send files, open a shell, or forward ports peer to peer. Access expires when you say, and no company in the middle holds the keys.
+              A guest joins in one step with a spoken code. Access ends by itself and can be frozen. Reachability, introductions, and expiring access for ssh and everything else, so no outside company can lock you out.
             </p>
           </div>
           <div style={{ padding: '14px 16px', borderRadius: 10, border: '1px solid ' + T.rule, background: T.surf }}>
