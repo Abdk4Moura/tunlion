@@ -314,5 +314,14 @@ Phase 2 is split: 8a is a plain pair only and issues no certificate; 8b is the o
 (daemon HTTP signaling endpoint, LNA flow, served page for Safari/iOS, the
 core as wasm for cached addresses); Windows interface enumeration with the
 Public-profile check (until then Windows dials remembered addresses only and
-never sends a beacon or probe); fleet siblings over LAN (the hello waits for
-the certificate); BLE, then Wi-Fi Aware/Direct.
+never sends a beacon or probe); BLE, then Wi-Fi Aware/Direct.
+
+Fleet siblings over LAN (#932, done): the listener also holds the fleet
+secret as a key, and a round dials every sibling whose addresses it holds by
+that secret. A link the fleet secret opened is born untrusted with no
+capability and is admitted only by its fleet-hello, as one met through the
+server is; the hello is exchanged only after that verifies
+(`lan_glue::hello_identity`), so a sibling's addresses come only from a link
+that proved a current certificate of the same owner. The model's REACH,
+ADMIT and HELLO cover the sibling case (`relation=sibling`, and a stranger
+holding the fleet secret with a revoked certificate).
