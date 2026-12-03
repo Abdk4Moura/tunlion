@@ -86,24 +86,19 @@ pub fn parse_warm_pty_end(v: &serde_json::Value) -> Option<WarmPtyEnd> {
 
 #[cfg(unix)]
 #[allow(unused_imports)]
-pub use imp::try_access_sync;
-
-#[cfg(unix)]
 pub use imp::{
-    daemon_present, daemon_responds, forward_probe, serve_at, try_approve_request,
-    try_bootstrap, try_cap_status, try_deny_request, try_dial, try_dial_reason, try_fleet_rendezvous,
-    try_l3_state, try_list_pending, try_list_warm, try_mount, try_open, try_open_reason, try_ping,
-    try_ping_verdict, try_pty_reason, try_reconfigure, try_reload, try_reload_expose, try_resize,
-    try_revocation_sync, try_unmount, try_wake, try_depart, warm_pty_end_reason,
+    daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
+    try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
+    try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
+    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason,
+    try_reconfigure, try_reload, try_reload_expose, try_resize, try_revocation_sync,
+    try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
 
 #[cfg(not(unix))]
 #[allow(unused_imports)]
-pub use stub::try_access_sync;
-
-#[cfg(not(unix))]
 pub use stub::{
-    daemon_present, daemon_responds, forward_probe, try_approve_request,
+    daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
     try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
     try_ping, try_ping_verdict, try_reconfigure, try_reload, try_revocation_sync, try_wake,
     try_depart,
