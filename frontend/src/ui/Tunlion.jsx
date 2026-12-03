@@ -360,16 +360,7 @@ function CodeBox({ state, onPairWithCode, onReceiveWithCode, initialCode, openEn
     try { inputRef.current && inputRef.current.focus() } catch (e) {}
   }, [openEntryNonce])
 
-  const autoStartedRef = useRef('')
-  useEffect(() => {
-    if (!initialCode) return
-    setCode(initialCode)
-    if (autoStartedRef.current !== initialCode && onReceiveWithCode) {
-      autoStartedRef.current = initialCode
-      setSubmitted(true)
-      onReceiveWithCode(initialCode)
-    }
-  }, [initialCode, onReceiveWithCode])
+  useEffect(() => { if (initialCode) setCode(initialCode) }, [initialCode])
 
   // Auto-dash: the user types/pastes "grand hawk ruby 8045" or "GRANDHAWKRUBY8045"
   // and sees dashes either way. Uppercase, collapse any run of spaces/dashes to a
