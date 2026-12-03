@@ -29,18 +29,30 @@ pub(crate) fn access_inputs_for(
             if local.explicit_only.is_none() && has_local_user_key {
                 local.explicit_only = Some(true);
             }
-            let cuts: std::collections::BTreeSet<[u8; 32]> =
-                filament_peerloop::access_store::all_cut_devices(
+            let rev = ps.revision();
+            let cuts_privs = if !cache.cuts_fresh_for(rev, now_utc, 30) {
+                let cuts: std::collections::BTreeSet<[u8; 32]> =
+                    filament_peerloop::access_store::all_cut_devices(
+                        ps.store(),
+                        self_key.as_ref(),
+                        &local,
+                        now_utc,
+                    )
+                    .into_iter()
+                    .collect();
+                let privs = filament_peerloop::access_store::privileged_signers(
                     ps.store(),
                     self_key.as_ref(),
                     &local,
                     now_utc,
-                )
-                .into_iter()
-                .collect();
+                );
+                Some((cuts, privs, rev))
+            } else {
+                None
+            };
             let store = ps.store_arc();
             Ok((
-                cuts,
+                cuts_privs,
                 HostAccess {
                     self_key,
                     store: Some(store),
@@ -50,8 +62,15 @@ pub(crate) fn access_inputs_for(
                 },
             ))
         }) {
-            Ok((cuts, host)) => {
-                cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Active(cuts));
+            Ok((cuts_privs, host)) => {
+                if let Some((cuts, privs, rev)) = cuts_privs {
+                    cache.set_snapshots_for_rev(
+                        filament_peerloop::access_store::CutSnapshot::Active(cuts),
+                        privs,
+                        rev,
+                        now_utc,
+                    );
+                }
                 host
             }
             Err(_) => {
@@ -194,7 +213,7 @@ mod tests {
             // Store without active marker leaves host in inactive fallback mode.
             assert!(!PersistentAccessStore::exists(&dir.0));
             assert!(PersistentAccessStore::has_files(&dir.0));
-            ps.activate().unwrap();
+            ps.mark_setup_complete_and_activate(&me).unwrap();
             assert!(PersistentAccessStore::exists(&dir.0));
         }
 

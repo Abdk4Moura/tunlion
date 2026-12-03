@@ -808,16 +808,6 @@ fn sign_with_owner_auth(
         return Ok((signed, None));
     }
 
-    if let Ok(env_phrase) = std::env::var("TUNLION_PHRASE") {
-        let env_phrase = Zeroizing::new(env_phrase);
-        let phrase = RecoveryPhrase::parse(&env_phrase)
-            .map_err(|e| err(ExitKind::Usage, format!("TUNLION_PHRASE: {e}")))?;
-        let sk = phrase.signing_key();
-        let pk = sk.public_key();
-        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
-        return Ok((signed, None));
-    }
-
     if interactive_allowed() {
         let has_dev_key = owner_device_key_path(config_dir).exists();
         if allow_rank1 && has_dev_key {
@@ -831,7 +821,9 @@ fn sign_with_owner_auth(
                 return Ok((signed, None));
             }
         }
-        let words = Zeroizing::new(read_prompt_line("  Enter 12-word recovery phrase: ")?);
+        let words = Zeroizing::new(
+            crate::platform::panel_term::read_secret_line("  Enter 12-word recovery phrase: ")?,
+        );
         let phrase = RecoveryPhrase::parse(&words)
             .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
         let sk = phrase.signing_key();
@@ -986,21 +978,88 @@ fn parse_cidr_prefix(s: &str) -> Option<Prefix> {
     Prefix::new(addr, len)
 }
 
+fn format_last_heard_ago(last_heard: u64, now: u64) -> String {
+    if last_heard == 0 {
+        return "never".to_string();
+    }
+    if now <= last_heard {
+        return "just now".to_string();
+    }
+    let secs = now - last_heard;
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+fn collect_legacy_fleet_devices(
+    own_user_pub: Option<[u8; 32]>,
+    self_dev: [u8; 32],
+    records: &[Value],
+    now: u64,
+    is_key_revoked: impl Fn(&[u8; 32]) -> bool,
+) -> Vec<(String, [u8; 32])> {
+    let Some(user_pub) = own_user_pub else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for rec in records {
+        if rec["certRevoked"].as_bool().unwrap_or(false)
+            || rec["revoked"].as_bool().unwrap_or(false)
+            || rec["ephemeral"].as_bool().unwrap_or(false)
+            || rec["invitedAs"].as_str() == Some("person")
+        {
+            continue;
+        }
+        let Some(cert) = crate::identity::DeviceCert::from_json(&rec["deviceCert"]) else {
+            continue;
+        };
+        if cert.user_pub != user_pub || cert.device_pub == self_dev {
+            continue;
+        }
+        if cert.verify(now).is_err() || is_key_revoked(&cert.device_pub) {
+            continue;
+        }
+        if seen.insert(cert.device_pub) {
+            let name = rec["name"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| device_id(&cert.device_pub)[..8].to_string());
+            out.push((name, cert.device_pub));
+        }
+    }
+    out
+}
+
 fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     let trimmed = peer.trim();
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
     }
-    crate::devices_store::store()
-        .devices_records()
-        .into_iter()
+    let records = crate::devices_store::store().devices_records();
+    let norm = crate::sanitize_device_name(trimmed);
+    let found = records
+        .iter()
         .find(|d| d["name"].as_str() == Some(trimmed))
-        .and_then(|d| {
-            d["deviceCert"]["devicePub"]
-                .as_str()
-                .and_then(parse_device_id)
-                .or_else(|| d["devicePub"].as_str().and_then(parse_device_id))
-        })
+        .or_else(|| {
+            records.iter().find(|d| {
+                d["name"]
+                    .as_str()
+                    .is_some_and(|n| crate::sanitize_device_name(n) == norm)
+            })
+        });
+    found.and_then(|d| {
+        d["deviceCert"]["devicePub"]
+            .as_str()
+            .and_then(parse_device_id)
+            .or_else(|| d["devicePub"].as_str().and_then(parse_device_id))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1135,11 +1194,14 @@ pub(crate) async fn setup_cmd(
 
     let verifier = Arc::new(OwnerVerifier::tunlion());
     let mut ps = PersistentAccessStore::open_with_verifier(&config_dir, verifier)?;
-    if ps.store().of_kind(Kind::Genesis).next().is_some() {
-        bail_usage!(
-            "access store already contains a genesis credential; run `tunlion owner repair` or `tunlion reset`"
-        );
-    }
+    let existing_root = ps.store().of_kind(Kind::Genesis).next().and_then(|(_, s)| {
+        if let Object::Genesis { cred } = &s.object {
+            Some(owner_fingerprint(&cred.key))
+        } else {
+            None
+        }
+    });
+    let resumed = existing_root.is_some();
 
     let interactive = interactive_allowed() && !yes;
 
@@ -1148,7 +1210,11 @@ pub(crate) async fn setup_cmd(
         if !yes {
             missing.push("--yes");
         }
-        if phrase_out.is_none() && phrase_file.is_none() {
+        if resumed {
+            if phrase_file.is_none() {
+                missing.push("--phrase-file <path>");
+            }
+        } else if phrase_out.is_none() && phrase_file.is_none() {
             missing.push("--phrase-out <path> (or --phrase-file <path>)");
         }
         if !missing.is_empty() {
@@ -1157,6 +1223,11 @@ pub(crate) async fn setup_cmd(
                 missing.join(" and ")
             );
         }
+    }
+    if resumed && phrase_out.is_some() && phrase_file.is_none() {
+        bail_usage!(
+            "cannot regenerate a new phrase while resuming an incomplete setup; pass `--phrase-file <path>`"
+        );
     }
 
     let posture = if let Some(ref p) = posture_arg {
@@ -1177,18 +1248,41 @@ pub(crate) async fn setup_cmd(
         Posture::Files
     };
 
-    let (phrase, generated) = match phrase_file {
-        Some(ref p) => (read_phrase_input(p)?, false),
-        None => (
-            RecoveryPhrase::generate().map_err(|e| anyhow!("generate recovery phrase: {e}"))?,
-            true,
-        ),
+    let (phrase, generated) = if resumed {
+        let p = match phrase_file {
+            Some(ref path) => read_phrase_input(path)?,
+            None => {
+                let words = Zeroizing::new(crate::platform::panel_term::read_secret_line(
+                    "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
+                )?);
+                RecoveryPhrase::parse(&words)
+                    .map_err(|e| err(ExitKind::Usage, format!("{e}")))?
+            }
+        };
+        let got_root = owner_fingerprint(&p.signing_key().public_key());
+        if Some(got_root) != existing_root {
+            return Err(err(
+                ExitKind::Denied,
+                "recovery phrase does not match the incomplete setup's genesis credential (or run `tunlion reset` to start over)",
+            ));
+        }
+        (p, false)
+    } else {
+        match phrase_file {
+            Some(ref p) => (read_phrase_input(p)?, false),
+            None => (
+                RecoveryPhrase::generate().map_err(|e| anyhow!("generate recovery phrase: {e}"))?,
+                true,
+            ),
+        }
     };
     let words_joined = Zeroizing::new(phrase.words().join(" "));
 
     if let Some(ref out_path) = phrase_out {
-        crate::write_owner_only_file(out_path, &words_joined)
-            .with_context(|| format!("write recovery phrase to {}", out_path.display()))?;
+        if !resumed {
+            crate::write_owner_only_file(out_path, &words_joined)
+                .with_context(|| format!("write recovery phrase to {}", out_path.display()))?;
+        }
     } else if generated && interactive {
         ui::critical("");
         ui::critical("Recovery phrase (write these 12 words down offline; tunlion never stores them):");
@@ -1220,20 +1314,22 @@ pub(crate) async fn setup_cmd(
     let mut inserted_count = 0usize;
     let sign_phrase_fn = |m: &[u8]| sk.sign(m).to_vec();
 
-    record_signed_object(
-        &mut ps,
-        &genesis_pk,
-        sign_phrase_fn,
-        Object::Genesis {
-            cred: Credential {
-                kind: CredKind::Phrase,
-                key: genesis_pk.clone(),
-                label: "recovery-phrase".to_string(),
-                held_on: None,
+    if !resumed {
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::Genesis {
+                cred: Credential {
+                    kind: CredKind::Phrase,
+                    key: genesis_pk.clone(),
+                    label: "recovery-phrase".to_string(),
+                    held_on: None,
+                },
             },
-        },
-        &mut inserted_count,
-    )?;
+            &mut inserted_count,
+        )?;
+    }
     record_signed_object(
         &mut ps,
         &genesis_pk,
@@ -1248,6 +1344,32 @@ pub(crate) async fn setup_cmd(
         Object::Enrol { device: self_dev, until: None },
         &mut inserted_count,
     )?;
+
+    let now = now_utc_secs();
+    let own_user_pub = crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
+        .ok()
+        .flatten()
+        .map(|k| k.public_key_bytes())
+        .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
+    let fleet_records = crate::devices_store::store().devices_records();
+    let migrated_fleet = collect_legacy_fleet_devices(
+        own_user_pub,
+        self_dev,
+        &fleet_records,
+        now,
+        |dk| crate::identity_state::cert_revoked_for(Some(dk)),
+    );
+    let mut migrated_fleet_names = Vec::new();
+    for (fname, fkey) in &migrated_fleet {
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::Enrol { device: *fkey, until: None },
+            &mut inserted_count,
+        )?;
+        migrated_fleet_names.push(fname.clone());
+    }
 
     let mut grant_names = Vec::new();
     for v in posture.verbs() {
@@ -1272,7 +1394,12 @@ pub(crate) async fn setup_cmd(
 
     let mut owner_device_pub_hex: Option<String> = None;
     if owner_device {
-        let (_kp, pub_bytes) = generate_and_store_owner_device_key(&config_dir)?;
+        let pub_bytes: [u8; 32] = if resumed && owner_device_key_path(&config_dir).exists() {
+            let kp = load_owner_device_key(&config_dir)?;
+            kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B")
+        } else {
+            generate_and_store_owner_device_key(&config_dir)?.1
+        };
         let pub_hex = hex::encode(pub_bytes);
         owner_device_pub_hex = Some(pub_hex);
         record_signed_object(
@@ -1341,7 +1468,7 @@ pub(crate) async fn setup_cmd(
     }
 
     ps.record_heard(now_utc_secs())?;
-    ps.activate()?;
+    ps.mark_setup_complete_and_activate(&self_dev)?;
     let _ = crate::ctl::try_access_sync().await;
 
     let mesh_id = hash_id(&root);
@@ -1351,6 +1478,7 @@ pub(crate) async fn setup_cmd(
     if json_output {
         ui::json_out(&json!({
             "ok": true,
+            "resumed": resumed,
             "mesh_id": mesh_id,
             "device_key": dev_hex,
             "posture": posture.as_str(),
@@ -1361,16 +1489,31 @@ pub(crate) async fn setup_cmd(
             "phrase_public_key": phrase_pub_hex,
             "passkey_added": passkey_hex,
             "objects_inserted": inserted_count,
+            "migrated_fleet_devices": migrated_fleet_names,
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
             "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
         }));
     } else {
-        ui::say(&format!("{} Mesh initialized ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
+        let heading = if resumed {
+            "Mesh setup resumed and initialized"
+        } else {
+            "Mesh initialized"
+        };
+        ui::say(&format!("{} {heading} ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
         ui::say(&format!("  device:   {}", &dev_hex[..12]));
         ui::say(&format!("  posture:  {} ({})", posture.as_str(), grant_names.join(", ")));
+        if !migrated_fleet_names.is_empty() {
+            ui::say(&format!(
+                "  fleet:    enrolled {} existing device(s) ({})",
+                migrated_fleet_names.len(),
+                migrated_fleet_names.join(", ")
+            ));
+        }
         if let Some(ref out_path) = phrase_out {
-            ui::say(&format!("  phrase:   written once to {}", out_path.display()));
+            if !resumed {
+                ui::say(&format!("  phrase:   written once to {}", out_path.display()));
+            }
         }
         if let Some(ref od) = owner_device_pub_hex {
             ui::say(&format!("  owner device key added: {}", &od[..12]));
@@ -1463,7 +1606,10 @@ pub(crate) async fn owner_cmd(
                 ui::say(&format!(
                     "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
                 ));
-                ui::say(&format!("  last heard:   {}", ls.last_heard));
+                ui::say(&format!(
+                    "  last heard:   {}",
+                    format_last_heard_ago(ls.last_heard, now)
+                ));
                 if ls.history_full {
                     ui::say("  warning:      own history capacity reached");
                 }
@@ -1484,32 +1630,57 @@ pub(crate) async fn owner_cmd(
                     );
                 }
                 if !confirm_yes_no(
-                    "  Scan and rewrite the access object log, dropping corrupt frames? [y/N]: ",
+                    "  Scan and rewrite the access object log, quarantining corrupt frames? [y/N]: ",
                     false,
                 )? {
                     bail!("cancelled");
                 }
             }
-            let report = repair_store(&config_dir, &OwnerVerifier::tunlion())?;
+            let self_dev = crate::overlay::overlay_pubkey_bytes()?;
+            let report = repair_store(&config_dir, &self_dev, &OwnerVerifier::tunlion())?;
             let _ = crate::ctl::try_access_sync().await;
             let mesh_id = report.root.map(|r| hash_id(&r));
+            let q_str = report
+                .quarantine_path
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let lq_str = report
+                .local_quarantined
+                .as_ref()
+                .map(|p| p.display().to_string());
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
                     "action": "repair",
                     "kept_objects": report.kept_objects,
                     "dropped_frames": report.dropped_frames,
+                    "refused_objects": report.refused_objects,
                     "active": report.active,
                     "mesh_id": mesh_id,
+                    "quarantine_path": q_str,
+                    "local_quarantined": lq_str,
+                    "local_lost_fields": report.local_lost_fields,
                 }));
             } else {
                 ui::say(&format!(
-                    "{} Repaired access store ({} objects kept, {} frames dropped, active={})",
+                    "{} Repaired access store ({} objects kept, {} frames quarantined, active={})",
                     ui::paint(ui::Tone::Ok, "ok"),
                     report.kept_objects,
                     report.dropped_frames,
                     report.active
                 ));
+                if let Some(ref qp) = q_str {
+                    ui::say(&format!("  quarantined frames: {qp}"));
+                }
+                if let Some(ref lqp) = lq_str {
+                    ui::say(&format!("  quarantined local.json: {lqp}"));
+                }
+                if !report.local_lost_fields.is_empty() {
+                    ui::say(&format!(
+                        "  local.json missing fields reset: {}",
+                        report.local_lost_fields.join(", ")
+                    ));
+                }
             }
             Ok(())
         }
@@ -1776,7 +1947,12 @@ pub(crate) async fn pending_cmd(
                         .as_deref()
                         .map(str::to_string)
                         .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
-                    ui::say(&format!("  * {:<48} from {who}", describe_object(&it.object)));
+                    let decl = if it.queued_by != self_dev {
+                        " (self-declared)"
+                    } else {
+                        ""
+                    };
+                    ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
                 }
                 if needs_review {
                     ui::say("  Default action on confirm: Review (another device queued changes).");
@@ -1785,16 +1961,13 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { queued_by, queued_by_name, action } => {
+        PendingAction::Add { action } => {
             let obj = build_pending_object(&action)?;
-            let qb = match queued_by {
-                Some(ref h) => decode_hex_32(h, "--queued-by")?,
-                None => crate::overlay::overlay_pubkey_bytes()?,
-            };
-            let qb_name = queued_by_name.or_else(|| Some(crate::display_name()));
+            let qb = crate::overlay::overlay_pubkey_bytes()?;
+            let qb_name = Some(crate::display_name());
             let entry = build_pending_entry(&obj, qb, qb_name)?;
             let mut entries = load_pending_entries(&config_dir)?;
-            let self_dev = crate::overlay::overlay_pubkey_bytes().unwrap_or(qb);
+            let self_dev = qb;
             entries.push(entry.clone());
             let plan = build_batch_plan(&entries, &self_dev)?;
             save_pending_entries(&config_dir, &entries)?;
@@ -1856,7 +2029,12 @@ pub(crate) async fn pending_cmd(
                         .as_deref()
                         .map(str::to_string)
                         .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
-                    ui::say(&format!("  * {:<48} from {who}", describe_object(&it.object)));
+                    let decl = if it.queued_by != self_dev {
+                        " (self-declared)"
+                    } else {
+                        ""
+                    };
+                    ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
                 }
                 let do_review = if review || plan.needs_review {
                     // Design section 4 / A11: when any item came from another device,
@@ -1871,8 +2049,13 @@ pub(crate) async fn pending_cmd(
                             .as_deref()
                             .map(str::to_string)
                             .unwrap_or_else(|| device_id(&it.queued_by)[..8].to_string());
+                        let decl = if it.queued_by != self_dev {
+                            " (self-declared)"
+                        } else {
+                            ""
+                        };
                         ui::say(&format!(
-                            "  [{}/{}] {} (from {who})",
+                            "  [{}/{}] {} (from {who}{decl})",
                             idx + 1,
                             plan.items.len(),
                             describe_object(&it.object)
@@ -2269,15 +2452,15 @@ mod tests {
             },
         ))
         .unwrap();
-        // Missing Mesh + Enrol -> activate() must refuse.
-        assert!(ps.activate().is_err());
+        // Missing Mesh + Enrol -> activate_for() must refuse.
+        assert!(ps.activate_for(&dev_key).is_err());
         assert!(!PersistentAccessStore::exists(&dir.0));
 
         ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }))
             .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
             .unwrap();
-        ps.activate().unwrap();
+        ps.mark_setup_complete_and_activate(&dev_key).unwrap();
         assert!(PersistentAccessStore::exists(&dir.0));
     }
 
@@ -2346,7 +2529,7 @@ mod tests {
         assert!(inserted >= 5);
 
         ps.record_heard(100).unwrap();
-        ps.activate().unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
 
         let self_id = device_id(&self_dev);
         let peer_id = device_id(&peer_ok);
@@ -2422,7 +2605,7 @@ mod tests {
             .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None }))
             .unwrap();
-        ps.activate().unwrap();
+        ps.mark_setup_complete_and_activate(&dev_key).unwrap();
         drop(ps);
 
         let log_path = dir.0.join("access").join("objects.log");
@@ -2435,12 +2618,60 @@ mod tests {
         let verifier = OwnerVerifier::tunlion();
         assert!(PersistentAccessStore::open_with_verifier(&dir.0, Arc::new(verifier.clone())).is_err());
 
-        let report = repair_store(&dir.0, &verifier).unwrap();
+        let report = repair_store(&dir.0, &dev_key, &verifier).unwrap();
         assert_eq!(report.kept_objects, 3);
         assert!(report.dropped_frames >= 1);
         assert!(report.active);
+        assert!(report.quarantine_path.as_ref().is_some_and(|p| p.exists()));
         assert!(PersistentAccessStore::exists(&dir.0));
         let reopened = open_initialized_store(&dir.0, verifier).unwrap();
         assert_eq!(reopened.store().len(), 3);
+    }
+
+    #[test]
+    fn collect_legacy_fleet_devices_enrols_verified_own_fleet_and_skips_guests_and_revoked() {
+        let now = now_utc_secs();
+        let owner = crate::identity::UserKey::from_seed(&[0x31; 32]).unwrap();
+        let owner_pub = owner.public_key_bytes();
+        let foreign = crate::identity::UserKey::from_seed(&[0x32; 32]).unwrap();
+
+        let (_, self_dev) = gen_ed();
+        let (_, sibling_ok) = gen_ed();
+        let (_, guest_dev) = gen_ed();
+        let (_, revoked_dev) = gen_ed();
+        let (_, eph_dev) = gen_ed();
+        let (_, foreign_dev) = gen_ed();
+
+        let make_cert = |uk: &crate::identity::UserKey, dev: [u8; 32]| {
+            crate::identity::DeviceCert::certify(uk, dev, now.saturating_sub(10), 3600)
+                .unwrap()
+                .to_json()
+        };
+        let records = vec![
+            json!({"name": "self-box", "deviceCert": make_cert(&owner, self_dev)}),
+            json!({"name": "sibling", "deviceCert": make_cert(&owner, sibling_ok)}),
+            json!({"name": "alice-laptop", "invitedAs": "person", "deviceCert": make_cert(&owner, guest_dev)}),
+            json!({"name": "revoked-sibling", "deviceCert": make_cert(&owner, revoked_dev)}),
+            json!({"name": "runner", "ephemeral": true, "deviceCert": make_cert(&owner, eph_dev)}),
+            json!({"name": "other-owner", "deviceCert": make_cert(&foreign, foreign_dev)}),
+        ];
+        let fleet = collect_legacy_fleet_devices(
+            Some(owner_pub),
+            self_dev,
+            &records,
+            now,
+            |dk| *dk == revoked_dev,
+        );
+        assert_eq!(fleet, vec![("sibling".to_string(), sibling_ok)]);
+    }
+
+    #[test]
+    fn format_last_heard_ago_renders_human_durations() {
+        assert_eq!(format_last_heard_ago(0, 1000), "never");
+        assert_eq!(format_last_heard_ago(1000, 1000), "just now");
+        assert_eq!(format_last_heard_ago(950, 1000), "50s ago");
+        assert_eq!(format_last_heard_ago(700, 1000), "5m ago");
+        assert_eq!(format_last_heard_ago(1000, 8200), "2h ago");
+        assert_eq!(format_last_heard_ago(1000, 1000 + 3 * 86_400), "3d ago");
     }
 }

@@ -1394,12 +1394,6 @@ pub(crate) enum PendingAction {
     List,
     /// Queue an owner-proof change (credentials are refused).
     Add {
-        /// Device key (64 hex chars) of the queuing device (defaults to this device).
-        #[arg(long, value_name = "HEX")]
-        queued_by: Option<String>,
-        /// Optional friendly name of the queuing device.
-        #[arg(long)]
-        queued_by_name: Option<String>,
         #[command(subcommand)]
         action: PendingAddAction,
     },
