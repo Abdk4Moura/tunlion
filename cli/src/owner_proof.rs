@@ -19,8 +19,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use filament_peerloop::access_store::{
-    HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, PersistentAccessStore, bridge_store, cred_id,
-    device_id, effective_now, hash_id, now_utc_secs, parse_device_id, repair_store,
+    HISTORY_DENIED_CAP, MAX_OWN_HISTORY_ENTRIES, MigrationEndorsement, PersistentAccessStore,
+    bridge_store, cred_id, device_id, effective_now, hash_id, now_utc_secs, parse_device_id,
+    repair_store,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -1003,38 +1004,66 @@ fn collect_legacy_fleet_devices(
     records: &[Value],
     now: u64,
     is_key_revoked: impl Fn(&[u8; 32]) -> bool,
-) -> Vec<(String, [u8; 32])> {
+) -> (Vec<(String, [u8; 32])>, Vec<(String, String)>) {
     let Some(user_pub) = own_user_pub else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut out = Vec::new();
+    let mut enrolled = Vec::new();
+    let mut skipped = Vec::new();
     let mut seen = BTreeSet::new();
     for rec in records {
-        if rec["certRevoked"].as_bool().unwrap_or(false)
-            || rec["revoked"].as_bool().unwrap_or(false)
-            || rec["ephemeral"].as_bool().unwrap_or(false)
-            || rec["invitedAs"].as_str() == Some("person")
-        {
-            continue;
-        }
         let Some(cert) = crate::identity::DeviceCert::from_json(&rec["deviceCert"]) else {
             continue;
         };
         if cert.user_pub != user_pub || cert.device_pub == self_dev {
             continue;
         }
-        if cert.verify(now).is_err() || is_key_revoked(&cert.device_pub) {
+        let name = rec["name"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| device_id(&cert.device_pub)[..8].to_string());
+        if !seen.insert(cert.device_pub) {
             continue;
         }
-        if seen.insert(cert.device_pub) {
-            let name = rec["name"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| device_id(&cert.device_pub)[..8].to_string());
-            out.push((name, cert.device_pub));
+
+        let skip_reason: Option<String> = if rec["certRevoked"].as_bool().unwrap_or(false)
+            || rec["revoked"].as_bool().unwrap_or(false)
+            || is_key_revoked(&cert.device_pub)
+        {
+            Some("revoked".to_string())
+        } else if cert.verify(now).is_err() {
+            Some("expired_cert".to_string())
+        } else if rec["ephemeral"].as_bool().unwrap_or(false) {
+            Some("ephemeral".to_string())
+        } else if rec["invitedAs"].as_str() == Some("person") {
+            Some("guest".to_string())
+        } else if !rec["principalKind"].is_null() {
+            let kind = rec["principalKind"].as_str().unwrap_or("unknown");
+            Some(if kind == "delegated" {
+                "delegated".to_string()
+            } else {
+                format!("principal_kind:{kind}")
+            })
+        } else if rec.get("principalCeiling").is_some_and(|v| !v.is_null())
+            || rec.get("ceiling").is_some_and(|v| !v.is_null())
+        {
+            Some("ceiling".to_string())
+        } else if rec
+            .get("caps")
+            .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            Some("scoped_caps".to_string())
+        } else {
+            None
+        };
+
+        if let Some(reason) = skip_reason {
+            skipped.push((name, reason));
+        } else {
+            enrolled.push((name, cert.device_pub));
         }
     }
-    out
+    (enrolled, skipped)
 }
 
 fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
@@ -1346,13 +1375,15 @@ pub(crate) async fn setup_cmd(
     )?;
 
     let now = now_utc_secs();
-    let own_user_pub = crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
+    let legacy_user_key = crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
         .ok()
-        .flatten()
+        .flatten();
+    let own_user_pub = legacy_user_key
+        .as_ref()
         .map(|k| k.public_key_bytes())
         .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
     let fleet_records = crate::devices_store::store().devices_records();
-    let migrated_fleet = collect_legacy_fleet_devices(
+    let (migrated_fleet, skipped_fleet) = collect_legacy_fleet_devices(
         own_user_pub,
         self_dev,
         &fleet_records,
@@ -1467,6 +1498,18 @@ pub(crate) async fn setup_cmd(
         })?;
     }
 
+    if let Some(ref uk) = legacy_user_key {
+        let endorsement = MigrationEndorsement::sign_with(
+            root,
+            window_secs,
+            uk.public_key_bytes(),
+            |m| uk.keypair().sign(m).as_ref().to_vec(),
+        );
+        ps.update_local_settings(|ls| {
+            ls.migration_endorsement = Some(endorsement);
+        })?;
+    }
+
     ps.record_heard(now_utc_secs())?;
     ps.mark_setup_complete_and_activate(&self_dev)?;
     let _ = crate::ctl::try_access_sync().await;
@@ -1490,6 +1533,7 @@ pub(crate) async fn setup_cmd(
             "passkey_added": passkey_hex,
             "objects_inserted": inserted_count,
             "migrated_fleet_devices": migrated_fleet_names,
+            "skipped_fleet_devices": skipped_fleet.iter().map(|(n, reason)| json!({"name": n, "reason": reason})).collect::<Vec<_>>(),
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
             "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
@@ -1508,6 +1552,17 @@ pub(crate) async fn setup_cmd(
                 "  fleet:    enrolled {} existing device(s) ({})",
                 migrated_fleet_names.len(),
                 migrated_fleet_names.join(", ")
+            ));
+        }
+        if !skipped_fleet.is_empty() {
+            let desc: Vec<String> = skipped_fleet
+                .iter()
+                .map(|(n, r)| format!("{n} ({r})"))
+                .collect();
+            ui::say(&format!(
+                "  skipped:  {} legacy record(s) not enrolled ({})",
+                skipped_fleet.len(),
+                desc.join(", ")
             ));
         }
         if let Some(ref out_path) = phrase_out {
@@ -2655,7 +2710,7 @@ mod tests {
             json!({"name": "runner", "ephemeral": true, "deviceCert": make_cert(&owner, eph_dev)}),
             json!({"name": "other-owner", "deviceCert": make_cert(&foreign, foreign_dev)}),
         ];
-        let fleet = collect_legacy_fleet_devices(
+        let (fleet, skipped) = collect_legacy_fleet_devices(
             Some(owner_pub),
             self_dev,
             &records,
@@ -2663,6 +2718,69 @@ mod tests {
             |dk| *dk == revoked_dev,
         );
         assert_eq!(fleet, vec![("sibling".to_string(), sibling_ok)]);
+        assert_eq!(
+            skipped,
+            vec![
+                ("alice-laptop".to_string(), "guest".to_string()),
+                ("revoked-sibling".to_string(), "revoked".to_string()),
+                ("runner".to_string(), "ephemeral".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_legacy_fleet_devices_skips_delegated_and_capped_records() {
+        let now = now_utc_secs();
+        let owner = crate::identity::UserKey::from_seed(&[0x33; 32]).unwrap();
+        let owner_pub = owner.public_key_bytes();
+
+        let (_, self_dev) = gen_ed();
+        let (_, sibling_ok) = gen_ed();
+        let (_, indexed_fleet) = gen_ed();
+        let (_, delegated_dev) = gen_ed();
+        let (_, capped_dev) = gen_ed();
+        let (_, unknown_kind_dev) = gen_ed();
+
+        let make_cert = |dev: [u8; 32]| {
+            crate::identity::DeviceCert::certify(&owner, dev, now.saturating_sub(10), 3600)
+                .unwrap()
+                .to_json()
+        };
+        let records = vec![
+            json!({"name": "fleet-a", "deviceCert": make_cert(sibling_ok)}),
+            json!({"name": "fleet-indexed", "caps": [], "deviceCert": make_cert(indexed_fleet)}),
+            json!({
+                "name": "ci-runner",
+                "principalKind": "delegated",
+                "principalCeiling": ["transfer"],
+                "caps": ["transfer"],
+                "deviceCert": make_cert(delegated_dev)
+            }),
+            json!({"name": "paired-restricted", "caps": ["transfer"], "deviceCert": make_cert(capped_dev)}),
+            json!({"name": "custom-kind", "principalKind": "service", "deviceCert": make_cert(unknown_kind_dev)}),
+        ];
+        let (fleet, skipped) = collect_legacy_fleet_devices(
+            Some(owner_pub),
+            self_dev,
+            &records,
+            now,
+            |_| false,
+        );
+        assert_eq!(
+            fleet,
+            vec![
+                ("fleet-a".to_string(), sibling_ok),
+                ("fleet-indexed".to_string(), indexed_fleet),
+            ]
+        );
+        assert_eq!(
+            skipped,
+            vec![
+                ("ci-runner".to_string(), "delegated".to_string()),
+                ("paired-restricted".to_string(), "scoped_caps".to_string()),
+                ("custom-kind".to_string(), "principal_kind:service".to_string()),
+            ]
+        );
     }
 
     #[test]
