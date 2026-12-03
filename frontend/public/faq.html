@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Tunlion FAQ: access by spoken code, no central keys</title>
-<meta name="description" content="How Tunlion pairs devices with a spoken code, what the signaling server can and cannot see, what LAN/P2P/RELAY mean, expiring guest access, and self-hosting." />
+<title>Tunlion FAQ: temporary access, ssh, and self-hosting</title>
+<meta name="description" content="How Tunlion gives temporary access from any browser, how it works with OpenSSH, what the signaling server sees, and how to self-host." />
 <link rel="canonical" href="https://tunlion.autumated.com/faq" />
 <style>
   body{background:#0A0B0C;color:#D9DEE3;font:15px/1.7 ui-monospace,'JetBrains Mono',monospace;max-width:680px;margin:0 auto;padding:40px 20px}
@@ -12,28 +12,26 @@
 </style>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[
-{"@type":"Question","name":"How do I give someone access to my machine with Tunlion?","acceptedAnswer":{"@type":"Answer","text":"Run tunlion add on your machine (or click Create a code in the browser) and read the spoken code to the other person. They open tunlion.autumated.com, enter the code, and connect with no account."}},
-{"@type":"Question","name":"Can the signaling server read my files or shell session?","acceptedAnswer":{"@type":"Answer","text":"No. Pairing uses PAKE so the server cannot man-in-the-middle the exchange, and all file, shell, and port traffic is end-to-end encrypted between the two peers."}},
-{"@type":"Question","name":"Can I set an expiration on access?","acceptedAnswer":{"@type":"Answer","text":"Yes. In the CLI you can grant scoped access with --expires (for example, files or shell for 10 minutes) and revoke devices at any time. Passkey-backed fleet rules and in-band access requests are coming in the access redesign."}},
-{"@type":"Question","name":"What do the LAN, P2P and RELAY badges mean?","acceptedAnswer":{"@type":"Answer","text":"They show the real path your bytes take: LAN means straight across your local network, P2P means direct between devices over the internet, and RELAY means forwarded through an encrypted relay because networks block direct connections."}},
-{"@type":"Question","name":"Can I self-host Tunlion?","acceptedAnswer":{"@type":"Answer","text":"Yes. The CLI, browser app, Flask signaling server, and coturn relay setup are open source at github.com/Abdk4Moura/tunlion."}}
+{"@type":"Question","name":"How do I give a guest temporary access to my machine?","acceptedAnswer":{"@type":"Answer","text":"Pair with a one-time spoken code or bounded invitation (--expires), and grant only the capability needed (transfer, shell, or port forward). A guest can join from any browser in one step, and access ends automatically when the timer expires or when you revoke it."}},
+{"@type":"Question","name":"Does Tunlion replace SSH?","acceptedAnswer":{"@type":"Answer","text":"No. Tunlion provides reachability, introductions, and expiring access. Run tunlion shell --ssh to tunnel real OpenSSH over the encrypted link using your existing keys, known_hosts, and ~/.ssh/config."}},
+{"@type":"Question","name":"Can an outside company lock me out or read my traffic?","acceptedAnswer":{"@type":"Answer","text":"No. Keys stay on your hardware, and pairing uses PAKE so the signaling server cannot man-in-the-middle the link or read traffic. You can self-host the signaling server and TURN relay."}},
+{"@type":"Question","name":"What do the LAN, P2P and RELAY badges mean?","acceptedAnswer":{"@type":"Answer","text":"They show the real path your bytes take: LAN means straight across your local network, P2P means direct between devices over the internet, and RELAY means forwarded through an encrypted relay when networks block direct connections."}},
+{"@type":"Question","name":"How mature is Tunlion?","acceptedAnswer":{"@type":"Answer","text":"The browser shell and transport are new code. The repo includes model-checked proofs, automated two-machine tests, and a published access design; an independent security audit is planned."}}
 ]}
 </script>
 </head>
 <body>
 <h1>Tunlion FAQ</h1>
-<h2>How do I give someone access to my machine?</h2>
-<p>Run <code>tunlion add</code> on your computer (or click <em>Create a code</em> in the browser at <a href="/">tunlion.autumated.com</a>). Say the spoken code (e.g. <code>clever-lynx-63</code>) to the other person. They open the site in any browser, type the code, and connect with no account or app install.</p>
-<h2>Can the signaling server see my files or shell?</h2>
-<p>No. Pairing uses a password-authenticated key exchange (PAKE): the signaling server watches the introduction, learns no shared secret, and cannot man-in-the-middle the link. Traffic travels end-to-end encrypted over WebRTC or QUIC. The worst a malicious signaling server can do is refuse to introduce you.</p>
-<h2>Does access expire?</h2>
-<p>Yes. You can issue scoped guest access with <code>--expires</code> in the CLI and revoke a paired device at any time. Coming in the access redesign: passkey-backed owner proof, pending change batches, and one-tap temporary access requests.</p>
+<h2>How do I give someone temporary access?</h2>
+<p>Pair with a spoken code or a bounded invitation (<code>--expires</code>) and grant only the access needed (<code>transfer</code>, <code>shell</code>, or port forwarding). A guest can join from any browser at <a href="/">tunlion.autumated.com</a> in one step, and access ends when the grant expires or when you revoke it.</p>
+<h2>Does Tunlion replace SSH?</h2>
+<p>No. Tunlion handles reachability behind NAT/CGNAT, introductions, and expiring access, for SSH and everything else. Run <code>tunlion shell --ssh &lt;peer&gt;</code> to run real OpenSSH over the data channel via <code>ProxyCommand</code>, reusing your keys, <code>known_hosts</code>, and <code>~/.ssh/config</code>.</p>
+<h2>Can an outside company lock me out or read my sessions?</h2>
+<p>No. Keys stay on your devices, and pairing uses PAKE (SPAKE2) so the signaling server only sees who paired with whom and when, never session contents or keys. The signaling server and TURN relay self-host with Docker Compose.</p>
 <h2>What do LAN, P2P, and RELAY mean?</h2>
-<p>Every device shows its live route: <strong>LAN</strong> means straight across your local network; <strong>P2P</strong> means direct between devices over the internet; <strong>RELAY</strong> means forwarded through an encrypted TURN relay when both networks block direct connections.</p>
-<h2>How do one-time codes work?</h2>
-<p>A code like <code>quiet-lynx-42</code> admits one peer and burns on first use. Overhearing it afterwards gives an attacker nothing. Create another code to add someone else.</p>
-<h2>Can I self-host it?</h2>
-<p>Yes. The stack is open source: a Flask signaling server, Redis, and an optional coturn relay. See the repo at <a href="https://github.com/Abdk4Moura/tunlion">github.com/Abdk4Moura/tunlion</a>.</p>
-<p><a href="/about">About Tunlion</a> | <a href="/">Open the app</a></p>
+<p>Every peer shows its live route: <strong>LAN</strong> on your local network, <strong>P2P</strong> direct over the internet, or <strong>RELAY</strong> via an encrypted TURN relay when both networks block direct links.</p>
+<h2>How mature is it?</h2>
+<p>The browser shell and transport are new code. The repository includes the <a href="https://github.com/Abdk4Moura/tunlion/blob/main/docs/design-access.md">access design</a>, <a href="https://github.com/Abdk4Moura/tunlion/tree/main/proofs">model-checked proofs</a>, and two-machine gates; an independent security audit is planned.</p>
+<p><a href="/about">About Tunlion</a> | <a href="/demos">Demos</a> | <a href="/">Open the app</a></p>
 </body>
 </html>
