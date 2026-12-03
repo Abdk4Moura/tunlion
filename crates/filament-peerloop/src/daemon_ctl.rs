@@ -267,7 +267,7 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     let link = conn.link(&pid);
     let direct = link.map(|l| l.direct).unwrap_or(false);
     let route = match link {
-        Some(l) => link_route(l).await,
+        Some(l) => link_route(RouteFacts::of(l)).await,
         None => "relay".to_string(),
     };
     // Path detail: name the interface the link's local end sits on, classify the
@@ -324,12 +324,28 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
 /// "direct over <iface>" unless TURN carries it (#944: `list-warm` called
 /// every link that was not direct QUIC "relay"). A pair that cannot be read
 /// right now stays "relay", as the warm ping always answered.
-pub async fn link_route(link: &crate::conn::Link) -> String {
-    let ice = match (&link.peer, link.direct) {
+///
+/// Reading the pair can wait up to `PC_OP_INLINE_BUDGET`, so a caller that
+/// answers several links runs this off the event loop (`handle_list_warm`).
+pub async fn link_route(route: RouteFacts) -> String {
+    let ice = match (route.peer, route.direct) {
         (Some(p), false) => p.route().await,
         _ => None,
     };
-    route_label(link.direct, link.direct_route, ice)
+    route_label(route.direct, route.direct_route, ice)
+}
+
+/// What [`link_route`] needs from a link, owned, so it can be read in a task.
+pub struct RouteFacts {
+    pub direct: bool,
+    pub direct_route: &'static str,
+    pub peer: Option<std::sync::Arc<net::Peer>>,
+}
+
+impl RouteFacts {
+    pub fn of(link: &crate::conn::Link) -> Self {
+        RouteFacts { direct: link.direct, direct_route: link.direct_route, peer: link.peer.clone() }
+    }
 }
 
 /// [`link_route`]'s decision. Pure.
@@ -343,10 +359,12 @@ pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> Str
 
 /// Return only links the daemon already holds. This is deliberately passive:
 /// devices listing must never establish, ping, or otherwise wake a peer.
-/// Reading a link's selected ICE pair is local state, not a peer round trip.
+/// Reading a link's selected ICE pair is local state, not a peer round trip,
+/// but it is bounded, not instant, so the routes are read and the reply sent
+/// from a task: the event loop only takes the snapshot.
 #[cfg(unix)]
 pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
-    let mut links: Vec<Value> = Vec::new();
+    let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
             let name = link.verified_name.as_deref()?;
@@ -376,12 +394,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "pid": pid,
             }))
         })();
-        if let Some(mut entry) = entry {
-            entry["route"] = json!(link_route(link).await);
-            links.push(entry);
+        if let Some(entry) = entry {
+            held.push((entry, RouteFacts::of(link)));
         }
     }
-    req.reply(&json!({ "ok": true, "links": links })).await;
+    tokio::spawn(async move {
+        let mut links = Vec::with_capacity(held.len());
+        for (mut entry, facts) in held {
+            entry["route"] = json!(link_route(facts).await);
+            links.push(entry);
+        }
+        req.reply(&json!({ "ok": true, "links": links })).await;
+    });
 }
 
 /// Deferred ssh-bootstrap replies, keyed by the peer's link pid. A `Bootstrap`

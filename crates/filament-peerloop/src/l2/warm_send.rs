@@ -325,7 +325,7 @@ mod imp {
                 .await;
             return;
         }
-        let route = crate::daemon_ctl::link_route(link).await;
+        let route = crate::daemon_ctl::RouteFacts::of(link);
         let log = conn.log.clone();
         let probes = probes.clone();
         conn.log.debug(&format!(
@@ -347,6 +347,7 @@ mod imp {
                     .await;
                 return;
             }
+            let route = crate::daemon_ctl::link_route(route).await;
             run(t, pid, peer, ids, route, log, req).await;
         });
     }
@@ -427,7 +428,7 @@ mod imp {
         pid: String,
         peer: String,
         ids: Vec<String>,
-        route: &'static str,
+        route: String,
         log: Arc<dyn crate::host::LogSink>,
         req: control::Req,
     ) {
