@@ -57,9 +57,9 @@ now also NARROWS sibling admission on a joined device:
 
 Not transitive: listing never authorizes, the certificate is still the evidence,
 and the roster is the OWNER's signed statement, never a peer's. The owner device
-and paired devices are not governed by it. `proofs/fleet_automesh_model.py` now
-models exactly this (no rv rotation, which was never built) with mutation
-controls for the cert check, the roster check, the sweep and the no-roster case.
+and paired devices are not governed by it. `proofs/fleet_automesh_model.py` modelled
+this roster until the access redesign; it now models auto-mesh on `Enrol`,
+`Remove` and `Freeze` objects (docs/design-access.md section 17).
 
 Out of scope for this release, deliberately: ungranted fleet-scope transfer and
 owner-signed grant distribution as designed features. Two things already in the

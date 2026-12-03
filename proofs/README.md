@@ -347,57 +347,60 @@ ONLY widening combination in the whole universe.
 
 ## Companion: the fleet auto-mesh proof
 
-`fleet_automesh_model.py` model-checks the membership plane added by
-`docs/design-fleet-automesh.md`: devices certified by one owner key discovering
-and admitting each other over a shared rendezvous channel, with revocation on
-the owner, owner-signed roster pushes that narrow sibling admission, and
-offline churn. Run it:
+`fleet_automesh_model.py` model-checks auto-mesh on the access objects
+(`docs/design-access.md` sections 2, 5, 6 and 14): every device enrolled with
+owner proof links with every other one. Membership is `Enrol`, `Remove` and
+`Freeze` objects signed by owner credentials (a rank-2 passkey and a rank-1
+key held on the mac), spread by gossip between linked devices, with removal
+"keep" re-signing at rank 2. Whether a device counts as enrolled is asked of
+`access_model.py`'s reference engine (`Engine.owner_enrolled`) over the
+objects each device holds; this model adds lagging per-device views, gossip,
+links that must close, and churn. Run it:
 
 ```
 python3 fleet_automesh_model.py        # all tiers plus the mutation controls
-python3 fleet_automesh_model.py 2      # only the intruder tier
+python3 fleet_automesh_model.py 2      # only the thief tier
 python3 fleet_automesh_model.py m      # only the mutation controls
 ```
 
 | Tier | Assumptions | What is proven |
 |---|---|---|
-| **0 GoodNet** | every device online, no revocation | convergence to a full mesh under EVERY enrollment / subscribe / roster push / discover interleaving |
-| **2 Intruder** | GoodNet plus an uncertified device parked on the fleet channel | presence on the fleet channel authorizes **nothing**: admission needs an owner-signed cert, and the fleet still converges with a squatter present |
-| **1 Degraded** | revocation on the owner, roster-push lag, offline/online churn | a joined device keeps a sibling only while the roster it holds lists it (S2), admits no sibling before it holds a roster (S3), and no reachable state is a trap |
+| **0 GoodNet** | every device online, nothing frozen or removed | convergence to a full mesh under EVERY join / discover / gossip interleaving |
+| **1 Degraded** | Freeze and Remove on the owner, gossip lag, removal keep, offline/online churn | a device keeps a link only while the objects it holds enrol the peer (S2), a device with no store admits no one (S3), a held Freeze or Remove closes the link (S4), and no reachable state is a trap |
+| **2 Thief** | the mac's rank-1 key enrols the thief's device; an Enrol signed by a key that is no credential is injected; the owner freezes the mac | admission needs a credential-signed Enrol (S1), and once a device holds the mac's Freeze nothing enrolled only by the mac's key keeps a link (S4, the cascade) |
 
-Liveness is checked by backward reachability from the goal, so the result is the
-strong form: not "the goal is reachable from the start" but "**no** reachable
-state is a trap".
-
-The model checks what the code does. An earlier version proved a design that
-rotated `fleet_rv` on revocation; that was never implemented, and the
-revocation that IS implemented is the owner's signed roster
-(`DeviceStore::sibling_admissible`, `revocation::sibling_link_must_close`).
+Liveness is checked by backward reachability from the goal: **no** reachable
+state is a trap. The goal is computed from ground truth (the engine over every
+object minted), not from any one device's view.
 
 ### Latest result
 
 ```
-GoodNet  N=2 -> 14     N=3 -> 454    N=4 -> 101648
-Intruder N=2 -> 14     N=3 -> 454    N=3 K=1 churn -> 5312
-Degraded N=2 K=1 -> 46  N=3 K=1 -> 5312  N=3 K=2 -> 7632
+GoodNet  N=2 -> 2      N=3 -> 18     N=4 -> 562
+Degraded N=3 cuts=1 -> 368   N=3 cuts=2 -> 868   N=4 cuts=1 -> 6892
+Thief    N=2 cuts=1 churn -> 500   N=3 cuts=1 -> 10050   N=3 cuts=2 -> 20793
 ```
 
-0 safety violations, 0 trap states, in all runs.
+0 safety violations, 0 trap states; about 4 s and 130 MB.
 
 ### Negative controls (why a green run means something)
 
 The mutation controls run in CI with the model, and each must FAIL:
 
-| mutant | what it removes | caught by |
+| mutant | what it changes | caught by |
 |---|---|---|
-| `no-cert` | the certificate check in `discover` | S1, Intruder tier |
-| `no-roster` | the roster listing in `discover` | S2 |
-| `no-sweep` | closing links a new roster drops | S2 |
-| `open-no-ros` | fail-closed admission before any roster | S3 |
+| `any-signer` | an Enrol counts whoever signed it | S1, thief tier |
+| `no-cascade` | an Enrol by a frozen device's key still counts | S4, thief tier |
+| `no-sweep` | objects are stored, links are kept | S4 |
+| `sweep-named-only` | the sweep drops only devices a Freeze or Remove names | S4 (the cascade) |
+| `open-no-store` | a device with no store admits anyone | S3 |
+| `join-enrol-only` | the joiner gets its own Enrol, not the store | a trap |
+| `hello-objects` | admission also reads the objects the peer presents | S1, thief tier |
 
-`no-cert` is the reason the Intruder tier exists: without an uncertified device
-on the channel, S1 was vacuous. A check that cannot fail is not evidence. If you
-extend this model, add a mutant and confirm it bites before trusting a green run.
+`sweep-named-only` is what `access_store::all_cut_devices` does today: it
+lists only devices a Freeze or Remove names, so a device enrolled only by a
+key held on a frozen device keeps its link. The step 4 sweep must drop every
+peer the engine no longer counts as enrolled.
 
 ## Companion: the fleet trust proof
 
@@ -428,35 +431,36 @@ Mutants that must fail: `no-sig`, `no-target` (P1), `no-monotone` (P6),
 the first version of this model, because the use-time expiry check masked it;
 acceptance is now checked on the transition itself.
 
-## Companion: the pairing certificate delivery model
+## Companion: signed-object delivery after a code ceremony
 
-`identity_expose_model.py` checks the delivery of a code pairing's device
-certificate (`identity-expose`, CONTRACT.md "Pairing certificates"). Sender A
-holds a certificate, receiver B does not (a mutual pairing is two independent
-instances), each side is 0.9.2 or 0.9.1, the relay loses up to F frames and
-reorders the rest, and A sends at most R copies before its deadline. It proves,
-for every version mix and F in 0..R+1: no side reports success unless B holds
-the certificate (new/new); no deadlock; GoodNet ends with both OK and the
-certificate delivered; with F < R the certificate always lands, and A fails
-only when a copy was lost while B lingered (it cannot know it landed); a 0.9.1
-peer never fails from this machinery and never receives an acknowledgement.
-Mutants that must be caught: send-once (the 0.9.1 behaviour), no-wait,
-ack-once, no-linger, ack-to-old, no-promise (the sender completing before its
-promised frame went out, which CI found in the first push).
+`identity_expose_model.py` checks the hand-over of the signed object a code
+ceremony exists for: the `Enrol` (with the sealed store) that `tl join <code>`
+receives, and the `Pair` each side of `tl pair` hands the other. Sender A,
+receiver B; the relay loses up to F frames and reorders the rest; A sends at
+most R copies before its deadline; and one frame may be injected: an object the
+confirmed key did not sign, an object naming another device, or an
+acknowledgement of a different object. Proven for F in 0..R+1 and every
+injection: no side reports success unless B holds the genuine object (P1); no
+deadlock (P2); GoodNet ends with both OK (P3); with F < R the object always
+lands and A fails only when a copy was lost while B lingered (P4); B never
+keeps or acknowledges an injected object, and an injection never changes an
+outcome (P5); total loss fails both sides (P6).
+
+Mutants that must be caught: send-once, ok-without-ack, no-wait, ack-once,
+no-linger, no-promise, ack-unbound, no-signer-check, no-subject-check.
 
 | model | code |
 |---|---|
-| A `copies`, re-send while `peer_acks and not acked` | `ExposeExchange::take_due` (crates/filament-peerloop/src/expose.rs), called each tick in `pair_with_purpose` |
-| `peer_acks` / `b_expects` | `Ceremony::peer_acks_expose` / `peer_will_expose` (`expose_ack`, `exposes` on pake-msg and pake-confirm) |
-| B acknowledges every accepted copy | `ExposeExchange::on_peer_frame` + `seal_expose_ack` (cli/src/pair_cmd.rs) |
-| B waits for the certificate, A for the acknowledgement | `ExposeExchange::waiting`, the completion gate in `pair_with_purpose` |
-| deadline FAIL | `ExposeExchange::unmet` at the ceremony deadline (`expose_unmet_msg`) |
-| LINGER | `linger_answering_expose`, `expose::LINGER_QUIET` |
+| enrol delivery | `owner accept-join` / `join` in cli/src/owner_proof.rs (`seal_mesh_join_bundle`, `mesh-join-bundle`, `mesh-join-ack`, `activate_from_join_bundle`) |
+| re-send, linger, acknowledgement | today: `ExposeExchange` in crates/filament-peerloop/src/expose.rs, `linger_answering_expose`, for the v1 certificate that step 4 deletes |
+
+Today's accept-join sends the bundle once, waits 5 s for an acknowledgement
+that names no object, reports success either way, and the joiner leaves at
+once: mutants `send-once`, `ok-without-ack`, `ack-unbound` and `no-linger`.
+Step 4 brings it to the model.
 
 Boundary: the deadline is a copy count, not a clock; the linger's quiet timer is
-modelled as firing only after a copy was lost during it (the sender's widest
-re-send gap is inside the quiet window). Timing is covered by the unit tests in
-expose.rs and the live gates in cli/tests/identity-expose-gates.sh.
+modelled as firing only after a copy was lost during it.
 
 ## Companion: the bootstrap card reference codec
 

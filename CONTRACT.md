@@ -541,8 +541,10 @@ same lost-message class as the ceremony frames above, fixed the same way:
   strips them selects the old behaviour, which is no more than a relay that drops
   the frame could always do. The certificate itself is authenticated by the seal
   and the possession signature, never by these fields.
-- Model: `proofs/identity_expose_model.py` (every version mix, bounded loss,
-  with mutants including send-once and no-promise).
+- Model: `proofs/identity_expose_model.py` now checks the delivery that
+  replaces this certificate (the signed `Enrol` and `Pair` objects of
+  docs/design-access.md), with bounded loss, injected frames and mutants
+  including send-once and no-promise. There are no version mixes to model.
 
 ### Post-PAKE promotion is make-before-break (`path-promote`)
 

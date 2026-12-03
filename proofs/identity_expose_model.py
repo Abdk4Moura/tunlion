@@ -1,43 +1,81 @@
 #!/usr/bin/env python3
-"""Exhaustive model of a code pairing's identity-expose delivery.
+"""Exhaustive model of delivering a signed object after a code ceremony.
 
-After the SPAKE2 key confirmation, a side that holds a device certificate
-sends it to the other in one sealed `identity-expose` frame. That frame went
-out once, unacknowledged, and the receiver waited 5 s for it, so one lost
-frame left a device paired but uncertified while BOTH sides said "connected".
+After a code's PAKE key confirmation, one side hands the other a signed object
+it needs, over the authenticated channel:
 
-The fix (cli/src/pair_cmd.rs, crates/filament-peerloop/src/expose.rs):
+  enrol  `tl join <code>`: the device showing the code signs `Enrol` of the
+         joiner's device key with owner proof and sends the joiner the sealed
+         store (the mesh, the credentials, that Enrol). Without it the joiner
+         is enrolled in everyone else's store but cannot recognise anyone.
+  pair   `tl pair`: each device signs a `Pair` naming the other's device key
+         and hands it over (a mutual pairing is two independent instances,
+         one per direction).
 
-  - a side advertises `expose_ack: 1` (it acknowledges) and `exposes: true`
-    (it will send a certificate) on its PAKE payloads;
-  - facing a peer that acknowledges, the sender re-sends the SAME frame on the
-    #597 backoff until acknowledged, and does not succeed until then;
-  - the receiver acknowledges every copy it accepted (duplicates harmless),
-    and when the peer said `exposes: true` it does not succeed without the
-    certificate;
+docs/design-access.md sections 2 and 14 define the objects; section 17 retires
+the v1 device certificate this model used to deliver, and keeps the delivery.
+The object semantics (who may sign an Enrol, what a Pair names) are
+proofs/access_model.py's; this model checks only that the object arrives,
+that both sides tell the truth about whether it did, and that nothing else is
+taken in its place.
+
+The delivery rules (a frame that goes out once, unacknowledged, left a device
+paired but without its object while both sides said "connected"):
+
+  - the sender re-sends the SAME frame on a backoff until acknowledged, and
+    does not succeed until then;
+  - the receiver verifies a frame before keeping it: the object must be signed
+    by the key the ceremony confirmed (for an Enrol: a live owner credential
+    of the mesh the code named; for a Pair: the peer's device key) and must
+    name the receiver's own device key. A frame that fails is dropped
+    unacknowledged;
+  - the acknowledgement names the hash of the object it accepts; the sender
+    counts only an acknowledgement of its own object;
+  - the receiver acknowledges every copy it accepted (duplicates harmless) and
+    does not succeed without the object;
   - after succeeding, the receiver lingers answering re-sent copies until the
-    sender leaves or no copy came for a quiet spell;
-  - a peer that does not advertise `expose_ack` (0.9.1, the browser) gets the
-    old behaviour: one send, a short window, never an acknowledgement.
+    sender leaves or no copy came for a quiet spell.
 
-The model: sender A holds a certificate, receiver B does not (a mutual pairing
-is two independent instances of this, one per direction). Each side is new
-(0.9.2) or old (0.9.1). The relay may lose up to F frames (copies or
+The model: sender A, receiver B. The relay may lose up to F frames (copies or
 acknowledgements) and delivers the rest in any order. A sends at most R copies
-before its deadline. Timers follow the establishment model's rule: a deadline
-or quiet timer fires only when what it waits for is genuinely absent (nothing
-in flight that would satisfy it).
+before its deadline. A relay or a third device may inject ONE frame: an object
+signed by a key the ceremony did not confirm ("forged"), an object naming
+another device ("other-subject", e.g. another joiner of the same accept-join
+batch), or an acknowledgement of a different object ("stale-ack"). Timers
+follow the establishment model's rule: a deadline or quiet timer fires only
+when what it waits for is genuinely absent.
 
-Properties, for every version mix, F in 0..R+1:
-  P1 safety (new/new): no side ever reports success unless B holds A's
-     certificate.
+Both kinds use one delivery; they differ only in what the receiver's check
+compares (the confirmed signer, its own device key), which the injections
+exercise. Properties, for F in 0..R+1 and every injection:
+  P1 safety: no side reports success unless B holds A's genuine object.
   P2 no deadlock: every non-terminal state has a successor, every path ends.
-  P3 GoodNet (F=0): every ending is both OK, certificate at B.
-  P4 Degraded (F < R): every ending has B OK with the certificate, and A OK
-     unless a copy was lost while B was lingering (then A fails honestly:
-     it cannot know the certificate landed).
-  P5 mixed versions: the expose machinery never fails a pairing (the 0.9.1
-     outcome), and no acknowledgement ever reaches a 0.9.1 side.
+  P3 GoodNet (F=0): every ending is both OK, object at B.
+  P4 Degraded (F < R): every ending has B OK with the object, and A OK unless
+     a copy was lost while B was lingering (then A fails honestly: it cannot
+     know the object landed).
+  P5 integrity: B never keeps or acknowledges an injected object, and an
+     injected frame never changes an ending's outcome.
+  P6 total loss (F > R): both sides fail, neither succeeds.
+
+STATE <-> CODE MAPPING (origin/main as of c54334b07)
+-----------------------------------------------------
+  enrol  cli/src/owner_proof.rs: accept-join seals the store for each verified
+         joiner (seal_mesh_join_bundle, "mesh-join-bundle"), the joiner opens
+         it (join_mesh_cmd, open_mesh_join_bundle,
+         access_store::activate_from_join_bundle) and replies "mesh-join-ack".
+         TODAY the bundle goes out ONCE, the owner lingers 5 s for the ack and
+         reports success whether or not it came, the joiner leaves at once,
+         and the ack names no object: mutants `send-once`, `ok-without-ack`,
+         `no-linger` and `ack-unbound`, each caught below. Step 4 brings this
+         path to the rules above.
+  pair   cli/src/pair_cmd.rs and cli/src/lan_pair.rs deliver the v1
+         certificate as "identity-expose" / "identity-expose-ack" with the
+         re-send, linger and acknowledgement rules above
+         (crates/filament-peerloop/src/expose.rs). Step 4 deletes the v1
+         certificate and its expose_ack/exposes version negotiation (there are
+         no older peers to serve) and hands over the signed Pair on the same
+         machinery.
 
 A checker that cannot fail proves nothing: each mutant below must be caught.
 Exit status is non-zero on any counterexample or any uncaught mutant.
@@ -45,121 +83,135 @@ Exit status is non-zero on any counterexample or any uncaught mutant.
 import sys
 from collections import deque
 from itertools import product
+from typing import NamedTuple
 
 R = 4  # copies A sends before its deadline (the real budget allows ~30)
+INJECTIONS = (None, "forged", "other-subject", "stale-ack")
 
 RUN, LINGER, OK, FAIL = "RUN", "LINGER", "OK", "FAIL"
 
 MUTANTS = {
-    "send-once": "the sender never re-sends (the shipped 0.9.1 behaviour)",
-    "no-wait": "the receiver completes without the certificate it was promised",
+    "send-once": "the sender never re-sends (today's accept-join bundle)",
+    "ok-without-ack": "the sender succeeds once a copy is out, without the ack (today's accept-join)",
+    "no-wait": "the receiver completes without the object it was promised",
     "ack-once": "the receiver acknowledges only the first copy",
-    "no-linger": "the receiver leaves the moment it succeeds",
-    "ack-to-old": "acknowledgements are sent to a peer that never advertised them",
-    "no-promise": "the sender completes before its promised frame went out (CI found it)",
+    "no-linger": "the receiver leaves the moment it succeeds (today's join)",
+    "no-promise": "the sender completes before its frame went out",
+    "ack-unbound": "the sender counts any acknowledgement, not one naming its object",
+    "no-signer-check": "the receiver keeps an object the confirmed key did not sign",
+    "no-subject-check": "the receiver keeps an object naming another device",
 }
 
 
-def initial():
-    # (a, copies, acked, b, cert, acked_any, ch_x, ch_ack, losses, lost_in_linger, misrouted)
-    return (RUN, 0, False, RUN, False, False, 0, 0, 0, False, False)
+class S(NamedTuple):
+    a: str = RUN
+    copies: int = 0         # genuine copies A sent
+    acked: bool = False     # A holds an acknowledgement it counts
+    b: str = RUN
+    held: bool = False      # B keeps A's genuine object
+    held_bad: bool = False  # B kept an injected object
+    acked_any: bool = False  # B acknowledged a genuine copy
+    acked_bad: bool = False  # B acknowledged an injected object
+    chx: int = 0            # genuine copies in flight to B
+    chk: int = 0            # genuine acknowledgements in flight to A
+    bad_x: int = 0          # injected object frames in flight to B
+    bad_k: int = 0          # injected acknowledgements in flight to A
+    injected: bool = False
+    losses: int = 0
+    lil: bool = False       # a copy was lost while B lingered
 
 
-def successors(s, a_new, b_new, F, mutant):
-    a, copies, acked, b, cert, acked_any, chx, chk, losses, lil, mis = s
+def accepts_bad(inj, mutant):
+    """Would B keep this injected object?"""
+    return (inj == "forged" and mutant == "no-signer-check") or (
+        inj == "other-subject" and mutant == "no-subject-check")
+
+
+def successors(s, F, inj, mutant):
     out = []
-
-    def st(**kw):
-        d = dict(a=a, copies=copies, acked=acked, b=b, cert=cert, acked_any=acked_any,
-                 chx=chx, chk=chk, losses=losses, lil=lil, mis=mis)
-        d.update(kw)
-        return (d["a"], d["copies"], d["acked"], d["b"], d["cert"], d["acked_any"],
-                d["chx"], d["chk"], d["losses"], d["lil"], d["mis"])
-
-    peer_acks = a_new and b_new          # A faces a B that acknowledges
-    b_expects = a_new and b_new          # B was told a certificate is coming
-    a_gone = a in (OK, FAIL)
+    a_gone = s.a in (OK, FAIL)
+    b_gone = s.b in (OK, FAIL)
 
     # ---- A, the sender -------------------------------------------------
-    if a == RUN:
-        if copies == 0:
-            out.append(st(copies=1, chx=chx + 1))
-        elif peer_acks and not acked and copies < R and mutant != "send-once":
-            out.append(st(copies=copies + 1, chx=chx + 1))
-        if copies > 0 and (acked or not peer_acks):
-            out.append(st(a=OK))
-        elif mutant == "no-promise" and copies == 0:
-            out.append(st(a=OK))
+    if s.a == RUN:
+        if s.copies == 0:
+            out.append(s._replace(copies=1, chx=s.chx + 1))
+        elif not s.acked and s.copies < R and mutant != "send-once":
+            out.append(s._replace(copies=s.copies + 1, chx=s.chx + 1))
+        if s.copies > 0 and (s.acked or mutant == "ok-without-ack"):
+            out.append(s._replace(a=OK))
+        elif mutant == "no-promise" and s.copies == 0:
+            out.append(s._replace(a=OK))
         # Deadline: every copy is out and nothing in flight can still answer.
-        exhausted = copies >= R or (mutant == "send-once" and copies > 0)
-        if peer_acks and not acked and exhausted and chk == 0 and (chx == 0 or b in (OK, FAIL)):
-            out.append(st(a=FAIL))
-    if chk > 0:
-        if a == RUN:
-            out.append(st(chk=chk - 1, acked=True, mis=mis or not a_new))
-        else:
-            out.append(st(chk=chk - 1))  # A already left
+        exhausted = s.copies >= R or (mutant == "send-once" and s.copies > 0)
+        if not s.acked and exhausted and s.chk == 0 and s.bad_k == 0 and (s.chx == 0 or b_gone):
+            out.append(s._replace(a=FAIL))
+    if s.chk > 0:
+        out.append(s._replace(chk=s.chk - 1, acked=s.acked or s.a == RUN))
+    if s.bad_k > 0:
+        # An acknowledgement naming another object counts for nothing.
+        counts = mutant == "ack-unbound" and s.a == RUN
+        out.append(s._replace(bad_k=s.bad_k - 1, acked=s.acked or counts))
 
     # ---- B, the receiver -----------------------------------------------
-    if chx > 0:
-        if b in (RUN, LINGER):
-            send_ack = (a_new and b_new) or (mutant == "ack-to-old" and b_new)
-            if mutant == "ack-once" and acked_any:
-                send_ack = False
-            out.append(st(chx=chx - 1, cert=True,
-                          acked_any=acked_any or send_ack,
-                          chk=chk + (1 if send_ack else 0)))
+    if s.chx > 0:
+        if s.b in (RUN, LINGER):
+            send_ack = not (mutant == "ack-once" and s.acked_any)
+            out.append(s._replace(chx=s.chx - 1, held=True,
+                                  acked_any=s.acked_any or send_ack,
+                                  chk=s.chk + (1 if send_ack else 0)))
         else:
-            out.append(st(chx=chx - 1))  # B already left
-    if b == RUN:
-        wait_for_cert = b_expects and mutant != "no-wait"
-        if not wait_for_cert:
-            # Old window (or no promise): completes with what it has. The
-            # window's timer fires only when the frame is genuinely absent.
-            if cert or (copies > 0 and chx == 0):
-                out.append(st(b=OK))
+            out.append(s._replace(chx=s.chx - 1))  # B already left
+    if s.bad_x > 0:
+        if s.b in (RUN, LINGER) and accepts_bad(inj, mutant):
+            out.append(s._replace(bad_x=s.bad_x - 1, held_bad=True, acked_bad=True,
+                                  chk=s.chk + 1))
         else:
-            if cert:
-                linger = acked_any and mutant != "no-linger"
-                out.append(st(b=LINGER if linger else OK))
-            elif chx == 0 and (a_gone or copies >= R or (mutant == "send-once" and copies > 0)):
-                out.append(st(b=FAIL))
-    if b == LINGER:
+            out.append(s._replace(bad_x=s.bad_x - 1))  # verified and dropped
+    if s.b == RUN:
+        have = s.held or s.held_bad
+        if mutant == "no-wait":
+            if have or (s.copies > 0 and s.chx == 0):
+                out.append(s._replace(b=OK))
+        elif have:
+            linger = (s.acked_any or s.acked_bad) and mutant != "no-linger"
+            out.append(s._replace(b=LINGER if linger else OK))
+        elif s.chx == 0 and (a_gone or s.copies >= R or (mutant == "send-once" and s.copies > 0)):
+            out.append(s._replace(b=FAIL))
+    if s.b == LINGER:
         # Leave when A left (peer-left), or after a quiet spell, which only
         # happens when a copy was lost (A re-sends inside the quiet window).
-        if a_gone or (lil and chx == 0):
-            out.append(st(b=OK))
+        if a_gone or (s.lil and s.chx == 0):
+            out.append(s._replace(b=OK))
 
-    # ---- the relay loses a frame ------------------------------------------
-    if losses < F:
-        if chx > 0:
-            out.append(st(chx=chx - 1, losses=losses + 1, lil=lil or b == LINGER))
-        if chk > 0:
-            out.append(st(chk=chk - 1, losses=losses + 1))
+    # ---- the relay ------------------------------------------------------
+    if inj and not s.injected and not (a_gone and b_gone):
+        if inj == "stale-ack":
+            out.append(s._replace(injected=True, bad_k=1))
+        else:
+            out.append(s._replace(injected=True, bad_x=1))
+    if s.losses < F:
+        if s.chx > 0:
+            out.append(s._replace(chx=s.chx - 1, losses=s.losses + 1, lil=s.lil or s.b == LINGER))
+        if s.chk > 0:
+            out.append(s._replace(chk=s.chk - 1, losses=s.losses + 1))
     return out
 
 
-def terminal(s):
-    return s[0] in (OK, FAIL) and s[3] in (OK, FAIL) and s[6] == 0 and s[7] == 0
-
-
-def explore(a_new, b_new, F, mutant=None):
-    seen = {initial()}
-    q = deque([initial()])
+def explore(F, inj, mutant=None):
+    start = S()
+    seen = {start}
+    q = deque([start])
     ends, errors = set(), []
     while q:
         s = q.popleft()
-        a, copies, acked, b, cert = s[:5]
-        mis = s[10]
-        if a_new and b_new and (a == OK or b in (OK, LINGER)) and not cert:
-            errors.append(("P1 success without the certificate", s))
-        if mis:
-            errors.append(("P5 an acknowledgement reached a 0.9.1 side", s))
-        nxt = successors(s, a_new, b_new, F, mutant)
+        if (s.a == OK or s.b in (OK, LINGER)) and not s.held:
+            errors.append(("P1 success without the genuine object", s))
+        if s.held_bad or s.acked_bad:
+            errors.append(("P5 an injected object was kept or acknowledged", s))
+        nxt = successors(s, F, inj, mutant)
         if not nxt:
-            if terminal(s):
-                ends.add(s)
-            elif s[0] in (OK, FAIL) and s[3] in (OK, FAIL):
+            if s.a in (OK, FAIL) and s.b in (OK, FAIL):
                 ends.add(s)  # both left; frames still in flight go nowhere
             else:
                 errors.append(("P2 deadlock", s))
@@ -168,54 +220,57 @@ def explore(a_new, b_new, F, mutant=None):
                 seen.add(n)
                 q.append(n)
     for e in ends:
-        a, b, cert, lil = e[0], e[3], e[4], e[9]
-        if F == 0 and not (a == OK and b == OK and cert):
-            errors.append(("P3 GoodNet ending is not both OK with the certificate", e))
-        if a_new and b_new and F < R:
-            if not (b == OK and cert):
-                errors.append(("P4 Degraded: the certificate did not land", e))
-            elif a == FAIL and not lil:
+        if F == 0 and not (e.a == OK and e.b == OK and e.held):
+            errors.append(("P3 GoodNet ending is not both OK with the object", e))
+        if F < R:
+            if not (e.b == OK and e.held):
+                errors.append(("P4 Degraded: the object did not land", e))
+            elif e.a == FAIL and not e.lil:
                 errors.append(("P4 Degraded: the sender failed without a loss during linger", e))
-        if not (a_new and b_new) and FAIL in (a, b):
-            errors.append(("P5 mixed versions: a pairing failed", e))
+        if F > R and (e.a == OK or e.b == OK) and not e.held:
+            errors.append(("P6 total loss ended in a success", e))
     return len(seen), ends, errors
 
 
 def check(mutant=None, quiet=False):
-    total, bad = 0, []
-    for a_new, b_new, F in product((True, False), (True, False), range(0, R + 2)):
-        n, ends, errors = explore(a_new, b_new, F, mutant)
+    total, bad, outcomes = 0, [], {}
+    for F, inj in product(range(0, R + 2), INJECTIONS):
+        n, ends, errors = explore(F, inj, mutant)
         total += n
         if errors:
-            bad.append(((a_new, b_new, F), errors[0]))
-        if not quiet:
-            mix = f"A={'new' if a_new else 'old'} B={'new' if b_new else 'old'}"
-            kinds = sorted({(e[0], e[3], e[4]) for e in ends})
-            print(f"  {mix} F={F}: {n:5d} states, endings {kinds}{'  VIOLATION' if errors else ''}")
+            bad.append(((F, inj), errors[0]))
+        outcomes[(F, inj)] = sorted({(e.a, e.b, e.held) for e in ends})
+        if not quiet and inj is None:
+            print(f"  F={F}: {n:5d} states, endings {outcomes[(F, inj)]}"
+                  f"{'  VIOLATION' if errors else ''}")
+    if not bad:
+        # P5, second half: an injected frame never changes the outcomes.
+        for (F, inj), o in outcomes.items():
+            if inj and o != outcomes[(F, None)]:
+                bad.append(((F, inj), ("P5 an injected frame changed the outcomes", o)))
     return total, bad
 
 
 def main():
-    print("identity-expose delivery model (R=%d copies before the deadline)" % R)
+    print("Signed-object delivery after a code ceremony (Enrol, Pair; R=%d copies)" % R)
     total, bad = check()
     if bad:
         for cfg, (what, s) in bad:
             print(f"COUNTEREXAMPLE {cfg}: {what}: {s}")
         sys.exit(1)
-    print(f"OK: P1-P5 hold in {total} states.")
-    # Total loss (F > R) is covered above: P1 holds and both sides fail.
-    _, ends, _ = explore(True, True, R + 1)
-    if not any(e[0] == FAIL and e[3] == FAIL for e in ends):
+    print(f"OK: P1-P5 hold in {total} states (every loss budget and injection).")
+    _, ends, _ = explore(R + 1, None)
+    if not any(e.a == FAIL and e.b == FAIL for e in ends):
         print("COUNTEREXAMPLE: total loss never fails both sides")
         sys.exit(1)
-    print("OK: every copy lost ends with both sides failing, never succeeding.")
+    print("OK: P6 every copy lost ends with both sides failing, never succeeding.")
     print("\nMutation controls: each mutant MUST be caught.")
     uncaught = []
     for m, why in MUTANTS.items():
         _, mbad = check(m, quiet=True)
         caught = bool(mbad)
         first = mbad[0][1][0] if mbad else "-"
-        print(f"  mutant {m:<11} {'CAUGHT' if caught else 'NOT CAUGHT'} ({why}; {first})")
+        print(f"  mutant {m:<16} {'CAUGHT' if caught else 'NOT CAUGHT'} ({why}; {first})")
         if not caught:
             uncaught.append(m)
     if uncaught:

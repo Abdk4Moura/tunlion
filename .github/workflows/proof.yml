@@ -50,13 +50,13 @@ jobs:
         run: python3 proofs/transport_lifecycle_model.py
       - name: Model-check transport upgrade (destroy-then-race vs build-alongside)
         run: python3 proofs/transport_upgrade_model.py
-      - name: Model-check fleet auto-mesh (convergence / revocation / intruder)
+      - name: Model-check fleet auto-mesh on Enrol / Remove / Freeze (convergence / cascade / thief, with mutants)
         run: python3 proofs/fleet_automesh_model.py
       - name: Model-check fleet trust (owner-signed grant sets; forgery / replay / expiry / deny)
         run: python3 proofs/fleet_trust_model.py
       - name: Model-check stall ladder (calibration and recovery boundary)
         run: python3 proofs/stall_ladder_model.py
-      - name: Model-check pairing certificate delivery (identity-expose, with mutants)
+      - name: Model-check signed-object delivery after a code ceremony (Enrol, Pair; with mutants)
         run: python3 proofs/identity_expose_model.py
       - name: Link manager model (placement + upgrade verify)
         run: python3 proofs/link_manager_model.py
