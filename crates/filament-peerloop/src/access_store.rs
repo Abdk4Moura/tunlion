@@ -3436,8 +3436,10 @@ pub fn activate_from_join_bundle(
     if mem.of_kind(Kind::Mesh).next().is_none() {
         bail!("mesh object missing from join bundle");
     }
-    if !store_has_enrol(&mem, self_key) {
-        bail!("self enrolment missing from join bundle");
+    // Not just an Enrol naming this device: one the engine counts (signed by
+    // a live credential of this mesh, within the mesh's lifetime, not cut).
+    if !is_owner_enrolled(&mem, Some(self_key), &LocalState::default(), self_key, now) {
+        bail!("the join bundle does not enrol this device with owner proof");
     }
 
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
@@ -5462,7 +5464,25 @@ mod tests {
         let err = activate_from_join_bundle(&dir.0, &self_dev, root, &partial, 200, &verifier)
             .err()
             .expect("missing self enrol must fail");
-        assert!(err.to_string().contains("self enrolment"), "{err}");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
+        assert!(!PersistentAccessStore::has_files(&dir.0));
+
+        // An Enrol that names this device but that the engine does not count
+        // is refused too: one already ended, or one for a device frozen in
+        // the same bundle.
+        let mut ended = partial.clone();
+        ended.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: Some(250) }).encode());
+        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &ended, 300, &verifier)
+            .err()
+            .expect("an ended enrolment must not activate");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
+        let mut frozen = partial.clone();
+        frozen.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
+        frozen.push(sign_phrase(&phrase, Object::Freeze { device: self_dev }).encode());
+        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &frozen, 300, &verifier)
+            .err()
+            .expect("a frozen device must not activate");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
         let mut complete = partial;
