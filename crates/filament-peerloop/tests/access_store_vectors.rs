@@ -9,7 +9,10 @@ use filament_peerloop::access_store::{bridge_store, device_id, LocalState};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::Value as Json;
 use tunlion_access::{Ask, Engine, Reason, Service, Verb};
-use tunlion_objects::{owner_fingerprint, Ed25519, Hash, Inserted, Object, PublicKey, Signed, Store};
+use tunlion_objects::{
+    owner_fingerprint, Ed25519, Grant, GrantVerb, Grantee, Hash, Inserted, Object, PublicKey,
+    Signed, Store, Target, Verb as ObjVerb,
+};
 
 const VECTORS: &str = include_str!("../../../proofs/object_vectors.json");
 
@@ -217,17 +220,57 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         (false, Reason::FailClosed),
     );
 
-    // Key-joined CI1 via authkey + redeem (recorded by DOVM) is allowed before Left(now+600),
-    // and refused at now+600 after Left.
+    // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DOVM):
+    // Grantee::All (`grant-folders-all`) applies only to owner-enrolled devices (`everyone`),
+    // so before a group grant CI1 gets NoGrant (not NoChain/FailClosed), proving it is in-mesh.
     assert_eq!(
         eng.decide(&pop_id, &ci1_id, &Ask::Use(Verb::Folders)),
+        (false, Reason::NoGrant),
+    );
+    // With an explicit group grant to `"ci"`, CI1 is allowed before Left(now+600) and
+    // refused with Cascade at now+600 when Left ends its membership.
+    store
+        .insert(
+            &sign_as(
+                Object::Grant(Grant {
+                    from: Grantee::Group("ci".into()),
+                    verb: GrantVerb::Use(ObjVerb::Folders),
+                    target: Target::Device(pop),
+                    until: None,
+                }),
+                1,
+            ),
+            &Ed25519,
+        )
+        .unwrap();
+    let bridged_ci = bridge_store(
+        &store,
+        Some(&pop),
+        &local_pop,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        now + 100,
+    );
+    let eng_ci = Engine::new(
+        &bridged_ci.objects,
+        &bridged_ci.local,
+        &bridged_ci.world,
+        (now + 100) as i64,
+    );
+    assert_eq!(
+        eng_ci.decide(&pop_id, &ci1_id, &Ask::Use(Verb::Folders)),
         (true, Reason::Grant),
     );
-    let eng_after_left =
-        Engine::new(&bridged.objects, &bridged.local, &bridged.world, (now + 600) as i64);
+    let eng_after_left = Engine::new(
+        &bridged_ci.objects,
+        &bridged_ci.local,
+        &bridged_ci.world,
+        (now + 600) as i64,
+    );
     assert_eq!(
         eng_after_left.decide(&pop_id, &ci1_id, &Ask::Use(Verb::Folders)),
-        (false, Reason::NoChain),
+        (false, Reason::Cascade),
     );
 
     // Frozen/removed X1 (batch + remove) stays refused even after other objects apply.
