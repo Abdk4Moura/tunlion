@@ -22,10 +22,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use filament_peerloop::access_store::{
     AccessLock, DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_MESH_JOIN_BUNDLE_BYTES,
     MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
-    bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_challenge_mac,
-    mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs, open_mesh_join_bundle,
-    parse_device_id, repair_store, seal_mesh_join_bundle, verify_mesh_join_challenge_mac,
-    verify_mesh_join_proof,
+    bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_bundle_sealed_len,
+    mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs,
+    open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
+    verify_mesh_join_challenge_mac, verify_mesh_join_proof,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -1046,6 +1046,8 @@ struct StoredJoinCode {
     expires_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claimed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_token: Option<String>,
     #[serde(default)]
     used: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1110,6 +1112,7 @@ fn mint_stored_join_code(
         created_at: now,
         expires_at: now.saturating_add(ttl_secs),
         claimed_by: None,
+        claim_token: None,
         used: false,
         used_by: None,
     })
@@ -1156,6 +1159,7 @@ fn claim_join_code_atomic(
     config_dir: &Path,
     code_id: &str,
     device_hex: &str,
+    run_token: &str,
     now: u64,
 ) -> Result<bool> {
     let _lock = lock_join_codes(config_dir)?;
@@ -1166,9 +1170,12 @@ fn claim_join_code_atomic(
     let outcome = match file.codes.iter_mut().find(|c| c.id == code_id) {
         None => false,
         Some(entry) => match entry.claimed_by.as_deref() {
-            Some(existing) => existing == device_hex,
+            Some(existing) => {
+                existing == device_hex && entry.claim_token.as_deref() == Some(run_token)
+            }
             None => {
                 entry.claimed_by = Some(device_hex.to_string());
+                entry.claim_token = Some(run_token.to_string());
                 dirty = true;
                 true
             }
@@ -1183,6 +1190,7 @@ fn claim_join_code_atomic(
 fn release_claimed_join_codes(
     config_dir: &Path,
     claimed: &[(String, String)],
+    run_token: &str,
     now: u64,
 ) -> Result<()> {
     if claimed.is_empty() {
@@ -1193,11 +1201,13 @@ fn release_claimed_join_codes(
     prune_expired_join_codes(&mut file, now);
     for entry in &mut file.codes {
         if !entry.used
+            && entry.claim_token.as_deref() == Some(run_token)
             && claimed
                 .iter()
                 .any(|(id, dev)| id == &entry.id && entry.claimed_by.as_deref() == Some(dev.as_str()))
         {
             entry.claimed_by = None;
+            entry.claim_token = None;
         }
     }
     save_join_codes(config_dir, &file)?;
@@ -1217,6 +1227,32 @@ fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], no
     let remaining = file.codes.len();
     save_join_codes(config_dir, &file)?;
     Ok(remaining)
+}
+
+fn validate_accept_join_policy(
+    can_prompt: bool,
+    yes: bool,
+    expected_keys: &BTreeSet<[u8; 32]>,
+    auth: &OwnerAuthArgs,
+) -> Result<bool> {
+    if !can_prompt && !yes && expected_keys.is_empty() {
+        bail_usage!(
+            "accept-join cannot display the interactive fingerprint comparison here; pass --expect-key <64-hex> or --yes"
+        );
+    }
+    let non_interactive_enrol = !can_prompt || yes;
+    if non_interactive_enrol && auth.owner_device {
+        return Err(err(
+            ExitKind::Denied,
+            "non-interactive accept-join cannot sign with the on-disk --owner-device key; pass --phrase-file <path> or --assertion-file <path>, or run interactively without --yes/--json",
+        ));
+    }
+    if non_interactive_enrol && auth.phrase_file.is_none() && auth.assertion_file.is_none() {
+        bail_usage!(
+            "non-interactive accept-join requires human-present rank-2 owner proof: pass --phrase-file <path> or --assertion-file <path>"
+        );
+    }
+    Ok(!non_interactive_enrol)
 }
 
 fn sanitize_peer_label(raw: Option<&str>) -> String {
@@ -2185,11 +2221,23 @@ pub(crate) async fn owner_cmd(
         OwnerAction::AcceptJoin {
             auth,
             expect,
+            expect_keys,
             timeout_secs,
         } => {
             if timeout_secs == 0 {
                 bail_usage!("--timeout-secs must be greater than zero");
             }
+            let mut parsed_expected_keys = BTreeSet::new();
+            for h in &expect_keys {
+                let dk = decode_hex_32(h, "--expect-key")?;
+                parsed_expected_keys.insert(dk);
+            }
+            if !expect_keys.is_empty() && parsed_expected_keys.len() != expect_keys.len() {
+                bail_usage!("duplicate key passed to --expect-key");
+            }
+            let can_prompt = !json_output && interactive_allowed();
+            let allow_rank1 = validate_accept_join_policy(can_prompt, yes, &parsed_expected_keys, &auth)?;
+
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
             let root = *ps.store().root();
@@ -2201,19 +2249,34 @@ pub(crate) async fn owner_cmd(
                     "no active join codes found; generate one with `tunlion owner join-code`"
                 );
             }
-            let target_count = match expect {
-                Some(0) => bail_usage!("--expect must be greater than zero"),
-                Some(n) => {
-                    if n > active.len() {
-                        bail_usage!(
-                            "--expect {n} exceeds {} active join code(s); generate more with `tunlion owner join-code`",
-                            active.len()
-                        );
-                    }
-                    n
+            let target_count = match (expect, parsed_expected_keys.is_empty()) {
+                (Some(0), _) => bail_usage!("--expect must be greater than zero"),
+                (Some(n), false) if n != parsed_expected_keys.len() => {
+                    bail_usage!(
+                        "--expect {n} does not match {} --expect-key value(s)",
+                        parsed_expected_keys.len()
+                    );
                 }
-                None => active.len(),
+                (Some(n), _) => n,
+                (None, false) => parsed_expected_keys.len(),
+                (None, true) => active.len(),
             };
+            if target_count > active.len() {
+                bail_usage!(
+                    "need {target_count} active join code(s), but only {} exist; generate more with `tunlion owner join-code`",
+                    active.len()
+                );
+            }
+
+            let existing_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
+            if mesh_join_bundle_sealed_len(&existing_frames, 4 + 256 * target_count)
+                .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
+            {
+                bail!(
+                    "access store exceeds mesh join bundle size limit ({MAX_MESH_JOIN_BUNDLE_BYTES} bytes); cannot enrol new device via join bundle"
+                );
+            }
+            let run_token = hex::encode(&random_32()?[..16]);
 
             struct PendingSlot {
                 entry: StoredJoinCode,
@@ -2407,10 +2470,20 @@ pub(crate) async fn owner_cmd(
                                             continue;
                                         }
                                         let dev_hex = device_id(&dev_pub);
+                                        if !parsed_expected_keys.is_empty()
+                                            && !parsed_expected_keys.contains(&dev_pub)
+                                        {
+                                            let _ = sio.emit("signal", json!({
+                                                "to": from,
+                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "device key does not match --expect-key" },
+                                            })).await;
+                                            continue;
+                                        }
                                         if !claim_join_code_atomic(
                                             &config_dir,
                                             &slots[idx].entry.id,
                                             &dev_hex,
+                                            &run_token,
                                             now_utc_secs(),
                                         )? {
                                             let _ = sio.emit("signal", json!({
@@ -2423,6 +2496,7 @@ pub(crate) async fn owner_cmd(
                                             let _ = release_claimed_join_codes(
                                                 &config_dir,
                                                 &[(slots[idx].entry.id.clone(), dev_hex)],
+                                                &run_token,
                                                 now_utc_secs(),
                                             );
                                             continue;
@@ -2455,11 +2529,11 @@ pub(crate) async fn owner_cmd(
                                 }
                             }
                             Ev::SignalingDown(reason, _) => {
-                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
                                 bail!("signaling disconnected while accepting join: {reason}");
                             }
                             Ev::Interrupted => {
-                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
                                 bail!("interrupted");
                             }
                             _ => {}
@@ -2471,8 +2545,8 @@ pub(crate) async fn owner_cmd(
             if verified.is_empty() {
                 bail!("timed out waiting for devices to join");
             }
-            if expect.is_some() && verified.len() < target_count {
-                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+            if (expect.is_some() || !parsed_expected_keys.is_empty()) && verified.len() < target_count {
+                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
                 bail!(
                     "timed out with {}/{target_count} verified joiner(s); aborting without enrolling",
                     verified.len()
@@ -2488,12 +2562,12 @@ pub(crate) async fn owner_cmd(
                 for j in &verified {
                     ui::say(&format!("  * {}  {}", j.name, device_id(&j.device_pub)));
                 }
-                if interactive_allowed() && !yes {
+                if can_prompt && !yes {
                     if !confirm_yes_no(
                         "  Compare the device name(s) and full key fingerprint(s) above. Enrol? [y/N]: ",
                         false,
                     )? {
-                        let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                        let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
                         bail!("enrolment cancelled");
                     }
                 }
@@ -2519,16 +2593,29 @@ pub(crate) async fn owner_cmd(
                 }
             };
 
+            let dummy_signed = Signed::sign(sign_obj.clone(), PublicKey::ed25519([0u8; 32]), |_| {
+                vec![0u8; 512]
+            });
+            let projected_extra = 4usize.saturating_add(dummy_signed.encode().len());
+            if mesh_join_bundle_sealed_len(&existing_frames, projected_extra)
+                .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
+            {
+                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
+                bail!(
+                    "mesh join bundle would exceed maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes; aborting before signing"
+                );
+            }
+
             let (signed, counter_update) = match sign_with_owner_auth(
                 &config_dir,
                 sign_obj,
                 &auth,
-                true,
+                allow_rank1,
                 &verifier,
             ) {
                 Ok(res) => res,
                 Err(e) => {
-                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, now_utc_secs());
+                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
                     return Err(e);
                 }
             };
@@ -3617,12 +3704,19 @@ mod tests {
 
         let dev_a = "aa".repeat(32);
         let dev_b = "bb".repeat(32);
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, now + 15).unwrap());
-        // Idempotent for the same device; rejected for another device.
-        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, now + 16).unwrap());
-        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, now + 16).unwrap());
-        // Claimed code is no longer offered as unclaimed active.
-        let active = active_join_codes(&dir.0, now + 16).unwrap();
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-1", now + 15).unwrap());
+        // Idempotent for same device AND same run token; rejected for other device or other run.
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-1", now + 16).unwrap());
+        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-2", now + 16).unwrap());
+        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, "run-2", now + 16).unwrap());
+        // Losing run release cannot clear run-1's claim; winning run-1 release does.
+        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], "run-2", now + 17).unwrap();
+        assert_eq!(active_join_codes(&dir.0, now + 17).unwrap().len(), 1);
+        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], "run-1", now + 18).unwrap();
+        assert_eq!(active_join_codes(&dir.0, now + 18).unwrap().len(), 2);
+
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, "run-3", now + 19).unwrap());
+        let active = active_join_codes(&dir.0, now + 19).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, minted[1].id);
 
@@ -3634,6 +3728,54 @@ mod tests {
         .unwrap();
         assert_eq!(rem, 1);
         assert!(active_join_codes(&dir.0, now + 301).unwrap().is_empty());
+    }
+
+    #[test]
+    fn accept_join_policy_requires_yes_or_expect_key_when_prompt_unavailable() {
+        let no_keys = BTreeSet::new();
+        let mut with_key = BTreeSet::new();
+        with_key.insert([0x11u8; 32]);
+        let mut phrase_auth = OwnerAuthArgs::default();
+        phrase_auth.phrase_file = Some("/tmp/phrase.txt".to_string());
+
+        let err_missing = validate_accept_join_policy(false, false, &no_keys, &phrase_auth)
+            .err()
+            .expect("missing comparison bypass must fail");
+        let msg = err_missing.to_string();
+        assert!(msg.contains("--expect-key"), "{msg}");
+        assert!(msg.contains("--yes"), "{msg}");
+
+        assert!(!validate_accept_join_policy(false, false, &with_key, &phrase_auth).unwrap());
+        assert!(!validate_accept_join_policy(false, true, &no_keys, &phrase_auth).unwrap());
+    }
+
+    #[test]
+    fn accept_join_policy_refuses_unattended_owner_device_key_and_requires_rank2_proof() {
+        let no_keys = BTreeSet::new();
+        let mut with_key = BTreeSet::new();
+        with_key.insert([0x11u8; 32]);
+
+        let mut dev_auth = OwnerAuthArgs::default();
+        dev_auth.owner_device = true;
+
+        let err_yes = validate_accept_join_policy(true, true, &no_keys, &dev_auth)
+            .err()
+            .expect("--yes with --owner-device must fail");
+        assert!(err_yes.to_string().contains("--owner-device"), "{err_yes}");
+
+        let err_key = validate_accept_join_policy(false, false, &with_key, &dev_auth)
+            .err()
+            .expect("non-tty with --owner-device must fail");
+        assert!(err_key.to_string().contains("--owner-device"), "{err_key}");
+
+        let empty_auth = OwnerAuthArgs::default();
+        let err_empty = validate_accept_join_policy(false, true, &no_keys, &empty_auth)
+            .err()
+            .expect("non-interactive without rank-2 proof must fail");
+        assert!(err_empty.to_string().contains("--phrase-file"), "{err_empty}");
+
+        // Interactive human prompt at a TTY allows rank-1 owner-device confirmation.
+        assert!(validate_accept_join_policy(true, false, &no_keys, &dev_auth).unwrap());
     }
 
     #[test]
@@ -3649,61 +3791,69 @@ mod tests {
         let dir = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_DIR").unwrap());
         let code_id = std::env::var("TUNLION_JOIN_CLAIM_CODE_ID").unwrap();
         let dev_hex = std::env::var("TUNLION_JOIN_CLAIM_DEV").unwrap();
+        let token = std::env::var("TUNLION_JOIN_CLAIM_TOKEN").unwrap();
         let ready = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_READY").unwrap());
         let out = PathBuf::from(std::env::var("TUNLION_JOIN_CLAIM_OUT").unwrap());
         std::fs::write(&ready, b"ready").unwrap();
-        let claimed = claim_join_code_atomic(&dir, &code_id, &dev_hex, 1_700_000_010).unwrap();
+        let claimed = claim_join_code_atomic(&dir, &code_id, &dev_hex, &token, 1_700_000_010).unwrap();
         std::fs::write(&out, if claimed { "claimed" } else { "rejected" }).unwrap();
     }
 
     #[test]
     fn concurrent_process_join_code_claim_allows_only_one_device() {
-        let dir = TempDir::new("join-code-race");
-        let root = [0x55u8; 32];
-        let now = 1_700_000_000u64;
-        let minted = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
-        let code_id = minted[0].id.clone();
+        let same_dev = "11".repeat(32);
+        for (mode, pairs) in [
+            ("distinct-devices", vec![("a", "11".repeat(32), "run-a"), ("b", "22".repeat(32), "run-b")]),
+            ("same-device-two-runs", vec![("sa", same_dev.clone(), "run-sa"), ("sb", same_dev, "run-sb")]),
+        ] {
+            let dir = TempDir::new(&format!("join-code-race-{mode}"));
+            let root = [0x55u8; 32];
+            let now = 1_700_000_000u64;
+            let minted = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
+            let code_id = minted[0].id.clone();
 
-        // Hold the join-codes lock while both child processes start and reach the lock boundary.
-        let lock = lock_join_codes(&dir.0).unwrap();
-        let mut children = Vec::new();
-        for (tag, dev_hex) in [("a", "11".repeat(32)), ("b", "22".repeat(32))] {
-            let ready = dir.0.join(format!("ready-{tag}"));
-            let out = dir.0.join(format!("out-{tag}"));
-            let child = crate::platform::command(std::env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "owner_proof::tests::join_code_claim_child",
-                ])
-                .env("TUNLION_JOIN_CLAIM_DIR", &dir.0)
-                .env("TUNLION_JOIN_CLAIM_CODE_ID", &code_id)
-                .env("TUNLION_JOIN_CLAIM_DEV", &dev_hex)
-                .env("TUNLION_JOIN_CLAIM_READY", &ready)
-                .env("TUNLION_JOIN_CLAIM_OUT", &out)
-                .spawn()
-                .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !ready.exists() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "claim child {tag} never became ready"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            // Hold the join-codes lock while both child processes start and reach the lock boundary.
+            let lock = lock_join_codes(&dir.0).unwrap();
+            let mut children = Vec::new();
+            for (tag, dev_hex, token) in pairs {
+                let ready = dir.0.join(format!("ready-{tag}"));
+                let out = dir.0.join(format!("out-{tag}"));
+                let child = crate::platform::command(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "owner_proof::tests::join_code_claim_child",
+                    ])
+                    .env("TUNLION_JOIN_CLAIM_DIR", &dir.0)
+                    .env("TUNLION_JOIN_CLAIM_CODE_ID", &code_id)
+                    .env("TUNLION_JOIN_CLAIM_DEV", &dev_hex)
+                    .env("TUNLION_JOIN_CLAIM_TOKEN", token)
+                    .env("TUNLION_JOIN_CLAIM_READY", &ready)
+                    .env("TUNLION_JOIN_CLAIM_OUT", &out)
+                    .spawn()
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !ready.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "claim child {tag} never became ready"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                children.push((child, out));
             }
-            children.push((child, out));
-        }
 
-        // Release the lock so both child processes race concurrently.
-        drop(lock);
-        let mut outcomes = Vec::new();
-        for (mut child, out) in children {
-            let status = child.wait().unwrap();
-            assert!(status.success(), "claim child failed: {status}");
-            outcomes.push(std::fs::read_to_string(out).unwrap());
+            // Release the lock so both child processes race concurrently.
+            drop(lock);
+            let mut outcomes = Vec::new();
+            for (mut child, out) in children {
+                let status = child.wait().unwrap();
+                assert!(status.success(), "claim child failed: {status}");
+                outcomes.push(std::fs::read_to_string(out).unwrap());
+            }
+            outcomes.sort();
+            assert_eq!(outcomes, vec!["claimed".to_string(), "rejected".to_string()], "mode={mode}");
         }
-        outcomes.sort();
-        assert_eq!(outcomes, vec!["claimed".to_string(), "rejected".to_string()]);
     }
 
     #[test]
