@@ -59,6 +59,16 @@
   <p class="note">Waits are shortened: idle pauses longer than 2 s are cut to 2 s.</p>
 </div>
 
+<div class="card" data-demo-id="server-down">
+  <h2>When the introduction server is down</h2>
+  <div class="meta">Version: <code>0.9.4</code> | Commit: <code>dc72a7c</code></div>
+  <video controls preload="metadata" playsinline>
+    <source src="/demos/server-down.webm" type="video/webm" />
+  </video>
+  <p class="caption">Our introduction server is blocked for the test, and the drop counter rises on screen. The existing link keeps working: a shell opens and a 5 MB file arrives with a matching checksum. A new pairing fails, as it should, because introductions need the server. Two devices both behind NAT stay down until the server returns, then reconnect on their own; a device that can be reached directly reconnects without it (the simulated part).</p>
+  <p class="note">Waits are shortened: idle stretches longer than 2 s are cut to 2 s. The direct-reconnect part runs in a simulated two-namespace network (labelled SIMULATED on screen).</p>
+</div>
+
 <p><a href="/">Open Tunlion</a> | <a href="/about">About</a> | <a href="/faq">FAQ</a></p>
 </body>
 </html>
