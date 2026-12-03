@@ -181,6 +181,18 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 6 ] || { echo "::error::send-warm-gates passed $got of 6"; exit 1; }
 
+      # #930: a send between fleet siblings rides the daemon's live link, so it
+      # keeps working while the signaling server is down, on a direct and on a
+      # relayed link; with no link (or warm reuse off) it still fails exit 7.
+      - name: Fleet send serverless gates
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          out="$(TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-sw" timeout 600 bash cli/tests/fleet-send-serverless-gates.sh 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
+          [ "$got" -eq 5 ] || { echo "::error::fleet-send-serverless-gates passed $got of 5"; exit 1; }
+
       # #892: a device whose direct path dies soon after setup moves to WebRTC
       # for a cooldown on the second early death, and goes back to direct only
       # through the upgrade prober's verify window. Needs the test-hooks

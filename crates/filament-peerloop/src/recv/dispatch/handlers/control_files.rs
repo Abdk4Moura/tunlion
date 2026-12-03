@@ -230,7 +230,7 @@ impl RecvLoop<'_> {
                     Tone::Err,
                     &format!(
                         "  refused {name} from {}: {reason}",
-                        conn.link(&pid).map(|l| l.name.as_str()).unwrap_or_default()
+                        conn.link(&pid).map(|l| l.shown()).unwrap_or_default()
                     ),
                 ));
                 note_refusal(
@@ -457,7 +457,7 @@ impl RecvLoop<'_> {
         let lan_sender = conn.authenticated_lan_peer(&pid);
         let sender_name = lan_sender
             .clone()
-            .unwrap_or_else(|| conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default());
+            .unwrap_or_else(|| conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default());
         let link_trusted = conn.link(&pid).map(|l| l.trusted).unwrap_or(false);
         // Consent only; the trust floor below still sees the real flag.
         let consent_trusted = link_trusted || lan_sender.is_some();
@@ -1315,7 +1315,7 @@ impl RecvLoop<'_> {
             conn.note_completed_transfer(&pid, sender.as_deref());
             return Ok(Step::NextPass);
         }
-        let from = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
+        let from = conn.link(&pid).map(|l| l.shown().to_string()).unwrap_or_default();
         start_completion(
             st,
             &recv_lane,
