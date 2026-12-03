@@ -21,6 +21,7 @@ SCAN_ROOTS = (
     "deploy/",
     "proofs/",
     "runner/sim/relay_upgrade_test.sh",
+    "scripts/demo/",
 )
 DISPOSITIONS = {"required", "diagnostic", "retired", "operational", "support"}
 PLATFORMS = {"linux", "macos", "windows", "portable"}
@@ -30,6 +31,7 @@ TOPOLOGIES = {
     "linux-netns",
     "local-fixture",
     "model-checker",
+    "two-leased-hosts",
     "unit",
 }
 ISSUE_RE = re.compile(r"https://github\.com/Abdk4Moura/tunlion/issues/[1-9][0-9]*$")
