@@ -194,7 +194,8 @@ pub(crate) struct Cli {
     /// Auto-confirm prompts: down, reset, revoke, demote, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
     /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
-    /// prompts instead.
+    /// prompts instead. On join it means no questions at all: join now and
+    /// leave the background service off, as a script would.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]

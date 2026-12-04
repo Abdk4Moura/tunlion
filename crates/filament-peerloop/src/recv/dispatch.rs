@@ -856,9 +856,9 @@ async fn recv_run(
         .with_presentation(ports.present.clone()),
     );
     if lan_on {
-        let keys_host = host.clone();
+        let (keys_host, keys_identity) = (host.clone(), ports.identity.clone());
         let keys: std::sync::Arc<dyn Fn() -> Vec<filament_transport::lan::LanKey> + Send + Sync> =
-            std::sync::Arc::new(move || crate::lan_glue::keys(keys_host.as_ref()));
+            std::sync::Arc::new(move || crate::lan_glue::keys(keys_host.as_ref(), keys_identity.fleet_rv()));
         let opts = filament_transport::lan::Options { serve: true, skip: filament_transport::lan::skip(&transport_context), ..Default::default() };
         match filament_transport::lan::LanService::start(&host.config_dir(), opts, keys, None, None, tx.clone()).await {
             Ok(svc) => conn.lan = Some(svc),
@@ -1437,7 +1437,7 @@ async fn recv_run(
     let mut health = signaling_health::Health::default();
     if signaling_self_heal {
         health.note_serving();
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // A daemon that started without the server is down from the first tick:
     // the ladder re-dials it in the background.
@@ -1448,7 +1448,7 @@ async fn recv_run(
         last_reconnect_try = now;
         reconnect_wait = Duration::from_secs(1);
         health.note_down("unreachable at start");
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // The re-dial runs in its own task so a server that drops packets (a
     // connect that takes its whole timeout) never stalls this loop: links,
@@ -2008,6 +2008,7 @@ fn lan_dial_plan(
     l3: Option<Arc<dyn MeshTunnel>>,
     lan_store: filament_transport::lan::LanStore,
     beacon: Option<(String, std::net::SocketAddr)>,
+    fleet_rv: Option<String>,
 ) -> impl std::future::Future<Output = crate::lan_glue::DialPlan> + Send + 'static {
     async move {
         let live: Vec<(String, std::net::IpAddr)> = match l3 {
@@ -2033,17 +2034,22 @@ fn lan_dial_plan(
                 .filter(|(n, _)| host.device_record_revoked(n))
                 .map(|(n, _)| n.clone())
                 .collect();
-            let picked: Vec<(String, String)> = match only {
-                Some(name) => devices.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned().into_iter().collect(),
-                None => devices.clone(),
-            };
-            let targets = picked
-                .into_iter()
-                .map(|(name, secret)| {
-                    let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
-                    crate::lan_glue::DialTarget { name, secret, addrs }
-                })
-                .collect();
+            let remembered: Vec<String> = lan_store.load().into_keys().collect();
+            let siblings = store.sibling_dial_names();
+            let targets = crate::lan_glue::dial_targets(
+                &devices,
+                &remembered,
+                &siblings,
+                fleet_rv.as_deref(),
+                &|n: &str| host.device_record_revoked(n),
+                only,
+            )
+            .into_iter()
+            .map(|(name, secret, fleet)| {
+                let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
+                crate::lan_glue::DialTarget { name, secret, fleet, addrs }
+            })
+            .collect();
             crate::lan_glue::DialPlan { devices, revoked_records, targets }
         })
         .await

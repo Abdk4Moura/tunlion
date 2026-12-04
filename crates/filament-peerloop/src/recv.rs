@@ -99,7 +99,8 @@ pub mod revocation;
 pub mod roster;
 #[cfg(feature = "dispatch")]
 pub mod servers;
-#[cfg(feature = "dispatch")]
+// Not behind `dispatch`: the host trait names its `Health` record
+// (`HostServices::report_signaling`), and that trait is in every profile.
 pub mod signaling_health;
 pub mod store;
 pub mod transfer_truth;

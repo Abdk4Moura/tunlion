@@ -560,6 +560,19 @@ mod test_hooks {
 
 
 
+/// Whether the flags alone rule out every question this run could ask.
+///
+/// `--yes` on `join` is in this set (#925). The person or agent holding a code
+/// or an invitation decided by running the command, so the join takes the
+/// answers a script gets: it joins without "Press Enter to join", and it does
+/// not install a background service it was not asked for. On a terminal it
+/// used to stop at "Keep this device reachable...?", which hangs once output is
+/// redirected. Every other prompt a join can reach already has a script answer,
+/// so this adds no new path: a `--yes` join is the `</dev/null` join.
+pub(crate) fn opts_out_of_prompts(cli: &Cli) -> bool {
+    cli.no_interactive || cli.json || (cli.yes && matches!(cli.cmd, Some(Cmd::Join { .. })))
+}
+
 /// App-wide UI capability resolved once from flags + env. Controls how every
 /// command renders: interactive vs steer, human vs JSON, color vs plain.
 pub struct UiCapability {
@@ -572,8 +585,7 @@ pub struct UiCapability {
 impl UiCapability {
     pub(crate) fn from_cli(cli: &Cli) -> Self {
         let interactive = std::io::stdin().is_terminal()
-            && !cli.no_interactive
-            && !cli.json
+            && !opts_out_of_prompts(cli)
             && std::env::var_os("TUNLION_NONINTERACTIVE").is_none();
         let color = match cli.color.as_deref() {
             Some("always") => true,

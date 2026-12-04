@@ -438,7 +438,7 @@ pub struct Link {
     pub direct: bool,
     /// Route label for a direct link (no WebRTC `route()` to query): `direct-quic`
     /// for rung-1, `holepunched` for rung-2. Ignored for WebRTC links.
-    pub direct_route: &'static str,
+    pub direct_route: String,
     /// Parallel QUIC transports for multi-stream file transfer
     /// (`TUNLION_DIRECT_STREAMS` > 1). Empty when striping is disabled
     /// or when the link uses a non-QUIC transport.
@@ -837,6 +837,17 @@ pub struct Conn {
     /// Local discovery (`filament_transport::lan`), when it is on for this
     /// session. Set by the loop after construction.
     pub lan: Option<filament_transport::lan::LanService>,
+    /// Sibling links we have answered a local-discovery hello on, once each
+    /// (`on_lan_hello`). Two siblings prove each other at different moments,
+    /// so the first hello can reach a side that has not proven the sender yet
+    /// and is dropped there; the answer to the other side's later hello
+    /// carries it again. Cleared with the link.
+    pub lan_hello_answered: SimHashSet<String>,
+    /// LAN links this end dialed (the rest it accepted). Two siblings that
+    /// dial each other at once get two links; the tie-break keeps the one the
+    /// lower device key dialed (`lan_glue::lan_duplicates`). Cleared with the
+    /// link.
+    pub lan_dialed: SimHashSet<String>,
     pub active: Option<String>, // the transfer-target sid (send side)
     /// A code-claimed receive is bound to the peer that completed PAKE. The sid
     /// may change on signaling reconnect, so retain its install uid as well.
@@ -1237,6 +1248,8 @@ impl Conn {
             direct_pending: SimHashMap::default(),
             direct: DirectRaceState::default(),
             lan: None,
+            lan_hello_answered: SimHashSet::default(),
+            lan_dialed: SimHashSet::default(),
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
@@ -2068,6 +2081,8 @@ impl Conn {
         // #892: every link leaves through here, so this is where a direct
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
+        self.lan_hello_answered.remove(pid);
+        self.lan_dialed.remove(pid);
         // A drop is an invalidation: a candidate still building for this peer
         // must not publish after the link it was replacing is gone.
         self.cancel_build(pid);

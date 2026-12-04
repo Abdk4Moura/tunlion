@@ -1127,6 +1127,17 @@
       ]
     },
     {
+      "path": "proofs/fleet_automesh_v1_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/fleet_automesh_v1_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/fleet_trust_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/fleet_trust_model.py",
@@ -1163,6 +1174,17 @@
       "path": "proofs/identity_expose_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/identity_expose_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/identity_expose_v1_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/identity_expose_v1_model.py",
       "matrix": [
         {
           "platform": "portable",

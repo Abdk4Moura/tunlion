@@ -1150,7 +1150,7 @@ pub(crate) mod pair_fixture {
                 verified_name: Some(NAME.to_string()),
                 presence: Presence::Ready,
                 direct: true,
-                direct_route: "direct-quic",
+                direct_route: "direct-quic".into(),
                 established_at: None,
                 peer_daemon: false,
                 identity_device_pub: Some([0x42; 32]),
