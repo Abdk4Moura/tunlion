@@ -64,9 +64,9 @@ That works today. The rest of this file is what it costs.
 
 ## What the dogfood run actually does
 
-`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The owner mints one
-single-use runner invitation, sets it as the `TUNLION_INVITE` secret, dispatches,
-waits until the device answers (`reach`, not `devices --json`), and sends a
+`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The box joins with
+the standing `TUNLION_CI_AUTH_KEY` auth key into the group `ci`. The script
+dispatches, waits until the device answers (`reach`, not `devices --json`), and sends a
 payload tarball. The box joins, runs `up --detach --dir`, waits for the payload,
 executes `job.json`'s declared `cmd`, bundles the outputs with their hashes, and
 sends one bundle back. The owner verifies `sha256sum -c` and prints the build

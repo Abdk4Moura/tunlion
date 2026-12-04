@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Drive one ci-dogfood run from this machine.
 #
-#   scripts/ci-dogfood.sh [--runner NAME] [--host NAME] [--ref BRANCH] [--keep-secret]
+#   scripts/ci-dogfood.sh [--runner NAME] [--host NAME] [--ref BRANCH]
 #
 # What it does, in order:
-#   1. mints a bounded, expiring invitation for one CI box
-#   2. puts it in the repo secret TUNLION_INVITE (never on a command line)
-#   3. dispatches .github/workflows/ci-dogfood.yml on `--ref`
-#   4. waits until the box is online, then sends the payload over tunlion
-#   5. waits for the bundle in the inbox, verifies its sha256, prints the result
-#   6. forgets the device and removes the secret
+#   1. dispatches .github/workflows/ci-dogfood.yml on `--ref`; the box joins
+#      with the standing TUNLION_CI_AUTH_KEY secret into the group `ci`
+#   2. waits until the box is online, then sends the payload over tunlion
+#   3. waits for the bundle in the inbox, verifies its sha256, prints the result
 #
-# Requires: tunlion (this machine's daemon up), gh (authenticated), tar, sha256sum.
+# Requires: tunlion (this machine's daemon up, in the key's mesh), gh
+# (authenticated), tar, sha256sum, and the owner's grants to group:ci: files
+# from this machine, and files from group:ci to this machine for the bundle.
 set -euo pipefail
 
 RUNNER="ci-$(date +%Y%m%d-%H%M%S)"
@@ -19,9 +19,6 @@ RUNNER="ci-$(date +%Y%m%d-%H%M%S)"
 # a tunlion device name. Override with --host.
 HOST_NAME="dovm"
 REF="$(git rev-parse --abbrev-ref HEAD)"
-KEEP_SECRET=0
-INV_DIR=""
-INV=""
 PAYLOAD_DIR=""
 
 while [ $# -gt 0 ]; do
@@ -29,40 +26,19 @@ while [ $# -gt 0 ]; do
     --runner) RUNNER="$2"; shift 2 ;;
     --host) HOST_NAME="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
-    --keep-secret) KEEP_SECRET=1; shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 cleanup() {
-  [ -n "$INV_DIR" ] && rm -rf "$INV_DIR"
   [ -n "$PAYLOAD_DIR" ] && rm -rf "$PAYLOAD_DIR"
-  if [ "$KEEP_SECRET" = "0" ]; then
-    gh secret delete TUNLION_INVITE -R "$(repo)" >/dev/null 2>&1 || true
-  fi
 }
 trap cleanup EXIT
 
 repo() { gh repo view --json nameWithOwner -q .nameWithOwner; }
 
 say() { printf '\n== %s\n' "$*"; }
-
-# `--out` writes a NEW file and refuses to clobber, so hand it a name that does
-# not exist yet rather than mktemp's pre-created file.
-INV_DIR="$(mktemp -d)"
-INV="$INV_DIR/invitation"
-# A RUNNER invitation: the box is an ephemeral device. The owner records it
-# under the name minted here so it can be addressed (`send --to`, `exec`), but
-# it gets no fleet membership, siblings never list it, its access ends with the
-# job's lease (TUNLION_LEASE in ci-dogfood.yml), and it is removed here when it
-# departs (`down` on the box) or after a short offline budget.
-say "minting a runner invitation for $RUNNER (transfer only, 45m)"
-tunlion add --for runner --name "$RUNNER" --allow transfer --expires 45m \
-  --out "$INV" -y --no-interactive >/dev/null
-
-say "setting TUNLION_INVITE on $(repo)"
-gh secret set TUNLION_INVITE -R "$(repo)" < "$INV"
 
 say "building the payload"
 PAYLOAD_DIR="$(mktemp -d)"
@@ -145,6 +121,4 @@ echo
 cat "$OUT/build-info.txt"
 say "verified: $BUNDLE"
 
-say "cleaning up"
-tunlion devices forget "$RUNNER" -y >/dev/null 2>&1 || true
 echo "done: $RUNNER"

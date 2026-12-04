@@ -1,7 +1,8 @@
 # Dogfood: run one CI job whose payload and artifacts travel over tunlion.
 #
-# Dispatch only, from scripts/ci-dogfood.sh, which mints a single-use invitation,
-# sets it as TUNLION_INVITE, and sends the payload once the device shows up.
+# Dispatch only, from scripts/ci-dogfood.sh, which sends the payload once the
+# device shows up. The box joins with the TUNLION_CI_AUTH_KEY auth key into the
+# group `ci` (docs/design-access.md section 9).
 #
 # The box does NOT check out this repo and does NOT build tunlion. It downloads
 # the binary from the last green `publish-edge` run and verifies its sha256, so
@@ -14,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       runner_name:
-        description: "Name this box joins as (must match the invitation)"
+        description: "Name this box joins as"
         required: true
       host_name:
         description: "Owner device to send the bundle back to"
@@ -38,6 +39,9 @@ jobs:
     name: job on ${{ inputs.runner_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The name this box joins under, for every tunlion call in the job.
+      TUNLION_NAME: ${{ inputs.runner_name }}
     steps:
       # No checkout. The binary comes from a published edge build, hash-checked.
       - name: Fetch the tunlion binary (no repo, no build)
@@ -69,19 +73,18 @@ jobs:
         env:
           # Read from the environment, not an argv and not a file: the key is
           # never echoed, never written by this job, and never visible in `ps`.
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_INVITE }}
-          # The job's own bound (timeout-minutes). With a runner invitation the
-          # owner ends this box's access then and removes it from its devices.
-          TUNLION_LEASE: 45m
+          # A reusable, ephemeral key into the group `ci`: the box reaches
+          # only what the owner granted that group, and its membership ends on
+          # `down` (the last step).
+          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
-            echo "::error::TUNLION_INVITE is not set; run scripts/ci-dogfood.sh, which mints it"
+            echo "::error::TUNLION_CI_AUTH_KEY is not set (docs/design-access.md section 9)"
             exit 2
           fi
-          # One command: `up` joins when it has no identity, then serves. The
-          # box does not name itself; the owner named this invitation when
-          # minting, and that name wins (renewal_lifecycle.rs:489).
+          # One command: `up` joins the key's mesh under runner_name, then
+          # serves.
           #
           # `up` has no --json (docs/ci-ux.md), so start it and then read
           # `status --json`, which is the machine-readable "is it up".

@@ -2,33 +2,27 @@
 # worker mode (the ci-worker-dovm-N Linux leases).
 #
 # The runner builds THIS ref's tunlion.exe (so a Windows fix can be exercised
-# on the binary under test), joins the owner's fleet with a bounded invitation
-# from the TUNLION_CI_WINDOWS_WORKER_INVITE secret (the owner names the device
-# when minting, e.g. ci-worker-win-N), and serves: no sshd, no tunnel service,
-# the Actions sandbox only. It then holds for the lease, so the owner can reuse
-# one warm box:
+# on the binary under test), joins the owner's mesh with the TUNLION_CI_AUTH_KEY
+# auth key into the group `ci` under the name ci-worker-win-<run id>, and
+# serves: no sshd, no tunnel service, the Actions sandbox only. It then holds
+# for the lease, so the owner can reuse one warm box:
 #
-#   TUNLION_NO_WARM_REUSE=1 tunlion exec ci-worker-win-N -- powershell -NoProfile -Command '...'
+#   TUNLION_NO_WARM_REUSE=1 tunlion exec ci-worker-win-<run id> -- powershell -NoProfile -Command '...'
 #
 # The worker's own daemon runs the USERSPACE overlay with its own config dir, so
 # the kernel adapter (tunlion0) and the default config stay free for whatever is
 # being tested on the box. Runners are disposable and already elevated; nothing
 # here changes privileges.
 #
-# The invitation must carry shell in its ceiling, like the Linux worker's
-# (TUNLION_CI_WORKER_INVITE, `transfer,shell`): the owner's `exec` to a joined
-# device whose ceiling lacks shell is refused on the owner before anything is
-# sent. It must be a RUNNER invitation: each lease is then an ephemeral device,
-# listed under EPHEMERAL on the owner and never on its other devices, whose
-# access ends with the lease (TUNLION_LEASE below) and which is removed when it
-# leaves (`down`) or after a short offline budget. A `--for device` invitation
-# makes every lease a permanent fleet member with a certificate for the
-# invitation's whole lifetime. Mint it on the owner device and set it from a
-# file, never argv:
+# What reaches the worker is the access engine's decision over the owner's
+# standing grant to group:ci (shell and files from host_name). The key is the
+# same one the Linux leases use, minted once with owner proof
+# (docs/design-access.md section 9):
 #
-#   tunlion add --for runner --name ci-worker-win --allow transfer,shell \
-#     --reuse 50 --expires 30d --out ci-worker-win.key -y --no-interactive
-#   gh secret set TUNLION_CI_WINDOWS_WORKER_INVITE -R Abdk4Moura/tunlion < ci-worker-win.key && rm ci-worker-win.key
+#   tunlion key create --group ci --reusable --ephemeral --expires 30d
+#
+# A key-joined device belongs to `ci` only, and its membership ends on `down`
+# (the last step) or after 30 minutes unheard by an owner-enrolled member.
 #
 # Start a lease by pushing a ci/windows-worker* branch (a new workflow cannot be
 # dispatched until it is on main) or, once merged, by dispatch. End it early by
@@ -41,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       host_name:
-        description: "Owner device allowed to open a shell here"
+        description: "Owner device that drives this worker (its grant to group:ci decides access)"
         required: true
         default: "dovm"
       worker_minutes:
@@ -67,6 +61,8 @@ jobs:
     timeout-minutes: 360
     env:
       HOST_NAME: ${{ inputs.host_name || 'dovm' }}
+      # The name this worker joins under.
+      TUNLION_NAME: ci-worker-win-${{ github.run_id }}
       WORKER_MINUTES: ${{ inputs.worker_minutes || '180' }}
     steps:
       - uses: actions/checkout@v4
@@ -121,15 +117,12 @@ jobs:
         shell: pwsh
         env:
           # From the environment, never argv or a file the job writes.
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_WINDOWS_WORKER_INVITE }}
+          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not $env:TUNLION_AUTH_KEY) { throw 'TUNLION_CI_WINDOWS_WORKER_INVITE is not set' }
+          if (-not $env:TUNLION_AUTH_KEY) { throw 'TUNLION_CI_AUTH_KEY is not set' }
           $minutes = [int]$env:WORKER_MINUTES
           if ($minutes -lt 1 -or $minutes -gt 330) { throw 'worker_minutes must be 1-330' }
-          # The lease, plus the build before it and the teardown after: the
-          # owner ends this box's access then, whatever the invitation allows.
-          $env:TUNLION_LEASE = "$($minutes + 60)m"
           $root = Join-Path $env:RUNNER_TEMP 'tunlion-work'
           $cfg = Join-Path $env:RUNNER_TEMP 'tunlion-worker-config'
           New-Item -ItemType Directory -Force -Path $root, $cfg, (Join-Path $root 'jobs') | Out-Null
@@ -150,11 +143,9 @@ jobs:
           # that lives for the whole lease, so the step never returned. Wait
           # for the `up` process alone. Reading Handle right away keeps it
           # open, so ExitCode is still readable after the process has gone.
-          # Who may open a shell here is the access engine's decision. MISSING
-          # STEP: this worker's access store must hold a shell grant to the
-          # minting host (HOST_NAME). No unattended command signs one on a
-          # worker yet (`pending add grant` needs owner proof), so until one
-          # lands, exec from the host is refused here.
+          # Who may open a shell here is the access engine's decision: the
+          # owner's standing grant to group:ci, which `up` receives with the
+          # mesh when it joins.
           $p = Start-Process -FilePath tunlion.exe -NoNewWindow -PassThru `
             -ArgumentList @('up', '--detach', '--userspace', '--dir', (Join-Path $root 'inbox'), '--no-interactive') `
             -RedirectStandardOutput $out -RedirectStandardError $err
@@ -191,4 +182,4 @@ jobs:
         shell: pwsh
         run: |
           $env:TUNLION_CONFIG_DIR = $env:TUNLION_WORKER_CONFIG
-          if ($env:TUNLION_CONFIG_DIR) { & tunlion.exe depart 2>&1 | Out-Host; & tunlion.exe down -y 2>&1 | Out-Host }
+          if ($env:TUNLION_CONFIG_DIR) { & tunlion.exe down -y 2>&1 | Out-Host }
