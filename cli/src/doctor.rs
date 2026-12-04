@@ -267,6 +267,9 @@ fn print_ladder(device: &str, o: &crate::l2::ProbeOutcome) {
     // diagnosis names the interface + endpoints, not just the timings.
     if let Some(p) = &o.path {
         crate::outln!("  {:<13} {:>6}  {}", "path", "", fmt_path(p));
+        if let Some(k) = &p.key_exchange {
+            crate::outln!("  {:<13} {:>6}  {}", "key exchange", "", ui::paint(Tone::Dim, k));
+        }
     }
     crate::outln!();
     let v = verdict(o);
@@ -483,13 +486,14 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     // transfer: give it one shared deadline and say plainly that it passed.
     const NET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
     let probes = async {
-        tokio::join!(check_signaling(&context, server), check_stun(&context, server))
+        tokio::join!(check_signaling(&context, server), check_stun(&context, server), check_key_exchange(&context, server))
     };
-    let (sig, ice) = match tokio::time::timeout(NET_DEADLINE, probes).await {
-        Ok(pair) => pair,
+    let (sig, ice, kx) = match tokio::time::timeout(NET_DEADLINE, probes).await {
+        Ok(all) => all,
         Err(_) => (
             Err(format!("no answer within {}s (the server may be blocked, not refusing)", NET_DEADLINE.as_secs())),
             IceResult::Failed(format!("no answer within {}s", NET_DEADLINE.as_secs())),
+            Vec::new(),
         ),
     };
     let ifaces = list_interfaces();
@@ -515,6 +519,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
+        v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
         // `ok` agrees with the exit code (see `preflight_result`).
         v["ok"] = json!(sig.is_ok() && state.is_empty());
         ui::json_out(&v);
@@ -554,6 +559,21 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
             ui::paint(Tone::Err, "UNREACHABLE"),
             ui::paint(Tone::Dim, &format!("{server}: {e}")),
         ),
+    }
+
+    // The key exchange each of tunlion's servers chose with this machine.
+    for row in &kx {
+        let (tone, word) = match &row.group {
+            Ok(g) if *g == filament_signal::hybrid_kx::HYBRID_GROUP => (Tone::Ok, filament_signal::hybrid_kx::group_label(*g)),
+            Ok(g) => (Tone::Warn, filament_signal::hybrid_kx::group_label(*g)),
+            Err(e) => (Tone::Warn, format!("unknown ({e})")),
+        };
+        crate::outln!(
+            "  {:<13} {}  {}",
+            "key exchange",
+            ui::paint(tone, &word),
+            ui::paint(Tone::Dim, &format!("{} {}", row.server, row.endpoint)),
+        );
     }
 
     // State files: a damaged one is reported here, by path, with its recovery.
@@ -746,6 +766,71 @@ async fn check_signaling(context: &filament_transport::TransportContext, server:
         // refused, an untrusted certificate) is what decides the verdict.
         Err(e) => Err(format!("{e:#}")),
     }
+}
+
+/// One of tunlion's TLS servers and the key exchange group it chose.
+struct KxRow {
+    server: &'static str,
+    endpoint: String,
+    group: std::result::Result<rustls::NamedGroup, String>,
+}
+
+impl KxRow {
+    fn to_json(&self) -> Value {
+        match &self.group {
+            Ok(g) => json!({
+                "server": self.server,
+                "endpoint": self.endpoint,
+                "group": filament_signal::hybrid_kx::group_label(*g),
+                "group_id": u16::from(*g),
+                "hybrid": *g == filament_signal::hybrid_kx::HYBRID_GROUP,
+            }),
+            Err(e) => json!({ "server": self.server, "endpoint": self.endpoint, "error": e }),
+        }
+    }
+}
+
+/// The host and port of an `https://` server URL; `None` for plain `http://`,
+/// which has no TLS to report on.
+fn https_endpoint(server: &str) -> Option<(String, u16)> {
+    let rest = server.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !authority.ends_with(']') => (h, p.parse().ok()?),
+        _ => (authority, 443),
+    };
+    Some((host.trim_start_matches('[').trim_end_matches(']').to_string(), port))
+}
+
+/// The key exchange the signaling server and the TURN-over-TLS server choose
+/// with this machine's TLS config: one TLS connection to each.
+async fn check_key_exchange(context: &filament_transport::TransportContext, server: &str) -> Vec<KxRow> {
+    // Each probe has its own bound, well inside the preflight's shared
+    // deadline: a TLS host that drops the packets (or a network that only
+    // allows a proxy, which this direct probe does not use) must cost this
+    // row an "unknown", never the signaling verdict next to it.
+    async fn probe(server: &'static str, (host, port): (String, u16)) -> KxRow {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+        let group = match tokio::time::timeout(BOUND, filament_transport::http::server_key_exchange(&host, port)).await {
+            Ok(r) => r.map_err(|e| format!("{e:#}")),
+            Err(_) => Err(format!("no answer within {}s", BOUND.as_secs())),
+        };
+        KxRow { server, endpoint: format!("{host}:{port}"), group }
+    }
+    // The two probes run side by side, so the rows cost one bound, not two.
+    let signaling = async {
+        match https_endpoint(server) {
+            Some(ep) => Some(probe("signaling", ep).await),
+            None => None,
+        }
+    };
+    let turn = async {
+        let cfg = crate::net::fetch_config(context, server).await.ok()?;
+        let urls: Vec<String> = cfg.ice_servers.iter().flat_map(|s| s.urls.iter().cloned()).collect();
+        Some(probe("TURN", filament_transport::http::turns_endpoint(&urls)?).await)
+    };
+    let (signaling, turn) = tokio::join!(signaling, turn);
+    signaling.into_iter().chain(turn).collect()
 }
 
 enum IceResult {
@@ -1042,6 +1127,15 @@ fn median(sorted: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_exchange_probe_targets_the_https_endpoint() {
+        assert_eq!(https_endpoint("https://api.example.com"), Some(("api.example.com".into(), 443)));
+        assert_eq!(https_endpoint("https://api.example.com:8443/x"), Some(("api.example.com".into(), 8443)));
+        assert_eq!(https_endpoint("http://127.0.0.1:8000"), None);
+        assert_eq!(https_endpoint("https://[::1]:8443"), Some(("::1".into(), 8443)));
+        assert_eq!(https_endpoint("https://[::1]"), Some(("::1".into(), 443)));
+    }
 
     /// A damaged state file is a nonzero preflight (2, the local-file-problem
     /// code every other command uses for it); a clean one with the server

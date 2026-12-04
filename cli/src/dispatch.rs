@@ -105,13 +105,13 @@ use gating::state_check_exempt;
 pub(crate) use grant_args::{grant_operands, grant_usage, validate_grant_spec};
 
 pub(crate) async fn async_main() -> Result<()> {
-    // Pick ring explicitly before anything touches TLS. Kept UNCONDITIONAL on
-    // purpose: skipping it for local-only commands was tried and measured at
-    // exactly zero (6.7ms either way), so the conditional bought nothing and
-    // would have put a branch in front of crypto initialisation for free.
-    // Transport HTTP and filament-signal now build explicit ring TLS configs;
-    // this remains for unrelated CLI dependencies (see #506).
-    rustls::crypto::ring::default_provider()
+    // Pick the provider explicitly before anything touches TLS: ring with the
+    // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
+    // clients use. Kept UNCONDITIONAL on purpose: skipping it for local-only
+    // commands was tried and measured at exactly zero (6.7ms either way).
+    // Transport HTTP, filament-signal and the QUIC links build explicit TLS
+    // configs; this remains for unrelated CLI dependencies (see #506).
+    filament_signal::hybrid_kx::server_provider()
         .install_default()
         .ok();
     // Install shared diagnostics and descriptive probes only. Configuration,
