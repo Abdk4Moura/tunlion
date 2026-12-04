@@ -851,6 +851,7 @@ impl RecvLoop<'_> {
                 recv_pake_budget,
                 ref mut recv_pake_overall_deadline,
                 ref mut recv_pake_heard,
+                ref mut recv_old_peer,
                 ..
             },
             fleet: FleetLinks {
@@ -1351,6 +1352,9 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
             if is_abort {
+                if abort_why == crate::recv::ceremony::OLD_PEER {
+                    *recv_old_peer = true;
+                }
                 st.recv_cers.remove(&from);
                 st.recv_deadlines.remove(&from);
                 st.recv_pending_offers.remove(&from);

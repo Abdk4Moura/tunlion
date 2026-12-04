@@ -149,7 +149,7 @@ impl Session {
     pub fn start_with_rng<R: RngCore + CryptoRng>(password: &[u8], nameplate: &[u8], mut rng: R) -> Session {
         let mut seed = [0u8; 64];
         rng.fill_bytes(&mut seed);
-        let pair = libcrux_ml_kem::mlkem768::generate_key_pair(seed);
+        let pair = libcrux_ml_kem::mlkem768::portable::generate_key_pair(seed);
         wipe(&mut seed);
         let (dk, ek) = pair.into_parts();
         let dk: [u8; KEM_DK_LEN] = dk.into();
@@ -196,12 +196,12 @@ impl Session {
             KemRole::Encapsulate => {
                 let ek = peer_ek.ok_or(PairError::NeedKemKey)?;
                 let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::try_from(ek).map_err(|_| PairError::Malformed)?;
-                if !libcrux_ml_kem::mlkem768::validate_public_key(&ek) {
+                if !libcrux_ml_kem::mlkem768::portable::validate_public_key(&ek) {
                     return Err(PairError::Malformed);
                 }
                 let mut coins = [0u8; 32];
                 OsRngCompat.fill_bytes(&mut coins);
-                let (ct, ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, coins);
+                let (ct, ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&ek, coins);
                 wipe(&mut coins);
                 Some((ek.as_slice().to_vec(), ct.as_slice().to_vec(), ss))
             }
@@ -247,7 +247,7 @@ impl Session {
         }
         let parsed = libcrux_ml_kem::mlkem768::MlKem768Ciphertext::try_from(ct).map_err(|_| PairError::Malformed)?;
         let dk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(&*self.dk);
-        let mut ss = libcrux_ml_kem::mlkem768::decapsulate(&dk, &parsed);
+        let mut ss = libcrux_ml_kem::mlkem768::portable::decapsulate(&dk, &parsed);
         let mut dk: [u8; KEM_DK_LEN] = dk.into();
         wipe(&mut dk);
         let ek = self.ek.clone();
