@@ -610,6 +610,16 @@ mod deadline_text_tests {
 }
 
 /// CLI handler for `tunlion requests`
+/// A consent request's id: the number `tunlion requests` shows.
+fn consent_id(id: &str) -> Result<u64> {
+    id.trim().parse().map_err(|_| {
+        crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Usage,
+            format!("no request {id}: `tunlion requests` lists the ids it can answer"),
+        )
+    })
+}
+
 pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
     match action {
         None | Some(RequestsAction::List { all: false }) => {
@@ -644,7 +654,9 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             id,
             allow,
             duration,
+            ..
         }) => {
+            let id = consent_id(&id)?;
             let now = crate::capability::now_secs();
             let req = local_request(id);
             // What to grant: the capability asked for, unless --allow names
@@ -749,7 +761,8 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 None => return Err(request_reply_missing(id, "approve")),
             }
         }
-        Some(RequestsAction::Deny { id }) => {
+        Some(RequestsAction::Deny { id, .. }) => {
+            let id = consent_id(&id)?;
             let peer = local_request(id).map(|request| request.peer);
             let reply = crate::ctl::try_deny_request(id).await;
             match reply {

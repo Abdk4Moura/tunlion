@@ -61,6 +61,7 @@ fn world() -> World {
             .collect(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
         window: 24,
+        hour: 1,
     }
 }
 

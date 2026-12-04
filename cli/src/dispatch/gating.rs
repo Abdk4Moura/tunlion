@@ -32,6 +32,12 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Pending { .. }
             | Cmd::Key { .. }
             | Cmd::Keys
+            | Cmd::Tag { .. }
+            | Cmd::Allow { .. }
+            | Cmd::Block { .. }
+            | Cmd::Unblock { .. }
+            | Cmd::Ask { .. }
+            | Cmd::Schema
             | Cmd::Update { check: true, .. }
     )
 }

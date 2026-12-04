@@ -138,6 +138,20 @@ pub enum Object {
     /// Items signed together with one confirmation; they count whole or not at
     /// all, and never carry credential changes.
     Batch { items: Vec<Object>, signer: Signer },
+    /// A proposed grant from its asker (section 10): a verb on a device, or
+    /// connect on a service. `id` names it (the object's hash in the product).
+    Request { id: Id, from: Id, verb: GrantVerb, target: Target, until: Time, at: Time, signer: Signer },
+    /// The answer to the request `request`: the scope it grants to the asker,
+    /// exactly as shown, or `None` to decline.
+    Answer { request: Id, scope: Option<Scope>, at: Time, signer: Signer },
+}
+
+/// What an answer grants: the grant it shows, from the asker.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Scope {
+    pub verb: GrantVerb,
+    pub target: Target,
+    pub until: Time,
 }
 
 impl Object {
@@ -162,6 +176,8 @@ impl Object {
             | Object::Exception { signer, .. }
             | Object::AuthKey { signer, .. }
             | Object::KeyRevoke { signer, .. }
+            | Object::Request { signer, .. }
+            | Object::Answer { signer, .. }
             | Object::Batch { signer, .. } => *signer = s,
             Object::Freeze(f) => f.signer = s,
             Object::Grant(g) => g.signer = s,
@@ -260,4 +276,7 @@ pub struct World {
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.
     pub window: Time,
+    /// One hour in the caller's time unit: requests expire (24 hours, 1 for
+    /// shell) and are rate-limited (5 an hour per asker) by it.
+    pub hour: Time,
 }

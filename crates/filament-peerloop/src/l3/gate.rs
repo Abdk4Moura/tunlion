@@ -126,6 +126,7 @@ impl View {
                         interfaces: Default::default(),
                         overlays: st.own.overlays.clone(),
                         window: 0,
+                        hour: 3600,
                     },
                     local: BTreeMap::new(),
                     now: 0,
@@ -261,6 +262,7 @@ impl View {
             interfaces: [(ME.to_string(), Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() })].into(),
             overlays: st.own.overlays.clone(),
             window: 24 * 3600,
+            hour: 3600,
         };
         // Nothing yet tells this device when it last heard from its mesh (that
         // arrives with gossip, step 3), so it never pauses outsiders here.

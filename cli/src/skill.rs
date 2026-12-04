@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 
 /// The skill, as this build describes itself.
 pub(crate) const SKILL_MD: &str = include_str!("../skills/tunlion/SKILL.md");
+/// The skill as installed: the hand-written guide, then the command reference
+/// generated from the command layer (`schema.rs`), so it never drifts.
+pub(crate) fn skill_text() -> String {
+    format!("{SKILL_MD}{}", crate::schema::skill_reference())
+}
 /// The ownership marker inside an installed skill directory.
 pub(crate) const MARKER: &str = ".tunlion-skill";
 /// The skill's directory name under a skills directory.
@@ -154,7 +159,7 @@ pub(crate) fn install_into(skills: &Path, force: bool) -> Result<(PathBuf, bool)
     let build = || -> Result<()> {
         std::fs::create_dir(&staging).map_err(|e| io_failure("could not create", &staging, e))?;
         let md = staging.join("SKILL.md");
-        std::fs::write(&md, SKILL_MD).map_err(|e| io_failure("could not write", &md, e))?;
+        std::fs::write(&md, skill_text()).map_err(|e| io_failure("could not write", &md, e))?;
         let marker = staging.join(MARKER);
         std::fs::write(&marker, format!("{VERSION}\n"))
             .map_err(|e| io_failure("could not write", &marker, e))?;
@@ -266,10 +271,10 @@ pub(crate) fn skill_cmd(action: SkillAction, json_out: bool) -> Result<()> {
             if json_out {
                 crate::ui::json_out(&result(
                     "show",
-                    json!({ "version": VERSION, "content": SKILL_MD }),
+                    json!({ "version": VERSION, "content": skill_text() }),
                 ));
             } else {
-                print!("{SKILL_MD}");
+                print!("{}", skill_text());
             }
         }
         SkillAction::Install { target, force } => {
@@ -378,14 +383,14 @@ mod tests {
         let (md, replaced) = install_into(&skills, false).unwrap();
         assert!(!replaced);
         assert_eq!(md, skills.join("tunlion").join("SKILL.md"));
-        assert_eq!(std::fs::read_to_string(&md).unwrap(), SKILL_MD);
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), skill_text());
         let marker = std::fs::read_to_string(skills.join("tunlion").join(MARKER)).unwrap();
         assert_eq!(marker.trim(), VERSION);
         // A stale copy of ours is replaced: that is an update, no --force.
         std::fs::write(&md, "old").unwrap();
         let (_, replaced) = install_into(&skills, false).unwrap();
         assert!(replaced, "a marked directory is an update");
-        assert_eq!(std::fs::read_to_string(&md).unwrap(), SKILL_MD);
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), skill_text());
         // Nothing temporary is left beside it.
         let names: Vec<String> = std::fs::read_dir(&skills)
             .unwrap()
@@ -415,7 +420,7 @@ mod tests {
         // --force overwrites it, and the result is ours from then on.
         let (md, replaced) = install_into(&skills, true).unwrap();
         assert!(replaced);
-        assert_eq!(std::fs::read_to_string(&md).unwrap(), SKILL_MD);
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), skill_text());
         assert_eq!(existing(&theirs), Existing::Ours);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -429,7 +434,7 @@ mod tests {
         assert_eq!(existing(&skills.join("tunlion")), Existing::Foreign);
         assert!(install_into(&skills, false).is_err());
         let (md, _) = install_into(&skills, true).unwrap();
-        assert_eq!(std::fs::read_to_string(md).unwrap(), SKILL_MD);
+        assert_eq!(std::fs::read_to_string(md).unwrap(), skill_text());
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -229,7 +229,8 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;
             Cmd::Expose { port, to, peer, list, off }
         }
-        Cmd::Devices { action, json, caps } => {
+        Cmd::Devices { device, action, json, caps } => {
+            let device = device.map(|d| resolve_arg_in(&d, &known())).transpose()?;
             let caps = match caps {
                 Some(c) if !c.is_empty() => Some(resolve_arg_in(&c, &known())?),
                 other => other,
@@ -248,7 +249,7 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
                 }),
                 None => None,
             };
-            Cmd::Devices { action, json, caps }
+            Cmd::Devices { device, action, json, caps }
         }
         Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft } => {
             let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;

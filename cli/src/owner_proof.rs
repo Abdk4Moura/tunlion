@@ -31,6 +31,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tunlion_access::rules::Posture;
 use tunlion_access::{Engine, Signer as AccessSigner};
 use tunlion_objects::{
     Alg, BatchItem, CredKind, Credential, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
@@ -57,38 +58,17 @@ const DEFAULT_FAIL_CLOSED_WINDOW_SECS: u64 = 86_400;
 
 // ---- Pure Core --------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Posture {
-    Files,
-    Folders,
-    Shell,
-}
-
-impl Posture {
-    pub(crate) fn parse(s: &str) -> Result<Posture> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "files" | "1" => Ok(Posture::Files),
-            "folders" | "files-and-folders" | "2" => Ok(Posture::Folders),
-            "shell" | "everything" | "3" => Ok(Posture::Shell),
-            other => bail_usage!("unknown posture '{other}': choose files, folders, or shell"),
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Posture::Files => "files",
-            Posture::Folders => "folders",
-            Posture::Shell => "shell",
-        }
-    }
-
-    pub(crate) fn verbs(self) -> Vec<Verb> {
-        match self {
-            Posture::Files => vec![Verb::Files],
-            Posture::Folders => vec![Verb::Files, Verb::Folders],
-            Posture::Shell => vec![Verb::Files, Verb::Folders, Verb::Shell],
-        }
-    }
+/// The onboarding answer, typed: a name, or the menu's number. The postures
+/// and the grants each makes are the engine's (`tunlion_access::rules`).
+pub(crate) fn parse_posture(s: &str) -> Result<Posture> {
+    let t = s.trim().to_ascii_lowercase();
+    let name = match t.as_str() {
+        "1" => "files",
+        "2" | "files-and-folders" => "folders",
+        "3" | "everything" => "shell",
+        other => other,
+    };
+    Posture::parse(name).ok_or_else(|| err(ExitKind::Usage, format!("unknown posture '{}': choose files, folders, or shell", s.trim())))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,7 +303,7 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         Object::KeyRevoke { key_id, at } => {
             format!("revoke auth key {} at {at}", hex::encode(key_id))
         }
-        Object::Answer { request, scope } => match scope {
+        Object::Answer { request, scope, .. } => match scope {
             Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),
             None => format!("decline request {}", short_hash(request)),
         },
@@ -519,7 +499,7 @@ fn parse_grantee(s: &str) -> Result<Grantee> {
     Ok(Grantee::Device(decode_hex_32(hex_part, "grantee device_key")?))
 }
 
-fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
+pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
         "files" => Ok(GrantVerb::Use(Verb::Files)),
@@ -577,7 +557,7 @@ fn parse_target(s: &str) -> Result<Target> {
     Ok(Target::Device(decode_hex_32(hex_part, "target device_key")?))
 }
 
-fn parse_use_verb(s: &str) -> Result<Verb> {
+pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
     match s.trim().to_ascii_lowercase().as_str() {
         "files" => Ok(Verb::Files),
         "folders" => Ok(Verb::Folders),
@@ -651,7 +631,7 @@ fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
 }
 
-fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
+pub(crate) fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     let path = pending_path(config_dir);
     match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -661,7 +641,7 @@ fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     }
 }
 
-fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
+pub(crate) fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
     let path = pending_path(config_dir);
     let raw = serde_json::to_string_pretty(entries)?;
     SecretFile::write_str(&path, &raw)
@@ -767,7 +747,7 @@ fn read_prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let ans = read_prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
@@ -1620,18 +1600,18 @@ pub(crate) async fn setup_cmd(
     }
 
     let posture = if let Some(ref p) = posture_arg {
-        Posture::parse(p)?
+        parse_posture(p)?
     } else if interactive {
         ui::say("");
         ui::say("What should your devices be able to do with each other?");
-        ui::say("  1. Send files (recommended)  [default]");
-        ui::say("  2. Files and shared folders");
-        ui::say("  3. Everything, including shell (homelabs)");
-        let ans = read_prompt_line("  Choice [1]: ")?;
+        ui::say(" \u{25cf} 1. Send files (recommended)");
+        ui::say(" \u{25cb} 2. Files and shared folders");
+        ui::say(" \u{25cb} 3. Everything, including shell (homelabs)");
+        let ans = read_prompt_line("  Enter for the recommended, or 1-3: ")?;
         if ans.is_empty() {
             Posture::Files
         } else {
-            Posture::parse(&ans)?
+            parse_posture(&ans)?
         }
     } else {
         Posture::Files
@@ -1748,13 +1728,17 @@ pub(crate) async fn setup_cmd(
         DEFAULT_JOIN_CODE_TTL_SECS,
     )?;
 
+    // The posture's grants: Everyone may use each of its verbs on every
+    // device, until revoked (the engine's `Posture::grants`).
     let mut grant_names = Vec::new();
-    for v in posture.verbs() {
-        grant_names.push(match v {
-            Verb::Files => "files",
-            Verb::Folders => "folders",
-            Verb::Shell => "shell",
-        });
+    for g in posture.grants(&AccessSigner::Credential(cred_id(&genesis_pk))) {
+        let tunlion_access::GrantVerb::Use(v) = g.verb else { continue };
+        let v = match v {
+            tunlion_access::Verb::Files => Verb::Files,
+            tunlion_access::Verb::Folders => Verb::Folders,
+            tunlion_access::Verb::Shell => Verb::Shell,
+        };
+        grant_names.push(crate::rules_cmd::verb_word(v));
         record_signed_object(
             &mut ps,
             &genesis_pk,
@@ -1858,7 +1842,7 @@ pub(crate) async fn setup_cmd(
             "resumed": resumed,
             "mesh_id": mesh_id,
             "device_key": dev_hex,
-            "posture": posture.as_str(),
+            "posture": posture.name(),
             "grants": grant_names,
             "window_secs": window_secs,
             "owner_device": owner_device,
@@ -1890,7 +1874,7 @@ pub(crate) async fn setup_cmd(
         };
         ui::say(&format!("{} {heading} ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
         ui::say(&format!("  device:   {}", &dev_hex[..12]));
-        ui::say(&format!("  posture:  {} ({})", posture.as_str(), grant_names.join(", ")));
+        ui::say(&format!("  posture:  {} ({})", posture.name(), grant_names.join(", ")));
         if let Some(ref out_path) = phrase_out {
             if !resumed {
                 ui::say(&format!("  phrase:   written once to {}", out_path.display()));
