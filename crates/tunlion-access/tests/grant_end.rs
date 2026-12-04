@@ -23,6 +23,7 @@ fn a_grant_is_dead_at_its_end_second() {
         Object::Enrol { device: "dovm".into(), until: FOREVER, signer: cred("pk1") },
         Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("pk1") },
         Object::Grant(Grant {
+            intro: None,
             from: Grantee::Device("pop".into()),
             verb: GrantVerb::Use(Verb::Files),
             target: Target::Device("dovm".into()),
