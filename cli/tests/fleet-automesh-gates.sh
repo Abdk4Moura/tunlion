@@ -247,11 +247,31 @@ if [ "$rc" = 3 ]; then ok "gateU3: charlie is an unknown device to dave (exit 3)
 else bad "gateU3: dave reach charlie rc=$rc: $(fs_out | tail -3)"; fi
 if ! grep -qE "fleet device 'dave'" "$WORK/up-bravo.log" "$WORK/up-charlie.log"; then ok "gateU4: no sibling admitted dave"
 else bad "gateU4: dave was admitted as a fleet device"; fi
+# A code pairing gives what the pairing grants (files, by default) and nothing
+# more, and only until the pairing ends. It confers no fleet standing (U1-U4).
 echo "u1-$$" > "$WORK/u1.txt"
 fs_cli 90 as_node dave send "$WORK/u1.txt" --to bravo; rc=$(fs_rc)
 sleep 2
-if [ "$rc" != 0 ] && nowhere u1.txt; then ok "gateU5: dave->bravo refused (rc=$rc), landed nowhere: a code pairing is not authority"
+if [ "$rc" = 0 ] && landed bravo u1.txt; then ok "gateU5: dave->bravo lands within its code pairing (files, the pairing's default)"
 else bad "gateU5: dave->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+fs_cli 60 as_node dave exec bravo -- echo EXEC-MARK-DAVE; rc=$(fs_rc)
+if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-DAVE; then ok "gateU5b: dave->bravo exec refused: a code pairing gives files only"
+else bad "gateU5b: dave->bravo exec rc=$rc"; fi
+# Denied arm: a pairing that has ended gives nothing. erin pairs with bravo
+# for 20 s; after that its file is refused and lands nowhere.
+CODE_WORD=still-harbor
+mkdir -p "$WORK/erin" "$WORK/home-erin" "$WORK/erin-drop"
+timeout 90 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" add --name erin --word "$CODE_WORD" --expires 20s </dev/null >"$WORK/erin-add.log" 2>&1 &
+PADD=$!; code=""
+for _ in $(seq 1 60); do code=$(grep -oiE "$CODE_WORD-[0-9]{3,5}" "$WORK/erin-add.log" | head -1); [ -n "$code" ] && break; sleep 0.3; done
+[ -n "$code" ] && timeout 90 env HOME="$WORK/home-erin" TUNLION_CONFIG_DIR="$WORK/erin" "$BIN" --server "$SERVER" join "$code" --name bravo </dev/null >"$WORK/erin-join.log" 2>&1
+wait $PADD; paired=$?
+sleep 25
+echo "u5c-$$" > "$WORK/u5c.txt"
+fs_cli 90 as_node erin send "$WORK/u5c.txt" --to bravo; rc=$(fs_rc)
+sleep 2
+if [ "$paired" = 0 ] && [ "$rc" != 0 ] && nowhere u5c.txt; then ok "gateU5c: after the pairing's end erin->bravo is refused (rc=$rc) and lands nowhere"
+else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired), landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
 say "V: a freeze of charlie in bravo's access store cuts charlie off at bravo"
 # echo's files on bravo: the positive control below is a granted sibling.
 # charlie's shell on bravo: V2 shows the freeze wins over a held grant.
