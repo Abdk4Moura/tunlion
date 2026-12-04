@@ -1150,20 +1150,20 @@ mod tests {
     /// for an owned certificate too: it could have been made for another link.
     #[tokio::test]
     async fn a_proof_not_bound_to_the_link_is_refused() {
-        let root = tmp("relay");
+        let root = tmp("unbound");
         let store = DeviceStore::open(&root);
         let _owner = UserKey::generate(&store.keystore()).unwrap();
         let svc = service(&root, Arc::new(VecLog::new()));
         let cert = svc.local_device_cert().unwrap();
         let key = OverlayKey::new(root.join("overlay.ed25519"));
-        let mut relayed = expose_answer(&NONCE, &cert, &key.sign(&possession_message(&NONCE, &cert, &CHALLENGER)).unwrap());
-        relayed["binding_type"] = json!(0x02);
+        let mut other = expose_answer(&NONCE, &cert, &key.sign(&possession_message(&NONCE, &cert, &CHALLENGER)).unwrap());
+        other["binding_type"] = json!(0x02);
         assert_eq!(
-            check_expose(&relayed, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap_err(),
+            check_expose(&other, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap_err(),
             "an identity proof must be bound to this link"
         );
-        relayed.as_object_mut().unwrap().remove("binding_type");
-        assert!(check_expose(&relayed, &NONCE, Some(CHALLENGER), Some(LINK)).is_err());
+        other.as_object_mut().unwrap().remove("binding_type");
+        assert!(check_expose(&other, &NONCE, Some(CHALLENGER), Some(LINK)).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1179,8 +1179,8 @@ mod tests {
         let b = crate::conn::transport_proof_fps(Some(&there), None).await.unwrap();
         assert_eq!(a, b, "both ends of one connection");
         assert!(a.0.starts_with("EXPORTER ") && a.0 != format!("EXPORTER {}", hex::encode_upper([1u8; 32])), "hashed, not the raw exporter");
-        let relayed = crate::conn::transport_proof_fps(Some(&ends(&[2u8; 32])), None).await.unwrap();
-        assert_ne!(a, relayed);
+        let other = crate::conn::transport_proof_fps(Some(&ends(&[2u8; 32])), None).await.unwrap();
+        assert_ne!(a, other);
         let none: Arc<dyn Transport> = Arc::new(Capture::default());
         assert_eq!(crate::conn::transport_proof_fps(Some(&none), None).await, None);
 
@@ -1189,7 +1189,7 @@ mod tests {
         let v = answer(&svc, Some((&a.0, &a.1))).await;
         assert!(check_expose(&v, &NONCE, Some(CHALLENGER), Some((&b.0, &b.1))).is_ok(), "verifies at the other end");
         assert_eq!(
-            check_expose(&v, &NONCE, Some(CHALLENGER), Some((&relayed.0, &relayed.1))).unwrap_err(),
+            check_expose(&v, &NONCE, Some(CHALLENGER), Some((&other.0, &other.1))).unwrap_err(),
             "possession signature does not verify",
             "a proof made on one exporter, presented on another link"
         );

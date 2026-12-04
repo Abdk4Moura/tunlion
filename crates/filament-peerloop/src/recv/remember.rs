@@ -10,12 +10,10 @@ use filament_cap::capability::BindingStrength;
 /// How long the introduction a remember records lives.
 pub const REMEMBER_LIFETIME_SECS: u64 = 24 * 3600;
 
-/// The key a remember may introduce for link `link`: the one it proved with a
-/// proof bound to this link (`0x03`), on the binding it has now (`current`,
-/// [`crate::conn::proof_fps`]). A proof bound only to this device's key
-/// (`0x02`) could have been relayed from another device by the code's peer,
-/// and a proof made on another transport says nothing about this one: neither
-/// names a key here.
+/// The key a remember may introduce for link `link`: a remembered key must be
+/// proven on this link, with a proof bound to it (`0x03`), on the binding it
+/// has now (`current`, [`crate::conn::proof_fps`]). A proof not bound to this
+/// link names no key here.
 pub fn link_bound_key(link: &Link, current: Option<&(String, String)>) -> Option<[u8; 32]> {
     if link.identity_binding != BindingStrength::Proven {
         return None;
