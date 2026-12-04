@@ -6,8 +6,7 @@
 
 use crate::ui::Tone;
 
-/// Said by `status`, `doctor` and `set mesh-name` before the device has a mesh
-/// root: plainly, with nothing to choose.
+/// Said by `status` (and `set mesh-name`) before the device has a mesh root.
 pub(crate) const BEFORE_SETUP: &str = "device names start after `tunlion setup` (or `tunlion join <code>` on another device of yours)";
 
 /// `status`'s names line: the local names, or when they start. `meshes` is
@@ -45,13 +44,15 @@ pub(crate) struct Facts {
     pub may_register: bool,
 }
 
-/// The row: tone, word, detail, and what to do. Pure.
-pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option<String>) {
+/// The row: tone, word, detail, and what to do; no row before this device is
+/// in a mesh (there are no names to register yet). Pure.
+pub(crate) fn row(linux: bool, f: &Facts) -> Option<(Tone, &'static str, String, Option<String>)> {
+    f.mesh.as_ref()?;
+    Some(row_in_mesh(linux, f))
+}
+
+fn row_in_mesh(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option<String>) {
     const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion shell`, the proxy)";
-    // Before setup there is nothing to register anywhere: say when names start.
-    if f.mesh.is_none() {
-        return (Tone::Warn, "NOT YET", BEFORE_SETUP.into(), None);
-    }
     if linux && !f.resolved {
         return (
             Tone::Warn,
@@ -93,6 +94,10 @@ pub(crate) fn facts() -> Facts {
 mod tests {
     use super::*;
 
+    fn ok() -> Facts {
+        Facts { mesh: Some("lion".into()), resolved: true, resolved_in_path: true, may_register: true }
+    }
+
     /// `status` says when names start, before setup, and the local names
     /// after; never a prompt for a mesh name.
     #[test]
@@ -102,7 +107,6 @@ mod tests {
         assert!(line.contains("device names start after `tunlion setup`"));
         assert!(!line.contains("mesh-name"));
         assert_eq!(status_names_json(&[])["started"], false);
-        assert_eq!(status_names_json(&[])["note"], BEFORE_SETUP);
         let after = vec!["aerukz4jvp".to_string(), "lion".to_string()];
         assert_eq!(status_names_line(&after), "local names: <device>, <device>.aerukz4jvp, <device>.lion");
         assert_eq!(status_names_json(&after)["label"], "aerukz4jvp");
@@ -110,32 +114,27 @@ mod tests {
         assert!(!status_names_line(&after).contains("tunlion.net"));
     }
 
-    fn ok() -> Facts {
-        Facts { mesh: Some("lion".into()), resolved: true, resolved_in_path: true, may_register: true }
-    }
-
     #[test]
     fn without_resolved_doctor_says_why_and_how() {
-        let (tone, word, detail, hint) = row(true, &Facts { resolved: false, ..ok() });
+        let (tone, word, detail, hint) = row(true, &Facts { resolved: false, ..ok() }).unwrap();
         assert_eq!((tone, word), (Tone::Warn, "TOOLS ONLY"));
         assert!(detail.contains("are never edited") && detail.contains("tunlion shell"), "{detail}");
         assert!(hint.unwrap().contains("systemctl enable --now systemd-resolved"));
         // Control: the same host with resolved is system-wide.
-        assert_eq!(row(true, &ok()).1, "system-wide");
+        assert_eq!(row(true, &ok()).unwrap().1, "system-wide");
     }
 
     #[test]
     fn each_missing_piece_is_named() {
-        assert_eq!(row(true, &Facts { resolved_in_path: false, ..ok() }).1, "TOOLS ONLY");
-        let (_, word, _, hint) = row(true, &Facts { may_register: false, ..ok() });
+        assert_eq!(row(true, &Facts { resolved_in_path: false, ..ok() }).unwrap().1, "TOOLS ONLY");
+        let (_, word, _, hint) = row(true, &Facts { may_register: false, ..ok() }).unwrap();
         assert_eq!(word, "NOT REGISTERED");
         assert!(hint.unwrap().contains("up --install"));
-        // Before setup: said plainly, nothing to choose, no mesh-name prompt.
-        for (linux, f) in [(true, Facts { mesh: None, ..ok() }), (false, Facts::default()), (true, Facts::default())] {
-            let (_, word, detail, hint) = row(linux, &f);
-            assert_eq!((word, detail.as_str(), hint), ("NOT YET", BEFORE_SETUP, None));
+        // Before setup there is no row (status says when names start).
+        for (linux, f) in [(true, Facts { mesh: None, ..ok() }), (false, Facts::default())] {
+            assert_eq!(row(linux, &f), None);
         }
         // Elsewhere only the mesh name decides.
-        assert_eq!(row(false, &Facts { mesh: Some("lion".into()), ..Facts::default() }).1, "system-wide");
+        assert_eq!(row(false, &Facts { mesh: Some("lion".into()), ..Facts::default() }).unwrap().1, "system-wide");
     }
 }

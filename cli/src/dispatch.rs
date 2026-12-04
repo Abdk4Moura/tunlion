@@ -803,7 +803,6 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
-            unchecked,
         } if key.as_deref() == Some("mesh-name") => {
             if !peer.is_empty() || dry_run || reset || unset || hard || soft {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
@@ -818,7 +817,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 return Ok(());
             };
-            crate::mesh_name::set_cmd(&name, unchecked, ui_caps.json || cli.json)
+            crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)
         }
         Cmd::Set {
             key,
@@ -829,11 +828,7 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
-            unchecked,
         } => {
-            if unchecked {
-                crate::bail_usage!("--unchecked applies only to `set mesh-name`");
-            }
             settings::run_set(
                 key.as_deref(),
                 value.as_deref(),

@@ -522,13 +522,16 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         v["lan"] = lan;
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
-        v["names"] = json!({
-            "ok": names_row.0 == Tone::Ok,
-            "state": names_row.1,
-            "detail": names_row.2,
-            "fix": names_row.3,
-            "mesh_name": names.mesh,
-        });
+        v["names"] = match &names_row {
+            Some((tone, word, detail, fix)) => json!({
+                "ok": *tone == Tone::Ok,
+                "state": word,
+                "detail": detail,
+                "fix": fix,
+                "local_names": names.mesh,
+            }),
+            None => json!(null),
+        };
         // `ok` agrees with the exit code (see `preflight_result`).
         v["ok"] = json!(sig.is_ok() && state.is_empty());
         ui::json_out(&v);
@@ -685,8 +688,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     }
 
     // Device names: system-wide, or only through tunlion's own commands.
-    {
-        let (tone, word, detail, fix) = &names_row;
+    if let Some((tone, word, detail, fix)) = &names_row {
         ui::say(&format!("  {:<13} {}  {}", "names", ui::paint(*tone, word), ui::paint(Tone::Dim, detail)));
         if let Some(f) = fix {
             ui::say(&format!("  {:<13} {}", "", ui::paint(Tone::Warn, f)));

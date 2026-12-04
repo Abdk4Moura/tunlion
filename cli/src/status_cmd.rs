@@ -232,8 +232,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // or its record does not name the live pid.
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
-                // The local names this device answers to: null before
-                // `tunlion setup` (no mesh root, no label yet).
+                // The local names this device answers to, or when they start.
                 "names": crate::names_doctor::status_names_json(&crate::l3::mesh_names()),
                 // A running daemon's inbox that is missing or not a directory
                 // (null when fine, or when no daemon runs).

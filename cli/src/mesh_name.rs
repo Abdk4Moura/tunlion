@@ -22,7 +22,7 @@ pub(crate) fn refusal(name: &str, upstream: Upstream) -> Option<String> {
             dns::canonical(name)
         )),
         Upstream::Unknown => Some(format!(
-            "could not check whether '{n}' is a public domain: neither this network's resolver nor the public resolvers ({}) answered. Try again online, or, if you are sure it is not a public domain: tunlion set mesh-name {n} --unchecked",
+            "could not check whether '{n}' is a public domain: neither this network's resolver nor the public resolvers ({}) answered, so it is refused. Try again when this device is online",
             filament_peerloop::l3::PUBLIC_RESOLVERS.iter().map(|ip| ip.to_string()).collect::<Vec<_>>().join(", "),
             n = dns::canonical(name)
         )),
@@ -30,32 +30,27 @@ pub(crate) fn refusal(name: &str, upstream: Upstream) -> Option<String> {
 }
 
 /// Every check a new mesh name passes, cheapest first: the pure rules, this
-/// host's own domains, then the upstream DNS. `Err((why, offline))`, where
-/// `offline` means the upstream could not be asked.
-pub(crate) fn check(name: &str, unchecked: bool) -> std::result::Result<String, (String, bool)> {
+/// host's own domains, then the upstream DNS.
+pub(crate) fn check(name: &str) -> std::result::Result<String, String> {
     let name = dns::canonical(name);
     // The pure rules first, so a bad label never costs a lookup.
     if let Some(why) = dns::mesh_name_problem(&name) {
-        return Err((why, false));
+        return Err(why);
     }
     if let Some(d) = dns::domain_taken(&name, &filament_peerloop::l3::host_domains_now()) {
-        return Err((format!("this device already resolves {d} on its own network; '{name}' would capture those names. Choose another mesh name"), false));
+        return Err(format!("this device already resolves {d} on its own network; '{name}' would capture those names. Choose another mesh name"));
     }
-    let upstream = match filament_peerloop::l3::public_domain_check(&name) {
-        // Only an unanswered check is overridden; a positive answer never is.
-        Upstream::Unknown if unchecked => Upstream::Absent,
-        v => v,
-    };
+    let upstream = filament_peerloop::l3::public_domain_check(&name);
     match refusal(&name, upstream) {
-        Some(why) => Err((why, upstream == Upstream::Unknown)),
+        Some(why) => Err(why),
         None => Ok(name),
     }
 }
 
-pub(crate) fn set_cmd(name: &str, unchecked: bool, json: bool) -> Result<()> {
-    let name = match check(name, unchecked) {
+pub(crate) fn set_cmd(name: &str, json: bool) -> Result<()> {
+    let name = match check(name) {
         Ok(n) => n,
-        Err((why, _)) => crate::bail_usage!("{why}"),
+        Err(why) => crate::bail_usage!("{why}"),
     };
     let config_dir = crate::settings::config_dir();
     let obj = Object::MeshName { name: name.clone(), at: crate::identity::now_secs() };
@@ -79,7 +74,7 @@ mod tests {
         assert!(refusal("dev", Upstream::Resolves).unwrap().contains("public domain"));
         let why = refusal("lab", Upstream::Unknown).unwrap();
         assert!(why.contains("could not check") && why.contains("1.1.1.1, 9.9.9.9"), "{why}");
-        assert!(why.contains("tunlion set mesh-name lab --unchecked"), "{why}");
+        assert!(why.contains("so it is refused") && !why.contains("--"), "{why}");
         for bad in ["local", "a.b", "localhost", "-x", "123"] {
             assert!(refusal(bad, Upstream::Absent).is_some(), "{bad}");
         }

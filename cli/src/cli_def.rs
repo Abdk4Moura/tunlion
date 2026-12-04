@@ -720,11 +720,6 @@ pub(crate) enum Cmd {
         /// `prefer` only.
         #[arg(long, conflicts_with = "hard")]
         soft: bool,
-        /// `mesh-name` only: accept a name whose public-domain check got no
-        /// answer from any resolver. A name a resolver says exists is still
-        /// refused.
-        #[arg(long)]
-        unchecked: bool,
     },
     // ── Mesh ────────────────────────────────────────────────────────
     /// Show this machine's overlay address, or a device's info
