@@ -219,7 +219,10 @@ for line in sys.argv[2:]:
         # configuration right now?
         out = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout
         dom = line.split()[1]
-        print("present" if any(l.split(":")[-1].strip() == dom for l in out.splitlines() if l.strip().startswith("domain")) else "absent")
+        # Either key counts: the mesh domain, or b.<mesh> as a match or
+        # search domain (the one that reaches every user's search list).
+        doms = {dom, "b." + dom}
+        print("present" if any(l.split(":")[-1].strip() in doms for l in out.splitlines() if "domain" in l) else "absent")
         continue
     try:
         s.sendall(line.encode() + b"\n")
@@ -260,7 +263,7 @@ kill $S1 2>/dev/null
 stop
 check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
 check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
-check teardown-dns "down removes the mesh domain from the resolver" bash -c "! scutil --dns | grep -Eq 'domain +: $MESH\$'"
+check teardown-dns "down removes the mesh domain and b.$MESH from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?$MESH\$'"
 
 # ---- security: route policy, on the session the daemon gave back -------------------
 # An idle connection that never opens is closed (10 s), and frees the slot.
@@ -313,7 +316,7 @@ while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOC
   "dns set $FREE" "$OPEN" "dns set dev" "dns set local" "dns set Upper" "dns set $OTHER" \
   "dns set $FREE" "!dns $FREE" "dns clear" "!dns $FREE" "dns set $FREE")
 sleep 1
-after=$(scutil --dns | grep -Ec "domain +: $FREE\$")
+after=$(scutil --dns | grep -Ec "domain.*: (b\.)?$FREE\$")
 printf 'remove %s\nquit\n' "$OKEY" | sudo scutil
 # A search domain this host already uses (a LAN `lan`), added as root: taken.
 SRCH="srch$MESH"; SKEY=State:/Network/Service/tunlion-ci-search/DNS

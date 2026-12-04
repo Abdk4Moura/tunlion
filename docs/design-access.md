@@ -415,7 +415,8 @@ Connect with Ana's laptop
     and reused while offline; a bare name never yet checked is not served
     until it can be, and its full form still resolves. A name that resolved
     elsewhere is checked again within a minute. These checks send device
-    names to the host's DNS servers.
+    names to the host's DNS servers. Not checked: a single-label name a LAN
+    host answers only over LLMNR or mDNS; there, both may answer.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys

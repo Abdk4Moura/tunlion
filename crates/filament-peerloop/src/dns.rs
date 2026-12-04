@@ -424,6 +424,9 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
         };
     }
     match zone.lookup(&qname) {
+        // Deeper under our own apex (`x.y.<mesh>`): we are the authority, and
+        // there is no such name.
+        Lookup::NotOurs if apex.is_some_and(|a| qname.ends_with(&format!(".{a}"))) => Answer::negative(NXDOMAIN, apex),
         Lookup::NotOurs => Answer::refused(),
         Lookup::Found(e) => {
             let mut out = Vec::new();
@@ -795,6 +798,9 @@ mod tests {
         assert_eq!(z.lookup("b.homelab"), Lookup::Unknown, "no device is named b");
         assert_eq!(z.lookup("x.b.other"), Lookup::NotOurs);
         assert_eq!(z.lookup("x.c.homelab"), Lookup::NotOurs);
+        // Deeper names under our apex: ours, and absent.
+        assert_eq!(ask(&z, "x.c.homelab", TYPE_A).rcode, NXDOMAIN);
+        assert_eq!(ask(&z, "x.y.b.homelab", TYPE_A).rcode, NXDOMAIN);
         assert_eq!(shadow_queries("printer", &["lan".into(), "homelab".into(), "b.homelab".into()], Some("homelab")), vec!["printer", "printer.lan"]);
     }
 

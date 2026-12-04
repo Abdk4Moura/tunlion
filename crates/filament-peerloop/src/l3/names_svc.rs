@@ -40,8 +40,48 @@ struct State {
     entries: Vec<Entry>,
     /// name -> (verdict, unix seconds checked). Only settled verdicts persist.
     checked: BTreeMap<String, (Upstream, u64)>,
-    /// What the OS was last told: `Some(mesh)` once registration ran.
-    registered: Option<Option<String>>,
+    reg: Reg,
+}
+
+/// The OS registration, as far as this daemon knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reg {
+    /// What the OS holds: `Some(Some(mesh))` registered, `Some(None)`
+    /// withdrawn, `None` not yet applied.
+    pub applied: Option<Option<String>>,
+    /// The last failure (unix seconds, attempts), for the retry backoff.
+    pub failed: Option<(u64, u32)>,
+    /// The last line said about it, so each state is reported once.
+    pub said: Option<String>,
+}
+
+/// How long to wait after `attempts` failures before trying again.
+pub(crate) fn backoff(attempts: u32) -> u64 {
+    (30u64 << attempts.min(5)).min(600)
+}
+
+/// What the OS should hold: the mesh name, unless this host already resolves
+/// a domain it would capture (then nothing). Pure.
+pub(crate) fn desired(mesh: Option<&str>, taken: Option<&str>) -> Option<String> {
+    mesh.filter(|_| taken.is_none()).map(str::to_string)
+}
+
+/// Whether to apply `want` now. Pure.
+pub(crate) fn due(reg: &Reg, want: &Option<String>, now: u64) -> bool {
+    match reg.failed {
+        Some((at, n)) => now >= at.saturating_add(backoff(n)),
+        None => reg.applied.as_ref() != Some(want),
+    }
+}
+
+/// The host's domains without our own `b.<mesh>`, which a crashed daemon may
+/// have left on the search list: it must never count as the host's. Pure.
+pub(crate) fn without_ours(mut domains: Vec<String>, mesh: Option<&str>) -> Vec<String> {
+    if let Some(m) = mesh {
+        let ours = dns::bare_domain(m);
+        domains.retain(|d| dns::canonical(d.trim_start_matches('~')) != ours);
+    }
+    domains
 }
 
 pub(crate) struct NameService {
@@ -193,40 +233,52 @@ impl NameService {
             *z = zone;
         }
         let Some(dev) = &self.dev else { return };
+        // Checked on every rebuild (every 30 s, and on every refresh), so a
+        // move to a network that uses the mesh name, or away from it, takes
+        // effect without a restart.
+        let domains = without_ours(host_domains(dev, &search), mesh.as_deref());
+        let taken = mesh.as_deref().and_then(|m| dns::domain_taken(m, &domains).map(str::to_string));
+        let want = desired(mesh.as_deref(), taken.as_deref());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.registered.as_ref() == Some(&mesh) {
+        if !due(&st.reg, &want, now) {
             return;
         }
-        // A mesh name the host already uses for its own names (a LAN search or
-        // routing domain) would capture them: never registered.
-        let taken = mesh.as_deref().and_then(|m| dns::domain_taken(m, &host_domains(dev, &search)).map(str::to_string));
-        let result = match (&mesh, &taken) {
-            (Some(m), Some(d)) => Err(format!("this host already resolves {d}, which the mesh name {m} would capture")),
-            _ => register(dev, mesh.as_deref()),
-        };
-        match result {
-            Ok(()) => match &mesh {
-                Some(m) => self.log.say(&format!("  device names: `<device>` and `<device>.{m}` resolve on this host")),
-                None => self.log.debug("  device names: no mesh name set (`tunlion set mesh-name <name>`)"),
-            },
-            Err(e) => {
-                let _ = register(dev, None);
-                self.log.say(&format!("  device names are not registered with the system resolver: {e}"));
+        let line = match register(dev, want.as_deref()) {
+            Ok(()) => {
+                st.reg.applied = Some(want.clone());
+                st.reg.failed = None;
+                match (&mesh, &taken) {
+                    (Some(m), Some(d)) => format!("  device names are not registered: this host already resolves {d}, which the mesh name {m} would capture"),
+                    (Some(m), None) => format!("  device names: `<device>` and `<device>.{m}` resolve on this host"),
+                    (None, _) => "  device names: no mesh name set (`tunlion set mesh-name <name>`)".to_string(),
+                }
             }
+            Err(e) => {
+                if want.is_some() {
+                    let _ = register(dev, None);
+                }
+                st.reg.applied = None;
+                let n = st.reg.failed.map_or(0, |(_, n)| n) + 1;
+                st.reg.failed = Some((now, n));
+                format!("  device names are not registered with the system resolver: {e}")
+            }
+        };
+        if st.reg.said.as_deref() != Some(line.as_str()) {
+            if mesh.is_none() { self.log.debug(&line) } else { self.log.say(&line) }
+            st.reg.said = Some(line);
         }
-        // Not retried every rebuild: a new mesh name tries again.
-        st.registered = Some(mesh);
     }
 }
 
 impl Drop for NameService {
     /// A root macOS daemon registered the key itself: withdraw it with the
     /// endpoint (a helper session withdraws its own when it closes; a Linux
-    /// link's DNS settings go with the link).
+    /// link's DNS settings go with the link). This is one short blocking call
+    /// (scutil) at shutdown, on whichever thread drops the endpoint.
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
-            if matches!(st.registered, Some(Some(_))) {
+            if matches!(st.reg.applied, Some(Some(_))) {
                 let _ = register(dev, None);
             }
         }
@@ -457,8 +509,12 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
 fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
     // systemd-resolved accepts link changes only from root or through polkit;
     // CAP_NET_ADMIN is not enough. A non-root daemon registers nothing.
-    if mesh.is_some() && unsafe { libc::geteuid() } != 0 {
-        return Err("on Linux this needs the daemon to run as root (the system service); names still work through the proxy and `tunlion ssh`".into());
+    if unsafe { libc::geteuid() } != 0 {
+        // Nothing was registered, so there is nothing to withdraw.
+        return match mesh {
+            Some(_) => Err("on Linux this needs the daemon to run as root (the system service); names still work through the proxy and `tunlion ssh`".into()),
+            None => Ok(()),
+        };
     }
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
@@ -505,4 +561,44 @@ fn register(_dev: &str, mesh: Option<&str>) -> Result<(), String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn register(_dev: &str, _mesh: Option<&str>) -> Result<(), String> {
     Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_follows_the_host_and_retries_with_backoff() {
+        // Taken by a host domain: nothing is wanted; free again: the mesh.
+        assert_eq!(desired(Some("lab"), Some("office.lab")), None);
+        assert_eq!(desired(Some("lab"), None), Some("lab".into()));
+        assert_eq!(desired(None, None), None);
+        let want = Some("lab".to_string());
+        let mut reg = Reg::default();
+        assert!(due(&reg, &want, 0), "never applied");
+        reg.applied = Some(want.clone());
+        assert!(!due(&reg, &want, 0), "applied and unchanged");
+        // The host starts using the mesh name: withdrawn on the next rebuild.
+        assert!(due(&reg, &None, 0));
+        // A failure is retried after the backoff, not every rebuild.
+        reg.failed = Some((100, 1));
+        assert!(!due(&reg, &want, 100 + backoff(1) - 1));
+        assert!(due(&reg, &want, 100 + backoff(1)));
+        assert_eq!(backoff(0), 30);
+        assert_eq!(backoff(9), 600);
+    }
+
+    /// After a crash, our own `b.<mesh>` may still be on the search list: it
+    /// never makes the mesh name look taken.
+    #[test]
+    fn our_own_stale_search_domain_never_counts() {
+        let doms = vec!["b.lab".to_string(), "corp.example".to_string()];
+        let mine = without_ours(doms.clone(), Some("lab"));
+        assert_eq!(mine, vec!["corp.example".to_string()]);
+        assert_eq!(dns::domain_taken("lab", &mine), None);
+        assert_eq!(dns::domain_taken("lab", &doms), Some("b.lab"), "control: unfiltered, it would");
+        // A real host domain under the mesh name still counts.
+        let real = without_ours(vec!["office.lab".into()], Some("lab"));
+        assert_eq!(dns::domain_taken("lab", &real), Some("office.lab"));
+    }
 }

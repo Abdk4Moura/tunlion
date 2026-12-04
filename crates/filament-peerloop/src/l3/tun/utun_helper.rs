@@ -367,15 +367,33 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
 
 /// Every domain `scutil --dns` lists, for every resolver: match domains
 /// (`domain : x`) and search domains (`search domain[n] : x`), lower-case,
-/// without a trailing dot. Pure.
+/// without a trailing dot, EXCEPT our own: a resolver whose nameserver is the
+/// device-name responder is ours (a crashed daemon's leftover included), and
+/// so is its domain where it appears on the search list. Pure.
 pub fn parse_resolver_domains(scutil_dns: &str) -> Vec<String> {
-    let mut out: Vec<String> = scutil_dns
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix("search domain").map(|r| r.trim_start_matches(|c: char| c == '[' || c == ']' || c.is_ascii_digit())).or_else(|| l.strip_prefix("domain")))
-        .filter_map(|rest| rest.trim_start().strip_prefix(':'))
-        .map(crate::l3::dns::canonical)
-        .filter(|d| !d.is_empty())
+    let responder = crate::l3::dns::RESPONDER_V6.to_string();
+    let value = |l: &str| l.split_once(':').map(|(_, v)| crate::l3::dns::canonical(v)).filter(|d| !d.is_empty());
+    // Per resolver block: (domains, search domains, ours).
+    let mut blocks: Vec<(Vec<String>, Vec<String>, bool)> = Vec::new();
+    for line in scutil_dns.lines().map(str::trim) {
+        if line.starts_with("resolver #") || blocks.is_empty() {
+            blocks.push((Vec::new(), Vec::new(), false));
+        }
+        let b = blocks.last_mut().expect("one block");
+        if line.starts_with("search domain") {
+            b.1.extend(value(line));
+        } else if line.starts_with("domain") {
+            b.0.extend(value(line));
+        } else if line.starts_with("nameserver") && value(line).as_deref() == Some(responder.as_str()) {
+            b.2 = true;
+        }
+    }
+    let ours: Vec<String> = blocks.iter().filter(|b| b.2).flat_map(|b| b.0.clone()).collect();
+    let mut out: Vec<String> = blocks
+        .into_iter()
+        .filter(|b| !b.2)
+        .flat_map(|(d, s, _)| d.into_iter().chain(s))
+        .filter(|d| !ours.contains(d))
         .collect();
     out.sort();
     out.dedup();
@@ -520,8 +538,6 @@ mod shell {
         own: Vec<IpAddr>,
         routes: HashSet<Prefix>,
         allow: &'static [Prefix],
-        /// The mesh name this connection registered, removed when it ends.
-        dns: Option<DnsLabel>,
     }
 
     static SLOT: Slot = Slot::new();
@@ -542,7 +558,7 @@ mod shell {
             return;
         };
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
-        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow, dns: None };
+        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
         while let Some(line) = read_line(&mut s) {
             let reply = match handle(&mut st, &line) {
                 Ok(Some((fd, name))) => {
@@ -560,10 +576,12 @@ mod shell {
                 break;
             }
         }
-        // The mesh domain goes with the connection that set it.
-        if st.dns.is_some() {
+        // The mesh domains go with the connection, whatever it set: a `dns
+        // set` that half-failed may have written one key. Removing is
+        // idempotent ("No such key" is not an error).
+        if st.utun.is_some() {
             if let Err(e) = scutil(&dns_script(None)) {
-                eprintln!("could not remove {DNS_KEY}: {e:#}");
+                eprintln!("could not remove {DNS_KEY} / {DNS_KEY_BARE}: {e:#}");
             }
         }
         // Dropping `st` closes the helper's copy of the utun.
@@ -614,14 +632,11 @@ mod shell {
             Request::Route { .. } => routing_table().map_err(|e| format!("{e:#}"))?,
             _ => Vec::new(),
         };
-        // Our own registration is not "another resolver".
+        // Our own registration (any resolver at the responder) is not
+        // "another resolver": `parse_resolver_domains` leaves it out.
         let (resolver_domains, upstream) = match req {
             Request::Dns(Some(l)) => (
-                resolver_domains()
-                    .map_err(|e| format!("{e:#}"))?
-                    .into_iter()
-                    .filter(|d| Some(d.as_str()) != st.dns.as_ref().map(DnsLabel::as_str))
-                    .collect(),
+                resolver_domains().map_err(|e| format!("{e:#}"))?,
                 crate::l3::public_domain_check(l.as_str()),
             ),
             _ => (Vec::new(), crate::l3::dns::Upstream::Unknown),
@@ -673,7 +688,6 @@ mod shell {
             }
             Request::Dns(label) => {
                 scutil(&dns_script(label)).map_err(e)?;
-                st.dns = label;
                 Ok(None)
             }
         }
@@ -884,6 +898,17 @@ ff00::/8                                ::1                                     
         let unrelated: &'static [String] = Box::leak(vec!["local".to_string(), "flab".to_string()].into_boxed_slice());
         assert_eq!(validate(&req, true, &with(Upstream::Absent, unrelated)), Ok(()));
         assert_eq!(validate(&parse("dns clear").unwrap(), true, &base), Ok(()));
+    }
+
+    /// Our own resolvers (at the responder), and their domain on the search
+    /// list, never count as the host's: a crash-restart re-registers.
+    #[test]
+    fn our_own_resolvers_are_not_the_hosts() {
+        let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : corp.example\n  search domain[1] : b.lab\n  nameserver[0] : 192.168.1.1\n\nresolver #2\n  domain   : lab\n  nameserver[0] : fdf1:1af7:c30d::53\n\nresolver #3\n  domain   : b.lab\n  nameserver[0] : fdf1:1af7:c30d::53\n\nresolver #4\n  domain   : vpn.corp\n  nameserver[0] : 10.0.0.1\n";
+        let doms = parse_resolver_domains(scutil);
+        assert_eq!(doms, vec!["corp.example".to_string(), "vpn.corp".to_string()]);
+        assert_eq!(crate::l3::dns::domain_taken("lab", &doms), None, "our stale keys never block our own name");
+        assert_eq!(crate::l3::dns::domain_taken("corp", &doms), Some("vpn.corp"), "another resolver's still do");
     }
 
     /// Every reply is one line, so a multi-line error never shifts the
