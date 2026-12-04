@@ -191,9 +191,16 @@ check names-search "b.$MESH is a search domain (bare names) and $MESH is not" \
 # ...and the last one: the host's own search domains are tried first.
 check names-search-last "b.$MESH comes after every other search domain" \
   bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$MESH\")}' '$EV/scutil-dns.txt'"
-for n in "$MAC_NAME.$MESH" "$MAC_NAME" "$PEER_NAME.$MESH" "$PEER_NAME"; do
-  check "names-ping-$n" "ping6 $n resolves to an overlay address and answers" \
-    bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from fdf1:1af7:c30d:'"
+# This Mac's own names: resolved by the system to its own overlay address (a
+# Mac does not answer a ping to its own utun address, so it is not pinged).
+for n in "$MAC_NAME.$MESH" "$MAC_NAME"; do
+  check "names-self-$n" "the system resolves $n to this Mac's overlay address" \
+    bash -c "dscacheutil -q host -a name '$n' | tee -a '$EV/names-self.txt' | grep -q 'ipv6_address: $MY_V6'"
+done
+# The Linux peer: resolved AND reached, by its bare and its full name.
+for n in "$PEER_NAME.$MESH" "$PEER_NAME"; do
+  check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
+    bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
 
 # ---- security: the helper's socket check and request validation -----------------
@@ -207,16 +214,17 @@ except OSError as e:
     print(f"connect-error {e.errno}"); sys.exit(0)
 f = s.makefile("rb")
 for line in sys.argv[2:]:
-    try:
-        s.sendall(line.encode() + b"\n")
-    except OSError:
-        pass  # a refused peer may be closed already; its reply is still readable
     if line.startswith("!dns "):
-        # Is this domain in the system resolver configuration right now?
+        # A local check, never sent: is this domain in the system resolver
+        # configuration right now?
         out = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout
         dom = line.split()[1]
         print("present" if any(l.split(":")[-1].strip() == dom for l in out.splitlines() if l.strip().startswith("domain")) else "absent")
         continue
+    try:
+        s.sendall(line.encode() + b"\n")
+    except OSError:
+        pass  # a refused peer may be closed already; its reply is still readable
     if line.startswith("open "):
         msg, anc, _, _ = s.recvmsg(256, socket.CMSG_SPACE(4))
         fds = [c for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
