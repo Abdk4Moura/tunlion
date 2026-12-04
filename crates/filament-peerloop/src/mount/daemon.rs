@@ -224,11 +224,15 @@ pub async fn handle_mount(
     let mut args: Vec<String> = Vec::new();
 
     // Common SSH options.
-    // BatchMode: the daemon has no terminal, so a key the device does not
+    // Never prompt: the daemon has no terminal, so a key the device does not
     // accept must fail, not wait on a password prompt nobody can answer.
     args.extend_from_slice(&[
         "-o".into(),
         "BatchMode=yes".into(),
+        "-o".into(),
+        "PasswordAuthentication=no".into(),
+        "-o".into(),
+        "PreferredAuthentications=publickey".into(),
         "-o".into(),
         format!("UserKnownHostsFile={}", info.known_hosts_path.display()),
         "-o".into(),

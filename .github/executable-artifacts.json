@@ -709,6 +709,7 @@
         "cli/tests/scripting-contract-gates.sh",
         "cli/tests/shell-gates.sh",
         "cli/tests/signaling-freeze-gates.sh",
+        "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
         "cli/tests/transport-gates.sh"
       ]
@@ -892,6 +893,17 @@
       "path": "cli/tests/signaling-freeze-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/signaling-freeze-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/ssh-gates.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/tests/ssh-gates.sh",
       "matrix": [
         {
           "platform": "linux",

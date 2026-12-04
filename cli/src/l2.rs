@@ -61,7 +61,8 @@ pub(crate) use pty_session::{effective_term, replay_skip};
 
 pub use ssh::ssh_cmd;
 pub(crate) use ssh::{
-    PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest, own_key_refusal,
+    NO_PROMPT_SSH_OPTS, PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest,
+    own_key_refusal, status_watching_auth,
     rebootstrap_peer, ssh_transport_args,
 };
 

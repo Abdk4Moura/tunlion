@@ -269,7 +269,7 @@ async fn run_ssh(
     rport: u16,
     extra: &[String],
     revive: bool,
-) -> Result<i32> {
+) -> Result<SshOutcome> {
     #[cfg(not(target_os = "linux"))]
     let _ = revive;
     #[cfg(target_os = "linux")]
@@ -281,9 +281,9 @@ async fn run_ssh(
                 crate::ui::debug(&format!(
                     "ssh over the L3 overlay ({mesh_host}) - survives link repairs"
                 ));
-                let code = spawn_ssh_direct(login, &mesh_host, extra)?;
-                if code != 255 {
-                    return Ok(code);
+                let outcome = spawn_ssh_direct(login, &mesh_host, extra)?;
+                if outcome.code != 255 {
+                    return Ok(outcome);
                 }
                 crate::ui::say("tunlion: L3 ssh failed, falling back to the tunnel");
             } else if revive {
@@ -307,14 +307,74 @@ async fn run_ssh(
 }
 
 /// What a refused ssh login means now that tunlion installs no keys: one
-/// sentence, naming the shells that need no ssh setup at all.
+/// sentence, naming the shells that need no ssh setup at all. Printed only
+/// when ssh itself said the login was refused (see [`auth_refused_in`]), never
+/// for a tunnel refusal or a changed host key.
 pub(crate) fn own_key_refusal(peer: &str) -> String {
     format!(
-        "tunlion: ssh to '{peer}' did not get a session. No ssh keys are installed and sshd is \
-         never changed on devices, so ssh needs your own key authorized there; for a shell that \
-         needs no ssh setup use `tunlion shell {peer}` or the browser shell (plain ssh support \
-         is coming)."
+        "tunlion: '{peer}' refused the ssh login. No ssh keys are installed and sshd is never \
+         changed on devices, so ssh needs your own key authorized there; for a shell that needs \
+         no ssh setup use `tunlion shell {peer}` or the browser shell."
     )
+}
+
+/// Options on every ssh tunlion launches (`shell --ssh`, mount, backup): never
+/// prompt for a password. A key the device does not accept fails once, with
+/// ssh's own "Permission denied", instead of asking for a password.
+pub(crate) const NO_PROMPT_SSH_OPTS: [&str; 3] = [
+    "BatchMode=yes",
+    "PasswordAuthentication=no",
+    "PreferredAuthentications=publickey",
+];
+
+/// How a launched ssh (or sshfs/rsync over ssh) ended: its exit code, and
+/// whether ssh reported that the server refused the login.
+pub(crate) struct SshOutcome {
+    pub code: i32,
+    pub auth_refused: bool,
+}
+
+/// Whether ssh's stderr says the server refused authentication. Only the
+/// authentication refusal counts: a refused tunnel, a closed connection or a
+/// changed host key read differently and must not be blamed on the key.
+pub(crate) fn auth_refused_in(stderr: &str) -> bool {
+    stderr.contains("Permission denied (") || stderr.contains("Too many authentication failures")
+}
+
+/// Run `cmd`, passing its stderr through to ours as it arrives, and report
+/// whether ssh said the login was refused. stdin/stdout stay as they are, so
+/// an interactive session is unaffected.
+pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<SshOutcome> {
+    use std::io::{Read, Write};
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut err = child.stderr.take();
+    let watcher = std::thread::spawn(move || {
+        let mut refused = false;
+        let Some(err) = err.as_mut() else { return refused };
+        let mut buf = [0u8; 4096];
+        let mut tail: Vec<u8> = Vec::new();
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = std::io::stderr().lock();
+                    let _ = out.write_all(&buf[..n]);
+                    let _ = out.flush();
+                    tail.extend_from_slice(&buf[..n]);
+                    refused = refused || auth_refused_in(&String::from_utf8_lossy(&tail));
+                    // Keep a short tail so a message split across reads still matches.
+                    if tail.len() > 512 {
+                        tail.drain(..tail.len() - 256);
+                    }
+                }
+            }
+        }
+        refused
+    });
+    let status = child.wait()?;
+    let auth_refused = watcher.join().unwrap_or(false);
+    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused })
 }
 
 /// ssh directly to a stable overlay host (no ProxyCommand), with the user's own
@@ -325,10 +385,13 @@ fn spawn_ssh_direct(
     login: &str,
     mesh_host: &str,
     extra: &[String],
-) -> Result<i32> {
+) -> Result<SshOutcome> {
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{mesh_host}");
     let mut cmd = crate::platform::command("ssh");
+    for opt in NO_PROMPT_SSH_OPTS {
+        cmd.arg("-o").arg(opt);
+    }
     cmd.arg("-o")
         .arg(format!("UserKnownHostsFile={}", kh.display()))
         .arg("-o")
@@ -355,7 +418,7 @@ fn spawn_ssh_direct(
     for a in &extra[split..] {
         cmd.arg(a);
     }
-    Ok(cmd.status()?.code().unwrap_or(1))
+    status_watching_auth(&mut cmd)
 }
 
 fn spawn_ssh(
@@ -366,7 +429,7 @@ fn spawn_ssh(
     login: &str,
     rport: u16,
     extra: &[String],
-) -> Result<i32> {
+) -> Result<SshOutcome> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_string_lossy();
     let mut proxy = format!("{exe} --server {server}");
@@ -378,6 +441,9 @@ fn spawn_ssh(
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{host}");
     let mut cmd = crate::platform::command("ssh");
+    for opt in NO_PROMPT_SSH_OPTS {
+        cmd.arg("-o").arg(opt);
+    }
     cmd.arg("-o")
         .arg(format!("ProxyCommand={proxy}"))
         .arg("-o")
@@ -412,7 +478,7 @@ fn spawn_ssh(
     for a in &extra[split..] {
         cmd.arg(a);
     }
-    Ok(cmd.status()?.code().unwrap_or(1))
+    status_watching_auth(&mut cmd)
 }
 
 /// Resolve a device's name (`<device>.<mesh>`, or the bare name while no mesh
@@ -566,7 +632,11 @@ pub(crate) fn ssh_transport_args(
     peer: &str,
     relay: bool,
 ) -> Vec<String> {
-    let mut args = vec![
+    let mut args: Vec<String> = NO_PROMPT_SSH_OPTS
+        .iter()
+        .flat_map(|opt| ["-o".to_string(), opt.to_string()])
+        .collect();
+    args.extend([
         "-o".into(),
         format!("UserKnownHostsFile={}", info.known_hosts_path.display()),
         "-o".into(),
@@ -579,7 +649,7 @@ pub(crate) fn ssh_transport_args(
         "ServerAliveInterval=15".into(),
         "-o".into(),
         "ServerAliveCountMax=4".into(),
-    ];
+    ]);
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_string_lossy();
     let mut proxy = format!("{exe} --server {server}");
@@ -631,7 +701,7 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
         .unwrap_or(22);
     let info = ensure_peer_bootstrap_port(server, peer, relay, rport).await?;
 
-    let code = run_ssh(
+    let outcome = run_ssh(
         server,
         peer,
         relay,
@@ -646,11 +716,11 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
     // A cached skip that failed at the ssh layer (connect/auth, exit 255) may mean
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
-    if code == 255 && info.took_fast_path {
+    if outcome.code == 255 && info.took_fast_path {
         crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
         let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
-        let code = run_ssh(
+        let outcome = run_ssh(
             server,
             peer,
             relay,
@@ -661,19 +731,30 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
             false,
         )
         .await?;
-        ssh_failed_hint(peer, code);
-        std::process::exit(code);
+        ssh_failed_hint(peer, &outcome);
+        std::process::exit(outcome.code);
     }
-    ssh_failed_hint(peer, code);
-    std::process::exit(code);
+    ssh_failed_hint(peer, &outcome);
+    std::process::exit(outcome.code);
 }
 
 /// ssh exit 255 is ssh's own connect/session failure (no sshd reachable, timed
-/// out, auth) - distinct from a remote command's non-zero exit. In that case say
-/// what it most likely means and point at the shells that need no ssh setup.
-fn ssh_failed_hint(peer: &str, code: i32) {
-    if code == 255 {
+/// out, auth) - distinct from a remote command's non-zero exit. A refused login
+/// gets the own-key sentence; any other 255 points at the tunlion-native shell,
+/// which needs no sshd and survives repairs.
+fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
+    if outcome.code != 255 {
+        return;
+    }
+    if outcome.auth_refused {
         crate::ui::say(&own_key_refusal(peer));
+    } else {
+        crate::ui::say(&crate::ui::paint(
+            crate::ui::Tone::Dim,
+            &format!(
+                "  tip: `tunlion {peer}` opens a tunlion shell instead (no sshd needed, survives link repairs)"
+            ),
+        ));
     }
 }
 
@@ -732,6 +813,33 @@ async fn probe_sshd_warm(peer: &str, rport: u16) -> Option<bool> {
         Ok(Ok(_)) => Some(true),   // a listener answered (sshd banner)
         Ok(Err(_)) => Some(false), // stream error: treat as unreachable
         Err(_) => None,            // no banner in time: inconclusive, don't block
+    }
+}
+
+#[cfg(test)]
+mod auth_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_login_reads_as_refused() {
+        assert!(auth_refused_in("alice@tunlion-box: Permission denied (publickey).\n"));
+        assert!(auth_refused_in("Received disconnect from 10.0.0.2: Too many authentication failures"));
+        for other in [
+            "Host key verification failed.\n",
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @",
+            "kex_exchange_identification: Connection closed by remote host",
+            "ssh: connect to host box port 22: Connection refused",
+            "tunlion: forward refused by 'box': tunnel not granted",
+        ] {
+            assert!(!auth_refused_in(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn every_launch_refuses_to_prompt() {
+        for want in ["BatchMode=yes", "PasswordAuthentication=no", "PreferredAuthentications=publickey"] {
+            assert!(NO_PROMPT_SSH_OPTS.contains(&want), "{want}");
+        }
     }
 }
 
