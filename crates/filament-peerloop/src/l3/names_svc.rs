@@ -360,22 +360,26 @@ impl NameService {
                 // refused, so the same pair is not retried for ever; a new
                 // `want` (another local name) is tried at once.
                 st.reg.applied = Some(want.clone());
-                let refused = applied.refused.clone();
-                let want = applied.domains;
                 st.reg.failed = None;
                 st.reg.failed_want = None;
-                let skipped: Vec<&String> = apexes.iter().filter(|a| !want.contains(a)).collect();
-                let forms: Vec<String> = want.iter().map(|d| format!("`<device>.{d}`")).collect();
-                match (want.is_empty(), skipped.is_empty()) {
+                // Skipped: this host resolves names under it. Refused: the
+                // OS side turned it down while the rest went in.
+                let skipped: Vec<&str> = apexes.iter().filter(|a| !want.contains(a)).map(String::as_str).collect();
+                let forms: Vec<String> = applied.domains.iter().map(|d| format!("`<device>.{d}`")).collect();
+                let mut line = match (applied.domains.is_empty(), skipped.is_empty()) {
                     (true, true) => "  device names: no mesh yet (`tunlion setup`)".to_string(),
                     (_, false) => format!(
                         "  device names: {} not registered, this host already resolves names under {}{}",
-                        skipped.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                        skipped.join(", "),
                         if skipped.len() == 1 { "it" } else { "them" },
-                        if want.is_empty() { String::new() } else { format!("; `<device>` and {} resolve", forms.join(", ")) }
+                        if forms.is_empty() { String::new() } else { format!("; `<device>` and {} resolve", forms.join(", ")) }
                     ),
                     (false, true) => format!("  device names: `<device>` and {} resolve on this host", forms.join(", ")),
-                } + &refused.map(|(d, why)| format!("; the local mesh name {d} was refused: {why}")).unwrap_or_default()
+                };
+                if let Some((d, why)) = applied.refused {
+                    line.push_str(&format!("; the local mesh name {d} was refused: {why}"));
+                }
+                line
             }
             Err(e) => {
                 if !want.is_empty() {
