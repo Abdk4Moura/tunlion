@@ -23,6 +23,7 @@ mod armed;
 mod ask_window;
 mod access_ask;
 mod authkey;
+mod auth_keys;
 mod ctl;
 mod lan_doctor;
 mod lan_send;

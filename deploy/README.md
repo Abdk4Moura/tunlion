@@ -8,23 +8,23 @@ scales up/down in seconds.
 - **Frontend** — static on Cloudflare Pages (`tunlion.autumated.com`).
 - **API** — Flask signaling, reached via a **Cloudflare Tunnel** (no open ports).
 - **Redis** — shared room registry + Socket.IO message queue (lets the api scale).
-- **coturn** — self-hosted STUN/TURN (`turn.filament.autumated.com:3478`).
+- **coturn** — self-hosted STUN/TURN (`turn.tunlion.autumated.com:3478`).
 
 ```
    browser ───── static SPA ─────► Cloudflare Pages (tunlion.autumated.com)
       │
-      │  REST + Socket.IO          ┌─────────── droplet (165.22.207.231) ───────────┐
+      │  REST + Socket.IO          ┌─────────── droplet (<DROPLET_IP>) ───────────┐
       │  api.filament.autumated.com│  cloudflared ──► api ×N ──► redis               │
       └───────► Cloudflare edge ───┼──(tunnel, no open ports)                        │
       │                            │                                                 │
-      └──── WebRTC STUN/TURN ──────┼─► coturn :3478  (turn.filament.autumated.com)   │
+      └──── WebRTC STUN/TURN ──────┼─► coturn :3478  (turn.tunlion.autumated.com)   │
                                    └─────────────────────────────────────────────────┘
        image built in CI → GHCR → droplet pulls (no build on the droplet)
 ```
 
 ## 0. DNS (Cloudflare)
 - `api.filament.autumated.com` → **created automatically** by the tunnel. Don't make it.
-- `turn.filament.autumated.com` → **A record → `165.22.207.231`, DNS-only (grey
+- `turn.tunlion.autumated.com` → **A record → `<DROPLET_IP>`, DNS-only (grey
   cloud)**. The only manual record (UDP can't go through the tunnel).
 - `tunlion.autumated.com` → added as a custom domain in the Pages project.
 - Firewall: open **`3478/tcp+udp`**, **`443/tcp+udp`** (TURN fallback) and
@@ -73,7 +73,7 @@ the tiny api container restarts; cloudflared/redis/coturn are untouched.
 
   | Secret | Value |
   |---|---|
-  | `DROPLET_HOST` | `165.22.207.231` |
+  | `DROPLET_HOST` | `<DROPLET_IP>` |
   | `DROPLET_USER` | SSH user (e.g. `root`) |
   | `DROPLET_SSH_KEY` | a private deploy key (public half in droplet `authorized_keys`) |
   | `DEPLOY_PATH` | `/opt/tunlion` |

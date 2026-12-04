@@ -94,7 +94,7 @@ note "ICE URLs handed out by $SERVER/api/config:"; sed 's/^/    /' "$EVID/ice-ur
 ip4() { getent ahostsv4 "$1" | awk 'NR==1{print $1}'; }
 SRV_HOST="$(printf '%s' "$SERVER" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
 CF_HOST=turn.cloudflare.com
-CO_TLS_HOST=turn.filament.autumated.com
+CO_TLS_HOST=turn.tunlion.autumated.com
 SRV_IP="$(ip4 "$SRV_HOST")"; CF_IP="$(ip4 "$CF_HOST")"; CO_TLS_IP="$(ip4 "$CO_TLS_HOST")"
 STUN_IP="$(ip4 stun.l.google.com)"
 CO_UDP_IP="$(grep -oE '^turn:[0-9.]+:3478$' "$EVID/ice-urls.txt" | head -1 | sed -E 's/^turn:([0-9.]+):.*/\1/')"

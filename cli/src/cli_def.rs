@@ -45,6 +45,8 @@ COMMANDS
     devices                list your known devices
     owner                  inspect or manage owner credentials (passkeys, phrase)
     pending                review and confirm queued owner changes
+    key create             an auth key; a device joins with `up --auth-key <token>`
+    keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
     dashboard              devices, people, codes and asks in your browser
     promote / demote       move a device a step: cut off, paired, your device, + shell
@@ -182,7 +184,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests, setup, owner, pending and update. Any other command refuses
+    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -231,8 +233,8 @@ pub(crate) enum Cmd {
     /// Create your mesh access root, initial credentials, and sharing posture.
     ///
     /// Never stores the recovery phrase on disk. Without a terminal it asks
-    /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file
-    /// <path>`):
+    /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file -`
+    /// with an existing phrase piped on stdin):
     ///   tunlion setup --posture files --phrase-out ./recovery-phrase.txt --yes
     Setup {
         /// Initial sharing posture between your devices: files, folders, or shell.
@@ -251,8 +253,14 @@ pub(crate) enum Cmd {
         /// outside the tunlion config directory.
         #[arg(long, value_name = "PATH", conflicts_with = "phrase_file")]
         phrase_out: Option<PathBuf>,
-        /// Use an existing 12-word recovery phrase from a file ('-' for stdin).
-        #[arg(long, value_name = "PATH", conflicts_with = "phrase_out")]
+        /// Use an existing 12-word recovery phrase piped on stdin: only `-` is
+        /// accepted, never a file path (the phrase is never stored).
+        #[arg(
+            long,
+            value_name = "-",
+            conflicts_with = "phrase_out",
+            value_parser = crate::owner_proof::phrase_source_stdin_only
+        )]
         phrase_file: Option<String>,
         /// Also add a P-256 passkey credential at setup (33-byte SEC1 compressed hex).
         #[arg(long, value_name = "HEX")]
@@ -274,6 +282,17 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: Option<PendingAction>,
     },
+    /// Create or revoke auth keys: a device presenting one joins your mesh
+    /// into the key's groups only (`tunlion up --auth-key <token>`).
+    ///
+    ///   tunlion key create --group ci --reusable --ephemeral --expires 30d
+    ///   tunlion key revoke <key-id>
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// List auth keys: groups, uses, expiry, and the devices each one joined.
+    Keys,
     // ── Share ───────────────────────────────────────────────────────
     /// Send files or directories to a peer (browser or CLI).
     ///
@@ -565,6 +584,15 @@ pub(crate) enum Cmd {
         /// flag is ignored.
         #[arg(long, value_name = "PATH")]
         authkey_file: Option<PathBuf>,
+        /// Join a mesh with an auth key (a tlk_ token from `tunlion key
+        /// create`) when this device is in none, then serve. Also read from
+        /// --auth-key-file (`-` for stdin) or TUNLION_AUTH_KEY. Never printed
+        /// and never passed on to the daemon.
+        #[arg(long, value_name = "TOKEN", conflicts_with = "auth_key_file")]
+        auth_key: Option<String>,
+        /// Read the auth key (tlk_ token) from this file, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        auth_key_file: Option<PathBuf>,
         /// Serve a shell to ANY paired (proof-verified) device, with no per-device
         /// `grant`: `tunlion shell <this>` (interactive), `tunlion exec <this> -- cmd`
         /// (one command) and `tunlion shell <this> --ssh` (real ssh). Enables the
@@ -1323,8 +1351,9 @@ pub(crate) enum DevicesAction {
 /// Shared owner-proof authentication flags for `owner` and `pending confirm`.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct OwnerAuthArgs {
-    /// Read the 12-word recovery phrase from a file ('-' for stdin).
-    #[arg(long, value_name = "PATH")]
+    /// Read the 12-word recovery phrase piped on stdin: only `-` is accepted,
+    /// never a file path (the phrase is never stored).
+    #[arg(long, value_name = "-", value_parser = crate::owner_proof::phrase_source_stdin_only)]
     pub(crate) phrase_file: Option<String>,
     /// Sign using this device's rank-1 owner-device key.
     #[arg(long, conflicts_with_all = ["phrase_file", "assertion_file"])]
@@ -1347,6 +1376,43 @@ pub(crate) struct OwnerAuthArgs {
     /// Passkey P-256 public key (33-byte SEC1 compressed hex) when computing --challenge.
     #[arg(long, value_name = "HEX")]
     pub(crate) passkey: Option<String>,
+}
+
+/// `tunlion key ...`: auth keys (owner proof).
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum KeyAction {
+    /// Create an auth key with owner proof. Prints its tlk_ token once.
+    Create {
+        /// A group the joining devices go into (repeatable). Key-joined
+        /// devices are in these groups only, never in Everyone.
+        #[arg(long = "group", value_name = "NAME")]
+        groups: Vec<String>,
+        /// How many devices may join with it (default 1).
+        #[arg(long, value_name = "N")]
+        uses: Option<u64>,
+        /// Any number of devices may join with it until it expires.
+        #[arg(long)]
+        reusable: bool,
+        /// When it stops admitting: a duration (30d, 12h) or a UTC date
+        /// (2026-12-31). Default 90d.
+        #[arg(long, value_name = "WHEN")]
+        expires: Option<String>,
+        /// A joined device's membership ends on `tunlion down`, or after 30
+        /// minutes in which no owner-enrolled member hears from it.
+        #[arg(long)]
+        ephemeral: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Revoke an auth key: no new device can join with it. Devices it already
+    /// joined stay until you remove them.
+    Revoke {
+        /// The key ID (16 hex characters, from `tunlion keys`).
+        #[arg(value_name = "KEY_ID")]
+        key_id: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
 }
 
 /// `tunlion owner ...`: credential management (never batched).
@@ -1400,15 +1466,22 @@ pub(crate) enum OwnerAction {
         #[arg(long, default_value_t = 300)]
         expires_secs: u64,
     },
-    /// Wait for devices running `tunlion join <code>`, sign Enrol once, and deliver the mesh bundle.
+    /// Wait for devices running `tunlion join <code>`, enrol them, and deliver the mesh bundle.
+    ///
+    /// At a terminal it shows each device's name and full key and signs the
+    /// Enrol(s) once you confirm. Without the prompt (no terminal, --json or
+    /// --yes) it signs nothing: it needs --expect-key for every device, queues
+    /// the Enrol(s) for `tunlion pending confirm`, and delivers the bundle on a
+    /// later run once the enrolment is confirmed.
     AcceptJoin {
         #[command(flatten)]
         auth: OwnerAuthArgs,
         /// Wait until N devices verify (defaults to all currently active codes).
         #[arg(long, value_name = "N")]
         expect: Option<usize>,
-        /// Expected joining device key fingerprint (64-hex, repeatable).
-        /// Required when the interactive confirmation prompt cannot be shown, unless --yes is passed.
+        /// Expected joining device key fingerprint (64-hex, repeatable), as
+        /// `tunlion join` prints it. Required whenever the confirmation prompt
+        /// is not shown, including with --yes (which skips only the prompt).
         #[arg(long = "expect-key", value_name = "HEX")]
         expect_keys: Vec<String>,
         /// Seconds to listen before timing out (default: 300).
@@ -1627,6 +1700,7 @@ mod tests {
                 "sync" => vec!["sync", ".", "laptop:dir"],
                 "skill" => vec!["skill", "show"],
                 "update" => vec!["update", "--check"],
+                "key" => vec!["key", "revoke", "0011223344556677"],
                 other => vec![other],
             }
         }

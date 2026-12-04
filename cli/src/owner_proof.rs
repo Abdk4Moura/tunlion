@@ -24,7 +24,7 @@ use filament_peerloop::access_store::{
     MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
     bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_bundle_sealed_len,
     mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs,
-    open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
+    is_owner_enrolled, open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
     verify_mesh_join_challenge_mac, verify_mesh_join_proof,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -98,12 +98,17 @@ pub(crate) struct PendingEntry {
     pub(crate) queued_by_name: Option<String>,
     pub(crate) kind: String,
     pub(crate) body_cbor_hex: String,
+    /// Context shown at review, never signed (for example what a joining
+    /// device said its name was). Self-declared by whoever queued it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BatchPlan {
     pub(crate) items: Vec<BatchItem>,
     pub(crate) queuers: Vec<Option<String>>,
+    pub(crate) notes: Vec<Option<String>>,
     pub(crate) batch_object: Object,
     pub(crate) needs_review: bool,
 }
@@ -177,6 +182,7 @@ pub(crate) fn build_pending_entry(
         queued_by_name,
         kind: kind.name().to_string(),
         body_cbor_hex: hex::encode(body_bytes),
+        note: None,
     })
 }
 
@@ -204,9 +210,11 @@ pub(crate) fn build_batch_plan(
 ) -> Result<BatchPlan> {
     let mut items = Vec::with_capacity(entries.len());
     let mut queuers = Vec::with_capacity(entries.len());
+    let mut notes = Vec::with_capacity(entries.len());
     for e in entries {
         items.push(decode_pending_entry(e)?);
         queuers.push(e.queued_by_name.clone());
+        notes.push(e.note.clone());
     }
     let batch_object = batch::batch(&items).map_err(|e| match e {
         tunlion_owner_proof::Error::BatchCredential => err(ExitKind::Denied, e.to_string()),
@@ -216,7 +224,7 @@ pub(crate) fn build_batch_plan(
         other => anyhow!(other),
     })?;
     let needs_review = batch::needs_review(&items, confirming_device);
-    Ok(BatchPlan { items, queuers, batch_object, needs_review })
+    Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
 }
 
 pub(crate) fn describe_object(obj: &Object) -> String {
@@ -705,19 +713,26 @@ fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
         .map_err(|_| anyhow!("corrupt owner-device key at {}", path.display()))
 }
 
-fn read_phrase_input(path: &str) -> Result<RecoveryPhrase> {
-    let raw = if path == "-" {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .context("read recovery phrase from stdin")?;
-        Zeroizing::new(s)
+/// The only accepted `--phrase-file` value: `-`, standard input. A path
+/// would mean the rank-2 recovery phrase sits in a file, and it is never
+/// stored. Used as the clap value parser and again before reading.
+pub(crate) fn phrase_source_stdin_only(raw: &str) -> std::result::Result<String, String> {
+    if raw == "-" {
+        Ok(raw.to_string())
     } else {
-        Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read recovery phrase from {path}"))?,
-        )
-    };
+        Err(format!(
+            "the recovery phrase is read only from standard input: pass `--phrase-file -` and pipe it in (for example from a password manager), not a file path ({raw})"
+        ))
+    }
+}
+
+fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
+    phrase_source_stdin_only(source).map_err(|e| err(ExitKind::Usage, e))?;
+    let mut s = String::new();
+    std::io::stdin()
+        .read_to_string(&mut s)
+        .context("read recovery phrase from stdin")?;
+    let raw = Zeroizing::new(s);
     RecoveryPhrase::parse(&raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
 }
 
@@ -768,7 +783,7 @@ fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
 }
 
-fn sign_with_owner_auth(
+pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
     object: Object,
     auth: &OwnerAuthArgs,
@@ -840,16 +855,16 @@ fn sign_with_owner_auth(
 
     if allow_rank1 {
         bail_usage!(
-            "owner proof required in non-interactive mode: pass --phrase-file <path>, --owner-device, or --assertion-file <path>"
+            "owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --owner-device or --assertion-file <path>"
         );
     } else {
         bail_usage!(
-            "rank-2 owner proof required in non-interactive mode: pass --phrase-file <path> or --assertion-file <path>"
+            "rank-2 owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --assertion-file <path>"
         );
     }
 }
 
-fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
+pub(crate) fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
     if let Some((key_hex, next_count)) = update {
         let mut counters = load_webauthn_counters(config_dir)?;
         counters.insert(key_hex, next_count);
@@ -858,7 +873,7 @@ fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> R
     Ok(())
 }
 
-fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
+pub(crate) fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
     if !PersistentAccessStore::exists(config_dir) {
         return Err(err(
             ExitKind::NoIdentity,
@@ -875,7 +890,7 @@ fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<
     Ok(ps)
 }
 
-fn print_or_json_challenge(
+pub(crate) fn print_or_json_challenge(
     object: &Object,
     ps: Option<&PersistentAccessStore>,
     auth: &OwnerAuthArgs,
@@ -1151,8 +1166,51 @@ fn active_join_codes(config_dir: &Path, now: u64) -> Result<Vec<StoredJoinCode>>
     Ok(file
         .codes
         .into_iter()
-        .filter(|c| c.claimed_by.is_none())
+        .filter(|c| c.claimed_by.is_none() || is_queued_claim(c))
         .collect())
+}
+
+/// The claim token of a code whose device was verified by an unattended
+/// `accept-join` and whose Enrol waits in `pending`. Only that device can
+/// use the code (a per-run token is 32 hex characters, never this).
+const QUEUED_CLAIM_TOKEN: &str = "queued";
+
+/// How long a queued claim keeps its code usable for the same device, so the
+/// device can fetch its bundle after a person confirms the Enrol.
+const QUEUED_CLAIM_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn is_queued_claim(c: &StoredJoinCode) -> bool {
+    c.claimed_by.is_some() && c.claim_token.as_deref() == Some(QUEUED_CLAIM_TOKEN)
+}
+
+/// Turn this run's claims into queued claims: still bound to the same device,
+/// no longer released by this run, and usable for up to a day so the device
+/// can fetch its bundle once its Enrol is confirmed.
+fn queue_join_code_claims(
+    config_dir: &Path,
+    claimed: &[(String, String)],
+    run_token: &str,
+    now: u64,
+) -> Result<()> {
+    if claimed.is_empty() {
+        return Ok(());
+    }
+    let _lock = lock_join_codes(config_dir)?;
+    let mut file = load_join_codes(config_dir)?;
+    prune_expired_join_codes(&mut file, now);
+    for entry in &mut file.codes {
+        if !entry.used
+            && entry.claim_token.as_deref() == Some(run_token)
+            && claimed
+                .iter()
+                .any(|(id, dev)| id == &entry.id && entry.claimed_by.as_deref() == Some(dev.as_str()))
+        {
+            entry.claim_token = Some(QUEUED_CLAIM_TOKEN.to_string());
+            entry.expires_at = entry.expires_at.max(now.saturating_add(QUEUED_CLAIM_TTL_SECS));
+        }
+    }
+    save_join_codes(config_dir, &file)?;
+    Ok(())
 }
 
 fn claim_join_code_atomic(
@@ -1229,30 +1287,109 @@ fn burn_join_codes(config_dir: &Path, used_ids_and_devs: &[(String, String)], no
     Ok(remaining)
 }
 
+/// How an `owner accept-join` run may enrol the devices it verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptJoinMode {
+    /// A person at this terminal compares the keys and confirms; the run signs
+    /// the Enrol(s) itself (a rank-1 owner-device key is allowed).
+    Confirm,
+    /// No prompt (no TTY, `--json` or `--yes`): the run signs nothing. It
+    /// queues the Enrol(s) into `pending` for a person to confirm with
+    /// `tunlion pending confirm`, and delivers bundles only to devices whose
+    /// Enrol is already in force in the store.
+    Queue,
+}
+
+/// `--yes` skips only the prompt, never the key comparison: whenever the
+/// prompt is not shown, every joining device must be named by `--expect-key`.
 fn validate_accept_join_policy(
     can_prompt: bool,
     yes: bool,
     expected_keys: &BTreeSet<[u8; 32]>,
     auth: &OwnerAuthArgs,
-) -> Result<bool> {
-    if !can_prompt && !yes && expected_keys.is_empty() {
+) -> Result<AcceptJoinMode> {
+    if can_prompt && !yes {
+        return Ok(AcceptJoinMode::Confirm);
+    }
+    if expected_keys.is_empty() {
         bail_usage!(
-            "accept-join cannot display the interactive fingerprint comparison here; pass --expect-key <64-hex> or --yes"
+            "accept-join without its confirmation prompt (no terminal, --json or --yes) must compare keys: pass --expect-key <64-hex> for each joining device (the key `tunlion join` prints there); --yes skips only the prompt"
         );
     }
-    let non_interactive_enrol = !can_prompt || yes;
-    if non_interactive_enrol && auth.owner_device {
-        return Err(err(
-            ExitKind::Denied,
-            "non-interactive accept-join cannot sign with the on-disk --owner-device key; pass --phrase-file <path> or --assertion-file <path>, or run interactively without --yes/--json",
-        ));
-    }
-    if non_interactive_enrol && auth.phrase_file.is_none() && auth.assertion_file.is_none() {
+    if auth.owner_device || auth.phrase_file.is_some() || auth.assertion_file.is_some() {
         bail_usage!(
-            "non-interactive accept-join requires human-present rank-2 owner proof: pass --phrase-file <path> or --assertion-file <path>"
+            "accept-join without its confirmation prompt signs nothing: it queues the enrolment for `tunlion pending confirm`; drop --owner-device, --phrase-file and --assertion-file"
         );
     }
-    Ok(!non_interactive_enrol)
+    Ok(AcceptJoinMode::Queue)
+}
+
+/// Pure: may `pending confirm` sign with the on-disk rank-1 owner-device key?
+/// Not for an enrolment confirmed without its prompt (no terminal or `--yes`):
+/// that is the path an unattended `accept-join` queues for a person, so it
+/// needs a passkey assertion or the phrase.
+fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
+    let prompted = interactive && !yes;
+    prompted || !items.iter().any(|i| matches!(i.object, Object::Enrol { .. }))
+}
+
+/// What to do with one verified joiner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinerPlan {
+    /// An owner-signed Enrol for this device is already in force: send the bundle.
+    Deliver,
+    /// Sign the Enrol in this run (Confirm mode only), then send the bundle.
+    Sign,
+    /// Queue the Enrol into `pending` (Queue mode, not yet queued).
+    Queue,
+    /// Queued by an earlier run and not confirmed yet: tell the device to wait.
+    AwaitConfirmation,
+}
+
+/// Pure: the plan for a verified joiner. A bundle is only ever sent when the
+/// device is owner-enrolled in the store, or right after this run signs its
+/// Enrol with a person confirming at the prompt.
+fn plan_joiner(mode: AcceptJoinMode, owner_enrolled: bool, already_queued: bool) -> JoinerPlan {
+    if owner_enrolled {
+        return JoinerPlan::Deliver;
+    }
+    if already_queued {
+        return JoinerPlan::AwaitConfirmation;
+    }
+    match mode {
+        AcceptJoinMode::Confirm => JoinerPlan::Sign,
+        AcceptJoinMode::Queue => JoinerPlan::Queue,
+    }
+}
+
+/// Pure: add one `Enrol` pending entry per device, sorted by device key,
+/// skipping any already queued. Returns the device keys newly queued.
+fn queue_enrol_entries(
+    entries: &mut Vec<PendingEntry>,
+    devices: &[([u8; 32], String)],
+    queued_by: DeviceKey,
+    queued_by_name: Option<String>,
+) -> Result<Vec<[u8; 32]>> {
+    let mut sorted: Vec<&([u8; 32], String)> = devices.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut added = Vec::new();
+    for (dev, name) in sorted {
+        let mut entry = build_pending_entry(
+            &Object::Enrol { device: *dev, until: None },
+            queued_by,
+            queued_by_name.clone(),
+        )?;
+        if entries
+            .iter()
+            .any(|e| e.kind == entry.kind && e.body_cbor_hex == entry.body_cbor_hex)
+        {
+            continue;
+        }
+        entry.note = Some(format!("join code; the device calls itself {name}"));
+        entries.push(entry);
+        added.push(*dev);
+    }
+    Ok(added)
 }
 
 fn sanitize_peer_label(raw: Option<&str>) -> String {
@@ -1464,10 +1601,10 @@ pub(crate) async fn setup_cmd(
         }
         if resumed {
             if phrase_file.is_none() {
-                missing.push("--phrase-file <path>");
+                missing.push("--phrase-file - (phrase on stdin)");
             }
         } else if phrase_out.is_none() && phrase_file.is_none() {
-            missing.push("--phrase-out <path> (or --phrase-file <path>)");
+            missing.push("--phrase-out <path> (or --phrase-file - with the phrase on stdin)");
         }
         if !missing.is_empty() {
             bail_usage!(
@@ -1478,7 +1615,7 @@ pub(crate) async fn setup_cmd(
     }
     if resumed && phrase_out.is_some() && phrase_file.is_none() {
         bail_usage!(
-            "cannot regenerate a new phrase while resuming an incomplete setup; pass `--phrase-file <path>`"
+            "cannot regenerate a new phrase while resuming an incomplete setup; pass `--phrase-file -` with the phrase on stdin"
         );
     }
 
@@ -2236,7 +2373,7 @@ pub(crate) async fn owner_cmd(
                 bail_usage!("duplicate key passed to --expect-key");
             }
             let can_prompt = !json_output && interactive_allowed();
-            let allow_rank1 = validate_accept_join_policy(can_prompt, yes, &parsed_expected_keys, &auth)?;
+            let mode = validate_accept_join_policy(can_prompt, yes, &parsed_expected_keys, &auth)?;
 
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
@@ -2284,6 +2421,9 @@ pub(crate) async fn owner_cmd(
                 channel: String,
                 owner_nonce: [u8; 32],
                 claimed_by: Option<[u8; 32]>,
+                /// A queued claim from an earlier unattended run: only this
+                /// device may use the code.
+                queued_for: Option<[u8; 32]>,
             }
             struct VerifiedJoiner {
                 slot_idx: usize,
@@ -2293,6 +2433,7 @@ pub(crate) async fn owner_cmd(
                 joiner_nonce: [u8; 32],
                 device_pub: [u8; 32],
                 name: String,
+                already_queued: bool,
             }
 
             let mut slots = Vec::with_capacity(active.len());
@@ -2303,6 +2444,14 @@ pub(crate) async fn owner_cmd(
                 if parsed.root != root {
                     continue;
                 }
+                let queued_for = if is_queued_claim(&entry) {
+                    match entry.claimed_by.as_deref().and_then(parse_device_id) {
+                        Some(dk) => Some(dk),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
                 let channel = parsed.channel();
                 channel_to_slot.insert(channel.clone(), slots.len());
                 channels.push(channel.clone());
@@ -2312,6 +2461,7 @@ pub(crate) async fn owner_cmd(
                     channel,
                     owner_nonce: random_32()?,
                     claimed_by: None,
+                    queued_for,
                 });
             }
             if slots.len() < target_count {
@@ -2447,7 +2597,9 @@ pub(crate) async fn owner_cmd(
                                             }
                                             continue;
                                         }
-                                        if slots[idx].claimed_by.is_some() {
+                                        if slots[idx].claimed_by.is_some()
+                                            || slots[idx].queued_for.is_some_and(|q| q != dev_pub)
+                                        {
                                             let _ = sio.emit("signal", json!({
                                                 "to": from,
                                                 "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
@@ -2479,30 +2631,37 @@ pub(crate) async fn owner_cmd(
                                             })).await;
                                             continue;
                                         }
-                                        if !claim_join_code_atomic(
-                                            &config_dir,
-                                            &slots[idx].entry.id,
-                                            &dev_hex,
-                                            &run_token,
-                                            now_utc_secs(),
-                                        )? {
-                                            let _ = sio.emit("signal", json!({
-                                                "to": from,
-                                                "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
-                                            })).await;
-                                            continue;
-                                        }
-                                        if !seen_devices.insert(dev_pub) {
-                                            let _ = release_claimed_join_codes(
+                                        let already_queued = slots[idx].queued_for == Some(dev_pub);
+                                        if !already_queued {
+                                            if !claim_join_code_atomic(
                                                 &config_dir,
-                                                &[(slots[idx].entry.id.clone(), dev_hex)],
+                                                &slots[idx].entry.id,
+                                                &dev_hex,
                                                 &run_token,
                                                 now_utc_secs(),
-                                            );
+                                            )? {
+                                                let _ = sio.emit("signal", json!({
+                                                    "to": from,
+                                                    "data": { "type": "mesh-join-rejected", "channel": chan, "reason": "join code already used" },
+                                                })).await;
+                                                continue;
+                                            }
+                                        }
+                                        if !seen_devices.insert(dev_pub) {
+                                            if !already_queued {
+                                                let _ = release_claimed_join_codes(
+                                                    &config_dir,
+                                                    &[(slots[idx].entry.id.clone(), dev_hex)],
+                                                    &run_token,
+                                                    now_utc_secs(),
+                                                );
+                                            }
                                             continue;
                                         }
                                         slots[idx].claimed_by = Some(dev_pub);
-                                        claimed_in_run.push((slots[idx].entry.id.clone(), dev_hex.clone()));
+                                        if !already_queued {
+                                            claimed_in_run.push((slots[idx].entry.id.clone(), dev_hex.clone()));
+                                        }
                                         let peer_name = sanitize_peer_label(data["name"].as_str());
                                         if !json_output {
                                             ui::say(&format!(
@@ -2523,6 +2682,7 @@ pub(crate) async fn owner_cmd(
                                             joiner_nonce: jnonce,
                                             device_pub: dev_pub,
                                             name: peer_name,
+                                            already_queued,
                                         });
                                     }
                                     _ => {}
@@ -2553,84 +2713,157 @@ pub(crate) async fn owner_cmd(
                 );
             }
 
-            if !json_output {
+            // Re-read the store: a person may have confirmed queued
+            // enrolments (`tunlion pending confirm`) while this run waited.
+            ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let plan_now = now_utc_secs();
+            let plans: Vec<JoinerPlan> = verified
+                .iter()
+                .map(|j| {
+                    let enrolled = is_owner_enrolled(
+                        ps.store(),
+                        Some(&self_dev),
+                        ps.local_state(),
+                        &j.device_pub,
+                        plan_now,
+                    );
+                    plan_joiner(mode, enrolled, j.already_queued)
+                })
+                .collect();
+            let of_plan = |want: JoinerPlan| -> Vec<&VerifiedJoiner> {
+                verified
+                    .iter()
+                    .zip(&plans)
+                    .filter(|(_, p)| **p == want)
+                    .map(|(j, _)| j)
+                    .collect()
+            };
+            let to_sign = of_plan(JoinerPlan::Sign);
+            let to_queue = of_plan(JoinerPlan::Queue);
+            let to_wait = of_plan(JoinerPlan::AwaitConfirmation);
+            let mut to_deliver = of_plan(JoinerPlan::Deliver);
+
+            if !to_sign.is_empty() {
+                // Confirm mode only: a person compares and confirms here.
                 ui::say(&format!(
                     "Ready to enrol {} device(s) (mesh {}):",
-                    verified.len(),
+                    to_sign.len(),
                     hash_id(&root)
                 ));
-                for j in &verified {
+                for j in &to_sign {
                     ui::say(&format!("  * {}  {}", j.name, device_id(&j.device_pub)));
                 }
-                if can_prompt && !yes {
-                    if !confirm_yes_no(
-                        "  Compare the device name(s) and full key fingerprint(s) above. Enrol? [y/N]: ",
-                        false,
-                    )? {
+                if !confirm_yes_no(
+                    "  Compare the device name(s) and full key fingerprint(s) above. Enrol? [y/N]: ",
+                    false,
+                )? {
+                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
+                    bail!("enrolment cancelled");
+                }
+
+                let sign_obj = if to_sign.len() == 1 {
+                    Object::Enrol {
+                        device: to_sign[0].device_pub,
+                        until: None,
+                    }
+                } else {
+                    Object::Batch {
+                        items: to_sign
+                            .iter()
+                            .map(|j| BatchItem {
+                                queued_by: self_dev,
+                                object: Object::Enrol {
+                                    device: j.device_pub,
+                                    until: None,
+                                },
+                            })
+                            .collect(),
+                    }
+                };
+
+                let dummy_signed = Signed::sign(sign_obj.clone(), PublicKey::ed25519([0u8; 32]), |_| {
+                    vec![0u8; 512]
+                });
+                let projected_extra = 4usize.saturating_add(dummy_signed.encode().len());
+                if mesh_join_bundle_sealed_len(&existing_frames, projected_extra)
+                    .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
+                {
+                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
+                    bail!(
+                        "mesh join bundle would exceed maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes; aborting before signing"
+                    );
+                }
+
+                let (signed, counter_update) = match sign_with_owner_auth(
+                    &config_dir,
+                    sign_obj,
+                    &auth,
+                    true,
+                    &verifier,
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
                         let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                        bail!("enrolment cancelled");
+                        return Err(e);
+                    }
+                };
+                persist_counter_update(&config_dir, counter_update)?;
+                ps.insert_signed(&signed)?;
+                // Deliver only what the store now holds as enrolled.
+                let check_now = now_utc_secs();
+                for j in &to_sign {
+                    if is_owner_enrolled(ps.store(), Some(&self_dev), ps.local_state(), &j.device_pub, check_now) {
+                        to_deliver.push(*j);
                     }
                 }
             }
 
-            let sign_obj = if verified.len() == 1 {
-                Object::Enrol {
-                    device: verified[0].device_pub,
-                    until: None,
-                }
-            } else {
-                Object::Batch {
-                    items: verified
-                        .iter()
-                        .map(|j| BatchItem {
-                            queued_by: self_dev,
-                            object: Object::Enrol {
-                                device: j.device_pub,
-                                until: None,
-                            },
-                        })
-                        .collect(),
-                }
-            };
-
-            let dummy_signed = Signed::sign(sign_obj.clone(), PublicKey::ed25519([0u8; 32]), |_| {
-                vec![0u8; 512]
-            });
-            let projected_extra = 4usize.saturating_add(dummy_signed.encode().len());
-            if mesh_join_bundle_sealed_len(&existing_frames, projected_extra)
-                .is_none_or(|len| len > MAX_MESH_JOIN_BUNDLE_BYTES)
-            {
-                let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                bail!(
-                    "mesh join bundle would exceed maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes; aborting before signing"
-                );
+            let mut queued_now: Vec<[u8; 32]> = Vec::new();
+            if !to_queue.is_empty() {
+                let mut entries = load_pending_entries(&config_dir)?;
+                let devices: Vec<([u8; 32], String)> =
+                    to_queue.iter().map(|j| (j.device_pub, j.name.clone())).collect();
+                queued_now = queue_enrol_entries(
+                    &mut entries,
+                    &devices,
+                    self_dev,
+                    Some(crate::display_name()),
+                )?;
+                // The queue as a whole must still make a valid batch.
+                build_batch_plan(&entries, &self_dev)?;
+                save_pending_entries(&config_dir, &entries)?;
+                let queued_claims: Vec<(String, String)> = to_queue
+                    .iter()
+                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                    .collect();
+                queue_join_code_claims(&config_dir, &queued_claims, &run_token, now_utc_secs())?;
+            }
+            for j in to_queue.iter().chain(to_wait.iter()) {
+                sio.emit(
+                    "signal",
+                    json!({
+                        "to": j.peer_id,
+                        "data": { "type": "mesh-join-pending", "channel": j.channel },
+                    }),
+                )
+                .await
+                .ok();
             }
 
-            let (signed, counter_update) = match sign_with_owner_auth(
-                &config_dir,
-                sign_obj,
-                &auth,
-                allow_rank1,
-                &verifier,
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    let _ = release_claimed_join_codes(&config_dir, &claimed_in_run, &run_token, now_utc_secs());
-                    return Err(e);
-                }
+            let remaining_codes = if to_deliver.is_empty() {
+                active_join_codes(&config_dir, now_utc_secs())?.len()
+            } else {
+                let used_list: Vec<(String, String)> = to_deliver
+                    .iter()
+                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                    .collect();
+                let remaining = burn_join_codes(&config_dir, &used_list, now_utc_secs())?;
+                let _ = crate::ctl::try_access_sync().await;
+                remaining
             };
-            persist_counter_update(&config_dir, counter_update)?;
-            ps.insert_signed(&signed)?;
-
-            let used_list: Vec<(String, String)> = verified
-                .iter()
-                .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                .collect();
-            let remaining_codes = burn_join_codes(&config_dir, &used_list, now_utc_secs())?;
-            let _ = crate::ctl::try_access_sync().await;
 
             let all_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
-            for j in &verified {
+            for j in &to_deliver {
                 let (nonce, ct) = seal_mesh_join_bundle(
                     &slots[j.slot_idx].parsed,
                     &j.owner_nonce,
@@ -2657,7 +2890,7 @@ pub(crate) async fn owner_cmd(
             // Linger briefly so joiners can acknowledge receipt of their sealed bundle.
             let mut acked: BTreeSet<String> = BTreeSet::new();
             let ack_deadline = Instant::now() + Duration::from_secs(5);
-            while acked.len() < verified.len() && Instant::now() < ack_deadline {
+            while acked.len() < to_deliver.len() && Instant::now() < ack_deadline {
                 let rem = ack_deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(rem, rx.recv()).await {
                     Ok(Some(Ev::Signal(v))) => {
@@ -2672,42 +2905,49 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let enrolled_keys: Vec<String> =
-                verified.iter().map(|j| device_id(&j.device_pub)).collect();
-            let enrolled_details: Vec<Value> = verified
-                .iter()
-                .map(|j| {
-                    json!({
-                        "name": j.name,
-                        "device_key": device_id(&j.device_pub),
-                    })
-                })
-                .collect();
+            let details = |js: &[&VerifiedJoiner]| -> Vec<Value> {
+                js.iter()
+                    .map(|j| json!({ "name": j.name, "device_key": device_id(&j.device_pub) }))
+                    .collect()
+            };
+            let awaiting: Vec<&VerifiedJoiner> =
+                to_queue.iter().chain(to_wait.iter()).copied().collect();
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
                     "action": "accept-join",
                     "mesh_id": hash_id(&root),
-                    "enrolled_devices": enrolled_keys,
-                    "enrolled_details": enrolled_details,
+                    "enrolled_devices": to_deliver.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
+                    "enrolled_details": details(&to_deliver),
+                    "queued_details": details(&awaiting),
+                    "newly_queued": queued_now.iter().map(device_id).collect::<Vec<_>>(),
                     "remaining_join_codes": remaining_codes,
                 }));
             } else {
-                ui::say(&format!(
-                    "{} Enrolled {} device(s) in one confirmation",
-                    ui::paint(ui::Tone::Ok, "ok"),
-                    enrolled_keys.len()
-                ));
-                for j in &verified {
+                if !to_deliver.is_empty() {
                     ui::say(&format!(
-                        "  enrolled: {} ({})",
-                        j.name,
-                        device_id(&j.device_pub)
+                        "{} Enrolled {} device(s)",
+                        ui::paint(ui::Tone::Ok, "ok"),
+                        to_deliver.len()
                     ));
+                    for j in &to_deliver {
+                        ui::say(&format!("  enrolled: {} ({})", j.name, device_id(&j.device_pub)));
+                    }
+                }
+                if !awaiting.is_empty() {
+                    ui::say(&format!(
+                        "{} device(s) wait for owner confirmation:",
+                        awaiting.len()
+                    ));
+                    for j in &awaiting {
+                        ui::say(&format!("  queued:   {} ({})", j.name, device_id(&j.device_pub)));
+                    }
+                    ui::say("  Confirm with `tunlion pending confirm` (passkey or typed phrase), then run");
+                    ui::say("  `tunlion join <code>` again on each device with this command running here.");
                 }
                 if remaining_codes > 0 {
                     ui::say(&format!(
-                        "  pending:  {remaining_codes} unused join code(s) still remain"
+                        "  pending:  {remaining_codes} join code(s) still open"
                     ));
                 }
             }
@@ -2860,6 +3100,16 @@ pub(crate) async fn join_mesh_cmd(
                                 let reason = data["reason"].as_str().unwrap_or("join rejected");
                                 return Err(err(ExitKind::Denied, reason));
                             }
+                            Some("mesh-join-pending") => {
+                                // Only the owner run we sent a proof to may say so.
+                                if !sent_proof_to.contains(&from) {
+                                    continue;
+                                }
+                                return Err(err(
+                                    ExitKind::Denied,
+                                    "the owner queued this device's enrolment for confirmation; once they run `tunlion pending confirm` and `tunlion owner accept-join` again, run this same `tunlion join <code>` (the code stays reserved for this device for 24 hours)",
+                                ));
+                            }
                             Some("mesh-join-bundle") => {
                                 let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
                                     continue;
@@ -2959,6 +3209,7 @@ pub(crate) async fn pending_cmd(
                 .iter()
                 .map(|e| Ok((decode_pending_entry(e)?, e.queued_by_name.clone())))
                 .collect::<Result<_>>()?;
+            let notes: Vec<Option<String>> = entries.iter().map(|e| e.note.clone()).collect();
             let raw_items: Vec<BatchItem> = items.iter().map(|(i, _)| i.clone()).collect();
             let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
 
@@ -2967,18 +3218,19 @@ pub(crate) async fn pending_cmd(
                     "ok": true,
                     "count": items.len(),
                     "needs_review": needs_review,
-                    "items": items.iter().map(|(it, name)| json!({
+                    "items": items.iter().zip(&notes).map(|((it, name), note)| json!({
                         "kind": it.object.kind().name(),
                         "summary": describe_object(&it.object),
                         "queued_by": device_id(&it.queued_by),
                         "queued_by_name": name,
+                        "note": note,
                     })).collect::<Vec<_>>(),
                 }));
             } else if items.is_empty() {
                 ui::say("No pending changes.");
             } else {
                 ui::say(&format!("Pending changes ({}):", items.len()));
-                for (it, name) in &items {
+                for ((it, name), note) in items.iter().zip(&notes) {
                     let who = name
                         .as_deref()
                         .map(str::to_string)
@@ -2989,6 +3241,9 @@ pub(crate) async fn pending_cmd(
                         ""
                     };
                     ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
+                    if let Some(n) = note {
+                        ui::say(&format!("      ({n})"));
+                    }
                 }
                 if needs_review {
                     ui::say("  Default action on confirm: Review (another device queued changes).");
@@ -3060,7 +3315,7 @@ pub(crate) async fn pending_cmd(
 
             if !yes && interactive {
                 ui::say(&format!("Pending changes ({}):", plan.items.len()));
-                for (it, qname) in plan.items.iter().zip(&plan.queuers) {
+                for ((it, qname), note) in plan.items.iter().zip(&plan.queuers).zip(&plan.notes) {
                     let who = qname
                         .as_deref()
                         .map(str::to_string)
@@ -3071,6 +3326,9 @@ pub(crate) async fn pending_cmd(
                         ""
                     };
                     ui::say(&format!("  * {:<48} from {who}{decl}", describe_object(&it.object)));
+                    if let Some(n) = note {
+                        ui::say(&format!("      ({n})"));
+                    }
                 }
                 let do_review = if review || plan.needs_review {
                     // Design section 4 / A11: when any item came from another device,
@@ -3106,7 +3364,13 @@ pub(crate) async fn pending_cmd(
             }
 
             let (signed, counter_upd) =
-                sign_with_owner_auth(&config_dir, plan.batch_object.clone(), &auth, true, &verifier)?;
+                sign_with_owner_auth(
+                    &config_dir,
+                    plan.batch_object.clone(),
+                    &auth,
+                    pending_confirm_allows_rank1(&plan.items, interactive, yes),
+                    &verifier,
+                )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             save_pending_entries(&config_dir, &[])?;
@@ -3731,51 +3995,165 @@ mod tests {
     }
 
     #[test]
-    fn accept_join_policy_requires_yes_or_expect_key_when_prompt_unavailable() {
+    fn accept_join_yes_or_no_prompt_still_requires_expect_key() {
         let no_keys = BTreeSet::new();
-        let mut with_key = BTreeSet::new();
-        with_key.insert([0x11u8; 32]);
-        let mut phrase_auth = OwnerAuthArgs::default();
-        phrase_auth.phrase_file = Some("/tmp/phrase.txt".to_string());
-
-        let err_missing = validate_accept_join_policy(false, false, &no_keys, &phrase_auth)
-            .err()
-            .expect("missing comparison bypass must fail");
-        let msg = err_missing.to_string();
-        assert!(msg.contains("--expect-key"), "{msg}");
-        assert!(msg.contains("--yes"), "{msg}");
-
-        assert!(!validate_accept_join_policy(false, false, &with_key, &phrase_auth).unwrap());
-        assert!(!validate_accept_join_policy(false, true, &no_keys, &phrase_auth).unwrap());
+        let empty_auth = OwnerAuthArgs::default();
+        for (can_prompt, yes) in [(true, true), (false, false), (false, true)] {
+            let e = validate_accept_join_policy(can_prompt, yes, &no_keys, &empty_auth)
+                .err()
+                .expect("skipping the comparison must fail");
+            let msg = e.to_string();
+            assert!(msg.contains("--expect-key"), "{msg}");
+        }
     }
 
     #[test]
-    fn accept_join_policy_refuses_unattended_owner_device_key_and_requires_rank2_proof() {
-        let no_keys = BTreeSet::new();
+    fn accept_join_without_prompt_signs_nothing_and_refuses_owner_proof_flags() {
         let mut with_key = BTreeSet::new();
         with_key.insert([0x11u8; 32]);
-
+        let mut phrase_auth = OwnerAuthArgs::default();
+        phrase_auth.phrase_file = Some("-".to_string());
         let mut dev_auth = OwnerAuthArgs::default();
         dev_auth.owner_device = true;
-
-        let err_yes = validate_accept_join_policy(true, true, &no_keys, &dev_auth)
-            .err()
-            .expect("--yes with --owner-device must fail");
-        assert!(err_yes.to_string().contains("--owner-device"), "{err_yes}");
-
-        let err_key = validate_accept_join_policy(false, false, &with_key, &dev_auth)
-            .err()
-            .expect("non-tty with --owner-device must fail");
-        assert!(err_key.to_string().contains("--owner-device"), "{err_key}");
-
+        let mut assert_auth = OwnerAuthArgs::default();
+        assert_auth.assertion_file = Some(PathBuf::from("a.json"));
+        for auth in [&phrase_auth, &dev_auth, &assert_auth] {
+            assert!(validate_accept_join_policy(false, false, &with_key, auth).is_err());
+            assert!(validate_accept_join_policy(true, true, &with_key, auth).is_err());
+        }
         let empty_auth = OwnerAuthArgs::default();
-        let err_empty = validate_accept_join_policy(false, true, &no_keys, &empty_auth)
-            .err()
-            .expect("non-interactive without rank-2 proof must fail");
-        assert!(err_empty.to_string().contains("--phrase-file"), "{err_empty}");
+        assert_eq!(
+            validate_accept_join_policy(false, false, &with_key, &empty_auth).unwrap(),
+            AcceptJoinMode::Queue
+        );
+        assert_eq!(
+            validate_accept_join_policy(true, true, &with_key, &empty_auth).unwrap(),
+            AcceptJoinMode::Queue
+        );
+        // A person at the prompt confirms and signs, with or without keys named.
+        assert_eq!(
+            validate_accept_join_policy(true, false, &BTreeSet::new(), &dev_auth).unwrap(),
+            AcceptJoinMode::Confirm
+        );
+    }
 
-        // Interactive human prompt at a TTY allows rank-1 owner-device confirmation.
-        assert!(validate_accept_join_policy(true, false, &no_keys, &dev_auth).unwrap());
+    #[test]
+    fn joiner_plan_delivers_only_to_enrolled_devices() {
+        use AcceptJoinMode::{Confirm, Queue as QueueMode};
+        use JoinerPlan::{AwaitConfirmation, Deliver, Queue, Sign};
+        assert_eq!(plan_joiner(QueueMode, false, false), Queue);
+        assert_eq!(plan_joiner(QueueMode, false, true), AwaitConfirmation);
+        assert_eq!(plan_joiner(QueueMode, true, true), Deliver);
+        assert_eq!(plan_joiner(QueueMode, true, false), Deliver);
+        assert_eq!(plan_joiner(Confirm, false, false), Sign);
+        assert_eq!(plan_joiner(Confirm, false, true), AwaitConfirmation);
+        assert_eq!(plan_joiner(Confirm, true, false), Deliver);
+    }
+
+    #[test]
+    fn queued_enrolments_are_sorted_by_device_key_deduped_and_batchable() {
+        let (_kp, me) = gen_ed();
+        let mut entries = Vec::new();
+        let devs = vec![([0x30u8; 32], "c".to_string()), ([0x10u8; 32], "a".to_string())];
+        let added = queue_enrol_entries(&mut entries, &devs, me, Some("owner".into())).unwrap();
+        assert_eq!(added, vec![[0x10u8; 32], [0x30u8; 32]]);
+        let again = queue_enrol_entries(
+            &mut entries,
+            &[([0x30u8; 32], "c".to_string()), ([0x20u8; 32], "b".to_string())],
+            me,
+            None,
+        )
+        .unwrap();
+        assert_eq!(again, vec![[0x20u8; 32]]);
+        assert_eq!(entries.len(), 3);
+        let plan = build_batch_plan(&entries, &me).unwrap();
+        let enrolled: Vec<[u8; 32]> = plan
+            .items
+            .iter()
+            .map(|i| match i.object {
+                Object::Enrol { device, .. } => device,
+                _ => panic!("only Enrol is queued"),
+            })
+            .collect();
+        assert_eq!(enrolled, vec![[0x10u8; 32], [0x30u8; 32], [0x20u8; 32]]);
+        assert!(plan.notes.iter().all(|n| n.as_deref().is_some_and(|n| n.contains("join code"))));
+    }
+
+    #[test]
+    fn queued_claim_survives_release_extends_life_and_binds_the_device() {
+        let dir = TempDir::new("queued-claim");
+        let root = [7u8; 32];
+        let now = 1_000_000u64;
+        let minted = create_and_store_join_codes(&dir.0, root, 2, &[], now, 300).unwrap();
+        let dev_a = device_id(&[0xaa; 32]);
+        let dev_b = device_id(&[0xbb; 32]);
+        let tok = "11".repeat(16);
+        assert!(claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, &tok, now + 1).unwrap());
+        queue_join_code_claims(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], &tok, now + 2)
+            .unwrap();
+        // This run's release no longer frees a queued claim.
+        release_claimed_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], &tok, now + 3)
+            .unwrap();
+        // Long after the 5-minute code life, the queued code is still listed.
+        let later = now + 3600;
+        let active = active_join_codes(&dir.0, later).unwrap();
+        assert_eq!(active.len(), 1, "unclaimed code expired, queued one kept");
+        assert!(is_queued_claim(&active[0]));
+        assert_eq!(active[0].claimed_by.as_deref(), Some(dev_a.as_str()));
+        // No other device, and no other run token, can claim it.
+        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_b, &"22".repeat(16), later).unwrap());
+        assert!(!claim_join_code_atomic(&dir.0, &minted[0].id, &dev_a, &"22".repeat(16), later).unwrap());
+        // Burned once delivered; gone afterwards; and it ends after a day.
+        burn_join_codes(&dir.0, &[(minted[0].id.clone(), dev_a.clone())], later).unwrap();
+        assert!(active_join_codes(&dir.0, later).unwrap().is_empty());
+
+        let minted2 = create_and_store_join_codes(&dir.0, root, 1, &[], now, 300).unwrap();
+        assert!(claim_join_code_atomic(&dir.0, &minted2[0].id, &dev_b, &tok, now + 1).unwrap());
+        queue_join_code_claims(&dir.0, &[(minted2[0].id.clone(), dev_b)], &tok, now + 2).unwrap();
+        assert!(active_join_codes(&dir.0, now + 2 + QUEUED_CLAIM_TTL_SECS + 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_confirm_without_prompt_needs_rank2_for_enrolments() {
+        let (_kp, me) = gen_ed();
+        let enrol = vec![BatchItem { queued_by: me, object: Object::Enrol { device: [1; 32], until: None } }];
+        let tag = vec![BatchItem {
+            queued_by: me,
+            object: Object::Tag { device: [1; 32], group: "g".into() },
+        }];
+        assert!(pending_confirm_allows_rank1(&enrol, true, false));
+        assert!(!pending_confirm_allows_rank1(&enrol, true, true));
+        assert!(!pending_confirm_allows_rank1(&enrol, false, true));
+        assert!(pending_confirm_allows_rank1(&tag, false, true));
+    }
+
+    #[test]
+    fn phrase_is_read_only_from_stdin() {
+        assert!(phrase_source_stdin_only("-").is_ok());
+        for p in ["/tmp/phrase.txt", "phrase.txt", "", "--"] {
+            let e = phrase_source_stdin_only(p).expect_err("a path must be refused");
+            assert!(e.contains("--phrase-file -"), "{e}");
+        }
+        let e = read_phrase_input("/nonexistent/phrase.txt").err().expect("path refused");
+        assert!(e.to_string().contains("standard input"), "{e}");
+    }
+
+    #[test]
+    fn phrase_file_flag_accepts_only_stdin_at_parse_time() {
+        use clap::Parser;
+        for argv in [
+            vec!["tunlion", "setup", "--phrase-file", "/tmp/p.txt"],
+            vec!["tunlion", "owner", "accept-join", "--phrase-file", "/tmp/p.txt"],
+            vec!["tunlion", "pending", "confirm", "--phrase-file", "/tmp/p.txt"],
+        ] {
+            assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_err(), "{argv:?} must be refused");
+        }
+        for argv in [
+            vec!["tunlion", "setup", "--phrase-file", "-"],
+            vec!["tunlion", "pending", "confirm", "--phrase-file", "-"],
+        ] {
+            assert!(crate::Cli::try_parse_from(argv.iter().copied()).is_ok(), "{argv:?} must parse");
+        }
     }
 
     #[test]

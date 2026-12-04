@@ -734,7 +734,14 @@ async fn serve_mesh_connect(
     // Read only by the warm (daemon) path, which exists on unix alone.
     let _warm_deadline = started + proxy_warm_budget();
     let peer = peer.to_string();
-    if !mesh_peer_known(&peer) {
+    let paired = mesh_peer_known(&peer);
+    // A device in an access mesh (setup, join, or an auth key) also reaches
+    // members it never paired with, over the overlay only: the daemon dials
+    // just the peers whose announce it verified, and their gate decides.
+    let in_access_mesh = filament_peerloop::access_store::PersistentAccessStore::exists(
+        &crate::platform::Paths::config_dir(),
+    );
+    if !paired && !in_access_mesh {
         crate::ui::debug(&format!("tunlion: proxy: '{peer}.mesh' is not a paired device"));
         proto.fail(&mut sock, MeshFail::Unreachable).await?;
         return Ok(());
@@ -749,15 +756,17 @@ async fn serve_mesh_connect(
     if crate::ctl::daemon_present().await {
         let deadline = _warm_deadline;
         let mut l2_refusal: Option<String> = None;
-        match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(&peer, dport)).await {
-            Ok(Ok(usock)) => {
-                proto.ok(&mut sock).await?;
-                return bridge_streams(sock, usock).await.map_err(Into::into);
+        if paired {
+            match tokio::time::timeout_at(deadline, crate::ctl::try_open_reason(&peer, dport)).await {
+                Ok(Ok(usock)) => {
+                    proto.ok(&mut sock).await?;
+                    return bridge_streams(sock, usock).await.map_err(Into::into);
+                }
+                Ok(Err(Some(r))) if r.starts_with("refused:") => {
+                    l2_refusal = Some(r.trim_start_matches("refused:").trim().to_string());
+                }
+                _ => {}
             }
-            Ok(Err(Some(r))) if r.starts_with("refused:") => {
-                l2_refusal = Some(r.trim_start_matches("refused:").trim().to_string());
-            }
-            _ => {}
         }
         let l3 = match tokio::time::timeout_at(deadline, crate::ctl::try_dial_reason(&peer, dport)).await {
             Ok(Ok(usock)) => {
@@ -777,7 +786,12 @@ async fn serve_mesh_connect(
         }
     }
     // Cold fallback (no daemon, or no warm link): a per-peer self-healing link,
-    // reused across connections, waited for within the bound.
+    // reused across connections, waited for within the bound. It needs a
+    // paired device to dial.
+    if !paired {
+        proto.fail(&mut sock, MeshFail::Unreachable).await?;
+        return Ok(());
+    }
     let mut rx = {
         let mut map = cold.lock().await;
         if let Some(rx) = map.get(&peer) {

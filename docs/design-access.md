@@ -772,6 +772,23 @@ simpler.
    `tl key create` plus `tunlion up --auth-key` from an agent.
 4. **Migration.** `tl setup` on today's fleet (section 16) and deletion of
    section 17's mechanisms. Demo: the owner's fleet migrated; the line count.
+   Acceptance items from the proof models, each with a Rust test:
+   - the sweep after an insert closes every link whose peer the engine no
+     longer counts as enrolled, including a peer enrolled only by a key held
+     on a frozen device (`access_store::all_cut_devices` lists only devices a
+     Freeze or Remove names: `fleet_automesh_model.py` mutant
+     `sweep-named-only`);
+   - the joiner keeps a join bundle only when the engine counts its own
+     Enrol (today `activate_from_join_bundle` checks only that an Enrol naming
+     it is present, `store_has_enrol`: `identity_expose_model.py` mutant
+     `no-signer-check`);
+   - accept-join re-sends the bundle until an acknowledgement naming the
+     bundle's hash arrives from the verified joiner, and the joiner lingers
+     (today one send, an acknowledgement counted from any sender and naming no
+     object, success either way: mutants `send-once`, `ok-without-ack`,
+     `ack-unbound`, `no-linger`);
+   - the v1 models (`fleet_automesh_v1_model.py`,
+     `identity_expose_v1_model.py`) are deleted with the code they gate.
 5. **Posture and groups.** Onboarding question, `tl tag`, `tl allow`, `tl
    block`, the device view, requests and exceptions, `tl schema`, `tl skill
    install`. Demo: transcripts of sections 7, 10 and 11.

@@ -8,8 +8,8 @@ use webrtc::util::Conn;
 const LIVE_URLS: &[&str] = &[
     "stun:stun.l.google.com:19302",
     "turn:162.35.114.254:3478",
-    "turns:turn.filament.autumated.com:443?transport=tcp",
-    "turns:turn.filament.autumated.com:443",
+    "turns:turn.tunlion.autumated.com:443?transport=tcp",
+    "turns:turn.tunlion.autumated.com:443",
     "turn:turn.cloudflare.com:3478?transport=udp",
     "turn:turn.cloudflare.com:3478?transport=tcp",
     "turns:turn.cloudflare.com:5349?transport=tcp",
@@ -30,8 +30,8 @@ fn classify_matches_what_webrtc_ice_skips() {
         vec![
             None,
             None,
-            up(StreamKind::Tls, "turn.filament.autumated.com", 443),
-            up(StreamKind::Tls, "turn.filament.autumated.com", 443),
+            up(StreamKind::Tls, "turn.tunlion.autumated.com", 443),
+            up(StreamKind::Tls, "turn.tunlion.autumated.com", 443),
             None,
             up(StreamKind::Tcp, "turn.cloudflare.com", 3478),
             up(StreamKind::Tls, "turn.cloudflare.com", 5349),

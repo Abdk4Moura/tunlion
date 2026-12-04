@@ -724,11 +724,34 @@ async fn recv_run(
             // Enrollment and fleet FIRST: the server keeps only the first
             // SIGNALING_MAX_CHANNELS entries, and with 64+ devices listed
             // ahead of them no new device could ever enroll.
-            let c = crate::session::subscription_order(
+            let mut c = crate::session::subscription_order(
                 enroll,
                 fleet,
                 devices.iter().map(|(_, s)| host.channel_of(s)),
             );
+            let cfg_dir = host.config_dir();
+            if !cfg_dir.as_os_str().is_empty()
+                && crate::access_store::PersistentAccessStore::exists(&cfg_dir)
+            {
+                if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&cfg_dir) {
+                    let now = crate::access_store::now_utc_secs();
+                    let self_k = host.device_pubkey_bytes();
+                    let mesh_ch = crate::authkey_access::mesh_channel(ps.store().root());
+                    if !c.contains(&mesh_ch) {
+                        c.insert(0, mesh_ch);
+                    }
+                    for ak_ch in crate::authkey_access::active_authkey_channels(
+                        ps.store(),
+                        self_k.as_ref(),
+                        ps.local_state(),
+                        now,
+                    ) {
+                        if !c.contains(&ak_ch) {
+                            c.insert(0, ak_ch);
+                        }
+                    }
+                }
+            }
             sess.emit(&sio, "subscribe", json!({ "channels": c })).await;
             sess.channels = c;
             log.say(&format!(
@@ -1478,6 +1501,36 @@ async fn recv_run(
         crate::access_store::now_utc_secs(),
     );
     conn.set_access_cache(access_cache.clone());
+    let (authkey_channels, mesh_root_channel) = if daemon
+        && !host.config_dir().as_os_str().is_empty()
+        && crate::access_store::PersistentAccessStore::exists(&host.config_dir())
+    {
+        access_cache
+            .with_store(&host.config_dir(), |ps| {
+                let now = crate::access_store::now_utc_secs();
+                let sk = host.device_pubkey_bytes();
+                let ak: std::collections::BTreeSet<String> =
+                    crate::authkey_access::active_authkey_channels(
+                        ps.store(),
+                        sk.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                    .into_iter()
+                    .collect();
+                let mc = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                Ok((ak, mc))
+            })
+            .unwrap_or_default()
+    } else {
+        (std::collections::BTreeSet::new(), None)
+    };
+    let authkey_admitter =
+        std::sync::Arc::new(std::sync::Mutex::new(crate::authkey_access::AdmitterState::default()));
+    let ephemeral_last_seen: std::collections::BTreeMap<[u8; 32], u64> =
+        std::collections::BTreeMap::new();
+    let ephemeral_watch_start = crate::access_store::now_utc_secs();
+    let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1651,6 +1704,12 @@ async fn recv_run(
             gossip_rate,
             safety_probe_rate,
             denied_history_rate,
+            authkey_admitter,
+            authkey_channels,
+            mesh_root_channel,
+            ephemeral_last_seen,
+            ephemeral_watch_start,
+            authkey_rate,
         },
         sig: SignalingHeal {
             last_signaling,

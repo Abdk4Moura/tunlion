@@ -77,6 +77,8 @@ pub mod identity;
 #[cfg(feature = "dispatch")]
 pub mod join;
 #[cfg(feature = "dispatch")]
+pub mod join_authkey;
+#[cfg(feature = "dispatch")]
 pub mod lifecycle;
 // Ungated: `test_hooks::LoopBudget` names it in every test-hooks build, and
 // its unit tests run in the default `cargo test`.

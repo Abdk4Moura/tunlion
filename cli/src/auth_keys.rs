@@ -1,0 +1,415 @@
+//! Auth keys (docs/design-access.md section 9): `tunlion key create`,
+//! `tunlion keys`, `tunlion key revoke`, and joining with
+//! `tunlion up --auth-key <token>`.
+//!
+//! A key is an owner-signed `AuthKey` record held in the mesh. Its token
+//! (`tlk_` plus base58 of an 8-byte key ID and a 16-byte secret) is shown once
+//! at creation and never stored, logged, or put in `--json` by `up`. The
+//! membership rules live in the access engine; this module only parses,
+//! signs, and prints.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use filament_peerloop::access_store::{PersistentAccessStore, device_id, hash_id, now_utc_secs};
+use filament_peerloop::authkey_access::{AuthKeySummary, AuthKeyToken, TLK_PREFIX, list_auth_keys, parse_key_id};
+use serde_json::{Value, json};
+use tunlion_objects::Object;
+use tunlion_owner_proof::OwnerVerifier;
+use zeroize::Zeroizing;
+
+use crate::cli_def::OwnerAuthArgs;
+use crate::exit_codes::{ExitKind, err};
+use crate::owner_proof::{open_initialized_store, persist_counter_update, sign_with_owner_auth, verifier_from_args};
+use crate::policy::interactive_allowed;
+use crate::{bail_usage, ui};
+
+/// Environment variable `up` reads an auth-key token from when no flag names one.
+pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
+
+/// How long a key lives when `--expires` is not given.
+pub(crate) const DEFAULT_EXPIRES: &str = "90d";
+
+/// How long `up --auth-key` waits for an owner-enrolled member to admit it.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The use count a key is created with: `--uses N`, `--reusable` (no count),
+/// or one use by default. Pure.
+pub(crate) fn key_uses(uses: Option<u64>, reusable: bool) -> Result<Option<u64>> {
+    match (uses, reusable) {
+        (Some(_), true) => bail_usage!("pass either --uses N or --reusable, not both"),
+        (Some(0), false) => bail_usage!("--uses must be at least 1"),
+        (Some(n), false) => Ok(Some(n)),
+        (None, true) => Ok(None),
+        (None, false) => Ok(Some(1)),
+    }
+}
+
+/// When a key made at `now` stops admitting: a duration (`30d`, `12h`) or an
+/// end time (`2026-12-31`, `"2026-12-31 18:00"`, UTC). Pure.
+pub(crate) fn key_expiry(raw: &str, now: u64) -> Result<u64> {
+    let t = raw.trim().to_ascii_lowercase();
+    let t = t.strip_prefix("until ").unwrap_or(&t).trim();
+    if let Some(secs) = crate::ask_window::duration_secs(t) {
+        return Ok(now.saturating_add(secs));
+    }
+    match crate::ask_window::parse_until(t, now) {
+        Some(end) if end > now => Ok(end),
+        Some(_) => bail_usage!("--expires {raw}: that time has already passed"),
+        None => bail_usage!(
+            "--expires {raw}: use a duration such as 30d or 12h, or a date such as 2026-12-31 (UTC)"
+        ),
+    }
+}
+
+/// Group names a key may carry: non-empty, no whitespace, at most 64 bytes,
+/// no duplicates. Pure.
+pub(crate) fn key_groups(groups: &[String]) -> Result<Vec<String>> {
+    if groups.is_empty() {
+        bail_usage!("name at least one group with --group <name>: a key-joined device reaches only what its groups are granted");
+    }
+    let mut out: Vec<String> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let g = g.trim();
+        if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) {
+            bail_usage!("invalid group name '{g}'");
+        }
+        if !out.iter().any(|x| x == g) {
+            out.push(g.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn summary_json(k: &AuthKeySummary) -> Value {
+    json!({
+        "key_id": k.key_id,
+        "groups": k.groups,
+        "uses": k.uses,
+        "used": k.used,
+        "devices": k.devices,
+        "expires": k.expires,
+        "ephemeral": k.ephemeral,
+        "revoked": k.revoked,
+        "revoked_at": k.revoked_at,
+        "expired": k.expired,
+        "open": k.open_for_joins(),
+        "signer_live": k.signer_live,
+        "created_by": k.created_by,
+        "created_on": k.created_on,
+    })
+}
+
+fn uses_text(k: &AuthKeySummary) -> String {
+    match k.uses {
+        Some(n) => format!("{}/{n} used", k.used),
+        None => format!("{} used, reusable", k.used),
+    }
+}
+
+fn state_text(k: &AuthKeySummary) -> &'static str {
+    if !k.signer_live {
+        "signer cut"
+    } else if k.revoked {
+        "revoked"
+    } else if k.expired {
+        "expired"
+    } else if !k.open_for_joins() {
+        "used up"
+    } else {
+        "open"
+    }
+}
+
+/// `tunlion key create`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn key_create_cmd(
+    groups: Vec<String>,
+    uses: Option<u64>,
+    reusable: bool,
+    expires: Option<String>,
+    ephemeral: bool,
+    auth: OwnerAuthArgs,
+    json_output: bool,
+) -> Result<()> {
+    let groups = key_groups(&groups)?;
+    let uses = key_uses(uses, reusable)?;
+    let now = now_utc_secs();
+    let expires_at = key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?;
+    if auth.challenge {
+        bail_usage!(
+            "key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
+        );
+    }
+    // A key enrols devices: like enrolment, it needs a person present. The
+    // on-disk owner-device key may sign only when this run can prompt.
+    let can_prompt = !json_output && interactive_allowed();
+    if auth.owner_device && !can_prompt {
+        return Err(err(
+            ExitKind::Denied,
+            "key create without a terminal cannot sign with the on-disk --owner-device key; run it interactively, or pass --phrase-file or --assertion-file",
+        ));
+    }
+    let config_dir = crate::settings::config_dir();
+    let verifier = verifier_from_args(&auth)?;
+    let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+    let root = *ps.store().root();
+    let token = AuthKeyToken::generate(&root)?;
+    let object = Object::AuthKey {
+        key_id: token.key_id,
+        public: token.public_key()?,
+        groups: groups.clone(),
+        uses,
+        expires: expires_at,
+        ephemeral,
+    };
+    let (signed, counter) = sign_with_owner_auth(&config_dir, object, &auth, can_prompt, &verifier)?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    persist_counter_update(&config_dir, counter)?;
+    // A running daemon starts listening for joiners of this key now.
+    let _ = crate::ctl::try_access_sync().await;
+    let key_id = filament_peerloop::access_store::key_id_str(&token.key_id);
+    let tlk = Zeroizing::new(token.encode());
+    if json_output {
+        // The one place the token is ever shown: the caller asked for the key.
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "key-create",
+            "key_id": key_id,
+            "token": tlk.as_str(),
+            "groups": groups,
+            "uses": uses,
+            "expires": expires_at,
+            "ephemeral": ephemeral,
+            "mesh_id": hash_id(&root),
+        }));
+    } else {
+        ui::say(&format!(
+            "{} Auth key {key_id} for {} ({}, expires {}{})",
+            ui::paint(ui::Tone::Ok, "ok"),
+            groups.join(", "),
+            match uses {
+                Some(n) => format!("{n} use{}", if n == 1 { "" } else { "s" }),
+                None => "reusable".to_string(),
+            },
+            crate::ask_window::end_text(expires_at),
+            if ephemeral { ", ephemeral" } else { "" },
+        ));
+        ui::say("  It is shown once. On the joining device:");
+        ui::say("    TUNLION_AUTH_KEY=<token> tunlion up");
+        ui::say("    or: tunlion up --auth-key-file <file>");
+        crate::outln!("{}", tlk.as_str());
+    }
+    Ok(())
+}
+
+/// `tunlion keys`.
+pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let keys = list_auth_keys(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "keys": keys.iter().map(summary_json).collect::<Vec<_>>(),
+        }));
+        return Ok(());
+    }
+    if keys.is_empty() {
+        ui::say("No auth keys. Create one with `tunlion key create --group <name>`.");
+        return Ok(());
+    }
+    for k in &keys {
+        ui::say(&format!(
+            "{}  {:<9} {}  {}  expires {}{}",
+            k.key_id,
+            state_text(k),
+            k.groups.join(","),
+            uses_text(k),
+            crate::ask_window::end_text(k.expires),
+            if k.ephemeral { "  ephemeral" } else { "" },
+        ));
+        for d in &k.devices {
+            ui::say(&format!("    joined: {d}"));
+        }
+    }
+    Ok(())
+}
+
+/// `tunlion key revoke <key-id>`: stops new joins. Devices that already joined
+/// stay until removed (a separate choice).
+pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_output: bool) -> Result<()> {
+    let kid = parse_key_id(key_id.trim())
+        .ok_or_else(|| err(ExitKind::Usage, "key ID must be 16 hex characters (see `tunlion keys`)"))?;
+    let config_dir = crate::settings::config_dir();
+    let verifier = verifier_from_args(&auth)?;
+    let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let known = list_auth_keys(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
+    if !known.iter().any(|k| k.key_id == filament_peerloop::access_store::key_id_str(&kid)) {
+        return Err(err(ExitKind::Usage, format!("no auth key {} here (see `tunlion keys`)", key_id.trim())));
+    }
+    let object = Object::KeyRevoke { key_id: kid, at: now_utc_secs() };
+    if auth.challenge {
+        return crate::owner_proof::print_or_json_challenge(&object, Some(&ps), &auth, &verifier, json_output, None, None);
+    }
+    // Revoking only narrows, so any owner proof may sign it.
+    let (signed, counter) = sign_with_owner_auth(&config_dir, object, &auth, true, &verifier)?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    persist_counter_update(&config_dir, counter)?;
+    let _ = crate::ctl::try_access_sync().await;
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "key-revoke",
+            "key_id": key_id.trim(),
+            "object_hash": hash_id(&signed.hash()),
+        }));
+    } else {
+        ui::say(&format!(
+            "{} Auth key {} revoked: no new device can join with it. Devices it already joined stay until you remove them.",
+            ui::paint(ui::Tone::Ok, "ok"),
+            key_id.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The auth-key token `up` was given: `--auth-key`, else `--auth-key-file`
+/// (`-` for stdin), else `TUNLION_AUTH_KEY`. `Ok(None)` when none was.
+pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option<Zeroizing<String>>> {
+    if let Some(raw) = flag {
+        return crate::authkey::clean(raw.to_string()).map(Some);
+    }
+    if let Some(path) = file {
+        let raw = if path == Path::new("-") {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+                .context("read the auth key from stdin")?;
+            s
+        } else {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read the auth key from {}", path.display()))?
+        };
+        return crate::authkey::clean(raw).map(Some);
+    }
+    match std::env::var(AUTH_KEY_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => crate::authkey::clean(raw).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Whether this device is a member only through an ephemeral auth key, so
+/// `tunlion down` should tell the mesh it is leaving.
+pub(crate) fn self_ephemeral() -> bool {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return false;
+    }
+    let (Ok(ps), Ok(self_key)) =
+        (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes())
+    else {
+        return false;
+    };
+    filament_peerloop::authkey_access::is_self_ephemeral_key_joined(
+        ps.store(),
+        &self_key,
+        ps.local_state(),
+        now_utc_secs(),
+    )
+}
+
+/// Whether some auth material is a `tlk_` token rather than an invitation.
+pub(crate) fn is_tlk(material: &str) -> bool {
+    material.trim_start().starts_with(TLK_PREFIX)
+}
+
+/// Join the mesh with a `tlk_` token before `up` serves. A device that already
+/// has an access store ignores the token. Nothing about the token is printed.
+pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    if PersistentAccessStore::exists(&config_dir) {
+        if !json_output {
+            ui::say("  this device already belongs to a mesh; the auth key was not used");
+        }
+        return Ok(());
+    }
+    let token = AuthKeyToken::parse(material)
+        .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
+    let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
+    if !json_output {
+        ui::say(&format!(
+            "  joining with auth key {} as {}",
+            filament_peerloop::access_store::key_id_str(&token.key_id),
+            &device_id(&self_key)[..16]
+        ));
+    }
+    let outcome = filament_peerloop::recv::join_authkey::join_with_authkey(
+        server,
+        &token,
+        &config_dir,
+        self_key,
+        &crate::display_name(),
+        relay,
+        JOIN_TIMEOUT,
+        crate::transport_context::for_root(&config_dir)?,
+        crate::host_impl::cli_host(),
+        crate::host_impl::cli_log(),
+    )
+    .await
+    .map_err(|e| err(ExitKind::Denied, format!("auth key join refused: {e}")))?;
+    if !json_output {
+        ui::say(&format!(
+            "  {} joined mesh {} (groups: {}{})",
+            ui::paint(ui::Tone::Ok, "ok"),
+            &hash_id(&outcome.root)[..16],
+            outcome.groups.join(", "),
+            if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_default_to_one_and_refuse_contradictions() {
+        assert_eq!(key_uses(None, false).unwrap(), Some(1));
+        assert_eq!(key_uses(None, true).unwrap(), None);
+        assert_eq!(key_uses(Some(5), false).unwrap(), Some(5));
+        assert!(key_uses(Some(5), true).is_err());
+        assert!(key_uses(Some(0), false).is_err());
+    }
+
+    #[test]
+    fn expiry_takes_durations_and_dates_and_refuses_the_past() {
+        let now = 1_800_000_000;
+        assert_eq!(key_expiry("30d", now).unwrap(), now + 30 * 86_400);
+        assert_eq!(key_expiry("12h", now).unwrap(), now + 12 * 3600);
+        assert_eq!(key_expiry("2027-03-15", now).unwrap(), 1_805_068_800);
+        assert!(key_expiry("2020-01-01", now).is_err());
+        assert!(key_expiry("soon", now).is_err());
+    }
+
+    #[test]
+    fn groups_are_required_cleaned_and_deduplicated() {
+        assert!(key_groups(&[]).is_err());
+        assert!(key_groups(&["a b".into()]).is_err());
+        assert_eq!(key_groups(&["ci".into(), "build".into(), "ci".into()]).unwrap(), vec!["build", "ci"]);
+    }
+
+    #[test]
+    fn up_token_prefers_the_flag_and_never_echoes_it() {
+        let t = up_token(Some("  tlk_abc \n"), None).unwrap().unwrap();
+        assert_eq!(t.as_str(), "tlk_abc");
+        assert!(is_tlk("tlk_abc"));
+        assert!(!is_tlk("tlinv1-abc"));
+        let e = up_token(Some("   "), None).unwrap_err().to_string();
+        assert!(!e.contains("tlk_"));
+    }
+}
