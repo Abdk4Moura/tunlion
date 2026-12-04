@@ -23,6 +23,14 @@ export class PakeSession {
      */
     finish(peer_msg: Uint8Array, peer_ek: Uint8Array): string;
     /**
+     * Vector seam: [`PakeSession::finish_js`] with fixed encapsulation coins.
+     */
+    finishWithCoins(peer_msg: Uint8Array, peer_ek: Uint8Array, coins: Uint8Array): string;
+    /**
+     * Vector seam: a session whose randomness comes from a 32-byte seed.
+     */
+    static fromSeed(password: Uint8Array, nameplate: Uint8Array, seed: Uint8Array): PakeSession;
+    /**
      * Whether the peer's element was consumed.
      */
     hasK(): boolean;
@@ -89,6 +97,8 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_pakesession_free: (a: number, b: number) => void;
     readonly pakesession_new: (a: number, b: number, c: number, d: number) => number;
+    readonly pakesession_fromSeed: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly pakesession_finishWithCoins: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly pakesession_message: (a: number) => [number, number];
     readonly pakesession_kemKey: (a: number) => [number, number];
     readonly pakesession_finish: (a: number, b: number, c: number, d: number, e: number) => [number, number];
@@ -110,6 +120,7 @@ export interface InitOutput {
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
