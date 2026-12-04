@@ -6386,3 +6386,47 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
         );
     }
 }
+
+/// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
+/// `negotiated_group`) puts an `expect` on the key exchange group inside
+/// `handshake_data()`. On an ESTABLISHED connection the group is always
+/// there; on a server mid-handshake (after a HelloRetryRequest) it is not, so
+/// a `Connecting::handshake_data` call would let a hostile client panic the
+/// endpoint task. Feature unification applies it to every quinn connection
+/// in the binary, so every call site is pinned here: a new one fails this
+/// test until someone checks it runs on an established `quinn::Connection`
+/// only. It lives in the CLI's tests so no library crate's tests read files
+/// outside that crate.
+#[test]
+fn handshake_data_is_read_only_on_established_connections() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let needle = [".handshake", "_data("].concat();
+    let mut sites = Vec::new();
+    let mut stack = vec![root.join("crates"), root.join("cli/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("cli/src/tests.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(&needle) && !line.trim_start().starts_with("//") {
+                        sites.push(format!("{}:{}", p.strip_prefix(&root).unwrap().display(), i + 1));
+                    }
+                }
+            }
+        }
+    }
+    sites.sort();
+    let files: Vec<&str> = sites.iter().map(|s| s.rsplit_once(':').unwrap().0).collect();
+    assert_eq!(
+        files,
+        ["crates/filament-transport/src/direct/handshake.rs", "crates/filament-transport/src/lan.rs"],
+        "every handshake_data() call must be on an established quinn::Connection: {sites:?}"
+    );
+}
