@@ -1778,6 +1778,24 @@ fn reset_leaves_no_inbox_marker() {
     assert!(!left, "reset kept {}", marker.display());
 }
 
+/// #925: `join ... --yes` on a terminal stopped at "Keep this device
+/// reachable...?" (and the invitation path at "Press Enter to join"). On join,
+/// `--yes` is the scripted spelling, so the run asks nothing; on the commands
+/// it confirms, it still only confirms and leaves the terminal interactive.
+#[test]
+fn join_yes_asks_nothing_and_other_yes_still_only_confirms() {
+    use clap::Parser;
+    let opted_out = |argv: &[&str]| crate::opts_out_of_prompts(&crate::Cli::try_parse_from(argv).unwrap());
+    assert!(opted_out(&["tunlion", "join", "--invite-file", "inv.key", "--yes"]));
+    assert!(opted_out(&["tunlion", "join", "comic-otter-1950", "-y"]));
+    assert!(opted_out(&["tunlion", "--yes", "join", "tljoin1-abc"]));
+    assert!(!opted_out(&["tunlion", "join", "--invite-file", "inv.key"]), "no --yes: the join may ask");
+    for argv in [&["tunlion", "down", "--yes"][..], &["tunlion", "reset", "-y"], &["tunlion", "init", "--yes"]] {
+        assert!(!opted_out(argv), "{argv:?}: --yes confirms, it does not close the terminal");
+    }
+    assert!(opted_out(&["tunlion", "join", "--invite-file", "inv.key", "--json"]));
+}
+
 #[test]
 fn confirm_non_interactive_without_yes_fails() {
     let caps = UiCapability {
