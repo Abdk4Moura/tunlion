@@ -2,7 +2,12 @@
 
 > Tunlion grew out of an earlier project called filament. It is a separate tool now, with its own config, service, and command names, so the two can be installed side by side.
 
-**Say a code, get a shell on your machine from any browser.** Give anyone access to your machine by saying a one-time code. They need a browser, not an account. Access expires when you say, and no company in the middle holds the keys.
+**Your own private network, like Tailscale, but with no account and no company in the middle.** And the easiest way to let someone else in: they open a browser, you say a code, and access ends by itself.
+
+- **Guests need nothing installed and no account:** a browser and a spoken one-time code are enough.
+- **Access ends on its own:** grants carry an expiry, and you can revoke any device. Freezing a lost device is coming (see below).
+- **Keys for AI agents and CI:** `tunlion add --for runner` gives a short-lived box its own scoped, expiring key instead of your SSH key.
+- **No account, self-hostable, MIT-licensed clients.**
 
 **Live:** [tunlion.autumated.com](https://tunlion.autumated.com)
 
@@ -91,7 +96,7 @@ Every command that matters to a script supports `--json` and documented exit cod
 - **Self-hostable stack:** Flask-SocketIO signaling, optional Redis, and coturn in [deploy/](deploy/README.md).
 
 **Coming (in progress):**
-- **Two-layer access with passkey owner proof:** keep device-layer access frictionless while requiring passkeys or security keys for fleet-wide owner actions.
+- **Two-layer access with passkey owner proof:** keep device-layer access frictionless while requiring passkeys or security keys for fleet-wide owner actions such as freezing a lost device.
 - **Mesh-backed auth keys:** short (~35 character) enrollment keys with no central server.
 - **Groups, fleet posture, and access requests:** per-group rules, a stateful inbound network filter, and one-tap temporary access requests.
 - **Native desktop window:** unified desktop UI for devices, rules, and requests.

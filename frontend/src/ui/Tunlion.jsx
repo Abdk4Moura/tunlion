@@ -1069,21 +1069,21 @@ export default function Tunlion(props) {
       <Section T={T}>How it works</Section>
       <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>A browser, not an account</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Your own private network</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Open this page, say a one-time code, and connect. Send files or open a live shell from any browser, with nothing installed on the other side.
+            Pair your machines once and reach them by name: shell, files, ports, and folders, peer to peer. No account, and signaling cannot read your traffic. Self-host the whole stack.
           </span>
         </div>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Access expires when you say</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Guests need only a browser</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Grant file, shell, or port access with an expiry in the CLI or revoke it anytime. Coming: passkey owner proof, auth keys, groups, and access requests.
+            Open this page, say a one-time code, and connect. Send files or open a live shell, with nothing installed and no account on the other side.
           </span>
         </div>
         <div style={{ padding: '14px 16px', borderRadius: 8, border: '1px solid ' + T.rule, background: T.surf, display: 'grid', gap: 6, alignContent: 'start' }}>
-          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>No central keys</b>
+          <b style={{ fontSize: 14.5, lineHeight: 1.3 }}>Access ends by itself</b>
           <span style={{ fontSize: 13.5, color: T.sub, lineHeight: 1.5 }}>
-            Signaling only introduces your devices and cannot read your traffic. Keys stay on your hardware, and the whole stack self-hosts.
+            Grants carry an expiry and can be revoked anytime. Give AI agents and CI boxes scoped, expiring keys instead of your SSH key. Coming: passkey owner proof and freezing a lost device.
           </span>
         </div>
       </div>
@@ -1132,10 +1132,10 @@ export default function Tunlion(props) {
         <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1.05fr 1fr', gap: narrow ? 16 : 24, alignItems: 'start' }}>
           <div style={{ display: 'grid', gap: 8 }}>
             <h1 style={{ margin: 0, fontSize: narrow ? 24 : 30, lineHeight: 1.15, letterSpacing: '-.015em', fontWeight: 600, textWrap: 'balance' }}>
-              {knownDevices.length ? 'Welcome back' : 'Give anyone access to your machine by saying a code.'}
+              {knownDevices.length ? 'Welcome back' : 'Your devices, one private network. Anyone else, one spoken code away.'}
             </h1>
             <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: T.sub }}>
-              They need a browser, not an account. Send files, open a shell, or forward ports peer to peer. Access expires when you say, and no company in the middle holds the keys.
+              Like Tailscale, but with no account and no company in the middle. To let someone in, they open a browser, you say a code, and access ends by itself.
             </p>
           </div>
           <div style={{ padding: '14px 16px', borderRadius: 10, border: '1px solid ' + T.rule, background: T.surf }}>
