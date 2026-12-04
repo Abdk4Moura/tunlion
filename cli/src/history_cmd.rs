@@ -13,7 +13,7 @@ use serde_json::json;
 use tunlion_objects::Object;
 use tunlion_owner_proof::OwnerVerifier;
 
-use crate::access_target::{label, resolve_device};
+use crate::access_target::{label, resolve_device, shown};
 use crate::owner_proof::open_initialized_store;
 use crate::ui;
 
@@ -33,7 +33,7 @@ pub(crate) fn history_cmd(device: Option<String>, json_out: bool) -> Result<()> 
         let s = ps.store().get(&links[i].hash)?;
         match &s.object {
             Object::History { seq, at, subject, verb, outcome, .. } => {
-                Some((*seq, *at, label(subject), verb.clone(), outcome.clone()))
+                Some((*seq, *at, label(subject), shown(verb), shown(outcome)))
             }
             _ => None,
         }

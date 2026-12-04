@@ -773,7 +773,9 @@ pub fn cut_devices(
 /// names that the engine cuts, and each device an `Enrol` or a `Redeem`
 /// names that is no longer a member (its enrolments, or the auth key it
 /// joined with, were signed by keys that no longer count, such as an owner
-/// key on a frozen device, or they ended). The local
+/// key on a frozen device, or they ended) and that this device holds no live
+/// introduction of (an outsider with a live pair stays: the engine still
+/// counts its pair grants). The local
 /// device is listed only when a freeze or removal cuts it.
 pub fn all_cut_devices(
     store: &Store,
@@ -809,10 +811,16 @@ pub fn all_cut_devices(
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let mut out: BTreeSet<DeviceKey> = named.into_iter().filter(|d| !engine.device_ok(&device_id(d))).collect();
+    // A device that is no longer a member but that this device still holds a
+    // live introduction of is an outsider the engine counts: its pair grants
+    // still apply, so its link stays.
+    let introduced = |d: &DeviceKey| {
+        local_device.is_some_and(|me| engine.intro_until(&device_id(me), &device_id(d)) > now.min(i64::MAX as u64) as i64)
+    };
     out.extend(
         enrolled
             .into_iter()
-            .filter(|d| Some(d) != local_device && !engine.in_mesh(&device_id(d))),
+            .filter(|d| Some(d) != local_device && !engine.in_mesh(&device_id(d)) && !introduced(d)),
     );
     out.into_iter().collect()
 }
@@ -850,8 +858,8 @@ impl GrantRow {
     }
 }
 
-/// Every grant held, signed on its own or as a batch item, named as a revoke
-/// names it, in name order. Pure.
+/// Every grant held, signed on its own, as a batch item, or by answering a
+/// request, named as a revoke names it, in name order. Pure.
 pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<GrantRow> {
     let now = effective_now(clock_now, store, local_device, local_state);
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
@@ -876,12 +884,19 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     }
                 }
             }
+            // A grant made by answering a request (named by the answer).
+            Object::Answer { request, scope: Some(g) }
+                if matches!(store.get(request).map(|r| &r.object), Some(Object::Request { .. })) =>
+            {
+                named.insert(*h, (g.clone(), s.signer.clone()));
+            }
             _ => {}
         }
     }
     named
         .into_iter()
         .map(|(name, (grant, signer))| {
+            // An answer signs as `Either`, like a grant.
             let converted = signer_for(&signer, Kind::Grant, &creds).and_then(|sg| {
                 let live = match &sg {
                     AccessSigner::Device(d) => engine.device_ok(d),
@@ -4808,7 +4823,7 @@ mod tests {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let root = owner_fingerprint(&phrase_pk);
-        let (_, srv) = gen_ed25519();
+        let (srv_kp, srv) = gen_ed25519();
         let (_, mac) = gen_ed25519();
         let (okmac_kp, okmac_pub) = gen_ed25519();
         let (_, x1) = gen_ed25519();
@@ -4873,6 +4888,12 @@ mod tests {
         ps2.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
         assert!(cuts2(&ps2).contains(&runner), "a device joined with a key the frozen device's key made");
 
+        // x1 also paired with srv (a live introduction): it stays linked as an
+        // outsider, although it is no longer a member
+        ps.insert_signed(&sign_ed(&srv_kp, Object::Pair { subject: x1, until: None, introduced_by: None })).unwrap();
+        assert!(!cuts(&ps).contains(&x1), "a live pair keeps an ex-member's link");
+        assert!(cuts(&ps).contains(&mac), "a freeze still cuts whatever pairs it holds");
+
         // the owner keeps x1 by re-signing its enrolment: it is a member again
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
         assert!(!cuts(&ps).contains(&x1));
@@ -4902,6 +4923,7 @@ mod tests {
             },
         ))
         .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
         for d in [srv, laptop, mac, phone] {
             ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
         }

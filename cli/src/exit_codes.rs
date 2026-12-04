@@ -106,11 +106,16 @@ pub(crate) enum ExitKind {
     /// reason `no_space`): the fix is on this machine, and retrying after
     /// freeing space works with the same command line.
     LocalResource,
+    /// An owner-proof change was queued, not signed: no person was at the
+    /// prompt (no terminal, `--json` or `--yes`). It waits in `tunlion
+    /// pending` until a person confirms it. Its `--json` result says
+    /// `"queued": true`.
+    Queued,
 }
 
 impl ExitKind {
     #[cfg(test)]
-    pub(crate) const ALL: [ExitKind; 11] = [
+    pub(crate) const ALL: [ExitKind; 12] = [
         ExitKind::Other,
         ExitKind::Usage,
         ExitKind::UnknownDevice,
@@ -122,6 +127,7 @@ impl ExitKind {
         ExitKind::NoIdentity,
         ExitKind::LocalResource,
         ExitKind::TlsCertificate,
+        ExitKind::Queued,
     ];
 
     pub(crate) fn code(self) -> i32 {
@@ -137,6 +143,7 @@ impl ExitKind {
             ExitKind::NoIdentity => 9,
             ExitKind::LocalResource => 12,
             ExitKind::TlsCertificate => 13,
+            ExitKind::Queued => 17,
         }
     }
 
@@ -154,6 +161,7 @@ impl ExitKind {
             ExitKind::NoIdentity => "no_identity",
             ExitKind::LocalResource => "local_resource",
             ExitKind::TlsCertificate => "tls_certificate",
+            ExitKind::Queued => "queued",
         }
     }
 }

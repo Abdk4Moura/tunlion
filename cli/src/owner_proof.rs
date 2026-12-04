@@ -246,7 +246,13 @@ pub(crate) fn build_batch_plan(
     Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
 }
 
+/// One line for an object on a confirming screen, safe to print (see
+/// [`crate::access_target::shown`]).
 pub(crate) fn describe_object(obj: &Object) -> String {
+    crate::access_target::shown(&describe_object_raw(obj))
+}
+
+fn describe_object_raw(obj: &Object) -> String {
     let short_dev = |dk: &DeviceKey| -> String {
         let h = device_id(dk);
         h[..8].to_string()
@@ -298,8 +304,8 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         // The full key: the person confirming compares it with the joining
         // device's own screen.
         Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
-        Object::Remove { device } => format!("remove device {}", short_dev(device)),
-        Object::Freeze { device } => format!("freeze {}", short_dev(device)),
+        Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
+        Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
         Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
         Object::SvcTag { device, service, group } => {
@@ -322,7 +328,7 @@ pub(crate) fn describe_object(obj: &Object) -> String {
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!("never {v} on {}", short_dev(device))
+            format!("never {v} on {}", device_id(device))
         }
         Object::Exception { device, subject, verb, until } => {
             let v = match verb {
@@ -1328,8 +1334,16 @@ fn validate_accept_join_policy(
 /// Only with a person at the prompt, whatever the batch holds: without one (no
 /// terminal or `--yes`) the key on disk would sign for whoever runs the
 /// command, so it needs a passkey assertion or the phrase.
-fn pending_confirm_allows_rank1(interactive: bool, yes: bool) -> bool {
-    interactive && !yes
+fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
+    let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
+    interactive && !yes && !resigns_cut_narrowing(&objects)
+}
+
+/// A removal that re-signs kept freezes or removals (the removal screen's
+/// keep): those are re-signed at rank 2 only (design section 4). Pure.
+fn resigns_cut_narrowing(objects: &[Object]) -> bool {
+    objects.iter().any(|o| matches!(o, Object::Remove { .. }))
+        && objects.iter().filter(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. })).count() >= 2
 }
 
 /// What to do with one verified joiner.
@@ -3634,7 +3648,7 @@ pub(crate) async fn pending_cmd(
                     &config_dir,
                     plan.batch_object.clone(),
                     &auth,
-                    pending_confirm_allows_rank1(interactive, yes),
+                    pending_confirm_allows_rank1(&plan.items, interactive, yes),
                     &verifier,
                 )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -4443,10 +4457,19 @@ mod tests {
         // Every batch kind: the on-disk rank-1 key signs only with a person at
         // the prompt. Unattended, only a passkey assertion or the phrase on
         // stdin can confirm.
-        assert!(pending_confirm_allows_rank1(true, false));
-        assert!(!pending_confirm_allows_rank1(true, true));
-        assert!(!pending_confirm_allows_rank1(false, false));
-        assert!(!pending_confirm_allows_rank1(false, true));
+        let (_kp, me) = gen_ed();
+        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: "g".into() } }];
+        assert!(pending_confirm_allows_rank1(&tag, true, false));
+        assert!(!pending_confirm_allows_rank1(&tag, true, true));
+        assert!(!pending_confirm_allows_rank1(&tag, false, false));
+        assert!(!pending_confirm_allows_rank1(&tag, false, true));
+        // a removal that re-signs a kept freeze needs rank 2, even at the prompt
+        let keep = vec![
+            BatchItem { queued_by: me, object: Object::Remove { device: [1; 32] } },
+            BatchItem { queued_by: me, object: Object::Freeze { device: [2; 32] } },
+        ];
+        assert!(!pending_confirm_allows_rank1(&keep, true, false));
+        assert!(pending_confirm_allows_rank1(&keep[..1], true, false));
     }
 
     #[test]

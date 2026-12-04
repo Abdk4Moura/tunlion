@@ -806,6 +806,15 @@ fn device_key_hex(config_dir: &Path) -> String {
 
 /// Run the tunlion CLI on `config_dir`, feeding `stdin`, and require success.
 fn access_cli(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>) {
+    access_cli_ok(bin, config_dir, args, stdin, &[0]);
+}
+
+/// An owner-proof command run here queues (exit 17) instead of signing.
+fn access_cli_queued(bin: &Path, config_dir: &Path, args: &[&str]) {
+    access_cli_ok(bin, config_dir, args, None, &[17]);
+}
+
+fn access_cli_ok(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>, codes: &[i32]) {
     let mut c = Command::new(bin);
     c.env("TUNLION_CONFIG_DIR", config_dir)
         .args(args)
@@ -818,10 +827,11 @@ fn access_cli(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>
     }
     let out = child.wait_with_output().expect("wait");
     assert!(
-        out.status.success(),
-        "`tunlion {}` on {} failed: {}{}",
+        out.status.code().is_some_and(|c| codes.contains(&c)),
+        "`tunlion {}` on {} exited {:?}: {}{}",
         args.join(" "),
         config_dir.display(),
+        out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -860,7 +870,7 @@ fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str
     let me = device_key_hex(config_dir);
     let subject = device_key_hex(subject_dir);
     // Queued for owner proof (no prompt here).
-    access_cli(bin, config_dir, &["enrol", &subject, "--json"], None);
+    access_cli_queued(bin, config_dir, &["enrol", &subject, "--json"]);
     // A grant on this device is this device's own to sign.
     for verb in verbs {
         access_cli(bin, config_dir, &["grant", &subject, verb, "--on", &me, "--json"], None);
@@ -872,7 +882,7 @@ fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str
 fn access_freeze(bin: &Path, config_dir: &Path, subject_dir: &Path) {
     let phrase = access_root(bin, config_dir);
     let subject = device_key_hex(subject_dir);
-    access_cli(bin, config_dir, &["freeze", &subject, "--json"], None);
+    access_cli_queued(bin, config_dir, &["freeze", &subject, "--json"]);
     access_confirm(bin, config_dir, &phrase);
 }
 

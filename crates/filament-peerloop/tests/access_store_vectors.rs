@@ -888,6 +888,14 @@ fn history_views_match_the_model() {
         let held = c["held"].as_array().map(|h| Head { len: h[0].as_u64().unwrap(), hash: h32(h[1].as_str().unwrap()) });
         let v = history_view(&links, held);
         assert_eq!(v.counted.len() as u64, c["counted"].as_u64().unwrap(), "case {n}: {c}");
+        let want_entries: Vec<(u64, Hash)> = c["counted_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e[0].as_u64().unwrap(), h32(e[1].as_str().unwrap())))
+            .collect();
+        let got_entries: Vec<(u64, Hash)> = v.counted.iter().map(|&i| (links[i].seq, links[i].hash)).collect();
+        assert_eq!(got_entries, want_entries, "case {n}: the counted entries are the model's, not only as many");
         let want = c["alert"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap()));
         assert_eq!(v.alert.map(|(k, s)| (k.to_string(), s)), want, "case {n}: {c}");
     }

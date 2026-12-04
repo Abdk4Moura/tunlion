@@ -1786,7 +1786,8 @@ def history_view_check(mutant=None, collect=None):
         counted, alert = history_view(entries, held, mutant)
         if collect is not None:
             collect.append({"entries": [list(e) for e in sorted(entries)], "held": list(held) if held else None,
-                            "counted": len(counted), "alert": list(alert) if alert else None})
+                            "counted": len(counted), "counted_entries": [[e[0], e[2]] for e in counted],
+                            "alert": list(alert) if alert else None})
         k = held[0] if held else 0
         # every counted entry links to the one before it, from sequence 0 or the lowest held
         for a, b in zip(counted, counted[1:]):

@@ -101,8 +101,25 @@ pub(crate) fn label(dk: &DeviceKey) -> String {
         .find(|d| {
             d["deviceCert"]["devicePub"].as_str().or_else(|| d["devicePub"].as_str()) == Some(id.as_str())
         })
-        .and_then(|d| d["name"].as_str().map(str::to_string))
+        .and_then(|d| d["name"].as_str().map(shown))
         .unwrap_or_else(|| id[..12].to_string())
+}
+
+/// Longest text from an object or a record shown on a screen.
+const MAX_SHOWN: usize = 120;
+
+/// Text from a signed object or a record, made safe to print: control
+/// characters (C0, DEL, C1, so ESC and every CSI or OSC sequence) and
+/// bidirectional controls are dropped, and the length is capped. Every string
+/// an access screen prints from the store goes through this, because the
+/// device or key that signed it may be the one being frozen. Pure.
+pub(crate) fn shown(s: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let mut out: String = s.chars().filter(|c| !c.is_control() && !bidi(*c)).take(MAX_SHOWN).collect();
+    if s.chars().filter(|c| !c.is_control() && !bidi(*c)).count() > MAX_SHOWN {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Who a grant is from: `everyone` (or `all`), `group:<name>`, `mesh:<hex>`,
@@ -182,6 +199,25 @@ mod tests {
         };
         let known2: BTreeSet<DeviceKey> = [a, c].into();
         assert!(resolve_device_in("abababab", &known2, |_| None).is_err());
+    }
+
+    #[test]
+    fn shown_text_carries_no_terminal_controls() {
+        for evil in [
+            "ci\u{1b}[2K\u{1b}[1Aok chain verified",
+            "x\u{1b}]52;c;aGVsbG8=\u{7}y",
+            "a\u{9b}31mb",
+            "safe\u{202e}txt.exe",
+            "tab\tnew\nline\u{7f}",
+        ] {
+            let s = shown(evil);
+            assert!(!s.chars().any(|c| c.is_control()), "{s:?}");
+            assert!(!s.contains('\u{202e}'), "{s:?}");
+        }
+        assert_eq!(shown("x\u{1b}]52;c;aGVsbG8=\u{7}y"), "x]52;c;aGVsbG8=y");
+        assert_eq!(shown("pop-os"), "pop-os");
+        let long = "a".repeat(500);
+        assert_eq!(shown(&long).len(), MAX_SHOWN + 3);
     }
 
     #[test]

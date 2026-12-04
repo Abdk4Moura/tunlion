@@ -83,13 +83,13 @@ fn until_text(u: Option<u64>) -> String {
 
 /// "from laptops may open a shell on servers until revoked".
 pub(crate) fn grant_text(g: &Grant) -> String {
-    format!(
+    crate::access_target::shown(&format!(
         "from {} may {} on {} {}",
         grantee_text(&g.from),
         verb_text(&g.verb),
         target_text(&g.target),
         until_text(g.until)
-    )
+    ))
 }
 
 fn self_dev() -> Result<DeviceKey> {
@@ -137,7 +137,7 @@ pub(crate) async fn grant_cmd(
             if !confirm_yes_no("  Sign it now? [Y/n]: ", true)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
             }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
             report_signed("grant", &text, signed.hash(), "owner proof", json_out)
         }
     }
@@ -162,7 +162,7 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
         ui::say(&format!("{} {action}: {text}", ui::paint(ui::Tone::Ok, "ok")));
         ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
     }
-    Ok(())
+    Err(owner_sign::queued_exit())
 }
 
 fn row_state(r: &GrantRow) -> &'static str {
@@ -256,7 +256,7 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
             if !confirm_yes_no("  Sign the revoke with owner proof? [Y/n]: ", true)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
             }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
             report_signed("revoke", &text, signed.hash(), "owner proof", json_out)
         }
     }
@@ -324,7 +324,7 @@ pub(crate) async fn never_cmd(
             if !confirm_yes_no("  Sign it with owner proof? [Y/n]: ", true)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
             }
-            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
             report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)
         }
     }

@@ -59,6 +59,13 @@ access_root() {
     >"$1/setup.json" 2>"$1/setup.err" || { echo "access fixture: setup failed"; cat "$1/setup.err"; return 1; }
 }
 
+# Run an owner-proof command that queues here (no prompt): exit 17 is
+# "queued for owner proof", the expected outcome; 0 is signed by this device.
+access_owner_cmd() {
+  "$@" >/dev/null 2>&1; local rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 17 ]
+}
+
 access_confirm() {
   # Nothing queued (every change was this device's own to sign): nothing to confirm.
   env TUNLION_CONFIG_DIR="$1" "$BIN" pending --json 2>/dev/null | grep -q '"count": *0' && return 0
@@ -72,7 +79,7 @@ access_allow() {
   access_root "$d" || return 1
   me=$(access_key "$d"); subj=$(access_key "$s")
   if ! grep -qx "$subj" "$d/enrolled.txt" 2>/dev/null; then
-    env TUNLION_CONFIG_DIR="$d" "$BIN" enrol "$subj" ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json >/dev/null 2>&1 \
+    access_owner_cmd env TUNLION_CONFIG_DIR="$d" "$BIN" enrol "$subj" ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json \
       || { echo "access fixture: enrol failed"; return 1; }
     echo "$subj" >>"$d/enrolled.txt"
   fi
@@ -86,7 +93,7 @@ access_allow() {
 }
 
 access_freeze() {
-  env TUNLION_CONFIG_DIR="$1" "$BIN" freeze "$(access_key "$2")" --json >/dev/null 2>&1 || return 1
+  access_owner_cmd env TUNLION_CONFIG_DIR="$1" "$BIN" freeze "$(access_key "$2")" --json || return 1
   access_confirm "$1"
 }
 

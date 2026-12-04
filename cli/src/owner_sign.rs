@@ -79,17 +79,18 @@ pub(crate) fn names(object: &Object, signer: &PublicKey, hash: Hash) -> Vec<Hash
 }
 
 /// Sign `objects` with owner proof (one confirmation) and record them.
-/// Returns the signed object.
+/// `allow_rank1` false refuses the owner-device key. Returns the signed object.
 pub(crate) async fn sign_now(
     ps: &mut PersistentAccessStore,
     objects: &[Object],
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
+    allow_rank1: bool,
 ) -> Result<Signed> {
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = sign_with_owner_auth(&config_dir, object, auth, true, &verifier)?;
+    let (signed, counter) = sign_with_owner_auth(&config_dir, object, auth, allow_rank1, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;
@@ -137,6 +138,12 @@ pub(crate) async fn sign_as_device(ps: &mut PersistentAccessStore, object: Objec
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     let _ = crate::ctl::try_access_sync().await;
     Ok(signed)
+}
+
+/// What a queued run returns after printing its result: exit 17, nothing
+/// more printed. Not signed is not done.
+pub(crate) fn queued_exit() -> anyhow::Error {
+    crate::exit_codes::reported_because(ExitKind::Queued, "queued for owner confirmation")
 }
 
 /// The one-line note a queued change prints.

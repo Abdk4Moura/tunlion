@@ -152,9 +152,10 @@ jobs:
           # open, so ExitCode is still readable after the process has gone.
           # Who may open a shell here is the access engine's decision. MISSING
           # STEP: this worker's access store must hold a shell grant to the
-          # minting host (HOST_NAME). No unattended command signs one on a
-          # worker yet (`tunlion grant ... --on` needs owner proof), so until one
-          # lands, exec from the host is refused here.
+          # minting host (HOST_NAME). The worker can sign that grant itself,
+          # unattended (`tunlion grant <host-key> shell`, device layer), once
+          # it holds an access store (it joined the mesh); until then, exec
+          # from the host is refused here.
           $p = Start-Process -FilePath tunlion.exe -NoNewWindow -PassThru `
             -ArgumentList @('up', '--detach', '--userspace', '--dir', (Join-Path $root 'inbox'), '--no-interactive') `
             -RedirectStandardOutput $out -RedirectStandardError $err
