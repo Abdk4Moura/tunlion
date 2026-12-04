@@ -69,7 +69,7 @@ pub(crate) const SPECS: &[Spec] = &[
     },
     Spec {
         path: "ask",
-        examples: &["tunlion ask pop-os shell --for 1h", "tunlion ask pop-os/jellyfin --for 2h --note \"movie night\""],
+        examples: &["tunlion ask pop-os shell --for 1h", "tunlion ask pop-os/jellyfin --for 2h --note movie-night"],
         prompts: &[],
         json: &[("action", "\"ask\""), ("request_id", "the request's id (hash)"), ("until", "end time asked for")],
     },
@@ -103,7 +103,7 @@ pub(crate) const SPECS: &[Spec] = &[
     },
     Spec {
         path: "schema",
-        examples: &["tunlion schema", "tunlion schema | jq '.commands[].path'"],
+        examples: &["tunlion schema"],
         prompts: &[],
         json: &[("commands", "every command: path, about, args, json, prompts, examples"), ("verbs", "rule verbs"), ("targets", "rule target forms"), ("exit_codes", "code, name, meaning")],
     },
