@@ -355,6 +355,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             "  {} up (pid {pid})",
             ui::paint(ui::Tone::Ok, ui::glyph_ok())
         )),
+        // Said above: it left, and `up` refuses here.
+        None if crate::auth_keys::departed_at().is_some() => ui::say(&format!(
+            "  {} not running",
+            ui::paint(ui::Tone::Dim, "·")
+        )),
         None => ui::say(&format!(
             "  {} not running, start with: tunlion up",
             ui::paint(ui::Tone::Dim, "·")
@@ -491,11 +496,13 @@ pub(crate) fn status_error(code: i32, pid: Option<u32>) -> Value {
     }
 }
 
-/// What this device should hear when it has no membership because it LEFT
-/// its mesh (an ephemeral `down`): `departed`, not "run init". Pure.
+/// What this device should hear when it LEFT its mesh (an ephemeral
+/// `down`): `departed`, whether a daemon runs or not, never "run init" or
+/// "start it with `tunlion up`" (which refuses there). The exit code stays
+/// the status code. Pure.
 pub(crate) fn departed_error(error: Value, departed_at: Option<u64>) -> Value {
     match departed_at {
-        Some(at) if error["code"] == json!("no_identity") => json!({
+        Some(at) if !error.is_null() => json!({
             "code": "departed",
             "exit": error["exit"].clone(),
             "message": crate::auth_keys::KEY_DEVICE_LEFT,
@@ -568,6 +575,10 @@ mod status_exit_tests {
         assert_eq!(d["code"], serde_json::json!("departed"));
         assert_eq!(d["exit"], serde_json::json!(9));
         assert_eq!(super::departed_error(e.clone(), None), e);
+        // No daemon on a departed dir: departed too, with the status exit.
+        let down = super::departed_error(super::status_error(super::STATUS_NOT_RUNNING, None), Some(5));
+        assert_eq!(down["code"], serde_json::json!("departed"));
+        assert_eq!(down["exit"], serde_json::json!(super::STATUS_NOT_RUNNING));
         assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
     }
 

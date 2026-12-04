@@ -157,6 +157,17 @@ pub(crate) fn remedy_with(
             ),
             None,
         ),
+        // What the access rested on ended: a key membership (a runner that
+        // left, a key that expired, an admission that lapsed), an enrolment
+        // or an introduction. Nothing to run on THIS device, and never a
+        // reset: this device may be an enrolled member (do-vm), and a reset
+        // would wipe it. The owner restores access, or a new runner joins.
+        Code::MembershipEnded => (
+            format!(
+                "what this access rested on has ended on '{peer}': a membership through an auth key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof."
+            ),
+            None,
+        ),
         // A grant is a signed object now: on that device, or with owner
         // proof (`tunlion pending add grant`); the command that names it for
         // one device lands with the grant verbs.
@@ -360,7 +371,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 9] = [
+    const ALL: [Code; 10] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -370,7 +381,29 @@ mod tests {
         Code::UserDropUnavailable,
         Code::Unrecognized,
         Code::Expired,
+        Code::MembershipEnded,
     ];
+
+    /// An ended membership (a key member that left, expired or lapsed; an
+    /// ended enrolment or introduction) is refused with its own code, and its
+    /// remedy never tells the asking device to reset or join again: that
+    /// device may be an enrolled member, and a reset would wipe it.
+    #[test]
+    fn an_ended_membership_never_advises_a_reset() {
+        let r = Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
+            "shell",
+            Some("dovm".into()),
+        );
+        assert_eq!(r.code, Code::MembershipEnded);
+        assert_eq!(code_from_reason(&r.reason), Some(Code::MembershipEnded));
+        let (text, cmd) = remedy_from_reason(r.code, "e6d8ea7639d488fdb004", "dovm", &r.reason);
+        assert!(cmd.is_none());
+        for bad in ["reset", "join --invite-file", "invitation", "tunlion down"] {
+            assert!(!text.contains(bad), "{bad}: {text}");
+        }
+        assert!(text.contains("e6d8ea7639d488fdb004"), "{text}");
+    }
 
     #[test]
     fn a_missing_grant_is_not_reported_as_serving_off() {

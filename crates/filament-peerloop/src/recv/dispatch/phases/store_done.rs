@@ -1379,6 +1379,7 @@ async fn evict_lapsed_devices(
             let f = json!({
                 "type": crate::authkey_access::AUTHKEY_DENY_TYPE,
                 "reason": reason,
+                "code": crate::refusal::Code::MembershipEnded.as_wire(),
             });
             doomed.push((pid.clone(), l.shown().to_string(), f));
         }

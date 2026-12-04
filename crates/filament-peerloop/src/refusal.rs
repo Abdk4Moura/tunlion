@@ -57,6 +57,10 @@ pub const CEILING_REASON: &str = "this capability is outside the device's invita
 /// with [`EXPIRED_PREFIX`], which is what an initiator recognises.
 pub const EXPIRED_PREFIX: &str = "access expired";
 
+/// Canonical words for [`Code::MembershipEnded`], first in its reason.
+pub const MEMBERSHIP_ENDED_REASON: &str =
+    "membership ended: the membership, enrolment or introduction this access rested on has ended";
+
 /// The canonical expiry reason, naming WHEN in UTC to the second.
 pub fn expired_reason(at: u64) -> String {
     let when = chrono::DateTime::from_timestamp(at as i64, 0)
@@ -144,6 +148,11 @@ pub enum Code {
     /// The fix is a fresh invitation from the owner, never a grant or a wider
     /// ceiling.
     Expired,
+    /// What this access rested on has ended: a key membership (the device
+    /// left, its key expired, its admission lapsed), an enrolment, or an
+    /// introduction (the engine's `Cascade`). Not an invitation's end: the
+    /// remedy is never a reset and a new invitation on the asking device.
+    MembershipEnded,
 }
 
 /// What the acceptor knows about the invitation that ended, so the initiator
@@ -245,6 +254,7 @@ impl Code {
             Code::UserDropUnavailable => "user-drop-unavailable",
             Code::Unrecognized => "not-recognized",
             Code::Expired => "expired",
+            Code::MembershipEnded => "membership-ended",
         }
     }
 
@@ -259,6 +269,7 @@ impl Code {
             "user-drop-unavailable" => Code::UserDropUnavailable,
             "not-recognized" => Code::Unrecognized,
             "expired" => Code::Expired,
+            "membership-ended" => Code::MembershipEnded,
             _ => return None,
         })
     }
@@ -377,6 +388,7 @@ impl Refusal {
                 "{}: the invitation that admitted this device has ended",
                 EXPIRED_PREFIX
             ),
+            Code::MembershipEnded => MEMBERSHIP_ENDED_REASON.to_string(),
         };
         Refusal {
             code,
@@ -434,9 +446,10 @@ impl Refusal {
             // The canonical words stay first: initiators match on them. The
             // "not granted" and "revoked" sentences name the shell; any other
             // verb says its own refusal.
-            // The engine knows only that what it rested on ended (a pairing,
-            // an invitation or an enrolment); it says that, not "invitation".
+            // An ended pairing, enrolment or key membership (the engine's
+            // `Cascade`) is `MembershipEnded`; neither says "invitation".
             Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
+            Code::MembershipEnded => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked => v.text(what),
             _ => r.reason,
@@ -472,7 +485,7 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
     use tunlion_access::Reason;
     match reason {
         Reason::Freeze => Code::CertRevoked,
-        Reason::Cascade => Code::Expired,
+        Reason::Cascade => Code::MembershipEnded,
         Reason::Never | Reason::OwnerShell => Code::Revoked,
         _ => Code::NotGranted,
     }
@@ -519,6 +532,12 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     }
     if r.starts_with(EXPIRED_PREFIX) {
         return Some(Code::Expired);
+    }
+    if r.starts_with(MEMBERSHIP_ENDED_REASON)
+        || r == crate::authkey_access::KEY_MEMBERSHIP_ENDED
+        || r == crate::authkey_access::KEY_USED_UP
+    {
+        return Some(Code::MembershipEnded);
     }
     // An owner grant held on the acceptor reached its end: the device holds
     // no grant there now, and the remedy is the owner granting it again.
@@ -581,7 +600,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 9] = [
+    const ALL: [Code; 10] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -591,6 +610,7 @@ mod tests {
         Code::UserDropUnavailable,
         Code::Unrecognized,
         Code::Expired,
+        Code::MembershipEnded,
     ];
 
     #[test]
@@ -719,7 +739,16 @@ mod owner_grant_ended_tests {
         use tunlion_access::Reason;
         let r = |reason| Refusal::from_verdict(Verdict::refused(reason), "shell", Some("dovm".into()));
         assert_eq!(r(Reason::Freeze).code, Code::CertRevoked);
-        assert_eq!(r(Reason::Cascade).code, Code::Expired);
+        // An ended membership, enrolment or introduction is its own cause,
+        // never an invitation's end (whose remedy resets the asking device).
+        let ended = r(Reason::Cascade);
+        assert_eq!(ended.code, Code::MembershipEnded);
+        assert!(!ended.reason.starts_with(EXPIRED_PREFIX), "{}", ended.reason);
+        assert_eq!(code_from_reason(&ended.reason), Some(Code::MembershipEnded));
+        // A key member evicted when its membership lapsed or its key was used
+        // up hears the same cause on every live stream.
+        assert_eq!(code_from_reason(crate::authkey_access::KEY_MEMBERSHIP_ENDED), Some(Code::MembershipEnded));
+        assert_eq!(code_from_reason(crate::authkey_access::KEY_USED_UP), Some(Code::MembershipEnded));
         // No authenticated key yet is a "not granted" a later proof can lift,
         // so the open may wait for that proof.
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);

@@ -938,6 +938,13 @@ pub fn due_ephemeral_departures(
     })
 }
 
+/// Why a key-joined device's membership ended: a surplus use settled by
+/// recorder time.
+pub const KEY_USED_UP: &str = "this key was used up";
+/// Why a key-joined device's membership ended: it left, its key expired or
+/// was revoked, or its admission lapsed.
+pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+
 /// A device that is a member of this mesh through an auth key right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyMember {
@@ -1052,7 +1059,7 @@ pub fn lapsed_key_joined_devices(
             });
             out.push((
                 *dk,
-                if surplus { "this key was used up" } else { "this device's membership through its auth key ended" },
+                if surplus { KEY_USED_UP } else { KEY_MEMBERSHIP_ENDED },
             ));
         }
         out
