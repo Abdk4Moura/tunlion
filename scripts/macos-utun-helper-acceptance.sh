@@ -132,8 +132,9 @@ sleep 1
 T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
 sleep 4
 rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
-check inbound-control-listener "the unshared :8082 listener answers on $MY_V6 locally" \
-  curl -fsS --max-time 5 -g "http://[$MY_V6]:8082/"
+# Diagnostic only: whether a local app reaches this Mac's own overlay address.
+{ netstat -rn -f inet6 | grep -i "fdf1\|lo0" | head -20; curl -sS -v --max-time 5 -g "http://[$MY_V6]:8082/" ; } > "$EV/local-self.txt" 2>&1
+log "local self-connect to [$MY_V6]:8082 rc=$?"
 drops() { T status --json 2>/dev/null | python3 -c '
 import json,sys
 def walk(o):
@@ -151,12 +152,16 @@ rc=$(probe 8082); d1=$(drops)
 [ "$rc" != 0 ] && [ -n "$rc" ] && rec inbound-denied PASS "peer refused at unshared :8082 (curl rc $rc)" || rec inbound-denied FAIL "curl rc '$rc'"
 [ "${d1:-0}" -gt "${d0:-0}" ] && rec inbound-denied-gate PASS "gate port drops $d0 -> $d1" || rec inbound-denied-gate FAIL "gate port drops $d0 -> $d1"
 T status --json > "$EV/status-after-denied.json" 2>&1
-kill $S2 2>/dev/null; sleep 1
-python3 -m http.server 9082 --bind 127.0.0.1 >"$EV/srv-9082.log" 2>&1 & S3=$!
-sleep 1
-T expose 8082 --to 127.0.0.1:9082 >>"$EV/mac.log" 2>&1
-sleep 4
-rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-shared PASS "same :8082 answers once shared (curl rc 0)" || rec inbound-control-shared FAIL "curl rc $rc"
+# Control: the SAME listener, with only the gate's decision changed. Off,
+# the owner's fleet device may reach anything listening here.
+T set explicit-only off >>"$EV/mac.log" 2>&1
+sleep 6
+rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-gate-off PASS "same :8082 listener answers once explicit-only is off (curl rc 0)" || rec inbound-control-gate-off FAIL "curl rc $rc"
+T set explicit-only on >>"$EV/mac.log" 2>&1
+sleep 6
+rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again once explicit-only is back on (curl rc $rc)" || rec inbound-denied-again FAIL "curl rc $rc"
+T status --json > "$EV/status-after-controls.json" 2>&1
+kill $S2 2>/dev/null
 
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'
@@ -223,7 +228,7 @@ sleep 1
 check sec-session-cleanup "the test connection's utun and route went with it" bash -c "! netstat -rn -f inet | grep -q '^10\\.99'"
 
 # ---- teardown ---------------------------------------------------------------------
-kill $S1 $S3 2>/dev/null
+kill $S1 2>/dev/null
 stop
 check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
 check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"

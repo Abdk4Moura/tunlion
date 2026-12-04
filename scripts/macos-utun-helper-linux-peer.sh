@@ -76,6 +76,10 @@ PY
 nohup python3 "$WORK/probe.py" "$WORK/token.txt" >"$EV/http.log" 2>&1 </dev/null &
 sleep 1
 curl -fsS --max-time 5 http://127.0.0.1:9766/token.txt >/dev/null || die "probe server not answering"
+# `expose` binds the v6 overlay address only, so the v4 arm gets its own
+# plain server on the v4 overlay address (same shared port).
+mkdir -p "$WORK/www" && cp "$WORK/token.txt" "$WORK/www/token.txt"
+( cd "$WORK/www" && nohup python3 -m http.server 8766 --bind "$V4" >"$EV/http-v4.log" 2>&1 </dev/null & )
 # The owner is explicit-only by default: share the port, as a person would.
 T expose 8766 --to 127.0.0.1:9766 >>"$EV/peer.log" 2>&1 || die "expose 8766"
 
