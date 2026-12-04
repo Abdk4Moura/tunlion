@@ -14,6 +14,14 @@
 //! blanket impl in the CLI is the whole adapter, so `link_petname(&link)` keeps
 //! working at every call site while the RULE lives here.
 
+/// The device record a link may update (its stored overlay address and
+/// last-seen): only the record named by the name the link PROVED. A link with
+/// no proved name updates no record, whatever its presence says. Not gated on
+/// any feature: the liveness pass uses it in every build.
+pub fn overlay_record_name(verified_name: Option<&str>) -> Option<String> {
+    verified_name.map(str::to_string)
+}
+
 /// The two names the petname rule reads, so it can be stated without `Link`.
 pub trait LinkPetname {
     /// The devices.json petname this link PROVED as (`Link::verified_name`).

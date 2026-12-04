@@ -1221,7 +1221,7 @@ pub(crate) struct BundleDelivery {
     pub(crate) id: String,
     /// The MAC the acknowledgement must carry (hex): under the code's MAC key,
     /// over the joiner's nonce, its device key and `id`.
-    pub(crate) ack_mac: String,
+    pub(crate) ack_mac: [u8; 32],
     pub(crate) acked: bool,
 }
 
@@ -1235,6 +1235,13 @@ pub(crate) fn bundle_id(nonce: &[u8; 12], ct: &[u8]) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
+/// Constant-time comparison of two MACs: the time taken does not depend on
+/// where they differ.
+fn mac_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
 /// Mark the delivery an acknowledgement is for: from that joiner, naming that
 /// bundle, with the MAC only the joiner can make. Anything else binds
 /// nothing. Pure.
@@ -1244,9 +1251,10 @@ pub(crate) fn bind_join_ack(deliveries: &mut [BundleDelivery], from: &str, data:
     }
     let Some(id) = data["bundle"].as_str() else { return false };
     let Some(mac) = data["mac"].as_str() else { return false };
+    let Ok(mac) = decode_hex_fixed::<32>(mac, "mac") else { return false };
     match deliveries
         .iter_mut()
-        .find(|d| d.peer == from && d.id == id && d.ack_mac.eq_ignore_ascii_case(mac))
+        .find(|d| d.peer == from && d.id == id && mac_eq(&d.ack_mac, &mac))
     {
         Some(d) => {
             d.acked = true;
@@ -1266,6 +1274,14 @@ pub(crate) fn bundles_to_resend(deliveries: &[BundleDelivery], since_last_send: 
 
 /// Whether a joiner that activated may stop: only after its linger, so a
 /// resent bundle (its acknowledgement lost) is still answered. Pure.
+/// When a joiner that activated at `activated_at` may leave, given a copy
+/// acknowledged at `now`: a quiet spell after the last copy, but never later
+/// than the owner's whole resend window plus one spell, however long copies
+/// keep coming. Pure.
+pub(crate) fn joiner_linger_until(activated_at: Instant, now: Instant) -> Instant {
+    (now + JOIN_ACK_LINGER).min(activated_at + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER)
+}
+
 pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, now: Instant) -> bool {
     activated && linger_until.is_some_and(|t| now >= t)
 }
@@ -2962,12 +2978,12 @@ pub(crate) async fn owner_cmd(
                         "bundle": URL_SAFE_NO_PAD.encode(&ct),
                     }
                 }));
-                let ack_mac = hex::encode(mesh_join_ack_mac(
+                let ack_mac = mesh_join_ack_mac(
                     &slots[j.slot_idx].parsed,
                     &j.joiner_nonce,
                     &j.device_pub,
                     &id,
-                ));
+                );
                 deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, ack_mac, acked: false });
             }
             for m in &messages {
@@ -3153,6 +3169,7 @@ pub(crate) async fn join_mesh_cmd(
     // acknowledgement can be lost).
     let mut activated_bundle: Option<(String, String)> = None;
     let mut linger_until: Option<Instant> = None;
+    let mut activated_at: Option<Instant> = None;
     // Why the last bundle received was not taken, if one was refused.
     let mut last_bundle_refusal: Option<String> = None;
 
@@ -3285,7 +3302,12 @@ pub(crate) async fn join_mesh_cmd(
                                 let (id, nonce, ct) = match opened {
                                     Ok(v) => v,
                                     Err(e) => {
-                                        last_bundle_refusal = Some(format!("{e:#}"));
+                                        // Only a frame from the device that
+                                        // showed the code says why the join
+                                        // ended; a stranger's is just dropped.
+                                        if owner_nonce_for_peer.contains_key(&from) {
+                                            last_bundle_refusal = Some(format!("{e:#}"));
+                                        }
                                         continue;
                                     }
                                 };
@@ -3304,7 +3326,9 @@ pub(crate) async fn join_mesh_cmd(
                                     // copies stop for a quiet spell.
                                     if *peer == from && *got == id {
                                         let _ = sio.emit("signal", ack).await;
-                                        linger_until = Some(Instant::now() + JOIN_ACK_LINGER);
+                                        if let Some(at) = activated_at {
+                                            linger_until = Some(joiner_linger_until(at, Instant::now()));
+                                        }
                                     }
                                     continue;
                                 }
@@ -3341,7 +3365,9 @@ pub(crate) async fn join_mesh_cmd(
                                 enrolled_by_owner = true;
                                 let _ = sio.emit("signal", ack).await;
                                 activated_bundle = Some((from.clone(), id));
-                                linger_until = Some(Instant::now() + JOIN_ACK_LINGER);
+                                let now = Instant::now();
+                                activated_at = Some(now);
+                                linger_until = Some(joiner_linger_until(now, now));
                             }
                             _ => {}
                         }
@@ -4477,7 +4503,10 @@ mod tests {
         // A re-acknowledged copy extends the stay.
         let r = after_closure.find("A resend of the bundle we already hold").unwrap();
         let reack = &after_closure[r..r + after_closure[r..].find("continue;").unwrap()];
-        assert!(reack.contains("linger_until = Some(Instant::now() + JOIN_ACK_LINGER)"));
+        assert!(reack.contains("linger_until = Some(joiner_linger_until(at, Instant::now()))"));
+        // A refusal from a stranger is not recorded: the first is guarded.
+        let first = &after_closure[..after_closure.find("last_bundle_refusal = Some").unwrap()];
+        assert!(first.trim_end().ends_with("if owner_nonce_for_peer.contains_key(&from) {"));
     }
 
     #[test]
@@ -4485,11 +4514,17 @@ mod tests {
         let code = MeshJoinCode { root: [1; 32], secret: [2; 16] };
         let (jn1, jn2) = ([3u8; 32], [4u8; 32]);
         let (dev1, dev2) = ([5u8; 32], [6u8; 32]);
-        let mac = |jn: &[u8; 32], dev: &[u8; 32], id: &str| hex::encode(mesh_join_ack_mac(&code, jn, dev, id));
+        let raw = |jn: &[u8; 32], dev: &[u8; 32], id: &str| mesh_join_ack_mac(&code, jn, dev, id);
+        let mac = |jn: &[u8; 32], dev: &[u8; 32], id: &str| hex::encode(raw(jn, dev, id));
         let mut ds = vec![
-            BundleDelivery { peer: "p1".into(), id: "b1".into(), ack_mac: mac(&jn1, &dev1, "b1"), acked: false },
-            BundleDelivery { peer: "p2".into(), id: "b2".into(), ack_mac: mac(&jn2, &dev2, "b2"), acked: false },
+            BundleDelivery { peer: "p1".into(), id: "b1".into(), ack_mac: raw(&jn1, &dev1, "b1"), acked: false },
+            BundleDelivery { peer: "p2".into(), id: "b2".into(), ack_mac: raw(&jn2, &dev2, "b2"), acked: false },
         ];
+        // A MAC that is not 32 bytes of hex binds nothing.
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": "zz"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": &mac(&jn1, &dev1, "b1")[..62]})));
+        assert!(mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b1")));
+        assert!(!mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b2")));
         let ack = |id: &str, m: &str| json!({"type": "mesh-join-ack", "bundle": id, "mac": m});
         // Unbound acknowledgements bind nothing: no id, no MAC, another
         // bundle's id, the right id from another peer, a MAC made by another
@@ -4516,6 +4551,12 @@ mod tests {
         assert!(!joiner_may_leave(false, None, now));
         assert!(!joiner_may_leave(true, Some(now + JOIN_ACK_LINGER), now));
         assert!(joiner_may_leave(true, Some(now), now));
+        // Each copy moves the stay a quiet spell on, up to a hard cap.
+        assert_eq!(joiner_linger_until(now, now), now + JOIN_ACK_LINGER);
+        let late = now + BUNDLE_DELIVERY_DEADLINE;
+        assert_eq!(joiner_linger_until(now, late), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
+        let later = now + Duration::from_secs(3600);
+        assert_eq!(joiner_linger_until(now, later), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
         // Bundle ids name the exact bytes.
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));

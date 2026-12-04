@@ -63,6 +63,16 @@ const EXPIRED_GRACE_SECS: u64 = 86_400;
 pub const MAX_CHALLENGES_PER_KEY: usize = 8;
 /// What a member answers when its slots for a key are taken; a joiner treats
 /// it as temporary.
+/// Whether `store` holds this token's own `AuthKey` record (same key ID and
+/// the public key the token's secret derives): the store is the mesh the key
+/// belongs to. Pure.
+pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
+    let Ok(public) = token.public_key() else { return false };
+    store.of_kind(Kind::AuthKey).any(|(_, r)| {
+        matches!(&r.object, Object::AuthKey { key_id, public: p, .. } if *key_id == token.key_id && p[..] == public[..])
+    })
+}
+
 pub const BUSY_REASON: &str = "busy, try again shortly";
 pub const MAX_CHALLENGES: usize = 64;
 const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -611,11 +621,9 @@ impl AdmitterState {
         let Some(device) = v.get("device").and_then(Value::as_str).and_then(parse_device_id) else {
             return make_deny_msg("malformed auth key request");
         };
-        if let Some(reason) = key_refusal(ps.store(), self_key, ps.local_state(), &key_id, now) {
-            return make_deny_msg(reason);
-        }
-        // Only a token holder gets a challenge (and so a slot): the hello must
-        // verify against the public key of the live record for this key.
+        // Only a token holder gets a challenge (and so a slot), or learns
+        // anything about the key's standing: the hello must verify against
+        // the public key of the record for this key before anything else.
         let sig = v.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
         let signed = sig.is_some_and(|sig| {
             let msg = hello_signing_bytes(&key_id, &device);
@@ -628,6 +636,9 @@ impl AdmitterState {
         });
         if !signed {
             return make_deny_msg("this hello is not signed by the key");
+        }
+        if let Some(reason) = key_refusal(ps.store(), self_key, ps.local_state(), &key_id, now) {
+            return make_deny_msg(reason);
         }
         let per_key = self.pending.values().filter(|c| c.key_id == key_id).count();
         if !self.pending.contains_key(pid)
@@ -1396,6 +1407,32 @@ mod tests {
         ps.insert_signed(&sign_phrase(&mesh.phrase, Object::KeyRevoke { key_id: tok.key_id, at: 1100 }))
             .unwrap();
         assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1100).is_empty());
+        // An unsigned hello learns nothing about the key's standing: it is
+        // refused for its signature, not for the revocation; a signed one
+        // hears the standing.
+        let (_, dk) = gen_ed25519();
+        let mut unsigned = make_hello_msg(&tok, &dk).unwrap();
+        unsigned.as_object_mut().unwrap().remove("sig");
+        let mut state = AdmitterState::default();
+        let deny = state.handle_hello(&ps, &adm, "u", &unsigned, 1100);
+        assert_eq!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        let deny = state.handle_hello(&ps, &adm, "s", &make_hello_msg(&tok, &dk).unwrap(), 1100);
+        assert_ne!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        assert_ne!(deny["type"], AUTHKEY_CHALLENGE_TYPE, "{deny}");
+    }
+
+    #[test]
+    fn a_store_holds_a_key_only_with_its_record_and_secret() {
+        let (_, adm) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("holds");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        assert!(!store_holds_key(ps.store(), &tok), "no record yet");
+        ps.insert_signed(&rec).unwrap();
+        assert!(store_holds_key(ps.store(), &tok));
+        // The key ID alone, with another secret, is not this key.
+        assert!(!store_holds_key(ps.store(), &AuthKeyToken::from_parts(tok.key_id, [0x42; 16])));
     }
 
     #[test]

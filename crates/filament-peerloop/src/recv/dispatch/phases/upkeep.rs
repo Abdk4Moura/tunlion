@@ -111,7 +111,7 @@ impl RecvLoop<'_> {
                 })
                 // Only under a proved name: a name a peer gave itself must
                 // not keep another device's record "last seen".
-                .filter_map(|(_, l)| crate::mesh::overlay_record_name(l.verified_name.as_deref()))
+                .filter_map(|(_, l)| crate::petname::overlay_record_name(l.verified_name.as_deref()))
                 .collect();
             for record in live {
                 let store = ports.store.clone();

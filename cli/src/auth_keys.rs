@@ -308,9 +308,10 @@ pub(crate) fn self_ephemeral() -> bool {
     )
 }
 
-/// `up` was given a key it had no use for: said, and a nonzero exit, rather
-/// than serving as if the key had done something.
-pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to a mesh, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+/// `up` was given a key it could not use where it would have mattered: said,
+/// and a nonzero exit, rather than serving as if the key had done something.
+/// (A key for the mesh this device is already in is just not needed.)
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
 pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
 
 /// Whether some auth material is a `tlk_` token rather than an invitation.
@@ -322,11 +323,22 @@ pub(crate) fn is_tlk(material: &str) -> bool {
 /// has an access store ignores the token. Nothing about the token is printed.
 pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
-    if PersistentAccessStore::exists(&config_dir) {
-        return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
-    }
     let token = AuthKeyToken::parse(material)
         .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
+    if PersistentAccessStore::exists(&config_dir) {
+        // Already in the key's own mesh: the key is simply not needed (a
+        // service that keeps it in its environment restarts cleanly).
+        // Any other mesh: the key would have mattered and was not used.
+        let same_mesh = PersistentAccessStore::open(&config_dir)
+            .is_ok_and(|ps| filament_peerloop::authkey_access::store_holds_key(ps.store(), &token));
+        if !same_mesh {
+            return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
+        }
+        if !json_output {
+            ui::say("  already a member of this key's mesh; the auth key is not needed");
+        }
+        return Ok(());
+    }
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     if !json_output {
         ui::say(&format!(

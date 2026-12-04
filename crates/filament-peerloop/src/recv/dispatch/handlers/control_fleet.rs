@@ -1090,7 +1090,7 @@ impl RecvLoop<'_> {
                                     log.paint(Tone::Ok, log.glyph_ok())
                                 ));
                                 // Only under a name the link proved.
-                                if let Some(record) = crate::mesh::overlay_record_name(
+                                if let Some(record) = crate::petname::overlay_record_name(
                                     conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
                                 ) {
                                     let store = ports.store.clone();

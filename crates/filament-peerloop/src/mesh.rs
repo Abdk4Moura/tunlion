@@ -133,13 +133,6 @@ pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
     }
 }
 
-/// The device record an overlay announce may update (its stored overlay
-/// address and last-seen): only the record named by the name the link PROVED.
-/// A link with no proved name updates no record, whatever its presence says.
-pub fn overlay_record_name(verified_name: Option<&str>) -> Option<String> {
-    verified_name.map(str::to_string)
-}
-
 /// The overlay name a verified fleet hello may give its entry: its proved
 /// petname, sanitized. A claimed name renames nothing; the entry keeps its
 /// key name.
@@ -360,7 +353,8 @@ mod dial_name_tests {
 
     #[test]
     fn unproved_links_update_no_record_and_rename_nothing() {
-        use super::{fleet_overlay_name, overlay_record_name};
+        use super::fleet_overlay_name;
+        use crate::petname::overlay_record_name;
         // A link that only claims "nas" touches no device record and keeps
         // its key name; a proved name does both.
         assert_eq!(overlay_record_name(None), None);

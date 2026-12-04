@@ -1934,6 +1934,9 @@ fn main() -> std::process::ExitCode {
 }
 
 fn main_inner() -> std::process::ExitCode {
+    // First, while this is the only thread: take an auth key out of the
+    // environment so nothing started from here inherits it.
+    crate::authkey::take_from_env_before_threads();
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.

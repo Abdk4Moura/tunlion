@@ -37,7 +37,27 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
         };
         return Ok(Some(clean(raw)?));
     }
-    from_env_value(std::env::var(AUTH_KEY_ENV).ok())
+    let taken = TAKEN_FROM_ENV.get().cloned().flatten().map(|z| z.to_string());
+    from_env_value(taken.or_else(|| std::env::var(AUTH_KEY_ENV).ok()))
+}
+
+/// The key `main` took out of the environment, if any.
+static TAKEN_FROM_ENV: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
+
+/// Read `TUNLION_AUTH_KEY` once and remove it from this process's
+/// environment, so no daemon or child started from here inherits it
+/// (`/proc/<pid>/environ` of a detached daemon would hold it for its life).
+/// Called first thing in `main_inner`, before any runtime or other thread
+/// exists: changing the environment is only sound with no thread that could
+/// read it at the same time.
+pub(crate) fn take_from_env_before_threads() {
+    let v = std::env::var(AUTH_KEY_ENV).ok().map(Zeroizing::new);
+    if v.is_some() {
+        // SAFETY: called on the only running thread, before the runtime is
+        // built (on Windows, the spawning thread is parked in `join`).
+        unsafe { std::env::remove_var(AUTH_KEY_ENV) };
+    }
+    let _ = TAKEN_FROM_ENV.set(v);
 }
 
 /// The material in the environment variable's value, if any. Pure.
@@ -102,9 +122,14 @@ mod tests {
         }
         assert!(scanned > 100, "scanned only {scanned} files");
         assert!(hits.is_empty(), "{hits:?}");
-        // `up` takes the key out of its environment before anything is spawned.
-        let dispatch = include_str!("dispatch.rs");
-        assert!(dispatch.contains("std::env::remove_var(crate::authkey::AUTH_KEY_ENV)"));
+        // The key is taken out of the environment in `main_inner` before the
+        // runtime is built, and nowhere later.
+        let main = include_str!("main.rs");
+        let take = main.find("crate::authkey::take_from_env_before_threads();").expect("main takes the key");
+        let rt = main.find("tokio::runtime::Builder::").unwrap();
+        let entry = main.find("fn main_inner()").unwrap();
+        assert!(entry < take && take < rt, "taken in main_inner before the runtime");
+        assert!(!include_str!("dispatch.rs").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
     }
 
     #[test]

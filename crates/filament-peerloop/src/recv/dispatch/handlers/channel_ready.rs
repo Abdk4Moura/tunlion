@@ -448,7 +448,7 @@ impl RecvLoop<'_> {
                             l3_verified.insert(pid.clone(), pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`,
                             // only under a name the link proved.
-                            if let Some(record) = crate::mesh::overlay_record_name(
+                            if let Some(record) = crate::petname::overlay_record_name(
                                 conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
                             ) {
                                 let store = ports.store.clone();
