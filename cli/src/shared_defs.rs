@@ -75,8 +75,9 @@ pub(crate) enum RememberEnd {
     /// the record is removed (fail closed: it would name a key this device
     /// was never shown).
     Undo,
-    /// Kept; the receiver never answered either way.
-    KeptUnanswered,
+    /// The receiver never answered within the wait: the record is removed
+    /// (a remember is kept only with the receiver's answer and proof).
+    Unanswered,
 }
 
 /// The rule behind [`RememberEnd`]. Pure.
@@ -85,7 +86,7 @@ pub(crate) fn remember_end(stored: bool, answered: bool, introduced: bool) -> Re
         (false, _, _) => RememberEnd::NotStored,
         (true, true, true) => RememberEnd::Kept,
         (true, true, false) => RememberEnd::Undo,
-        (true, false, _) => RememberEnd::KeptUnanswered,
+        (true, false, _) => RememberEnd::Unanswered,
     }
 }
 
@@ -95,12 +96,12 @@ mod remember_end_tests {
 
     /// A sending `--remember` the receiver accepted keeps its record only with
     /// the introduction its proof recorded; accepted without a proof, the
-    /// record goes. Unanswered, it is kept (the receiver may still answer).
+    /// record goes. Unanswered (the send waited for the answer), it goes too.
     #[test]
     fn an_accepted_remember_without_a_proof_is_undone() {
         assert_eq!(remember_end(true, true, true), RememberEnd::Kept);
         assert_eq!(remember_end(true, true, false), RememberEnd::Undo);
-        assert_eq!(remember_end(true, false, false), RememberEnd::KeptUnanswered);
+        assert_eq!(remember_end(true, false, false), RememberEnd::Unanswered, "no answer: not kept");
         assert_eq!(remember_end(false, true, false), RememberEnd::NotStored);
         assert_eq!(remember_end(false, false, false), RememberEnd::NotStored);
     }
@@ -126,12 +127,6 @@ pub(crate) fn remember_not_stored_msg(name: &str, sending: bool, has_identity: b
          and the {other} did not. To pair this device for good:  {first}tunlion add {}  (and `tunlion join <code>` on the other side)",
         crate::refusal::word(name)
     )
-}
-
-/// The one line a sending `--remember` prints when it kept its half and the
-/// receiver never answered either way. Pure.
-pub(crate) fn remember_stored_msg(stored: &str) -> String {
-    format!("  remembered this device as '{stored}' (it keeps its half only if it passed --remember too)")
 }
 
 /// Set once in `run`, before any worker spawns, from the global `--no-interactive`

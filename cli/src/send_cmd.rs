@@ -137,6 +137,39 @@ fn remember_introduce(accepted: bool, key: Option<[u8; 32]>, name: Option<&str>)
     }
 }
 
+/// How long a finished send waits for the receiver's answer to its remember
+/// offer (a person clicks Remember or Not now) before it ends without one.
+pub(crate) const REMEMBER_ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a send whose files are all done still waits for the answer to its
+/// remember offer: offered, not answered, and within [`REMEMBER_ANSWER_WAIT`]
+/// of the first time it asked (`since`, set here). Pure but for `since`.
+pub(crate) fn remember_answer_pending(offered: bool, answered: bool, since: &mut Option<Instant>, now: Instant) -> bool {
+    if !offered || answered {
+        return false;
+    }
+    let started = *since.get_or_insert(now);
+    now.duration_since(started) < REMEMBER_ANSWER_WAIT
+}
+
+#[cfg(test)]
+mod remember_wait_tests {
+    use super::*;
+
+    /// A finished send waits for the answer to its remember offer, bounded;
+    /// not when nothing was offered or it was answered.
+    #[test]
+    fn a_finished_send_waits_for_the_remember_answer_bounded() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(!remember_answer_pending(false, false, &mut since, t0), "nothing offered");
+        assert!(!remember_answer_pending(true, true, &mut since, t0), "answered");
+        assert!(remember_answer_pending(true, false, &mut since, t0), "offered, unanswered: wait");
+        assert!(remember_answer_pending(true, false, &mut since, t0 + REMEMBER_ANSWER_WAIT - Duration::from_secs(1)));
+        assert!(!remember_answer_pending(true, false, &mut since, t0 + REMEMBER_ANSWER_WAIT), "bounded");
+    }
+}
+
 /// The error for a stall ladder that ran out on the active link: once a
 /// channel was up, the receiver is unreachable after the time the link has
 /// been down (`send_liveness::ladder_exhausted_message`).
@@ -952,6 +985,9 @@ pub(crate) async fn send_cmd(
     let mut remember_accepted = false;
     let mut remember_retry_at: Option<Instant> = None;
     let mut remember_retries = 0u8;
+    // Once every file is done, how long the send has waited for the
+    // receiver's answer to the remember offer.
+    let mut remember_wait_since: Option<Instant> = None;
     // The transfer is allowed to offer once auth is settled: immediately for
     // local / known-device sends; only after the ephemeral PAKE confirms for the
     // code path. The agreed secret is then DISCARDED (never stored).
@@ -3705,6 +3741,11 @@ pub(crate) async fn send_cmd(
         {
             let out = outgoing.lock().await;
             if !out.is_empty() && out.iter().all(|o| o.done) {
+                // A remember is kept only with the receiver's answer: wait for
+                // it, bounded, before finishing (an unanswered one is undone).
+                if remember_answer_pending(remember_offer.is_some(), remember_acked, &mut remember_wait_since, Instant::now()) {
+                    continue;
+                }
                 if let Some(t) = conn.transport() {
                     // Surface a drain failure rather than silently reporting
                     // "done" on a partial transfer.

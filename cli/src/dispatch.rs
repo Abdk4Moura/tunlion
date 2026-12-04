@@ -679,9 +679,15 @@ pub(crate) async fn async_main() -> Result<()> {
                         None,
                         &[],
                     ),
-                    // Kept our half; the receiver never said either way.
-                    RememberEnd::KeptUnanswered => {
-                        ui::say(&crate::shared_defs::remember_stored_msg(&stored_as().unwrap_or_else(|| r.to_string())))
+                    RememberEnd::Unanswered => {
+                        if let Some(as_name) = stored_as() {
+                            let _ = crate::devices_store::store().devices_remove(&as_name);
+                        }
+                        ui::caution(
+                            &format!("not remembered: the receiver did not answer the offer to remember it as '{r}', so this device kept nothing"),
+                            None,
+                            &[],
+                        );
                     }
                 }
             }
