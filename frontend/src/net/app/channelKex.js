@@ -34,8 +34,10 @@ export class ChannelKex {
     this.onKeyed = onKeyed
     this.onRefused = onRefused
     this.deadlineMs = deadlineMs
-    this.setTimer = setTimer
-    this.clearTimer = clearTimer
+    // Called as plain functions: a browser's setTimeout throws "Illegal
+    // invocation" when called as a method of this object.
+    this.setTimer = (fn, ms) => setTimer(fn, ms)
+    this.clearTimer = (t) => clearTimer(t)
     this.done = false
     this._offerer = null
     this._timer = null

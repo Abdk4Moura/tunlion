@@ -718,10 +718,14 @@ export class PeerLink {
   // and `this.channel` stays unset until then: every sender and every "is the
   // link up" check reads `this.channel`, so none of them sees the channel early.
   _setChannel(channel) {
+    rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite, 'replacing', !!this._raw)
     this._raw = channel
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = this.chunkSize
-    channel.onopen = () => this._startKex(channel)
+    channel.onopen = () => {
+      rlog.debug('channel open, starting the link key exchange', this.id.slice(-6), channel.label)
+      this._startKex(channel)
+    }
     channel.onmessage = (e) => {
       if (this._keys && channel === this.channel) return this._onSealed(e.data)
       if (this._kex) return this._kex.onMessage(e.data)
@@ -739,21 +743,30 @@ export class PeerLink {
   _startKex(channel) {
     this.loadKex().then(
       (api) => {
-        if (this._closed || channel !== this._raw) return
+        if (this._closed || channel !== this._raw) {
+          rlog.debug('link key exchange not started: link closed or channel replaced', this.id.slice(-6))
+          return
+        }
         const fps = this._dtlsFingerprints()
         if (!fps) return this._refuseLink('the channel opened before both DTLS fingerprints were known')
-        this._kex = new ChannelKex({
-          api,
-          offerer: !this.polite, // the impolite side created the channel
-          fps,
-          send: (bytes) => channel.send(bytes),
-          onKeyed: (keys) => this._onKeyed(channel, keys),
-          onRefused: (line) => this._refuseLink(line),
-        })
-        this._kex.start()
-        const early = this._early || []
-        this._early = null
-        early.forEach((d) => this._kex.onMessage(d))
+        try {
+          this._kex = new ChannelKex({
+            api,
+            offerer: !this.polite, // the impolite side created the channel
+            fps,
+            send: (bytes) => channel.send(bytes),
+            onKeyed: (keys) => this._onKeyed(channel, keys),
+            onRefused: (line) => this._refuseLink(line),
+          })
+          this._kex.start()
+          rlog.debug('link key exchange started', this.id.slice(-6), this.polite ? 'answerer' : 'offerer', 'early', (this._early || []).length)
+          const early = this._early || []
+          this._early = null
+          early.forEach((d) => this._kex.onMessage(d))
+        } catch (e) {
+          // Never a silent stall: whatever stopped the exchange ends the link visibly.
+          this._refuseLink(`the link key exchange could not run: ${e?.message ?? e}`)
+        }
       },
       (err) => this._refuseLink(`the link key exchange could not start: ${err}`),
     )
@@ -763,6 +776,7 @@ export class PeerLink {
     if (this._closed || channel !== this._raw) return
     this._keys = keys
     this.channel = channel
+    rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
     this.onStatus('ready')

@@ -126,5 +126,29 @@ check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) 
   check('another version is refused and named', /version 2/.test(L.out.a.refused || ''))
 }
 
+// A browser's setTimeout throws "Illegal invocation" when called as a method
+// of another object; node's does not. The exchange must call its timers as
+// plain functions, or the offerer never sends its offer.
+{
+  const strictTimer = function (fn, ms) {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation')
+    return 7
+  }
+  const strictClear = function () {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation')
+  }
+  const sent = []
+  const k = new ChannelKex({
+    api, offerer: true, fps: { mine: V.fp_offerer, theirs: V.fp_answerer },
+    send: (b) => sent.push(b), onKeyed: () => {}, onRefused: () => {},
+    setTimer: strictTimer, clearTimer: strictClear,
+  })
+  let threw = null
+  try { k.start() } catch (e) { threw = e }
+  check('timers are called the way a browser allows', threw === null, String(threw))
+  check('  and the offer goes out', sent.length === 1 && sent[0][0] === 0x54)
+  k.cancel()
+}
+
 if (!ok) { console.log('FAIL'); process.exit(1) }
 console.log('channel key exchange (browser): all checks pass')
