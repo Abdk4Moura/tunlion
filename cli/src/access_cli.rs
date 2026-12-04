@@ -326,6 +326,11 @@ pub(crate) async fn sync() {
     let _ = crate::ctl::try_access_sync().await;
 }
 
+/// A line saying how a device-layer change ended, for a person.
+pub(crate) fn device_text() -> String {
+    format!("{} signed by this device", ui::paint(ui::Tone::Ok, "ok"))
+}
+
 /// A line saying how a fleet change ended, for a person.
 pub(crate) fn fleet_text(f: &Fleet) -> String {
     match f {

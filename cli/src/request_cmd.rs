@@ -281,7 +281,8 @@ pub(crate) async fn answer_cmd(
         }
         ui::json_out(&v);
     } else {
-        ui::say(&format!("{sentence}: {}", fleet_text(&done)));
+        let how = if layer == "device" { crate::access_cli::device_text() } else { fleet_text(&done) };
+        ui::say(&format!("{sentence}: {how}"));
     }
     Ok(())
 }

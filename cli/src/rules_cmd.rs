@@ -169,7 +169,8 @@ pub(crate) async fn allow_cmd(
         merge(&mut v, done.json());
         ui::json_out(&v);
     } else {
-        ui::say(&format!("{sentence}: {}", fleet_text(&done)));
+        let how = if layer == "device" { crate::access_cli::device_text() } else { fleet_text(&done) };
+        ui::say(&format!("{sentence}: {how}"));
         for n in notes {
             ui::say(&format!("  note: {n}"));
         }
@@ -219,7 +220,7 @@ async fn exception_cmd(
         None => crate::bail_usage!("an exception always ends: give --until a duration or a time"),
     };
     let sentence = format!(
-        "{} may {} on {} {} (an exception made by your passkey)",
+        "{} may {} on {} {} (a passkey exception)",
         snap.name_of(subject),
         verb_text(&gverb),
         snap.name_of(device),
