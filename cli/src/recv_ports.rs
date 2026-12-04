@@ -275,8 +275,13 @@ impl RecvIdentity for CliRecv {
             .issue_proven_challenge_and_hold(conn, pid, t, pending_proven, identity_nonces)
             .await
     }
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
-        self.identity().respond_to_identity_challenge(t, v).await
+    async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    ) {
+        self.identity().respond_to_identity_challenge(t, v, link_fps).await
     }
     fn verify_identity_expose(
         &self,

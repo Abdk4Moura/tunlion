@@ -287,7 +287,15 @@ impl IdentityService {
     }
 
     /// Answer a challenge addressed to us, proving device-key possession.
-    pub async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
+    /// `link_fps`: the DTLS fingerprints of the link the challenge came on,
+    /// read from our own link (never from the frame). A device with no owner
+    /// can answer only with them: its proof is bound to that link.
+    pub async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    ) {
         let nonce_hex = v["nonce"].as_str().unwrap_or_default();
         let recv_dpub_hex = v["receiver_device_pub"].as_str().unwrap_or_default();
         let (Ok(nonce_bytes), Ok(recv_dpub_bytes)) =
@@ -324,7 +332,7 @@ impl IdentityService {
             }
             // No owner: prove the device key as a browser does, with a
             // self-certificate on a proof bound to this link.
-            self.answer_with_self_cert(t, nonce_hex, &nonce_arr, &recv_dpub_arr).await;
+            self.answer_with_self_cert(t, nonce_hex, &nonce_arr, &recv_dpub_arr, link_fps).await;
             return;
         };
         match self.overlay.public_key_bytes() {
@@ -368,8 +376,9 @@ impl IdentityService {
         nonce_hex: &str,
         nonce: &[u8; 32],
         receiver: &[u8; 32],
+        link_fps: Option<(String, String)>,
     ) {
-        let (Some((ours, theirs)), Ok(kp)) = (t.fingerprints().await, self.overlay.keypair()) else {
+        let (Some((ours, theirs)), Ok(kp)) = (link_fps, self.overlay.keypair()) else {
             self.log.debug("identity challenge NOT answered: no link-bound proof is possible here");
             Self::say_identity_unavailable(t, nonce_hex).await;
             return;

@@ -2768,7 +2768,11 @@ pub(crate) async fn send_cmd(
                 // the is_active guard so it fires as soon as the challenge lands.
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        respond_to_identity_challenge(&identity, &t, &v).await;
+                        let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        };
+                        respond_to_identity_challenge(&identity, &t, &v, fps).await;
                     }
                 }
                 // A browser's answer to the key challenge above: proven, the

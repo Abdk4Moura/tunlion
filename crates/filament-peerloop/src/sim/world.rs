@@ -449,7 +449,7 @@ impl RecvIdentity for SimIdentity {
     /// As `IdentityService::respond_to_identity_challenge`: sign the
     /// production possession message with this member's device key and
     /// answer with `identity-expose`. Only with `identity_proofs`.
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
+    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, _link_fps: Option<(String, String)>) {
         let Some((_, m)) = self.prover() else { return };
         let decode32 = |k: &str| -> Option<[u8; 32]> {
             hex::decode(v[k].as_str().unwrap_or_default()).ok()?.try_into().ok()

@@ -110,7 +110,7 @@ async fn shell_bootstrap(
                 // so our binding is upgraded to Proven; otherwise the acceptor
                 // refuses the bootstrap on Inferred ("identity not proven").
                 Some("identity-nonce-challenge") => {
-                    crate::respond_to_identity_challenge(&identity, &t, &v).await;
+                    crate::respond_to_identity_challenge(&identity, &t, &v, None).await;
                     continue;
                 }
                 // The acceptor SAYS why it refused, in an l2-close `err`. This
