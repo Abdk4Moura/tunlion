@@ -10,6 +10,7 @@
 #   GET /probe/<addr>/<port>  runs `curl` from THIS box to http://<addr>:<port>/
 #                             and returns {"rc": <curl exit>, "out": ...}, so
 #                             the Mac can test its own inbound gate from a peer
+#   GET /claimed              the Mac joined (the invitation artifact can go)
 #   GET /done                 the Mac finished
 #
 # `start` brings the owner, daemon and server up and writes a one-claim
@@ -60,7 +61,7 @@ class H(http.server.BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if parts == ["token.txt"]:
             return self.reply(TOKEN)
-        if parts == ["done"]:
+        if parts in (["done"], ["claimed"]):
             return self.reply(b"done\n")
         if len(parts) == 3 and parts[0] == "probe":
             addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
@@ -91,7 +92,9 @@ claimed=""; finished=""
 deadline=$(( $(date +%s) + 100*60 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   pgrep -f "$BIN up" >/dev/null || die "daemon exited"
-  if [ -z "$claimed" ] && T devices 2>/dev/null | grep -q "$MAC_NAME"; then
+  # The Mac fetches /claimed over the overlay right after it joins; a
+  # `devices` listing would name the pending invitation before any claim.
+  if [ -z "$claimed" ] && grep -q 'GET /claimed' "$EV/http.log" 2>/dev/null; then
     claimed=1; log "claimed by $MAC_NAME"
     ids=$(gh api "repos/$REPO/actions/runs/$RUN/artifacts" --jq ".artifacts[] | select(.name==\"macos-utun-invite-$RUN\") | .id")
     for id in $ids; do gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && log "invitation artifact $id deleted"; done

@@ -111,6 +111,9 @@ check handoff-fd-helper "helper holds the same utun (unit $UNIT)" bash -c "awk -
 T status > "$EV/status-kernel.txt" 2>&1
 check handoff-status "status says overlay: kernel" grep -q "overlay: kernel" "$EV/status-kernel.txt"
 
+# Tell the peer the invitation is claimed, so it deletes the artifact.
+curl -fsS --max-time 15 -g "http://[$PEER_V6]:8766/claimed" >/dev/null 2>&1 || log "could not report the claim"
+
 # ---- outbound: curl over the overlay to the Linux peer --------------------------
 route -n get -inet6 "$PEER_V6" > "$EV/route-get-peer.txt" 2>&1
 check outbound-path "the kernel routes $PEER_V6 via $UTUN" grep -q "interface: $UTUN" "$EV/route-get-peer.txt"
