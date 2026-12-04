@@ -221,6 +221,20 @@ mod tests {
         assert_eq!(normalize_cidr(" 10.0.0.5/24 ").unwrap(), "10.0.0.0/24");
     }
 
+    /// One prefix, one spelling (route grants compare the normalized form):
+    /// full-length prefixes are kept as they are, and v6 host bits are masked.
+    /// Pins what the deleted `cidr_normalization_handles_full_length_and_v6_masks`
+    /// pinned.
+    #[test]
+    fn normalization_keeps_full_length_prefixes_and_masks_v6_host_bits() {
+        assert_eq!(normalize_cidr("10.1.2.3/32").unwrap(), "10.1.2.3/32");
+        assert_eq!(normalize_cidr("fd7a:115c:a1e0::5/128").unwrap(), "fd7a:115c:a1e0::5/128");
+        assert_eq!(normalize_cidr("fd7a:115c:a1e0:ab12::5/48").unwrap(), "fd7a:115c:a1e0::/48");
+        assert_eq!(normalize_cidr("2001:db8::1/0").unwrap(), "::/0");
+        assert!(normalize_cidr("10.0.0.0/33").is_err());
+        assert!(normalize_cidr("fd00::/129").is_err());
+    }
+
     #[test]
     fn only_canonical_capabilities_parse() {
         assert_eq!(canonical_capability(" Shell ").unwrap(), "shell");
