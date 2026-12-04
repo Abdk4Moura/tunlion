@@ -24,6 +24,7 @@
 //
 // Output: a single JSON blob on window.__P5 the playwright spec asserts against.
 import { PeerLink } from '../src/lib/webrtc.js'
+import { channelKexApi } from '../src/lib/pairing.js'
 
 const results = []
 const rec = (name, pass, detail) => results.push({ name, pass: !!pass, detail: detail || '' })
@@ -35,6 +36,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // stand-in for getStats()'s selected candidate-pair on a headless box.
 function makeProbeLink({ polite = false } = {}) {
   const link = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
     id: 'peerUP-' + Math.random().toString(36).slice(2),
     name: 'up', iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     polite, sendSignal: () => {},

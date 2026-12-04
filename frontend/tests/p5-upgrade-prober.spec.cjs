@@ -55,6 +55,10 @@ function startServer(bundlePath) {
   const html = '<!doctype html><html><head><meta charset=utf-8></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>';
   server = http.createServer((req, res) => {
     if (req.url.startsWith('/bundle.js')) { res.setHeader('content-type', 'text/javascript'); res.end(bundle); }
+    // The link key exchange module esbuild emitted next to the bundle.
+    else if (/^\/[\w.-]+\.wasm$/.test(req.url) && fs.existsSync(path.join(__dirname, req.url.slice(1)))) {
+      res.setHeader('content-type', 'application/wasm'); res.end(fs.readFileSync(path.join(__dirname, req.url.slice(1))));
+    }
     else { res.setHeader('content-type', 'text/html'); res.end(html); }
   });
   return new Promise((resolve) => server.listen(HARNESS_PORT, '127.0.0.1', resolve));

@@ -27,6 +27,8 @@ on:
       - '.github/workflows/turn-stream.yml'
       # The browser cells load this tree's web app: its link code too.
       - 'frontend/src/lib/webrtc.js'
+      - 'frontend/src/lib/pairing.js'
+      - 'frontend/src/lib/useTunlion.js'
       - 'frontend/src/net/**'
       - 'frontend/src/pake/**'
       - 'frontend/package.json'
@@ -47,6 +49,8 @@ on:
       - '.github/workflows/turn-stream.yml'
       # The browser cells load this tree's web app: its link code too.
       - 'frontend/src/lib/webrtc.js'
+      - 'frontend/src/lib/pairing.js'
+      - 'frontend/src/lib/useTunlion.js'
       - 'frontend/src/net/**'
       - 'frontend/src/pake/**'
       - 'frontend/package.json'
