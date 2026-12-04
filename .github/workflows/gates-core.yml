@@ -58,19 +58,84 @@ jobs:
   changes:
     uses: ./.github/workflows/changes.yml
 
-  ratchet:
+  # PARALLEL SHARDS, ONE VERDICT. This used to be one job that ran everything in
+  # series: a debug test-hooks build (~2.7 min), the release test-hooks build
+  # inside gates.sh (~6-7 min, single-threaded fat LTO), gate 0's cargo test
+  # (~2 min), gates 1-T4 (~6.3 min), then identity-expose, send-warm,
+  # fleet-send-serverless and direct-flap (~6.7 min): ~25 minutes, the floor for
+  # every PR's wait. The work is now spread over jobs that run at the same time:
+  #
+  #   build        the release test-hooks binary, ONCE; every core shard runs
+  #                that same file (its sha256 is checked on arrival)
+  #   core (x4)    gates.sh shards, cli/tests/gates-shards.txt
+  #   unit         gate 0 (cargo test), then identity-expose, send-warm and
+  #                fleet-send-serverless on the debug test-hooks binary, which
+  #                is the order the single job ran them in
+  #   direct-flap  direct-flap gates on the debug test-hooks binary
+  #   ratchet      "deterministic core ratchet": the same gates-ratchet.sh,
+  #                applied to every shard's log concatenated in suite order, so
+  #                it still judges the full set; fails if any job above failed
+  #
+  # Each job is its own runner, so shards share no ports, HOME or backend.
+  # Nothing is dropped: gates-shards.sh check fails the verdict unless the
+  # shards name every gate in gates.sh exactly once, in order.
+  build:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    name: deterministic core ratchet
+    name: core ratchet build
     runs-on: ubuntu-latest
-    # The suite genuinely takes this long: the CI attempt at 45 was cut off
-    # mid-run with a tunlion still resident, and a local release run measured
-    # roughly the same. This is slow feedback and that is a real cost, accepted
-    # because the job only triggers on cli/** and backend/** changes. If it
-    # becomes the bottleneck, the answer is to make gates faster or narrow the
-    # trigger, NOT to shorten this and have runs killed halfway, which reports
-    # a red board that says nothing about the code.
     timeout-minutes: 90
+    outputs:
+      sha256: ${{ steps.bin.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          # The Actions cache backend can refuse service ("Egress is over the
+          # account limit"), and with RUSTC_WRAPPER=sccache every compile then
+          # fails. A slower uncached build beats a red job that tested nothing.
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+      # The exact build gates.sh runs under TUNLION_GATE_RELEASE=1, NOT a
+      # cheaper profile. The expected-green list was measured in RELEASE: in
+      # debug the #281 debug_assert is live, and a peer reaching the capability
+      # gate before identity resolution PANICS the receiving daemon instead of
+      # being refused, which takes several gates down with it (kill-resume, code
+      # transfer, corruption guard, dir/stdin, deferred-drop).
+      - name: Build the release gate binary
+        working-directory: cli
+        run: cargo build --release --features test-hooks -q
+      - name: Stage it
+        id: bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate-bin"
+          cp target/release/tunlion "$RUNNER_TEMP/gate-bin/tunlion"
+          sha=$(sha256sum "$RUNNER_TEMP/gate-bin/tunlion" | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "release test-hooks binary: $sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gates-core-bin
+          path: ${{ runner.temp }}/gate-bin/tunlion
+          if-no-files-found: error
+          retention-days: 3
+
+  core:
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    name: core gates (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-1, core-2, core-3, core-4]
     steps:
       - uses: actions/checkout@v4
 
@@ -85,25 +150,20 @@ jobs:
       - name: Backend deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
 
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Fall back to uncached builds if the cache backend is down
+      - uses: actions/download-artifact@v4
+        with:
+          name: gates-core-bin
+          path: ${{ runner.temp }}/gate-bin
+      - name: The binary the build job made
         shell: bash
+        env:
+          WANT_SHA: ${{ needs.build.outputs.sha256 }}
         run: |
-          # The Actions cache backend can refuse service ("Egress is over the
-          # account limit"), and with RUSTC_WRAPPER=sccache every compile then
-          # fails. A slower uncached build beats a red job that tested nothing.
-          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
-            echo "::warning::sccache unavailable; building without it"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-          fi
-      # No step-level sccache env here on purpose: it is set at WORKFLOW level
-      # above. A per-step copy is what caused the 1h30m timeouts, because it made
-      # step scoping look sufficient while `tests/gates.sh` built release
-      # entirely outside it. Leaving a redundant duplicate would re-suggest the
-      # misreading that cost 90 minutes a run.
-      - name: Build the gate binary
-        working-directory: cli
-        run: cargo build --bin tunlion --features test-hooks
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/gate-bin/tunlion"
+          got=$(sha256sum "$RUNNER_TEMP/gate-bin/tunlion" | cut -d' ' -f1)
+          echo "built $WANT_SHA, running $got"
+          [ -n "$WANT_SHA" ] && [ "$got" = "$WANT_SHA" ] || { echo "::error::the downloaded gate binary is not the one the build job made"; exit 1; }
 
       # Loop budget (crates/filament-peerloop/src/recv/loop_budget.rs): every
       # test-hooks daemon this job starts judges each event-loop iteration's
@@ -119,27 +179,98 @@ jobs:
           echo "TUNLION_TEST_LOOP_BUDGET_RECORD=$RUNNER_TEMP/loop-budget.record" >> "$GITHUB_ENV"
 
       # `|| true`: the suite is expected to exit nonzero while known-red gates
-      # remain. The ratchet, not the suite's exit code, is what gates this job.
-      # When the core reaches 22/22 this becomes a plain invocation and the
-      # ratchet becomes redundant, which is the intended end state.
-      - name: Run the deterministic core
+      # remain. The ratchet job, not the suite's exit code, is what gates this.
+      # Runs WITH --with-relay, the configuration the expected-green list was
+      # measured under (gate 10 is in core-1).
+      - name: Run the shard
         working-directory: cli
         env:
           SKIP_BROWSER: "1"
           TUNLION_TEST_AUTOSTART: "1"
           RUST_BACKTRACE: "1"
-          # NOT optional, and not a speed choice. The expected-green list was
-          # measured in RELEASE. In debug the #281 debug_assert is live, and a
-          # peer reaching the capability gate before identity resolution PANICS
-          # the receiving daemon instead of being refused, which takes several
-          # gates down with it (kill-resume, code transfer, corruption guard,
-          # dir/stdin, deferred-drop). Running this job in debug would fail the
-          # ratchet on day one against gates that are fine.
+          # Release, for the reason the build job gives. TUNLION_GATE_BIN is
+          # that build, so gates.sh runs it instead of building its own.
           TUNLION_GATE_RELEASE: "1"
-        run: bash tests/gates.sh --with-relay 2>&1 | tee /tmp/gates.log || true
+          SHARD: ${{ matrix.shard }}
+        run: |
+          export GATES_ONLY="$(bash tests/gates-shards.sh ids "$SHARD")"
+          export TUNLION_GATE_BIN="$RUNNER_TEMP/gate-bin/tunlion"
+          echo "shard $SHARD: gates $GATES_ONLY"
+          bash tests/gates.sh --with-relay 2>&1 | tee "$RUNNER_TEMP/gates-$SHARD.log" || true
 
-      - name: Ratchet
-        run: bash cli/tests/gates-ratchet.sh /tmp/gates.log
+      - name: Loop budget verdict
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          rec="$RUNNER_TEMP/loop-budget.record"
+          if [ -s "$rec" ]; then
+            echo "::error::a daemon event-loop iteration was busy past its 1 s budget (an await parked in the loop):"
+            cat "$rec"
+            exit 1
+          fi
+          echo "no daemon loop iteration over budget"
+
+      - name: Keep the shard log for the ratchet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-log-${{ matrix.shard }}
+          path: ${{ runner.temp }}/gates-${{ matrix.shard }}.log
+          if-no-files-found: warn
+
+  unit:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: core gates (unit + pairing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Arm the loop budget
+        shell: bash
+        run: |
+          echo "TUNLION_TEST_LOOP_BUDGET_PANIC=1" >> "$GITHUB_ENV"
+          echo "TUNLION_TEST_LOOP_BUDGET_RECORD=$RUNNER_TEMP/loop-budget.record" >> "$GITHUB_ENV"
+
+      # Gate 0 (cargo test, and the backend's pair-code tests) through gates.sh
+      # itself, so its PASS lines are the suite's own. It execs no tunlion
+      # binary, so this shard builds none and does not wait for the build job.
+      - name: Run the shard
+        working-directory: cli
+        env:
+          SKIP_BROWSER: "1"
+          TUNLION_TEST_AUTOSTART: "1"
+          RUST_BACKTRACE: "1"
+          TUNLION_GATE_RELEASE: "1"
+        run: |
+          export GATES_ONLY="$(bash tests/gates-shards.sh ids unit)"
+          echo "shard unit: gates $GATES_ONLY"
+          bash tests/gates.sh --with-relay 2>&1 | tee "$RUNNER_TEMP/gates-unit.log" || true
+
+      - name: Keep the shard log for the ratchet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-log-unit
+          path: ${{ runner.temp }}/gates-unit.log
+          if-no-files-found: warn
 
       # A code pairing delivers each side's certificate or fails on both sides
       # (identity-expose). Uses the test-hooks binary built above (the gates
@@ -193,10 +324,55 @@ jobs:
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           [ "$got" -eq 5 ] || { echo "::error::fleet-send-serverless-gates passed $got of 5"; exit 1; }
 
+      - name: Loop budget verdict
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          rec="$RUNNER_TEMP/loop-budget.record"
+          if [ -s "$rec" ]; then
+            echo "::error::a daemon event-loop iteration was busy past its 1 s budget (an await parked in the loop):"
+            cat "$rec"
+            exit 1
+          fi
+          echo "no daemon loop iteration over budget"
+
+  direct-flap:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: core gates (direct-flap)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Arm the loop budget
+        shell: bash
+        run: |
+          echo "TUNLION_TEST_LOOP_BUDGET_PANIC=1" >> "$GITHUB_ENV"
+          echo "TUNLION_TEST_LOOP_BUDGET_RECORD=$RUNNER_TEMP/loop-budget.record" >> "$GITHUB_ENV"
+
       # #892: a device whose direct path dies soon after setup moves to WebRTC
       # for a cooldown on the second early death, and goes back to direct only
       # through the upgrade prober's verify window. Needs the test-hooks
       # binary (the path-drop hook drops each direct path 4 s after setup).
+      # The longest single step of the old serial job (~4.7 min), so it gets a
+      # runner of its own.
       - name: Direct-flap gates
         if: ${{ !cancelled() }}
         run: |
@@ -212,14 +388,65 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          # cygpath: on Windows RUNNER_TEMP is a D:\ path the daemons wrote to.
-          rec="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/loop-budget.record"
+          rec="$RUNNER_TEMP/loop-budget.record"
           if [ -s "$rec" ]; then
             echo "::error::a daemon event-loop iteration was busy past its 1 s budget (an await parked in the loop):"
             cat "$rec"
             exit 1
           fi
           echo "no daemon loop iteration over budget"
+
+  # The verdict, under the check name it has always had.
+  ratchet:
+    needs: [changes, build, core, unit, direct-flap]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: deterministic core ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The shards cover every gate
+        run: bash cli/tests/gates-shards.sh check
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gates-log-*
+          path: ${{ runner.temp }}/shard-logs
+          merge-multiple: true
+
+      # One log, in suite order, as if the suite had run in one job. A shard
+      # with no log is not skipped quietly: its gates get no PASS line, and the
+      # ratchet below reports each of them as NO VERDICT.
+      - name: Combine the shard logs
+        shell: bash
+        run: |
+          : > /tmp/gates.log
+          for s in $(bash cli/tests/gates-shards.sh names); do
+            f="$RUNNER_TEMP/shard-logs/gates-$s.log"
+            if [ -f "$f" ]; then
+              cat "$f" >> /tmp/gates.log
+            else
+              echo "::error::shard $s produced no log"
+            fi
+          done
+          wc -l /tmp/gates.log
+
+      - name: Ratchet
+        run: bash cli/tests/gates-ratchet.sh /tmp/gates.log
+
+      # Every job above must have succeeded: the shards' and side jobs' own
+      # verdicts (the loop budget, the send-warm/fleet/direct-flap/identity
+      # counts) live there.
+      - name: Every job passed
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "  \(.key): \(.value.result)"'
+          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(" ")')
+          [ -z "$bad" ] || { echo "::error::not every job passed: $bad"; exit 1; }
 
       - name: Preserve the run log
         if: always()
