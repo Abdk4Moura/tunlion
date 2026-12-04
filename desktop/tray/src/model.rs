@@ -103,7 +103,7 @@ pub struct Ctx<'a> {
     pub autostart: Option<bool>,
     pub path: &'a PathState,
     pub starting: bool,
-    /// "Open the dashboard in my browser".
+    /// "Open tunlion in the browser".
     pub browser: bool,
     /// The app updates itself here (not a .deb or .rpm).
     pub updates: bool,
@@ -268,7 +268,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
     }
     {
-        m.push(Item::Check { label: "Open the dashboard in my browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
+        m.push(Item::Check { label: "Open tunlion in the browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
     }
     if c.updates {
         m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });
@@ -490,9 +490,12 @@ mod tests {
             }
         );
         let all = EndingSoon { cap: None, ..soon };
-        let bad = crate::notice::extend_result("dovm", "shell", false);
-        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body.contains("Nothing changed"));
-        assert!(crate::notice::extend_result("dovm", "shell", true).title.contains("extended by 1 hour"));
+        use tunlion_desktop_common::grants::Outcome;
+        let bad = crate::notice::extend_result("dovm", "shell", &Outcome::Refused("no grant to extend here".into()));
+        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body == "no grant to extend here", "the CLI's own words");
+        assert!(crate::notice::extend_result("dovm", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
+        let q = crate::notice::extend_result("dovm", "shell", &Outcome::Queued);
+        assert!(q.title.contains("waits for you") && q.body.contains("pending confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
 

@@ -7545,6 +7545,7 @@ dependencies = [
 name = "tunlion-desktop-common"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "libc",
  "serde",
  "serde_json",
@@ -7555,6 +7556,8 @@ dependencies = [
 name = "tunlion-popover"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "i-slint-backend-testing",
  "objc2 0.6.5",
  "png 0.18.1",
  "serde",

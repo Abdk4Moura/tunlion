@@ -1354,6 +1354,57 @@ fn peer_overrides(peers: &serde_json::Map<String, Value>) -> Vec<(String, &'stat
     out
 }
 
+/// The control a setting takes, for a UI that edits it (the app's settings
+/// screen): `bool`, `enum` (its values in `choices`), `path`, `list` or
+/// `text`. A key with fixed values is `enum` whatever its stored kind
+/// (`verbosity`), as the terminal menu offers them.
+fn kind_word(s: &Setting) -> &'static str {
+    if crate::set_menu::choices(s).is_some() {
+        return "enum";
+    }
+    match s.kind {
+        Kind::Bool => "bool",
+        Kind::Enum(_) => "enum",
+        Kind::Path => "path",
+        Kind::List => "list",
+        Kind::Str => "text",
+    }
+}
+
+/// `set --json`: one row per key (global), then one per per-device value.
+/// A global row also says how to edit the key: `kind`, `choices`,
+/// `per_device` (whether `--peer` applies), the terminal menu's `group`, and
+/// for `prefer` its `strength`.
+fn readout_json(peers: &serde_json::Map<String, Value>) -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+    for s in registry() {
+        let (v, o) = resolve(s, None);
+        let mut row = json!({
+            "key": s.key, "value": v, "scope": "global",
+            "origin": o.label(), "default": effective_default(s), "daemon": s.daemon, "help": s.help,
+            "kind": kind_word(s),
+            "choices": crate::set_menu::choices(s).unwrap_or_default(),
+            "per_device": s.scope == ScopeKind::GlobalOrPeer,
+            "group": crate::set_menu::group_of(s.key),
+        });
+        if s.key == "prefer" {
+            row["strength"] = json!(prefer_strength(None));
+        }
+        rows.push(row);
+    }
+    for (dev, s, val) in peer_overrides(peers) {
+        let mut row = json!({
+            "key": s.key, "value": val, "scope": format!("peer:{dev}"),
+            "origin": format!("peer:{dev}"), "default": effective_default(s), "daemon": s.daemon,
+        });
+        if s.key == "prefer" {
+            row["strength"] = json!(prefer_strength(Some(&dev)));
+        }
+        rows.push(row);
+    }
+    json!(rows)
+}
+
 /// No-args readout. TTY: aligned colored table. Pipe: tab-separated rows.
 /// `--json`: complete structured array (global rows + per-peer overrides).
 /// Per-peer values are shown decoded (the same view `resolve` gives), not as
@@ -1362,21 +1413,7 @@ fn readout(json_out: bool) -> Result<()> {
     let peers = peer_load();
 
     if json_out {
-        let mut rows: Vec<Value> = Vec::new();
-        for s in registry() {
-            let (v, o) = resolve(s, None);
-            rows.push(json!({
-                "key": s.key, "value": v, "scope": "global",
-                "origin": o.label(), "default": effective_default(s), "daemon": s.daemon, "help": s.help,
-            }));
-        }
-        for (dev, s, val) in peer_overrides(&peers) {
-            rows.push(json!({
-                "key": s.key, "value": val, "scope": format!("peer:{dev}"),
-                "origin": format!("peer:{dev}"), "default": effective_default(s), "daemon": s.daemon,
-            }));
-        }
-        println!("{}", serde_json::to_string_pretty(&json!(rows))?);
+        println!("{}", serde_json::to_string_pretty(&readout_json(&peers))?);
         return Ok(());
     }
 
@@ -1950,8 +1987,50 @@ mod tests {
         assert!(parse(&["set", "--unset"]).is_err(), "--unset needs a key");
         assert!(parse(&["set", "relay", "always", "--unset"]).is_err());
         assert!(parse(&["set", "prefer", "wl1", "--hard"]).is_ok());
+        // The app window's argv: the value after `--`, so one that starts
+        // with a dash is a value, not a flag.
+        assert!(parse(&["set", "shell-program", "--", "-l bash"]).is_ok());
+        assert!(parse(&["set", "shell-program", "-l bash"]).is_err(), "without `--` it reads as a flag");
+        assert!(parse(&["set", "prefer", "--hard", "--", "eth0"]).is_ok());
+        assert!(parse(&["set", "relay", "--peer", "pop-os", "--", "always"]).is_ok());
         let cli = parse(&["set", "--reset", "--yes", "--json"]).unwrap();
         assert!(cli.yes && cli.json, "set no longer shadows the global --yes/--json");
+    }
+
+    /// `set --json` carries what the app's settings screen needs to edit every
+    /// key without a copy of this registry: its kind, its values, whether
+    /// `--peer` applies, its menu group, and prefer's strength.
+    #[test]
+    fn the_json_readout_says_how_to_edit_every_key() {
+        with_tmp_cfg(|| {
+            set_with("prefer", "eth0", None, true).unwrap();
+            let mut peers = serde_json::Map::new();
+            peers.insert("pop-os".into(), json!({"relay": "never"}));
+            let rows = readout_json(&peers);
+            let rows = rows.as_array().unwrap();
+            let global: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "global").collect();
+            assert_eq!(global.len(), registry().len(), "one global row per key");
+            for (s, r) in registry().iter().zip(&global) {
+                assert_eq!(r["key"], s.key);
+                let kind = r["kind"].as_str().unwrap();
+                assert!(["bool", "enum", "path", "list", "text"].contains(&kind), "{}: {kind}", s.key);
+                assert_eq!(kind == "enum", !r["choices"].as_array().unwrap().is_empty(), "{}", s.key);
+                assert_eq!(r["per_device"], s.scope == ScopeKind::GlobalOrPeer, "{}", s.key);
+                assert_eq!(r["group"], crate::set_menu::group_of(s.key), "{}", s.key);
+            }
+            let by = |k: &str| global.iter().find(|r| r["key"] == k).unwrap();
+            assert_eq!(by("auto-extract")["kind"], "bool");
+            assert_eq!(by("relay")["choices"], json!(["auto", "always", "never"]));
+            assert_eq!(by("verbosity")["kind"], "enum", "the menu's fixed words");
+            assert_eq!(by("drop-dir")["kind"], "path");
+            assert_eq!(by("prefer")["strength"], "hard");
+            assert!(by("relay").get("strength").is_none());
+            let peer: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "peer:pop-os").collect();
+            assert_eq!(peer.len(), 1);
+            assert_eq!(peer[0]["key"], "relay");
+            assert_eq!(peer[0]["value"], "never");
+            assert_eq!(peer[0]["origin"], "peer:pop-os");
+        });
     }
 }
 

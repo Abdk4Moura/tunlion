@@ -11,10 +11,12 @@
 //! Make a code) are opened by the tray, through OPEN_VIEW_REQUEST.
 //!
 //! Its look comes from desktop/ui-slint (tokens and components), which the
-//! app's native window will share.
+//! app's native window (`window`, `--window`) shares.
 
 pub mod headless;
 pub mod model;
+pub mod window;
+pub mod window_model;
 
 slint::include_modules!();
 
@@ -42,6 +44,8 @@ pub struct Opts {
     pub at: Option<(i32, i32)>,
     /// This device's name, when the tray knows it.
     pub me: Option<String>,
+    /// The first run after install: say where tunlion lives (Q6).
+    pub first: bool,
     /// When the click happened, as Unix ns from the tray, for the
     /// click-to-first-frame figure (benchmarks).
     pub t0_unix_ns: Option<u128>,
@@ -56,25 +60,27 @@ pub struct Hooks {
 }
 
 /// Select the winit backend with the software renderer. Call once, before
-/// any window. On macOS the process is an accessory: no Dock icon, no menu
-/// bar of its own.
-pub fn init_backend() -> Result<(), slint::PlatformError> {
+/// any window. The popover is an accessory: no Dock icon or menu bar of its
+/// own on macOS, no taskbar button on Windows. The app window (`popover`
+/// false) is a normal app's window, found with Cmd-Tab or the taskbar.
+pub fn init_backend(popover: bool) -> Result<(), slint::PlatformError> {
     #[allow(unused_mut)]
     let mut b = winit::event_loop::EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        b.with_activation_policy(ActivationPolicy::Accessory);
+        b.with_activation_policy(if popover { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
     }
     slint::BackendSelector::new()
         .backend_name("winit-software".into())
         .with_winit_event_loop_builder(b)
-        .with_winit_window_attributes_hook(|a| {
+        .with_winit_window_attributes_hook(move |a| {
             #[cfg(windows)]
             let a = {
                 use winit::platform::windows::WindowAttributesExtWindows;
-                a.with_skip_taskbar(true)
+                a.with_skip_taskbar(popover)
             };
+            let _ = popover;
             a
         })
         .select()
@@ -89,11 +95,22 @@ pub fn wayland() -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub version: bool,
+    /// The app window instead of the popover.
+    pub window: bool,
+    /// The popover's first-run note (Q6).
+    pub first: bool,
+    /// List the window's render states.
+    pub states: bool,
+    /// A render of a state whose command has not landed (send-as-request,
+    /// Receive now, Touch ID): drawn from the fixture, never shipped.
+    pub preview: bool,
     pub values: HashMap<String, String>,
 }
 
-/// The flags that take a value.
-const VALUE_FLAGS: [&str; 9] = ["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status"];
+/// The flags that take a value. `--state` picks what a window render shows
+/// (`A/pop`, the mockup's screen and state); `--route` is a deep link the
+/// tray hands the window (`device=pop-os`, `ask=7`, `requests`).
+const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--state", "--route"];
 
 pub fn parse_args(args: &[String]) -> Args {
     let mut out = Args::default();
@@ -101,6 +118,14 @@ pub fn parse_args(args: &[String]) -> Args {
     while let Some(a) = it.next() {
         if a == "--version" {
             out.version = true;
+        } else if a == "--window" {
+            out.window = true;
+        } else if a == "--first" {
+            out.first = true;
+        } else if a == "--states" {
+            out.states = true;
+        } else if a == "--preview" {
+            out.preview = true;
         } else if VALUE_FLAGS.contains(&a.as_str())
             && let Some(v) = it.next()
         {
@@ -163,24 +188,81 @@ impl State {
     }
 
     fn row(&self, r: &model::RowState) -> AskRow {
-        let a = &r.ask;
-        let lens = model::lengths(a.wants.as_deref());
-        let picked = self.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        let focused = self.focus == Some(a.id);
-        AskRow {
-            id: a.id as i32,
-            peer: a.peer.clone().into(),
-            what: model::cap_word(&a.capability).into(),
-            sub: model::sub_line(a).into(),
-            focused,
-            lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
-            picked: picked.min(model::lengths(a.wants.as_deref()).len() - 1) as i32,
-            busy: self.in_flight.as_ref().is_some_and(|(_, id)| *id == a.id),
-            locked: self.in_flight.is_some(),
-            done: r.done.clone().unwrap_or_default().into(),
-            spoken: model::spoken(a, &self.me, focused).into(),
-        }
+        let at = AskPlace { here: window_model::this_word(), person: None, no_end: false };
+        ask_row(r, self.picked.get(&r.ask.id).copied(), self.in_flight.as_ref().map(|(_, id)| *id), self.focus == Some(r.ask.id), &at)
     }
+}
+
+/// Where an ask was made, as the card's line says it.
+#[derive(Clone, Copy)]
+pub struct AskPlace<'a> {
+    /// "This Mac": the ask is for this device.
+    pub here: &'a str,
+    /// Is the asker a person (Some(true)) or one of your devices
+    /// (Some(false)); None when this surface does not know.
+    pub person: Option<bool>,
+    /// The window offers "No end" (two steps in place); the popover never.
+    pub no_end: bool,
+}
+
+/// The lengths an ask offers: the shared rule's, and in the window "No
+/// end" last.
+pub fn ask_lengths(wants: Option<&str>, no_end: bool) -> Vec<(String, String)> {
+    let mut l = model::lengths(wants);
+    if no_end {
+        l.push(("never".into(), "No end".into()));
+    }
+    l
+}
+
+/// An ask as the card shows it (the popover and the window): `picked`, the
+/// length chosen so far; `in_flight`, the ask whose answer is under way
+/// (every row waits meanwhile).
+pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, at: &AskPlace) -> AskRow {
+    let a = &r.ask;
+    let lens = ask_lengths(a.wants.as_deref(), at.no_end);
+    let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len() - 1);
+    let mut sub = vec![format!("on {}", lower_first(at.here))];
+    match at.person {
+        Some(true) => sub.push("person".into()),
+        Some(false) => sub.push("your device".into()),
+        None => {}
+    }
+    let when = model::sub_line(a);
+    if !when.is_empty() {
+        sub.push(when);
+    }
+    let what = model::cap_word(&a.capability);
+    AskRow {
+        id: a.id as i32,
+        peer: a.peer.clone().into(),
+        title: format!("{} asks to {}", a.peer, window_model::ask_verb(&a.capability)).into(),
+        sub: sub.join(" · ").into(),
+        warn: if a.capability == "shell" && at.person == Some(true) {
+            format!("A shell lets {} do anything you can on {}.", a.peer, lower_first(at.here)).into()
+        } else {
+            SharedString::default()
+        },
+        note: SharedString::default(),
+        kind: 0,
+        owner_ready: false,
+        owner_why: SharedString::default(),
+        step: SharedString::default(),
+        what: what.into(),
+        focused,
+        lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
+        picked: picked as i32,
+        busy: in_flight == Some(a.id),
+        locked: in_flight.is_some(),
+        done: r.done.clone().unwrap_or_default().into(),
+        spoken: model::spoken(a, at.here, focused).into(),
+    }
+}
+
+/// "This Mac" in a sentence: "this Mac".
+pub fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// How far to scroll so the clicked ask shows: about 96 px per row under a
@@ -258,11 +340,11 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
     });
 }
 
-fn read_requests() -> Option<RequestsReport> {
+pub(crate) fn read_requests() -> Option<RequestsReport> {
     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn read_me() -> Option<String> {
+pub(crate) fn read_me() -> Option<String> {
     common::run_json(&["set", "name", "--json"], Duration::from_secs(8))
         .and_then(|v| v.get("value").and_then(|x| x.as_str()).map(str::to_string))
         .filter(|s| !s.is_empty())
@@ -306,8 +388,9 @@ fn keep(t: Rc<slint::Timer>) {
 
 /// Run `work` on a thread and `done` with its result on the UI thread. The
 /// state stays on the UI thread (it is not Send); the result comes back
-/// through a short poll of a channel.
-fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(T) + 'static) {
+/// through a short poll of a channel. `done` gets None when the thread died
+/// without a result (a panic), so whatever waits on it is released.
+pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(Option<T>) + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
@@ -315,12 +398,22 @@ fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
-        if let Ok(v) = rx.try_recv() {
+        if let Some(r) = outcome(&rx) {
             k.stop();
-            done(v);
+            done(r);
         }
     });
     keep(t);
+}
+
+/// What a worker's channel says: None while it works, then its result, or
+/// Some(None) once it died without one.
+fn outcome<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(v) => Some(Some(v)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
 }
 
 /// Load the asks off the UI thread; the window shows "Loading" meanwhile.
@@ -332,7 +425,8 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
             let me = if need_me { read_me() } else { None };
             (read_requests(), me)
         },
-        move |(rep, me)| {
+        move |r| {
+            let (rep, me) = r.unwrap_or_default();
             if let Some(ui) = w.upgrade() {
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
@@ -441,7 +535,7 @@ pub struct Timing {
 }
 
 impl Timing {
-    fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
+    pub(crate) fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
         // A Unix time from the tray: shift it onto this Instant clock.
         let t0 = match t0_unix_ns {
             Some(ns) => {
@@ -452,13 +546,13 @@ impl Timing {
         };
         Timing { t0, first: Default::default(), data: Default::default() }
     }
-    fn frame(&self) {
+    pub(crate) fn frame(&self) {
         if self.first.get().is_none() {
             self.first.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();
         }
     }
-    fn data(&self) {
+    pub(crate) fn data(&self) {
         if self.data.get().is_none() {
             self.data.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();
@@ -596,6 +690,8 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_rounded(cfg!(target_os = "macos") && !framed);
     ui.set_framed(framed);
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
+    ui.set_first(o.first);
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
     render(&ui, &st.borrow());
     {
         let st2 = st.clone();
@@ -840,9 +936,93 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
     }
 }
 
+/// The popover beside the window in one of the mockup's B states, from the
+/// window's fixture (fixtures/window.json). `preview` allows the states
+/// whose commands have not landed (a file offer, Receive now).
+pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), String> {
+    let key = state.strip_prefix("B/").ok_or_else(|| format!("{state}: the popover shows only B states"))?;
+    if matches!(key, "files" | "expect" | "touch") && !preview {
+        return Err(format!("{state} waits on a command that has not landed: render it with --preview"));
+    }
+    let v: serde_json::Value = serde_json::from_str(window::FIXTURE).map_err(|e| e.to_string())?;
+    let mut req = v["requests"].clone();
+    if matches!(key, "first" | "expect" | "ending" | "empty") {
+        req["asks"] = serde_json::Value::Array(vec![]);
+    }
+    let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
+    let focus = match key {
+        "person" | "noend" => Some(8),
+        "files" => Some(9),
+        _ => Some(7),
+    };
+    let status = (key == "answered").then(|| (1, "Accepted. pop-os can open folders on this Mac until 15:35.".to_string()));
+    fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, ui);
+    ui.set_first(key == "first");
+    if key == "expect" {
+        ui.set_receive(2);
+        ui.set_receive_until("14:45".into());
+    }
+    let asks = ui.get_asks();
+    if key == "answered"
+        && let Some(mut a) = asks.row_data(0)
+    {
+        a.done = "Accepted for 1 hour".into();
+        asks.set_row_data(0, a);
+    }
+    if key == "files"
+        && let Some(m) = asks.as_any().downcast_ref::<VecModel<AskRow>>()
+    {
+        let o = &v["preview"]["offer"];
+        let g = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+        m.push(AskRow {
+            id: 9,
+            peer: g("peer").into(),
+            what: g("count").into(),
+            title: format!("{} wants to send you {}", g("peer"), g("count")).into(),
+            sub: format!("on this Mac · your device · asked {} ago", g("ago")).into(),
+            note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")).into(),
+            kind: 1,
+            focused: true,
+            spoken: format!("{} wants to send you {}", g("peer"), g("count")).into(),
+            ..Default::default()
+        });
+        for i in 0..m.row_count() - 1 {
+            if let Some(mut a) = m.row_data(i) {
+                a.focused = false;
+                m.set_row_data(i, a);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker that panics releases what waits on it: its channel reads
+    /// as died, not as still working (which left the window's `loading`
+    /// stuck and its polling stopped for good).
+    #[test]
+    fn a_worker_that_died_is_told_apart_from_one_still_working() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        assert_eq!(outcome(&rx), None, "working");
+        tx.send(7).unwrap();
+        assert_eq!(outcome(&rx), Some(Some(7)));
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let _ = std::thread::spawn(move || {
+            let _keep = tx;
+            panic!("read failed");
+        })
+        .join();
+        assert_eq!(outcome(&rx), Some(None), "died");
+    }
+
+    #[test]
+    fn the_window_offers_no_end_and_the_popover_never() {
+        assert!(!ask_lengths(Some("3d"), false).iter().any(|(v, _)| v == "never"));
+        assert_eq!(ask_lengths(Some("3d"), true).last().unwrap(), &("never".to_string(), "No end".to_string()));
+    }
 
     #[test]
     fn a_bottom_anchor_opens_upwards_inside_the_work_area() {
