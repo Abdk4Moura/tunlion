@@ -34,6 +34,27 @@ pub(crate) fn turn_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     filament_signal::tls::client_config()
 }
 
+/// Open one TLS connection to `host:port` with the same config every client of
+/// tunlion's servers uses, and return the key exchange group the server chose.
+/// For `tunlion doctor`; it dials directly, not through a proxy.
+pub async fn server_key_exchange(host: &str, port: u16) -> anyhow::Result<rustls::NamedGroup> {
+    use anyhow::Context;
+    let cfg = filament_signal::tls::client_config()?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
+    let tcp = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("connect {host}:{port}"))?;
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .with_context(|| format!("TLS to {host}:{port}"))?;
+    let group = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    group.ok_or_else(|| anyhow::anyhow!("no key exchange group was negotiated"))
+}
+
+/// The TLS endpoint of the first `turns:` URL in `urls`, if any.
+pub fn turns_endpoint(urls: &[String]) -> Option<(String, u16)> {
+    urls.iter().find_map(|u| crate::turn_bridge::tls_upstream(u))
+}
+
 #[cfg(test)]
 #[path = "http_tls_tests.rs"]
 mod tls_tests;

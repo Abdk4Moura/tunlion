@@ -33,6 +33,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod hybrid_kx;
 pub mod tls;
 
 /// What the read loop delivers upward. One channel for everything, because every

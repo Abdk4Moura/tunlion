@@ -756,3 +756,108 @@ fn peer_observed_address_supersedes_whoami() {
         );
     });
 }
+
+/// A quinn client config that offers only X25519: a build without the hybrid
+/// group, for the refused arm.
+fn classical_client_config() -> quinn::ClientConfig {
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        ..rustls::crypto::ring::default_provider()
+    });
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(handshake::AcceptAnyCert(provider)))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap()))
+}
+
+/// A quinn server config that accepts only X25519.
+fn classical_server_config() -> quinn::ServerConfig {
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        ..rustls::crypto::ring::default_provider()
+    });
+    let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(ck.cert.der().clone())], key.into())
+        .unwrap();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap()))
+}
+
+/// Dial `server` from a fresh endpoint with `client`, both ends driven, bounded.
+async fn dial_once(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+) -> (Result<quinn::Connection, quinn::ConnectionError>, Result<quinn::Connection, quinn::ConnectionError>) {
+    let acc = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).expect("acceptor");
+    let addr = acc.local_addr().unwrap();
+    let dial = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("dialer");
+    let run = async {
+        tokio::join!(
+            async { dial.connect_with(client, addr, "filament-direct").expect("connect").await },
+            async { acc.accept().await.expect("accept").await },
+        )
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), run)
+        .await
+        .expect("dial_once: the handshake neither completed nor failed within 20s")
+}
+
+#[tokio::test]
+async fn direct_links_negotiate_the_hybrid_group() {
+    let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(negotiated_group(&d), Some(rustls::NamedGroup::X25519MLKEM768));
+    assert_eq!(negotiated_group(&a), Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
+#[tokio::test]
+async fn the_pairing_carrier_negotiates_the_hybrid_group() {
+    let (d, a) = dial_once(server_config_lan().unwrap(), pair_client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(negotiated_group(&d), Some(rustls::NamedGroup::X25519MLKEM768));
+    assert_eq!(negotiated_group(&a), Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
+#[tokio::test]
+async fn a_classical_dialer_is_refused() {
+    let (d, a) = dial_once(server_config().unwrap(), classical_client_config()).await;
+    let a = a.expect_err("the acceptor must refuse an X25519-only dialer");
+    let d = d.expect_err("the dialer sees the refusal");
+    assert!(kx_refusal(&a), "{a:?}");
+    assert!(kx_refusal(&d), "{d:?}");
+    let said = handshake_error(a, "accept handshake").to_string();
+    assert!(said.contains("DIRECT-KX-REFUSED") && said.contains("X25519MLKEM768"), "{said}");
+}
+
+#[tokio::test]
+async fn a_classical_acceptor_is_refused() {
+    let (d, a) = dial_once(classical_server_config(), client_config().unwrap()).await;
+    let d = d.expect_err("a hybrid-only dialer cannot complete with an X25519-only acceptor");
+    assert!(kx_refusal(&d), "{d:?}");
+    assert!(kx_refusal(&a.expect_err("the acceptor fails too")));
+}
+
+/// The refusal check names only the handshake-failure close, not every close.
+#[test]
+fn kx_refusal_is_only_the_handshake_failure() {
+    let other = quinn::ConnectionError::TimedOut;
+    assert!(!kx_refusal(&other));
+    let closed = |code: u8| {
+        quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::crypto(code),
+            frame_type: None,
+            reason: bytes::Bytes::new(),
+        })
+    };
+    assert!(kx_refusal(&closed(40)));
+    assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+}

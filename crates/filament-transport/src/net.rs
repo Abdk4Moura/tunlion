@@ -2423,7 +2423,14 @@ pub struct PathInfo {
     pub remote: Option<String>,
     pub cand: Option<String>,
     pub relay: bool,
+    /// The link's key exchange: the group the QUIC handshake negotiated (read
+    /// from rustls), or the DataChannel's DTLS for a WebRTC link.
+    pub key_exchange: Option<String>,
 }
+
+/// What a WebRTC link's key exchange is: webrtc-rs speaks DTLS 1.2 only, with
+/// classical ECDHE; a DataChannel cannot carry the hybrid group.
+pub const WEBRTC_KEY_EXCHANGE: &str = "DTLS 1.2 ECDHE (WebRTC)";
 
 impl PathInfo {
     pub fn to_json(&self) -> Value {
@@ -2445,6 +2452,9 @@ impl PathInfo {
             m.insert("cand".into(), json!(c));
         }
         m.insert("relay".into(), json!(self.relay));
+        if let Some(k) = &self.key_exchange {
+            m.insert("key_exchange".into(), json!(k));
+        }
         Value::Object(m)
     }
 }
@@ -2458,6 +2468,11 @@ impl PathInfo {
 /// even for holepunched sockets.
 pub async fn describe_path(t: &dyn Transport, peer: Option<&Peer>) -> PathInfo {
     let mut info = PathInfo::default();
+    if let Some(c) = t.quic_connection() {
+        info.key_exchange = crate::direct::negotiated_group(&c).map(filament_signal::hybrid_kx::group_label);
+    } else if peer.is_some() {
+        info.key_exchange = Some(WEBRTC_KEY_EXCHANGE.to_string());
+    }
     if let Some(ra) = t.remote_addr() {
         info.remote = Some(ra.to_string());
         info.class = Some(crate::hooks::ip_class(ra.ip()));

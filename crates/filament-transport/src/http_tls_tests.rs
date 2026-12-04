@@ -81,6 +81,16 @@ fn provider_worker() {
         suites(cfg.crypto_provider()),
         suites(&rustls::crypto::ring::default_provider())
     );
+    // The hybrid group is offered first, the classical groups after it.
+    assert_eq!(
+        cfg.crypto_provider().kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
+        [
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+            rustls::NamedGroup::secp384r1,
+        ]
+    );
     assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
     assert!(cfg.enable_sni);
     let client = client_builder().unwrap().no_proxy().build().unwrap();

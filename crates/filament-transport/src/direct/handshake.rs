@@ -11,7 +11,7 @@ use super::*;
 /// still produces a valid encrypted pipe, but the post-handshake MAC fails
 /// unless the peer holds the secret. We deliberately skip CA validation.
 #[derive(Debug)]
-struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+pub(super) struct AcceptAnyCert(pub(super) Arc<rustls::crypto::CryptoProvider>);
 
 impl ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
@@ -58,10 +58,52 @@ impl ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-/// Explicit ring provider, we never rely on a process-default crypto provider
+/// Explicit provider, we never rely on a process-default crypto provider
 /// (webrtc + reqwest both pull rustls into the tree; the default is ambiguous).
+/// Peer links offer and accept ONLY the hybrid X25519MLKEM768 group, over TLS
+/// 1.3: a peer that cannot do it fails the handshake (see `kx_refusal`).
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(filament_signal::hybrid_kx::peer_provider())
+}
+
+/// The key exchange group this QUIC connection negotiated, read from rustls.
+/// `None` before the handshake completes.
+pub fn negotiated_group(conn: &quinn::Connection) -> Option<rustls::NamedGroup> {
+    let data = conn.handshake_data()?;
+    let data = data.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
+    Some(data.negotiated_key_exchange_group)
+}
+
+/// Is this failed QUIC handshake the two ends sharing no key exchange group,
+/// that is, a peer without the hybrid group? Locally rustls reports
+/// `NoKxGroupsInCommon`; the far end's refusal arrives as a TLS
+/// `handshake_failure` alert carried in a QUIC CONNECTION_CLOSE (crypto
+/// error 0x100 + 40).
+pub fn kx_refusal(e: &quinn::ConnectionError) -> bool {
+    let handshake_failure = u64::from(quinn::TransportErrorCode::crypto(40));
+    match e {
+        quinn::ConnectionError::TransportError(t) => u64::from(t.code) == handshake_failure,
+        quinn::ConnectionError::ConnectionClosed(c) => u64::from(c.error_code) == handshake_failure,
+        _ => false,
+    }
+}
+
+/// The error for a failed QUIC handshake. A refusal over the key exchange
+/// group is said to the person (at most once every 30 s: a race dials every
+/// candidate, and each one fails the same way) and carries the
+/// `DIRECT-KX-REFUSED` marker for the gates; anything else keeps its context.
+pub(crate) fn handshake_error(e: quinn::ConnectionError, what: &str) -> anyhow::Error {
+    if !kx_refusal(&e) {
+        return anyhow::Error::new(e).context(what.to_string());
+    }
+    static LAST_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms().max(1);
+    let last = LAST_SAID.load(std::sync::atomic::Ordering::Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= 30_000) && LAST_SAID.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+        crate::hooks::say(&format!("tunlion: a direct link was refused: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE));
+    }
+    crate::hooks::trace(&format!("tunlion: DIRECT-KX-REFUSED ({what}: {e})"));
+    anyhow!("DIRECT-KX-REFUSED: {what}: {}", filament_signal::hybrid_kx::KX_REFUSAL_LINE)
 }
 
 /// rung-2 reuses these QUIC configs verbatim, same ALPN, same accept-any-cert +
@@ -112,7 +154,7 @@ fn server_config_with_alpn(alpn: &[&[u8]]) -> Result<quinn::ServerConfig> {
     let key_der = PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
 
     let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(filament_signal::hybrid_kx::PEER_VERSIONS)
         .context("server tls versions")?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der.into())
@@ -138,7 +180,7 @@ pub(crate) fn server_config_lan() -> Result<quinn::ServerConfig> {
 
 fn client_config_with_alpn(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(filament_signal::hybrid_kx::PEER_VERSIONS)
         .context("client tls versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
