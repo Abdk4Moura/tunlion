@@ -194,6 +194,10 @@ impl RecvLoop<'_> {
             },
             mesh: MeshState {
                 ref l3,
+                #[cfg(feature = "mesh")]
+                ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ..
@@ -418,15 +422,31 @@ impl RecvLoop<'_> {
                         let dropped_self = dups.contains(&pid);
                         for dup in dups {
                             log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
-                            fleet_pending.remove(&dup);
-                            fleet_verified.remove(&dup);
-                            fleet_standing.forget(&dup);
-                            fleet_deferred_offers.retain(|(p, _, _)| p != &dup);
+                            #[cfg(feature = "mesh")]
+                            let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
+                            #[cfg(not(feature = "mesh"))]
+                            let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
+                            forget_dropped_fleet_link(
+                                &dup,
+                                fleet_pending,
+                                fleet_verified,
+                                fleet_standing,
+                                fleet_deferred_offers,
+                                fleet_unlisted_hellos,
+                                l3s,
+                                l3v,
+                            );
                             // Drop first: its close releases a sync task parked in a write.
                             conn.drop_link(&dup);
                             sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
                         }
                         if dropped_self {
+                            // Every arm writes its verdict exactly once.
+                            fleet_hello_note(
+                                log.as_ref(),
+                                fleet_trace.as_deref(),
+                                &format!("fhello-verdict {fhello_ctx} outcome=dropped why=duplicate-link"),
+                            );
                             return;
                         }
                         // Overwritten below by the fresh-hello decision.

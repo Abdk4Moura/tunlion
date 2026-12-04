@@ -204,6 +204,35 @@ pub fn admit_verified_fleet_hello(
     fresh
 }
 
+/// Forget the loop's fleet state for a link this end is dropping as a
+/// duplicate (#965): what the revoked arm clears for a refused link, and what
+/// `enforce_peer_not_cut` clears of the L3 announce state. The link itself is
+/// dropped by the caller after this. Generic over the stored values so it is
+/// testable without building them.
+#[allow(clippy::too_many_arguments)]
+pub fn forget_dropped_fleet_link<D, U, A, B>(
+    pid: &str,
+    pending: &mut HashSet<String>,
+    verified: &mut HashSet<String>,
+    standing: &mut fleet_bind::Standing,
+    deferred: &mut Vec<(String, D, Instant)>,
+    unlisted: &mut HashMap<String, U>,
+    l3_seen: Option<&mut HashMap<String, A>>,
+    l3_verified: Option<&mut HashMap<String, B>>,
+) {
+    pending.remove(pid);
+    verified.remove(pid);
+    standing.forget(pid);
+    deferred.retain(|(p, _, _)| p != pid);
+    unlisted.remove(pid);
+    if let Some(m) = l3_seen {
+        m.remove(pid);
+    }
+    if let Some(m) = l3_verified {
+        m.remove(pid);
+    }
+}
+
 /// How often the unverified watchdog may speak: once per link, after this long.
 pub(super) const FLEET_UNVERIFIED_SAY_SECS: u64 = 20;
 /// How long one fleet direct arm per peer is allowed to stand before the next
@@ -325,4 +354,28 @@ pub(super) fn fleet_hello_context(
         "pid={pid} transport={} cb={cb_from} dc={dc} ours_nonce={ours_nonce} theirs_nonce={theirs_nonce} fps={fps} source={source:?} resets={resets} claimed={claimed:?} claimed_dev={claimed_dev}",
         t.is_some()
     )
+}
+
+#[cfg(test)]
+mod dropped_duplicate_tests {
+    use super::*;
+
+    /// A dropped duplicate leaves none of its fleet state behind, and the
+    /// kept link's state is untouched.
+    #[test]
+    fn a_dropped_duplicate_leaves_no_fleet_state() {
+        let mut pending: HashSet<String> = ["dup".into(), "keep".into()].into();
+        let mut verified: HashSet<String> = ["dup".into(), "keep".into()].into();
+        let mut standing = fleet_bind::Standing::default();
+        let mut deferred: Vec<(String, u8, Instant)> = vec![("dup".into(), 1, Instant::now()), ("keep".into(), 2, Instant::now())];
+        let mut unlisted: HashMap<String, u8> = [("dup".to_string(), 1u8), ("keep".to_string(), 2u8)].into();
+        let mut seen: HashMap<String, u8> = [("dup".to_string(), 1u8), ("keep".to_string(), 2u8)].into();
+        let mut l3v: HashMap<String, [u8; 32]> = [("dup".to_string(), [1; 32]), ("keep".to_string(), [2; 32])].into();
+        forget_dropped_fleet_link("dup", &mut pending, &mut verified, &mut standing, &mut deferred, &mut unlisted, Some(&mut seen), Some(&mut l3v));
+        assert!(!verified.contains("dup") && verified.contains("keep"), "no fleet_verified entry is left for the dropped link");
+        assert!(!pending.contains("dup") && pending.contains("keep"));
+        assert_eq!(deferred.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>(), vec!["keep"]);
+        assert!(!unlisted.contains_key("dup") && !seen.contains_key("dup") && !l3v.contains_key("dup"));
+        assert!(unlisted.contains_key("keep") && seen.contains_key("keep") && l3v.contains_key("keep"));
+    }
 }

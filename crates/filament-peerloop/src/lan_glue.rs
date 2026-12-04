@@ -265,29 +265,44 @@ pub const LAN_FLEET_VERIFY_DEADLINE: Duration = Duration::from_secs(30);
 /// fleet secret is held by every member, a former one included, so holding
 /// it may open links but must not open them without limit.
 pub const LAN_UNVERIFIED_PER_ADDR: usize = 4;
-/// Unverified fleet-keyed LAN links held at once from all addresses. A host
-/// with many addresses (an IPv6 /64 is one source here, see
-/// [`source_bucket`]) or many hosts must not hold the listener open without
-/// limit either.
+/// Unverified fleet-keyed LAN links held at once from all addresses. At this
+/// cap a new one evicts the OLDEST unverified link rather than being refused:
+/// an honest sibling verifies in well under a second, so the oldest is the
+/// stale or hostile one, and a holder of the fleet secret cannot keep the
+/// listener full against siblings that arrive after it.
 pub const LAN_UNVERIFIED_TOTAL: usize = 16;
 
-/// The source an unverified link is counted against: an IPv4 address (a
-/// v4-mapped v6 is its v4), or an IPv6 /64, which one host can fill with
-/// addresses at will. Pure.
-pub fn source_bucket(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        v4 => v4,
-    }
+/// Two far ends are the same source when they are the same address (a
+/// v4-mapped v6 is its v4). Not a prefix: on a LAN every host shares one
+/// IPv6 /64 (SLAAC, ULA and fe80::), so a /64 is the whole link there, and
+/// counting it as one source let one holder of the fleet secret take every
+/// sibling's slots. Pure.
+pub fn same_source(a: IpAddr, b: IpAddr) -> bool {
+    a.to_canonical() == b.to_canonical()
 }
 
-/// May one more unverified fleet link from `bucket` be held, given how many
-/// are held from it and in all? Pure.
-pub fn admit_unverified(from_bucket: usize, total: usize) -> bool {
-    from_bucket < LAN_UNVERIFIED_PER_ADDR && total < LAN_UNVERIFIED_TOTAL
+/// What to do with a new unverified fleet link from `from`, given the ones
+/// held: (pid, far address, when it came up).
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnverifiedAdmit {
+    Admit,
+    /// That address already holds its share: refused.
+    Refuse,
+    /// The total cap is reached: admit, closing this oldest one first.
+    AdmitEvicting(String),
+}
+
+/// [`UnverifiedAdmit`] for a new link from `from`. Pure.
+pub fn admit_unverified(held: &[(String, IpAddr, Instant)], from: IpAddr) -> UnverifiedAdmit {
+    if held.iter().filter(|(_, ip, _)| same_source(*ip, from)).count() >= LAN_UNVERIFIED_PER_ADDR {
+        return UnverifiedAdmit::Refuse;
+    }
+    if held.len() >= LAN_UNVERIFIED_TOTAL {
+        if let Some((pid, _, _)) = held.iter().min_by_key(|(pid, _, at)| (*at, pid.clone())) {
+            return UnverifiedAdmit::AdmitEvicting(pid.clone());
+        }
+    }
+    UnverifiedAdmit::Admit
 }
 
 /// A LAN link that only the fleet secret opened and whose fleet-hello has not
@@ -309,32 +324,40 @@ pub fn lan_fleet_overdue(link: &crate::conn::Link, now: Instant) -> bool {
             .is_some_and(|t| now.saturating_duration_since(t) >= LAN_FLEET_VERIFY_DEADLINE)
 }
 
-/// Unverified fleet-keyed LAN links: from `ip`'s source bucket, and in all.
-fn unverified_lan_fleet_counts(conn: &Conn, ip: IpAddr) -> (usize, usize) {
-    let bucket = source_bucket(ip);
-    let mut from = 0;
-    let mut total = 0;
-    for l in conn.links.values().filter(|l| is_unverified_lan_fleet(l)) {
-        total += 1;
-        if l.transport.as_ref().and_then(|t| t.remote_addr()).is_some_and(|a| source_bucket(a.ip()) == bucket) {
-            from += 1;
-        }
-    }
-    (from, total)
+/// The unverified fleet-keyed LAN links held now, for [`admit_unverified`].
+fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
+    conn.links
+        .iter()
+        .filter(|(_, l)| is_unverified_lan_fleet(l))
+        .filter_map(|(pid, l)| {
+            let ip = l.transport.as_ref()?.remote_addr()?.ip();
+            Some((pid.clone(), ip, l.established_at.unwrap_or_else(Instant::now)))
+        })
+        .collect()
 }
 
 /// Handle `Ev::Lan(Linked)` the same way in every loop: seed, then announce
 /// the transport as `Ev::DirectReady`, which starts its reader only after the
 /// ready event is queued (the order `UnreadTransport` exists to keep). An
-/// inbound fleet-keyed link past the per-source or the total cap is closed
-/// unread.
+/// inbound fleet-keyed link past its address's cap is closed unread; at the
+/// total cap the oldest unverified one is closed to make room.
 pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &dyn crate::host::LogSink) {
     if let LanEvent::Linked { pid, name, secret, fleet, attempt, transport, remote, dialer } = ev {
-        let (from, total) = unverified_lan_fleet_counts(conn, remote.ip());
-        if fleet && !dialer && !admit_unverified(from, total) {
-            log.debug(&format!("lan: refused a fleet link from {remote}: {from} unverified from its source, {total} in all"));
-            transport.transport().force_close();
-            return;
+        if fleet && !dialer {
+            match admit_unverified(&unverified_lan_fleet_held(conn), remote.ip()) {
+                UnverifiedAdmit::Admit => {}
+                UnverifiedAdmit::Refuse => {
+                    log.debug(&format!(
+                        "lan: refused a fleet link from {remote}: {LAN_UNVERIFIED_PER_ADDR} unverified from that address"
+                    ));
+                    transport.transport().force_close();
+                    return;
+                }
+                UnverifiedAdmit::AdmitEvicting(oldest) => {
+                    log.debug(&format!("lan: {LAN_UNVERIFIED_TOTAL} unverified fleet links: closing the oldest, {oldest}"));
+                    conn.drop_link(&oldest);
+                }
+            }
         }
         log.debug(&format!(
             "lan: {} {name} at {remote} ({pid})",
@@ -463,23 +486,30 @@ pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> V
 mod tests {
     use super::*;
 
-    /// #965 review: unverified fleet links are capped per source and in all,
-    /// and a source is an IPv4 address or an IPv6 /64.
+    /// #965 review, r3: unverified fleet links are capped per ADDRESS (two
+    /// hosts in one IPv6 /64, the whole LAN, are different sources), and at
+    /// the total cap a new link evicts the oldest unverified one instead of
+    /// being refused.
     #[test]
     fn unverified_fleet_links_are_capped_per_source_and_in_all() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
         let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
         let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
-        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
-        assert_eq!(source_bucket(a), source_bucket(b), "one /64 is one source");
-        assert_ne!(source_bucket(a), source_bucket(c));
+        assert!(!same_source(a, b), "two hosts in one /64 are two sources");
         let v4: IpAddr = "192.168.1.4".parse().unwrap();
-        let mapped: IpAddr = "::ffff:192.168.1.4".parse().unwrap();
-        assert_eq!(source_bucket(mapped), v4);
-        assert_eq!(source_bucket(v4), v4);
-        assert!(admit_unverified(LAN_UNVERIFIED_PER_ADDR - 1, 0));
-        assert!(!admit_unverified(LAN_UNVERIFIED_PER_ADDR, 0));
-        assert!(!admit_unverified(0, LAN_UNVERIFIED_TOTAL));
-        assert!(admit_unverified(0, LAN_UNVERIFIED_TOTAL - 1));
+        assert!(same_source("::ffff:192.168.1.4".parse().unwrap(), v4));
+        // One address holds its share: a fifth from it is refused, while a
+        // neighbour in the same /64 is still admitted.
+        let held: Vec<_> = (0..LAN_UNVERIFIED_PER_ADDR as u64).map(|i| (format!("a{i}"), a, at(i))).collect();
+        assert_eq!(admit_unverified(&held, a), UnverifiedAdmit::Refuse);
+        assert_eq!(admit_unverified(&held, b), UnverifiedAdmit::Admit);
+        // The listener is full: a new link evicts the oldest, it is not refused.
+        let full: Vec<_> = (0..LAN_UNVERIFIED_TOTAL as u64)
+            .map(|i| (format!("p{i}"), IpAddr::from([10, 0, 0, i as u8 + 1]), at(100 - i)))
+            .collect();
+        let oldest = format!("p{}", LAN_UNVERIFIED_TOTAL - 1);
+        assert_eq!(admit_unverified(&full, v4), UnverifiedAdmit::AdmitEvicting(oldest));
     }
 
     /// #932 review: two siblings that dialed each other hold two links each;
