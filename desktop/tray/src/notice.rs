@@ -52,19 +52,20 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn info(key: &str, title: String, body: &str) -> Notice {
-        Notice { key: key.to_string(), title, body: body.to_string(), accept: None, decline: false }
+    fn info(key: &str, title: String, body: impl Into<String>) -> Notice {
+        Notice { key: key.to_string(), title, body: body.into(), accept: None, decline: false }
     }
 }
 
 /// What the heads-up's Extend did, said in a notification (it used to
 /// reach only the log): it moved the end, or it changed nothing. Pure.
-pub fn extend_result(device: &str, cap: &str, ok: bool) -> Notice {
+pub fn extend_result(device: &str, cap: &str, r: &tunlion_desktop_common::grants::Outcome) -> Notice {
+    use tunlion_desktop_common::grants::{Outcome, QUEUED_LINE};
     let key = format!("extend-{device}-{cap}");
-    if ok {
-        Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later")
-    } else {
-        Notice::info(&key, format!("Could not extend {device}'s {cap}"), "Nothing changed. Open tunlion to see why")
+    match r {
+        Outcome::Signed => Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later"),
+        Outcome::Queued => Notice::info(&key, format!("Extending {device}'s {cap} waits for you"), QUEUED_LINE),
+        Outcome::Refused(why) => Notice::info(&key, format!("Could not extend {device}'s {cap}"), why.clone()),
     }
 }
 

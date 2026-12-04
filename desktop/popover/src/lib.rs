@@ -691,6 +691,7 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_framed(framed);
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.set_first(o.first);
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
     render(&ui, &st.borrow());
     {
         let st2 = st.clone();

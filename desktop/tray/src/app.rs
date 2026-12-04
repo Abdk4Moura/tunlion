@@ -1046,16 +1046,30 @@ impl Core {
             Cmd::Accept { .. } | Cmd::Decline(_) => {
                 self.answer(&cmd);
             }
-            // The heads-up's Extend: the same `grant <device> <cap> --for`
-            // the dashboard's Extend runs, which decides whether a later end
-            // needs the device owner's consent.
+            // The heads-up's Extend: a new grant that ends an hour later, then
+            // the old one revoked by name (#1002's object commands; nothing
+            // writes the capability store). A change that needs owner proof
+            // is queued and said so: it has not happened.
             Cmd::Extend { device, capability, window } => {
-                let r = common::run_cli(&["grant", &device, &capability, "--for", &window, "-y"], Duration::from_secs(20));
-                log(&format!("extend {device} {capability} --for {window}: {:?}", r.as_ref().map(|x| x.0)));
-                // Said where the person looks, not only in the log: an
-                // extend the CLI refused (outside the device's ceiling, no
-                // such access) changed nothing.
-                let n = crate::notice::extend_result(&device, &capability, matches!(r, Some((0, _))));
+                use common::grants::{self as g, Outcome};
+                let t = Duration::from_secs(20);
+                let me = self.snap.me.clone().unwrap_or_default();
+                let end = common::length::window_secs(&window).map(|s| common::now_secs() + s);
+                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &device, &me, &capability).cloned());
+                let run = |a: Vec<String>| {
+                    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let r = common::run_cli(&a, t);
+                    g::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default())
+                };
+                let r = match (old, end) {
+                    (Some(old), Some(end)) => match run(g::grant_args(&device, &capability, Some(end))) {
+                        Outcome::Signed => run(g::revoke_args(&old.name)),
+                        other => other,
+                    },
+                    _ => Outcome::Refused("no grant to extend here".into()),
+                };
+                log(&format!("extend {device} {capability} by {window}: {r:?}"));
+                let n = crate::notice::extend_result(&device, &capability, &r);
                 if self.notifier.is_none() {
                     self.notifier = self.events.clone().and_then(crate::notifier::backend);
                 }

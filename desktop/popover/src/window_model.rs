@@ -402,9 +402,9 @@ pub struct Here {
     pub nobody: String,
 }
 
-pub fn here_lines(devs: &[Device], here: &str, owner_here: bool, now: u64) -> Vec<Here> {
+pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u64) -> Vec<Here> {
     let label = |c: &str| match c {
-        "transfer" => "Ask to send files",
+        "transfer" => "Send files",
         "mount" => "Open folders",
         "shell" => "Open a shell",
         _ => "Connect to a service",
@@ -427,8 +427,20 @@ pub fn here_lines(devs: &[Device], here: &str, owner_here: bool, now: u64) -> Ve
                     chips.push((d.name.clone(), when_word(t, now)));
                 }
             }
-            let nobody = if *c == "shell" && owner_here {
-                format!("Nobody: {} holds an owner key, so shell stays closed unless you open it here.", here.to_lowercase_first())
+            // The reason shell is closed comes from this device's own view
+            // (#964's `lines[].state`), never assumed.
+            let subject = match *c {
+                "transfer" => "files",
+                "mount" => "folders",
+                other => other,
+            };
+            let closed = own_view
+                .and_then(|v| v["lines"].as_array())
+                .into_iter()
+                .flatten()
+                .any(|l| l["subject"].as_str() == Some(subject) && l["state"].as_str() == Some("owner-closed"));
+            let nobody = if closed {
+                format!("Nobody: {} holds an owner key, so {} stays closed unless you open it here.", here.to_lowercase_first(), cap_word(c))
             } else {
                 "Nobody.".to_string()
             };
@@ -510,18 +522,6 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
     }
 }
 
-/// The argv that extends `cap` for `device` to `secs` from now (rounded up
-/// to whole minutes), as the tray's Extend does: `grant D CAP --for Nm -y`.
-pub fn extend_args(device: &str, cap: &str, secs: u64) -> Vec<String> {
-    vec!["grant".into(), device.into(), cap.into(), "--for".into(), format!("{}m", secs.div_ceil(60).max(1)), "-y".into()]
-}
-
-/// The argv that ends `cap` for `device` now: `revoke D CAP -y`. The press
-/// is the confirmation; from a non-TTY `revoke` refuses without `-y`.
-pub fn end_args(device: &str, cap: &str) -> Vec<String> {
-    vec!["revoke".into(), device.into(), cap.into(), "-y".into()]
-}
-
 /// The Fleet page, read-only: (label, count, summary, action). Absent on a
 /// device without a live owner key here (the dashboard brief's D8: absent,
 /// not disabled).
@@ -545,7 +545,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         .iter()
         .filter(live)
         .map(|c| match (c["kind"].as_str(), c["here"].as_bool()) {
-            (Some("device"), Some(true)) => format!("{} (Touch ID)", here),
+            (Some("device"), Some(true)) => format!("{} (device key)", here),
             (Some("phrase"), _) => "recovery phrase".to_string(),
             _ => c["label"].as_str().unwrap_or("a key").to_string(),
         })
@@ -774,6 +774,13 @@ pub fn this_word() -> &'static str {
     }
 }
 
+/// The owner proof this OS offers in a button ("Confirm with Touch ID"):
+/// Touch ID on a Mac (the Secure Enclave key, Q5); elsewhere the owner's
+/// passkey.
+pub fn proof_word() -> &'static str {
+    if cfg!(target_os = "macos") { "Touch ID" } else { "your passkey" }
+}
+
 /// Quote one argument for a POSIX shell.
 fn sh_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c)) {
@@ -953,19 +960,21 @@ mod tests {
     #[test]
     fn who_can_do_what_here_names_your_devices_as_one() {
         let d = devs();
-        let h = here_lines(&d, "This Mac", true, 2000);
-        assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Ask to send files", "Open folders", "Open a shell", "Connect to a service"]);
+        let owner_closed = json!({"lines": [{"subject": "shell", "state": "owner-closed", "who": []}]});
+        let h = here_lines(&d, "This Mac", Some(&owner_closed), 2000);
+        assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell", "Connect to a service"], "no ask-to-send before send-as-request");
         assert_eq!(h[0].who, "jane, nas, pop-os", "not every one of yours holds files (dovm does not)");
         assert_eq!(h[1].who, "nas");
         assert_eq!(h[1].chips, [("nas".to_string(), when_word(5000, 2000))], "an end under 24 h is a chip");
         assert_eq!(h[3].who, "");
-        assert!(h[2].nobody.contains("holds an owner key"));
-        assert_eq!(here_lines(&d, "This Mac", false, 0)[3].nobody, "Nobody.");
+        assert!(h[2].nobody.contains("holds an owner key"), "the view says owner-closed");
+        assert_eq!(here_lines(&d, "This Mac", None, 0)[2].nobody, "Nobody.", "no view: no reason is invented");
+        assert_eq!(here_lines(&d, "This Mac", None, 0)[3].nobody, "Nobody.");
         let mut all = d.clone();
         for x in all.iter_mut().filter(|x| is_mine(x)) {
             x.caps = vec!["transfer".into()];
         }
-        assert_eq!(here_lines(&all, "This Mac", false, 0)[0].who, "your devices, jane");
+        assert_eq!(here_lines(&all, "This Mac", None, 0)[0].who, "your devices, jane");
     }
 
     #[test]
@@ -985,12 +994,10 @@ mod tests {
     }
 
     #[test]
-    fn ending_soon_names_only_what_ends_and_extend_is_one_grant() {
+    fn ending_soon_names_only_what_ends() {
         let caps = vec!["transfer".to_string(), "shell".to_string()];
         assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
         assert_eq!(ending_what(None, &caps), "files, shell");
-        assert_eq!(extend_args("sam", "transfer", 3601), ["grant", "sam", "transfer", "--for", "61m", "-y"]);
-        assert_eq!(end_args("sam", "transfer"), ["revoke", "sam", "transfer", "-y"], "a press confirms; a non-TTY revoke needs -y");
     }
 
     #[test]
@@ -1005,7 +1012,7 @@ mod tests {
         let keys = json!({"keys": [{"name": "home-servers", "used": 3}, {"key_id": "3f9c", "uses": 1, "used": 0}]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
         assert!(f.here);
-        assert_eq!(f.lines[0].2, "This Mac (Touch ID) · iPhone · YubiKey", "a removed key is not listed");
+        assert_eq!(f.lines[0].2, "This Mac (device key) · iPhone · YubiKey", "a removed key is not listed; no Touch ID is claimed");
         assert_eq!((f.lines[1].1.as_str(), f.lines[1].2.as_str()), ("1", "Freeze old-laptop · from pop-os"));
         assert_eq!(f.lines[2].2, "home-servers (reusable, 3 used) · 3f9c (0/1 used)");
         let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});

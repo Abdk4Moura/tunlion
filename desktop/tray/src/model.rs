@@ -490,9 +490,12 @@ mod tests {
             }
         );
         let all = EndingSoon { cap: None, ..soon };
-        let bad = crate::notice::extend_result("dovm", "shell", false);
-        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body.contains("Nothing changed"));
-        assert!(crate::notice::extend_result("dovm", "shell", true).title.contains("extended by 1 hour"));
+        use tunlion_desktop_common::grants::Outcome;
+        let bad = crate::notice::extend_result("dovm", "shell", &Outcome::Refused("no grant to extend here".into()));
+        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body == "no grant to extend here", "the CLI's own words");
+        assert!(crate::notice::extend_result("dovm", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
+        let q = crate::notice::extend_result("dovm", "shell", &Outcome::Queued);
+        assert!(q.title.contains("waits for you") && q.body.contains("pending confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
 

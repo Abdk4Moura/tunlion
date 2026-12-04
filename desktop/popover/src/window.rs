@@ -47,12 +47,13 @@ struct SignedRow {
     done_at: Option<u64>,
 }
 
-/// Undo for a narrowing this device made and can re-grant itself.
+/// Undo for a narrowing this device made and can re-grant itself: exactly
+/// the grants it revoked, each with the end it had.
 #[derive(Debug, Clone)]
 struct Undo {
     device: String,
-    /// (cap, seconds it had left).
-    caps: Vec<(String, u64)>,
+    /// (cap, its end in Unix seconds, or None for no end).
+    caps: Vec<(String, Option<u64>)>,
     until: u64,
 }
 
@@ -93,6 +94,11 @@ pub struct State {
     read_failed: Option<String>,
     read_at: u64,
     undo: Option<Undo>,
+    /// `grants --json` (#1002): None where the CLI has no such command,
+    /// and End now, Extend and Undo are then not available.
+    grants: Option<Vec<common::grants::Grant>>,
+    /// A grant change is under way: a second press waits.
+    grant_busy: bool,
     /// The states whose commands have not landed, for --preview renders.
     preview: Option<Value>,
     /// The home directory, shown as `~`.
@@ -131,6 +137,8 @@ impl State {
             read_failed: None,
             read_at: now,
             undo: None,
+            grants: None,
+            grant_busy: false,
             preview: None,
             home: home(),
         }
@@ -348,7 +356,7 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         // Owner proof from the window (Touch ID, design Q5) is not built:
         // the button says so, and the terminal line is the way today.
         owner_ready: false,
-        owner_why: format!("Touch ID from the window is not available yet. In a terminal: tl requests approve {} --queue", short_id(&q.id)).into(),
+        owner_why: format!("{} from the window is not available yet. In a terminal: tl requests approve {} --queue", wm::proof_word(), short_id(&q.id)).into(),
         step: if s.preview_str("/ask_step/key").is_some_and(|k| k == r.key.to_string()) { s.preview_str("/ask_step/step").unwrap_or_default().into() } else { SharedString::default() },
         focused: s.focus == Some(r.key),
         lengths: list(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()),
@@ -412,6 +420,7 @@ fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[wm::Signed], next_key: &mut 
 }
 
 fn render_asks(ui: &AppWindow, s: &State) {
+    ui.set_grants_live(s.grants.is_some());
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none()).count();
     ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
     sync_model(&s.asks, card_rows(s));
@@ -474,7 +483,8 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
 }
 
 fn render_this(ui: &AppWindow, s: &State) {
-    let lines = wm::here_lines(&s.devices, &s.here, s.fleet.here, s.now);
+    let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
+    let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
     ui.set_here_lines(list(
         lines
             .iter()
@@ -542,21 +552,17 @@ fn render_device(ui: &AppWindow, s: &State) {
     // The plain lines, and a person's access with End now and Extend.
     let mut lines: Vec<PlainRow> = vec![];
     let mut grant_line = -1;
-    let remote = s.preview.as_ref().and_then(|p| p.pointer(&format!("/remote_grants/{}", d.name))).cloned();
+    let remote = s.preview.as_ref().and_then(|p| p.pointer(&format!("/grants_elsewhere/{}", d.name))).cloned();
     if let Some(g) = &remote {
         let until = g["until"].as_u64().unwrap_or(0);
-        let ended = s.preview.as_ref().is_some_and(|p| p.get("jane_ended").is_some());
-        let ext = s.preview.as_ref().and_then(|p| p.get("jane_extended")).and_then(Value::as_u64);
-        if ended {
-            lines.push(PlainRow { subj: d.name.clone().into(), obj: g["on"].as_str().unwrap_or("").into(), caps: "nothing".into(), extra: format!("ended {}", wm::when_word(s.now, s.now)).into(), chip: "".into() });
-        } else {
+        {
             grant_line = 0;
             lines.push(PlainRow {
                 subj: d.name.clone().into(),
                 obj: g["on"].as_str().unwrap_or("").into(),
                 caps: model::cap_word(g["cap"].as_str().unwrap_or("")).into(),
                 extra: "".into(),
-                chip: wm::until_word(ext.unwrap_or(until), s.now).into(),
+                chip: wm::until_word(until, s.now).into(),
             });
         }
         lines.push(PlainRow { subj: d.name.clone().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
@@ -578,6 +584,8 @@ fn render_device(ui: &AppWindow, s: &State) {
     }
     ui.set_device_lines(list(lines));
     ui.set_grant_line(grant_line);
+    ui.set_grants_live(s.grants.is_some());
+    ui.set_grant_busy(s.grant_busy);
     let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
     ui.set_reach(
         if person && !off {
@@ -707,6 +715,9 @@ struct Read {
     owner: Option<Option<Value>>,
     pending: Option<Value>,
     keys: Option<Value>,
+    /// `grants --json` (#1002), when asked: Some(None) where the CLI has no
+    /// such command.
+    grants: Option<Option<Value>>,
     view: Option<(String, Option<Value>)>,
 }
 
@@ -714,6 +725,7 @@ struct Want {
     me: bool,
     settings: bool,
     fleet: bool,
+    grants: bool,
     view: Option<String>,
 }
 
@@ -729,6 +741,7 @@ fn read(w: Want) -> Read {
         owner: fleet.then(|| common::run_json(&["owner", "list", "--json"], READ).filter(|v| v["ok"] != false)),
         pending: if fleet { common::run_json(&["pending", "list", "--json"], READ) } else { None },
         keys: if fleet { common::run_json(&["keys", "--json"], READ) } else { None },
+        grants: w.grants.then(|| common::run_json(&["grants", "--json"], READ).filter(|v| v["ok"] == true)),
         // #964's view of one device; where the CLI has none, nothing.
         view: w.view.map(|n| {
             let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
@@ -799,6 +812,9 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some((n, v)) = r.view {
         s.view = v.map(|v| (n, v));
     }
+    if let Some(g) = r.grants {
+        s.grants = g.as_ref().and_then(common::grants::parse);
+    }
     ui.set_loading(false);
     render(ui, &s);
 }
@@ -812,17 +828,25 @@ struct Ctx {
 impl Ctx {
     fn load(&self, me: bool, settings: bool, fleet: bool) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let (generation, view) = {
+        let (generation, view, grants) = {
             let mut s = self.st.borrow_mut();
             s.loading = true;
-            let view = s.is_device().then(|| s.sel.clone());
-            (s.begin(), view)
+            // A device page reads that device's own view; This Mac its own.
+            let view = if s.is_device() {
+                Some(s.sel.clone())
+            } else if s.sel == "this" {
+                Some(s.me.clone())
+            } else {
+                None
+            };
+            let grants = s.is_device() || s.sel == "requests";
+            (s.begin(), view, grants)
         };
         let settings = settings || ui.get_sel() == "settings";
         let fleet = fleet || ui.get_sel() == "fleet";
         let c = self.clone();
         crate::off_thread(
-            move || read(Want { me, settings, fleet, view }),
+            move || read(Want { me, settings, fleet, grants, view }),
             move |r| {
                 c.st.borrow_mut().loading = false;
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -863,7 +887,7 @@ impl Ctx {
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, Duration::from_secs(20));
-                (r, read(Want { me: false, settings: true, fleet: false, view: None }))
+                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -873,6 +897,52 @@ impl Ctx {
                         apply(&ui, &c.st, generation, fresh);
                     }
                     None => done(&c, None),
+                }
+            },
+        );
+    }
+
+    /// Run grant and revoke steps in order, off the UI thread, stopping at
+    /// the first that did not happen; then read again (with the grants) and
+    /// report. One at a time: a second press while one runs does nothing.
+    fn grant_steps(&self, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+        {
+            let mut s = self.st.borrow_mut();
+            if s.grant_busy {
+                return;
+            }
+            s.grant_busy = true;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_grant_busy(true);
+        }
+        self.say(3, "Working…");
+        let generation = self.st.borrow_mut().begin();
+        let c = self.clone();
+        crate::off_thread(
+            move || {
+                let mut last = common::grants::Outcome::Signed;
+                for a in &steps {
+                    let argv: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let r = common::run_cli_said(&argv, Duration::from_secs(20));
+                    last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
+                    if last != common::grants::Outcome::Signed {
+                        break;
+                    }
+                }
+                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
+            },
+            move |out| {
+                c.st.borrow_mut().grant_busy = false;
+                let Some(ui) = c.ui.upgrade() else { return };
+                ui.set_grant_busy(false);
+                match out {
+                    Some((r, fresh)) => {
+                        apply(&ui, &c.st, generation, fresh);
+                        done(&c, r);
+                        render(&ui, &c.st.borrow());
+                    }
+                    None => c.say(2, "The change stopped unexpectedly; `tunlion grants` shows what holds."),
                 }
             },
         );
@@ -1023,7 +1093,7 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
                     }
                 }
             };
-            (ok, text, read(Want { me: false, settings: false, fleet: false, view: None }))
+            (ok, text, read(Want { me: false, settings: false, fleet: false, grants: true, view: None }))
         },
         move |out| {
             let Some(ui) = c2.ui.upgrade() else { return };
@@ -1260,62 +1330,67 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // End now: this device holds the access, so it applies at once, with
-        // Undo for 10 s.
+        // End now: revoke exactly the grants this page shows for the device
+        // (its own grants on this device, from `grants --json`), with Undo
+        // that re-grants each with the end it had.
         ui.on_end_now(move || {
-            let (name, caps) = {
+            let plan = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                (d.name.clone(), d.caps.iter().map(|cap| (cap.clone(), wm::cap_end(d, cap).map(|t| t.saturating_sub(s.now)).unwrap_or(3600))).collect::<Vec<_>>())
+                let Some(all) = s.grants.as_ref() else { return };
+                let mine = common::grants::of_device(all, &d.name, &s.me);
+                let caps: Vec<(String, Option<u64>)> = mine
+                    .iter()
+                    .filter_map(|g| common::grants::cap_of(g))
+                    .map(|v| {
+                        let cap = match v {
+                            "files" => "transfer",
+                            "folders" => "mount",
+                            o => o,
+                        };
+                        (v.to_string(), wm::cap_end(d, cap))
+                    })
+                    .collect();
+                (d.name.clone(), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
-            if caps.is_empty() {
+            let (name, steps, caps) = plan;
+            if steps.is_empty() {
+                c.say(2, format!("No grant from {name} counts here to end; `tunlion grants` lists them."));
                 return;
             }
-            let n2 = name.clone();
-            let caps2 = caps.clone();
-            // One verb per capability; the last one's answer is shown.
-            for (i, (cap, _)) in caps.iter().enumerate() {
-                let last = i + 1 == caps.len();
-                let (n3, caps3) = (n2.clone(), caps2.clone());
-                c.run(wm::end_args(&name, cap), move |c, r| {
-                    if !last {
-                        return;
-                    }
-                    match r {
-                        Some((0, _)) => {
-                            let now = common::now_secs();
-                            c.st.borrow_mut().undo = Some(Undo { device: n3.clone(), caps: caps3.clone(), until: now + UNDO_SECS });
-                            c.toast(format!("Ended {n3}'s access to {}.", crate::lower_first(&c.st.borrow().here)), "Undo", false);
-                            tick_undo(c);
-                        }
-                        Some((_, said)) => c.say(2, format!("Couldn't end {n3}'s access: {}", wm::said_line(&said))),
-                        None => c.say(2, format!("Couldn't confirm that {n3}'s access ended; check tl devices.")),
-                    }
-                });
-            }
+            c.grant_steps(steps, move |c, r| match r {
+                common::grants::Outcome::Signed => {
+                    let now = common::now_secs();
+                    c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
+                    c.toast(format!("Ended {name}'s access to {}.", crate::lower_first(&c.st.borrow().here)), "Undo", false);
+                    tick_undo(c);
+                }
+                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
+                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {name}'s access: {why}")),
+            });
         });
     }
     {
         let c = c.clone();
+        // Extend 1 hour: a new grant that ends an hour later, then the old
+        // one revoked by name.
         ui.on_extend(move || {
-            let (name, args) = {
+            let (name, steps) = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                let args: Vec<Vec<String>> = d
-                    .caps
-                    .iter()
-                    .filter_map(|cap| wm::cap_end(d, cap).map(|t| wm::extend_args(&d.name, cap, t.saturating_sub(s.now) + 3600)))
-                    .collect();
-                (d.name.clone(), args)
+                let Some(all) = s.grants.as_ref() else { return };
+                let steps = extend_steps(all, d, &s.me, s.now);
+                (d.name.clone(), steps)
             };
-            for a in args {
-                let n = name.clone();
-                c.run(a, move |c, r| match r {
-                    Some((0, _)) => c.say(1, format!("Extended {n}'s access by 1 hour.")),
-                    Some((_, said)) => c.say(2, format!("Couldn't extend: {}", wm::said_line(&said))),
-                    None => c.say(2, format!("Couldn't confirm the extension for {n}; check tl devices.")),
-                });
+            if steps.is_empty() {
+                c.say(2, format!("No grant from {name} with an end counts here; `tunlion grants` lists them."));
+                return;
             }
+            c.grant_steps(steps, move |c, r| match r {
+                common::grants::Outcome::Signed => c.say(1, format!("Extended {name}'s access by 1 hour.")),
+                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
+                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+            });
         });
     }
     {
@@ -1352,23 +1427,33 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_extend_ending(move |k| {
-            let e = {
+            let plan = {
                 let s = c.st.borrow();
-                s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned().map(|e| (e, s.now))
-            };
-            let Some((e, now)) = e else { return };
-            let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
-            for cap in caps {
-                let key = format!("{}/{}", e.name, e.cap.clone().unwrap_or_default());
-                let new_end = e.ends.max(now) + 3600;
-                c.run(wm::extend_args(&e.name, &cap, new_end - now), move |c, r| match r {
-                    Some((0, _)) => {
-                        c.st.borrow_mut().ending_done.insert(key.clone(), format!("Extended to {}", wm::local(new_end, "%H:%M")));
+                let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
+                let Some(all) = s.grants.as_ref() else { return };
+                let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
+                let new_end = e.ends.max(s.now) + 3600;
+                let mut steps = vec![];
+                for cap in &caps {
+                    if let Some(old) = common::grants::for_cap(all, &e.name, &s.me, cap) {
+                        steps.push(common::grants::grant_args(&e.name, cap, Some(new_end)));
+                        steps.push(common::grants::revoke_args(&old.name));
                     }
-                    Some((_, said)) => c.say(2, format!("Couldn't extend: {}", wm::said_line(&said))),
-                    None => c.say(2, "Couldn't confirm the extension; check tl devices."),
-                });
+                }
+                (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, steps, new_end)
+            };
+            let (key, name, steps, new_end) = plan;
+            if steps.is_empty() {
+                c.say(2, format!("No grant from {name} counts here to extend; `tunlion grants` lists them."));
+                return;
             }
+            c.grant_steps(steps, move |c, r| match r {
+                common::grants::Outcome::Signed => {
+                    c.st.borrow_mut().ending_done.insert(key.clone(), format!("Extended to {}", wm::local(new_end, "%H:%M")));
+                }
+                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
+                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+            });
         });
     }
     {
@@ -1410,20 +1495,42 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        // Undo: the same grants again, each with the end it had; then the
+        // grants are read again, and Undo says so plainly if any did not come
+        // back (a re-grant with identical terms can stay revoked).
         ui.on_toast_press(move || {
-            let undo = c.st.borrow_mut().undo.take();
-            if let Some(u) = undo {
-                for (cap, left) in &u.caps {
-                    let n = u.device.clone();
-                    c.run(wm::extend_args(&u.device, cap, *left), move |c, r| match r {
-                        Some((0, _)) => c.say(1, format!("Undone. {n}'s access is back.")),
-                        _ => c.say(2, format!("Couldn't undo; {n} may need to ask again.")),
-                    });
-                }
+            if c.st.borrow().grant_busy {
+                return;
             }
+            let Some(u) = c.st.borrow_mut().undo.take() else {
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.set_toast("".into());
+                }
+                return;
+            };
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_toast("".into());
             }
+            let steps: Vec<Vec<String>> = u.caps.iter().map(|(cap, until)| common::grants::grant_args(&u.device, cap, *until)).collect();
+            c.grant_steps(steps, move |c, r| match r {
+                common::grants::Outcome::Signed => {
+                    let s = c.st.borrow();
+                    let missing: Vec<String> = u
+                        .caps
+                        .iter()
+                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.device, &s.me, cap).is_none()))
+                        .map(|(cap, _)| cap.clone())
+                        .collect();
+                    drop(s);
+                    if missing.is_empty() {
+                        c.say(1, format!("Undone. {}'s access is back as it was.", u.device));
+                    } else {
+                        c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.device, missing.join(", ")));
+                    }
+                }
+                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
+                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't undo: {why}")),
+            });
         });
     }
     {
@@ -1485,15 +1592,34 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        // The tray's settings: only the tray changes them. Without it,
+        // nothing changes and the row says so; with it, the row shows what
+        // the tray then reports, never an assumed "Saved".
         ui.on_set_tray(move |what, on| {
-            let _ = common::write_atomic(&common::state_file(common::TRAY_SET_REQUEST), format!("{what} {}", if on { "on" } else { "off" }).as_bytes());
-            if let Some(ui) = c.ui.upgrade() {
-                match what.as_str() {
-                    "login" => ui.set_set_login(on),
-                    _ => ui.set_set_open_window(on),
+            if !common::tray_running() {
+                c.say(2, "tunlion's menu bar app isn't running, so this can't change now.");
+                if let Some(ui) = c.ui.upgrade() {
+                    render_settings(&ui, &c.st.borrow());
                 }
+                return;
             }
-            c.say(1, "Saved.");
+            let _ = common::write_atomic(&common::state_file(common::TRAY_SET_REQUEST), format!("{what} {}", if on { "on" } else { "off" }).as_bytes());
+            c.say(3, "Asked the menu bar app…");
+            let c2 = c.clone();
+            let what = what.to_string();
+            // The tray applies it on its next tick and reports it in
+            // state.json on its next poll (every 5 s).
+            slint::Timer::single_shot(Duration::from_secs(6), move || {
+                let Some(ui) = c2.ui.upgrade() else { return };
+                render_settings(&ui, &c2.st.borrow());
+                let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
+                let now_on = if what == "login" { shared.autostart == Some(true) } else { !common::browser_mode() };
+                if now_on == on {
+                    c2.say(1, "Saved.");
+                } else {
+                    c2.say(2, "The menu bar app didn't apply it; nothing changed.");
+                }
+            });
         });
     }
     {
@@ -1516,6 +1642,18 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
         }
     }
     None
+}
+
+/// Extend 1 hour for `d`: for each of its grants here with an end, a new
+/// grant an hour later, then the old one revoked by name.
+fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u64) -> Vec<Vec<String>> {
+    let mut steps = vec![];
+    for cap in &d.caps {
+        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, me, cap)) else { continue };
+        steps.push(common::grants::grant_args(&d.name, cap, Some(end.max(now) + 3600)));
+        steps.push(common::grants::revoke_args(&old.name));
+    }
+    steps
 }
 
 /// The Undo countdown: one tick a second while it shows, then it goes.
@@ -1594,6 +1732,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         s.focus = ask;
     }
     ui.window().set_size(slint::LogicalSize::new(WIDTH, HEIGHT));
+    ui.global::<crate::Words>().set_proof(wm::proof_word().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
     // Polling: every 5 s while focused, every 30 s when not, none while
@@ -1662,7 +1801,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         let generation = st.borrow_mut().begin();
         let st2 = st.clone();
         crate::off_thread(
-            move || read(Want { me: me.is_none(), settings: true, fleet: true, view: None }),
+            move || read(Want { me: me.is_none(), settings: true, fleet: true, grants: true, view: None }),
             move |r| {
                 let Some(ui) = c.ui.upgrade() else { return };
                 if let Some(r) = r {
@@ -1704,7 +1843,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/jane", true),
     ("A/janeend", true),
     ("A/sam", false),
-    ("A/samend", false),
+    ("A/samend", true),
     ("A/sendwait", true),
     ("A/sendauto", true),
     ("A/this", false),
@@ -1731,7 +1870,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/long", true),
     ("C/joined", true),
     ("C/ended", true),
-    ("C/remote", false),
+    ("C/remote", true),
     ("C/rwait", true),
     ("C/rcode", true),
 ];
@@ -1751,6 +1890,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     st.borrow_mut().home = Some("/Users/you".into());
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
+    ui.global::<crate::Words>().set_proof("Touch ID".into());
     let mut requests = v["requests"].clone();
     let mut status = v["status"].clone();
     let mut devices = v["devices"].clone();
@@ -1761,7 +1901,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         // on another device) stays out of a render of a live state.
         if let Some(o) = pv.as_object_mut() {
             o.remove("people");
-            o.remove("remote_grants");
+            o.remove("grants_elsewhere");
+            o.remove("grants");
         }
     }
     match key {
@@ -1781,9 +1922,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 d.push(pv["kim"].clone());
             }
         }
-        "janeend" => {}
+        // After End now: the read that follows shows sam with nothing here.
+        "samend" => {
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut)
+                && let Some(sam) = d.iter_mut().find(|x| x["name"] == "sam")
+            {
+                sam["caps"] = Value::Array(vec![]);
+                sam["capEnds"] = serde_json::json!({});
+            }
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         _ => {}
     }
+    let grants = pv.get("grants").cloned().filter(|_| preview);
     let generation = st.borrow_mut().begin();
     {
         let mut s = st.borrow_mut();
@@ -1802,6 +1953,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             owner: Some(Some(v["owner"].clone())),
             pending: Some(v["pending"].clone()),
             keys: Some(v["keys"].clone()),
+            // #1002's grants: only a preview render has them.
+            grants: Some(grants),
             view: None,
         },
     );
@@ -1815,7 +1968,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     let sel = |c: &Ctx, n: &str, view: bool| {
         c.st.borrow_mut().sel = n.to_string();
-        if view && let Some(vw) = v["views"].get(n) {
+        // A device's own view is #964's: only a preview render has it.
+        if view && preview && let Some(vw) = v["views"].get(n) {
             c.st.borrow_mut().view = Some((n.to_string(), vw.clone()));
         }
     };

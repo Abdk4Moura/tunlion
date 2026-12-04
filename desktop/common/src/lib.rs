@@ -25,6 +25,7 @@ pub mod api_types;
 pub use api_types::API_VERSION;
 
 pub mod answer;
+pub mod grants;
 pub mod length;
 pub mod which_cli;
 

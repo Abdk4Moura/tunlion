@@ -3,11 +3,11 @@
 // clicked one marked, a length select, Decline then Accept, Details, the
 // confirmation line, and a footer that opens the app's windows. Its tokens
 // and components are desktop/ui-slint's (`@tunlion`).
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motion, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motion, Words, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
 
 // Rust reaches the theme (headless renders force light or dark) through
 // this file.
-export { Theme, Choice, AskRow, Motion }
+export { Theme, Choice, AskRow, Motion, Words }
 
 export component Popover inherits Window {
     in property <string> me: "this device";

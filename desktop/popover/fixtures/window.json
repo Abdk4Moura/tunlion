@@ -917,16 +917,7 @@
   }
  },
  "preview": {
-  "_comment": "States the CLI cannot reach yet. Each names what it waits for.",
-  "remote_grants": {
-   "jane": {
-    "on": "dovm",
-    "cap": "shell",
-    "until": 1796407200,
-    "sessions": 1,
-    "waits_for": "#964 device views across devices, owner proof for End and Extend"
-   }
-  },
+  "_comment": "States the CLI cannot reach yet. Each names what it waits for: grants is #1002's `grants --json`; grants_elsewhere and views need #964.",
   "people": {
    "jane": "jane-thinkpad",
    "sam": "sam-laptop",
@@ -971,6 +962,36 @@
   },
   "code": "7-tiger-lamp",
   "long_code": "tl1-9f2k-lm4q-x7cd-r2hw-b8ne",
-  "code_until": 1796395500
+  "code_until": 1796395500,
+  "grants_elsewhere": {
+   "jane": {
+    "on": "dovm",
+    "cap": "shell",
+    "until": 1796407200,
+    "sessions": 1,
+    "waits_for": "#964 device views across devices, owner proof for End and Extend"
+   }
+  },
+  "grants": {
+   "ok": true,
+   "grants": [
+    {
+     "name": "5a1c000000000000000000000000000000000000000000000000000000000000",
+     "summary": "from sam may send files on macs-macbook-pro until 4 Dec 15:30",
+     "state": "counts",
+     "counts": true,
+     "signed_by_this_device": true,
+     "signer": "device"
+    },
+    {
+     "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
+     "summary": "from your devices may send files on macs-macbook-pro until revoked",
+     "state": "counts",
+     "counts": true,
+     "signed_by_this_device": false,
+     "signer": "owner"
+    }
+   ]
+  }
  }
 }

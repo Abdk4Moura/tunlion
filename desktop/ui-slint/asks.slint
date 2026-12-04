@@ -12,7 +12,7 @@
 // Return never presses Accept (Button's rule); Space presses the focused
 // button.
 import { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
-import { Button, ButtonKind, Choice, Icon, Icons, Mark, SelectList, StatusDot } from "components.slint";
+import { Button, ButtonKind, Choice, Icon, Icons, Mark, SelectList, StatusDot, Words } from "components.slint";
 
 export struct AskRow {
     id: int,
@@ -242,7 +242,7 @@ export component AskCard inherits Rectangle {
                 }
             }
             Text {
-                text: "Touch ID on this Mac…";
+                text: Words.proof + "…";
                 font-size: TypeSize.body;
                 color: Theme.ink;
                 vertical-alignment: center;
@@ -326,9 +326,9 @@ export component AskCard inherits Rectangle {
                 }
             }
             if root.ask.kind == 2: SplitAccept {
-                text: "Confirm with Touch ID";
+                text: "Confirm with " + Words.proof;
                 icon: Icons.touch;
-                spoken: root.ask.owner-ready ? "Confirm with Touch ID: " + root.ask.peer + " gets " + root.ask.what + " for " + root.length-label : "Confirm with Touch ID, not available yet: " + root.ask.owner-why;
+                spoken: root.ask.owner-ready ? "Confirm with " + Words.proof + ": " + root.ask.peer + " gets " + root.ask.what + " for " + root.length-label : "Confirm with " + Words.proof + ", not available yet: " + root.ask.owner-why;
                 primary: root.ask.focused;
                 enabled: !root.ask.locked && root.ask.owner-ready;
                 length-spoken: "Change how long " + root.ask.peer + " gets " + root.ask.what + ", now " + root.length-label;

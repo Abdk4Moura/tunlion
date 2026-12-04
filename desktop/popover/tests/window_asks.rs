@@ -146,6 +146,18 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     // Fleet is in the sidebar: this Mac holds a live owner key.
     assert!(by(&ui, "Fleet", AccessibleRole::Tab).is_some());
 
+    // Let someone in, for another device, in a live build: asking that
+    // device for a code is not built, so its proof button is disabled and
+    // no command that does not exist is offered.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "C/sheet", false).unwrap();
+    show(&ui);
+    ui.set_sheet_dev(1);
+    let remote = button(&ui, "Confirm with Touch ID, not available yet");
+    assert_eq!(remote.accessible_enabled(), Some(false), "a live Touch ID button that does something else");
+    assert!(by(&ui, "tl pair --long-code --for 1h", AccessibleRole::Text).is_none(), "no copy row for a command that does not exist");
+    assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "C/remote", false).is_err(), "C/remote renders only as a preview");
+
     // Every button says what it does.
     for state in ["A/pop", "A/menu", "A/this", "A/settings", "A/adv", "A/sam", "B/notif", "C/sheet", "A/fleet"] {
         let ui = pop::AppWindow::new().unwrap();

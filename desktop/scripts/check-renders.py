@@ -13,7 +13,9 @@ For every DIR/*.png whose name starts with light or dark (or has -light or
 - the window: 920 x 640 logical px at scale 2, opaque, the page colour
   around the sidebar (not under a sheet's scrim: `sheet-` renders);
 - the panel is the theme's surface (white in light, near black in dark);
-- it has text: enough pixels far from the surface colour.
+- it has text: enough pixels far from the surface colour;
+- the window: the page's title text reaches the WCAG AA contrast of 4.5:1
+  against the panel (relative luminance), so dimmed or faded text fails.
 """
 import os
 import struct
@@ -72,6 +74,23 @@ def near(p, c):
     return p[3] == 255 and max(abs(p[i] - c[i]) for i in range(3)) <= 6
 
 
+def luminance(p):
+    def ch(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * ch(p[0]) + 0.7152 * ch(p[1]) + 0.0722 * ch(p[2])
+
+
+def contrast(a, b):
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+# The page title's region in a 2x window render (below any banner).
+TITLE = (500, 40, 1500, 300)
+AA = 4.5
+
+
 def check(path, theme, window=False, sheet=False):
     errs = []
     w, h, rows = read_png(path)
@@ -95,6 +114,10 @@ def check(path, theme, window=False, sheet=False):
             inner = px(rows, w - 40, h - 30)
             if not near(inner, surf):
                 errs.append(f"panel at {w - 40},{h - 30} is {inner}, expected the {theme} surface {surf}")
+            x0, y0, x1, y1 = TITLE
+            best = max(contrast(px(rows, x, y), surf) for y in range(y0, y1, 2) for x in range(x0, x1, 2) if px(rows, x, y)[3] == 255)
+            if best < AA:
+                errs.append(f"the strongest text in the title region is {best:.2f}:1 against the surface, below {AA}:1")
     else:
         if w != 680 or h < 240:
             errs.append(f"size {w}x{h}, expected 680 wide and at least 240 high")

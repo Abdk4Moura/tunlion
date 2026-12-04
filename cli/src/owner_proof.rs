@@ -246,26 +246,6 @@ pub(crate) fn build_batch_plan(
     Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
 }
 
-/// The id of a pending batch: SHA-256 of its canonical body, as hex. A
-/// reviewer quotes it to `pending confirm --batch`, so the batch signed is
-/// the one reviewed. Pure.
-pub(crate) fn batch_id(batch_object: &Object) -> String {
-    use sha2::{Digest, Sha256};
-    let body = tunlion_objects::cbor::encode(&batch_object.body());
-    hex::encode(Sha256::new().chain_update(batch_object.kind().name().as_bytes()).chain_update(&body).finalize())
-}
-
-/// Refuse to sign a batch other than the one reviewed. Pure.
-pub(crate) fn check_reviewed_batch(reviewed: Option<&str>, current: &str) -> Result<()> {
-    match reviewed {
-        Some(r) if !r.trim().eq_ignore_ascii_case(current) => Err(err(
-            ExitKind::Denied,
-            "the pending changes changed since they were reviewed; review them again (`tunlion pending list`)",
-        )),
-        _ => Ok(()),
-    }
-}
-
 pub(crate) fn describe_object(obj: &Object) -> String {
     let short_dev = |dk: &DeviceKey| -> String {
         let h = device_id(dk);
@@ -2225,6 +2205,7 @@ pub(crate) async fn owner_cmd(
                         "alg": c.alg,
                         "public_key": c.key_hex,
                         "held_on": c.held_on,
+                        // Held on this device: the app's Fleet page names it.
                         "here": c.held_on.is_some() && c.held_on == self_dev.as_ref().map(device_id),
                         "live": c.live,
                         "removed": c.removed,
@@ -3448,18 +3429,15 @@ pub(crate) async fn pending_cmd(
             let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
 
             if json_output {
-                let batch = if entries.is_empty() { None } else { Some(batch_id(&build_batch_plan(&entries, &self_dev)?.batch_object)) };
                 ui::json_out(&json!({
                     "ok": true,
                     "count": items.len(),
                     "needs_review": needs_review,
-                    "batch": batch,
                     "items": items.iter().zip(&notes).map(|((it, name), note)| json!({
                         "kind": it.object.kind().name(),
                         "summary": describe_object(&it.object),
                         "queued_by": device_id(&it.queued_by),
                         "queued_by_name": name,
-                        "from_here": it.queued_by == self_dev,
                         "note": note,
                     })).collect::<Vec<_>>(),
                 }));
@@ -3519,14 +3497,13 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Confirm { auth, review, batch } => {
+        PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
                 bail_usage!("no pending changes to confirm");
             }
             let self_dev = crate::overlay::overlay_pubkey_bytes()?;
             let plan = build_batch_plan(&entries, &self_dev)?;
-            check_reviewed_batch(batch.as_deref(), &batch_id(&plan.batch_object))?;
             let verifier = verifier_from_args(&auth)?;
             let ps_opt = open_initialized_store(&config_dir, verifier.clone()).ok();
 
@@ -3959,31 +3936,6 @@ mod tests {
 
         let plan = build_batch_plan(&[e1], &dev).unwrap();
         assert!(!plan.needs_review);
-    }
-
-    /// `pending confirm --batch` signs only the batch that was reviewed: the
-    /// id is stable for the same queue, and any change to the queue (an item
-    /// added by another device, or a different item) changes it.
-    #[test]
-    fn a_reviewed_batch_id_pins_what_confirm_signs() {
-        let (_kp, dev) = gen_ed();
-        let (_kp2, other) = gen_ed();
-        let tag = |g: &str| build_pending_entry(&Object::Tag { device: dev, group: g.into() }, dev, Some("mac".into())).unwrap();
-        let reviewed = batch_id(&build_batch_plan(&[tag("ci")], &dev).unwrap().batch_object);
-        assert_eq!(reviewed.len(), 64);
-        assert_eq!(reviewed, batch_id(&build_batch_plan(&[tag("ci")], &dev).unwrap().batch_object), "same queue, same id");
-        let grown = batch_id(&build_batch_plan(&[tag("ci"), tag("servers")], &dev).unwrap().batch_object);
-        let swapped = batch_id(&build_batch_plan(&[tag("servers")], &dev).unwrap().batch_object);
-        let from_other = build_pending_entry(&Object::Tag { device: dev, group: "ci".into() }, other, None).unwrap();
-        let other_queuer = batch_id(&build_batch_plan(&[from_other], &dev).unwrap().batch_object);
-        assert_ne!(reviewed, grown);
-        assert_ne!(reviewed, swapped);
-        assert_ne!(reviewed, other_queuer, "who queued an item is part of what is signed");
-        assert!(check_reviewed_batch(None, &grown).is_ok(), "no --batch: the terminal prompt is the review");
-        assert!(check_reviewed_batch(Some(&reviewed), &reviewed).is_ok());
-        assert!(check_reviewed_batch(Some(&reviewed.to_uppercase()), &reviewed).is_ok());
-        let e = check_reviewed_batch(Some(&reviewed), &grown).unwrap_err();
-        assert!(e.to_string().contains("changed since they were reviewed"), "{e}");
     }
 
     #[test]

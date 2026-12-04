@@ -6,7 +6,7 @@
 // Pages are under `if`: built when shown, dropped when left.
 // Everything it shows comes from the CLI's `--json`; every action is one
 // CLI command. Its tokens and components are desktop/ui-slint's.
-import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
 
 export struct DeviceItem {
     name: string,
@@ -834,6 +834,11 @@ export component AppWindow inherits Window {
     in property <string> grant-done;
     // Another device holds the access: End now and Extend need owner proof.
     in property <bool> grant-remote;
+    // The CLI has access grants (`grants --json`, #1002): End now, Extend
+    // and Undo run; without them they are not available yet.
+    in property <bool> grants-live;
+    // A grant change is under way: the buttons wait.
+    in property <bool> grant-busy;
     in property <string> reach;
     // 0 idle, 1 checking, 2 reached directly, 3 still via relay, 4 no answer.
     in property <int> check;
@@ -1040,7 +1045,6 @@ export component AppWindow inherits Window {
                 padding-top: Space.s4;
                 padding-bottom: Space.s4;
                 spacing: Space.s2;
-                opacity: root.banner != 0 ? 0.6 : 1;
                 // Find: filters the list now; the palette comes later.
                 Rectangle {
                     height: 30px;
@@ -1250,9 +1254,7 @@ export component AppWindow inherits Window {
                             padding: Space.s24;
                             spacing: 0px;
                             alignment: start;
-                            // Dimmed, still readable: 0.6 keeps text above 4.5:1 in both themes.
-                            opacity: root.banner != 0 ? 0.6 : 1;
-
+            
                             // Requests.
                             if root.sel == "requests": VerticalLayout {
                                 PageHead {
@@ -1327,6 +1329,8 @@ export component AppWindow inherits Window {
                                         }
                                         Button {
                                             text: "Extend 1 hour";
+                                            enabled: root.grants-live && !root.grant-busy;
+                                            spoken: root.grants-live ? "Extend 1 hour" : "Extend 1 hour, not available yet";
                                             clicked => {
                                                 root.extend-ending(e.key);
                                             }
@@ -1343,6 +1347,12 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     Rule { }
+                                }
+                                if root.ending.length > 0 && !root.grants-live: Text {
+                                    text: "Extending access from the window arrives with access grants on this device.";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    wrap: word-wrap;
                                 }
                                 if root.asks.length == 0 && root.ending.length == 0 && !root.loading: VerticalLayout {
                                     padding-top: Space.s24;
@@ -1728,6 +1738,7 @@ export component AppWindow inherits Window {
                                                 alignment: center;
                                                 Button {
                                                     text: root.grant-remote ? "End now…" : "End now";
+                                                    enabled: root.grant-remote || (root.grants-live && !root.grant-busy);
                                                     spoken: "End " + root.device.name + "'s access now";
                                                     clicked => {
                                                         root.end-now();
@@ -1738,6 +1749,7 @@ export component AppWindow inherits Window {
                                                 alignment: center;
                                                 Button {
                                                     text: root.grant-remote ? "Extend 1 hour…" : "Extend 1 hour";
+                                                    enabled: root.grant-remote || (root.grants-live && !root.grant-busy);
                                                     clicked => {
                                                         root.extend();
                                                     }
@@ -1758,7 +1770,7 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 alignment: center;
                                                 Button {
-                                                    text: "Confirm with Touch ID";
+                                                    text: "Confirm with " + Words.proof;
                                                     icon: Icons.touch;
                                                     kind: ButtonKind.primary;
                                                     clicked => {
@@ -1777,12 +1789,15 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             Text {
-                                                text: "Touch ID…";
+                                                text: Words.proof + "…";
                                                 color: Theme.ink;
                                                 vertical-alignment: center;
                                             }
                                         }
                                     }
+                                }
+                                if root.grant-line >= 0 && !root.grant-remote && !root.grants-live: Why {
+                                    text: "Ending and extending access from the window arrive with access grants on this device.";
                                 }
                                 if root.grant-step == 2: Why {
                                     text: root.grant-confirm-sub;
@@ -2343,7 +2358,8 @@ export component AppWindow inherits Window {
                     }
                     // The result of the last action.
                     if root.status != 0 && root.toast == "": Rectangle {
-                        height: 36px;
+                        min-height: 36px;
+                        height: max(36px, st-text.preferred-height + 16px);
                         accessible-role: AccessibleRole.text;
                         accessible-label: root.status-text;
                         Rectangle {
@@ -2361,14 +2377,15 @@ export component AppWindow inherits Window {
                                     tone: Theme.ok;
                                 }
                             }
-                            Text {
+                            // The CLI's whole answer: a warning is never cut off.
+                            st-text := Text {
                                 text: root.status-text;
                                 font-size: TypeSize.small;
                                 font-weight: root.status == 1 ? 600 : 400;
                                 color: root.status == 1 ? Theme.ok : root.status == 2 ? Theme.bad : Theme.sub;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
-                                overflow: elide;
+                                wrap: word-wrap;
                                 accessible-role: none;
                             }
                         }
@@ -2507,6 +2524,7 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Button {
                                 text: root.toast-action;
+                                enabled: !root.grant-busy;
                                 clicked => {
                                     root.toast-press();
                                 }
@@ -2731,13 +2749,15 @@ export component AppWindow inherits Window {
                             y: Space.s12;
                             width: parent.width - 2 * Space.s12;
                             height: self.preferred-height;
-                            text: body.remote ? body.on-name + " makes this code. Confirm with Touch ID and " + root.this-lower + " asks " + body.on-name + "; the code shows here when " + body.on-name + " has made it. Whoever uses it can " + body.what + " on " + body.on-name + " until " + body.until + "." : "Whoever uses this code can " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + " until " + body.until + ". The code works once, for 10 minutes.";
+                            text: body.remote
+                                ? (root.sheet-live ? body.on-name + " makes this code. Confirm with " + Words.proof + " and " + root.this-lower + " asks " + body.on-name + "; the code shows here when " + body.on-name + " has made it. Whoever uses it can " + body.what + " on " + body.on-name + " until " + body.until + "." : body.on-name + " makes codes for itself. Asking " + body.on-name + " for one from this window is not available yet: make the code on " + body.on-name + ".")
+                                : (root.sheet-live ? "" : "When codes come to this window: ") + "Whoever uses this code can " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + " until " + body.until + ". The code works once, for 10 minutes.";
                             color: Theme.ink;
                             wrap: word-wrap;
                             vertical-alignment: center;
                         }
                     }
-                    if root.sheet == "sheet" && body.remote: Why {
+                    if root.sheet == "sheet" && body.remote && root.sheet-live: Why {
                         padding-top: 0px;
                         text: "Or run this on " + body.on-name + ":";
                         cmd: "tl pair --long-code --for 1h";
@@ -2746,7 +2766,7 @@ export component AppWindow inherits Window {
                             root.copy("tl pair --long-code --for 1h");
                         }
                     }
-                    if root.sheet == "sheet" && !root.sheet-live: Text {
+                    if root.sheet == "sheet" && !root.sheet-live && !body.remote: Text {
                         text: "Codes from this window are not available yet: Show code opens the code page instead.";
                         font-size: TypeSize.small;
                         color: Theme.sub;
@@ -2955,9 +2975,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.sheet == "sheet" && body.remote: Button {
-                            text: "Confirm with Touch ID";
+                            text: "Confirm with " + Words.proof;
                             icon: Icons.touch;
                             kind: ButtonKind.primary;
+                            enabled: root.sheet-live;
+                            spoken: root.sheet-live ? "Confirm with " + Words.proof + " and ask " + body.on-name + " for the code" : "Confirm with " + Words.proof + ", not available yet";
                             clicked => {
                                 root.show-code();
                             }
