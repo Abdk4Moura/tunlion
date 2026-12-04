@@ -15,8 +15,9 @@ INVARIANTS stated from the rules and from ground truth the engine never sees
               sign with its keys, including credentials it adds
   adversarial exhaustive over every subset of what a thief holding the Mac can
               sign, in both genesis variants
-  exhaustive  stolen-key enrolments, batches, requests, history chains, and the
-              stateful inbound filter
+  exhaustive  stolen-key enrolments, batches, requests, history chains, local
+              history views (proofs/history_vectors.json), and the stateful
+              inbound filter
 
 Invariants:
   FREEZE      a frozen device is refused everywhere, and deleting everything its
@@ -55,6 +56,12 @@ Invariants:
               one open per thing; only introduced parties ask
   HISTORY     a peer holding a device's history head detects any rewrite or
               truncation below it
+  ITEMNAME    each batch item is named by the hash it would have signed alone by
+              the batch's signer; a name means one signed value, and a revoke or
+              an unfreeze naming an item acts as on the object signed alone
+  HISTVIEW    a device counts another's history only as a chain it walked by
+              `prev` from the lowest entry it holds, with its held head on it;
+              a fork, a break or a lost head is an alert, and then nothing counts
   FILTER      the inbound filter: a foreign source only as the return of a flow we
               opened through that peer; our addresses only on ports the engine
               allows; never another overlay address; a routed address only under
@@ -1451,6 +1458,220 @@ def history_check(mutant=None):
     return None
 
 
+# --- naming batch items ----------------------------------------------------------------
+# A revoke names a grant and an unfreeze names a freeze by hash. Every confirmation
+# through the pending queue signs a batch, so each item of a batch has a name of its
+# own: the hash it would have signed alone by the BATCH's signer. Then naming an item
+# acts exactly as naming the same object signed on its own, and a name means one
+# signed value. The signer rules of revoke and unfreeze are unchanged (the engine's).
+
+def obj_name(o):
+    return H(["obj", list(o)])
+
+
+def object_names(objs, mutant=None):
+    """name -> the set of signed values (kind..., signer) it can resolve to."""
+    out = {}
+    for o in objs:
+        if o[0] != "batch":
+            out.setdefault(obj_name(o), set()).add(o)
+            continue
+        _, items, _digest, s = o
+        if mutant == "item-name-ignored":
+            continue
+        for it in items:
+            value = it[:-1] + (s,)
+            if mutant == "item-name-unsigned":
+                n = obj_name(it[:-1])
+            elif mutant == "item-name-queuer":
+                n = obj_name(it)                 # it[-1] is the device that queued it
+            else:
+                n = obj_name(value)
+            out.setdefault(n, set()).add(value)
+    if mutant == "item-name-unsigned":
+        for o in objs:
+            if o[0] != "batch":
+                out.setdefault(obj_name(o[:-1]), set()).add(o)
+    return out
+
+
+def resolve(objs, name, mutant=None):
+    vals = object_names(objs, mutant).get(name, set())
+    return next(iter(vals)) if len(vals) == 1 else None
+
+
+def item_names_check(mutant=None):
+    objs, local = genesis()
+    shell = ("grant", ("device", "mac"), "files", ("device", "dovm"), FOREVER)
+    frz = ("freeze", "phone")
+    batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", "pop")), None, "pk2")
+    batch_pk2 = batch_pk2[:2] + (H(batch_pk2[1]),) + batch_pk2[3:]
+    batch_r1 = ("batch", (frz + ("mac",),), None, "okmac")
+    batch_r1 = batch_r1[:2] + (H(batch_r1[1]),) + batch_r1[3:]
+    # the same grant body signed on its own by the target device, and queued by it
+    standalone = shell + ("dovm",)
+    held = objs + [batch_pk2, batch_r1, standalone]
+    n = 0
+    names = object_names(held, mutant)
+    for name, vals in names.items():
+        n += 1
+        if len(vals) > 1:
+            return n, "ITEMNAME violated: one name resolves to two signed values"
+    for value in (shell + ("pk2",), frz + ("okmac",), standalone):
+        n += 1
+        got = resolve(held, obj_name(value), mutant)
+        if got != value:
+            return n, f"ITEMNAME violated: {value[0]} signed by {value[-1]} is not found by its name"
+    # a revoke naming the batch item ends that grant, as on a standalone grant
+    e0 = Engine(held, local, 0)
+    g = resolve(held, obj_name(shell + ("pk2",)), mutant)
+    if g is not None:
+        e1 = Engine(held + [("revoke", g, "pk2")], local, 0)
+        if g not in e1.revoked:
+            return n, "ITEMNAME violated: a revoke naming a batch item does not end it"
+    elif e0.decide("dovm", "mac", "files")[0]:
+        return n, "ITEMNAME violated: a grant confirmed in a batch cannot be revoked"
+    # an unfreeze naming the batch item lifts the rank-1 freeze it names
+    f = resolve(held, obj_name(frz + ("okmac",)), mutant)
+    if "phone" not in e0.frozen:
+        return n, "ITEMNAME violated: the batched freeze did not cut"
+    if f is None or "phone" in Engine(held + [("unfreeze", f, "pk2")], local, 0).frozen:
+        return n, "ITEMNAME violated: a freeze confirmed in a batch cannot be unfrozen"
+    return n, None
+
+
+ITEMNAME_MUTANTS = [
+    ("item-name-ignored", "batch items have no names: only objects signed on their own resolve"),
+    ("item-name-unsigned", "an item is named without its signer, so another signer's object shares the name"),
+    ("item-name-queuer", "an item is named with the device that queued it, not the batch's signer"),
+]
+
+
+# --- the history view: what counts locally ----------------------------------------------
+# Before a device shows another device's history, it verifies it locally (section 6,
+# section 13 "pop-os's history shows 10:02-10:20"). The held entries are walked from the
+# lowest sequence number by `prev`: a gap, a fork (two entries at one sequence number), an
+# entry that does not name its predecessor, or an entry off the walk is a rewrite. The
+# head this device held from an earlier exchange must lie on the walk, else it is a
+# rewrite (another hash at that length) or a truncation (the walk is shorter, or starts
+# above it). On any alert NO entry counts: the owner decides, nothing is shown as fact.
+#
+# Entries are (seq, prev, h); h = H([prev, content]). Ground truth: an honest chain of
+# HIST_N entries; the store holds any subset of it plus at most one forged entry.
+
+HIST_N = 4
+HIST_ZERO = "0"
+
+
+def history_view(entries, held, mutant=None):
+    """(counted entries in order, alert) for `entries` against the held head (len, h) or None."""
+    if not entries:
+        if held and held[0] > 0:
+            return [], ("truncated", held[0] - 1)
+        return [], None
+    start = min(e[0] for e in entries)
+    walk, prev, seq, alert = [], None, start, None
+    while True:
+        at = [e for e in entries if e[0] == seq]
+        if not at:
+            break
+        if len(at) > 1 and mutant != "fork-first":
+            alert = ("rewritten", seq)
+            break
+        e = sorted(at)[0]
+        linked = e[1] == HIST_ZERO if seq == 0 else (prev is None or e[1] == prev)
+        if not linked and mutant != "no-link":
+            alert = ("rewritten", seq)
+            break
+        walk.append(e)
+        prev, seq = e[2], seq + 1
+    if alert is None and mutant != "fork-first":
+        off = sorted(e for e in entries if e not in walk)
+        if off:
+            alert = ("rewritten", off[0][0])
+    if alert is None and held and held[0] > 0 and mutant != "skip-held":
+        idx = held[0] - 1 - start
+        if idx < 0 or idx >= len(walk):
+            alert = ("truncated", held[0] - 1)
+        elif walk[idx][2] != held[1]:
+            alert = ("rewritten", held[0] - 1)
+    return ([] if alert else walk), alert
+
+
+def history_cases():
+    """Every store a thief on T can leave: each subset of the honest chain, plus at most
+    one forged entry (at each sequence number, linked or not), against each held head."""
+    honest, prev = [], HIST_ZERO
+    for i in range(HIST_N):
+        h = H([prev, f"e{i}"])
+        honest.append((i, prev, h))
+        prev = h
+    forged = [None]
+    for s in range(HIST_N + 1):
+        good_prev = honest[s - 1][2] if s > 0 else HIST_ZERO
+        for p in (good_prev, "g"):
+            forged.append((s, p, H([p, f"x{s}"])))
+    for mask in range(1 << HIST_N):
+        kept = [honest[i] for i in range(HIST_N) if mask >> i & 1]
+        for f in forged:
+            entries = kept + ([f] if f else [])
+            for k in range(HIST_N + 1):
+                held = (k, honest[k - 1][2]) if k else None
+                yield honest, entries, held
+
+
+def history_view_check(mutant=None, collect=None):
+    n = 0
+    for honest, entries, held in history_cases():
+        n += 1
+        counted, alert = history_view(entries, held, mutant)
+        if collect is not None:
+            collect.append({"entries": [list(e) for e in sorted(entries)], "held": list(held) if held else None,
+                            "counted": len(counted), "alert": list(alert) if alert else None})
+        k = held[0] if held else 0
+        # every counted entry links to the one before it, from sequence 0 or the lowest held
+        for a, b in zip(counted, counted[1:]):
+            if b[1] != a[2] or b[0] != a[0] + 1:
+                return n, "HISTVIEW violated: an entry that does not name its predecessor counts"
+        if counted and counted[0][0] == 0 and counted[0][1] != HIST_ZERO:
+            return n, "HISTVIEW violated: a first entry that names no genesis counts"
+        # below the held head, what counts is exactly the honest chain
+        if any(e[0] < k and e != honest[e[0]] for e in counted):
+            return n, "HISTVIEW violated: a rewrite below the held head counts without an alert"
+        if alert is None and any(e not in honest and e[0] < k for e in entries):
+            return n, "HISTVIEW violated: an entry rewritten below the held head raised no alert"
+        if alert is None and len({e[0] for e in entries}) < len(entries):
+            return n, "HISTVIEW violated: two entries at one sequence number raised no alert"
+        if alert is None and k and not counted:
+            return n, "HISTVIEW violated: a held head vanished without an alert"
+        # no false alarm: an honest store holding the chain from 0 through the held head
+        is_prefix = entries == honest[:len(entries)]
+        if is_prefix and len(entries) >= k and (alert or counted != entries):
+            return n, "HISTVIEW violated: an honest chain raised an alert or was not shown"
+        if not is_prefix and alert is None and counted == honest[:len(counted)] and len(counted) == len(entries) \
+                and len(entries) < k:
+            return n, "HISTVIEW violated: a truncation below the held head went unnoticed"
+    return n, None
+
+
+HISTVIEW_MUTANTS = [
+    ("no-link", "an entry counts by its sequence number without naming its predecessor"),
+    ("fork-first", "of two entries at one sequence number the first counts, and entries off the walk are ignored"),
+    ("skip-held", "the held head is not checked against the walk"),
+]
+
+HISTORY_VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history_vectors.json")
+
+
+def history_vectors_text():
+    rows = []
+    history_view_check(collect=rows)
+    body = ",\n".join("  " + json.dumps(r) for r in rows)
+    return ('{"generator": "proofs/access_model.py --history-vectors", "zero": "%s",\n'
+            '"note": "hashes are the model\'s H strings; replay maps each through SHA-256 to 32 bytes, zero to 32 zero bytes",\n'
+            '"cases": [\n%s\n]}\n') % (HIST_ZERO, body)
+
+
 # --- the inbound filter (stateful) -----------------------------------------------------
 # A packet arrives at `me` from link peer P: (src, dst, sport, dport, icmp),
 # where `icmp` is None or the header embedded in an ICMP/ICMPv6 error
@@ -1837,6 +2058,11 @@ def main(argv):
     n = FAST_SCENARIOS if fast else 300
     MUTANT = None
     tier = "fast tier" if fast else "full"
+    if "--history-vectors" in argv:
+        n_cases, e = history_view_check()
+        assert e is None, e
+        sys.stdout.write(history_vectors_text())
+        return 0
     print(f"Access model (reference engine; invariants; adversarial and exhaustive checks; {tier})", file=out)
     err = run_scenarios(n=n)
     if err:
@@ -1850,7 +2076,7 @@ def main(argv):
     checks = [("adversary", adversarial_check), ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
-              ("filter", filter_check)]
+              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -1872,6 +2098,11 @@ def main(argv):
             print("  vectors: proofs/access_vectors.json is stale; regenerate with --vectors")
             return 1
         print("  vectors: proofs/access_vectors.json matches the model")
+    htext = open(HISTORY_VECTORS, encoding="utf-8").read() if os.path.exists(HISTORY_VECTORS) else ""
+    if htext != history_vectors_text():
+        print("  vectors: proofs/history_vectors.json is stale; regenerate with --history-vectors")
+        return 1
+    print("  vectors: proofs/history_vectors.json matches the model")
     ok = True
     if "--self-test" in argv:
         print("Mutation controls: each mutant MUST fail.")
@@ -1909,6 +2140,10 @@ def main(argv):
         for m, what in REQUEST_MUTANTS:
             ok &= report(m, "REQUEST", what, request_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
+        for m, what in ITEMNAME_MUTANTS:
+            ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
+        for m, what in HISTVIEW_MUTANTS:
+            ok &= report(m, "HISTVIEW", what, history_view_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")

@@ -183,7 +183,8 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys and update. Any other command refuses
+    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys, grant, grants, revoke,
+    /// never, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -193,7 +194,10 @@ pub(crate) struct Cli {
     /// forget, unmount, unexpose, set --reset, add --for with remote
     /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead. On join it means no questions at all: join now and
-    /// leave the background service off, as a script would.
+    /// leave the background service off, as a script would. On grant, revoke,
+    /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
+    /// queues the change for `pending confirm`: it is never signed without a
+    /// person.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]
@@ -863,6 +867,99 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Allow: from <who> may <verb> on <target> until <when>. On this device
+    /// (the default target) this device signs it; anywhere else it needs
+    /// owner proof, and a run without a person at the prompt queues it for
+    /// `tunlion pending confirm`.
+    ///
+    ///   tunlion grant laptop shell                    on this device
+    ///   tunlion grant group:laptops shell --on group:servers
+    ///   tunlion grant phone route:192.168.1.0/24 --on pop-os
+    ///   tunlion grant mesh:<id> connect --on pop-os/jellyfin --until 2026-12-31
+    Grant {
+        /// Who: a device, group:<name>, everyone, or mesh:<id>
+        #[arg(value_name = "FROM")]
+        from: String,
+        /// files, folders, shell, connect, or route:<cidr>
+        #[arg(value_name = "VERB")]
+        verb: String,
+        /// On what: a device, <device>/<service>, group:<name>,
+        /// svcgroup:<name> or all (default: this device)
+        #[arg(long, value_name = "TARGET")]
+        on: Option<String>,
+        /// When it ends: never (default), a duration (7d, 2h) or a date (UTC)
+        #[arg(long, value_name = "WHEN")]
+        until: Option<String>,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// List grants by the name `tunlion revoke` takes.
+    Grants {
+        /// Include revoked and ended grants
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke a grant by its name (from `tunlion grants`). A grant on this
+    /// device, or signed by it, this device revokes itself; any other needs
+    /// owner proof.
+    Revoke {
+        /// The grant's name, or its first characters
+        #[arg(value_name = "GRANT")]
+        grant: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Switch a device's never on for a verb: it wins over every rule. On
+    /// this device it is a local switch (`--off` turns it off); on another it
+    /// needs owner proof and can only be switched on.
+    Never {
+        /// The device (this one, or another of yours)
+        device: String,
+        /// files, folders or shell
+        verb: String,
+        /// Switch this device's own never off
+        #[arg(long)]
+        off: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Freeze a lost or stolen device (owner proof): its sessions close
+    /// everywhere and nothing its keys sign counts. Offers to revoke the auth
+    /// keys created on it.
+    Freeze {
+        device: String,
+        /// Leave the auth keys created on it open
+        #[arg(long)]
+        keep_keys: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Undo a freeze you did not make (owner proof, not from the frozen
+    /// device). A freeze made with a passkey or the phrase is final.
+    Unfreeze {
+        device: String,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Remove a device for good (owner proof), choosing keep or remove for
+    /// each thing its owner key added. Without a prompt, freezes, removals
+    /// and revokes it signed are kept and the rest removed, unless named.
+    Remove {
+        device: String,
+        /// Keep (re-sign) an item it added, by the first characters of its name
+        #[arg(long, value_name = "NAME")]
+        keep: Vec<String>,
+        /// Remove an item it added that would be kept by default
+        #[arg(long, value_name = "NAME")]
+        drop: Vec<String>,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Who used a device, verified against its hash chain (metadata only).
+    History {
+        /// The device (default: this one)
+        device: Option<String>,
+    },
     /// Mount a remote directory over Tunlion's native filesystem protocol.
     /// Read-only is the default; the remote share root and grant remain authoritative.
     Mount {
@@ -1362,11 +1459,6 @@ pub(crate) enum OwnerAction {
 pub(crate) enum PendingAction {
     /// List queued owner changes and whether remote review is default.
     List,
-    /// Queue an owner-proof change (credentials are refused).
-    Add {
-        #[command(subcommand)]
-        action: PendingAddAction,
-    },
     /// Review and confirm queued changes together as one signed batch.
     Confirm {
         #[command(flatten)]
@@ -1377,60 +1469,6 @@ pub(crate) enum PendingAction {
     },
     /// Discard all queued pending changes.
     Clear,
-}
-
-/// Operations that may be placed in the pending batch queue.
-#[derive(Subcommand, Clone, Debug)]
-pub(crate) enum PendingAddAction {
-    /// Queue a grant (`all`, `group:<name>`, `device:<hex>`, or `mesh:<hex>`).
-    Grant {
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        verb: String,
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        until: Option<u64>,
-    },
-    /// Queue tagging a device into a group.
-    Tag {
-        #[arg(value_name = "DEVICE_HEX")]
-        device_key: String,
-        #[arg(value_name = "GROUP")]
-        group: String,
-    },
-    /// Queue enrolling a device into the mesh with owner proof.
-    Enrol {
-        #[arg(value_name = "DEVICE_HEX")]
-        device_key: String,
-        #[arg(long)]
-        until: Option<u64>,
-    },
-    /// Queue freezing a device.
-    Freeze {
-        #[arg(value_name = "DEVICE_HEX")]
-        device_key: String,
-    },
-    /// Queue a remote `never` switch for a device and verb (`files`, `folders`, `shell`).
-    Never {
-        #[arg(value_name = "DEVICE_HEX")]
-        device_key: String,
-        #[arg(value_name = "VERB")]
-        verb: String,
-    },
-    /// Queue revoking a grant by its 64-hex object hash.
-    Revoke {
-        #[arg(value_name = "HASH_HEX")]
-        grant_hash: String,
-    },
-    /// Queue any batchable object by kind and canonical CBOR body hex.
-    Object {
-        #[arg(value_name = "KIND")]
-        kind: String,
-        #[arg(value_name = "BODY_CBOR_HEX")]
-        body_cbor_hex: String,
-    },
 }
 
 #[cfg(test)]
@@ -1568,6 +1606,10 @@ mod tests {
                 "skill" => vec!["skill", "show"],
                 "update" => vec!["update", "--check"],
                 "key" => vec!["key", "revoke", "0011223344556677"],
+                "grant" => vec!["grant", "laptop", "shell"],
+                "revoke" => vec!["revoke", "abcdef12"],
+                "never" => vec!["never", "pop-os", "shell"],
+                "freeze" | "unfreeze" | "remove" => vec![name, "laptop"],
                 other => vec![other],
             }
         }
@@ -1583,6 +1625,47 @@ mod tests {
         let down = parse(&["down"]).unwrap().cmd.unwrap();
         assert!(!crate::dispatch::json_supported(&down));
         assert!(!names.iter().any(|n| n == "down"));
+    }
+
+    /// `grant <from> <verb>` takes its target with --on (default: this
+    /// device) and its end with --until; the legacy capability form is gone.
+    #[test]
+    fn grant_names_from_verb_and_target() {
+        match parse(&["grant", "group:laptops", "shell", "--on", "group:servers", "--until", "7d"]).unwrap().cmd {
+            Some(crate::Cmd::Grant { from, verb, on, until, .. }) => {
+                assert_eq!((from.as_str(), verb.as_str()), ("group:laptops", "shell"));
+                assert_eq!(on.as_deref(), Some("group:servers"));
+                assert_eq!(until.as_deref(), Some("7d"));
+            }
+            _ => unreachable!(),
+        }
+        assert!(parse(&["grant", "laptop"]).is_err(), "a grant needs a verb");
+        assert!(parse(&["grant", "--tag", "ci", "shell"]).is_err());
+        assert!(parse(&["grant", "laptop", "shell", "--for", "7d"]).is_err());
+        assert!(parse(&["revoke", "laptop", "shell"]).is_err(), "revoke takes one grant name");
+    }
+
+    /// `grant hostA port:8000` gets one answer on every device: `port` is not a
+    /// capability, and the fix is `expose 8000`. Valid specs still pass, so
+    /// the joined-device advice (which runs after this check) only ever names a
+    /// spec the owner's machine will accept.
+    #[test]
+    fn grant_spec_is_checked_before_any_advice() {
+        use crate::dispatch::validate_grant_spec;
+        let e = validate_grant_spec("port:8000").unwrap_err().to_string();
+        assert!(e.contains("not a capability"), "{e}");
+        assert!(e.contains("tunlion expose 8000"), "{e}");
+        assert!(!e.contains("tunlion grant"), "never suggest the refused spec: {e}");
+        for valid in crate::capability::CANONICAL_CAPABILITIES {
+            assert!(e.contains(valid), "the valid list must name {valid}: {e}");
+        }
+        let e = validate_grant_spec("port").unwrap_err().to_string();
+        assert!(e.contains("tunlion expose <port>"), "{e}");
+        assert!(validate_grant_spec("bogus").unwrap_err().to_string().contains("unknown capability"));
+        assert!(validate_grant_spec("route").is_err(), "route needs a prefix");
+        for ok in ["shell", "transfer", "mount", "route:10.0.0.0/24"] {
+            assert!(validate_grant_spec(ok).is_ok(), "{ok} must stay valid");
+        }
     }
 
     /// The global -y help names `down`, which refuses without it from a pipe.

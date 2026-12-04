@@ -142,6 +142,12 @@ impl Signed {
         sha256(&[&self.signing_bytes()])
     }
 
+    /// The name of a batch item: the hash `object` would have signed on its
+    /// own by the batch's `signer`. Revoke and Unfreeze name batch items by it.
+    pub fn item_name(object: &Object, signer: &PublicKey) -> Hash {
+        sha256(&[&signing_bytes(object, signer)])
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut m = envelope(&self.object, &self.signer);
         m.push(("sig".into(), Value::Bytes(self.sig.clone())));

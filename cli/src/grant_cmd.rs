@@ -1,0 +1,377 @@
+//! `tunlion grant`, `tunlion grants`, `tunlion revoke` and `tunlion never`
+//! (docs/design-access.md sections 2, 3 and 5).
+//!
+//! A grant on this device, a revoke of a grant on it or signed by it, and
+//! this device's own never switch are device layer: this device signs them,
+//! or sets them locally. Anything on another device, a group or everything
+//! needs owner proof (see [`crate::owner_sign`]). A remote never can only be
+//! switched on; only the device itself switches its never off.
+
+use anyhow::Result;
+use filament_peerloop::access_store::{GrantRow, device_id, grant_rows, hash_id, now_utc_secs};
+use serde_json::{Value, json};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Object, Target, Verb};
+use tunlion_owner_proof::OwnerVerifier;
+
+use crate::access_target::{is_device_layer, label, parse_grantee, parse_target, resolve_device};
+use crate::cli_def::OwnerAuthArgs;
+use crate::exit_codes::{ExitKind, err};
+use crate::owner_proof::{confirm_yes_no, describe_object, open_initialized_store, parse_grant_verb, parse_use_verb};
+use crate::owner_sign::{self, Mode};
+use crate::{bail_usage, ui};
+
+/// When a grant ends: `never`/`revoked` (no end), a duration (`7d`, `2h`) or
+/// a date (`2026-12-31`, `"2026-12-31 18:00"`, UTC). Pure.
+pub(crate) fn grant_until(raw: Option<&str>, now: u64) -> Result<Option<u64>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let t = raw.trim().to_ascii_lowercase();
+    if t == "never" || t == "revoked" {
+        return Ok(None);
+    }
+    if let Some(secs) = crate::ask_window::duration_secs(&t) {
+        return Ok(Some(now.saturating_add(secs)));
+    }
+    match crate::ask_window::parse_until(&t, now) {
+        Some(end) if end > now => Ok(Some(end)),
+        Some(_) => bail_usage!("--until {raw}: that time has already passed"),
+        None => bail_usage!("--until {raw}: use never, a duration such as 7d or 2h, or a date such as 2026-12-31 (UTC)"),
+    }
+}
+
+fn verb_text(v: &GrantVerb) -> String {
+    match v {
+        GrantVerb::Use(Verb::Files) => "send files".into(),
+        GrantVerb::Use(Verb::Folders) => "open folders".into(),
+        GrantVerb::Use(Verb::Shell) => "open a shell".into(),
+        GrantVerb::Connect => "connect".into(),
+        GrantVerb::Route(p) => format!("route {}/{}", p.addr(), p.len()),
+    }
+}
+
+fn grantee_text(g: &Grantee) -> String {
+    match g {
+        Grantee::Device(d) => label(d),
+        Grantee::Group(n) => format!("group {n}"),
+        Grantee::All => "everyone".into(),
+        Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
+    }
+}
+
+fn target_text(t: &Target) -> String {
+    match t {
+        Target::Device(d) => label(d),
+        Target::All => "all devices".into(),
+        Target::Group(n) => format!("group {n}"),
+        Target::Service(d, s) => format!("{}/{s}", label(d)),
+        Target::ServiceGroup(n) => format!("services in {n}"),
+    }
+}
+
+fn until_text(u: Option<u64>) -> String {
+    match u {
+        Some(t) => format!("until {}", crate::ask_window::end_text(t)),
+        None => "until revoked".into(),
+    }
+}
+
+/// "from laptops may open a shell on servers until revoked".
+pub(crate) fn grant_text(g: &Grant) -> String {
+    format!(
+        "from {} may {} on {} {}",
+        grantee_text(&g.from),
+        verb_text(&g.verb),
+        target_text(&g.target),
+        until_text(g.until)
+    )
+}
+
+fn self_dev() -> Result<DeviceKey> {
+    crate::overlay::overlay_pubkey_bytes()
+}
+
+/// `tunlion grant <from> <verb> [--on <target>] [--until <when>]`.
+pub(crate) async fn grant_cmd(
+    from: String,
+    verb: String,
+    on: Option<String>,
+    until: Option<String>,
+    auth: OwnerAuthArgs,
+    json_out: bool,
+    yes: bool,
+) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = self_dev()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let now = now_utc_secs();
+    let grant = Grant {
+        from: parse_grantee(&from, ps.store())?,
+        verb: parse_grant_verb(&verb)?,
+        target: parse_target(on.as_deref(), me, ps.store())?,
+        until: grant_until(until.as_deref(), now)?,
+    };
+    if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
+        bail_usage!("a route grant is on one device (the router): --on <device>");
+    }
+    let text = grant_text(&grant);
+    let object = Object::Grant(grant.clone());
+    if is_device_layer(&grant.target, &me) {
+        let signed = owner_sign::sign_as_device(&mut ps, object).await?;
+        return report_signed("grant", &text, signed.hash(), "this device", json_out);
+    }
+    match owner_sign::mode_here(json_out, yes, &auth)? {
+        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
+        Mode::Queue => {
+            let (added, count, review) = owner_sign::queue(&[object], me)?;
+            report_queued("grant", &text, added, count, review, json_out)
+        }
+        Mode::Sign => {
+            ui::say(&format!("Grant {text}?"));
+            ui::say("  This is not this device's own access, so it needs owner proof.");
+            if !confirm_yes_no("  Sign it now? [Y/n]: ", true)? {
+                return Err(err(ExitKind::Usage, "cancelled"));
+            }
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            report_signed("grant", &text, signed.hash(), "owner proof", json_out)
+        }
+    }
+}
+
+fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool) -> Result<()> {
+    if json_out {
+        ui::json_out(&json!({ "ok": true, "action": action, "summary": text, "hash": hash_id(&hash), "signed_by": by }));
+    } else {
+        ui::say(&format!("{} {action}: {text} ({}, signed by {by})", ui::paint(ui::Tone::Ok, "ok"), owner_sign::short(&hash)));
+    }
+    Ok(())
+}
+
+fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, json_out: bool) -> Result<()> {
+    if json_out {
+        ui::json_out(&json!({
+            "ok": true, "action": action, "summary": text, "queued": true,
+            "added": added, "pending": count, "needs_review": review,
+        }));
+    } else {
+        ui::say(&format!("{} {action}: {text}", ui::paint(ui::Tone::Ok, "ok")));
+        ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
+    }
+    Ok(())
+}
+
+fn row_state(r: &GrantRow) -> &'static str {
+    if !r.signer_live {
+        "signer cut"
+    } else if r.revoked {
+        "revoked"
+    } else if r.ended {
+        "ended"
+    } else {
+        "counts"
+    }
+}
+
+fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
+    json!({
+        "name": hash_id(&r.name),
+        "summary": grant_text(&r.grant),
+        "state": row_state(r),
+        "counts": r.counts(),
+        "signed_by_this_device": r.signer.device_key().as_ref() == Some(me),
+        "signer": filament_peerloop::access_store::cred_id(&r.signer),
+    })
+}
+
+/// `tunlion grants`: every grant held, by the name `revoke` takes.
+pub(crate) fn grants_cmd(all: bool, json_out: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = self_dev()?;
+    let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let rows: Vec<GrantRow> = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs())
+        .into_iter()
+        .filter(|r| all || r.counts())
+        .collect();
+    if json_out {
+        ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me)).collect::<Vec<_>>() }));
+        return Ok(());
+    }
+    if rows.is_empty() {
+        ui::say(if all { "No grants." } else { "No grants count now (`tunlion grants --all` lists ended ones)." });
+        return Ok(());
+    }
+    for r in &rows {
+        ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
+    }
+    ui::say("  Revoke one with `tunlion revoke <name>` (the first characters are enough).");
+    Ok(())
+}
+
+/// Find a grant by its name or a unique prefix (at least 6 characters). Pure.
+pub(crate) fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow> {
+    let t = input.trim().to_ascii_lowercase();
+    if t.len() < 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail_usage!("name the grant by its name from `tunlion grants` (at least 6 hex characters)");
+    }
+    let hits: Vec<&GrantRow> = rows.iter().filter(|r| hash_id(&r.name).starts_with(&t)).collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => bail_usage!("no grant {t} here (see `tunlion grants --all`)"),
+        _ => bail_usage!("{t} matches {} grants; give more of the name", hits.len()),
+    }
+}
+
+/// Whether this device may sign the revoke itself: the grant is on this
+/// device (or one of its services), or this device signed it. Pure.
+pub(crate) fn revoke_is_device_layer(r: &GrantRow, me: &DeviceKey) -> bool {
+    is_device_layer(&r.grant.target, me) || r.signer.device_key().as_ref() == Some(me)
+}
+
+/// `tunlion revoke <grant>`.
+pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = self_dev()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
+    let row = find_grant(&rows, &grant)?.clone();
+    let text = grant_text(&row.grant);
+    let object = Object::Revoke { grant: row.name };
+    if revoke_is_device_layer(&row, &me) {
+        let signed = owner_sign::sign_as_device(&mut ps, object).await?;
+        return report_signed("revoke", &text, signed.hash(), "this device", json_out);
+    }
+    match owner_sign::mode_here(json_out, yes, &auth)? {
+        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
+        Mode::Queue => {
+            let (added, count, review) = owner_sign::queue(&[object], me)?;
+            report_queued("revoke", &text, added, count, review, json_out)
+        }
+        Mode::Sign => {
+            ui::say(&format!("Revoke: {text}?"));
+            if !confirm_yes_no("  Sign the revoke with owner proof? [Y/n]: ", true)? {
+                return Err(err(ExitKind::Usage, "cancelled"));
+            }
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            report_signed("revoke", &text, signed.hash(), "owner proof", json_out)
+        }
+    }
+}
+
+fn verb_name(v: Verb) -> &'static str {
+    match v {
+        Verb::Files => "files",
+        Verb::Folders => "folders",
+        Verb::Shell => "shell",
+    }
+}
+
+/// `tunlion never <device> <verb> [--off]`: on this device, its own switch;
+/// on another, a remote never (owner proof, on only).
+pub(crate) async fn never_cmd(
+    device: String,
+    verb: String,
+    off: bool,
+    auth: OwnerAuthArgs,
+    json_out: bool,
+    yes: bool,
+) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = self_dev()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let dev = resolve_device(&device, ps.store())?;
+    let v = parse_use_verb(&verb)?;
+    let name = verb_name(v);
+    if dev == me {
+        ps.update_local_settings(|ls| {
+            if off {
+                ls.never.remove(name);
+            } else {
+                ls.never.insert(name.to_string());
+            }
+        })?;
+        let _ = crate::ctl::try_access_sync().await;
+        if json_out {
+            ui::json_out(&json!({ "ok": true, "action": "never", "device": device_id(&me), "verb": name, "on": !off, "local": true }));
+        } else if off {
+            ui::say(&format!("{} {name} on this device follows its rules again", ui::paint(ui::Tone::Ok, "ok")));
+        } else {
+            ui::say(&format!("{} never {name} on this device: no rule allows it until you switch it off here", ui::paint(ui::Tone::Ok, "ok")));
+        }
+        return Ok(());
+    }
+    if off {
+        return Err(err(
+            ExitKind::Denied,
+            format!("only {} itself switches its never off: run `tunlion never <this device> {name} --off` there", label(&dev)),
+        ));
+    }
+    let object = Object::Never { device: dev, verb: v };
+    let text = format!("never {name} on {} ({})", label(&dev), device_id(&dev));
+    match owner_sign::mode_here(json_out, yes, &auth)? {
+        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
+        Mode::Queue => {
+            let (added, count, review) = owner_sign::queue(&[object], me)?;
+            report_queued("never", &text, added, count, review, json_out)
+        }
+        Mode::Sign => {
+            ui::say(&format!("Switch {text} on?"));
+            ui::say("  It wins over every rule. Only that device can switch it off again.");
+            if !confirm_yes_no("  Sign it with owner proof? [Y/n]: ", true)? {
+                return Err(err(ExitKind::Usage, "cancelled"));
+            }
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            report_signed("never", &describe_object(&signed.object), signed.hash(), "owner proof", json_out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tunlion_objects::PublicKey;
+
+    fn row(target: Target, signer: PublicKey) -> GrantRow {
+        GrantRow {
+            name: [0xab; 32],
+            grant: Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
+            signer,
+            signer_live: true,
+            revoked: false,
+            ended: false,
+        }
+    }
+
+    #[test]
+    fn until_takes_never_durations_and_dates() {
+        let now = 1_800_000_000;
+        assert_eq!(grant_until(None, now).unwrap(), None);
+        assert_eq!(grant_until(Some("never"), now).unwrap(), None);
+        assert_eq!(grant_until(Some("7d"), now).unwrap(), Some(now + 7 * 86_400));
+        assert_eq!(grant_until(Some("2027-03-15"), now).unwrap(), Some(1_805_068_800));
+        assert!(grant_until(Some("2020-01-01"), now).is_err());
+        assert!(grant_until(Some("soon"), now).is_err());
+    }
+
+    #[test]
+    fn a_revoke_is_device_layer_only_for_this_devices_grants() {
+        let me = [1; 32];
+        let other = [2; 32];
+        let cred = PublicKey::ed25519([7; 32]);
+        assert!(revoke_is_device_layer(&row(Target::Device(me), cred.clone()), &me));
+        assert!(revoke_is_device_layer(&row(Target::Device(other), PublicKey::ed25519(me)), &me));
+        assert!(!revoke_is_device_layer(&row(Target::Device(other), cred.clone()), &me));
+        assert!(!revoke_is_device_layer(&row(Target::All, cred), &me));
+    }
+
+    #[test]
+    fn grants_are_found_by_a_unique_prefix_only() {
+        let mut a = row(Target::All, PublicKey::ed25519([7; 32]));
+        a.name = [0xab; 32];
+        let mut b = a.clone();
+        b.name = [0xab; 32];
+        b.name[3] = 0;
+        let rows = vec![a, b];
+        assert!(find_grant(&rows, "ababab").is_err(), "ambiguous");
+        assert_eq!(find_grant(&rows, "abababab").unwrap().name, [0xab; 32]);
+        assert!(find_grant(&rows, "abab").is_err(), "too short");
+        assert!(find_grant(&rows, "cdcdcd").is_err(), "unknown");
+    }
+}

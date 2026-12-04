@@ -846,3 +846,43 @@ fn access_vectors_replay_through_bridge_store() {
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
 }
+
+const HISTORY_VECTORS: &str = include_str!("../../../proofs/history_vectors.json");
+
+/// Replays every history view the model decided (`proofs/history_vectors.json`):
+/// which entries count, and the alert, for each store a thief can leave
+/// against each held head.
+#[test]
+fn history_views_match_the_model() {
+    use filament_peerloop::access_store::history_view;
+    use tunlion_objects::chain::{Head, Link};
+    let d: Json = serde_json::from_str(HISTORY_VECTORS).unwrap();
+    let zero = d["zero"].as_str().unwrap().to_string();
+    let h32 = |s: &str| -> Hash {
+        if s == zero {
+            [0; 32]
+        } else {
+            Sha256::digest(s.as_bytes()).as_slice().try_into().unwrap()
+        }
+    };
+    let cases = d["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 880);
+    for (n, c) in cases.iter().enumerate() {
+        let mut links: Vec<Link> = c["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| Link {
+                seq: e[0].as_u64().unwrap(),
+                prev: h32(e[1].as_str().unwrap()),
+                hash: h32(e[2].as_str().unwrap()),
+            })
+            .collect();
+        links.sort_by_key(|l| (l.seq, l.hash));
+        let held = c["held"].as_array().map(|h| Head { len: h[0].as_u64().unwrap(), hash: h32(h[1].as_str().unwrap()) });
+        let v = history_view(&links, held);
+        assert_eq!(v.counted.len() as u64, c["counted"].as_u64().unwrap(), "case {n}: {c}");
+        let want = c["alert"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap()));
+        assert_eq!(v.alert.map(|(k, s)| (k.to_string(), s)), want, "case {n}: {c}");
+    }
+}

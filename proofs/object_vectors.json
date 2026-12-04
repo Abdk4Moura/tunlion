@@ -37,6 +37,20 @@
       "len": 3
     }
   ],
+  "item_names": [
+    {
+      "batch": "batch",
+      "index": 0,
+      "kind": "freeze",
+      "name": "893fd894ab03baef250ad0f58e0518d5701d553c45b1d132f2adada82c53ce9a"
+    },
+    {
+      "batch": "batch",
+      "index": 1,
+      "kind": "grant",
+      "name": "c2da49a302085b6f66d98fb2aeb6a61f32b5294939d23cb7570b8f60e11a5c6b"
+    }
+  ],
   "now": 1795000000,
   "objects": [
     {

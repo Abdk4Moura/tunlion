@@ -231,3 +231,31 @@ fn fingerprint_and_buckets_match() {
     let want: Vec<&str> = d["buckets"].as_array().unwrap().iter().map(|b| b.as_str().unwrap()).collect();
     assert_eq!(got, want);
 }
+
+/// A batch item is named by the hash it would have signed on its own by the
+/// batch's signer, the name a revoke or an unfreeze gives it; the store finds
+/// it by that name, signed by the batch signer.
+#[test]
+fn batch_items_are_found_by_their_names() {
+    let d = doc();
+    let st = full_store(&d);
+    let names = d["item_names"].as_array().unwrap();
+    assert!(!names.is_empty());
+    for n in names {
+        let batch = objects(&d).into_iter().find(|(name, ..)| name == n["batch"].as_str().unwrap()).unwrap();
+        let bs = st.get(&unhex(&batch.2)).unwrap();
+        let Object::Batch { items } = &bs.object else { panic!("not a batch") };
+        let item = &items[n["index"].as_u64().unwrap() as usize].object;
+        let name: Hash = unhex(n["name"].as_str().unwrap());
+        assert_eq!(Signed::item_name(item, &bs.signer), name);
+        assert_eq!(item.kind().name(), n["kind"].as_str().unwrap());
+        assert_eq!(st.named(&name), Some((item, &bs.signer)));
+        // the item is not an object of its own
+        assert!(st.get(&name).is_none());
+    }
+    // a held object is named by its own hash
+    let (_, _, h) = objects(&d).remove(0);
+    let s = st.get(&unhex(&h)).unwrap();
+    assert_eq!(st.named(&unhex(&h)), Some((&s.object, &s.signer)));
+    assert_eq!(st.named(&[7; 32]), None);
+}

@@ -42,7 +42,7 @@ use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
 use zeroize::Zeroizing;
 
-use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction, PendingAddAction};
+use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
 use crate::net::{self, Ev};
 use crate::platform::SecretFile;
@@ -522,25 +522,7 @@ pub(crate) fn check_cred_removal_allowed(
     Ok(())
 }
 
-fn parse_grantee(s: &str) -> Result<Grantee> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") {
-        return Ok(Grantee::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group grantee needs a name: group:<name>");
-        }
-        return Ok(Grantee::Group(name.to_string()));
-    }
-    if let Some(h) = s.strip_prefix("mesh:") {
-        return Ok(Grantee::Mesh(decode_hex_32(h, "mesh hash")?));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Grantee::Device(decode_hex_32(hex_part, "grantee device_key")?))
-}
-
-fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
+pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
         "files" => Ok(GrantVerb::Use(Verb::Files)),
@@ -568,37 +550,7 @@ fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     }
 }
 
-fn parse_target(s: &str) -> Result<Target> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") {
-        return Ok(Target::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group target needs a name: group:<name>");
-        }
-        return Ok(Target::Group(name.to_string()));
-    }
-    if let Some(name) = s.strip_prefix("svcgroup:") {
-        if name.is_empty() {
-            bail_usage!("service group target needs a name: svcgroup:<name>");
-        }
-        return Ok(Target::ServiceGroup(name.to_string()));
-    }
-    if let Some(rest) = s.strip_prefix("service:") {
-        let (dk_s, svc) = rest
-            .split_once(':')
-            .ok_or_else(|| err(ExitKind::Usage, "service target needs service:<device_hex>:<service>"))?;
-        if svc.is_empty() {
-            bail_usage!("service target needs a service name");
-        }
-        return Ok(Target::Service(decode_hex_32(dk_s, "target device_key")?, svc.to_string()));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Target::Device(decode_hex_32(hex_part, "target device_key")?))
-}
-
-fn parse_use_verb(s: &str) -> Result<Verb> {
+pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
     match s.trim().to_ascii_lowercase().as_str() {
         "files" => Ok(Verb::Files),
         "folders" => Ok(Verb::Folders),
@@ -607,52 +559,6 @@ fn parse_use_verb(s: &str) -> Result<Verb> {
     }
 }
 
-pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
-    match action {
-        PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
-            from: parse_grantee(from)?,
-            verb: parse_grant_verb(verb)?,
-            target: parse_target(target)?,
-            until: *until,
-        })),
-        PendingAddAction::Tag { device_key, group } => {
-            if group.trim().is_empty() {
-                bail_usage!("group name cannot be empty");
-            }
-            Ok(Object::Tag {
-                device: decode_hex_32(device_key, "device_key")?,
-                group: group.trim().to_string(),
-            })
-        }
-        PendingAddAction::Enrol { device_key, until } => Ok(Object::Enrol {
-            device: decode_hex_32(device_key, "device_key")?,
-            until: *until,
-        }),
-        PendingAddAction::Freeze { device_key } => {
-            Ok(Object::Freeze { device: decode_hex_32(device_key, "device_key")? })
-        }
-        PendingAddAction::Never { device_key, verb } => Ok(Object::Never {
-            device: decode_hex_32(device_key, "device_key")?,
-            verb: parse_use_verb(verb)?,
-        }),
-        PendingAddAction::Revoke { grant_hash } => {
-            Ok(Object::Revoke { grant: decode_hex_32(grant_hash, "grant_hash")? })
-        }
-        PendingAddAction::Object { kind, body_cbor_hex } => {
-            let k = Kind::parse(kind.trim())
-                .ok_or_else(|| err(ExitKind::Usage, format!("unknown object kind '{}'", kind)))?;
-            batch::batchable(k).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
-            let raw = hex::decode(body_cbor_hex.trim()).context("invalid body CBOR hex")?;
-            let val = cbor::decode(&raw)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid CBOR body: {}", r.as_str())))?;
-            if cbor::encode(&val) != raw {
-                bail_usage!("body CBOR is not canonical");
-            }
-            Object::from_body(k, &val)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid {} body: {}", k.name(), r.as_str())))
-        }
-    }
-}
 
 // ---- Imperative Shell: Paths & Storage Helpers ------------------------------
 
@@ -672,7 +578,7 @@ fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
 }
 
-fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
+pub(crate) fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     let path = pending_path(config_dir);
     match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -682,7 +588,7 @@ fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     }
 }
 
-fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
+pub(crate) fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
     let path = pending_path(config_dir);
     let raw = serde_json::to_string_pretty(entries)?;
     SecretFile::write_str(&path, &raw)
@@ -778,7 +684,7 @@ fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     norm_cand.starts_with(&norm_dir)
 }
 
-fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let ans = crate::prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
@@ -1418,12 +1324,11 @@ fn validate_accept_join_policy(
 }
 
 /// Pure: may `pending confirm` sign with the on-disk rank-1 owner-device key?
-/// Not for an enrolment confirmed without its prompt (no terminal or `--yes`):
-/// that is the path an unattended `accept-join` queues for a person, so it
-/// needs a passkey assertion or the phrase.
-fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
-    let prompted = interactive && !yes;
-    prompted || !items.iter().any(|i| matches!(i.object, Object::Enrol { .. }))
+/// Only with a person at the prompt, whatever the batch holds: without one (no
+/// terminal or `--yes`) the key on disk would sign for whoever runs the
+/// command, so it needs a passkey assertion or the phrase.
+fn pending_confirm_allows_rank1(interactive: bool, yes: bool) -> bool {
+    interactive && !yes
 }
 
 /// What to do with one verified joiner.
@@ -1518,7 +1423,7 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
         .map_err(|_| anyhow!("{what} must be {N} bytes"))
 }
 
-fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
+pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     let trimmed = peer.trim();
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
@@ -3585,36 +3490,6 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => {
-            let obj = build_pending_object(&action)?;
-            let qb = crate::overlay::overlay_pubkey_bytes()?;
-            let qb_name = Some(crate::display_name());
-            let entry = build_pending_entry(&obj, qb, qb_name)?;
-            let mut entries = load_pending_entries(&config_dir)?;
-            let self_dev = qb;
-            entries.push(entry.clone());
-            let plan = build_batch_plan(&entries, &self_dev)?;
-            save_pending_entries(&config_dir, &entries)?;
-            let summary = describe_object(&obj);
-            if json_output {
-                ui::json_out(&json!({
-                    "ok": true,
-                    "action": "queued",
-                    "kind": entry.kind,
-                    "summary": summary,
-                    "count": entries.len(),
-                    "needs_review": plan.needs_review,
-                }));
-            } else {
-                ui::say(&format!(
-                    "{} Queued: {} ({} pending)",
-                    ui::paint(ui::Tone::Ok, "ok"),
-                    summary,
-                    entries.len()
-                ));
-            }
-            Ok(())
-        }
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
@@ -3701,7 +3576,7 @@ pub(crate) async fn pending_cmd(
                     &config_dir,
                     plan.batch_object.clone(),
                     &auth,
-                    pending_confirm_allows_rank1(&plan.items, interactive, yes),
+                    pending_confirm_allows_rank1(interactive, yes),
                     &verifier,
                 )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -3714,6 +3589,12 @@ pub(crate) async fn pending_cmd(
                     "ok": true,
                     "batch_hash": bhash,
                     "items_confirmed": plan.items.len(),
+                    // Each item's name: what `revoke` and `unfreeze` name it by.
+                    "items": plan.items.iter().map(|it| json!({
+                        "kind": it.object.kind().name(),
+                        "summary": describe_object(&it.object),
+                        "name": hash_id(&Signed::item_name(&it.object, &signed.signer)),
+                    })).collect::<Vec<_>>(),
                     "needs_review": plan.needs_review,
                     "signer_alg": match signed.signer.alg {
                         Alg::Ed25519 => "ed25519",
@@ -4500,17 +4381,14 @@ mod tests {
     }
 
     #[test]
-    fn pending_confirm_without_prompt_needs_rank2_for_enrolments() {
-        let (_kp, me) = gen_ed();
-        let enrol = vec![BatchItem { queued_by: me, object: Object::Enrol { device: [1; 32], until: None } }];
-        let tag = vec![BatchItem {
-            queued_by: me,
-            object: Object::Tag { device: [1; 32], group: "g".into() },
-        }];
-        assert!(pending_confirm_allows_rank1(&enrol, true, false));
-        assert!(!pending_confirm_allows_rank1(&enrol, true, true));
-        assert!(!pending_confirm_allows_rank1(&enrol, false, true));
-        assert!(pending_confirm_allows_rank1(&tag, false, true));
+    fn pending_confirm_without_prompt_never_signs_with_the_owner_device_key() {
+        // Every batch kind: the on-disk rank-1 key signs only with a person at
+        // the prompt. Unattended, only a passkey assertion or the phrase on
+        // stdin can confirm.
+        assert!(pending_confirm_allows_rank1(true, false));
+        assert!(!pending_confirm_allows_rank1(true, true));
+        assert!(!pending_confirm_allows_rank1(false, false));
+        assert!(!pending_confirm_allows_rank1(false, true));
     }
 
     #[test]
