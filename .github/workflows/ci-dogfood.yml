@@ -1,7 +1,8 @@
 # Dogfood: run a payload job, or reuse one bounded CI worker over tunlion.
 #
-# Dispatch only, from scripts/ci-dogfood.sh, which mints a single-use invitation,
-# sets it as TUNLION_INVITE, and sends the payload once the device shows up.
+# Dispatch only: by the warm pool (worker_minutes > 0), or by
+# scripts/ci-dogfood.sh, which sends the payload once the device shows up. Both
+# join with the TUNLION_CI_AUTH_KEY auth key into the group `ci`.
 #
 # The box does NOT check out this repo and does NOT build tunlion. It downloads
 # the binary from the last green `publish-edge` run and verifies its sha256, so
@@ -9,14 +10,14 @@
 # an arbitrary command string: the payload carries job.json and the steps run
 # exactly its declared `cmd`. The explicit worker_minutes mode instead keeps
 # this single machine/cache alive for multiple trusted owner-driven jobs. Shell
-# access is enabled only for host_name, never through an Internet-facing sshd.
+# access is what the owner granted to group:ci, never an Internet-facing sshd.
 name: ci-dogfood
 
 on:
   workflow_dispatch:
     inputs:
       runner_name:
-        description: "Name this box joins as (must match the invitation)"
+        description: "Name this box joins as (ci-worker-...)"
         required: true
       host_name:
         description: "Owner device to send the bundle back to"
@@ -46,6 +47,9 @@ jobs:
     name: job on ${{ inputs.runner_name }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.worker_minutes != '0' && 360 || 45 }}
+    env:
+      # The name this lease joins under, for every tunlion call in the job.
+      TUNLION_NAME: ${{ inputs.runner_name }}
     steps:
       # No checkout. The binary comes from a published edge build, hash-checked.
       - name: Fetch the tunlion binary (no repo, no build)
@@ -106,43 +110,27 @@ jobs:
           # Read from the environment, not an argv and not a file: the key is
           # never echoed, never written by this job, and never visible in `ps`.
           #
-          # TUNLION_CI_WORKER_INVITE should be a RUNNER invitation, minted on
-          # the owner device (dovm) and set from a file, never argv:
+          # TUNLION_CI_AUTH_KEY is a reusable, ephemeral auth key into the
+          # group `ci`, minted with owner proof and set from a file, never argv:
           #
-          #   tunlion add --for runner --name ci-worker-dovm --allow transfer,shell \
-          #     --reuse 50 --expires 30d --out ci-worker.key -y --no-interactive
-          #   gh secret set TUNLION_CI_WORKER_INVITE -R Abdk4Moura/tunlion < ci-worker.key && rm ci-worker.key
+          #   tunlion key create --group ci --reusable --ephemeral --expires 30d
           #
-          # Each lease is then an ephemeral device: the owner lists it under
-          # EPHEMERAL (no other device lists it), its access ends with the
-          # lease below, and it is removed when it leaves (`down`) or after 15
-          # minutes unreachable. A `--for device` invitation instead made every
-          # lease a permanent fleet member with a certificate for the whole
-          # invitation lifetime. Needs an owner and worker binary with the
-          # ephemeral-worker change; an older one ignores TUNLION_LEASE.
-          WORKER_INVITE: ${{ secrets.TUNLION_CI_WORKER_INVITE }}
-          LEGACY_INVITE: ${{ secrets.TUNLION_INVITE }}
+          # A lease joins only the group `ci`: not Everyone, not the mesh as a
+          # group. What reaches it is the owner's standing grant to that group
+          # (shell and files from host_name). Its membership ends on `down`
+          # (the last step) or after 30 minutes unheard by an owner-enrolled
+          # member. docs: design-access.md section 9.
+          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
           WORKER_MINUTES: ${{ inputs.worker_minutes }}
-          HOST_NAME: ${{ inputs.host_name }}
         run: |
           set -euo pipefail
-          if [ "$WORKER_MINUTES" != 0 ]; then
-            export TUNLION_AUTH_KEY="$WORKER_INVITE"
-            # The lease plus the teardown after it: the owner ends this box's
-            # access then, whatever the invitation allows.
-            export TUNLION_LEASE="$(( WORKER_MINUTES + 30 ))m"
-          else
-            export TUNLION_AUTH_KEY="$LEGACY_INVITE"
-            export TUNLION_LEASE=45m
-          fi
-          unset WORKER_INVITE LEGACY_INVITE
           if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
-            echo "::error::the mode's invitation secret is not set"
+            echo "::error::TUNLION_CI_AUTH_KEY is not set"
             exit 2
           fi
-          # One command: `up` joins when it has no identity, then serves. The
-          # box does not name itself; the owner named this invitation when
-          # minting, and that name wins (renewal_lifecycle.rs:489).
+          # One command: `up` joins the key's mesh, then serves. The box joins
+          # under runner_name (TUNLION_NAME, set for the whole job), which is
+          # how the pool finds it; the pool then checks the run ID on the box.
           #
           # `up` has no --json (docs/ci-ux.md), so start it and then read
           # `status --json`, which is the machine-readable "is it up".
@@ -152,10 +140,10 @@ jobs:
           fi
           mkdir -p "$WORK"
           if (( WORKER_MINUTES > 0 )); then
-            # One trusted caller, not --shell for every paired device. No SSH
-            # daemon or tunnel service is installed. This is an Actions sandbox.
-            "$TUNLION_BIN" up --detach --userspace --dir "$WORK" \
-              --shell-only "$HOST_NAME" --i-know --no-interactive
+            # Who may open a shell here is the access engine's decision: the
+            # owner's grant to group:ci. No SSH daemon or tunnel service is
+            # installed. This is an Actions sandbox.
+            "$TUNLION_BIN" up --detach --userspace --dir "$WORK" --no-interactive
           else
             "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive
           fi
