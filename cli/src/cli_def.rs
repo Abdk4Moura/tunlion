@@ -39,6 +39,7 @@ COMMANDS
     up --install           the same, always-on (autostart at logon)
     up --detach            the same, detached in the background (no service manager)
     down                   stop the daemon
+    uninstall              remove the autostart (and the macOS network helper)
     logs                   follow the daemon's log (-f follows, ctrl-c detaches)
     reset                  wipe this machine's state (destructive)
   Devices
@@ -657,6 +658,10 @@ pub(crate) enum Cmd {
     /// TUNLION_NONINTERACTIVE=1) there is nobody to ask, so pass `--yes`:
     ///   tunlion down --yes
     Down,
+    /// Remove what `up --install` set up: the autostart service and, on
+    /// macOS, the network helper (one sudo prompt; without a terminal, pass
+    /// --yes and it uses `sudo -n`).
+    Uninstall,
     /// Show the daemon's output: the journal when it runs as a systemd
     /// service, else {config}/daemon.log (written by `up --detach`), else the
     /// diagnostic timeline diag.jsonl as raw JSON lines.

@@ -1,0 +1,136 @@
+# The macOS network helper, on real machines.
+#
+# Two disposable runners, one throwaway identity, the production signaling
+# server (as windows-native-overlay.yml uses it):
+#   linux-peer   the owner. Kernel L3 (sudo) and a probe server shared on its
+#                overlay port 8766: it serves a token and, on request, runs
+#                curl from Linux to a port on the Mac's overlay address.
+#   macos        installs the helper with `up --install --yes`, runs the daemon
+#                as the normal user, and asserts the utun handoff, curl to the
+#                peer over the utun, the inbound gate (allowed, denied, and the
+#                denied port answering once shared), the helper's peer-uid
+#                check and request validation, and uninstall
+#                (scripts/macos-utun-helper-acceptance.sh).
+#
+# The invitation crosses between the jobs as a run artifact: one claim, 2h,
+# for an identity created for this run only; the owner deletes the artifact
+# as soon as the Mac has claimed it.
+name: macOS network helper
+
+on:
+  pull_request:
+    paths:
+      - "crates/filament-peerloop/src/l3/tun/macos.rs"
+      - "crates/filament-peerloop/src/l3/tun/utun_helper.rs"
+      - "cli/src/platform/utun_helper.rs"
+      - "scripts/macos-utun-helper-*.sh"
+      - ".github/workflows/macos-utun-helper.yml"
+  push:
+    branches: ["ci/macos-utun-helper*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: macos-utun-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PEER_NAME: ci-linux-owner
+  MAC_NAME: mac-utun
+
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+
+  linux-peer:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: macos-utun-linux-${{ hashFiles('Cargo.lock') }}
+      - name: Build the CLI (debug)
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: Owner, kernel L3 daemon, probe server, invitation
+        run: bash scripts/macos-utun-helper-linux-peer.sh start "$PWD/target/debug/tunlion" "$RUNNER_TEMP/peer"
+      - name: Publish the one-claim invitation for the Mac job
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-utun-invite-${{ github.run_id }}
+          path: ${{ runner.temp }}/peer/invite/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Serve until the Mac finishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/macos-utun-helper-linux-peer.sh wait "$PWD/target/debug/tunlion" "$RUNNER_TEMP/peer"
+      - name: Peer evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-utun-linux-peer-${{ github.run_id }}
+          path: ${{ runner.temp }}/peer/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: macos-utun-mac-${{ hashFiles('Cargo.lock') }}
+      - name: Build the CLI (debug)
+        run: cargo build --locked -p tunlion --bin tunlion
+      - name: Helper unit tests
+        run: |
+          cargo test --locked -p tunlion-peerloop --features l3 --lib l3::tun
+          cargo test --locked -p tunlion --bin tunlion -- utun_helper l3_state
+      - name: Wait for the invitation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 120); do
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].name' \
+              | grep -qx "macos-utun-invite-${{ github.run_id }}" && exit 0
+            sleep 15
+          done
+          echo "no invitation from the Linux job"; exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-utun-invite-${{ github.run_id }}
+          path: ${{ runner.temp }}/invite
+      - name: Helper acceptance (install, handoff, L3 arms, security, uninstall)
+        run: bash scripts/macos-utun-helper-acceptance.sh "$PWD/target/debug/tunlion" "$RUNNER_TEMP/mac" "$RUNNER_TEMP/invite"
+      - name: Results
+        if: always()
+        run: cat "$RUNNER_TEMP/mac/evidence/results.txt" 2>/dev/null || true
+      - name: Mac evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-utun-mac-${{ github.run_id }}
+          path: ${{ runner.temp }}/mac/evidence/
+          if-no-files-found: warn
+          retention-days: 14

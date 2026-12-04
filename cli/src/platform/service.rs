@@ -252,6 +252,10 @@ impl ServiceHost {
                     .arg("bootout")
                     .arg(format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }))
                     .status();
+                if let Some(home) = std::env::var_os("HOME") {
+                    let plist = PathBuf::from(home).join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"));
+                    let _ = std::fs::remove_file(plist);
+                }
             }
             _ => {}
         }

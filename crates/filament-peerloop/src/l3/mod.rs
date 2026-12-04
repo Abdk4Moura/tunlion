@@ -1189,11 +1189,13 @@ impl L3 {
         let desired: std::collections::HashSet<String> =
             subnets.into_iter().map(|(n, l)| format!("{n}/{l}")).collect();
         let mut installed = self.kernel_subnets.lock().await;
+        // The device's real name: macOS assigns `utunN`, not `tunlion0`.
+        let dev = self.tun.name().to_string();
         for (operation, cidr, error) in reconcile_installed_routes(
             &mut installed,
             &desired,
-            |cidr| tun::add_route(cidr, ifname()).map_err(|e| e.to_string()),
-            |cidr| tun::del_route(cidr, ifname()).map_err(|e| e.to_string()),
+            |cidr| tun::add_route(cidr, &dev).map_err(|e| e.to_string()),
+            |cidr| tun::del_route(cidr, &dev).map_err(|e| e.to_string()),
         ) {
             let verb = if operation == "add" { "install" } else { "withdraw" };
             self.log.debug(&format!("  could not {verb} route {cidr}: {error}"));

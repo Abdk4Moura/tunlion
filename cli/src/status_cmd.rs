@@ -308,6 +308,19 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             ui::paint(ui::Tone::Dim, "·")
         )),
     }
+    // Kernel or userspace overlay, and what that means for other apps here.
+    if pid_alive.is_some() && responding != Some(false) {
+        let l3 = crate::l3_state::current().await;
+        if crate::l3_state::is_ready(&l3) {
+            ui::say(&format!("  overlay: {}", l3["mode"].as_str().unwrap_or("none")));
+            for note in crate::l3_state::native_notes(&l3) {
+                ui::say(&format!("    {}", ui::paint(ui::Tone::Dim, &note)));
+            }
+        }
+    }
+    if let Some(note) = crate::platform::network_helper_note() {
+        ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!")));
+    }
     if let Some((info, sup)) = daemon_version.filter(|(i, _)| i.stale_binary) {
         ui::say(&format!(
             "  {} {}",

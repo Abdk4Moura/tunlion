@@ -165,12 +165,15 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         return notes;
     }
     match state["mode"].as_str() {
-        Some("userspace") => notes.push(
+        Some("userspace") => notes.push(format!(
             "overlay is userspace-only here: tunlion's own commands reach it, but other apps on \
-             this machine cannot (no network adapter carries it). For native access, run the \
-             daemon elevated with l3-mode kernel."
-                .to_string(),
-        ),
+             this machine cannot (no network adapter carries it). For native access, {}",
+            if cfg!(target_os = "macos") {
+                "install the network helper: tunlion up --install"
+            } else {
+                "run the daemon elevated with l3-mode kernel."
+            }
+        )),
         Some("kernel") => {
             if let Some(problem) = state["v4Problem"].as_str() {
                 notes.push(format!(

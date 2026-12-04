@@ -1216,6 +1216,12 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             down_cmd()
         }
+        Cmd::Uninstall => {
+            crate::platform::ServiceHost::detect().uninstall();
+            crate::platform::network_helper_remove(&ui_caps)?;
+            crate::ui::say("  autostart removed");
+            Ok(())
+        }
         Cmd::Logs { follow, tail } => logs_cmd(follow, tail).await,
         Cmd::Reset => reset_cmd(&ui_caps),
         Cmd::Add {

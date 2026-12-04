@@ -1952,6 +1952,11 @@ fn main_inner() -> std::process::ExitCode {
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.
+    // The macOS network helper runs as root: route it before any start-up
+    // reads config, settings or the environment (platform/utun_helper.rs).
+    if let Some(code) = platform::network_helper_entry() {
+        return code;
+    }
     ui::mark_start();
     // Before anything draws: a classic Windows console interprets escapes only
     // once asked (see platform::enable_vt_output).
