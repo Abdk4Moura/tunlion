@@ -906,12 +906,18 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     ))
 }
 
-/// `tunlion uninstall`: remove what a daemon registered that outlives it
-/// (the Windows NRPT rule). Elsewhere nothing does: a Linux link's settings
-/// go with the link, and the macOS helper is removed on its own.
+/// Remove what a daemon registered that outlives it: the Windows NRPT rule,
+/// and a root macOS daemon's dynamic-store keys. Called at a daemon's
+/// graceful stop (which exits without dropping the endpoint) and by
+/// `tunlion uninstall`. A Linux link's settings go with the link, and the
+/// macOS helper removes its own keys when its session or it ends.
 pub fn withdraw_os_names() -> Result<(), String> {
     #[cfg(windows)]
     return register(crate::mesh::IFNAME, &[]).map(|_| ());
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::geteuid() } == 0 {
+        return super::tun::set_mesh_dns(&[]).map_err(|e| format!("{e:#}"));
+    }
     #[cfg(not(windows))]
     Ok(())
 }
