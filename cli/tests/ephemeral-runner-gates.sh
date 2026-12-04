@@ -75,7 +75,7 @@ wait_gone() {
 # $1 = config dir, $2 = lease, $3 = log name. A box that joins and serves in
 # one command, exactly as the CI workflow does it.
 start_runner() {
-  env TUNLION_CONFIG_DIR="$1" TUNLION_AUTHKEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
+  env TUNLION_CONFIG_DIR="$1" TUNLION_AUTH_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
     "$BIN" --server "$SERVER" up --dir "$1-drop" --shell-only alpha --i-know --no-interactive \
     >"$WORK/$3.log" 2>&1 &
   FIX_PIDS+=($!)

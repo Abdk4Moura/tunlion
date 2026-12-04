@@ -131,10 +131,10 @@ fn publish_received_file_restores_the_umask_mode() {
     let d = mode_tmp("publish");
     let p = d.join("done.bin");
     let f = create_new_private(&p).unwrap();
-    publish_received_file(&f).unwrap();
+    filament_peerloop::recv::publish_received_file(&f).unwrap();
     drop(f);
     if let Some(m) = file_mode(&p) {
-        assert_eq!(m & 0o777, 0o644 & !process_umask(), "got {m:o}");
+        assert_eq!(m & 0o777, 0o644 & !filament_peerloop::recv::process_umask(), "got {m:o}");
         assert_eq!(m & 0o133, 0, "never group/other writable nor executable, got {m:o}");
     }
     let _ = std::fs::remove_dir_all(&d);

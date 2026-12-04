@@ -194,6 +194,10 @@ impl RecvLoop<'_> {
             },
             mesh: MeshState {
                 ref l3,
+                #[cfg(feature = "mesh")]
+                ref mut l3_seen,
+                #[cfg(feature = "mesh")]
+                ref mut l3_verified,
                 ..
             },
             ..
@@ -403,6 +407,48 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
+                        // Two siblings that dialed each other over local
+                        // discovery hold two links: keep the one the lower
+                        // device key dialed, on both ends (#932).
+                        // A dropped link leaves the way the revoked arm above
+                        // makes one leave: its fleet state and any sync task
+                        // go with it. If the link this hello came over is the
+                        // one dropped, nothing below applies to it.
+                        let dups = ports
+                            .identity
+                            .local_device_cert()
+                            .map(|mine| crate::lan_glue::lan_duplicates_for(conn, &mine.device_pub, &ok.device_pub))
+                            .unwrap_or_default();
+                        let dropped_self = dups.contains(&pid);
+                        for dup in dups {
+                            log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
+                            #[cfg(feature = "mesh")]
+                            let (l3s, l3v) = (Some(&mut *l3_seen), Some(&mut *l3_verified));
+                            #[cfg(not(feature = "mesh"))]
+                            let (l3s, l3v) = (None::<&mut HashMap<String, ()>>, None::<&mut HashMap<String, ()>>);
+                            forget_dropped_fleet_link(
+                                &dup,
+                                fleet_pending,
+                                fleet_verified,
+                                fleet_standing,
+                                fleet_deferred_offers,
+                                fleet_unlisted_hellos,
+                                l3s,
+                                l3v,
+                            );
+                            // Drop first: its close releases a sync task parked in a write.
+                            conn.drop_link(&dup);
+                            sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
+                        }
+                        if dropped_self {
+                            // Every arm writes its verdict exactly once.
+                            fleet_hello_note(
+                                log.as_ref(),
+                                fleet_trace.as_deref(),
+                                &format!("fhello-verdict {fhello_ctx} outcome=dropped why=duplicate-link"),
+                            );
+                            return;
+                        }
                         // Overwritten below by the fresh-hello decision.
                         let mut fhello_outcome =
                             String::from("outcome=admitted why=repeat-hello-on-verified-link");
@@ -510,6 +556,15 @@ impl RecvLoop<'_> {
                                         .await;
                                 }
                             }
+                        }
+                        // Local discovery (#932): once the sibling's identity
+                        // is proven it gets our addresses, so it can find us
+                        // again with no server. Never before: the fleet-secret
+                        // MAC alone proved membership only. On first contact
+                        // the name comes with the index write instead
+                        // (StoreDone::FleetIndexed), which sends it then.
+                        if fresh {
+                            crate::lan_glue::hello_if_proven(conn, &pid);
                         }
                         if fresh {
                             // Proven petname when we have one; otherwise
@@ -639,13 +694,14 @@ impl RecvLoop<'_> {
                                 }
                             }
                             // The overlay route was installed at announce
-                            // time, when this link had no name yet, so its
-                            // MagicDNS entry still reads as the placeholder.
-                            // Correct it now that the certificate has named
-                            // the device.
+                            // time under the device's key name. A PROVED
+                            // petname replaces it; a claimed name does not
+                            // (it stays a key name, in MagicDNS and the gate).
                             #[cfg(feature = "mesh")]
-                            if let Some(l3) = l3.as_ref() {
-                                if l3.rename_peer(&pid, &sanitize_host(&shown)).await {
+                            if let (Some(l3), Some(name)) =
+                                (l3.as_ref(), crate::mesh::fleet_overlay_name(proven_name.as_deref()))
+                            {
+                                if l3.rename_peer(&pid, &name).await {
                                     l3.refresh_hosts().await;
                                 }
                             }
@@ -982,6 +1038,13 @@ impl RecvLoop<'_> {
                                     .link(&pid)
                                     .map(|l| l.shown())
                                     .unwrap_or_default();
+                                // The overlay (MagicDNS, `.mesh` dial) name is
+                                // proved, or key-derived: never the name a
+                                // presence chose for itself.
+                                let l3_name = crate::mesh::l3_peer_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                    &ann.pubkey,
+                                );
                                 // Verify-order fix: overlay key vs pinned cert check happens HERE at overlay establishment,
                                 // not at expose time. Possession-proven key already committed at expose time (provisional).
                                 // On mismatch, tear down with named error, never overwrite anchor.
@@ -1068,7 +1131,7 @@ impl RecvLoop<'_> {
                                     .unwrap_or(crate::conn::PeerRelation::Paired);
                                 l3.add_peer(
                                     &pid,
-                                    &who,
+                                    &l3_name,
                                     ip.into(),
                                     Some(v4.into()),
                                     relation,
@@ -1078,17 +1141,21 @@ impl RecvLoop<'_> {
                                 .await;
                                 record_verified_announce_if(l3_verified, &pid, &ann, &cb, true);
                                 log.say_folded(&format!(
-                                    "  {} L3 peer {who}.mesh ({ip} / {v4})",
+                                    "  {} L3 peer {l3_name}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
                                 ));
-                                let store = ports.store.clone();
-                                let who_owned = who.to_string();
-                                tokio::spawn(async move {
-                                    let _ = crate::sim_rt::run_blocking(move || {
-                                        store.devices_touch(&who_owned, Some(ip), Some(v4));
-                                    })
-                                    .await;
-                                });
+                                // Only under a name the link proved.
+                                if let Some(record) = crate::petname::overlay_record_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                ) {
+                                    let store = ports.store.clone();
+                                    tokio::spawn(async move {
+                                        let _ = crate::sim_rt::run_blocking(move || {
+                                            store.devices_touch(&record, Some(ip), Some(v4));
+                                        })
+                                        .await;
+                                    });
+                                }
 
                                 // Subnet routes, after the peer is on
                                 // the overlay. Three conditions, in

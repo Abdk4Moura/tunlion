@@ -30,27 +30,26 @@ The invitation already is an auth key. It has a ceiling, an expiry, a reuse
 count, and an ephemeral flag. What was missing is a way to present it that is not
 "copy this file to the machine first":
 
-- `--authkey-file <path>`, where `-` means stdin.
-- `TUNLION_AUTHKEY` in the environment (and `TUNLION_INVITE`, which CI already
-  uses).
+- `--auth-key-file <path>`, where `-` means stdin.
+- `TUNLION_AUTH_KEY` in the environment (the only name read).
 - `tunlion up` joins when it has no identity and a key is present, then serves.
   That is the one-command shape:
 
   ```
-  TUNLION_AUTHKEY=filament-invite:v2:... tunlion up --detach
+  TUNLION_AUTH_KEY=filament-invite:v2:... tunlion up --detach
   ```
 
 - `tunlion join` with no argument reads the same environment, for callers that
   want the join and the serve as separate steps.
 
-Precedence is explicit file, then `TUNLION_AUTHKEY`, then `TUNLION_INVITE`. The
-value is trimmed and held in `Zeroizing`. It is never logged, never printed back,
-and never accepted as an argument.
+Precedence is `--auth-key`, then an explicit file, then `TUNLION_AUTH_KEY`. The
+value is trimmed and held in `Zeroizing`. It is never logged or printed back;
+`--auth-key` puts it in argv, so the file or the environment is preferred.
 
 Naming needs no extra flag. The owner names the invitee when minting
 (`tunlion add --for device --name ci-job-123 --out key`), and that choice WINS
 over whatever the box calls itself: `renewal_lifecycle.rs:489` replaces the
-joiner's proposed name with `armed::invitee_name`. So `TUNLION_AUTHKEY=... tunlion
+joiner's proposed name with `armed::invitee_name`. So `TUNLION_AUTH_KEY=... tunlion
 up` is addressable as `ci-job-123` without the box knowing the name. A box only
 names itself when the owner did not name the invitation (then it is the platform
 hostname unless `join --name` says otherwise).

@@ -4,13 +4,13 @@ pub mod win_pty;
 pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;
-mod secret_input;
-pub(crate) use secret_input::read_secret_line;
 mod control;
 mod install_source;
 mod locks;
 mod process;
 mod service;
+#[cfg(target_os = "macos")]
+mod utun_helper;
 #[cfg(test)]
 mod tests;
 pub use control::{
@@ -629,16 +629,6 @@ pub fn restrict_open_file(file: &std::fs::File) -> std::io::Result<()> {
     fs_at::set_mode_via_handle(file, 0o600)
 }
 
-/// The mode a freshly received file takes once it is complete: what a plain
-/// create would have given it (0644 masked by the process umask). A partial is
-/// assembled owner-only; this restores the ordinary mode through the handle
-/// just before the partial is renamed into place, so a finished download is
-/// readable exactly as it was before partials became private.
-/// Windows: nothing to set.
-pub fn publish_received_file(file: &std::fs::File) -> std::io::Result<()> {
-    fs_at::set_mode_via_handle(file, 0o644 & !process_umask())
-}
-
 /// The same received-file mode for something auto-extract just created at
 /// `path` (never a symlink: extraction skips links and never overwrites):
 /// 0644 under the umask, or 0755 for a directory or an executable. Windows:
@@ -651,43 +641,13 @@ pub fn publish_received_path(path: &Path, executable: bool) -> std::io::Result<(
             return Ok(());
         }
         let base = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(base & !process_umask()))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(base & !filament_peerloop::recv::process_umask()))
     }
     #[cfg(not(unix))]
     {
         let _ = (path, executable);
         Ok(())
     }
-}
-
-/// The process umask. Linux reads it from /proc/self/status (no side effect);
-/// other unix learns it once by the set-and-restore dance, cached so the brief
-/// swap happens at most once per process. Non-unix: 0 (unused).
-pub(super) fn process_umask() -> u32 {
-    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *UMASK.get_or_init(|| {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
-                if let Some(v) = s.lines().find_map(|l| l.strip_prefix("Umask:")) {
-                    if let Ok(m) = u32::from_str_radix(v.trim(), 8) {
-                        return m & 0o777;
-                    }
-                }
-            }
-            0o022
-        }
-        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-        {
-            let old = unsafe { libc::umask(0o077) };
-            unsafe { libc::umask(old) };
-            (old as u32) & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
-    })
 }
 
 /// Permission bits of the file at `path` (the link itself, never its target),
@@ -1921,4 +1881,54 @@ fn a_stop_request_is_pid_scoped_and_dies_with_the_daemon() {
     // Gone with the daemon: nothing is left that a later process with this pid
     // would inherit.
     assert_eq!(ask_daemon_to_stop(pid).unwrap(), StopAsk::NoListener);
+}
+
+/// The macOS network helper's entry (`tunlion utun-helper ...`), checked
+/// before any other start-up. `None` when argv is not that, and everywhere
+/// but macOS.
+pub fn network_helper_entry() -> Option<std::process::ExitCode> {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("utun-helper") {
+        return Some(utun_helper::main(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
+    None
+}
+
+/// `up --install`: offer the macOS network helper (kernel overlay for a user
+/// daemon). Nothing to offer elsewhere.
+pub fn network_helper_offer(caps: &crate::UiCapability) {
+    #[cfg(target_os = "macos")]
+    utun_helper::offer(caps);
+    #[cfg(not(target_os = "macos"))]
+    let _ = caps;
+}
+
+/// `tunlion uninstall`: remove the macOS network helper. Nothing elsewhere.
+pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    return utun_helper::remove(caps);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = caps;
+        Ok(())
+    }
+}
+
+/// A note when the installed macOS network helper is from another build
+/// than this binary (it is not updated with `tunlion update`). None
+/// elsewhere, or when it is current or absent.
+pub fn network_helper_note() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return utun_helper::stale_note();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// After `tunlion update` replaced the binary: the macOS network helper
+/// still runs the previous build. Say how to refresh it.
+pub fn network_helper_after_update() {
+    #[cfg(target_os = "macos")]
+    if filament_peerloop::l3::tun::utun_helper::installed() {
+        crate::ui::say("the network helper still runs the previous build; refresh it: tunlion up --install");
+    }
 }

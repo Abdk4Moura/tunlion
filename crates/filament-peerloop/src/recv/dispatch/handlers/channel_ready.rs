@@ -165,8 +165,9 @@ impl RecvLoop<'_> {
         let _ = t.send_control(&caps_message(*l2_enabled, daemon)).await;
         // Local discovery: every time a paired device links, by any
         // route, tell it every address we have, so it can find us later
-        // with no server (spec section 8). Only to a proven identity.
-        if let (Some(svc), true) = (conn.lan.as_ref(), conn.link(&pid).is_some_and(|l| l.trusted && l.verified_name.is_some())) {
+        // with no server (spec section 8). Only to a proven identity; a
+        // sibling's is proven by its fleet-hello, and gets the hello then.
+        if let (Some(svc), true) = (conn.lan.as_ref(), conn.link(&pid).and_then(crate::lan_glue::hello_identity).is_some()) {
             let _ = t.send_control(&svc.hello_json()).await;
         }
         // L3 (serve_tun mesh): on a datagram-capable (direct) link, send a
@@ -434,25 +435,31 @@ impl RecvLoop<'_> {
                                 "  l3-announce replay for {pid} refused: cut in access store"
                             ));
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
-                            let who =
-                                conn.link(&pid).map(|l| l.shown()).unwrap_or_default();
+                            let l3_name = crate::mesh::l3_peer_name(
+                                conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                &pending.pubkey,
+                            );
                             let relation = conn
                                 .link(&pid)
                                 .map(|l| l.l3_relation())
                                 .unwrap_or(crate::conn::PeerRelation::Paired);
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
+                            l3.add_peer(&pid, &l3_name, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
                                 .await;
                             l3_verified.insert(pid.clone(), pending.pubkey);
-                            // Store overlay addresses for `tunlion addr <device>`
-                            let store = ports.store.clone();
-                            let who_owned = who.to_string();
-                            tokio::spawn(async move {
-                                let _ = crate::sim_rt::run_blocking(move || {
-                                    store.devices_touch(&who_owned, Some(ip), Some(v4));
-                                })
-                                .await;
-                            });
+                            // Store overlay addresses for `tunlion addr <device>`,
+                            // only under a name the link proved.
+                            if let Some(record) = crate::petname::overlay_record_name(
+                                conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                            ) {
+                                let store = ports.store.clone();
+                                tokio::spawn(async move {
+                                    let _ = crate::sim_rt::run_blocking(move || {
+                                        store.devices_touch(&record, Some(ip), Some(v4));
+                                    })
+                                    .await;
+                                });
+                            }
                         } else {
                             log.debug(&format!(
                                 "  l3-announce from {pid} ignored: stale sequence {}",
@@ -492,7 +499,7 @@ impl RecvLoop<'_> {
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
             let is_direct = l.direct;
-            let direct_route = l.direct_route;
+            let direct_route = l.direct_route.clone();
             if let Some(p) = l.peer.clone() {
                 let log = log.clone();
                 let host = host.clone();
@@ -528,7 +535,7 @@ impl RecvLoop<'_> {
                         Tone::Dim,
                         &format!(
                             "route: {}",
-                            crate::conn::shown_direct_route(direct_route, &t)
+                            crate::conn::shown_direct_route(&direct_route, &t)
                         )
                     )
                 ));

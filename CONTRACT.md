@@ -541,8 +541,11 @@ same lost-message class as the ceremony frames above, fixed the same way:
   strips them selects the old behaviour, which is no more than a relay that drops
   the frame could always do. The certificate itself is authenticated by the seal
   and the possession signature, never by these fields.
-- Model: `proofs/identity_expose_model.py` (every version mix, bounded loss,
-  with mutants including send-once and no-promise).
+- Model: `proofs/identity_expose_v1_model.py` (every version mix, including
+  the browser's non-acknowledging path, bounded loss, with mutants including
+  send-once, ack-to-old and no-promise), until step 4 deletes this exchange.
+  `proofs/identity_expose_model.py` checks the delivery that replaces it (the
+  signed `Enrol` and `Pair` objects of docs/design-access.md).
 
 ### Post-PAKE promotion is make-before-break (`path-promote`)
 
@@ -921,7 +924,7 @@ stream kinds are refused, never misinterpreted.
   from the password database. On Windows, `--shell-user` is refused because
   deriving another account's environment requires its token. Names are
   case-insensitive and de-duplicated on Windows.
-  Secrets the daemon was started with (`TUNLION_AUTHKEY`, proxy credentials,
+  Secrets the daemon was started with (`TUNLION_AUTH_KEY`, proxy credentials,
   `SSH_AUTH_SOCK`, tokens) cannot reach the child by construction: it reaches
   the child only if the account's own default environment defines it.
   `--env` is the explicit opt-in. Nothing from either side's environment
@@ -1767,6 +1770,15 @@ device's local settings or switches.
 - A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.
+- A15 **Auto-mesh.** An auto-mesh link between two devices enrolled with owner
+  proof opens only when each end's engine, over the objects that end holds,
+  counts the other as enrolled with owner proof. After each insert a device
+  closes, for both ends, every link whose peer its engine no longer counts
+  (not only peers a Freeze or Remove names). A device whose own objects no
+  longer enrol it still links with a device whose engine enrols it and which
+  its own engine enrols. Key-joined devices are not auto-meshed. Model:
+  `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
+  `self-lapsed-refuses`).
 
 ## Shadow accounting classes
 

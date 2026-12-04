@@ -26,8 +26,8 @@ use crate::access_store::{
 };
 
 pub const TLK_PREFIX: &str = "tlk_";
-pub const AUTHKEY_CHANNEL_DOMAIN: &[u8] = b"tunlion/authkey-channel/v1\0";
-pub const MESH_CHANNEL_DOMAIN: &[u8] = b"tunlion/mesh-channel/v1\0";
+pub const AUTHKEY_CHANNEL_DOMAIN: &[u8] = b"tunlion/authkey-channel/v2\0";
+pub const MESH_CHANNEL_DOMAIN: &[u8] = b"tunlion/mesh-channel/v2\0";
 const DEPART_DOMAIN: &[u8] = b"tunlion/authkey-depart/v1\0";
 /// The key ID is derived from the mesh fingerprint and the secret, so a joiner
 /// can check, before it signs anything, that an admitter speaks for the mesh
@@ -37,6 +37,9 @@ const KEY_ID_DOMAIN: &[u8] = b"tunlion/authkey-id/v1\0";
 /// What a joiner's device key signs alongside the redemption: possession of
 /// the device key being admitted, bound to the admitter's challenge.
 const DEVICE_PROOF_DOMAIN: &[u8] = b"tunlion/authkey-device/v1\0";
+/// What a joiner's hello is signed over with the token-derived key, so a
+/// member spends a challenge slot only on a token holder.
+const HELLO_DOMAIN: &[u8] = b"tunlion/authkey-hello/v1\0";
 
 pub const AUTHKEY_HELLO_TYPE: &str = "authkey-redeem-hello";
 pub const AUTHKEY_CHALLENGE_TYPE: &str = "authkey-redeem-challenge";
@@ -50,10 +53,47 @@ pub const AUTHKEY_DEPART_TYPE: &str = "authkey-depart";
 pub const EPHEMERAL_UNHEARD_SECS: u64 = 30 * 60;
 
 const CHALLENGE_TTL_SECS: u64 = 60;
-/// How long members keep answering on a key's channel after it stopped
-/// admitting (expired or revoked), so a joiner hears why instead of waiting
-/// for a timeout. A key that is used up is answered until it expires.
-const REFUSAL_GRACE_SECS: u64 = 7 * 86_400;
+/// How long members keep answering on a key's channel after it expired, so a
+/// joiner hears why instead of timing out. A key that is used up is answered
+/// until it expires; a revoked key is not answered at all (revoking is how a
+/// leaked token is retired, and its holder learns nothing more).
+const EXPIRED_GRACE_SECS: u64 = 86_400;
+/// Outstanding challenges one member holds per key, and in all. Each costs a
+/// store pass; anyone holding a token could otherwise open links without limit.
+pub const MAX_CHALLENGES_PER_KEY: usize = 8;
+pub const MAX_CHALLENGES: usize = 64;
+/// What a member answers when its slots for a key are taken; a joiner treats
+/// it as temporary.
+pub const BUSY_REASON: &str = "busy, try again shortly";
+
+/// Whether `store` holds this token's own `AuthKey` record: the token was
+/// minted in this mesh, and the record has its key ID and the public key its
+/// secret derives. Then the store is the mesh the key belongs to. Pure.
+pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
+    if !token.made_in(store.root()) {
+        return false;
+    }
+    let Ok(public) = token.public_key() else { return false };
+    store.of_kind(Kind::AuthKey).any(|(_, r)| {
+        matches!(&r.object, Object::AuthKey { key_id, public: p, .. } if *key_id == token.key_id && p[..] == public[..])
+    })
+}
+
+/// Whether `device` is a member now of the mesh in `store`, and the store is
+/// this token's mesh: `up` with the key has nothing left to do. A device that
+/// holds the store but whose membership ended (removed, cut, or its key
+/// lapsed) is not.
+pub fn already_member_of_key_mesh(
+    store: &Store,
+    device: &DeviceKey,
+    local_state: &LocalState,
+    token: &AuthKeyToken,
+    now: u64,
+) -> bool {
+    store_holds_key(store, token)
+        && crate::access_store::member_keys(store, Some(device), local_state, now).contains(device)
+}
+
 const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 // ---- Base58 & tlk_ token ---------------------------------------------------
@@ -231,20 +271,29 @@ pub fn device_proof_bytes(root: &Hash, key_id: &KeyId, device: &DeviceKey, nonce
     out
 }
 
-/// Signaling rendezvous channel for an auth key, derived only from its 8-byte key ID.
-pub fn authkey_channel(key_id: &KeyId) -> String {
+/// Signaling rendezvous channel for an auth key: from its key ID AND the public
+/// key derived from its secret. A token holder derives the public key; a
+/// member reads it from the record. Someone who only saw the key ID cannot
+/// compute the channel, so cannot find the members that answer on it.
+pub fn authkey_channel(key_id: &KeyId, public: &[u8; 32]) -> String {
     let mut h = Sha256::new();
     h.update(AUTHKEY_CHANNEL_DOMAIN);
     h.update(key_id);
+    h.update(public);
     hex::encode(h.finalize())
 }
 
-/// Shared signaling presence channel for all members of an access mesh (`root`).
-pub fn mesh_channel(root: &Hash) -> String {
+/// Signaling presence channel shared by the members of an access mesh: from
+/// the mesh fingerprint AND the genesis signature, which only devices holding
+/// the mesh's objects have (outsiders are never sent the genesis). Knowing the
+/// fingerprint alone does not find the members. `None` before a genesis.
+pub fn mesh_channel(store: &Store) -> Option<String> {
+    let (_, genesis) = store.of_kind(Kind::Genesis).next()?;
     let mut h = Sha256::new();
     h.update(MESH_CHANNEL_DOMAIN);
-    h.update(root);
-    hex::encode(h.finalize())
+    h.update(store.root());
+    h.update(&genesis.sig);
+    Some(hex::encode(h.finalize()))
 }
 
 pub fn parse_key_id(s: &str) -> Option<KeyId> {
@@ -281,6 +330,8 @@ fn with_engine<R>(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthKeySummary {
     pub key_id: String,
+    /// The public key derived from the key's secret.
+    pub public: [u8; 32],
     pub groups: Vec<String>,
     pub uses: Option<u64>,
     /// Devices the key admitted (use count settled by recorder time).
@@ -292,6 +343,9 @@ pub struct AuthKeySummary {
     pub revoked: bool,
     /// When a live credential revoked it, if one did.
     pub revoked_at: Option<u64>,
+    /// When its last use was taken (the recorder time of the redemption that
+    /// reached its use count), for a key with a count that is used up.
+    pub used_up_at: Option<u64>,
     pub expired: bool,
     /// The record's signer is a live credential (not cut, not removed).
     pub signer_live: bool,
@@ -309,14 +363,13 @@ impl AuthKeySummary {
     }
 
     /// Whether members still listen on this key's channel at `now`: while it
-    /// admits, and for `REFUSAL_GRACE_SECS` after it expired or was revoked,
-    /// to answer with the reason.
+    /// is not revoked, and for `EXPIRED_GRACE_SECS` after it expired or was
+    /// used up (to answer why), not longer.
     pub fn answered_at(&self, now: u64) -> bool {
-        let ended = match self.revoked_at {
-            Some(r) => r.min(self.expires),
-            None => self.expires,
-        };
-        self.signer_live && now < ended.saturating_add(REFUSAL_GRACE_SECS)
+        self.signer_live
+            && self.revoked_at.is_none_or(|r| now < r)
+            && now < self.expires.saturating_add(EXPIRED_GRACE_SECS)
+            && self.used_up_at.is_none_or(|u| now < u.saturating_add(EXPIRED_GRACE_SECS))
     }
 
     /// Why a new device may not redeem this key, if it may not.
@@ -338,7 +391,7 @@ impl AuthKeySummary {
 fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeMap<String, String>) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
     for (_, s) in store.of_kind(Kind::AuthKey) {
-        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } = &s.object else {
+        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
             continue;
         };
         let kid = key_id_str(key_id);
@@ -352,8 +405,14 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             .collect();
         devices.sort();
         let revoked_at = engine.key_revoked_at(&kid);
+        let used_up_at = uses.and_then(|limit| {
+            let mut times: Vec<i64> = admitted.iter().map(|(_, t)| *t).collect();
+            times.sort_unstable();
+            (limit > 0).then(|| times.get(limit as usize - 1).map(|t| (*t).max(0) as u64)).flatten()
+        });
         out.push(AuthKeySummary {
             key_id: kid,
+            public: *public,
             groups: groups.clone(),
             uses: *uses,
             used: admitted.len(),
@@ -362,6 +421,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             ephemeral: *ephemeral,
             revoked: revoked_at <= now as i64,
             revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
+            used_up_at,
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
@@ -414,7 +474,7 @@ pub fn active_authkey_channels(
     list_auth_keys(store, Some(dk), local_state, clock_now)
         .into_iter()
         .filter(|k| k.answered_at(now))
-        .filter_map(|k| parse_key_id(&k.key_id).map(|kid| authkey_channel(&kid)))
+        .filter_map(|k| parse_key_id(&k.key_id).map(|kid| authkey_channel(&kid, &k.public)))
         .collect()
 }
 
@@ -455,12 +515,24 @@ pub fn verify_depart_msg(v: &Value) -> Option<(DeviceKey, u64)> {
     Some((dk, at))
 }
 
-pub fn make_hello_msg(key_id: &KeyId, device: &DeviceKey) -> Value {
-    json!({
+/// What a hello's signature covers: the key ID and the device asking.
+pub fn hello_signing_bytes(key_id: &KeyId, device: &DeviceKey) -> Vec<u8> {
+    let mut out = HELLO_DOMAIN.to_vec();
+    out.extend_from_slice(key_id);
+    out.extend_from_slice(device);
+    out
+}
+
+/// A hello signed with the token-derived key.
+pub fn make_hello_msg(token: &AuthKeyToken, device: &DeviceKey) -> Result<Value> {
+    let kp = token.keypair()?;
+    let sig = kp.sign(&hello_signing_bytes(&token.key_id, device));
+    Ok(json!({
         "type": AUTHKEY_HELLO_TYPE,
-        "key_id": key_id_str(key_id),
+        "key_id": key_id_str(&token.key_id),
         "device": device_id(device),
-    })
+        "sig": B64.encode(sig.as_ref()),
+    }))
 }
 
 pub fn make_proof_msg(key_id: &KeyId, nonce: u64, at: u64, proof: &[u8; 64], device_sig: &[u8]) -> Value {
@@ -497,7 +569,33 @@ pub struct AdmitterState {
     pending: BTreeMap<String, PendingChallenge>,
 }
 
-/// Why this device refuses to admit `device` with `key_id` now, if it does.
+/// Why this device refuses a hello for `key_id` now, if it does. Only the key's
+/// standing: nothing about the device asking, which has proved nothing yet.
+fn key_refusal(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    key_id: &KeyId,
+    clock_now: u64,
+) -> Option<&'static str> {
+    with_engine(store, Some(self_key), local_state, clock_now, |engine, now| {
+        if !engine.owner_enrolled(&device_id(self_key)) {
+            return Some("this device cannot admit auth keys");
+        }
+        let kid = key_id_str(key_id);
+        let summary = summarize_keys(store, engine, now, &BTreeMap::new())
+            .into_iter()
+            .filter(|k| k.key_id == kid)
+            .find(|k| k.signer_live);
+        match summary {
+            None => Some("unknown auth key"),
+            Some(k) => k.refusal(),
+        }
+    })
+}
+
+/// Why this device refuses to admit `device`, once it proved the token and its
+/// device key: the key's standing, then the device's own.
 fn admission_refusal(
     store: &Store,
     self_key: &DeviceKey,
@@ -506,25 +604,16 @@ fn admission_refusal(
     device: &DeviceKey,
     clock_now: u64,
 ) -> Option<&'static str> {
-    with_engine(store, Some(self_key), local_state, clock_now, |engine, now| {
-        if !engine.owner_enrolled(&device_id(self_key)) {
-            return Some("this device cannot admit auth keys");
-        }
+    if let Some(r) = key_refusal(store, self_key, local_state, key_id, clock_now) {
+        return Some(r);
+    }
+    with_engine(store, Some(self_key), local_state, clock_now, |engine, _| {
         if !engine.device_ok(&device_id(device)) {
-            return Some("this device was removed from the mesh");
-        }
-        if engine.owner_enrolled(&device_id(device)) {
-            return Some("this device is already enrolled");
-        }
-        let kid = key_id_str(key_id);
-        let held_on = BTreeMap::new();
-        let summary = summarize_keys(store, engine, now, &held_on)
-            .into_iter()
-            .filter(|k| k.key_id == kid)
-            .find(|k| k.signer_live);
-        match summary {
-            None => Some("unknown auth key"),
-            Some(k) => k.refusal(),
+            Some("this device was removed from the mesh")
+        } else if engine.owner_enrolled(&device_id(device)) {
+            Some("this device is already enrolled")
+        } else {
+            None
         }
     })
 }
@@ -551,10 +640,30 @@ impl AdmitterState {
         let Some(device) = v.get("device").and_then(Value::as_str).and_then(parse_device_id) else {
             return make_deny_msg("malformed auth key request");
         };
-        if let Some(reason) =
-            admission_refusal(ps.store(), self_key, ps.local_state(), &key_id, &device, now)
-        {
+        // Only a token holder gets a challenge (and so a slot), or learns
+        // anything about the key's standing: the hello must verify against
+        // the public key of the record for this key before anything else.
+        let sig = v.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
+        let signed = sig.is_some_and(|sig| {
+            let msg = hello_signing_bytes(&key_id, &device);
+            ps.store().of_kind(Kind::AuthKey).any(|(_, r)| match &r.object {
+                Object::AuthKey { key_id: k, public, .. } if *k == key_id => {
+                    UnparsedPublicKey::new(&ED25519, public).verify(&msg, &sig).is_ok()
+                }
+                _ => false,
+            })
+        });
+        if !signed {
+            return make_deny_msg("this hello is not signed by the key");
+        }
+        if let Some(reason) = key_refusal(ps.store(), self_key, ps.local_state(), &key_id, now) {
             return make_deny_msg(reason);
+        }
+        let per_key = self.pending.values().filter(|c| c.key_id == key_id).count();
+        if !self.pending.contains_key(pid)
+            && (per_key >= MAX_CHALLENGES_PER_KEY || self.pending.len() >= MAX_CHALLENGES)
+        {
+            return make_deny_msg(BUSY_REASON);
         }
         let mut nb = [0u8; 8];
         if getrandom::getrandom(&mut nb).is_err() {
@@ -633,12 +742,15 @@ impl AdmitterState {
         let ephemeral = list_auth_keys(ps.store(), Some(self_key), ps.local_state(), now)
             .iter()
             .any(|k| k.ephemeral && k.devices.contains(&device_id(&ch.device)));
-        let objects: Vec<String> = ps
-            .store()
-            .iter()
-            .filter(|(_, s)| s.object.kind() != Kind::History)
-            .map(|(_, s)| B64.encode(s.encode()))
-            .collect();
+        // What a key-joined device may hold: no history, and no other key's record.
+        let objects: Vec<String> = crate::access_store::visible_hashes(
+            ps.store(),
+            crate::access_store::GossipPeerScope::KeyJoined(ch.device),
+        )
+        .iter()
+        .filter_map(|h| ps.store().get(h))
+        .map(|s| B64.encode(s.encode()))
+        .collect();
         json!({
             "type": AUTHKEY_ACK_TYPE,
             "root": hash_id(&root),
@@ -985,7 +1097,7 @@ mod tests {
         pid: &str,
         now: u64,
     ) -> (Value, Option<Hash>) {
-        let ch = state.handle_hello(ps, adm.1, pid, &make_hello_msg(&tok.key_id, joiner.1), now);
+        let ch = state.handle_hello(ps, adm.1, pid, &make_hello_msg(tok, joiner.1).unwrap(), now);
         if ch["type"] != AUTHKEY_CHALLENGE_TYPE {
             return (ch, None);
         }
@@ -1047,7 +1159,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1000),
-            vec![authkey_channel(&tok.key_id)]
+            vec![authkey_channel(&tok.key_id, &tok.public_key().unwrap())]
         );
         // Only an owner-enrolled device listens for joiners.
         assert!(active_authkey_channels(ps.store(), Some(&j1), ps.local_state(), 1000).is_empty());
@@ -1055,7 +1167,7 @@ mod tests {
         let mut state = AdmitterState::default();
         // The wrong secret for this key ID: the proof does not verify.
         let wrong = AuthKeyToken::from_parts(tok.key_id, [0x77; 16]);
-        let ch = state.handle_hello(&ps, &adm, "w", &make_hello_msg(&tok.key_id, &j1), 1000);
+        let ch = state.handle_hello(&ps, &adm, "w", &make_hello_msg(&tok, &j1).unwrap(), 1000);
         let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
         let dsig = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j1, nonce, at));
         let deny = state.handle_proof(
@@ -1068,7 +1180,7 @@ mod tests {
         );
         assert_eq!(deny["reason"], "invalid redemption proof");
         // A device key the joiner does not hold.
-        let ch = state.handle_hello(&ps, &adm, "x", &make_hello_msg(&tok.key_id, &j2), 1000);
+        let ch = state.handle_hello(&ps, &adm, "x", &make_hello_msg(&tok, &j2).unwrap(), 1000);
         let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
         let not_j2 = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j2, nonce, at));
         let deny = state.handle_proof(
@@ -1082,7 +1194,7 @@ mod tests {
         assert_eq!(deny["reason"], "invalid device proof");
         assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "refusals record nothing");
         // Expired.
-        let deny = state.handle_hello(&ps, &adm, "e", &make_hello_msg(&tok.key_id, &j1), 10_000);
+        let deny = state.handle_hello(&ps, &adm, "e", &make_hello_msg(&tok, &j1).unwrap(), 10_000);
         assert_eq!(deny["reason"], "this key has expired");
 
         let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "p1", 1000);
@@ -1117,13 +1229,17 @@ mod tests {
         // One use: the next device is refused, and the channel closes.
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j2_kp, &j2), "p2", 1010);
         assert_eq!(deny["reason"], "this key was used up");
-        // Still answered (with the reason) until it expires, then for the grace.
+        // Still answered (with the reason) for a day after its last use was
+        // taken (at 1000), then not: a spent token no longer finds members,
+        // although the key has not expired.
         assert_eq!(
             active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1010),
-            vec![authkey_channel(&tok.key_id)]
+            vec![authkey_channel(&tok.key_id, &tok.public_key().unwrap())]
         );
-        assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 10_000 + REFUSAL_GRACE_SECS)
-            .is_empty());
+        let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
+        assert_eq!(k.used_up_at, Some(1000));
+        assert!(!k.answered_at(1000 + EXPIRED_GRACE_SECS));
+        assert!(k.answered_at(1000 + EXPIRED_GRACE_SECS - 1));
         let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
         assert_eq!((k.used, k.devices.clone()), (1, vec![device_id(&j1)]));
     }
@@ -1184,7 +1300,7 @@ mod tests {
         let mut ps = fake.store(&d.0);
         ps.insert_signed(&copied).unwrap();
         let mut state = AdmitterState::default();
-        let ch = state.handle_hello(&ps, &imp, "i", &make_hello_msg(&tok.key_id, &_j), 1000);
+        let ch = state.handle_hello(&ps, &imp, "i", &make_hello_msg(&tok, &_j).unwrap(), 1000);
         assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE, "the impostor itself would admit");
         let e = check_challenge(&tok, &ch).unwrap_err().to_string();
         assert!(e.contains("not in the mesh this key was made in"), "{e}");
@@ -1265,5 +1381,189 @@ mod tests {
         // Heard recently: not due.
         let seen = BTreeMap::from([(j, later - 60)]);
         assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, start, later).is_empty());
+    }
+
+    #[test]
+    fn channels_need_more_than_the_key_id_or_fingerprint() {
+        let (_a_kp, a) = gen_ed25519();
+        let mesh = Mesh::new(&[a]);
+        let (tok, _) = mesh.key(None, 20_000, false);
+        let public = tok.public_key().unwrap();
+        // The key's channel depends on the public key, not only the key ID.
+        assert_ne!(authkey_channel(&tok.key_id, &public), authkey_channel(&tok.key_id, &[0u8; 32]));
+        // The mesh channel depends on the genesis signature: a store holding a
+        // different genesis for the same root cannot be built without the
+        // owner key, and a store with no genesis has no channel.
+        let d = TempDir::new("chan");
+        let ps = mesh.store(&d.0);
+        let ch = mesh_channel(ps.store()).unwrap();
+        assert!(mesh_channel(&Store::new(mesh.root)).is_none());
+        let mut plain = Sha256::new();
+        plain.update(MESH_CHANNEL_DOMAIN);
+        plain.update(mesh.root);
+        assert_ne!(ch, hex::encode(plain.finalize()), "the channel is not computable from the fingerprint");
+    }
+
+    #[test]
+    fn revoked_keys_close_their_channel_and_hellos_learn_nothing_about_devices() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (gone_kp, gone) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("quiet");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Remove { device: gone })).unwrap();
+        let mut state = AdmitterState::default();
+        // A hello for a removed device gets an ordinary challenge: the
+        // refusal comes only after the device proves the token and its key.
+        let ch = state.handle_hello(&ps, &adm, "h", &make_hello_msg(&tok, &gone).unwrap(), 1000);
+        assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE);
+        let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&gone_kp, &gone), "g", 1000);
+        assert_eq!(deny["reason"], "this device was removed from the mesh");
+        // Revoked: the channel closes at the revocation time.
+        assert_eq!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1000).len(), 1);
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::KeyRevoke { key_id: tok.key_id, at: 1100 }))
+            .unwrap();
+        assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1100).is_empty());
+        // An unsigned hello learns nothing about the key's standing: it is
+        // refused for its signature, not for the revocation; a signed one
+        // hears the standing.
+        let (_, dk) = gen_ed25519();
+        let mut unsigned = make_hello_msg(&tok, &dk).unwrap();
+        unsigned.as_object_mut().unwrap().remove("sig");
+        let mut state = AdmitterState::default();
+        let deny = state.handle_hello(&ps, &adm, "u", &unsigned, 1100);
+        assert_eq!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        let deny = state.handle_hello(&ps, &adm, "s", &make_hello_msg(&tok, &dk).unwrap(), 1100);
+        assert_ne!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        assert_ne!(deny["type"], AUTHKEY_CHALLENGE_TYPE, "{deny}");
+    }
+
+    #[test]
+    fn a_store_holds_a_key_only_with_its_record_and_secret() {
+        let (_, adm) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("holds");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        assert!(!store_holds_key(ps.store(), &tok), "no record yet");
+        ps.insert_signed(&rec).unwrap();
+        assert!(store_holds_key(ps.store(), &tok));
+        // The key ID alone, with another secret, is not this key.
+        assert!(!store_holds_key(ps.store(), &AuthKeyToken::from_parts(tok.key_id, [0x42; 16])));
+        // A record naming another mesh's key (its ID and public key, written
+        // here by this mesh's owner) does not make this the key's mesh.
+        let other = Mesh::new(&[adm]);
+        let foreign = AuthKeyToken::generate(&other.root).unwrap();
+        let copy = sign_phrase(
+            &mesh.phrase,
+            Object::AuthKey {
+                key_id: foreign.key_id,
+                public: foreign.public_key().unwrap(),
+                groups: vec!["ci".into()],
+                uses: None,
+                expires: 20_000,
+                ephemeral: false,
+            },
+        );
+        ps.insert_signed(&copy).unwrap();
+        assert!(!store_holds_key(ps.store(), &foreign));
+    }
+
+    #[test]
+    fn a_removed_device_is_not_already_a_member() {
+        let (_adm_kp, adm) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let mesh = Mesh::new(&[adm, gone]);
+        let d = TempDir::new("member");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        // The owner device is a member of the key's mesh.
+        assert!(already_member_of_key_mesh(ps.store(), &adm, ps.local_state(), &tok, 1000));
+        // A device that holds the store but is not enrolled is not.
+        let (_, stranger) = gen_ed25519();
+        assert!(store_holds_key(ps.store(), &tok));
+        assert!(!already_member_of_key_mesh(ps.store(), &stranger, ps.local_state(), &tok, 1000));
+        // An enrolled device is, until it is removed.
+        assert!(already_member_of_key_mesh(ps.store(), &gone, ps.local_state(), &tok, 1000));
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Remove { device: gone })).unwrap();
+        assert!(!already_member_of_key_mesh(ps.store(), &gone, ps.local_state(), &tok, 1000));
+    }
+
+    #[test]
+    fn outstanding_challenges_are_bounded_per_key() {
+        let (_adm_kp, adm) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("cap");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        let mut state = AdmitterState::default();
+        for i in 0..MAX_CHALLENGES_PER_KEY {
+            let (_, dk) = gen_ed25519();
+            let ch = state.handle_hello(&ps, &adm, &format!("p{i}"), &make_hello_msg(&tok, &dk).unwrap(), 1000);
+            assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE);
+        }
+        let (_, dk) = gen_ed25519();
+        // Knowing the key ID is not enough to take a slot: an unsigned hello,
+        // or one signed with another secret, is refused and holds nothing.
+        let mut unsigned = make_hello_msg(&tok, &dk).unwrap();
+        unsigned.as_object_mut().unwrap().remove("sig");
+        let wrong = AuthKeyToken::from_parts(tok.key_id, [0x42; 16]);
+        for (pid, msg) in [("u1", unsigned), ("u2", make_hello_msg(&wrong, &dk).unwrap())] {
+            let deny = state.handle_hello(&ps, &adm, pid, &msg, 1000);
+            assert_eq!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        }
+        let busy = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok, &dk).unwrap(), 1000);
+        assert_eq!(busy["reason"], BUSY_REASON);
+        // They expire with their TTL, and the slot frees.
+        let ok = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok, &dk).unwrap(), 1000 + CHALLENGE_TTL_SECS + 1);
+        assert_eq!(ok["type"], AUTHKEY_CHALLENGE_TYPE);
+    }
+
+    #[test]
+    fn member_names_resolve_by_a_unique_key_prefix_only() {
+        let (_, a) = gen_ed25519();
+        let (_, b) = gen_ed25519();
+        let mesh = Mesh::new(&[a]);
+        let d = TempDir::new("names");
+        let ps = mesh.store(&d.0);
+        let members = crate::access_store::member_keys(ps.store(), Some(&a), ps.local_state(), 1000);
+        assert_eq!(members, vec![a]);
+        let ha = device_id(&a);
+        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..20]), Some(a));
+        assert_eq!(crate::access_store::member_by_key_name(&members, &ha.to_uppercase()), Some(a));
+        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..16]), None, "too short");
+        assert_eq!(crate::access_store::member_by_key_name(&members, &device_id(&b)[..20]), None, "not a member");
+        assert_eq!(crate::access_store::member_by_key_name(&members, "nas"), None);
+        let same = [a, { let mut x = a; x[31] ^= 1; x }];
+        assert_eq!(crate::access_store::member_by_key_name(&same, &ha[..20]), None, "ambiguous");
+    }
+
+    #[test]
+    fn a_key_joined_device_holds_only_the_record_of_the_key_it_redeemed() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j_kp, j) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("vis");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        let (_other, other_rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&other_rec).unwrap();
+        let mut state = AdmitterState::default();
+        let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j_kp, &j), "v", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        let dj = TempDir::new("vis-j");
+        apply_redeem_ack(&dj.0, &j, &root.unwrap(), &ack, 1001).unwrap();
+        let js = PersistentAccessStore::open(&dj.0).unwrap();
+        assert_eq!(js.store().of_kind(Kind::AuthKey).count(), 1, "only the redeemed key's record");
+        // The same rule holds for gossip to that device.
+        let scope = crate::access_store::GossipPeerScope::KeyJoined(j);
+        let shown = crate::access_store::visible_hashes(ps.store(), scope);
+        assert!(shown.contains(&rec.hash()));
+        assert!(!shown.contains(&other_rec.hash()));
     }
 }

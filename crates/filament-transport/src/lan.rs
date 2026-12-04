@@ -245,8 +245,25 @@ pub struct LanStore {
     dir: PathBuf,
 }
 
+/// Every read-modify-write of a store file in this process holds this. The
+/// writers are not serialized otherwise (the store lane learns, the upkeep
+/// task records paths, dial tasks mark addresses), and an unlocked
+/// load-modify-save loses one of two concurrent updates: exactly the
+/// addresses a reconnect with no server dials.
+static STORE_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn store_lock() -> std::sync::MutexGuard<'static, ()> {
+    STORE_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    // A temporary name of its own per write: two writers sharing one `.tmp`
+    // renamed each other's file away ("No such file or directory").
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
     {
         use std::io::Write;
         let mut o = std::fs::OpenOptions::new();
@@ -269,6 +286,7 @@ impl LanStore {
     }
 
     pub fn presence_key(&self) -> Result<[u8; 32]> {
+        let _w = store_lock();
         let p = self.dir.join("lan.key");
         if let Ok(s) = std::fs::read_to_string(&p) {
             if let Ok(b) = hex_decode(s.trim()) {
@@ -282,6 +300,20 @@ impl LanStore {
         std::fs::create_dir_all(&self.dir).ok();
         write_private(&p, hex_encode(&k).as_bytes())?;
         Ok(k)
+    }
+
+    /// The listener port this device bound last, kept so a restart binds it
+    /// again (`listen_ports`). None when never recorded or unreadable.
+    pub fn last_port(&self) -> Option<u16> {
+        std::fs::read_to_string(self.dir.join("lan-port")).ok()?.trim().parse().ok().filter(|p| *p != 0)
+    }
+
+    pub fn save_port(&self, port: u16) {
+        let _w = store_lock();
+        if port != 0 && self.last_port() != Some(port) {
+            std::fs::create_dir_all(&self.dir).ok();
+            let _ = write_private(&self.dir.join("lan-port"), port.to_string().as_bytes());
+        }
     }
 
     fn peers_path(&self) -> PathBuf {
@@ -303,6 +335,7 @@ impl LanStore {
     }
 
     fn update(&self, name: &str, f: impl FnOnce(&mut Record)) {
+        let _w = store_lock();
         let mut m = self.load();
         f(m.entry(name.to_ascii_lowercase()).or_default());
         if let Err(e) = self.save(&m) {
@@ -319,6 +352,7 @@ impl LanStore {
     /// device whose hello was learned (a paired device with a listener
     /// port), and written only when it changed (`Record::learn_path`).
     pub fn learn_path(&self, name: &str, ip: IpAddr) {
+        let _w = store_lock();
         let mut m = self.load();
         let Some(r) = m.get_mut(&name.to_ascii_lowercase()) else { return };
         if r.port == 0 || !r.learn_path(ip, unix_now()) {
@@ -335,6 +369,7 @@ impl LanStore {
 
     /// Forget a device (unpair). Its record and key go with it.
     pub fn forget(&self, name: &str) {
+        let _w = store_lock();
         let mut m = self.load();
         if m.remove(&name.to_ascii_lowercase()).is_some() {
             let _ = self.save(&m);
@@ -558,6 +593,20 @@ pub fn hello(pk: [u8; 32], port: u16, skip: &Skip) -> Hello {
 }
 
 // ------------------------------------------------------------ the QUIC side --
+
+/// The listener ports to try, in order: the default, then the port this
+/// device bound last, then any. Where another daemon holds the default (a
+/// second config dir on the host, #932), a restart used to take a fresh
+/// random port each time, so every peer's remembered port for this device
+/// went stale with no server to tell them the new one. Pure.
+pub fn listen_ports(last: Option<u16>) -> Vec<u16> {
+    let mut out = vec![wire::DEFAULT_LISTEN_PORT];
+    if let Some(p) = last.filter(|p| *p != 0 && *p != wire::DEFAULT_LISTEN_PORT) {
+        out.push(p);
+    }
+    out.push(0);
+    out
+}
 
 /// A dual-stack QUIC endpoint on `port` (0 = any), accepting and dialing.
 pub fn bind(port: u16) -> Result<(Endpoint, u16)> {
@@ -1053,8 +1102,18 @@ impl LanService {
         let mut errors = Vec::new();
         let pairing = opts.pairing.is_some();
         let (listen_ep, port) = if opts.serve {
-            match bind_with(wire::DEFAULT_LISTEN_PORT, pairing).or_else(|_| bind_with(0, pairing)) {
-                Ok((ep, port)) => (Some(ep), port),
+            let mut bound = Err(anyhow!("no listener port to try"));
+            for p in listen_ports(store.last_port()) {
+                bound = bind_with(p, pairing);
+                if bound.is_ok() {
+                    break;
+                }
+            }
+            match bound {
+                Ok((ep, port)) => {
+                    store.save_port(port);
+                    (Some(ep), port)
+                }
                 Err(e) => {
                     errors.push(format!("listener: {e:#}"));
                     (None, 0)
@@ -1308,7 +1367,9 @@ impl LanService {
             let fleet = key.fleet;
             if let Some(addr) = dial(ep, key, addrs, tx).await {
                 if !fleet {
-                    store.mark_ok(&name, addr);
+                    // A store write (lock, fsync, rename): never on a runtime
+                    // worker.
+                    let _ = tokio::task::spawn_blocking(move || store.mark_ok(&name, addr)).await;
                 }
             }
         });
@@ -1364,6 +1425,52 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// #932: concurrent writers of the remembered-address file (the store
+    /// lane, the upkeep task, dial tasks) each keep their update, and leave no
+    /// temporary file behind.
+    #[test]
+    fn concurrent_store_updates_are_all_kept() {
+        use super::LanStore;
+        let dir = std::env::temp_dir().join(format!("lan-store-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LanStore::new(&dir);
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        s.mark_ok(&format!("d{t}-{i}"), "10.0.0.1:47821".parse().unwrap());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(store.load().len(), 200, "an update was lost");
+        let stray: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(stray.is_empty(), "temporary files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: a device that could not have the default port binds the one it
+    /// had last before any random one, and remembers what it bound.
+    #[test]
+    fn a_restart_binds_the_last_listener_port_again() {
+        use super::{listen_ports, LanStore};
+        use tunlion_lan::wire::DEFAULT_LISTEN_PORT as D;
+        assert_eq!(listen_ports(None), vec![D, 0]);
+        assert_eq!(listen_ports(Some(51234)), vec![D, 51234, 0]);
+        assert_eq!(listen_ports(Some(D)), vec![D, 0]);
+        assert_eq!(listen_ports(Some(0)), vec![D, 0]);
+        let dir = std::env::temp_dir().join(format!("lan-port-{}", std::process::id()));
+        let store = LanStore::new(&dir);
+        assert_eq!(store.last_port(), None);
+        store.save_port(51234);
+        assert_eq!(store.last_port(), Some(51234));
+        assert_eq!(LanStore::new(&dir).last_port(), Some(51234), "it survives a restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
     use crate::net::Transport;
 

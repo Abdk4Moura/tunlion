@@ -1,7 +1,7 @@
 {
   "name": "Tunlion — P2P file transfer & shell",
   "short_name": "Tunlion",
-  "description": "Send files directly between devices and open a terminal into your own machines, from the browser. Peer-to-peer, no upload, no account.",
+  "description": "Your own private network with no account. Reach your machines, send files, and let anyone in from a browser with a spoken code.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

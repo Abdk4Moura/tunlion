@@ -69,8 +69,9 @@ impl RecvLoop<'_> {
             Some("file-accept" | "file-decline" | "file-pending" | "delivery-ack")
                 if l2::warm_send::route_answer(&pid, &v) => Step::Proceed,
             // Local discovery hello: remember the peer's addresses and key.
-            // Only from a link whose identity is proven by its pair secret;
-            // a fleet link before its certificate, or a code link, is not.
+            // Only from a link whose identity is proven: by its pair secret,
+            // or by its verified fleet-hello (`lan_glue::hello_identity`); a
+            // fleet link before its certificate, or a code link, is not.
             // Checking the name against devices.json (a read) and storing
             // the addresses (a write, an fsync and a rename of the LAN
             // peer file) wait for the disk: off the loop, in arrival
@@ -234,6 +235,20 @@ impl RecvLoop<'_> {
                 if self.conn.links.contains_key(&pid) =>
             {
                 self.on_authkey_proof(pid, v);
+                Step::Proceed
+            }
+            Some(crate::authkey_access::AUTHKEY_DENY_TYPE)
+                if self.conn.links.contains_key(&pid) =>
+            {
+                // A member ended this device's membership: wait before
+                // adopting that member's presence again (doubling, capped).
+                if let Some(uid) = self.conn.link(&pid).and_then(|l| l.uid.clone()) {
+                    crate::recv::dispatch::note_mesh_backoff(
+                        &mut self.reads.mesh_backoff,
+                        &uid,
+                        Instant::now(),
+                    );
+                }
                 Step::Proceed
             }
             Some(crate::authkey_access::AUTHKEY_DEPART_TYPE)

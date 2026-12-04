@@ -72,6 +72,7 @@ impl RecvLoop<'_> {
             reads: StoreReads {
                 ref authkey_channels,
                 ref mesh_root_channel,
+                ref mesh_backoff,
                 ..
             },
             ..
@@ -109,6 +110,9 @@ impl RecvLoop<'_> {
             } else if p["channel"].as_str().is_some_and(|ch| {
                 authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch)
             }) {
+                if crate::recv::dispatch::mesh_backoff_active(mesh_backoff, p["uid"].as_str(), Instant::now()) {
+                    continue;
+                }
                 let pid = p["id"].as_str().unwrap_or_default().to_string();
                 conn.file_roster_entry(p);
                 let r = conn.maybe_adopt(p, true).await;
@@ -542,6 +546,7 @@ impl RecvLoop<'_> {
             reads: StoreReads {
                 ref authkey_channels,
                 ref mesh_root_channel,
+                ref mesh_backoff,
                 ..
             },
             ticks: Ticks {
@@ -766,6 +771,9 @@ impl RecvLoop<'_> {
         } else if v["channel"].as_str().is_some_and(|ch| {
             authkey_channels.contains(ch) || mesh_root_channel.as_deref() == Some(ch)
         }) {
+            if crate::recv::dispatch::mesh_backoff_active(mesh_backoff, v["uid"].as_str(), Instant::now()) {
+                return Ok(Step::NextPass);
+            }
             let pid = v["id"].as_str().unwrap_or_default().to_string();
             let r = conn.maybe_adopt(&v, true).await;
             peer_step(daemon, &pid, "access channel adoption", r, log.as_ref())?;

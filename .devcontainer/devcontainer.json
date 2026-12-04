@@ -1,0 +1,48 @@
+// Contributor container for tunlion. Usage and timings: docs/DEVCONTAINER.md.
+{
+  "name": "tunlion",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  // A cold `cargo build --profile fuzz -p tunlion` took 9m43s on 4 cores with
+  // a container memory peak of 5.1 GB (docs/DEVCONTAINER.md). The 2-core, 8 GB
+  // machine would roughly double that build and leave little headroom for
+  // rust-analyzer beside it. 4 cores / 16 GB is the smallest Codespaces machine
+  // where the first build stays near ten minutes and nothing swaps.
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "16gb",
+    "storage": "32gb"
+  },
+  "remoteUser": "vscode",
+  // CARGO_TARGET_DIR (~/cargo-target) lives on a named volume, so build output
+  // survives container rebuilds; one volume per dev container.
+  "mounts": [
+    "source=tunlion-cargo-target-${devcontainerId},target=/home/vscode/cargo-target,type=volume"
+  ],
+  // Warm the dependency build so the first edit-build only compiles the crate
+  // you touched. Runs in the background after the editor is ready.
+  "postCreateCommand": {
+    "cli": "cargo build --profile fuzz -p tunlion",
+    "frontend": "cd frontend && npm ci --no-audit --no-fund"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "ms-python.python",
+        "dbaeumer.vscode-eslint"
+      ],
+      "settings": {
+        // rust-analyzer gets its own target dir so its check runs never
+        // invalidate or block the fuzz-profile build in ~/cargo-target.
+        "rust-analyzer.cargo.targetDir": true
+      }
+    },
+    "codespaces": {
+      "openFiles": ["docs/DEVCONTAINER.md"]
+    }
+  },
+  "forwardPorts": [5173]
+}

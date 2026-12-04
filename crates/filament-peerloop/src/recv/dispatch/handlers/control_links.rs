@@ -20,15 +20,33 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
-        let who = conn.link(&pid).filter(|l| l.trusted).and_then(|l| l.verified_name.clone());
+        // A sibling (no pair record) is proven by its fleet-hello on this
+        // link; a paired device must still hold its record when the write runs.
+        let who = conn
+            .link(&pid)
+            .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
         match (conn.lan.clone(), who) {
-            (Some(svc), Some(name)) => {
+            (Some(svc), Some((name, sibling))) => {
+                // Answer a sibling once per link: our own hello may have
+                // reached it before it had proven us, and been dropped.
+                if sibling && conn.lan_hello_answered.insert(pid.clone()) {
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let hello = svc.hello_json();
+                        tokio::spawn(async move {
+                            let _ = t.send_control(&hello).await;
+                        });
+                    }
+                }
                 let (host, v, pid) = (host.clone(), v.clone(), pid.clone());
                 store_lane.write(move || {
-                    let paired = host
-                        .devices_load()
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(&name));
+                    // Rechecked when the write runs: a record revoked since
+                    // the hello arrived is not stored to.
+                    let paired = !host.device_record_revoked(&name)
+                        && (sibling
+                            || host
+                                .devices_load()
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case(&name)));
                     let learned = paired && svc.learn(&name, &v);
                     StoreDone::LanLearned { pid, name, paired, learned }
                 });
@@ -537,6 +555,7 @@ impl RecvLoop<'_> {
             return;
         };
         let host = self.host.clone();
+        let log = self.log.clone();
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         self.reads.store_lane.write(move || {
@@ -559,6 +578,11 @@ impl RecvLoop<'_> {
                     |m| host.device_sign_bytes(m).map(|s| s.to_vec()).unwrap_or_default(),
                 );
                 let _ = ps.insert_signed(&signed)?;
+                log.say(&format!(
+                    "ephemeral device {} left (it said so); departure recorded by this device {}",
+                    &crate::access_store::device_id(&device)[..16],
+                    &crate::access_store::device_id(&self_key)[..16],
+                ));
                 let cuts = crate::access_store::all_cut_devices(
                     ps.store(),
                     Some(&self_key),

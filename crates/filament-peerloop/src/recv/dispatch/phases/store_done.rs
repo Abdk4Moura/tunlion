@@ -76,6 +76,7 @@ impl RecvLoop<'_> {
                 ref access_cache,
                 ref mut authkey_channels,
                 ref mut mesh_root_channel,
+                ref mut mesh_backoff,
                 ..
             },
             mesh: MeshState {
@@ -114,12 +115,18 @@ impl RecvLoop<'_> {
                             // the same device key, and not bound meanwhile: a
                             // link that changed since is not the one the
                             // certificate named.
-                            if let Some(l) = conn.link_mut(&pid).filter(|l| {
+                            let bound = if let Some(l) = conn.link_mut(&pid).filter(|l| {
                                 l.generation == generation
                                     && l.identity_device_pub == Some(device_pub)
                                     && l.verified_name.is_none()
                             }) {
                                 l.verified_name = Some(stored.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            if bound {
+                                crate::lan_glue::hello_if_proven(conn, &pid);
                             }
                             log.debug(&format!("fleet peer indexed as '{stored}'"));
                             format!("outcome=indexed why=indexed-new-record name={stored:?}")
@@ -144,7 +151,7 @@ impl RecvLoop<'_> {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
                     } else if learned {
-                        log.debug(&format!("lan: learned {name}'s addresses"));
+                        log.debug(&format!("lan: learned {name}'s addresses from {pid}"));
                     }
                 }
                 StoreDone::CertRenewed { pid, device_pub, outcome } => {
@@ -215,6 +222,7 @@ impl RecvLoop<'_> {
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
                                 conn,
+                                mesh_backoff,
                                 ports,
                                 log.as_ref(),
                                 l2_muxes,
@@ -437,18 +445,24 @@ impl RecvLoop<'_> {
                         }
                         None => *lan_round_planning = None,
                     }
-                    // Dial only what the loop still holds as paired (a forget
-                    // processed since the plan was read is not dialed) and
-                    // has no link to now, judged against the plan's store
-                    // read (no store read here). The dials run as their own
-                    // tasks.
+                    // Dial only what the loop still holds (a forget processed
+                    // since the plan was read is not dialed; a sibling only
+                    // while the fleet secret it was planned with is still
+                    // ours) and has no link to now, judged against the plan's
+                    // store read (no store read here). The dials run as their
+                    // own tasks.
                     let mut missing = 0;
+                    let fleet_rv = ports.identity.fleet_rv();
                     for t in plan.targets {
-                        let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
-                            && !revoked_secrets.contains(&t.secret);
+                        let held = if t.fleet {
+                            fleet_rv.as_deref() == Some(t.secret.as_str())
+                        } else {
+                            devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
+                                && !revoked_secrets.contains(&t.secret)
+                        };
                         if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
                             missing += 1;
-                            conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
+                            conn.lan_dial_to(&t.name, &t.secret, t.fleet, t.addrs);
                         }
                     }
                     if beacon.is_none() && offline && missing > 0 {
@@ -866,6 +880,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -916,6 +931,7 @@ impl RecvLoop<'_> {
                         evict_lapsed_devices(
                             &lapsed_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -960,6 +976,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -983,6 +1000,7 @@ impl RecvLoop<'_> {
                         closed += evict_lapsed_devices(
                             &lapsed_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1033,6 +1051,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1069,6 +1088,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1093,6 +1113,7 @@ impl RecvLoop<'_> {
                     evict_lapsed_devices(
                         &[(device, "ephemeral session ended")],
                         conn,
+                        mesh_backoff,
                         ports,
                         log.as_ref(),
                         l2_muxes,
@@ -1205,6 +1226,7 @@ async fn teardown_doomed_links(
     doomed: &[(String, String, Value)],
     reason_prefix: &str,
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1219,6 +1241,15 @@ async fn teardown_doomed_links(
     #[cfg(feature = "mesh")] l3: Option<&Arc<dyn MeshTunnel>>,
 ) -> usize {
     for (pid, label, frame) in doomed {
+        // A device whose membership ended keeps appearing on the access
+        // channels; wait before adopting it again (doubling, capped).
+        if let Some(uid) = conn.link(pid).and_then(|l| l.uid.clone()) {
+            crate::recv::dispatch::note_mesh_backoff(
+                mesh_backoff,
+                &uid,
+                Instant::now(),
+            );
+        }
         conn.drop_link_after_refusal(pid, frame.clone());
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
@@ -1247,6 +1278,7 @@ async fn teardown_doomed_links(
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1276,6 +1308,7 @@ async fn retire_cut_devices(
         &doomed,
         "frozen or removed in access store",
         conn,
+        mesh_backoff,
         ports,
         log,
         l2_muxes,
@@ -1300,6 +1333,7 @@ async fn retire_cut_devices(
 async fn evict_lapsed_devices(
     lapsed: &[([u8; 32], &'static str)],
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1330,6 +1364,7 @@ async fn evict_lapsed_devices(
         &doomed,
         "auth key membership ended",
         conn,
+        mesh_backoff,
         ports,
         log,
         l2_muxes,

@@ -160,6 +160,9 @@ pub(super) struct StoreReads {
     /// When this loop started watching for ephemeral key-joined devices.
     pub(super) ephemeral_watch_start: u64,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
+    /// Access-channel presences (by uid) whose link was ended for lost
+    /// membership: not adopted again until the backoff passes.
+    pub(super) mesh_backoff: HashMap<String, (Instant, u32)>,
 }
 
 /// The signaling self-heal: when the server was last heard, the reconnect

@@ -32,6 +32,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
+/// The route of a warm link, as the daemon said it. A WebRTC link it names
+/// "direct over eth0" used to be filed here as "direct-quic", and any label
+/// this end did not know was shown as direct. `shown_direct_route` renders the
+/// two internal labels (`direct-quic`, `lan`) and passes every other one
+/// through. Pure.
+pub(crate) fn warm_route(reply: &Value) -> String {
+    reply["route"].as_str().unwrap_or(filament_transport::net::ROUTE_UNKNOWN).to_string()
+}
+
 /// A daemon link a send may ride.
 pub(crate) struct WarmSendLink {
     /// The key the send loop files this link under. Never a signaling id, so
@@ -40,7 +49,8 @@ pub(crate) struct WarmSendLink {
     pub(crate) transport: Arc<WarmSendTransport>,
     /// The first of the file sids the daemon reserved for this send.
     pub(crate) sid_base: u32,
-    pub(crate) route: &'static str,
+    /// The daemon's route word for the link, carried as it said it.
+    pub(crate) route: String,
 }
 
 #[derive(Default)]
@@ -436,11 +446,7 @@ async fn handshake(
     if max_payload == 0 {
         return None;
     }
-    let route = match v["route"].as_str() {
-        Some(filament_transport::lan::ROUTE_LAN) => filament_transport::lan::ROUTE_LAN,
-        Some("relay") => "relay",
-        _ => "direct-quic",
-    };
+    let route = warm_route(&v);
     let link = v["link"].as_str().unwrap_or("link");
     let transport = Arc::new(WarmSendTransport {
         writer: tokio::sync::Mutex::new(Some(writer)),
@@ -566,6 +572,16 @@ mod tests {
     /// peer's answers come back as events of the adopted link, a flush is
     /// answered, and a daemon that reports the link dead ends the transport
     /// (so the send loop falls back) without anything claiming success.
+    /// The daemon's route word reaches the send as it was said (#968 review):
+    /// never collapsed into "direct-quic", never invented when absent.
+    #[test]
+    fn the_warm_route_is_the_daemons_word() {
+        for label in ["direct-quic", "lan", "relay", "direct over eth0", "unknown"] {
+            assert_eq!(super::warm_route(&json!({ "route": label })), label);
+        }
+        assert_eq!(super::warm_route(&json!({})), "unknown");
+    }
+
     #[tokio::test]
     async fn a_live_session_carries_the_send_and_reports_link_death() {
         let dir = sock_dir("b");

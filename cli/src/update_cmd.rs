@@ -245,6 +245,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
     }
     println!("updated to {latest_ver} -> {}", me.display());
+    crate::platform::network_helper_after_update();
     #[cfg(target_os = "linux")]
     if had_cap {
         // Re-grant: directly if root, else via sudo (interactive on a TTY). If it

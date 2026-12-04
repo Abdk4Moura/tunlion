@@ -145,6 +145,7 @@ impl Conn {
         let Some(svc) = self.lan.as_ref() else { return 0 };
         let n = addrs.len();
         if n > 0 {
+            self.log.debug(&format!("lan: dialing {name} at {addrs:?}{}", if fleet { " (fleet key)" } else { "" }));
             svc.dial(LanKey { name: name.to_string(), secret: secret.to_string(), fleet }, addrs);
         }
         n
@@ -175,27 +176,236 @@ pub struct DialPlan {
     pub targets: Vec<DialTarget>,
 }
 
-/// One paired device a local-discovery round may dial, with the addresses
-/// planned for it off the loop.
+/// One device a local-discovery round may dial, with the addresses planned
+/// for it off the loop: a paired device by its pair secret, or a fleet
+/// sibling by the fleet secret (`fleet`), whose link is then admitted only by
+/// its fleet-hello.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialTarget {
     pub name: String,
     pub secret: String,
+    pub fleet: bool,
     pub addrs: Vec<SocketAddr>,
+}
+
+/// Who a local discovery round may dial, and with which secret (#932). Every
+/// paired device by its pair secret; and, while this device holds the fleet
+/// secret, every sibling we still hold a record for (`siblings`, see
+/// `RecvStore::sibling_dial_names`) AND whose addresses we hold (`remembered`, only
+/// ever learned from a link its fleet-hello proved, [`hello_identity`]). A
+/// sibling whose record was removed (cut) or revoked is not dialed: its
+/// remembered addresses outlive the record, and dialing it would only end in
+/// a refused fleet-hello every round. The fleet-hello on a new link decides
+/// again either way. A name with a pair secret is never also a fleet target.
+/// `only` narrows the round to one device (a beacon). Pure.
+pub fn dial_targets(
+    devices: &[(String, String)],
+    remembered: &[String],
+    siblings: &[String],
+    fleet_rv: Option<&str>,
+    record_revoked: &dyn Fn(&str) -> bool,
+    only: Option<&str>,
+) -> Vec<(String, String, bool)> {
+    let wanted = |n: &str| only.is_none_or(|o| o.eq_ignore_ascii_case(n));
+    let mut out: Vec<(String, String, bool)> = devices
+        .iter()
+        .filter(|(n, _)| wanted(n))
+        .map(|(n, s)| (n.clone(), s.clone(), false))
+        .collect();
+    if let Some(rv) = fleet_rv {
+        for name in remembered {
+            let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+            let held = siblings.iter().any(|n| n.eq_ignore_ascii_case(name));
+            if held && !paired && wanted(name) && !record_revoked(name) {
+                out.push((name.clone(), rv.to_string(), true));
+            }
+        }
+    }
+    out
+}
+
+/// Send our local-discovery hello on `pid` if its identity is proven
+/// ([`hello_identity`]). A sibling's identity becomes proven at one of two
+/// moments: its fleet-hello verifies against a record we already hold, or
+/// the record its certificate names is written afterwards (first contact).
+/// Both call this, so the hello goes out at whichever comes last. The write
+/// is spawned: a peer-gated write never waits on the event loop.
+pub fn hello_if_proven(conn: &Conn, pid: &str) {
+    let Some(svc) = conn.lan.as_ref() else { return };
+    if conn.link(pid).and_then(hello_identity).is_none() {
+        return;
+    }
+    if let Some(t) = conn.transport_of(pid) {
+        let hello = svc.hello_json();
+        tokio::spawn(async move {
+            let _ = t.send_control(&hello).await;
+        });
+    }
+}
+
+/// The proven name a link may exchange local-discovery hellos under (spec
+/// section 8): its pair secret proved it (`trusted`), or its fleet-hello
+/// verified a current certificate of our owner on this very link
+/// ([`crate::conn::Link::fleet_proven`]). A link that only completed the
+/// fleet-secret MAC has proven membership of the fleet, not who it is, and
+/// gets None. Pure.
+pub fn hello_identity(link: &crate::conn::Link) -> Option<&str> {
+    if link.trusted || link.fleet_proven() {
+        link.verified_name.as_deref()
+    } else {
+        None
+    }
+}
+
+/// How long a LAN link opened with the fleet secret may stay unverified
+/// before it is closed: the fleet-hello on a working link verifies in well
+/// under a second, and the reservation behind it lives this long.
+pub const LAN_FLEET_VERIFY_DEADLINE: Duration = Duration::from_secs(30);
+/// Unverified fleet-keyed LAN links accepted from one address at a time. The
+/// fleet secret is held by every member, a former one included, so holding
+/// it may open links but must not open them without limit.
+pub const LAN_UNVERIFIED_PER_ADDR: usize = 4;
+/// Unverified fleet-keyed LAN links held at once from all addresses. At this
+/// cap a new one evicts the OLDEST unverified link rather than being refused:
+/// an honest sibling verifies in well under a second, so the oldest is the
+/// stale or hostile one, and a holder of the fleet secret cannot keep the
+/// listener full against siblings that arrive after it.
+pub const LAN_UNVERIFIED_TOTAL: usize = 16;
+
+/// Two far ends are the same source when they are the same address (a
+/// v4-mapped v6 is its v4). Not a prefix: on a LAN every host shares one
+/// IPv6 /64 (SLAAC, ULA and fe80::), so a /64 is the whole link there, and
+/// counting it as one source let one holder of the fleet secret take every
+/// sibling's slots. Pure.
+pub fn same_source(a: IpAddr, b: IpAddr) -> bool {
+    a.to_canonical() == b.to_canonical()
+}
+
+/// What to do with a new unverified fleet link from `from`, given the ones
+/// held: (pid, far address, when it came up).
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnverifiedAdmit {
+    Admit,
+    /// That address already holds its share: refused.
+    Refuse,
+    /// The total cap is reached: admit, closing this oldest one first.
+    AdmitEvicting(String),
+}
+
+/// [`UnverifiedAdmit`] for a new link from `from`. Pure.
+pub fn admit_unverified(held: &[(String, IpAddr, Instant)], from: IpAddr) -> UnverifiedAdmit {
+    if held.iter().filter(|(_, ip, _)| same_source(*ip, from)).count() >= LAN_UNVERIFIED_PER_ADDR {
+        return UnverifiedAdmit::Refuse;
+    }
+    if held.len() >= LAN_UNVERIFIED_TOTAL {
+        if let Some((pid, _, _)) = held.iter().min_by_key(|(pid, _, at)| (*at, pid.clone())) {
+            return UnverifiedAdmit::AdmitEvicting(pid.clone());
+        }
+    }
+    UnverifiedAdmit::Admit
+}
+
+/// A LAN link that only the fleet secret opened and whose fleet-hello has not
+/// verified: no pair-device binding, not pair-proven, and no certificate
+/// proven on it (`admit_fleet` never ran). A verified sibling whose record
+/// could not be written has no name, and is still verified. Pure.
+pub fn is_unverified_lan_fleet(link: &crate::conn::Link) -> bool {
+    link.direct_route == lan::ROUTE_LAN
+        && link.lan_binding.as_ref().is_some_and(|b| b.device.is_none())
+        && !link.trusted
+        && link.identity_binding != filament_cap::capability::BindingStrength::Proven
+}
+
+/// Such a link that has had `LAN_FLEET_VERIFY_DEADLINE` to verify. Pure.
+pub fn lan_fleet_overdue(link: &crate::conn::Link, now: Instant) -> bool {
+    is_unverified_lan_fleet(link)
+        && link
+            .established_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= LAN_FLEET_VERIFY_DEADLINE)
+}
+
+/// The unverified fleet-keyed LAN links held now, for [`admit_unverified`].
+fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
+    conn.links
+        .iter()
+        .filter(|(_, l)| is_unverified_lan_fleet(l))
+        .filter_map(|(pid, l)| {
+            let ip = l.transport.as_ref()?.remote_addr()?.ip();
+            Some((pid.clone(), ip, l.established_at.unwrap_or_else(Instant::now)))
+        })
+        .collect()
 }
 
 /// Handle `Ev::Lan(Linked)` the same way in every loop: seed, then announce
 /// the transport as `Ev::DirectReady`, which starts its reader only after the
-/// ready event is queued (the order `UnreadTransport` exists to keep).
+/// ready event is queued (the order `UnreadTransport` exists to keep). An
+/// inbound fleet-keyed link past its address's cap is closed unread; at the
+/// total cap the oldest unverified one is closed to make room.
 pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &dyn crate::host::LogSink) {
     if let LanEvent::Linked { pid, name, secret, fleet, attempt, transport, remote, dialer } = ev {
+        if fleet && !dialer {
+            match admit_unverified(&unverified_lan_fleet_held(conn), remote.ip()) {
+                UnverifiedAdmit::Admit => {}
+                UnverifiedAdmit::Refuse => {
+                    log.debug(&format!(
+                        "lan: refused a fleet link from {remote}: {LAN_UNVERIFIED_PER_ADDR} unverified from that address"
+                    ));
+                    transport.transport().force_close();
+                    return;
+                }
+                UnverifiedAdmit::AdmitEvicting(oldest) => {
+                    log.debug(&format!("lan: {LAN_UNVERIFIED_TOTAL} unverified fleet links: closing the oldest, {oldest}"));
+                    conn.drop_link(&oldest);
+                }
+            }
+        }
         log.debug(&format!(
             "lan: {} {name} at {remote} ({pid})",
             if dialer { "linked to" } else { "accepted" }
         ));
         conn.seed_lan(&pid, &name, &secret, fleet, attempt);
+        if dialer {
+            conn.lan_dialed.insert(pid.clone());
+        }
         transport.announce(tx, |t| Ev::DirectReady(pid, t, lan::ROUTE_LAN));
     }
+}
+
+/// Duplicate LAN links to one verified sibling: two that dialed each other at
+/// once each hold a link from each side. Both ends keep the same one, the
+/// link the LOWER device key dialed, from facts both hold the same way (the
+/// two verified certificate keys, and which side dialed each link), and drop
+/// the rest. A side holding no link of the kept shape drops nothing, so a
+/// race never leaves the pair with no link. `links` is (pid, we_dialed).
+/// Pure.
+pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<String> {
+    let Some(keep) = links.iter().find(|(_, we_dialed)| *we_dialed == ours_is_lower) else {
+        return Vec::new();
+    };
+    links.iter().filter(|(p, _)| p != &keep.0).map(|(p, _)| p.clone()).collect()
+}
+
+/// The LAN links to the verified sibling `device_pub` this end should drop
+/// ([`lan_duplicates`]), given our own certificate key. Only links on which
+/// that key is PROVEN count: a link that merely carries the key unproven is
+/// neither kept nor dropped here.
+pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
+    let mut links: Vec<(String, bool)> = conn
+        .links
+        .iter()
+        .filter(|(_, l)| {
+            l.direct_route == lan::ROUTE_LAN
+                && l.identity_binding == filament_cap::capability::BindingStrength::Proven
+                && l.identity_device_pub.as_ref() == Some(device_pub)
+                && l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead())
+        })
+        .map(|(p, _)| (p.clone(), conn.lan_dialed.contains(p)))
+        .collect();
+    if links.len() < 2 {
+        return Vec::new();
+    }
+    links.sort();
+    lan_duplicates(&links, our_pub < device_pub)
 }
 
 /// Where a live direct link to a paired device has its far end.
@@ -210,12 +420,12 @@ pub enum FarEnd {
 /// The far end of every live link to a paired device, by its proven name:
 /// the path local discovery re-dials when the server is unreachable. A LAN
 /// link is left out (its address came from the store), and so is a fleet
-/// link (it has no LAN key to re-dial with yet). A WebRTC link is listed
+/// link whose fleet-hello has not verified. A WebRTC link is listed
 /// whatever ICE picked; `ice_far_ip` drops it when the pair is relayed.
 pub fn direct_paths(conn: &Conn) -> Vec<(String, FarEnd)> {
     conn.links
         .values()
-        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && l.trusted)
+        .filter(|l| l.direct_route != lan::ROUTE_LAN && l.lan_binding.is_none() && hello_identity(l).is_some())
         .filter_map(|l| {
             let t = l.transport.as_ref().filter(|t| t.is_alive() && !t.is_dead())?;
             let far = if l.direct {
@@ -253,24 +463,105 @@ pub async fn far_ips(paths: Vec<(String, FarEnd)>) -> Vec<(String, IpAddr)> {
     out
 }
 
-/// The secrets a LAN link may authenticate with: every LIVE paired device.
-/// Revoked records may retain their pair secret in the store (`devices_load`),
-/// so they are filtered here as well: a revoked device must not even complete
-/// the LAN MAC handshake, not merely be declined later by the resolver or
-/// consent. (Fleet siblings are the next step: their link is admitted by
-/// certificate after the MAC, and the hello must wait for that; see the design
-/// doc's plan.)
-pub fn keys(host: &dyn crate::host::HostServices) -> Vec<LanKey> {
+/// The secrets a LAN link may authenticate with: every LIVE paired device,
+/// then the fleet secret when this device holds one (#932). Revoked records
+/// may retain their pair secret in the store (`devices_load`), so they are
+/// filtered here as well: a revoked device must not even complete the LAN MAC
+/// handshake, not merely be declined later by the resolver or consent. The
+/// fleet key proves membership only: a link it opens is born untrusted with
+/// no capability (`adopt_direct`, `DirectAuthDomain::Fleet`) and is admitted
+/// by its certificate in fleet-hello, exactly as a fleet link met through the
+/// server is. Its name is the one no petname can be, so it never keys the
+/// capability store.
+pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> Vec<LanKey> {
     host.devices_load()
         .into_iter()
         .filter(|(name, _)| !host.device_record_revoked(name))
         .map(|(name, secret)| LanKey { name, secret, fleet: false })
+        .chain(fleet_rv.map(|secret| LanKey { name: crate::limits::FLEET_LINK_NAME.to_string(), secret, fleet: true }))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #965 review, r3: unverified fleet links are capped per ADDRESS (two
+    /// hosts in one IPv6 /64, the whole LAN, are different sources), and at
+    /// the total cap a new link evicts the oldest unverified one instead of
+    /// being refused.
+    #[test]
+    fn unverified_fleet_links_are_capped_per_source_and_in_all() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        assert!(!same_source(a, b), "two hosts in one /64 are two sources");
+        let v4: IpAddr = "192.168.1.4".parse().unwrap();
+        assert!(same_source("::ffff:192.168.1.4".parse().unwrap(), v4));
+        // One address holds its share: a fifth from it is refused, while a
+        // neighbour in the same /64 is still admitted.
+        let held: Vec<_> = (0..LAN_UNVERIFIED_PER_ADDR as u64).map(|i| (format!("a{i}"), a, at(i))).collect();
+        assert_eq!(admit_unverified(&held, a), UnverifiedAdmit::Refuse);
+        assert_eq!(admit_unverified(&held, b), UnverifiedAdmit::Admit);
+        // The listener is full: a new link evicts the oldest, it is not refused.
+        let full: Vec<_> = (0..LAN_UNVERIFIED_TOTAL as u64)
+            .map(|i| (format!("p{i}"), IpAddr::from([10, 0, 0, i as u8 + 1]), at(100 - i)))
+            .collect();
+        let oldest = format!("p{}", LAN_UNVERIFIED_TOTAL - 1);
+        assert_eq!(admit_unverified(&full, v4), UnverifiedAdmit::AdmitEvicting(oldest));
+    }
+
+    /// #932 review: two siblings that dialed each other hold two links each;
+    /// both keep the one the lower key dialed and drop the other, and a side
+    /// without that link drops nothing.
+    #[test]
+    fn duplicate_lan_links_keep_the_one_the_lower_key_dialed() {
+        let ab = ("ab".to_string(), true); // we dialed it
+        let ba = ("ba".to_string(), false); // they dialed it
+        // We are lower: keep the link we dialed. They are higher: the same
+        // physical link is one they accepted, and they keep it too.
+        assert_eq!(lan_duplicates(&[ab.clone(), ba.clone()], true), vec!["ba".to_string()]);
+        let their_ab = ("x".to_string(), false);
+        let their_ba = ("y".to_string(), true);
+        assert_eq!(lan_duplicates(&[their_ab, their_ba], false), vec!["y".to_string()]);
+        // Only the other shape is held here (the kept link is still coming
+        // up): nothing is dropped.
+        assert!(lan_duplicates(&[ba.clone()], true).is_empty());
+        assert!(lan_duplicates(&[ba.clone(), ("bb".to_string(), false)], true).is_empty());
+    }
+
+    /// #932: a fleet sibling (no pair secret) whose addresses we hold is a
+    /// dial target by the fleet secret, so siblings come back with no
+    /// server. Without a fleet secret, or for a revoked record, it is not;
+    /// a paired device is never dialed by the fleet secret.
+    #[test]
+    fn siblings_are_dialed_by_the_fleet_secret() {
+        let devices = vec![("owner".to_string(), "pair-s".to_string())];
+        let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string(), "cut".to_string()];
+        // "cut" was removed from the store: its addresses outlive its record.
+        let siblings = vec!["sib".to_string(), "gone".to_string()];
+        let revoked = |n: &str| n == "gone";
+        assert_eq!(
+            dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, None),
+            vec![
+                ("owner".to_string(), "pair-s".to_string(), false),
+                ("sib".to_string(), "rv".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            dial_targets(&devices, &remembered, &siblings, None, &revoked, None),
+            vec![("owner".to_string(), "pair-s".to_string(), false)],
+            "no fleet secret: no sibling target"
+        );
+        assert_eq!(
+            dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("SIB")),
+            vec![("sib".to_string(), "rv".to_string(), true)],
+            "a beacon narrows the round to the sibling it came from"
+        );
+        assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("gone")).is_empty());
+        assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("cut")).is_empty());
+    }
 
     /// tunlion's own overlay is an interface like any other: the address of
     /// laptop on it is dropped only when dialing laptop, and a third device's

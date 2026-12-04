@@ -356,9 +356,12 @@ pub trait HostServices: Send + Sync + 'static {
         std::fs::create_dir_all(dir)
     }
     /// Publish a finalized receive: the `.part` already holds the bytes; the
-    /// host applies the ordinary create mode through the handle before rename.
-    fn publish_received_file(&self, _file: &std::fs::File) -> std::io::Result<()> {
-        Ok(())
+    /// ordinary create mode (0644 under the umask) is applied through the
+    /// handle before rename (`recv::publish_received_file`). Every host in
+    /// the tree takes this default (the CLI, the Core, the sim); none
+    /// overrides it, so the delivered mode is one rule everywhere.
+    fn publish_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        crate::recv::publish_received_file(file)
     }
     /// Make a received file's bytes durable (fsync). The one place a receive
     /// waits for the disk, so a host (the sim) can model a slow one.
@@ -871,7 +874,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     /// Publish the current invocation's signaling health for observational
     /// callers (`status`/`doctor`). The loop owns the state; this is a cache.
-    fn report_signaling(&self, _snapshot: Value) {}
+    fn report_signaling(&self, _health: &crate::recv::signaling_health::Health) {}
     /// The `launch` object of a daemon status reply: how this host was started,
     /// in the effective form the host's own `up` comparison reads.
     ///

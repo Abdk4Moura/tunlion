@@ -1127,6 +1127,17 @@
       ]
     },
     {
+      "path": "proofs/fleet_automesh_v1_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/fleet_automesh_v1_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/fleet_trust_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/fleet_trust_model.py",
@@ -1163,6 +1174,17 @@
       "path": "proofs/identity_expose_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/identity_expose_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/identity_expose_v1_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/identity_expose_v1_model.py",
       "matrix": [
         {
           "platform": "portable",
@@ -1364,6 +1386,28 @@
         "scripts/demo/recordings/forward-panel.sh",
         "scripts/demo/recordings/pairing-shell.sh",
         "scripts/demo/recordings/server-down.sh"
+      ]
+    },
+    {
+      "path": "scripts/macos-utun-helper-acceptance.sh",
+      "disposition": "required",
+      "entrypoint": "bash scripts/macos-utun-helper-acceptance.sh target/debug/tunlion WORK INVITE_DIR",
+      "matrix": [
+        {
+          "platform": "macos",
+          "topology": "two-leased-hosts"
+        }
+      ]
+    },
+    {
+      "path": "scripts/macos-utun-helper-linux-peer.sh",
+      "disposition": "required",
+      "entrypoint": "bash scripts/macos-utun-helper-linux-peer.sh start target/debug/tunlion WORK",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
       ]
     }
   ],

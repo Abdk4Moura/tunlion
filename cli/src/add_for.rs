@@ -10,9 +10,6 @@
 //! `resolve_for_kind`, `format_approval_expiry`, `write_owner_only_file`,
 //! `prompt_line`) is private at the root and therefore already visible to this
 //! module. There are no cfg branches, no spawns and no awaits in these bodies.
-//! `add_for_cmd` keeps its own function-local `use std::io::Write as _` and
-//! `use crossterm::{execute, terminal}`, which is why no trait is imported at
-//! module level.
 use crate::{
     UiCapability, Zeroizing, cancelled, codeentry, daemon_alive, devices_path, display_name,
     fmt_short_duration, format_approval_expiry, identity, invite_path_for, mint_capability,
@@ -157,13 +154,13 @@ pub(crate) async fn add_for_cmd(
     let mut reuse = reuse;
     if kind == "runner" && caps.interactive {
         if reuse.is_none() {
-            let answer = runner_prompt(
+            let answer = prompt_line(
                 "  How many boxes may use this invitation? [default: 1; Enter keeps it; number/forever; cancel]: ",
             )?;
             reuse = Some(parse_reuse_answer(&answer)?);
         }
         if expires.is_none() {
-            let answer = runner_prompt(&format!(
+            let answer = prompt_line(&format!(
                 "  How long may each stay? [default: {default_ttl}; Enter keeps it; e.g. 30m, 2h, 7d; cancel]: "
             ))?;
             expires = Some(parse_ttl_answer(&answer, default_ttl)?);
@@ -298,14 +295,12 @@ pub(crate) async fn add_for_cmd(
     // lie with a QR on it. The receiver is what claims; if none is running,
     // say so before printing and offer to start one.
     if caps.interactive && daemon_alive().is_none() {
-        use std::io::Write as _;
-        eprint!(
-            "  the always-on receiver is not running.\n  Start it now so this invitation can be claimed? [y/N] "
-        );
-        let _ = std::io::stderr().flush();
-        let mut ans = String::new();
-        std::io::stdin().read_line(&mut ans).ok();
-        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        // Esc declines like n.
+        let ans = prompt_line(
+            "  the always-on receiver is not running.\n  Start it now so this invitation can be claimed? [y/N] ",
+        )
+        .unwrap_or_default();
+        if matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
             let exe = std::env::current_exe()?;
             let _ = crate::platform::command(&exe)
                 .arg("up")
@@ -322,13 +317,7 @@ pub(crate) async fn add_for_cmd(
     if let Some(path) = out.as_deref() {
         write_owner_only_file(path, token.as_str())?;
     } else {
-        use crossterm::{execute, terminal};
-        let mut err = std::io::stderr();
-        execute!(
-            err,
-            terminal::EnterAlternateScreen,
-            terminal::Clear(terminal::ClearType::All)
-        )?;
+        codeentry::enter_alt_screen()?;
         eprintln!("  {}", ui::paint(ui::Tone::Brand, "JOIN INVITATION"));
         eprintln!("  kind     {kind}");
         eprintln!("  ceiling  {}", ceiling.join(", "));
@@ -360,9 +349,38 @@ pub(crate) async fn add_for_cmd(
         }
         eprintln!("{}", token.as_str());
         eprintln!("  keep this window open so the QR stays on screen; the other device scans it");
-        let result = prompt_line("\n  Press Enter after the other device has captured it: ");
-        let _ = execute!(err, terminal::LeaveAlternateScreen);
-        result?;
+        let answer = codeentry::read_line(
+            "\n  Press Enter after the other device has captured it: ",
+            codeentry::LineOpts::default(),
+        );
+        codeentry::leave_alt_screen();
+        // Esc or Ctrl-C here backs out of an invitation that is already armed:
+        // take it back, so a cancel never leaves a claimable invitation behind.
+        match answer {
+            Ok(codeentry::LineAnswer::Line(_)) => {}
+            other => {
+                let key_id = hex::encode(inv.enroll_pub);
+                let taken = take_back(&key_id, &crate::armed::outstanding(), &|o| crate::armed::withdraw(o));
+                match &taken {
+                    TakeBack::Failed(e) => ui::say(&format!("  {e}")),
+                    TakeBack::Withdrawn => ui::say("  the invitation was withdrawn: it can never be claimed again."),
+                    TakeBack::NotOutstanding => ui::say("  the invitation was already used up or has expired; nothing to withdraw."),
+                }
+                let interrupted = matches!(other, Ok(codeentry::LineAnswer::Interrupted));
+                // Whoever already joined under it keeps the access they got,
+                // and this is the screen that says so. A used-up invitation
+                // is the ordinary end of this screen: it reports below.
+                if taken == TakeBack::Withdrawn || (interrupted && taken == TakeBack::NotOutstanding) {
+                    report_invitation_uptake(ttl_abs);
+                }
+                if interrupted {
+                    crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED);
+                }
+                if taken != TakeBack::NotOutstanding {
+                    return Err(cancelled());
+                }
+            }
+        }
         // #275: this surface used to say nothing at all once the QR came down.
         // The owner picked the duration and the ceiling, someone joined under
         // them, and the one screen that knew what was offered never confirmed
@@ -455,6 +473,35 @@ pub(crate) fn joined_with(expires: u64) -> Vec<String> {
         .filter(|d| d["principalExpires"].as_u64() == Some(expires))
         .filter_map(|d| d["name"].as_str().map(str::to_string))
         .collect()
+}
+
+/// What taking back a just-minted invitation did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TakeBack {
+    Withdrawn,
+    /// Not outstanding any more: used up or expired. Nothing to withdraw.
+    NotOutstanding,
+    /// It could not be withdrawn: what to tell the owner, with the exact
+    /// command that does it.
+    Failed(String),
+}
+
+/// Withdraw the just-minted invitation `key_id` after a cancel.
+pub(crate) fn take_back(
+    key_id: &str,
+    outstanding: &[crate::armed::Outstanding],
+    withdraw: &dyn Fn(&crate::armed::Outstanding) -> Result<()>,
+) -> TakeBack {
+    let Some(o) = outstanding.iter().find(|o| o.key_id == key_id) else {
+        return TakeBack::NotOutstanding;
+    };
+    match withdraw(o) {
+        Ok(()) => TakeBack::Withdrawn,
+        Err(e) => TakeBack::Failed(format!(
+            "the invitation is NOT withdrawn ({e}); it can still be claimed. Run:  tunlion add --withdraw {}",
+            &key_id[..key_id.len().min(12)]
+        )),
+    }
 }
 
 /// What `add --withdraw` says after a withdrawal. Pure.
@@ -664,22 +711,6 @@ pub(crate) fn runner_allow(choice: Option<usize>) -> Result<Vec<String>> {
         Some(0) => Ok(Vec::new()),
         Some(_) => Ok(vec!["transfer".to_string(), "shell".to_string()]),
     }
-}
-
-/// One line of input for a runner question. Unlike the shared `prompt_line`,
-/// end-of-input is a CANCEL, not an empty answer: a closed stdin is not a
-/// person pressing Enter, and treating it as the default would mint an
-/// invitation after the operator walked away. Ctrl-C already ends the process
-/// before the mint; this closes the other silent path.
-fn runner_prompt(prompt: &str) -> Result<String> {
-    use std::io::Write as _;
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        return Err(cancelled());
-    }
-    Ok(line.trim().to_string())
 }
 
 /// The count answer at the runner prompt. Enter keeps the old default, one
@@ -1053,6 +1084,31 @@ mod withdraw_tests {
             expires: 10_000,
             created: Some(1),
         }
+    }
+
+    /// A cancel after the mint withdraws exactly that invitation; when it
+    /// cannot, the owner is told the exact command, and it is an error.
+    #[test]
+    fn a_cancel_after_the_mint_withdraws_that_invitation() {
+        use super::{take_back, TakeBack};
+        let other = crate::armed::Outstanding { key_id: "cd".repeat(32), ..ci() };
+        let all = vec![other, ci()];
+        let hit = std::cell::RefCell::new(Vec::new());
+        let ok = |o: &crate::armed::Outstanding| -> anyhow::Result<()> {
+            hit.borrow_mut().push(o.key_id.clone());
+            Ok(())
+        };
+        assert_eq!(take_back(&"ab".repeat(32), &all, &ok), TakeBack::Withdrawn);
+        assert_eq!(*hit.borrow(), vec!["ab".repeat(32)], "only the minted one is withdrawn");
+
+        let failed = |_: &crate::armed::Outstanding| -> anyhow::Result<()> { anyhow::bail!("disk full") };
+        let TakeBack::Failed(e) = take_back(&"ab".repeat(32), &all, &failed) else { panic!("a failed withdrawal is reported") };
+        assert!(e.contains("NOT withdrawn") && e.contains("tunlion add --withdraw abababababab"), "{e}");
+
+        // Already used up or expired: nothing to withdraw, and no command
+        // that would find nothing.
+        assert_eq!(take_back(&"ef".repeat(32), &all, &ok), TakeBack::NotOutstanding);
+        assert_eq!(hit.borrow().len(), 1);
     }
 
     /// The withdrawal says what it did, that it holds for the running

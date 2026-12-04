@@ -948,11 +948,262 @@ pub fn run_accept(prompt: &str) -> std::io::Result<Outcome> {
     Ok(outcome)
 }
 
+// ------------------------------------------------------------- line prompt --
+//
+// The one reader behind every free-text question the CLI asks at a terminal
+// ("Shared path on dovm [.]:", "Press Enter to join, or type cancel:", the
+// recovery phrase). A cooked `read_line` hands Esc to the terminal, which
+// echoes it as `^[` and leaves Ctrl-C as the only way out; in raw mode Esc
+// cancels, Ctrl-C interrupts, and both restore the terminal first.
+
+/// Set while a screen holding material that must not stay visible (the
+/// recovery words, an invitation's QR) is on the alternate screen, so an
+/// interrupt at a prompt there leaves it before exiting.
+static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enter the alternate screen, cleared.
+pub(crate) fn enter_alt_screen() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stderr(), crossterm::terminal::EnterAlternateScreen)?;
+    ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    crossterm::execute!(std::io::stderr(), crossterm::terminal::Clear(crossterm::terminal::ClearType::All))
+}
+
+/// Leave the alternate screen, if this process entered it.
+pub(crate) fn leave_alt_screen() {
+    if ALT_SCREEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::terminal::LeaveAlternateScreen);
+    }
+}
+
+/// What one key does to a line being typed. Pure, so the key table is tested
+/// without a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineKey {
+    Edit,
+    Submit,
+    Cancel,
+    Interrupt,
+}
+
+/// The longest answer a line prompt keeps.
+const LINE_MAX: usize = 4096;
+
+/// Apply one key press to `buf`. Esc cancels; Ctrl-C (or the lone 0x03 byte)
+/// interrupts; Ctrl-D on an empty line cancels like end of input; Ctrl-U
+/// clears; Backspace deletes one character.
+pub(crate) fn line_key(buf: &mut String, key: &crossterm::event::KeyEvent) -> LineKey {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => LineKey::Cancel,
+        KeyCode::Char('c') if ctrl => LineKey::Interrupt,
+        KeyCode::Char('\u{3}') => LineKey::Interrupt,
+        KeyCode::Char('d') if ctrl && buf.is_empty() => LineKey::Cancel,
+        KeyCode::Char('u') if ctrl => {
+            buf.clear();
+            LineKey::Edit
+        }
+        KeyCode::Enter => LineKey::Submit,
+        KeyCode::Backspace => {
+            buf.pop();
+            LineKey::Edit
+        }
+        // AltGr arrives as Ctrl+Alt on Windows: still a character.
+        KeyCode::Char(c) if !ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+            line_insert(buf, c);
+            LineKey::Edit
+        }
+        _ => LineKey::Edit,
+    }
+}
+
+/// Insert typed or pasted text: whitespace controls become one space (a
+/// pasted phrase keeps its word breaks), other controls never enter.
+pub(crate) fn line_insert(buf: &mut String, c: char) {
+    let c = if c.is_whitespace() { ' ' } else { c };
+    if !c.is_control() && buf.len() + c.len_utf8() <= LINE_MAX {
+        buf.push(c);
+    }
+}
+
+/// How a line prompt ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineAnswer {
+    Line(String),
+    /// Esc, Ctrl-D on an empty line, end of input, or the caller's stop flag.
+    Cancelled,
+    /// Ctrl-C. The terminal is already restored when this is returned.
+    Interrupted,
+}
+
+#[derive(Default)]
+pub(crate) struct LineOpts<'a> {
+    /// Echo nothing (secrets).
+    pub hidden: bool,
+    /// Erase the prompt line when done instead of leaving it on screen.
+    pub erase: bool,
+    /// Ends the question from outside (a session that went away).
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// Columns a string takes on screen, ignoring SGR escapes. Pure.
+pub(crate) fn visible_width(s: &str) -> usize {
+    let mut width = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else if !c.is_control() {
+            width += 1;
+        }
+    }
+    width
+}
+
+/// The row the cursor sits on after drawing `width` columns from column 0 of a
+/// `cols`-wide terminal (a full last row does not wrap until the next
+/// character). Pure.
+pub(crate) fn rows_below(width: usize, cols: usize) -> usize {
+    width.saturating_sub(1) / cols.max(1)
+}
+
+/// Ask one line. At a terminal this reads keys in raw mode (see the section
+/// comment); anything else reads one cooked line, and end of input cancels:
+/// a closed stdin is not a person pressing Enter.
+pub(crate) fn read_line(prompt: &str, opts: LineOpts<'_>) -> std::io::Result<LineAnswer> {
+    use std::io::IsTerminal as _;
+    // Lines before the last are printed once; only the last one is redrawn.
+    let (head, prompt) = match prompt.rfind('\n') {
+        Some(at) => (&prompt[..=at], &prompt[at + 1..]),
+        None => ("", prompt),
+    };
+    let mut err = std::io::stderr();
+    write!(err, "{head}")?;
+    if !std::io::stdin().is_terminal() {
+        write!(err, "{prompt}")?;
+        err.flush()?;
+        let mut line = String::new();
+        return Ok(match std::io::stdin().read_line(&mut line)? {
+            0 => LineAnswer::Cancelled,
+            _ => LineAnswer::Line(line.trim_end_matches(['\r', '\n']).to_string()),
+        });
+    }
+    let answer = {
+        let _raw = RawGuard::enable_inline()?;
+        let _paste = PasteGuard(crossterm::execute!(err, crossterm::event::EnableBracketedPaste).is_ok());
+        raw_line(prompt, &opts)
+    };
+    let _ = err.flush();
+    answer
+}
+
+fn raw_line(prompt: &str, opts: &LineOpts<'_>) -> std::io::Result<LineAnswer> {
+    use crossterm::event::{self, Event, KeyEventKind};
+    use std::sync::atomic::Ordering;
+    let mut err = std::io::stderr();
+    let mut buf = String::new();
+    let mut rows = 0;
+    let mut draw = |buf: &str, rows: &mut usize| -> std::io::Result<()> {
+        let shown: String = if opts.hidden { String::new() } else { buf.to_string() };
+        let up = if *rows > 0 { format!("\x1b[{}A", *rows) } else { String::new() };
+        write!(err, "{up}\r\x1b[J{prompt}{shown}")?;
+        err.flush()?;
+        *rows = rows_below(visible_width(prompt) + visible_width(&shown), term_width());
+        Ok(())
+    };
+    draw(&buf, &mut rows)?;
+    let answer = loop {
+        if let Some(stop) = opts.stop {
+            if stop.load(Ordering::Acquire) {
+                break LineAnswer::Cancelled;
+            }
+            if !event::poll(std::time::Duration::from_millis(100))? {
+                continue;
+            }
+        }
+        match event::read()? {
+            Event::Paste(text) => text.chars().for_each(|c| line_insert(&mut buf, c)),
+            Event::Key(key) if key.kind != KeyEventKind::Release => match line_key(&mut buf, &key) {
+                LineKey::Edit => {}
+                LineKey::Submit => break LineAnswer::Line(std::mem::take(&mut buf)),
+                LineKey::Cancel => break LineAnswer::Cancelled,
+                LineKey::Interrupt => break LineAnswer::Interrupted,
+            },
+            _ => continue,
+        }
+        draw(&buf, &mut rows)?;
+    };
+    let mut err = std::io::stderr();
+    if opts.erase {
+        let up = if rows > 0 { format!("\x1b[{rows}A") } else { String::new() };
+        write!(err, "{up}\r\x1b[J")?;
+    } else {
+        write!(err, "\r\n")?;
+    }
+    Ok(answer)
+}
+
 // -------------------------------------------------------------------- tests --
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn line_keys_cancel_interrupt_submit_and_edit() {
+        use crossterm::event::{KeyCode, KeyModifiers as M};
+        let mut buf = "path".to_string();
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Esc, M::NONE)), LineKey::Cancel);
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('c'), M::CONTROL)), LineKey::Interrupt);
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('\u{3}'), M::NONE)), LineKey::Interrupt);
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Enter, M::NONE)), LineKey::Submit);
+        // Ctrl-D only cancels an empty line.
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('d'), M::CONTROL)), LineKey::Edit);
+        assert_eq!(buf, "path");
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Backspace, M::NONE)), LineKey::Edit);
+        assert_eq!(buf, "pat");
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('h'), M::NONE)), LineKey::Edit);
+        assert_eq!(buf, "path");
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('u'), M::CONTROL)), LineKey::Edit);
+        assert_eq!(buf, "");
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('d'), M::CONTROL)), LineKey::Cancel);
+        // Arrows and other keys change nothing.
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Up, M::NONE)), LineKey::Edit);
+        assert_eq!(buf, "");
+        // AltGr (Ctrl+Alt on Windows) types a character; plain Ctrl does not.
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('\\'), M::CONTROL | M::ALT)), LineKey::Edit);
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('x'), M::CONTROL)), LineKey::Edit);
+        assert_eq!(buf, "\\");
+    }
+
+    #[test]
+    fn line_insert_keeps_word_breaks_and_drops_controls() {
+        let mut buf = String::new();
+        for c in "one\ntwo\tthree\x1b[A".chars() {
+            line_insert(&mut buf, c);
+        }
+        assert_eq!(buf, "one two three[A");
+        let mut long = "x".repeat(LINE_MAX);
+        line_insert(&mut long, 'y');
+        assert_eq!(long.len(), LINE_MAX);
+    }
+
+    #[test]
+    fn line_redraw_counts_visible_columns_and_rows() {
+        assert_eq!(visible_width("\x1b[1mdovm\x1b[0m [.]: "), 10);
+        assert_eq!(rows_below(0, 80), 0);
+        assert_eq!(rows_below(80, 80), 0);
+        assert_eq!(rows_below(81, 80), 1);
+        assert_eq!(rows_below(161, 80), 2);
+    }
 
     #[test]
     fn format_lowercases_and_keeps_valid() {

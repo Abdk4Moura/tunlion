@@ -858,7 +858,7 @@ pub(crate) async fn send_cmd(
             // shared fleet channel never adopts it.
             Some((n, sec)) if !fleet_target => {
                 let t: Arc<dyn Transport> = w.transport.clone();
-                if conn.adopt_warm_link(&w.pid, t.clone(), n, sec, w.route) {
+                if conn.adopt_warm_link(&w.pid, t.clone(), n, sec, w.route.clone()) {
                     w.transport.start(w.pid.clone(), tx.clone());
                     ui::debug(&format!("send: riding the local daemon's warm link to '{n}'"));
                     let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
@@ -1145,7 +1145,7 @@ pub(crate) async fn send_cmd(
                             }
                         }
                         let t: Arc<dyn Transport> = w.transport.clone();
-                        if conn.adopt_warm_link(&w.pid, t.clone(), &n, &sec, w.route) {
+                        if conn.adopt_warm_link(&w.pid, t.clone(), &n, &sec, w.route.clone()) {
                             w.transport.start(w.pid.clone(), tx.clone());
                             ui::debug(&format!(
                                 "send: riding the local daemon's repaired link to '{n}' ({})",
@@ -2415,7 +2415,7 @@ pub(crate) async fn send_cmd(
                         None => ui::debug(&format!("link ready: pid {pid}, no name to show")),
                     }
                     let is_direct = l.direct;
-                    let direct_route = l.direct_route;
+                    let direct_route = l.direct_route.clone();
                     if let Some(p) = l.peer.clone() {
                         tokio::spawn(async move {
                             // ICE may renominate; retry briefly (mirrors the
@@ -2447,7 +2447,7 @@ pub(crate) async fn send_cmd(
                             "    {}",
                             ui::paint(
                                 ui::Tone::Dim,
-                                &format!("route: {}", crate::conn::shown_direct_route(direct_route, &t))
+                                &format!("route: {}", crate::conn::shown_direct_route(&direct_route, &t))
                             )
                         ));
                     }

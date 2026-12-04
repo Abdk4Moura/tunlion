@@ -525,7 +525,7 @@ impl HostServices for CoreHost {
         Value::Null
     }
 
-    fn report_signaling(&self, _snapshot: Value) {}
+    fn report_signaling(&self, _health: &filament_peerloop::recv::signaling_health::Health) {}
 
     fn launch_report(
         &self,

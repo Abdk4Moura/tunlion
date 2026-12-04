@@ -177,7 +177,8 @@ confirmation signs as a batch:
 - A security key signs directly over CTAP (libfido2). If the native app is
   installed, it performs the passkey ceremony itself through platform APIs.
 - The browser path depends on the `tunlion.autumated.com` origin page (or a
-  self-hoster's domain); native apps and security keys do not.
+  self-hoster's domain); native apps and security keys do not. Open for the
+  owner: whether that origin moves to tunlion.com, the site (section 20).
 - A device marked "only accept decisions made on this device" (opt-in, for
   shared or family machines) refuses remote grants, exceptions and remote
   nevers, but still honours freeze and removal.
@@ -378,8 +379,31 @@ Connect with Ana's laptop
   share" but never shares on its own. Clashes become `jellyfin.home-nas`;
   grants follow renames.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
-  port implied; no `.mesh`. Outsiders see their own petname for you:
-  `jellyfin.abdul`.
+  port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
+  - **Device names.** A device answers to its bare name (`ssh dovm`) and to
+    `<device>.<mesh name>`. The mesh name is an owner-signed, local-only
+    choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
+    answers these names from a DNS stub, and the OS sends it only the mesh
+    domain (split DNS) with the mesh name added as a search domain, which is
+    what resolves a bare name. Nothing is written to `/etc/hosts`.
+  - **Where names come from:** proofs, the owner's petnames, or the device's
+    key (an unproved member is named by 20 hex characters of its key). Never a
+    name a peer chose for itself.
+  - **Device names never win by order.** A device name two devices share
+    resolves to nothing. This is the device rule; services clash differently
+    (above: `jellyfin.home-nas`).
+  - **The mesh name** is one DNS label that is neither a public top-level
+    domain (`com`, `dev`, ...) nor a special-use name (`local`, `localhost`,
+    `arpa`, `onion`, `test`, `invalid`, `example`, `home`); it is refused
+    when set otherwise.
+  - **Shadowing.** `<device>.<mesh name>` is ours to answer and is always
+    served (unless two devices share the name). A **bare** device name is
+    served only while it resolves nowhere else on the host: not `localhost`
+    or another loopback name, not in the hosts file, and no upstream DNS
+    answer (A or AAAA) for the name or for the name under one of the host's
+    own search domains (the mesh name excluded). The last settled upstream
+    answer is reused while offline; a bare name never yet checked is not
+    served until it can be, and its qualified form still resolves.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -403,6 +427,11 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   expiry, use count, the public key derived from the secret, and the owner
   proof. A redemption reaches a mesh member anyway (to count uses), so the
   token need not be self-contained.
+- **Finding members.** A joiner meets members on a channel derived from the
+  key ID and the key's public key, so only a token holder finds them. Members
+  meet each other on a channel derived from the mesh's genesis; a device that
+  once held the mesh's objects (a removed device, or a key-joined device whose
+  membership ended) can still compute it.
 - **Redemption.**
   - The joining device signs ("redeem", key ID, its own device key, the
     admitting member's nonce, time) with the key derived from the secret.
@@ -605,6 +634,7 @@ verify path.
 | `Unfreeze` | owner proof not held on the frozen device | freeze hash |
 | `Group` / `Tag` | owner proof | group, kind, member |
 | `Link` | owner proof | other mesh fingerprint, petname, until |
+| `MeshName` | owner proof | name (one DNS label), time; the newest holds. Gossiped within the mesh only; never authority |
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
@@ -772,6 +802,23 @@ simpler.
    `tl key create` plus `tunlion up --auth-key` from an agent.
 4. **Migration.** `tl setup` on today's fleet (section 16) and deletion of
    section 17's mechanisms. Demo: the owner's fleet migrated; the line count.
+   Acceptance items from the proof models, each with a Rust test:
+   - the sweep after an insert closes every link whose peer the engine no
+     longer counts as enrolled, including a peer enrolled only by a key held
+     on a frozen device (`access_store::all_cut_devices` lists only devices a
+     Freeze or Remove names: `fleet_automesh_model.py` mutant
+     `sweep-named-only`);
+   - the joiner keeps a join bundle only when the engine counts its own
+     Enrol (today `activate_from_join_bundle` checks only that an Enrol naming
+     it is present, `store_has_enrol`: `identity_expose_model.py` mutant
+     `no-signer-check`);
+   - accept-join re-sends the bundle until an acknowledgement naming the
+     bundle's hash arrives from the verified joiner, and the joiner lingers
+     (today one send, an acknowledgement counted from any sender and naming no
+     object, success either way: mutants `send-once`, `ok-without-ack`,
+     `ack-unbound`, `no-linger`);
+   - the v1 models (`fleet_automesh_v1_model.py`,
+     `identity_expose_v1_model.py`) are deleted with the code they gate.
 5. **Posture and groups.** Onboarding question, `tl tag`, `tl allow`, `tl
    block`, the device view, requests and exceptions, `tl schema`, `tl skill
    install`. Demo: transcripts of sections 7, 10 and 11.
@@ -794,6 +841,44 @@ simpler.
   under your petname. Both owners agree once, verifying fingerprints. It
   carries their signed removals, and if those go stale their devices are
   refused. It can be pinned to specific devices of theirs.
+- **Global names under tunlion.net (decided).** `tunlion.net` is the
+  networking base; `tunlion.com` will be the site. Publishing is opt-in: a
+  mesh works fully without it (principle 7).
+  - **The identity is the fingerprint; the label and the alias are names.**
+    `<device>.<label>.tunlion.net` resolves to that device's overlay
+    addresses. Reaching the device still means verifying its key over the
+    mesh, so a wrong answer gives confusion or denial of service, never
+    access.
+  - **Label.** Derived from the mesh root (the genesis credential's
+    fingerprint), in base32. It changes only with a new identity (a new
+    genesis, section 16); adding or removing credentials does not change it.
+  - **Length and collisions.** At least 10 characters (50 bits), at most the
+    whole fingerprint. The first mesh to publish a prefix keeps it; a later
+    collider gets the next length. The label users see is the one the service
+    confirmed, never one computed locally from a fingerprint. Residual: the
+    fingerprint is public (join codes, mesh IDs), so squatting a chosen
+    10-character prefix costs about 2^50 key generations, roughly 13 GPU-days.
+    The squatter gains the short label (confusion), never access. Whether to
+    start at 16 characters (80 bits) is with the owner.
+  - **Who may publish.** A request signed by any live owner credential,
+    carrying the chain from the genesis (Genesis plus the CredAdd and CredRm
+    objects that make that credential live). The service verifies the chain
+    the way a device does and keeps the union of the verified credential
+    objects it has seen per label, so a CredRm it has once seen holds for
+    every later request; that is not account state. Residual: a removed but
+    stolen credential can still publish until its removal reaches the
+    service, which any later publish by the mesh provides.
+  - **What is published.** Only the devices the owner opts in, and only their
+    overlay addresses under their device names. Those names become public: anyone
+    who knows the label can probe them, and a TLS certificate for them puts
+    them in Certificate Transparency logs.
+  - **Friendly alias (optional).** One alias per mesh, first come first
+    served, by a claim signed the same way. A convenience only: nothing trusts
+    it for authority. It may follow the mesh to a new label after a new
+    genesis.
+  - **Local stays local.** The owner-chosen mesh name (section 8) is a name for
+    this mesh on its own devices, gossiped only within the mesh. It is never
+    published under tunlion.net.
 - **Compact device certificates with ECQV** (SEC 4 implicit certificates on
   P-256, using the owner's crate `Abdk4Moura/ecqv`, which passes the CAMP/SCMS
   known-answer vectors and has not been independently audited).

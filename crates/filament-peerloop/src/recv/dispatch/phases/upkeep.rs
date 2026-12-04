@@ -109,14 +109,15 @@ impl RecvLoop<'_> {
                             .peer_present(t.is_alive(), l.direct, t.heard_ms(), t.idle_ms())
                     })
                 })
-                .map(|(_, l)| l.shown().to_string())
+                // Only under a proved name: a name a peer gave itself must
+                // not keep another device's record "last seen".
+                .filter_map(|(_, l)| crate::petname::overlay_record_name(l.verified_name.as_deref()))
                 .collect();
-            for who in live {
+            for record in live {
                 let store = ports.store.clone();
-                let who_owned = who.to_string();
                 tokio::spawn(async move {
                     let _ = crate::sim_rt::run_blocking(move || {
-                        store.devices_touch(&who_owned, None, None);
+                        store.devices_touch(&record, None, None);
                     })
                     .await;
                 });
@@ -378,6 +379,7 @@ impl RecvLoop<'_> {
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
+            ref log,
             ref host,
             ref mut conn,
             ref mut loop_budget,
@@ -387,6 +389,7 @@ impl RecvLoop<'_> {
                 ref access_cache,
                 ref mut ephemeral_last_seen,
                 ephemeral_watch_start,
+                ref mut mesh_backoff,
                 ..
             },
             #[cfg(feature = "mesh")]
@@ -410,6 +413,7 @@ impl RecvLoop<'_> {
             return;
         }
         let now_sec = crate::access_store::now_utc_secs();
+        crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
@@ -421,6 +425,13 @@ impl RecvLoop<'_> {
             if let Some(dk) = dk {
                 ephemeral_last_seen.insert(dk, now_sec);
                 peers.push((pid.clone(), dk));
+                // A presence uid that now carries a proved, uncut key is not
+                // the device that was turned away under it.
+                if !access_cache.is_peer_cut(&dk) {
+                    if let Some(uid) = l.uid.as_deref() {
+                        mesh_backoff.remove(uid);
+                    }
+                }
             }
         }
         let mut selected = Vec::new();
@@ -440,6 +451,7 @@ impl RecvLoop<'_> {
         let last_seen_snap = ephemeral_last_seen.clone();
         let self_key = host.device_pubkey_bytes();
         let host_for_sign = host.clone();
+        let log_for_lane = log.clone();
         let cache = access_cache.clone();
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
@@ -464,7 +476,14 @@ impl RecvLoop<'_> {
                                     .unwrap_or_default()
                             },
                         );
-                        let _ = ps.insert_signed(&signed);
+                        if ps.insert_signed(&signed).is_ok() {
+                            log_for_lane.say(&format!(
+                                "ephemeral device {} left (unheard for {} minutes); departure recorded by this device {}",
+                                &crate::access_store::device_id(&dk)[..16],
+                                crate::authkey_access::EPHEMERAL_UNHEARD_SECS / 60,
+                                &crate::access_store::device_id(&sk)[..16],
+                            ));
+                        }
                     }
                 }
                 let cuts: std::collections::BTreeSet<[u8; 32]> =
@@ -502,7 +521,7 @@ impl RecvLoop<'_> {
                     )
                     .into_iter()
                     .collect();
-                let mesh_ch = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                let mesh_ch = crate::authkey_access::mesh_channel(ps.store());
                 let lapsed = crate::authkey_access::lapsed_key_joined_devices(
                     ps.store(),
                     self_key.as_ref(),
@@ -637,7 +656,7 @@ impl RecvLoop<'_> {
                 // the plan (StoreDone::LanDialPlanned).
                 if let Some(svc) = conn.lan.as_ref() {
                     *lan_round_planning = Some(Instant::now());
-                    let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None);
+                    let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None, ports.identity.fleet_rv());
                     store_lane.run(async move {
                         StoreDone::LanDialPlanned { beacon: None, offline, plan: plan.await }
                     });

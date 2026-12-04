@@ -736,9 +736,10 @@ async fn recv_run(
                 if let Ok(ps) = crate::access_store::PersistentAccessStore::open(&cfg_dir) {
                     let now = crate::access_store::now_utc_secs();
                     let self_k = host.device_pubkey_bytes();
-                    let mesh_ch = crate::authkey_access::mesh_channel(ps.store().root());
-                    if !c.contains(&mesh_ch) {
-                        c.insert(0, mesh_ch);
+                    if let Some(mesh_ch) = crate::authkey_access::mesh_channel(ps.store()) {
+                        if !c.contains(&mesh_ch) {
+                            c.insert(0, mesh_ch);
+                        }
                     }
                     for ak_ch in crate::authkey_access::active_authkey_channels(
                         ps.store(),
@@ -856,9 +857,9 @@ async fn recv_run(
         .with_presentation(ports.present.clone()),
     );
     if lan_on {
-        let keys_host = host.clone();
+        let (keys_host, keys_identity) = (host.clone(), ports.identity.clone());
         let keys: std::sync::Arc<dyn Fn() -> Vec<filament_transport::lan::LanKey> + Send + Sync> =
-            std::sync::Arc::new(move || crate::lan_glue::keys(keys_host.as_ref()));
+            std::sync::Arc::new(move || crate::lan_glue::keys(keys_host.as_ref(), keys_identity.fleet_rv()));
         let opts = filament_transport::lan::Options { serve: true, skip: filament_transport::lan::skip(&transport_context), ..Default::default() };
         match filament_transport::lan::LanService::start(&host.config_dir(), opts, keys, None, None, tx.clone()).await {
             Ok(svc) => conn.lan = Some(svc),
@@ -1437,7 +1438,7 @@ async fn recv_run(
     let mut health = signaling_health::Health::default();
     if signaling_self_heal {
         health.note_serving();
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // A daemon that started without the server is down from the first tick:
     // the ladder re-dials it in the background.
@@ -1448,7 +1449,7 @@ async fn recv_run(
         last_reconnect_try = now;
         reconnect_wait = Duration::from_secs(1);
         health.note_down("unreachable at start");
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // The re-dial runs in its own task so a server that drops packets (a
     // connect that takes its whole timeout) never stalls this loop: links,
@@ -1518,7 +1519,7 @@ async fn recv_run(
                     )
                     .into_iter()
                     .collect();
-                let mc = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                let mc = crate::authkey_access::mesh_channel(ps.store());
                 Ok((ak, mc))
             })
             .unwrap_or_default()
@@ -1531,6 +1532,7 @@ async fn recv_run(
         std::collections::BTreeMap::new();
     let ephemeral_watch_start = crate::access_store::now_utc_secs();
     let authkey_rate: HashMap<String, (Instant, u32)> = HashMap::new();
+    let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1710,6 +1712,7 @@ async fn recv_run(
             ephemeral_last_seen,
             ephemeral_watch_start,
             authkey_rate,
+            mesh_backoff,
         },
         sig: SignalingHeal {
             last_signaling,
@@ -2008,6 +2011,7 @@ fn lan_dial_plan(
     l3: Option<Arc<dyn MeshTunnel>>,
     lan_store: filament_transport::lan::LanStore,
     beacon: Option<(String, std::net::SocketAddr)>,
+    fleet_rv: Option<String>,
 ) -> impl std::future::Future<Output = crate::lan_glue::DialPlan> + Send + 'static {
     async move {
         let live: Vec<(String, std::net::IpAddr)> = match l3 {
@@ -2033,17 +2037,22 @@ fn lan_dial_plan(
                 .filter(|(n, _)| host.device_record_revoked(n))
                 .map(|(n, _)| n.clone())
                 .collect();
-            let picked: Vec<(String, String)> = match only {
-                Some(name) => devices.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).cloned().into_iter().collect(),
-                None => devices.clone(),
-            };
-            let targets = picked
-                .into_iter()
-                .map(|(name, secret)| {
-                    let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
-                    crate::lan_glue::DialTarget { name, secret, addrs }
-                })
-                .collect();
+            let remembered: Vec<String> = lan_store.load().into_keys().collect();
+            let siblings = store.sibling_dial_names();
+            let targets = crate::lan_glue::dial_targets(
+                &devices,
+                &remembered,
+                &siblings,
+                fleet_rv.as_deref(),
+                &|n: &str| host.device_record_revoked(n),
+                only,
+            )
+            .into_iter()
+            .map(|(name, secret, fleet)| {
+                let addrs = crate::lan_glue::dial_addrs(&lan_store, &name, &extra, &own);
+                crate::lan_glue::DialTarget { name, secret, fleet, addrs }
+            })
+            .collect();
             crate::lan_glue::DialPlan { devices, revoked_records, targets }
         })
         .await
@@ -2155,3 +2164,73 @@ mod held_reads_tests;
 #[cfg(test)]
 #[path = "dispatch/tests/source.rs"]
 mod source;
+
+/// First wait before re-adopting an access-channel presence whose membership
+/// ended, doubling per repeat up to `MESH_BACKOFF_MAX`.
+pub(in crate::recv::dispatch) const MESH_BACKOFF_BASE: Duration = Duration::from_secs(30);
+pub(in crate::recv::dispatch) const MESH_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// The wait after the `level`-th refusal (1-based): base doubled, capped. Pure.
+pub(in crate::recv::dispatch) fn mesh_backoff_delay(level: u32) -> Duration {
+    let shift = level.saturating_sub(1).min(16);
+    MESH_BACKOFF_BASE.saturating_mul(1u32 << shift).min(MESH_BACKOFF_MAX)
+}
+
+/// Record that the presence `uid` was refused for lost membership at `now`.
+pub(in crate::recv::dispatch) fn note_mesh_backoff(
+    map: &mut HashMap<String, (Instant, u32)>,
+    uid: &str,
+    now: Instant,
+) {
+    let level = map.get(uid).map_or(0, |(_, l)| *l).saturating_add(1);
+    map.insert(uid.to_string(), (now + mesh_backoff_delay(level), level));
+}
+
+/// Forget backoff entries that ended long enough ago that the next refusal
+/// would start over anyway (bounds the map against rotating uids).
+pub(in crate::recv::dispatch) fn prune_mesh_backoff(
+    map: &mut HashMap<String, (Instant, u32)>,
+    now: Instant,
+) {
+    map.retain(|_, (until, _)| now < *until + MESH_BACKOFF_MAX);
+}
+
+/// Whether adopting the presence `uid` from an access channel waits for now.
+pub(in crate::recv::dispatch) fn mesh_backoff_active(
+    map: &HashMap<String, (Instant, u32)>,
+    uid: Option<&str>,
+    now: Instant,
+) -> bool {
+    uid.and_then(|u| map.get(u)).is_some_and(|(until, _)| now < *until)
+}
+
+
+#[cfg(test)]
+mod mesh_backoff_tests {
+    use super::{mesh_backoff_active, mesh_backoff_delay, note_mesh_backoff, MESH_BACKOFF_MAX};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    #[test]
+    fn refused_presences_wait_longer_each_time_up_to_the_cap() {
+        assert_eq!(mesh_backoff_delay(1), Duration::from_secs(30));
+        assert_eq!(mesh_backoff_delay(2), Duration::from_secs(60));
+        assert_eq!(mesh_backoff_delay(3), Duration::from_secs(120));
+        assert_eq!(mesh_backoff_delay(40), MESH_BACKOFF_MAX);
+        let now = super::Instant::now();
+        let mut m = HashMap::new();
+        assert!(!mesh_backoff_active(&m, Some("u"), now));
+        note_mesh_backoff(&mut m, "u", now);
+        assert!(mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(29)));
+        assert!(!mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(30)));
+        note_mesh_backoff(&mut m, "u", now);
+        assert!(mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(59)));
+        assert!(!mesh_backoff_active(&m, Some("v"), now));
+        assert!(!mesh_backoff_active(&m, None, now));
+        // Entries are pruned once they ended a full cap ago.
+        super::prune_mesh_backoff(&mut m, now + Duration::from_secs(59));
+        assert!(m.contains_key("u"));
+        super::prune_mesh_backoff(&mut m, now + Duration::from_secs(60) + MESH_BACKOFF_MAX);
+        assert!(m.is_empty());
+    }
+}

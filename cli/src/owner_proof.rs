@@ -23,7 +23,8 @@ use filament_peerloop::access_store::{
     AccessLock, DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_MESH_JOIN_BUNDLE_BYTES,
     MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
     bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_bundle_sealed_len,
-    mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs,
+    mesh_join_ack_mac, mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac,
+    now_utc_secs,
     is_owner_enrolled, open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
     verify_mesh_join_challenge_mac, verify_mesh_join_proof,
 };
@@ -54,6 +55,9 @@ const PENDING_FILE: &str = "pending.json";
 const WEBAUTHN_COUNTERS_FILE: &str = "webauthn-counters.json";
 
 const DEFAULT_FAIL_CLOSED_WINDOW_SECS: u64 = 86_400;
+
+/// Shown after `setup --phrase-out`: the file is the root of the mesh.
+pub(crate) const PHRASE_OUT_NOTICE: &str = "  Copy the phrase to paper or a password manager now, then delete that file: whoever reads it can sign as you, for every device.";
 
 // ---- Pure Core --------------------------------------------------------------
 
@@ -102,6 +106,20 @@ pub(crate) struct PendingEntry {
     /// device said its name was). Self-declared by whoever queued it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+    /// When it was queued (unix seconds), shown at review as its age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_at: Option<u64>,
+}
+
+/// What a reviewer reads under a pending item: its note, and how long ago it
+/// was queued (a join enrolment queued a day ago may name a code long expired).
+pub(crate) fn pending_note(e: &PendingEntry, now: u64) -> Option<String> {
+    let age = e.queued_at.map(|t| format!("queued {}", format_last_heard_ago(t.max(1), now)));
+    match (e.note.as_deref(), age) {
+        (Some(n), Some(a)) => Some(format!("{n}; {a}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, a) => a,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +201,7 @@ pub(crate) fn build_pending_entry(
         kind: kind.name().to_string(),
         body_cbor_hex: hex::encode(body_bytes),
         note: None,
+        queued_at: Some(now_utc_secs()),
     })
 }
 
@@ -214,7 +233,7 @@ pub(crate) fn build_batch_plan(
     for e in entries {
         items.push(decode_pending_entry(e)?);
         queuers.push(e.queued_by_name.clone());
-        notes.push(e.note.clone());
+        notes.push(pending_note(e, now_utc_secs()));
     }
     let batch_object = batch::batch(&items).map_err(|e| match e {
         tunlion_owner_proof::Error::BatchCredential => err(ExitKind::Denied, e.to_string()),
@@ -275,7 +294,9 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         }
         Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
         Object::CredRm { key } => format!("remove credential {}", cred_id(key)),
-        Object::Enrol { device, until } => format!("enrol {} ({})", short_dev(device), fmt_until(*until)),
+        // The full key: the person confirming compares it with the joining
+        // device's own screen.
+        Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
         Object::Remove { device } => format!("remove device {}", short_dev(device)),
         Object::Freeze { device } => format!("freeze {}", short_dev(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
@@ -757,18 +778,8 @@ fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     norm_cand.starts_with(&norm_dir)
 }
 
-fn read_prompt_line(prompt: &str) -> Result<String> {
-    let mut err_out = std::io::stderr().lock();
-    err_out.write_all(prompt.as_bytes())?;
-    err_out.flush()?;
-    drop(err_out);
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
-}
-
 fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
-    let ans = read_prompt_line(prompt)?;
+    let ans = crate::prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
     }
@@ -843,7 +854,7 @@ pub(crate) fn sign_with_owner_auth(
             }
         }
         let words = Zeroizing::new(
-            crate::platform::read_secret_line("  Enter 12-word recovery phrase: ")?,
+            crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
         );
         let phrase = RecoveryPhrase::parse(&words)
             .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
@@ -1181,6 +1192,88 @@ const QUEUED_CLAIM_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn is_queued_claim(c: &StoredJoinCode) -> bool {
     c.claimed_by.is_some() && c.claim_token.as_deref() == Some(QUEUED_CLAIM_TOKEN)
+}
+
+/// How often an unacknowledged join bundle is sent again, and how long the
+/// owner keeps trying before it reports the device as not delivered.
+pub(crate) const BUNDLE_RESEND_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const BUNDLE_DELIVERY_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a joiner stays after acknowledging, to answer a resent bundle
+/// whose first acknowledgement was lost.
+pub(crate) const JOIN_ACK_LINGER: Duration = Duration::from_secs(6);
+
+/// A sealed join bundle on its way to one joiner (signaling peer `peer`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BundleDelivery {
+    pub(crate) peer: String,
+    /// Names this exact bundle; the joiner computes it from the bytes it
+    /// received and its acknowledgement repeats it.
+    pub(crate) id: String,
+    /// The MAC the acknowledgement must carry (hex): under the code's MAC key,
+    /// over the joiner's nonce, its device key and `id`.
+    pub(crate) ack_mac: [u8; 32],
+    pub(crate) acked: bool,
+}
+
+/// The name of one sealed bundle: a hash of its nonce and ciphertext. Pure.
+pub(crate) fn bundle_id(nonce: &[u8; 12], ct: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tunlion/mesh-join-bundle-id/v1\0");
+    h.update(nonce);
+    h.update(ct);
+    hex::encode(&h.finalize()[..16])
+}
+
+/// Constant-time comparison of two MACs: the time taken does not depend on
+/// where they differ.
+fn mac_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Mark the delivery an acknowledgement is for: from that joiner, naming that
+/// bundle, with the MAC only the joiner can make. Anything else binds
+/// nothing. Pure.
+pub(crate) fn bind_join_ack(deliveries: &mut [BundleDelivery], from: &str, data: &Value) -> bool {
+    if data["type"].as_str() != Some("mesh-join-ack") {
+        return false;
+    }
+    let Some(id) = data["bundle"].as_str() else { return false };
+    let Some(mac) = data["mac"].as_str() else { return false };
+    let Ok(mac) = decode_hex_fixed::<32>(mac, "mac") else { return false };
+    match deliveries
+        .iter_mut()
+        .find(|d| d.peer == from && d.id == id && mac_eq(&d.ack_mac, &mac))
+    {
+        Some(d) => {
+            d.acked = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Which deliveries to send again when the resend interval has passed. Pure.
+pub(crate) fn bundles_to_resend(deliveries: &[BundleDelivery], since_last_send: Duration) -> Vec<usize> {
+    if since_last_send < BUNDLE_RESEND_EVERY {
+        return Vec::new();
+    }
+    deliveries.iter().enumerate().filter(|(_, d)| !d.acked).map(|(i, _)| i).collect()
+}
+
+/// When a joiner that activated at `activated_at` may leave, given a copy
+/// acknowledged at `now`: a quiet spell after the last copy, but never later
+/// than the owner's whole resend window plus one spell, however long copies
+/// keep coming. Pure.
+pub(crate) fn joiner_linger_until(activated_at: Instant, now: Instant) -> Instant {
+    (now + JOIN_ACK_LINGER).min(activated_at + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER)
+}
+
+/// Whether a joiner that activated may stop: only after its linger, so a
+/// resent bundle (its acknowledgement lost) is still answered. Pure.
+pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, now: Instant) -> bool {
+    activated && linger_until.is_some_and(|t| now >= t)
 }
 
 /// Turn this run's claims into queued claims: still bound to the same device,
@@ -1627,7 +1720,7 @@ pub(crate) async fn setup_cmd(
         ui::say("  1. Send files (recommended)  [default]");
         ui::say("  2. Files and shared folders");
         ui::say("  3. Everything, including shell (homelabs)");
-        let ans = read_prompt_line("  Choice [1]: ")?;
+        let ans = crate::prompt_line("  Choice [1]: ")?;
         if ans.is_empty() {
             Posture::Files
         } else {
@@ -1641,7 +1734,7 @@ pub(crate) async fn setup_cmd(
         let p = match phrase_file {
             Some(ref path) => read_phrase_input(path)?,
             None => {
-                let words = Zeroizing::new(crate::platform::read_secret_line(
+                let words = Zeroizing::new(crate::prompt_secret(
                     "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
                 )?);
                 RecoveryPhrase::parse(&words)
@@ -1685,7 +1778,7 @@ pub(crate) async fn setup_cmd(
             ui::critical(&format!("  {line}"));
         }
         ui::critical("");
-        let _ = read_prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
+        let _ = crate::prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
     }
 
     if let Some(ref n) = name {
@@ -1878,6 +1971,7 @@ pub(crate) async fn setup_cmd(
                 "status": "needs_join",
             })).collect::<Vec<_>>(),
             "legacy_key_present": legacy_key_present,
+            "phrase_out_notice": (phrase_out.is_some() && !resumed).then_some(PHRASE_OUT_NOTICE.trim()),
             "migrated_exposed": migration.exposed,
             "migrated_routes": migration.routes,
             "skipped_expose_peers": migration.skipped_expose_peers.iter().map(|(p, name)| json!({"port": p, "peer": name})).collect::<Vec<_>>(),
@@ -1894,6 +1988,7 @@ pub(crate) async fn setup_cmd(
         if let Some(ref out_path) = phrase_out {
             if !resumed {
                 ui::say(&format!("  phrase:   written once to {}", out_path.display()));
+                ui::say(&ui::paint(ui::Tone::Warn, PHRASE_OUT_NOTICE));
             }
         }
         if let Some(ref od) = owner_device_pub_hex {
@@ -2850,19 +2945,11 @@ pub(crate) async fn owner_cmd(
                 .ok();
             }
 
-            let remaining_codes = if to_deliver.is_empty() {
-                active_join_codes(&config_dir, now_utc_secs())?.len()
-            } else {
-                let used_list: Vec<(String, String)> = to_deliver
-                    .iter()
-                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
-                    .collect();
-                let remaining = burn_join_codes(&config_dir, &used_list, now_utc_secs())?;
-                let _ = crate::ctl::try_access_sync().await;
-                remaining
-            };
-
+            // Seal each bundle once; send it, and send it again until the
+            // joiner acknowledges THAT bundle or the deadline passes.
             let all_frames: Vec<Vec<u8>> = ps.store().iter().map(|(_, s)| s.encode()).collect();
+            let mut deliveries: Vec<BundleDelivery> = Vec::with_capacity(to_deliver.len());
+            let mut messages: Vec<Value> = Vec::with_capacity(to_deliver.len());
             for j in &to_deliver {
                 let (nonce, ct) = seal_mesh_join_bundle(
                     &slots[j.slot_idx].parsed,
@@ -2871,38 +2958,80 @@ pub(crate) async fn owner_cmd(
                     &j.device_pub,
                     &all_frames,
                 )?;
-                sio.emit(
-                    "signal",
-                    json!({
-                        "to": j.peer_id,
-                        "data": {
-                            "type": "mesh-join-bundle",
-                            "channel": j.channel,
-                            "nonce": hex::encode(nonce),
-                            "bundle": URL_SAFE_NO_PAD.encode(&ct),
-                        }
-                    }),
-                )
-                .await
-                .ok();
+                let id = bundle_id(&nonce, &ct);
+                messages.push(json!({
+                    "to": j.peer_id,
+                    "data": {
+                        "type": "mesh-join-bundle",
+                        "channel": j.channel,
+                        "nonce": hex::encode(nonce),
+                        "bundle": URL_SAFE_NO_PAD.encode(&ct),
+                    }
+                }));
+                let ack_mac = mesh_join_ack_mac(
+                    &slots[j.slot_idx].parsed,
+                    &j.joiner_nonce,
+                    &j.device_pub,
+                    &id,
+                );
+                deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, ack_mac, acked: false });
             }
-
-            // Linger briefly so joiners can acknowledge receipt of their sealed bundle.
-            let mut acked: BTreeSet<String> = BTreeSet::new();
-            let ack_deadline = Instant::now() + Duration::from_secs(5);
-            while acked.len() < to_deliver.len() && Instant::now() < ack_deadline {
-                let rem = ack_deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(rem, rx.recv()).await {
+            for m in &messages {
+                sio.emit("signal", m.clone()).await.ok();
+            }
+            let delivery_deadline = Instant::now() + BUNDLE_DELIVERY_DEADLINE;
+            let mut last_send = Instant::now();
+            while deliveries.iter().any(|d| !d.acked) && Instant::now() < delivery_deadline {
+                let wait = BUNDLE_RESEND_EVERY
+                    .min(delivery_deadline.saturating_duration_since(Instant::now()));
+                match tokio::time::timeout(wait, rx.recv()).await {
                     Ok(Some(Ev::Signal(v))) => {
-                        if v["data"]["type"].as_str() == Some("mesh-join-ack") {
-                            if let Some(from) = v["from"].as_str() {
-                                acked.insert(from.to_string());
-                            }
+                        if let Some(from) = v["from"].as_str() {
+                            bind_join_ack(&mut deliveries, from, &v["data"]);
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(Some(_)) | Err(_) => {}
+                    Ok(None) => break,
                 }
+                let resend = bundles_to_resend(&deliveries, last_send.elapsed());
+                if !resend.is_empty() {
+                    for i in resend {
+                        sio.emit("signal", messages[i].clone()).await.ok();
+                    }
+                    last_send = Instant::now();
+                }
+            }
+            let delivered: Vec<&VerifiedJoiner> = to_deliver
+                .iter()
+                .zip(&deliveries)
+                .filter(|(_, d)| d.acked)
+                .map(|(j, _)| *j)
+                .collect();
+            let undelivered: Vec<&VerifiedJoiner> = to_deliver
+                .iter()
+                .zip(&deliveries)
+                .filter(|(_, d)| !d.acked)
+                .map(|(j, _)| *j)
+                .collect();
+            // A delivered code is spent. An undelivered one stays reserved for
+            // its device: its Enrol is signed, so a rerun of `tunlion join`
+            // gets the bundle without signing again.
+            let reserve: Vec<(String, String)> = undelivered
+                .iter()
+                .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                .collect();
+            queue_join_code_claims(&config_dir, &reserve, &run_token, now_utc_secs())?;
+            let remaining_codes = if delivered.is_empty() {
+                active_join_codes(&config_dir, now_utc_secs())?.len()
+            } else {
+                let used_list: Vec<(String, String)> = delivered
+                    .iter()
+                    .map(|j| (slots[j.slot_idx].entry.id.clone(), device_id(&j.device_pub)))
+                    .collect();
+                burn_join_codes(&config_dir, &used_list, now_utc_secs())?
+            };
+            if !to_deliver.is_empty() {
+                let _ = crate::ctl::try_access_sync().await;
             }
 
             let details = |js: &[&VerifiedJoiner]| -> Vec<Value> {
@@ -2914,25 +3043,39 @@ pub(crate) async fn owner_cmd(
                 to_queue.iter().chain(to_wait.iter()).copied().collect();
             if json_output {
                 ui::json_out(&json!({
-                    "ok": true,
+                    "ok": undelivered.is_empty(),
                     "action": "accept-join",
                     "mesh_id": hash_id(&root),
-                    "enrolled_devices": to_deliver.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
-                    "enrolled_details": details(&to_deliver),
+                    "enrolled_devices": delivered.iter().map(|j| device_id(&j.device_pub)).collect::<Vec<_>>(),
+                    "enrolled_details": details(&delivered),
+                    "undelivered_details": details(&undelivered),
                     "queued_details": details(&awaiting),
                     "newly_queued": queued_now.iter().map(device_id).collect::<Vec<_>>(),
                     "remaining_join_codes": remaining_codes,
                 }));
             } else {
-                if !to_deliver.is_empty() {
+                if !delivered.is_empty() {
                     ui::say(&format!(
                         "{} Enrolled {} device(s)",
                         ui::paint(ui::Tone::Ok, "ok"),
-                        to_deliver.len()
+                        delivered.len()
                     ));
-                    for j in &to_deliver {
+                    for j in &delivered {
                         ui::say(&format!("  enrolled: {} ({})", j.name, device_id(&j.device_pub)));
                     }
+                }
+                if !undelivered.is_empty() {
+                    ui::say(&format!(
+                        "{} {} device(s) did not confirm their bundle; they may not have received it:",
+                        ui::paint(ui::Tone::Warn, "unconfirmed"),
+                        undelivered.len()
+                    ));
+                    for j in &undelivered {
+                        ui::say(&format!("  {} ({})", j.name, device_id(&j.device_pub)));
+                    }
+                    ui::say("  Each is already enrolled in your mesh. If one did not join, run `tunlion join <code>`");
+                    ui::say("  on it again with `tunlion owner accept-join` running here (its code stays reserved");
+                    ui::say("  for it); if it joined, nothing is left to do. If it should not be a member, remove it.");
                 }
                 if !awaiting.is_empty() {
                     ui::say(&format!(
@@ -2950,6 +3093,10 @@ pub(crate) async fn owner_cmd(
                         "  pending:  {remaining_codes} join code(s) still open"
                     ));
                 }
+            }
+            if !undelivered.is_empty() {
+                // Said above (or in the JSON): exit as a delivery that did not land.
+                return Err(crate::exit_codes::reported(ExitKind::Network));
             }
             Ok(())
         }
@@ -3007,8 +3154,18 @@ pub(crate) async fn join_mesh_cmd(
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut activated_frames_len = 0usize;
     let mut enrolled_by_owner = false;
+    // The bundle we activated from, and when we may leave: we stay a few
+    // seconds to acknowledge it again if the owner resends (the first
+    // acknowledgement can be lost).
+    let mut activated_bundle: Option<(String, String)> = None;
+    let mut linger_until: Option<Instant> = None;
+    let mut activated_at: Option<Instant> = None;
+    // Why the last bundle received was not taken, if one was refused.
+    let mut last_bundle_refusal: Option<String> = None;
 
-    while started.elapsed() < deadline && !enrolled_by_owner {
+    while (started.elapsed() < deadline || enrolled_by_owner)
+        && !joiner_may_leave(enrolled_by_owner, linger_until, Instant::now())
+    {
         tokio::select! {
             _ = tick.tick() => {
                 if !joined {
@@ -3111,47 +3268,96 @@ pub(crate) async fn join_mesh_cmd(
                                 ));
                             }
                             Some("mesh-join-bundle") => {
+                                // A frame that does not decode, open or verify
+                                // is dropped unacknowledged and the wait goes
+                                // on: whoever sent it, it changes nothing.
+                                // The reason is kept for the timeout message.
+                                let opened = (|| -> Result<(String, [u8; 12], Vec<u8>)> {
+                                    let nonce = decode_hex_fixed::<12>(
+                                        data["nonce"].as_str().unwrap_or_default(),
+                                        "nonce",
+                                    )?;
+                                    let ct_b64 = data["bundle"].as_str().unwrap_or_default();
+                                    let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
+                                    if ct_b64.len() > max_b64_len {
+                                        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
+                                    }
+                                    let ct = URL_SAFE_NO_PAD
+                                        .decode(ct_b64)
+                                        .context("decode mesh join bundle")?;
+                                    // Named here from the bytes received,
+                                    // never by the sender.
+                                    Ok((bundle_id(&nonce, &ct), nonce, ct))
+                                })();
+                                let (id, nonce, ct) = match opened {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        // Only a frame from the device that
+                                        // showed the code says why the join
+                                        // ended; a stranger's is just dropped.
+                                        if owner_nonce_for_peer.contains_key(&from) {
+                                            last_bundle_refusal = Some(format!("{e:#}"));
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let ack = json!({
+                                    "to": from,
+                                    "data": {
+                                        "type": "mesh-join-ack",
+                                        "channel": channel,
+                                        "bundle": id,
+                                        "mac": hex::encode(mesh_join_ack_mac(&code, &joiner_nonce, &self_dev, &id)),
+                                    },
+                                });
+                                if let Some((ref peer, ref got)) = activated_bundle {
+                                    // A resend of the bundle we already hold:
+                                    // acknowledge it again and stay until the
+                                    // copies stop for a quiet spell.
+                                    if *peer == from && *got == id {
+                                        let _ = sio.emit("signal", ack).await;
+                                        if let Some(at) = activated_at {
+                                            linger_until = Some(joiner_linger_until(at, Instant::now()));
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
                                     continue;
                                 };
-                                let nonce = decode_hex_fixed::<12>(
-                                    data["nonce"].as_str().unwrap_or_default(),
-                                    "nonce",
-                                )?;
-                                let ct_b64 = data["bundle"].as_str().unwrap_or_default();
-                                let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
-                                if ct_b64.len() > max_b64_len {
-                                    bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
-                                }
-                                let ct = URL_SAFE_NO_PAD
-                                    .decode(ct_b64)
-                                    .context("decode mesh join bundle")?;
-                                let frames = open_mesh_join_bundle(
+                                let activated = open_mesh_join_bundle(
                                     &code,
                                     &ononce,
                                     &joiner_nonce,
                                     &self_dev,
                                     &nonce,
                                     &ct,
-                                )?;
-                                let verifier = OwnerVerifier::tunlion();
-                                let _ps = activate_from_join_bundle(
-                                    &config_dir,
-                                    &self_dev,
-                                    code.root,
-                                    &frames,
-                                    now_utc_secs(),
-                                    &verifier,
-                                )?;
-                                activated_frames_len = frames.len();
+                                )
+                                .and_then(|frames| {
+                                    let verifier = OwnerVerifier::tunlion();
+                                    activate_from_join_bundle(
+                                        &config_dir,
+                                        &self_dev,
+                                        code.root,
+                                        &frames,
+                                        now_utc_secs(),
+                                        &verifier,
+                                    )?;
+                                    Ok(frames.len())
+                                });
+                                match activated {
+                                    Ok(n) => activated_frames_len = n,
+                                    Err(e) => {
+                                        last_bundle_refusal = Some(format!("{e:#}"));
+                                        continue;
+                                    }
+                                }
                                 enrolled_by_owner = true;
-                                let _ = sio.emit(
-                                    "signal",
-                                    json!({
-                                        "to": from,
-                                        "data": { "type": "mesh-join-ack", "channel": channel },
-                                    }),
-                                ).await;
+                                let _ = sio.emit("signal", ack).await;
+                                activated_bundle = Some((from.clone(), id));
+                                let now = Instant::now();
+                                activated_at = Some(now);
+                                linger_until = Some(joiner_linger_until(now, now));
                             }
                             _ => {}
                         }
@@ -3167,6 +3373,12 @@ pub(crate) async fn join_mesh_cmd(
     }
 
     if !enrolled_by_owner {
+        if let Some(why) = last_bundle_refusal {
+            return Err(err(
+                ExitKind::Denied,
+                &format!("a join bundle arrived but was not taken ({why}); nothing was joined"),
+            ));
+        }
         return Err(err(
             ExitKind::Network,
             "timed out waiting for owner to accept join code; check that `tunlion owner accept-join` is running with matching code",
@@ -3209,7 +3421,8 @@ pub(crate) async fn pending_cmd(
                 .iter()
                 .map(|e| Ok((decode_pending_entry(e)?, e.queued_by_name.clone())))
                 .collect::<Result<_>>()?;
-            let notes: Vec<Option<String>> = entries.iter().map(|e| e.note.clone()).collect();
+            let now = now_utc_secs();
+            let notes: Vec<Option<String>> = entries.iter().map(|e| pending_note(e, now)).collect();
             let raw_items: Vec<BatchItem> = items.iter().map(|(i, _)| i.clone()).collect();
             let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
 
@@ -4242,5 +4455,101 @@ mod tests {
         assert_eq!(format_last_heard_ago(700, 1000), "5m ago");
         assert_eq!(format_last_heard_ago(1000, 8200), "2h ago");
         assert_eq!(format_last_heard_ago(1000, 1000 + 3 * 86_400), "3d ago");
+    }
+
+    #[test]
+    fn pending_review_shows_full_enrol_keys_and_entry_age() {
+        let dev = [0x5a; 32];
+        assert!(describe_object(&Object::Enrol { device: dev, until: None }).contains(&device_id(&dev)));
+        let mut e = build_pending_entry(&Object::Enrol { device: dev, until: None }, dev, None).unwrap();
+        e.note = Some("join code; the device calls itself ci".into());
+        e.queued_at = Some(1_000);
+        assert_eq!(
+            pending_note(&e, 1_000 + 2 * 86_400).as_deref(),
+            Some("join code; the device calls itself ci; queued 2d ago")
+        );
+        e.note = None;
+        assert_eq!(pending_note(&e, 1_000 + 7200).as_deref(), Some("queued 2h ago"));
+        e.queued_at = None;
+        assert_eq!(pending_note(&e, 5), None);
+    }
+
+    #[test]
+    fn joiner_drops_a_bundle_it_cannot_take_and_keeps_waiting() {
+        // identity_expose_model: a frame that fails the receiver's check is
+        // dropped unacknowledged (P5). The joiner's bundle arm records the
+        // reason and continues; it does not return on open or activate.
+        // A Windows checkout has CRLF line endings.
+        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
+        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
+        let start = code.find(concat!("let opened = (|| -> Result<(String, [u8; 12], ", "Vec<u8>)>")).unwrap();
+        let end = start + code[start..].find("activated_bundle = Some((from.clone(), id));").unwrap();
+        let arm = &code[start..end];
+        let after_closure = &arm[arm.find("})();").unwrap()..];
+        assert_eq!(after_closure.matches("last_bundle_refusal = Some").count(), 2);
+        assert!(!after_closure.contains(")?;\n                                let verifier"));
+        assert!(!after_closure.contains("bail!("));
+        let open_at = after_closure.find("open_mesh_join_bundle(").unwrap();
+        assert!(after_closure[open_at..].starts_with("open_mesh_join_bundle(") && !after_closure[open_at..after_closure.find(".and_then(").unwrap()].contains("?"));
+        // A re-acknowledged copy extends the stay.
+        let r = after_closure.find("A resend of the bundle we already hold").unwrap();
+        let reack = &after_closure[r..r + after_closure[r..].find("continue;").unwrap()];
+        assert!(reack.contains("linger_until = Some(joiner_linger_until(at, Instant::now()))"));
+        // A refusal from a stranger is not recorded: the first is guarded.
+        let first = &after_closure[..after_closure.find("last_bundle_refusal = Some").unwrap()];
+        assert!(first.trim_end().ends_with("if owner_nonce_for_peer.contains_key(&from) {"));
+    }
+
+    #[test]
+    fn join_bundle_delivery_needs_a_bound_ack_resends_and_lingers() {
+        let code = MeshJoinCode { root: [1; 32], secret: [2; 16] };
+        let (jn1, jn2) = ([3u8; 32], [4u8; 32]);
+        let (dev1, dev2) = ([5u8; 32], [6u8; 32]);
+        let raw = |jn: &[u8; 32], dev: &[u8; 32], id: &str| mesh_join_ack_mac(&code, jn, dev, id);
+        let mac = |jn: &[u8; 32], dev: &[u8; 32], id: &str| hex::encode(raw(jn, dev, id));
+        let mut ds = vec![
+            BundleDelivery { peer: "p1".into(), id: "b1".into(), ack_mac: raw(&jn1, &dev1, "b1"), acked: false },
+            BundleDelivery { peer: "p2".into(), id: "b2".into(), ack_mac: raw(&jn2, &dev2, "b2"), acked: false },
+        ];
+        // A MAC that is not 32 bytes of hex binds nothing.
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": "zz"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1", "mac": &mac(&jn1, &dev1, "b1")[..62]})));
+        assert!(mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b1")));
+        assert!(!mac_eq(&raw(&jn1, &dev1, "b1"), &raw(&jn1, &dev1, "b2")));
+        let ack = |id: &str, m: &str| json!({"type": "mesh-join-ack", "bundle": id, "mac": m});
+        // Unbound acknowledgements bind nothing: no id, no MAC, another
+        // bundle's id, the right id from another peer, a MAC made by another
+        // joiner or over another id, or another message type.
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "mac": mac(&jn1, &dev1, "b1")})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b2", &mac(&jn2, &dev2, "b2"))));
+        assert!(!bind_join_ack(&mut ds, "p2", &ack("b1", &mac(&jn1, &dev1, "b1"))));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn2, &dev2, "b1"))));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b2"))));
+        assert!(!bind_join_ack(
+            &mut ds,
+            "p1",
+            &json!({"type": "mesh-join-pending", "bundle": "b1", "mac": mac(&jn1, &dev1, "b1")})
+        ));
+        assert!(ds.iter().all(|d| !d.acked), "nothing reported delivered without its ack");
+        // Unacked bundles are sent again once the interval passed, not before.
+        assert!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY / 2).is_empty());
+        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![0, 1]);
+        assert!(bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b1"))));
+        assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![1]);
+        // A joiner that activated stays until its linger passes.
+        let now = Instant::now();
+        assert!(!joiner_may_leave(false, None, now));
+        assert!(!joiner_may_leave(true, Some(now + JOIN_ACK_LINGER), now));
+        assert!(joiner_may_leave(true, Some(now), now));
+        // Each copy moves the stay a quiet spell on, up to a hard cap.
+        assert_eq!(joiner_linger_until(now, now), now + JOIN_ACK_LINGER);
+        let late = now + BUNDLE_DELIVERY_DEADLINE;
+        assert_eq!(joiner_linger_until(now, late), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
+        let later = now + Duration::from_secs(3600);
+        assert_eq!(joiner_linger_until(now, later), now + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER);
+        // Bundle ids name the exact bytes.
+        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
+        assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));
     }
 }

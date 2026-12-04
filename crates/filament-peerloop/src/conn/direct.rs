@@ -1907,7 +1907,7 @@ impl Conn {
         t: Arc<dyn Transport>,
         name: &str,
         secret: &str,
-        route: &'static str,
+        route: String,
     ) -> bool {
         let Some(source) = t.source_id() else {
             return false;
@@ -1937,7 +1937,7 @@ impl Conn {
                 lan_binding: None,
                 presence: Presence::Ready,
                 direct: true,
-                direct_route: route,
+                direct_route: route.to_string(),
                 established_at: Some(Instant::now()),
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
@@ -2229,7 +2229,7 @@ impl Conn {
                 existing.transport = Some(t);
             }
             existing.direct = true;
-            existing.direct_route = route;
+            existing.direct_route = route.to_string();
             existing.generation = generation;
             existing.source = source;
             existing.attempt = Some(attempt);
@@ -2348,7 +2348,7 @@ impl Conn {
                     lan_binding,
                     presence: Presence::Ready,
                     direct: true,
-                    direct_route: route,
+                    direct_route: route.to_string(),
                     established_at: Some(Instant::now()),
                     // Same pid, same far-end process: what it said it is stays true.
                     peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),

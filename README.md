@@ -2,9 +2,16 @@
 
 > Tunlion grew out of an earlier project called filament. It is a separate tool now, with its own config, service, and command names, so the two can be installed side by side.
 
-**Say a code, get a shell on your machine from any browser.** Give anyone access to your machine by saying a one-time code. They need a browser, not an account. Access expires when you say, and no company in the middle holds the keys.
+**Your own private network, like Tailscale, but with no account and no company in the middle.** And the easiest way to let someone else in: they open a browser, you say a code, and access ends by itself.
+
+- **Guests need nothing installed and no account:** a browser and a spoken one-time code are enough.
+- **Access ends on its own:** grants carry an expiry, and you can revoke any device. Freezing a lost device is coming (see below).
+- **Keys for AI agents and CI:** `tunlion add --for runner` gives a short-lived box its own scoped, expiring key instead of your SSH key.
+- **No account, self-hostable, MIT-licensed clients.**
 
 **Live:** [tunlion.autumated.com](https://tunlion.autumated.com)
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Abdk4Moura/tunlion?quickstart=1)
 
 ## 15-second demo
 
@@ -89,7 +96,7 @@ Every command that matters to a script supports `--json` and documented exit cod
 - **Self-hostable stack:** Flask-SocketIO signaling, optional Redis, and coturn in [deploy/](deploy/README.md).
 
 **Coming (in progress):**
-- **Two-layer access with passkey owner proof:** keep device-layer access frictionless while requiring passkeys or security keys for fleet-wide owner actions.
+- **Two-layer access with passkey owner proof:** keep device-layer access frictionless while requiring passkeys or security keys for fleet-wide owner actions such as freezing a lost device.
 - **Mesh-backed auth keys:** short (~35 character) enrollment keys with no central server.
 - **Groups, fleet posture, and access requests:** per-group rules, a stateful inbound network filter, and one-tap temporary access requests.
 - **Native desktop window:** unified desktop UI for devices, rules, and requests.
@@ -110,7 +117,7 @@ browser ── REST /api/* ─────────► Flask ── serves Re
 CLI ─────► direct QUIC ─────────► other CLI (files + shell + ports + L3 overlay)
 ```
 
-The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [deploy/README.md](deploy/README.md).
+The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [deploy/README.md](deploy/README.md). Check live hosted signaling and relay status at [status.tunlion.autumated.com](https://status.tunlion.autumated.com).
 
 ## Layout
 
@@ -137,6 +144,8 @@ cd frontend && npm install && npm run dev
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/CODE-MAP.md](docs/CODE-MAP.md) for a map of crates, directories, and entry points.
+
+To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS Code dev container: the Rust toolchain, mold, Node 22 and Python come preinstalled and the CLI's dependencies are prebuilt. See [docs/DEVCONTAINER.md](docs/DEVCONTAINER.md).
 
 **How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
 

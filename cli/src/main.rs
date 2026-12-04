@@ -560,6 +560,19 @@ mod test_hooks {
 
 
 
+/// Whether the flags alone rule out every question this run could ask.
+///
+/// `--yes` on `join` is in this set (#925). The person or agent holding a code
+/// or an invitation decided by running the command, so the join takes the
+/// answers a script gets: it joins without "Press Enter to join", and it does
+/// not install a background service it was not asked for. On a terminal it
+/// used to stop at "Keep this device reachable...?", which hangs once output is
+/// redirected. Every other prompt a join can reach already has a script answer,
+/// so this adds no new path: a `--yes` join is the `</dev/null` join.
+pub(crate) fn opts_out_of_prompts(cli: &Cli) -> bool {
+    cli.no_interactive || cli.json || (cli.yes && matches!(cli.cmd, Some(Cmd::Join { .. })))
+}
+
 /// App-wide UI capability resolved once from flags + env. Controls how every
 /// command renders: interactive vs steer, human vs JSON, color vs plain.
 pub struct UiCapability {
@@ -572,8 +585,7 @@ pub struct UiCapability {
 impl UiCapability {
     pub(crate) fn from_cli(cli: &Cli) -> Self {
         let interactive = std::io::stdin().is_terminal()
-            && !cli.no_interactive
-            && !cli.json
+            && !opts_out_of_prompts(cli)
             && std::env::var_os("TUNLION_NONINTERACTIVE").is_none();
         let color = match cli.color.as_deref() {
             Some("always") => true,
@@ -610,12 +622,8 @@ impl UiCapability {
                     anyhow::bail!("cancelled");
                 }
             } else {
-                use std::io::Write;
-                eprint!("{action} [y/N] ");
-                let _ = std::io::stderr().flush();
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line).ok();
-                if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                let line = prompt_line(&format!("{action} [y/N] ")).unwrap_or_default();
+                if !matches!(line.to_ascii_lowercase().as_str(), "y" | "yes") {
                     anyhow::bail!("cancelled");
                 }
             }
@@ -1197,13 +1205,26 @@ pub(crate) use dlog;
 
 
 
+/// Ask one line on stderr and return it trimmed. Esc and end of input are a
+/// cancel (an error); Ctrl-C exits 130 like the signal would.
 fn prompt_line(prompt: &str) -> Result<String> {
-    use std::io::Write;
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    answer_line(prompt, false)
+}
+
+/// [`prompt_line`] with nothing echoed, for secrets.
+pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
+    answer_line(prompt, true)
+}
+
+fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
+    match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
+        codeentry::LineAnswer::Line(line) => Ok(line.trim().to_string()),
+        codeentry::LineAnswer::Cancelled => Err(policy::cancelled()),
+        codeentry::LineAnswer::Interrupted => {
+            codeentry::leave_alt_screen();
+            exit_codes::interrupted_exit(exit_codes::INTERRUPTED)
+        }
+    }
 }
 
 fn command_arg(value: &str) -> String {
@@ -1956,9 +1977,17 @@ fn main() -> std::process::ExitCode {
 }
 
 fn main_inner() -> std::process::ExitCode {
+    // First, while this is the only thread: take an auth key out of the
+    // environment so nothing started from here inherits it.
+    crate::authkey::take_from_env_before_threads();
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.
+    // The macOS network helper runs as root: route it before any start-up
+    // reads config, settings or the environment (platform/utun_helper.rs).
+    if let Some(code) = platform::network_helper_entry() {
+        return code;
+    }
     ui::mark_start();
     // Before anything draws: a classic Windows console interprets escapes only
     // once asked (see platform::enable_vt_output).

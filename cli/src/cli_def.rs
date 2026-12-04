@@ -39,6 +39,7 @@ COMMANDS
     up --install           the same, always-on (autostart at logon)
     up --detach            the same, detached in the background (no service manager)
     down                   stop the daemon
+    uninstall              remove the autostart (and the macOS network helper)
     logs                   follow the daemon's log (-f follows, ctrl-c detaches)
     reset                  wipe this machine's state (destructive)
   Devices
@@ -193,7 +194,8 @@ pub(crate) struct Cli {
     /// Auto-confirm prompts: down, reset, revoke, demote, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
     /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
-    /// prompts instead.
+    /// prompts instead. On join it means no questions at all: join now and
+    /// leave the background service off, as a script would.
     #[arg(short = 'y', long = "yes", global = true)]
     pub(crate) yes: bool,
     #[command(subcommand)]
@@ -576,21 +578,16 @@ pub(crate) enum Cmd {
         /// Drop directory (default: `tunlion config dir`, else ~/Tunlion)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Auth key to join with when this machine has no identity yet, then
-        /// serve in the same command. Read from this file (`-` for stdin), or
-        /// from TUNLION_AUTHKEY / TUNLION_INVITE when the flag is absent. The
-        /// key itself is never accepted on the command line: argv lands in
-        /// `ps` output and shell history. With an identity already present the
-        /// flag is ignored.
-        #[arg(long, value_name = "PATH")]
-        authkey_file: Option<PathBuf>,
-        /// Join a mesh with an auth key (a tlk_ token from `tunlion key
-        /// create`) when this device is in none, then serve. Also read from
-        /// --auth-key-file (`-` for stdin) or TUNLION_AUTH_KEY. Never printed
-        /// and never passed on to the daemon.
+        /// Join with a key, then serve: a tlk_ auth key (from `tunlion key
+        /// create`) joins your access mesh when this device is in none; an
+        /// invitation joins when this device has no identity yet. Prefer
+        /// `--auth-key-file -` (stdin) or TUNLION_AUTH_KEY: a key given here
+        /// shows in the process list while `up` runs. Never printed and never
+        /// passed on to the daemon.
         #[arg(long, value_name = "TOKEN", conflicts_with = "auth_key_file")]
         auth_key: Option<String>,
-        /// Read the auth key (tlk_ token) from this file, or `-` for stdin.
+        /// Read the key (a tlk_ auth key or an invitation) from this file, or
+        /// `-` for stdin.
         #[arg(long, value_name = "PATH")]
         auth_key_file: Option<PathBuf>,
         /// Serve a shell to ANY paired (proof-verified) device, with no per-device
@@ -661,6 +658,10 @@ pub(crate) enum Cmd {
     /// TUNLION_NONINTERACTIVE=1) there is nobody to ask, so pass `--yes`:
     ///   tunlion down --yes
     Down,
+    /// Remove what `up --install` set up: the autostart service and, on
+    /// macOS, the network helper (one sudo prompt; without a terminal, pass
+    /// --yes and it uses `sudo -n`).
+    Uninstall,
     /// Show the daemon's output: the journal when it runs as a systemd
     /// service, else {config}/daemon.log (written by `up --detach`), else the
     /// diagnostic timeline diag.jsonl as raw JSON lines.

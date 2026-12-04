@@ -464,10 +464,10 @@ pub(crate) async fn async_main() -> Result<()> {
     if cli.interactive && !std::io::stdin().is_terminal() {
         crate::bail_usage!("--interactive requires a terminal; remove it or provide every required option");
     }
-    if cli.interactive && (cli.no_interactive || cli.json) {
-        crate::bail_usage!("--interactive conflicts with --no-interactive and --json; pick one mode");
+    if cli.interactive && crate::opts_out_of_prompts(&cli) {
+        crate::bail_usage!("--interactive conflicts with --no-interactive, --json and join --yes; pick one mode");
     }
-    if cli.no_interactive || cli.json {
+    if crate::opts_out_of_prompts(&cli) {
         NO_INTERACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if cli.interactive {
@@ -1136,7 +1136,6 @@ pub(crate) async fn async_main() -> Result<()> {
             detach,
             userspace,
             dir,
-            authkey_file,
             auth_key,
             auth_key_file,
             shell,
@@ -1172,6 +1171,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::sshd::arm_ssh_ca_for_serving().await;
             }
             let daemon = up_daemon.unwrap_or_default();
+            // The environment no longer holds the key: main_inner took it
+            // before the runtime started (authkey::take_from_env_before_threads).
+            let key = crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?;
             up_cmd(
                 &server,
                 crate::up_logs::UpMode {
@@ -1183,8 +1185,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 &daemon,
                 dir,
                 &ui_caps,
-                authkey_file,
-                crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?,
+                key,
                 relay,
                 shell,
                 shell_only,
@@ -1214,6 +1215,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             down_cmd()
+        }
+        Cmd::Uninstall => {
+            crate::platform::ServiceHost::detect().uninstall();
+            crate::platform::network_helper_remove(&ui_caps)?;
+            crate::ui::say("  autostart removed");
+            Ok(())
         }
         Cmd::Logs { follow, tail } => logs_cmd(follow, tail).await,
         Cmd::Reset => reset_cmd(&ui_caps),
@@ -1551,7 +1558,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::identity_flow::join_guided(&ui_caps, &server, relay, name, to).await
             } else {
                 // No code, no file, nothing to prompt at: the key may be in the
-                // environment. `TUNLION_AUTHKEY=... tunlion join` is the
+                // environment. `TUNLION_AUTH_KEY=... tunlion join` is the
                 // scripted spelling, and it keeps the material out of argv.
                 let material = if invite_file.is_none() && invite_fd.is_none() {
                     crate::authkey::from_env_or_file(None)?
