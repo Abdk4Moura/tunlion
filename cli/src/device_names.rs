@@ -278,7 +278,6 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             add_passkey,
             passkey_label,
             join_codes,
-            mesh_name,
         } => Cmd::Setup {
             posture,
             name: name.map(|n| normalize_new_name(&n)).transpose()?,
@@ -289,7 +288,6 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             add_passkey,
             passkey_label,
             join_codes,
-            mesh_name,
         },
         Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key } => {
             let to = opt(to, &mut known)?;

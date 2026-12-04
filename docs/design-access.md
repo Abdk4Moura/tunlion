@@ -381,11 +381,19 @@ Connect with Ana's laptop
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
   - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    `<device>.<mesh name>` (`ssh dovm.lion` for a mesh named `lion`). The mesh name is an owner-signed, local-only
-    choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
-    answers these names from a DNS stub. The OS sends it only the mesh domain
-    (split DNS, routing only) and searches `b.<mesh name>`: a bare `printer`
-    reaches the stub as `printer.b.<mesh name>`. No device may be named `b`.
+    `<device>.<mesh label>` (`ssh dovm.aerukz4jvp`). The mesh label is the
+    10-character label of section 20: the first 50 bits of the mesh root (the
+    genesis credential's fingerprint) in base32. Every member's store is
+    built on that root, so every device of the mesh computes the same label
+    with nothing to set up, and it changes only with a new genesis. Before
+    `tunlion setup` there is no root and no label; the label appears at setup
+    (or at a join) and never changes after. The owner may add an alias
+    (`tunlion set mesh-name lion`, an owner-signed, local-only `MeshName`,
+    section 14): `dovm.lion` then resolves alongside `dovm.aerukz4jvp`, never
+    instead of it. The daemon answers these names from a DNS stub. The OS
+    sends it only the label and alias domains (split DNS, routing only) and
+    searches `b.<mesh label>`: a bare `printer` reaches the stub as
+    `printer.b.<mesh label>`. No device may be named `b`.
     Nothing is written to `/etc/hosts` or `resolv.conf`, on any system.
     - **Linux** registers through systemd-resolved, per link. A root daemon
       may; the system service (`tunlion up --install`) runs as the user, and
@@ -397,20 +405,17 @@ Connect with Ana's laptop
       tunlion's own commands (the proxy, `tunlion ssh`), and `tunlion doctor`
       says why and how to get them system-wide.
     - **macOS** uses one volatile dynamic-store key, through the network
-      helper when not root.
-    - **Windows** adds one NRPT rule (the mesh name to the stub) and sets
-      `b.<mesh name>` as the adapter's connection-specific suffix. This needs
+      helper when not root. The helper takes one domain, so macOS registers
+      the label; the alias works there through tunlion's own commands.
+    - **Windows** adds one NRPT rule per domain (the label and the alias, to the stub) and sets
+      `b.<mesh label>` as the adapter's connection-specific suffix. This needs
       administrator rights (the service). Stop and `tunlion uninstall` remove
       the rule, and a start removes one a crashed run left.
     - **Android** gives the VPN builder the stub as its DNS server and
-      `b.<mesh name>` as a search domain. Android has no split DNS for a VPN,
+      `b.<mesh label>` as a search domain. Android has no split DNS for a VPN,
       so there the stub forwards names outside the mesh to the underlying
       network's resolvers, over a socket the VPN does not capture.
-  - **The mesh name is asked at setup.** `tunlion setup` offers a friendly
-    name (Enter takes it) and `--mesh-name` sets one without asking.
-    `tunlion set mesh-name` changes it later. Until one is set, bare names
-    still work.
-  - **Choosing a mesh name online.** A mesh name is refused when the upstream
+  - **Choosing an alias online.** An alias is refused when the upstream
     DNS says it exists. Some home routers drop queries for unknown top-level
     domains while answering real ones. When the host's resolver gives no
     answer for the candidate but does answer a control query, the public

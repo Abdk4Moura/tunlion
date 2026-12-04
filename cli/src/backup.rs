@@ -49,7 +49,7 @@ pub async fn backup_cmd(
     }
 
     // Build the ssh command for rsync -e.
-    let peer_name = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer_name = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let mut ssh_cmd = crate::platform::command("ssh");
     ssh_cmd
         .arg("-o").arg(format!("IdentityFile={}", info.key_path.display()))

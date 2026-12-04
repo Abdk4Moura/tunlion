@@ -1,7 +1,9 @@
-//! `tunlion set mesh-name <name>`: the mesh's own name for its devices, so a
-//! device answers as `<device>.<name>` as well as by its bare name. One
-//! owner-signed object for the whole mesh, queued like every owner change and
-//! signed by `tunlion pending confirm`. Local: never published anywhere.
+//! `tunlion set mesh-name <name>`: an optional alias for the mesh, so a device
+//! answers as `<device>.<name>` as well as `<device>.<mesh label>` and its bare
+//! name. The label (from the mesh root) always resolves; the alias never
+//! replaces it. One owner-signed object for the whole mesh, queued like every
+//! owner change and signed by `tunlion pending confirm`. Local: never
+//! published anywhere.
 
 use anyhow::Result;
 use filament_peerloop::l3::dns::{self, Upstream};
@@ -50,56 +52,6 @@ pub(crate) fn check(name: &str, unchecked: bool) -> std::result::Result<String, 
     }
 }
 
-/// Friendly mesh names `tunlion setup` offers, in order.
-const SUGGESTIONS: &[&str] = &["lion", "den", "pride", "savanna", "burrow"];
-
-/// The first suggestion that passes the pure rules and is not one of
-/// `refused`. Pure.
-pub(crate) fn suggestion(refused: &[String]) -> Option<&'static str> {
-    SUGGESTIONS.iter().copied().find(|s| dns::mesh_name_problem(s).is_none() && !refused.iter().any(|r| r == s))
-}
-
-/// `tunlion setup`: the mesh name to sign with the mesh. `--mesh-name` is
-/// checked and refused outright; interactively, a friendly name is offered
-/// (Enter takes it) and a refused one is asked again. Without either, or
-/// when the names cannot be checked (offline), none is set: bare names
-/// still work, and `tunlion set mesh-name` sets one later.
-pub(crate) fn choose_at_setup(arg: Option<&str>, interactive: bool) -> Result<Option<String>> {
-    if let Some(a) = arg {
-        return match check(a, false) {
-            Ok(n) => Ok(Some(n)),
-            Err((why, _)) => crate::bail_usage!("--mesh-name: {why}"),
-        };
-    }
-    if !interactive {
-        return Ok(None);
-    }
-    crate::ui::say("");
-    crate::ui::say("Name this mesh. Devices answer by their own name (`ssh dovm`) and as <device>.<mesh name>.");
-    let mut refused: Vec<String> = Vec::new();
-    loop {
-        let offer = suggestion(&refused);
-        let prompt = match offer {
-            Some(o) => format!("  Mesh name [{o}]: "),
-            None => "  Mesh name: ".to_string(),
-        };
-        let typed = dns::canonical(&crate::prompt_line(&prompt)?);
-        let Some(name) = (if typed.is_empty() { offer.map(str::to_string) } else { Some(typed) }) else { continue };
-        match check(&name, false) {
-            Ok(n) => return Ok(Some(n)),
-            Err((why, true)) => {
-                crate::ui::say(&format!("  {why}"));
-                crate::ui::say("  No mesh name for now: bare names still work. Set one later with `tunlion set mesh-name <name>`.");
-                return Ok(None);
-            }
-            Err((why, false)) => {
-                crate::ui::say(&format!("  {why}"));
-                refused.push(name);
-            }
-        }
-    }
-}
-
 pub(crate) fn set_cmd(name: &str, unchecked: bool, json: bool) -> Result<()> {
     let name = match check(name, unchecked) {
         Ok(n) => n,
@@ -119,17 +71,6 @@ pub(crate) fn set_cmd(name: &str, unchecked: bool, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn setup_offers_a_friendly_name_and_moves_past_a_refused_one() {
-        assert_eq!(suggestion(&[]), Some("lion"));
-        assert_eq!(suggestion(&["lion".into()]), Some("den"));
-        let all: Vec<String> = SUGGESTIONS.iter().map(|s| s.to_string()).collect();
-        assert_eq!(suggestion(&all), None);
-        for s in SUGGESTIONS {
-            assert_eq!(dns::mesh_name_problem(s), None, "{s}");
-        }
-    }
 
     #[test]
     fn a_mesh_name_is_a_private_label() {

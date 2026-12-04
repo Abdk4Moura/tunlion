@@ -9,7 +9,7 @@ use crate::ui::Tone;
 /// What decides whether names reach the system resolver here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
-    /// The owner's mesh name, if one is signed.
+    /// The name devices are shown under (the alias, else the mesh label).
     pub mesh: Option<String>,
     /// Linux: systemd-resolved runs.
     pub resolved: bool,
@@ -53,8 +53,8 @@ pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option
         None => (
             Tone::Ok,
             "bare names",
-            "<device> only: no mesh name yet".into(),
-            Some("name the mesh: `tunlion set mesh-name <name>`".into()),
+            "<device> only: this device is in no mesh yet".into(),
+            Some("`tunlion setup` on your first device, `tunlion join <code>` on the others".into()),
         ),
     }
 }
@@ -108,7 +108,7 @@ mod tests {
         assert!(hint.unwrap().contains("up --install"));
         let (_, word, _, hint) = row(true, &Facts { mesh: None, ..ok() });
         assert_eq!(word, "bare names");
-        assert!(hint.unwrap().contains("set mesh-name"));
+        assert!(hint.unwrap().contains("tunlion setup"));
         // Elsewhere only the mesh name decides.
         assert_eq!(row(false, &Facts { mesh: Some("lion".into()), ..Facts::default() }).1, "system-wide");
     }

@@ -39,6 +39,7 @@ use filament_transport::net::Transport;
 pub use crate::dns;
 pub mod exit_route;
 mod names_svc;
+pub use crate::access_store::mesh_label_of;
 pub use names_svc::{host_domains_now, nrpt_script, polkit_rule, public_domain_check, withdraw_os_names, PUBLIC_RESOLVERS, RESOLVE1_ACTIONS};
 pub mod gate;
 pub mod tun;
@@ -768,7 +769,7 @@ impl L3 {
     }
 
     async fn device_entry(&self, name: &str) -> Option<dns::Entry> {
-        let mesh = self.names_svc.zone().mesh().map(str::to_string);
+        let zone = self.names_svc.zone();
         let entries: Vec<dns::Entry> = self
             .names
             .lock()
@@ -777,7 +778,7 @@ impl L3 {
             .map(|(n, v6, v4)| dns::Entry { name: n.clone(), v6: *v6, v4: *v4 })
             .collect();
         let entries = self.names_svc.with_known(entries);
-        dns::Zone::new(mesh.as_deref(), entries, &Default::default()).resolve(name).cloned()
+        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_alias(zone.alias()).resolve(name).cloned()
     }
 
     /// The names served right now (for status and the proxy).
