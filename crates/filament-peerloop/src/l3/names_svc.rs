@@ -875,7 +875,7 @@ fn register(dev: &str, domains: &[String]) -> Result<(), String> {
     let err = String::from_utf8_lossy(&out.stderr);
     let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
     Err(format!(
-        "the DNS client settings need administrator rights (the tunlion service, `tunlion up --install`): {first}; names work through `tunlion ssh` and the proxy meanwhile"
+        "the DNS client settings need administrator rights (the system service, `tunlion up --install`): {first}; names work through `tunlion ssh` and the proxy meanwhile"
     ))
 }
 

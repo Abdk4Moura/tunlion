@@ -56,7 +56,7 @@ pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option
         return (
             Tone::Warn,
             "TOOLS ONLY",
-            format!("this host does not run systemd-resolved, and tunlion never edits resolv.conf or the hosts file, so {TOOLS}"),
+            format!("this host does not run systemd-resolved, and resolv.conf and the hosts file are never edited, so {TOOLS}"),
             Some("for system-wide names, run systemd-resolved: `sudo systemctl enable --now systemd-resolved`, `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`, then restart tunlion".into()),
         );
     }
@@ -134,7 +134,7 @@ mod tests {
     fn without_resolved_doctor_says_why_and_how() {
         let (tone, word, detail, hint) = row(true, &Facts { resolved: false, ..ok() });
         assert_eq!((tone, word), (Tone::Warn, "TOOLS ONLY"));
-        assert!(detail.contains("never edits resolv.conf") && detail.contains("tunlion ssh"), "{detail}");
+        assert!(detail.contains("are never edited") && detail.contains("tunlion ssh"), "{detail}");
         assert!(hint.unwrap().contains("systemctl enable --now systemd-resolved"));
         // Control: the same host with resolved is system-wide.
         assert_eq!(row(true, &ok()).1, "system-wide");
