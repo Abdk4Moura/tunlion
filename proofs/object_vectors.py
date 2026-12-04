@@ -578,6 +578,15 @@ def build():
             assert e.reason == r["reason"], (r["name"], e.reason)
     hashes = [bytes.fromhex(o["hash"]) for o in objs]
     hist = [o for o in objs if o["kind"] == "history"]
+    # A batch item's name: the hash it would have signed on its own by the
+    # batch's signer. Revoke and Unfreeze name batch items by it.
+    item_names = []
+    for o in objs:
+        env = dec(bytes.fromhex(o["bytes"]))[0]
+        if env["kind"] == "batch":
+            for i, (kind, _queued_by, body) in enumerate(env["body"]["items"]):
+                item_names.append({"batch": o["name"], "index": i, "kind": kind,
+                                   "name": obj_hash(kind, body, env["signer"]).hex()})
     return {
         "generator": "proofs/object_vectors.py",
         "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18",
@@ -590,6 +599,7 @@ def build():
         "objects": objs,
         "refusals": refs,
         "history_heads": [{"len": i + 1, "hash": h["hash"]} for i, h in enumerate(hist)],
+        "item_names": item_names,
         "set_fingerprint": set_fingerprint(hashes).hex(),
         "buckets": [b.hex() for b in buckets(hashes)],
     }

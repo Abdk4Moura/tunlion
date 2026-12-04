@@ -109,12 +109,28 @@ Never enroll someone else's or a borrowed machine as the user's own device just
 to avoid a refusal. Invitation ceilings cannot be widened by a later grant.
 
 What any device may do on another is decided by one access engine on the
-receiving device, from signed objects it holds: an owner-signed grant (made
-with owner proof, `tunlion pending add grant` then `tunlion pending confirm`),
-a grant the device signed itself, and freezes and removals. A pairing or a
-user id grants nothing by itself. A device with no access store (no
-`tunlion setup`, not joined to a mesh) refuses every daemon open. Do not add
-grants to bypass a denial; tell the user.
+receiving device, from signed objects it holds: grants (signed by the target
+device itself, or with owner proof), revokes, nevers, freezes and removals. A
+pairing or a user id grants nothing by itself. A device with no access store
+(no `tunlion setup`, not joined to a mesh) refuses every daemon open.
+
+```bash
+tunlion grant laptop shell                      # on this device: it signs, no owner proof
+tunlion grant group:laptops shell --on group:servers --json   # owner proof: queued
+tunlion grants --json                           # names for revoke
+tunlion revoke <name> --json
+tunlion never pop-os shell                      # this device: local switch; another: owner proof, on only
+tunlion freeze <device> --json                  # queued; a person confirms
+tunlion remove <device> --json                  # lists what it added, with keep defaults
+tunlion history <device> --json                 # verified against its hash chain
+```
+
+A change on this device (a grant on it, a revoke of one, its own never) is
+signed by the device at once. Anything else needs owner proof: with `--json`,
+`--yes` or no terminal it is only queued, and you must tell the user to run
+`tunlion pending confirm`. Never pass a phrase or assertion to get around that.
+Do not add grants to bypass a denial; tell the user. A never switch wins over
+every grant.
 
 ### Check what is available
 

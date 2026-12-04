@@ -796,7 +796,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    /// Whether a counting revoke names `g`.
+    pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 

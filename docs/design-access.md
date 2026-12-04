@@ -711,7 +711,10 @@ engine:
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
-  - history chains;
+  - history chains, and the local history view (what of a device's history
+    counts here: a chain walked by `prev` with the held head on it; on a fork,
+    a break or a lost head, nothing counts), replayed from
+    `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;
