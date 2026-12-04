@@ -332,10 +332,7 @@ mod imp {
         // link that proved that key, on the fingerprints it has now: the
         // daemon's link may hold only the pair secret. The CLI's own link
         // then challenges for the key itself.
-        let fps = match &link.peer {
-            Some(p) => p.fingerprints().await,
-            None => None,
-        };
+        let fps = crate::conn::proof_fps(link).await;
         if let Some(why) = super::key_refusal(conn.host.as_ref(), link, &peer, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
             conn.log.debug(&format!("warm-send: refused for '{peer}' (pid={pid}): {why}"));
             req.reject(why).await;

@@ -2556,10 +2556,7 @@ pub(crate) async fn send_cmd(
                         }
                     }
                     if let Some(gate) = key_gate.as_mut() {
-                        let fps = match &l.peer {
-                            Some(p) => p.fingerprints().await,
-                            None => None,
-                        };
+                        let fps = filament_peerloop::conn::proof_fps(l).await;
                         let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
                         if !gate.proven_on(&pid, fps) {
                             if let Some(challenge) = gate.challenge(&pid, fps) {
@@ -2768,10 +2765,7 @@ pub(crate) async fn send_cmd(
                 // the is_active guard so it fires as soon as the challenge lands.
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                            Some(p) => p.fingerprints().await,
-                            None => None,
-                        };
+                        let fps = conn.proof_fps(&pid).await;
                         respond_to_identity_challenge(&identity, &t, &v, fps).await;
                     }
                 }
@@ -2781,10 +2775,7 @@ pub(crate) async fn send_cmd(
                 // The receiver's proof for the remember: its device key, to
                 // record the introduction under once it accepted.
                 Some("identity-expose") if remember_nonce.as_ref().is_some_and(|(p, _)| *p == pid) => {
-                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                        Some(p) => p.fingerprints().await,
-                        None => None,
-                    };
+                    let fps = conn.proof_fps(&pid).await;
                     let (_, nonce) = remember_nonce.clone().expect("checked");
                     let own = crate::overlay::overlay_pubkey_bytes().ok();
                     match filament_peerloop::recv::identity::check_expose(&v, &nonce, own, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
@@ -2796,10 +2787,7 @@ pub(crate) async fn send_cmd(
                     }
                 }
                 Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
-                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                        Some(p) => p.fingerprints().await,
-                        None => None,
-                    };
+                    let fps = conn.proof_fps(&pid).await;
                     let gate = key_gate.as_mut().expect("checked");
                     match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         filament_peerloop::send::engine::KeyAnswer::Proven => {

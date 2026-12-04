@@ -393,6 +393,21 @@ mod lan_resolution_tests {
     }
 }
 
+/// What a link-bound identity proof (`0x03`) signs for `link`: its transport's
+/// own channel binding when it has one (a direct link's TLS exporter, which a
+/// relay terminating either leg cannot reproduce), else the DTLS fingerprints
+/// of its WebRTC peer. Both ends read the same value off the same transport.
+pub async fn proof_fps(link: &Link) -> Option<(String, String)> {
+    if let Some(binding) = link.transport.as_ref().and_then(|t| t.channel_binding()) {
+        let b = format!("EXPORTER {}", hex::encode_upper(binding));
+        return Some((b.clone(), b));
+    }
+    match &link.peer {
+        Some(p) => p.fingerprints().await,
+        None => None,
+    }
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -1310,6 +1325,14 @@ impl Conn {
 
     pub fn link(&self, pid: &str) -> Option<&Link> {
         self.links.get(pid)
+    }
+
+    /// [`proof_fps`] of link `pid`.
+    pub async fn proof_fps(&self, pid: &str) -> Option<(String, String)> {
+        match self.links.get(pid) {
+            Some(l) => proof_fps(l).await,
+            None => None,
+        }
     }
 
     /// A NAME for this peer to show a person, never its signaling id: the
