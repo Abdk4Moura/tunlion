@@ -238,7 +238,7 @@ pub(crate) use devices_store::{
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
 use identity_lifecycle::{
-    PROVEN_CHALLENGE_DEADLINE, clear_provisional_identity, handle_identity_expose,
+    PROVEN_CHALLENGE_DEADLINE, clear_provisional_identity,
     issue_proven_challenge_and_hold, load_provisional_identity,
     respond_to_identity_challenge, store_provisional_identity,
 };

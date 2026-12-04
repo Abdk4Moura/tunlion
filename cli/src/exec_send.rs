@@ -359,6 +359,7 @@ async fn exec_once(
         },
         (_sig, code) = interrupted.as_mut() => return Ok(code),
     };
+    let link_fps = guard.proof_fps(&t).await;
     guard.forget();
     let mux = l2::Mux::new(t.clone(), crate::host_impl::cli_host());
     let sid = mux.alloc_sid();
@@ -433,7 +434,7 @@ async fn exec_once(
                     // comment states which key is which, and why the path can
                     // only ever sign as itself.
                     if v.get("type").and_then(|t| t.as_str()) == Some("identity-nonce-challenge") {
-                        respond_to_identity_challenge(identity, &t, &v, None).await;
+                        respond_to_identity_challenge(identity, &t, &v, link_fps.clone()).await;
                     }
                     if v.get("type").and_then(|t| t.as_str()) == Some("exec-open-ack")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
@@ -632,7 +633,7 @@ async fn exec_once(
                         if v.get("type").and_then(|t| t.as_str())
                             == Some("identity-nonce-challenge")
                         {
-                            respond_to_identity_challenge(identity, &t, &v, None).await;
+                            respond_to_identity_challenge(identity, &t, &v, link_fps.clone()).await;
                         }
                         if v.get("type").and_then(|t| t.as_str()) == Some("exec-close")
                             && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)

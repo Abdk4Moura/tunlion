@@ -78,6 +78,7 @@ async fn shell_bootstrap(
     // mux), so the link being usable IS the end of this span. Record `up`; the
     // ssh data link is a SEPARATE netcat span instrumented in its own right.
     diag.up("tunnel", "datachannel-or-direct");
+    let link_fps = guard.proof_fps(&t).await;
     t.send_control(&json!({
         "type": "shell-bootstrap",
         "v": 1,
@@ -110,7 +111,7 @@ async fn shell_bootstrap(
                 // so our binding is upgraded to Proven; otherwise the acceptor
                 // refuses the bootstrap on Inferred ("identity not proven").
                 Some("identity-nonce-challenge") => {
-                    crate::respond_to_identity_challenge(&identity, &t, &v, None).await;
+                    crate::respond_to_identity_challenge(&identity, &t, &v, link_fps.clone()).await;
                     continue;
                 }
                 // The acceptor SAYS why it refused, in an l2-close `err`. This

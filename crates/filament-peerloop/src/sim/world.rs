@@ -449,7 +449,7 @@ impl RecvIdentity for SimIdentity {
     /// As `IdentityService::respond_to_identity_challenge`: sign the
     /// production possession message with this member's device key and
     /// answer with `identity-expose`. Only with `identity_proofs`.
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, _link_fps: Option<(String, String)>) {
+    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, link_fps: Option<(String, String)>) {
         let Some((_, m)) = self.prover() else { return };
         let decode32 = |k: &str| -> Option<[u8; 32]> {
             hex::decode(v[k].as_str().unwrap_or_default()).ok()?.try_into().ok()
@@ -465,7 +465,13 @@ impl RecvIdentity for SimIdentity {
             return;
         }
         let cert = m.cert();
-        let msg = crate::recv::identity::possession_message(&nonce, &cert, &receiver);
+        let Some((ours, theirs)) = link_fps else {
+            let _ = t
+                .send_control(&serde_json::json!({ "type": "identity-unavailable", "nonce": hex::encode(nonce) }))
+                .await;
+            return;
+        };
+        let msg = crate::recv::identity::link_possession_message(&nonce, &ours, &theirs, &cert, &receiver);
         let sig = m.sign(&msg);
         if t
             .send_control(&crate::recv::identity::expose_answer(&nonce, &cert, &sig))

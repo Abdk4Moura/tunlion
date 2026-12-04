@@ -68,16 +68,6 @@ pub(crate) async fn respond_to_identity_challenge(
     identity.respond_to_identity_challenge(t, v, link_fps).await
 }
 
-pub(crate) fn handle_identity_expose(
-    identity: &IdentityService,
-    conn: &mut crate::Conn,
-    pid: &str,
-    v: &Value,
-    identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-) -> bool {
-    identity.handle_identity_expose(conn, pid, v, identity_nonces, None)
-}
-
 pub(crate) fn hold_expired(deadline: Instant, now: Instant) -> bool {
     now >= deadline
 }

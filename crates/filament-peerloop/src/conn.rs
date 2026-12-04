@@ -393,19 +393,57 @@ mod lan_resolution_tests {
     }
 }
 
+/// Whether the identity proof `link` holds still binds the transport it rides
+/// now: a proof made on a direct link's exporter holds only on that exporter,
+/// and one made on DTLS fingerprints only while the link is still that WebRTC
+/// channel (no channel binding). Sync, for [`crate::access_gate::peer_device_key`].
+pub fn proof_holds(link: &Link) -> bool {
+    let Some((proven, _)) = &link.identity_proven_fps else {
+        return false;
+    };
+    let now = link.transport.as_ref().and_then(|t| t.channel_binding()).map(|b| exporter_fps(&b));
+    if proven.starts_with("EXPORTER ") {
+        now.as_deref() == Some(proven.as_str())
+    } else {
+        now.is_none()
+    }
+}
+
 /// What a link-bound identity proof (`0x03`) signs for `link`: its transport's
 /// own channel binding when it has one (a direct link's TLS exporter, which a
 /// relay terminating either leg cannot reproduce), else the DTLS fingerprints
 /// of its WebRTC peer. Both ends read the same value off the same transport.
 pub async fn proof_fps(link: &Link) -> Option<(String, String)> {
-    if let Some(binding) = link.transport.as_ref().and_then(|t| t.channel_binding()) {
-        let b = format!("EXPORTER {}", hex::encode_upper(binding));
+    transport_proof_fps(link.transport.as_ref(), link.peer.as_deref()).await
+}
+
+/// [`proof_fps`] of a transport `t` and the WebRTC peer `peer` that carries it
+/// (when it is a WebRTC link): `t`'s channel binding when it has one, else the
+/// peer's DTLS fingerprints. The binding is first hashed under its own label,
+/// so the value an identity proof signs is never the one another use of the
+/// same exporter signs.
+pub async fn transport_proof_fps(
+    t: Option<&Arc<dyn Transport>>,
+    peer: Option<&filament_transport::net::Peer>,
+) -> Option<(String, String)> {
+    if let Some(binding) = t.and_then(|t| t.channel_binding()) {
+        let b = exporter_fps(&binding);
         return Some((b.clone(), b));
     }
-    match &link.peer {
+    match peer {
         Some(p) => p.fingerprints().await,
         None => None,
     }
+}
+
+/// The identity-proof form of a channel binding: SHA-256 of
+/// `tunlion-identity-link-v1\0` and the binding, as `EXPORTER <HEX>`.
+pub fn exporter_fps(binding: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tunlion-identity-link-v1\0");
+    h.update(binding);
+    format!("EXPORTER {}", hex::encode_upper(h.finalize()))
 }
 
 pub struct Link {

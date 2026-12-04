@@ -443,16 +443,6 @@ impl RecvLoop<'_> {
                 self.on_pair_intro(pid, v).await;
                 Step::Proceed
             }
-            #[cfg(feature = "mesh")]
-            Some("identity-nonce-challenge") => {
-                self.on_identity_nonce_challenge_overlay(pid, v).await;
-                Step::Proceed
-            }
-            #[cfg(feature = "mesh")]
-            Some("identity-expose") => {
-                self.on_identity_expose_overlay(pid, v).await?;
-                Step::Proceed
-            }
             Some("file-offer") => self.on_file_offer(pid, v, event_source).await?,
             // The sender stopped streaming this transfer ON THIS LINK and
             // will resume it on another (a warm send that fell back to its

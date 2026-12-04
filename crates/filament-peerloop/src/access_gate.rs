@@ -225,11 +225,18 @@ pub fn decide_in_at(
 /// not even an input here.
 pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
     use filament_cap::capability::BindingStrength;
+    // An identity proof counts only on the link it was made on: one whose
+    // binding is no longer this link's is at most an inference (from the pair
+    // record, on a trusted link). An admission that is not an identity proof
+    // (a verified fleet hello, an enrolment) records no binding; an adoption
+    // onto another transport starts it over.
+    let proven = link.identity_binding == BindingStrength::Proven;
+    let holds = proven && (link.identity_proven_fps.is_none() || crate::conn::proof_holds(link));
     authenticated_key(
         link.identity_state == filament_cap::capability::IdentityState::Resolved,
         bound(
-            link.identity_binding == BindingStrength::Proven,
-            link.identity_binding == BindingStrength::Inferred,
+            holds,
+            link.identity_binding == BindingStrength::Inferred || (proven && !holds),
             link.verified_name.is_some(),
             link.trusted,
         ),
@@ -484,27 +491,43 @@ pub fn grant_here_in(
     ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// [`introduce_in`] on the store in `config_dir`, signed with this device's
-/// key `key` (which must already exist: a missing key is never created here).
-/// For an invitation join, on both sides: the inviter introduces the joiner
-/// with the invitation's capabilities, the joiner introduces the inviter.
+/// What [`introduce_as`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Introduced {
+    /// A new `Pair` (its hash), with the grants asked for under it.
+    New(tunlion_objects::Hash),
+    /// This device already holds a live pairing of that key: it is kept as it
+    /// is, with its grants, and nothing is written. A remember or a join is not
+    /// pairing again, so it never narrows (or widens) what a pairing allows.
+    Kept(tunlion_objects::Hash),
+}
+
+/// An introduction at an invitation join (both sides) or a remembered code
+/// transfer (both sides): [`introduce_in`] on the store in `config_dir`,
+/// signed with this device's key `key` (which must already exist: a missing
+/// key is never created here), unless the key is already paired here
+/// ([`Introduced::Kept`]).
 pub fn introduce_as(
     config_dir: &std::path::Path,
     key: &crate::recv::store::OverlayKey,
     subject: DeviceKey,
     until: u64,
     verbs: &[Verb],
-) -> Result<tunlion_objects::Hash, String> {
+) -> Result<Introduced, String> {
     if !key.path().exists() {
         return Err("this device has no device key yet".into());
     }
     let kp = key.keypair().map_err(|e| e.to_string())?;
     let me: DeviceKey = ring::signature::KeyPair::public_key(&kp).as_ref().try_into().map_err(|_| "bad key".to_string())?;
     let mut ps = PersistentAccessStore::open(config_dir).map_err(|e| e.to_string())?;
+    let now = access_store::now_utc_secs();
+    if let Some((pair, _)) = live_pair_of(ps.store(), ps.local_state(), me, subject, now) {
+        return Ok(Introduced::Kept(pair));
+    }
     let sign = |m: &[u8]| -> Result<[u8; 64], String> {
         kp.sign(m).as_ref().try_into().map_err(|_| "bad signature length".to_string())
     };
-    introduce_in(&mut ps, me, &sign, subject, until, verbs).map(|(pair, _)| pair)
+    introduce_in(&mut ps, me, &sign, subject, until, verbs).map(|(pair, _)| Introduced::New(pair))
 }
 
 /// Introduce `subject` to this device (a pairing by code): sign a `Pair`

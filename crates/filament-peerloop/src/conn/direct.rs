@@ -2252,11 +2252,14 @@ impl Conn {
                 // Never inherit a worker key from another direct path.
                 existing.expected_secret = None;
             }
-            if lan {
-                // Whatever this link proved before, a LAN adoption starts its
-                // identity over: `resolve_peer_identity` keeps any cached key
-                // as already resolved, so a stale one would outlive the route
-                // that proved it.
+            {
+                // Whatever this link proved before, an adoption starts its
+                // identity over: an identity proof is bound to the link it was
+                // made on, and this is a different one (and
+                // `resolve_peer_identity` keeps any cached key as already
+                // resolved, so a stale one would outlive the route that proved
+                // it). The key is inferred again from the record, and proved
+                // again on this link.
                 existing.identity_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;

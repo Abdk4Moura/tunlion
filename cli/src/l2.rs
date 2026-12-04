@@ -139,6 +139,12 @@ pub struct LinkGuard {
 }
 
 impl LinkGuard {
+    /// What an identity proof on `t`, the link this guard backs, signs
+    /// (`filament_peerloop::conn::proof_fps`).
+    pub(crate) async fn proof_fps(&self, t: &Arc<dyn Transport>) -> Option<(String, String)> {
+        filament_peerloop::conn::transport_proof_fps(Some(t), self.peer.as_deref()).await
+    }
+
     /// Keep the link alive forever (leaks sio+peer, as the long-lived tunnels
     /// want). Consumes the guard.
     pub(crate) fn forget(mut self) {
