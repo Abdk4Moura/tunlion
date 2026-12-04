@@ -541,10 +541,11 @@ same lost-message class as the ceremony frames above, fixed the same way:
   strips them selects the old behaviour, which is no more than a relay that drops
   the frame could always do. The certificate itself is authenticated by the seal
   and the possession signature, never by these fields.
-- Model: `proofs/identity_expose_model.py` now checks the delivery that
-  replaces this certificate (the signed `Enrol` and `Pair` objects of
-  docs/design-access.md), with bounded loss, injected frames and mutants
-  including send-once and no-promise. There are no version mixes to model.
+- Model: `proofs/identity_expose_v1_model.py` (every version mix, including
+  the browser's non-acknowledging path, bounded loss, with mutants including
+  send-once, ack-to-old and no-promise), until step 4 deletes this exchange.
+  `proofs/identity_expose_model.py` checks the delivery that replaces it (the
+  signed `Enrol` and `Pair` objects of docs/design-access.md).
 
 ### Post-PAKE promotion is make-before-break (`path-promote`)
 
@@ -1766,6 +1767,12 @@ device's local settings or switches.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
   a held head is reported to every device that can confirm owner actions.
   Detection is made by receivers.
+  An auto-mesh link between two devices of the mesh opens only when each
+  end's engine, over the objects that end holds, counts the other as enrolled
+  with owner proof, and either end's sweep closes it for both. A device whose
+  own objects no longer enrol it still links with devices its engine enrols.
+  Model: `proofs/fleet_automesh_model.py` (mutants `one-sided`,
+  `self-lapsed-refuses`).
 - A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.

@@ -355,33 +355,50 @@ key held on the mac), spread by gossip between linked devices, with removal
 "keep" re-signing at rank 2. Whether a device counts as enrolled is asked of
 `access_model.py`'s reference engine (`Engine.owner_enrolled`) over the
 objects each device holds; this model adds lagging per-device views, gossip,
-links that must close, and churn. Run it:
+a sweep that runs as its own step after an insert, links that open only when
+both ends' engines enrol the other, and churn. Run it:
 
 ```
-python3 fleet_automesh_model.py        # all tiers plus the mutation controls
-python3 fleet_automesh_model.py 2      # only the thief tier
-python3 fleet_automesh_model.py m      # only the mutation controls
+python3 fleet_automesh_model.py         # PR tiers plus the mutation controls
+python3 fleet_automesh_model.py 2       # only the thief and spite tiers
+python3 fleet_automesh_model.py m       # only the mutation controls
+python3 fleet_automesh_model.py --full  # nightly tier (proof.yml fleet-automesh-full)
 ```
 
 | Tier | Assumptions | What is proven |
 |---|---|---|
-| **0 GoodNet** | every device online, nothing frozen or removed | convergence to a full mesh under EVERY join / discover / gossip interleaving |
-| **1 Degraded** | Freeze and Remove on the owner, gossip lag, removal keep, offline/online churn | a device keeps a link only while the objects it holds enrol the peer (S2), a device with no store admits no one (S3), a held Freeze or Remove closes the link (S4), and no reachable state is a trap |
-| **2 Thief** | the mac's rank-1 key enrols the thief's device; an Enrol signed by a key that is no credential is injected; the owner freezes the mac | admission needs a credential-signed Enrol (S1), and once a device holds the mac's Freeze nothing enrolled only by the mac's key keeps a link (S4, the cascade) |
+| **0 GoodNet** | every device online, nothing frozen or removed | N=4: convergence to a full mesh under every join / discover / gossip / sweep interleaving (N=2 and N=3 are smoke runs) |
+| **1 Degraded** | Freeze and Remove by the owner, gossip lag, removal keep, offline/online churn | S1-S4 below, and no trap: every honest device that was not frozen or removed ends enrolled and meshed, so a keep takes effect |
+| **2 Thief** | the mac's key enrols the thief's device directly or through a rank-1 key it adds, signs a spite Freeze or Remove, a forged Enrol is injected; the owner freezes the mac | admission needs a credential-signed Enrol (S1); once a device holds the mac's Freeze, nothing enrolled through the mac's key keeps a link (S4); spite cuts lapse and the fleet reconverges |
+| **2 Spite** | the same thief without its own device, against a third honest device (N=3) | a device that learns of its own spite Freeze or Remove is back once the owner freezes the mac |
 
-Liveness is checked by backward reachability from the goal: **no** reachable
-state is a trap. The goal is computed from ground truth (the engine over every
-object minted), not from any one device's view.
+Safety: S1 admission needs a credential-signed Enrol; S3 a device with no
+store admits no one; S4 a held rank-2 Freeze or Remove closes the link,
+including the cascade; S2 a link is kept only while the holder's engine
+enrols the peer. S2 and S4 hold once a device's sweep has run. Liveness is
+backward reachability: **no** reachable state is a trap.
 
 ### Latest result
 
 ```
-GoodNet  N=2 -> 2      N=3 -> 18     N=4 -> 562
-Degraded N=3 cuts=1 -> 368   N=3 cuts=2 -> 868   N=4 cuts=1 -> 6892
-Thief    N=2 cuts=1 churn -> 500   N=3 cuts=1 -> 10050   N=3 cuts=2 -> 20793
+GoodNet  N=2 -> 2 (smoke)   N=3 -> 50 (smoke)   N=4 -> 3778
+Degraded N=3 cuts=1 churn -> 5752   N=3 cuts=2 churn -> 35592
+Thief    N=2 cuts=1 churn -> 10664  N=2 cuts=2 churn -> 27032
+Spite    N=3 cuts=1 churn -> 22088  N=3 cuts=2 -> 14010
 ```
 
-0 safety violations, 0 trap states; about 4 s and 130 MB.
+0 safety violations, 0 trap states; about 8 s and 130 MB.
+
+`--full` (nightly job `fleet-automesh-full`), measured on a 16 GB lease:
+
+```
+Degraded N=4 cuts=1 -> 525684 (35 s with the rest, 3.1 GB peak)
+Spite    N=3 cuts=2 churn -> 56040
+mutant sweep-named-only at N=4 -> caught (S4)
+```
+
+Degraded N=4 with churn and the thief's own device with N=3 pass 2,500,000
+states (over 11 GB) and are not run anywhere.
 
 ### Negative controls (why a green run means something)
 
@@ -389,18 +406,26 @@ The mutation controls run in CI with the model, and each must FAIL:
 
 | mutant | what it changes | caught by |
 |---|---|---|
-| `any-signer` | an Enrol counts whoever signed it | S1, thief tier |
+| `any-signer` | an Enrol counts whoever signed it | S4, thief tier |
 | `no-cascade` | an Enrol by a frozen device's key still counts | S4, thief tier |
 | `no-sweep` | objects are stored, links are kept | S4 |
 | `sweep-named-only` | the sweep drops only devices a Freeze or Remove names | S4 (the cascade) |
+| `one-sided` | a link opens when only one end admits | S4 |
 | `open-no-store` | a device with no store admits anyone | S3 |
-| `join-enrol-only` | the joiner gets its own Enrol, not the store | a trap |
 | `hello-objects` | admission also reads the objects the peer presents | S1, thief tier |
+| `join-enrol-only` | the joiner gets its own Enrol, not the store | no convergence |
+| `keep-rank1` | removal keep re-signs with the mac's rank-1 key | a trap |
+| `self-lapsed-refuses` | a device its own objects no longer enrol links with no one | a trap (Degraded, and on the spite path) |
 
 `sweep-named-only` is what `access_store::all_cut_devices` does today: it
 lists only devices a Freeze or Remove names, so a device enrolled only by a
 key held on a frozen device keeps its link. The step 4 sweep must drop every
 peer the engine no longer counts as enrolled.
+
+`fleet_automesh_v1_model.py` is the previous model of the roster v1 and
+DeviceCert v1 admission that still ships (`fleet::verify_hello`,
+`DeviceStore::sibling_admissible`), kept unchanged as a gate until step 4
+deletes that code.
 
 ## Companion: the fleet trust proof
 
@@ -437,17 +462,23 @@ acceptance is now checked on the transition itself.
 ceremony exists for: the `Enrol` (with the sealed store) that `tl join <code>`
 receives, and the `Pair` each side of `tl pair` hands the other. Sender A,
 receiver B; the relay loses up to F frames and reorders the rest; A sends at
-most R copies before its deadline; and one frame may be injected: an object the
-confirmed key did not sign, an object naming another device, or an
-acknowledgement of a different object. Proven for F in 0..R+1 and every
-injection: no side reports success unless B holds the genuine object (P1); no
-deadlock (P2); GoodNet ends with both OK (P3); with F < R the object always
-lands and A fails only when a copy was lost while B lingered (P4); B never
-keeps or acknowledges an injected object, and an injection never changes an
-outcome (P5); total loss fails both sides (P6).
+most R copies before its deadline; and one frame may be injected: a stale
+acknowledgement, or a candidate object written as `access_model.py` objects
+(an Enrol signed by no credential, an Enrol by a rank-1 key whose device is
+frozen, an Enrol of another device, a bundle from another mesh, a Pair signed
+by another key, a Pair naming another device). The receiver's check asks the
+engine: a bundle is kept when its genesis is the one the code named and
+`Engine(bundle).owner_enrolled(self)`; a Pair when `intro_until(peer, self)` is
+live. Proven for each kind, F in 0..R and every injection: no side reports
+success unless B holds the genuine object (P1); no deadlock (P2); GoodNet ends
+with both OK (P3); with F < R the object always lands and A fails only when a
+copy was lost while B lingered (P4); B never keeps or acknowledges an injected
+object, and an injection never changes an outcome (P5); total loss is
+reachable and fails both sides (P6).
 
 Mutants that must be caught: send-once, ok-without-ack, no-wait, ack-once,
-no-linger, no-promise, ack-unbound, no-signer-check, no-subject-check.
+no-linger, no-promise, ack-unbound, no-signer-check (today's presence-only
+`store_has_enrol`), no-subject-check, no-genesis-check.
 
 | model | code |
 |---|---|
@@ -455,9 +486,15 @@ no-linger, no-promise, ack-unbound, no-signer-check, no-subject-check.
 | re-send, linger, acknowledgement | today: `ExposeExchange` in crates/filament-peerloop/src/expose.rs, `linger_answering_expose`, for the v1 certificate that step 4 deletes |
 
 Today's accept-join sends the bundle once, waits 5 s for an acknowledgement
-that names no object, reports success either way, and the joiner leaves at
-once: mutants `send-once`, `ok-without-ack`, `ack-unbound` and `no-linger`.
-Step 4 brings it to the model.
+that names no object and is counted from any sender, reports success either
+way, and the joiner leaves at once and checks only that an Enrol naming it is
+present: mutants `send-once`, `ok-without-ack`, `ack-unbound`, `no-linger`
+and `no-signer-check`. Step 4 brings it to the model.
+
+`identity_expose_v1_model.py` is the previous model of the v1 certificate's
+`identity-expose` exchange, including the version mix and the
+non-acknowledging path the browser takes today (mutant `ack-to-old`), kept
+unchanged as a gate until step 4 deletes that code.
 
 Boundary: the deadline is a copy count, not a clock; the linger's quiet timer is
 modelled as firing only after a copy was lost during it.

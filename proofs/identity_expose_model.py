@@ -38,16 +38,23 @@ paired but without its object while both sides said "connected"):
 
 The model: sender A, receiver B. The relay may lose up to F frames (copies or
 acknowledgements) and delivers the rest in any order. A sends at most R copies
-before its deadline. A relay or a third device may inject ONE frame: an object
-signed by a key the ceremony did not confirm ("forged"), an object naming
-another device ("other-subject", e.g. another joiner of the same accept-join
-batch), or an acknowledgement of a different object ("stale-ack"). Timers
+before its deadline. A relay or a third device may inject ONE frame: an
+acknowledgement of a different object ("stale-ack"), or one of the candidate
+objects in BAD below, written as proofs/access_model.py objects: an Enrol
+signed by no credential, an Enrol signed by a rank-1 key whose device is
+frozen in the same bundle, an Enrol of another device (another joiner of the
+same accept-join batch), a bundle from another mesh, a Pair signed by a key
+other than the confirmed one, a Pair naming another device. Timers
 follow the establishment model's rule: a deadline or quiet timer fires only
 when what it waits for is genuinely absent.
 
-Both kinds use one delivery; they differ only in what the receiver's check
-compares (the confirmed signer, its own device key), which the injections
-exercise. Properties, for F in 0..R+1 and every injection:
+The receiver's check is not a flag: `accept` asks access_model's engine.
+A bundle is kept when its genesis credential is the one the code named and
+`Engine(bundle).owner_enrolled(self)`; a Pair is kept when
+`Engine([pair]).intro_until(confirmed peer, self)` is live. The genuine
+object goes through the same check, so a check that is too strict deadlocks
+or fails P4. Properties, for each kind, F in 0..R and every injection (F = R
+already loses every copy, so a larger budget adds no state):
   P1 safety: no side reports success unless B holds A's genuine object.
   P2 no deadlock: every non-terminal state has a successor, every path ends.
   P3 GoodNet (F=0): every ending is both OK, object at B.
@@ -56,7 +63,8 @@ exercise. Properties, for F in 0..R+1 and every injection:
      know the object landed).
   P5 integrity: B never keeps or acknowledges an injected object, and an
      injected frame never changes an ending's outcome.
-  P6 total loss (F > R): both sides fail, neither succeeds.
+  P6 total loss: at F = R an ending where every copy was lost is reachable,
+     and it is FAIL on both sides (P1 already rules out any success there).
 
 STATE <-> CODE MAPPING (origin/main as of c54334b07)
 -----------------------------------------------------
@@ -66,9 +74,13 @@ STATE <-> CODE MAPPING (origin/main as of c54334b07)
          access_store::activate_from_join_bundle) and replies "mesh-join-ack".
          TODAY the bundle goes out ONCE, the owner lingers 5 s for the ack and
          reports success whether or not it came, the joiner leaves at once,
-         and the ack names no object: mutants `send-once`, `ok-without-ack`,
-         `no-linger` and `ack-unbound`, each caught below. Step 4 brings this
-         path to the rules above.
+         the ack names no object and is counted from any sender
+         (owner_proof.rs ~2664), and the joiner's check is presence only
+         (access_store::store_has_enrol from activate_from_join_bundle: any
+         verified Enrol naming it, not one the engine counts): mutants
+         `send-once`, `ok-without-ack`, `no-linger`, `ack-unbound` and
+         `no-signer-check`, each caught below. Step 4 brings this path to the
+         rules above.
   pair   cli/src/pair_cmd.rs and cli/src/lan_pair.rs deliver the v1
          certificate as "identity-expose" / "identity-expose-ack" with the
          re-send, linger and acknowledgement rules above
@@ -80,13 +92,61 @@ STATE <-> CODE MAPPING (origin/main as of c54334b07)
 A checker that cannot fail proves nothing: each mutant below must be caught.
 Exit status is non-zero on any counterexample or any uncaught mutant.
 """
+import os
 import sys
 from collections import deque
 from itertools import product
 from typing import NamedTuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import access_model as am  # noqa: E402  (the authority for object semantics)
+
 R = 4  # copies A sends before its deadline (the real budget allows ~30)
-INJECTIONS = (None, "forged", "other-subject", "stale-ack")
+F_ = am.FOREVER
+ROOT = "pk1"                 # the genesis credential the join code names
+JOINER = "pop"               # B for an enrol
+PEER, ME = "pop", "ana"      # A and B for a pair: A's key was confirmed
+_MESH = (("genesis", ROOT, 2, "OWNER"), ("mesh", F_, ROOT))
+GOOD = {
+    "enrol": _MESH + (("enrol", JOINER, F_, ROOT),),
+    "pair": (("pair", PEER, ME, F_, None, PEER),),
+}
+BAD = {
+    "enrol": {
+        "unsigned": _MESH + (("enrol", JOINER, F_, "okT"),),
+        "cut-signer": _MESH + (("cred_add", "okmac", 1, ROOT), ("freeze", "mac", ROOT),
+                               ("enrol", JOINER, F_, "okmac")),
+        "other-subject": _MESH + (("enrol", "dovm", F_, ROOT),),
+        "other-mesh": (("genesis", "pk2", 2, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
+    },
+    "pair": {
+        "unsigned": (("pair", PEER, ME, F_, None, "eve"),),
+        "other-subject": (("pair", PEER, "bob", F_, None, PEER),),
+    },
+}
+
+
+def accept(kind, objs, mutant=None):
+    """Does B keep this delivered object? Decided by the engine."""
+    e = am.Engine(list(objs), {}, 1)
+    if kind == "enrol":
+        genesis = {o[1] for o in objs if o[0] == "genesis"}
+        if genesis != {ROOT} and mutant != "no-genesis-check":
+            return False
+        if mutant == "no-signer-check":      # today's store_has_enrol: presence only
+            return any(o[0] == "enrol" and o[1] == JOINER for o in objs)
+        if mutant == "no-subject-check":
+            return any(e.owner_enrolled(o[1]) for o in objs if o[0] == "enrol")
+        return e.owner_enrolled(JOINER)
+    if mutant == "no-signer-check":
+        return any(o[0] == "pair" and o[1:3] == (PEER, ME) for o in objs)
+    if mutant == "no-subject-check":
+        return any(o[0] == "pair" and e.intro_until(PEER, o[2]) > 1 for o in objs)
+    return e.intro_until(PEER, ME) > 1
+
+
+INJECTIONS = tuple((k, None) for k in GOOD) + tuple(
+    (k, b) for k in GOOD for b in tuple(BAD[k]) + ("stale-ack",))
 
 RUN, LINGER, OK, FAIL = "RUN", "LINGER", "OK", "FAIL"
 
@@ -98,8 +158,9 @@ MUTANTS = {
     "no-linger": "the receiver leaves the moment it succeeds (today's join)",
     "no-promise": "the sender completes before its frame went out",
     "ack-unbound": "the sender counts any acknowledgement, not one naming its object",
-    "no-signer-check": "the receiver keeps an object the confirmed key did not sign",
-    "no-subject-check": "the receiver keeps an object naming another device",
+    "no-signer-check": "the receiver keeps any object naming it (today's store_has_enrol)",
+    "no-subject-check": "the receiver keeps an object enrolling or pairing another device",
+    "no-genesis-check": "the receiver keeps a bundle from a mesh the code did not name",
 }
 
 
@@ -121,13 +182,7 @@ class S(NamedTuple):
     lil: bool = False       # a copy was lost while B lingered
 
 
-def accepts_bad(inj, mutant):
-    """Would B keep this injected object?"""
-    return (inj == "forged" and mutant == "no-signer-check") or (
-        inj == "other-subject" and mutant == "no-subject-check")
-
-
-def successors(s, F, inj, mutant):
+def successors(s, kind, F, inj, mutant):
     out = []
     a_gone = s.a in (OK, FAIL)
     b_gone = s.b in (OK, FAIL)
@@ -155,7 +210,9 @@ def successors(s, F, inj, mutant):
 
     # ---- B, the receiver -----------------------------------------------
     if s.chx > 0:
-        if s.b in (RUN, LINGER):
+        if s.b in (RUN, LINGER) and not accept(kind, GOOD[kind], mutant):
+            out.append(s._replace(chx=s.chx - 1))  # a check too strict drops it
+        elif s.b in (RUN, LINGER):
             send_ack = not (mutant == "ack-once" and s.acked_any)
             out.append(s._replace(chx=s.chx - 1, held=True,
                                   acked_any=s.acked_any or send_ack,
@@ -163,7 +220,7 @@ def successors(s, F, inj, mutant):
         else:
             out.append(s._replace(chx=s.chx - 1))  # B already left
     if s.bad_x > 0:
-        if s.b in (RUN, LINGER) and accepts_bad(inj, mutant):
+        if s.b in (RUN, LINGER) and accept(kind, BAD[kind][inj], mutant):
             out.append(s._replace(bad_x=s.bad_x - 1, held_bad=True, acked_bad=True,
                                   chk=s.chk + 1))
         else:
@@ -198,7 +255,7 @@ def successors(s, F, inj, mutant):
     return out
 
 
-def explore(F, inj, mutant=None):
+def explore(kind, F, inj, mutant=None):
     start = S()
     seen = {start}
     q = deque([start])
@@ -209,7 +266,7 @@ def explore(F, inj, mutant=None):
             errors.append(("P1 success without the genuine object", s))
         if s.held_bad or s.acked_bad:
             errors.append(("P5 an injected object was kept or acknowledged", s))
-        nxt = successors(s, F, inj, mutant)
+        nxt = successors(s, kind, F, inj, mutant)
         if not nxt:
             if s.a in (OK, FAIL) and s.b in (OK, FAIL):
                 ends.add(s)  # both left; frames still in flight go nowhere
@@ -227,27 +284,25 @@ def explore(F, inj, mutant=None):
                 errors.append(("P4 Degraded: the object did not land", e))
             elif e.a == FAIL and not e.lil:
                 errors.append(("P4 Degraded: the sender failed without a loss during linger", e))
-        if F > R and (e.a == OK or e.b == OK) and not e.held:
-            errors.append(("P6 total loss ended in a success", e))
     return len(seen), ends, errors
 
 
 def check(mutant=None, quiet=False):
     total, bad, outcomes = 0, [], {}
-    for F, inj in product(range(0, R + 2), INJECTIONS):
-        n, ends, errors = explore(F, inj, mutant)
+    for F, (kind, inj) in product(range(0, R + 1), INJECTIONS):
+        n, ends, errors = explore(kind, F, inj, mutant)
         total += n
         if errors:
-            bad.append(((F, inj), errors[0]))
-        outcomes[(F, inj)] = sorted({(e.a, e.b, e.held) for e in ends})
+            bad.append(((kind, F, inj), errors[0]))
+        outcomes[(kind, F, inj)] = sorted({(e.a, e.b, e.held) for e in ends})
         if not quiet and inj is None:
-            print(f"  F={F}: {n:5d} states, endings {outcomes[(F, inj)]}"
+            print(f"  {kind:<5} F={F}: {n:5d} states, endings {outcomes[(kind, F, inj)]}"
                   f"{'  VIOLATION' if errors else ''}")
     if not bad:
         # P5, second half: an injected frame never changes the outcomes.
-        for (F, inj), o in outcomes.items():
-            if inj and o != outcomes[(F, None)]:
-                bad.append(((F, inj), ("P5 an injected frame changed the outcomes", o)))
+        for (kind, F, inj), o in outcomes.items():
+            if inj and o != outcomes[(kind, F, None)]:
+                bad.append(((kind, F, inj), ("P5 an injected frame changed the outcomes", o)))
     return total, bad
 
 
@@ -258,12 +313,17 @@ def main():
         for cfg, (what, s) in bad:
             print(f"COUNTEREXAMPLE {cfg}: {what}: {s}")
         sys.exit(1)
-    print(f"OK: P1-P5 hold in {total} states (every loss budget and injection).")
-    _, ends, _ = explore(R + 1, None)
-    if not any(e.a == FAIL and e.b == FAIL for e in ends):
-        print("COUNTEREXAMPLE: total loss never fails both sides")
-        sys.exit(1)
-    print("OK: P6 every copy lost ends with both sides failing, never succeeding.")
+    print(f"OK: P1-P5 hold in {total} states (each kind, loss budget and injection).")
+    for kind in GOOD:
+        if not accept(kind, GOOD[kind]) or any(accept(kind, b) for b in BAD[kind].values()):
+            print(f"COUNTEREXAMPLE: {kind}: the engine check keeps a bad object or refuses the genuine one")
+            sys.exit(1)
+        _, ends, _ = explore(kind, R, None)
+        lost = [e for e in ends if not e.held]
+        if not lost or any(e.a != FAIL or e.b != FAIL for e in lost):
+            print(f"COUNTEREXAMPLE: {kind}: total loss is unreachable or does not fail both sides")
+            sys.exit(1)
+    print("OK: P6 total loss is reachable for each kind, and every such ending fails both sides.")
     print("\nMutation controls: each mutant MUST be caught.")
     uncaught = []
     for m, why in MUTANTS.items():
