@@ -3,6 +3,7 @@
 re-applies its OS registration. The reference for l3/names_svc.rs.
 
 Run:  python3 proofs/names_model.py            exhaustive check + mutants
+      python3 proofs/names_model.py --check    also check names_vectors.json
       python3 proofs/names_model.py --vectors  also rewrite names_vectors.json
 
 Three pieces, each checked exhaustively over a small world, and each with
@@ -252,6 +253,12 @@ def main():
         caught = check_served(frozenset([mut])) or check_due(frozenset([mut]))
         print(f"mutant {mut}: {'caught: ' + caught[:90] if caught else 'NOT CAUGHT'}")
         ok &= caught is not None
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "names_vectors.json")
+    if "--check" in sys.argv:
+        want = json.dumps(vectors(), sort_keys=True, separators=(",", ":")) + "\n"
+        same = open(path).read() == want
+        print(f"names_vectors.json: {'matches the model' if same else 'DRIFTED: run --vectors'}")
+        ok &= same
     if "--vectors" in sys.argv:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "names_vectors.json")
         with open(path, "w") as f:

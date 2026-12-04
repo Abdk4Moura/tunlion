@@ -1119,7 +1119,7 @@
     {
       "path": "proofs/names_model.py",
       "disposition": "required",
-      "entrypoint": "python3 proofs/names_model.py",
+      "entrypoint": "python3 proofs/names_model.py --check",
       "matrix": [
         {
           "platform": "portable",
