@@ -36,6 +36,10 @@ Invariants:
   CASCADE     an allow rests on a grant, an introduction or enrolment, and (for
               owner-proof objects) a mesh, none of which has ended; a mesh ending
               does not end a device's own pairs
+  INTRO       a grant belongs to the introduction it was made under: an outsider
+              is allowed by a grant only when that grant names a live pair, by the
+              target, of that subject; a new introduction starts with nothing and
+              never revives a grant made under an older one (or under none)
   FAILCLOSED  outsiders are refused by a mesh device that has not heard from its
               mesh within the window; devices in no mesh are exempt
   GRANT       an allow names a live grant whose signer may grant it (the target
@@ -165,12 +169,18 @@ def in_prefix(addr, prefix):
 #   ("pair", T, S, until, introduced_by, T)    device layer
 #   ("publish", T, svc, T)
 #   ("grant", frm, verb, tgt, until, s)        verb "route:<cidr>" for routes
+#   ("grant", frm, verb, tgt, until, intro, s) made under the pair `intro`
 #   ("revoke", grant_obj, s)   ("never", T, verb, s)
 #   ("exception", T, S, verb, until, s)        rank-2 only
 #   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
 #   ("redeem", kid, dev, nonce, at, proof, recorder)   proof = "sig:"+pub
 #   ("keyrevoke", kid, at, s)
 #   ("batch", items, digest, s)
+
+
+def intro_of(g):
+    """The pair a grant was made under, or None."""
+    return g[5] if len(g) == 7 else None
 
 
 def expand(objs, mutant=None):
@@ -410,11 +420,22 @@ class Engine:
                 best = max(best, FOREVER if MUTANT == "no-cascade" else o[3])
             elif MUTANT == "chain-allowed" and o[-1] in OWN:
                 best = max(best, o[3])
+        return max(best, self.link_until(s))
+
+    def link_until(self, s):
+        """How long s stays introduced through a mesh link (0: not linked)."""
         if ("lmember", s, "L") in self.set:
             links = [o[2] for o in self.of("link") if self.cred_ok(o[-1])]
             if links:
-                best = max(best, min(max(links), self.mesh_until()))
-        return best
+                return min(max(links), self.mesh_until())
+        return 0
+
+    def pair_until(self, p, t, s):
+        """How long the pair `p` introduces s to t: a held pair, signed by t,
+        of s. 0 for anything else, so a grant made under it rests on nothing."""
+        if p is None or p not in self.set or p[1:3] != (t, s) or p[-1] != t or not self.device_ok(t):
+            return 0
+        return FOREVER if MUTANT == "no-cascade" else p[3]
 
     # --- grants ---
     def from_matches(self, frm, s):
@@ -465,12 +486,18 @@ class Engine:
         return in_prefix(arg, gverb[len("route:"):])
 
     def grant_end(self, g, t, s):
-        _, frm, verb, tgt, until, sg = g
+        until, sg, intro = g[4], g[-1], intro_of(g)
         if MUTANT == "no-cascade":
             return until
         inside = self.shares_mesh(t, s)
-        base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else self.intro_until(t, s)
+        if MUTANT == "grant-any-intro":
+            intro_end = self.intro_until(t, s)
+        else:
+            intro_end = max(self.link_until(s), self.pair_until(intro, t, s))
+        base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
         end = min(until, base)
+        if intro is not None and MUTANT != "grant-any-intro":
+            end = min(end, self.pair_until(intro, t, s))   # it ends with the pair it was made under
         if sg != t:
             end = min(end, self.mesh_until())
         return end
@@ -716,6 +743,9 @@ def random_action(rng, objs, now, thief, passkeys):
         if verb == "route":
             verb = "route:" + rng.choice(("192.168.1.0/24", "0.0.0.0/0", "100.64.0.0/10"))
         sg = rng.choice((t, t, rng.choice(OWN), rng.choice(creds)))
+        pairs = [o for o in objs if o[0] == "pair" and frm == ("dev", o[2]) and o[1] == t]
+        if pairs:
+            return ("obj", ("grant", frm, verb, tgt, until, pairs[-1], sg))
         return ("obj", ("grant", frm, verb, tgt, until, sg))
     if r < 0.30:
         g = [o for o in objs if o[0] == "grant"]
@@ -884,6 +914,11 @@ def check_decision(e, objs, local, now, q, got, tr):
             return f"NOCHAIN violated: {t} allows outsider {s} without its own introduction"
         if e.in_mesh(t) and now - loc.get("last_heard", 0) > WINDOW:
             return f"FAILCLOSED violated: {t} admits outsider {s} after {now - loc.get('last_heard', 0)} h unheard"
+        if reason == "GRANT" and not link:
+            under = [g for g in e.of("grant") if g not in e.revoked and g[4] > now and intro_of(g) in objs
+                     and intro_of(g)[1:3] == (t, s) and intro_of(g)[-1] == t and intro_of(g)[3] > now]
+            if not under:
+                return f"INTRO violated: {t} allows outsider {s} {verb} on no grant made under a live introduction"
     if verb == "connect" and isinstance(arg, tuple):
         if reason == "LAN":
             return f"LOOPBACK violated: {s} reached a port bound only to {t}'s loopback ({arg[1]}) by the LAN rule"
@@ -996,22 +1031,53 @@ def check_route_prefix(e, t, s, prefix):
     return None
 
 
+def intro_cases(objs):
+    """A browser (or any outsider) `ana` paired with pop by code, its grant,
+    and what a new introduction must not revive: (name, objects, subject).
+    Only "named" allows."""
+    p1 = ("pair", "pop", "ana", 4, None, "pop")              # ended at 4
+    p2 = ("pair", "pop", "ana", 9, None, "pop")              # the same key, paired again
+    old = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p1, "pop")
+    return [
+        ("revived", objs + [p1, old, p2], "ana"),
+        ("unnamed", objs + [p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, "pop")], "ana"),
+        ("other-pair", objs + [p2, ("pair", "pop", "bob", 9, None, "pop"),
+                               ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
+                                ("pair", "pop", "bob", 9, None, "pop"), "pop")], "ana"),
+        ("forged-pair", objs + [p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
+                                     ("pair", "pop", "ana", 9, None, "dovm"), "pop")], "ana"),
+        ("named", objs + [p1, old, p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p2, "pop")], "ana"),
+        # a new key (site data cleared) is a new device: nothing names it
+        ("new-key", objs + [p1, old, ("pair", "pop", "eve", 9, None, "pop")], "eve"),
+    ]
+
+
 def fixed_cases():
     """Lifetimes, checked on fixed cases before the random ones, so a broken
     cascade cannot hide behind sampling."""
     objs, local = genesis()
     for d in local:
         local[d]["last_heard"] = 5
-    g = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, "pop")
-    e = Engine(objs + [("pair", "pop", "ana", 4, None, "pop"), g], local, 5)
+    p1 = ("pair", "pop", "ana", 4, None, "pop")
+    g = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p1, "pop")
+    e = Engine(objs + [p1, g], local, 5)
     if e.decide("pop", "ana", "files")[0]:
         return "CASCADE violated: a grant outlived the introduction it rests on"
+    # a grant belongs to the introduction it was made under: pairing again
+    # (the same key, a new pair) starts with nothing, and so does a grant made
+    # under no pair, or under another device's pair
+    for name, o, subj in intro_cases(objs):
+        allow = Engine(o, local, 5).decide("pop", subj, "files")[0]
+        if allow != (name == "named"):
+            return f"INTRO violated: {name}: pop {'allows' if allow else 'refuses'} {subj} files"
     e = Engine(objs + [("enrol", "x1", 4, "pk1")], local, 5)
     if e.decide("pop", "x1", "files")[0]:
         return "CASCADE violated: a grant outlived the enrolment it rests on"
     # a temporary mesh ends: owner-proof grants end, a device's own pairs do not
     temp = [o for o in objs if o[0] != "mesh"] + [("mesh", 4, "pk1")]
-    e = Engine(temp + [("pair", "pop", "ana", FOREVER, None, "pop"), g], local, 5)
+    p = ("pair", "pop", "ana", FOREVER, None, "pop")
+    g = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p, "pop")
+    e = Engine(temp + [p, g], local, 5)
     if e.decide("pop", "phone", "files")[0]:
         return "CASCADE violated: an owner-proof grant outlived the mesh"
     if not e.decide("pop", "ana", "files")[0]:
@@ -1533,9 +1599,10 @@ def filter_cases():
 
 def filter_state(explicit, paired):
     objs, local = genesis()
-    o = list(objs) + ([("pair", "pop", "ana", FOREVER, None, "pop")] if paired else [])
-    o.append(("grant", ("dev", "ana"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pop"))
-    o.append(("grant", ("dev", "ana"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))   # outsiders route nothing
+    p = ("pair", "pop", "ana", FOREVER, None, "pop")
+    o = list(objs) + ([p] if paired else [])
+    o.append(("grant", ("dev", "ana"), "connect", ("svc", "pop", "jellyfin"), FOREVER, p, "pop"))
+    o.append(("grant", ("dev", "ana"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, p, "pop"))   # outsiders route nothing
     o.append(("grant", ("dev", "phone"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))
     o.append(("grant", ("dev", "phone"), "route:::/0", ("dev", "pop"), FOREVER, "pop"))
     o.append(("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"))
@@ -1604,6 +1671,7 @@ def _filter_check(mutant=None, collect=None):
 ENGINE_MUTANTS = [
     ("chain-allowed", "NOCHAIN", "another of my devices' introduction lets an outsider reach this one"),
     ("no-cascade", "CASCADE|KEYJOIN", "an introduction or enrolment outlives its end"),
+    ("grant-any-intro", "INTRO", "a grant counts under any introduction of its subject, so pairing again revives it"),
     ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),
     ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
     ("no-exception", "LIVE", "a passkey exception is not honoured"),
@@ -1706,6 +1774,8 @@ def fixture_rows():
         row("mutual-rank1", objs + [("freeze", "phone", "okmac"), ("freeze", "mac", "okphone")], local, 5,
             ("pop", "mac", "files", None))
         row("cascade", objs + [("enrol", "x1", 4, g)], local, 5, ("pop", "x1", "files", None))
+        for name, o, subj in intro_cases(objs):
+            row("intro-" + name, o, local, 5, ("pop", subj, "files", None))
         row("until-cascade", objs + [("enrol", "x1", 9, g),
                                      ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
             local, 5, ("pop", "x1", "files", None))
