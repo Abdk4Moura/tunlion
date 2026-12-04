@@ -414,17 +414,18 @@ pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bo
 }
 
 /// The introduction a grant to `subject` is made under: this device's own
-/// live pair of `subject` that ends last (its hash and end, `None` for
-/// "until revoked"). `None` when this device holds no live pair of it (a
-/// member of the mesh, reached through enrolment). Pure over the store.
+/// live pair of `subject` that its latest pairing wrote (`local`), else the
+/// live one that ends last (its hash and end, `None` for "until revoked").
+/// `None` when this device holds no live pair of it. Pure over its inputs.
 pub fn live_pair_of(
     store: &tunlion_objects::Store,
+    local: &LocalState,
     self_key: DeviceKey,
     subject: DeviceKey,
     now: u64,
 ) -> Option<(tunlion_objects::Hash, Option<u64>)> {
     let me = tunlion_objects::PublicKey::ed25519(self_key);
-    store
+    let live: Vec<(tunlion_objects::Hash, Option<u64>)> = store
         .of_kind(tunlion_objects::Kind::Pair)
         .filter_map(|(h, s)| match &s.object {
             tunlion_objects::Object::Pair { subject: sub, until, .. }
@@ -434,7 +435,17 @@ pub fn live_pair_of(
             }
             _ => None,
         })
-        .max_by_key(|(h, until)| (until.unwrap_or(u64::MAX), *h))
+        .collect();
+    let current = local
+        .current_pairs
+        .get(&access_store::device_id(&subject))
+        .and_then(|h| access_store::parse_hash_id(h));
+    if let Some(c) = current {
+        if let Some(found) = live.iter().find(|(h, _)| *h == c) {
+            return Some(*found);
+        }
+    }
+    live.into_iter().max_by_key(|(h, until)| (until.unwrap_or(u64::MAX), *h))
 }
 
 /// Sign, with this device's key, a grant on this device to `subject` for
@@ -458,7 +469,7 @@ pub fn grant_here_in(
     // on that, whatever pairing it also has. Anyone else, through this
     // device's live pairing of it, and no longer than that pairing.
     if !access_store::member_keys(ps.store(), Some(&self_key), ps.local_state(), now).contains(&subject) {
-        let Some((pair, pair_until)) = live_pair_of(ps.store(), self_key, subject, now) else {
+        let Some((pair, pair_until)) = live_pair_of(ps.store(), ps.local_state(), self_key, subject, now) else {
             // Neither a member nor paired here (live): a grant would rest on
             // nothing and allow nothing. Say so instead.
             return Err("that device is not paired with this one any more and is not a member of its mesh; pair it again first (`tunlion add`)".into());
@@ -521,6 +532,12 @@ pub fn introduce_in(
         .map(|(h, _)| *h)
         .collect();
     ps.insert_signed(&pair).map_err(|e| e.to_string())?;
+    // An approval for this key is made under this pairing from now on.
+    let (sub_id, pair_id) = (access_store::device_id(&subject), access_store::hash_id(&hash));
+    ps.update_local_settings(|l| {
+        l.current_pairs.insert(sub_id, pair_id);
+    })
+    .map_err(|e| e.to_string())?;
     for grant in superseded {
         let revoke = sign_device(tunlion_objects::Object::Revoke { grant }, self_key, sign)?;
         ps.insert_signed(&revoke).map_err(|e| e.to_string())?;
@@ -1104,6 +1121,19 @@ mod introduction_tests {
         assert!(!shell.allowed, "the earlier pairing's shell outlived the new pairing: {shell:?}");
         let files = d.ask(&browser, Verb::Files, t);
         assert!(files.allowed && files.until == Some(t + 7200), "the new pairing's own grant: {files:?}");
+    }
+
+    #[test]
+    fn an_approval_after_pairing_again_rests_on_the_new_pairing() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 30 * 86_400, &[Verb::Shell]);
+        d.introduce(browser, t + 3600, &[Verb::Files]);
+        grant_here_in(&mut d.store(), d.me, &d.sign(), browser, Verb::Folders, None, t).unwrap();
+        let v = d.ask(&browser, Verb::Folders, t);
+        assert!(v.allowed, "{v:?}");
+        assert_eq!(v.until, Some(t + 3600), "not the older, longer pairing: {v:?}");
     }
 
     #[test]

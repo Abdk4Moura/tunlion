@@ -147,6 +147,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
         identity_cert_expires: None,
+        identity_proven_fps: None,
         principal_kind: PrincipalKind::OwnerDevice,
         host: Arc::new(crate::host::NoHost),
     }

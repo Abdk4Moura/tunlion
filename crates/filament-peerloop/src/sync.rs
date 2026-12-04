@@ -2447,6 +2447,7 @@ mod tests {
                 identity_binding: filament_cap::capability::BindingStrength::Proven,
                 identity_state: filament_cap::capability::IdentityState::Resolved,
                 identity_cert_expires: Some(1000),
+                identity_proven_fps: None,
                 principal_kind: filament_cap::capability::PrincipalKind::OwnerDevice,
                 host,
             },

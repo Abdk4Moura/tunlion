@@ -411,12 +411,17 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   const leak = path.join(W, 'for-ana-only.txt');
   fs.writeFileSync(leak, 'for the key, not the secret');
   const dl3 = page.waitForEvent('download', { timeout: 20000 }).catch(() => null);
+  const offLeak = upLog().length;
   const leakSend = cli(['send', leak, '--to', browserA, '--server', BASE, '--timeout', '20']);
   const got3 = await dl3;
   const offers = await page.getByRole('button', { name: /^(Save|Accept)$/ }).count();
+  // The daemon's own link did not carry it: its warm path refused the link
+  // that holds only the secret, or found no link it may use.
+  const warm = upLog().slice(offLeak).split('\n').filter((l) => l.includes(browserA) && /warm-send|warm-miss/.test(l));
+  const carried = warm.some((l) => /riding the daemon's link/.test(l));
   record('D3c the pair secret without the key receives nothing from a send',
-    leakSend.code !== 0 && !got3 && offers === 0 && /did not prove|device key/i.test(leakSend.out),
-    `send exit ${leakSend.code}: ${leakSend.out.trim().split('\n').slice(-2).join(' ')}; download ${!!got3}; offers shown ${offers}`);
+    leakSend.code !== 0 && !got3 && offers === 0 && /did not prove|device key/i.test(leakSend.out) && warm.length > 0 && !carried,
+    `send exit ${leakSend.code}: ${leakSend.out.trim().split('\n').slice(-2).join(' ')}; download ${!!got3}; offers shown ${offers}; daemon warm path ${JSON.stringify(warm.slice(0, 3).map((l) => l.slice(0, 200)))}`);
 
   // Then the rest of the site data goes too (what "clear site data" does):
   // the browser pairs again from nothing.

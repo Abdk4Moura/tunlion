@@ -327,6 +327,8 @@ const BROWSER_KEY_WAIT: Duration = Duration::from_secs(15);
 const BROWSER_CHALLENGE_RESEND: Duration = Duration::from_secs(1);
 /// The browser partner answered that it holds no device key.
 const BROWSER_NO_KEY: &str = "it holds no device key";
+/// The browser partner answered that this link names no single certificate.
+const BROWSER_NO_LINK: &str = "its connection names no single certificate";
 /// A proof that cannot be checked yet (this link's fingerprints are not known).
 const BROWSER_PROOF_NOT_YET: &str = "a link-bound proof on a link whose fingerprints are not known";
 
@@ -1597,6 +1599,9 @@ async fn pair_with_purpose(
                 let browser_partner = pake_peer.as_deref().is_some_and(|p| browser_peers.contains(p));
                 if browser_partner && peer_identity_cert.is_none() {
                     if let Some(why) = browser_key.refused.take() {
+                        if why == BROWSER_NO_LINK {
+                            bail!("the browser could not bind its device key to this connection (its connection named more than one certificate), so it was not paired. Pair again from a fresh page.");
+                        }
                         if why == BROWSER_NO_KEY {
                             bail!("this browser cannot hold a device key (it needs Ed25519 in WebCrypto: Chrome or Edge 137+, Firefox 129+, Safari 17+, and site storage allowed), so it was not paired. Use a current browser and pair again.");
                         }
@@ -2546,7 +2551,9 @@ async fn pair_with_purpose(
                     && peer_identity_cert.is_none()
                     && browser_key.nonce_is(data["nonce"].as_str())
                 {
-                    browser_key.refused = Some(BROWSER_NO_KEY.to_string());
+                    browser_key.refused = Some(
+                        if data["reason"].as_str() == Some("link") { BROWSER_NO_LINK } else { BROWSER_NO_KEY }.to_string(),
+                    );
                     continue;
                 }
                 if data["type"].as_str() == Some("identity-expose")

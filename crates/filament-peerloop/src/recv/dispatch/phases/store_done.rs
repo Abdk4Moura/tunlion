@@ -184,7 +184,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record } => {
+                StoreDone::IdentityExposed { pid, nonce, cert, petname, record, fps } => {
                     exposing.remove(&pid);
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
@@ -211,6 +211,9 @@ impl RecvLoop<'_> {
                             &petname,
                             log.as_ref(),
                         );
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.identity_proven_fps = fps;
+                        }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
                             st.pending_proven.lock().unwrap().remove(&pid);

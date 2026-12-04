@@ -174,9 +174,11 @@ impl RecvLoop<'_> {
             let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             exposing.insert(pid.clone());
             let (identity, pid) = (ports.identity.clone(), pid.clone());
+            // A link-bound proof holds only on these fingerprints.
+            let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
             store_lane.write(move || {
                 let record = identity.record_exposed_identity(&pid, &petname, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record }
+                StoreDone::IdentityExposed { pid, nonce, cert, petname, record, fps: proven_fps }
             });
         }
         Ok(Step::Proceed)

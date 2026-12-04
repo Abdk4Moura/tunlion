@@ -1946,6 +1946,7 @@ impl Conn {
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
                 host: self.host.clone(),
             },
@@ -2259,6 +2260,7 @@ impl Conn {
                 existing.identity_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2278,6 +2280,7 @@ impl Conn {
                 existing.identity_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2357,6 +2360,7 @@ impl Conn {
                     identity_binding: BindingStrength::None,
                     identity_state: IdentityState::Pending,
                     identity_cert_expires: None,
+                    identity_proven_fps: None,
                     principal_kind: if fleet || lan_untrusted {
                         PrincipalKind::Delegated { caps: Vec::new() }
                     } else {

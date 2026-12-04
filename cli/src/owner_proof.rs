@@ -1732,14 +1732,18 @@ fn migrate_legacy_config_into_store(
         )?;
         match &binding.peers {
             Some(peers) if !peers.is_empty() => {
+                // An owner-proof grant counts only for a member of the mesh
+                // (enrolled, or joined by key); a peer that is only paired
+                // would get a grant that rests on nothing, so it is skipped
+                // and said.
+                let members = filament_peerloop::access_store::member_keys(
+                    ps.store(),
+                    Some(&self_dev),
+                    ps.local_state(),
+                    now_utc_secs(),
+                );
                 for peer in peers {
-                    // An owner-proof grant counts only for a member of the
-                    // mesh; a peer that is not enrolled (paired only) would get
-                    // a grant that rests on nothing, so it is skipped and said.
-                    let member = |pk: &[u8; 32]| {
-                        ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if device == pk))
-                    };
-                    if let Some(pk) = resolve_peer(peer).filter(|pk| member(pk)) {
+                    if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
                         record_signed_object(
                             ps,
                             owner_pk,
@@ -2203,7 +2207,7 @@ pub(crate) async fn setup_cmd(
         }
         for (port, peer) in &migration.skipped_expose_peers {
             ui::say(&format!(
-                "  warning:  skipped expose peer '{peer}' for port {port}: not one of your enrolled devices"
+                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh"
             ));
         }
         ui::say("  next: tunlion owner list");

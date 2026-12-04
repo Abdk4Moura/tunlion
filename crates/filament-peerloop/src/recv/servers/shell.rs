@@ -1091,6 +1091,7 @@ mod tests {
             identity_binding: BindingStrength::Proven,
             identity_state: cap::IdentityState::Resolved,
             identity_cert_expires: Some(1000),
+            identity_proven_fps: None,
             principal_kind: cap::PrincipalKind::OwnerDevice,
             host,
         }

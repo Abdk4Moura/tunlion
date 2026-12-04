@@ -458,7 +458,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
             // server records it: a `Pair` for the peer's key and the default
             // grant (files) made under it, ending together (24 h).
             let until = crate::pair_cmd::introduce_paired(&cert.device_pub, &crate::pair_cmd::default_device_ceiling(), false, None)
-                .context("record the pairing in the access store")?;
+                .map_err(|e| anyhow!("stored the pairing but could not record its introduction in the access store: {e:#}; the device record was kept, and this device grants it nothing until it is paired again"))?;
             ui::say(&format!(
                 "  {} {final_name} may {} on this device until {}",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),

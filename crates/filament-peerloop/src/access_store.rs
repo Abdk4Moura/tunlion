@@ -158,6 +158,11 @@ pub struct LocalState {
     /// Setup completed all initial steps (genesis, mesh, enrolment, posture).
     #[serde(default)]
     pub setup_complete: bool,
+    /// The pair this device's latest pairing by code wrote, per subject
+    /// device ID (pair hash ID). An approval is made under it, never under an
+    /// older pairing that pairing superseded.
+    #[serde(default)]
+    pub current_pairs: BTreeMap<String, String>,
 }
 
 impl LocalState {

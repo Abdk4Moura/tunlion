@@ -178,7 +178,7 @@ async fn shell_bootstrap(
                     } else if why == crate::capability::SHELL_OFF_REASON {
                         String::new()
                     } else {
-                        format!(" Its owner can grant this device shell on '{peer}' with owner proof ({}).", crate::refusal::owner_grant_shell_on(peer))
+                        format!(" For a shell on '{peer}': {}.", crate::refusal::shell_remedy_command(peer))
                     };
                     break Err(anyhow!("shell refused by '{peer}': {why}.{fix}"));
                 }

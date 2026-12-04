@@ -2535,8 +2535,13 @@ pub(crate) async fn send_cmd(
                         }
                     }
                     if let Some(gate) = key_gate.as_mut() {
-                        if !gate.proven_on(&pid) {
-                            if let Some(challenge) = gate.challenge(&pid) {
+                        let fps = match &l.peer {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        };
+                        let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                        if !gate.proven_on(&pid, fps) {
+                            if let Some(challenge) = gate.challenge(&pid, fps) {
                                 let _ = t.send_control(&challenge).await;
                             }
                             ui::debug(&format!("send: waiting for {pid} to prove the device key it was paired with"));

@@ -153,6 +153,7 @@ pub(crate) mod link_fixture {
             identity_binding: BindingStrength::Proven,
             identity_state: IdentityState::Resolved,
             identity_cert_expires: Some(u64::MAX),
+            identity_proven_fps: None,
             principal_kind: PrincipalKind::OwnerDevice,
             host,
         }

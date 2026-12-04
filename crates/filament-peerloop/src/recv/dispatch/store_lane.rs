@@ -79,6 +79,8 @@ pub(super) enum StoreDone {
         cert: identity::DeviceCert,
         petname: String,
         record: ExposeRecord,
+        /// The DTLS fingerprints of the link the proof was checked on.
+        fps: Option<(String, String)>,
     },
     /// The completion sweep finalized a stream whose sender left before
     /// `file-end` (`finalize_incoming`): whether it was stored.
