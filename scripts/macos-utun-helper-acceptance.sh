@@ -340,6 +340,24 @@ for i in "${!dnames[@]}"; do echo "dns ${dnames[$i]}: ${replies[$i]:-<none>}" >>
 [ "${replies[8]}" = ok ] && [ "${replies[9]}" = absent ] && rec sec-dns-clear PASS "dns clear removes it" || rec sec-dns-clear FAIL "${replies[8]} / ${replies[9]}"
 [ "${replies[10]}" = ok ] && [ "$after" = 0 ] && rec sec-dns-session-cleanup PASS "the key went with the connection that set it" || rec sec-dns-session-cleanup FAIL "${replies[10]} / still listed: $after"
 
+# Two domains (the mesh label and an alias) on one session: both appear, a bad
+# second domain refuses the whole request, more than two is refused, and both
+# go with the session. Control: the same session's single-domain set above.
+ALIAS="al$MESH"
+replies=()
+while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" \
+  "dns set $FREE dev" "dns set $FREE local" "dns set $FREE $ALIAS x$MESH" "dns set $FREE $FREE" \
+  "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS")
+sleep 1
+after2=$(scutil --dns | grep -Ec "domain.*: (b\.)?($FREE|$ALIAS)\$")
+anames=(open second-public second-special three same both label-present alias-present)
+for i in "${!anames[@]}"; do echo "dns2 ${anames[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
+[[ "${replies[1]}" == *"dev is a public domain"* ]] && [[ "${replies[2]}" == *"special-use"* ]] \
+  && rec sec-dns2-second-checked PASS "a bad second domain refuses the request: ${replies[1]}" || rec sec-dns2-second-checked FAIL "${replies[1]} / ${replies[2]}"
+[[ "${replies[3]}" == err* && "${replies[4]}" == err* ]] && rec sec-dns2-at-most-two PASS "three domains, or one twice, refused: ${replies[3]} / ${replies[4]}" || rec sec-dns2-at-most-two FAIL "${replies[3]} / ${replies[4]}"
+[ "${replies[5]}" = ok ] && [ "${replies[6]}" = present ] && [ "${replies[7]}" = present ] && rec sec-dns2-both PASS "the label and the alias both reach the responder" || rec sec-dns2-both FAIL "${replies[5]} / ${replies[6]} / ${replies[7]}"
+[ "$after2" = 0 ] && rec sec-dns2-session-cleanup PASS "both domains went with the connection" || rec sec-dns2-session-cleanup FAIL "still listed: $after2"
+
 # ---- uninstall ----------------------------------------------------------------------
 sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
 T uninstall --yes > "$EV/uninstall.txt" 2>&1; rc=$?
