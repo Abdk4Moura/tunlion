@@ -168,6 +168,7 @@ systemctl enable --now tunlion-warm-pool     # start (and on boot)
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py status    # leases, queue, recent verdicts
 journalctl -u tunlion-warm-pool -f           # live log; /root/warm-pool/events.jsonl has every event
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py drain     # stop leasing, release runners as they idle
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py hold      # stop leasing, keep the runners that are up serving until their deadlines
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py down      # release every lease now
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also resets the breaker)
 systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
