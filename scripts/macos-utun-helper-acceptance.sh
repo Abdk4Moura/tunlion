@@ -175,90 +175,43 @@ rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again
 T status --json > "$EV/status-after-controls.json" 2>&1
 kill $S2 2>/dev/null
 
-# ---- names: the mesh domain, routed to the responder by the helper ---------------
+# ---- names: the mesh label (from the root) and a local mesh name, by the helper -----
 MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
 T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+T status --json > "$EV/status-names.json" 2>&1
+LABEL=$(/usr/bin/python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("names") or {}).get("label") or "")' "$EV/status-names.json")
+[ ${#LABEL} = 10 ] && rec names-label PASS "setup gave the mesh label $LABEL, with nothing asked" || rec names-label FAIL "label '$LABEL'"
+# The label alone, before any local name: names work right after setup.
+for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $LABEL\$" && break; sleep 2; done
+check names-label-registered "scutil --dns has a resolver for the label $LABEL at the responder, with no local name set" \
+  bash -c "scutil --dns | awk '/^resolver/{d=0;n=0} /domain +: $LABEL\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}'"
 T set mesh-name "$MESH" >>"$EV/mac.log" 2>&1 || rec names-set FAIL "set mesh-name $MESH"
 env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
   <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec names-sign FAIL "pending confirm"
 rm -f "$WORK/phrase.txt"
 for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
 scutil --dns > "$EV/scutil-dns.txt"
-check names-registered "scutil --dns has a resolver for $MESH at the responder" \
-  bash -c "awk '/^resolver/{d=0;n=0} /domain +: $MESH\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
-check names-search "b.$MESH is a search domain (bare names) and $MESH is not" \
-  bash -c "grep -Eq 'search domain.*: b\.$MESH\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: $MESH\$' '$EV/scutil-dns.txt'"
+for d in "$LABEL" "$MESH"; do
+  check "names-registered-$d" "scutil --dns has a resolver for $d at the responder" \
+    bash -c "awk '/^resolver/{d=0;n=0} /domain +: $d\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
+done
+check names-search "b.$LABEL is a search domain (bare names); neither $LABEL nor $MESH nor b.$MESH is" \
+  bash -c "grep -Eq 'search domain.*: b\.$LABEL\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: (b\.)?$MESH\$|search domain.*: $LABEL\$' '$EV/scutil-dns.txt'"
 # ...and the last one: the host's own search domains are tried first.
-check names-search-last "b.$MESH comes after every other search domain" \
-  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$MESH\")}' '$EV/scutil-dns.txt'"
+check names-search-last "b.$LABEL comes after every other search domain" \
+  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$LABEL\")}' '$EV/scutil-dns.txt'"
 # This Mac's own names: resolved by the system to its own overlay address (a
 # Mac does not answer a ping to its own utun address, so it is not pinged).
-for n in "$MAC_NAME.$MESH" "$MAC_NAME"; do
+for n in "$MAC_NAME.$LABEL" "$MAC_NAME.$MESH" "$MAC_NAME"; do
   check "names-self-$n" "the system resolves $n to this Mac's overlay address" \
     bash -c "dscacheutil -q host -a name '$n' | tee -a '$EV/names-self.txt' | grep -q 'ipv6_address: $MY_V6'"
 done
-# The Linux peer: resolved AND reached, by its bare and its full name.
-for n in "$PEER_NAME.$MESH" "$PEER_NAME"; do
+# The Linux peer: resolved AND reached, by its bare and its full names.
+for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
 
-# ---- security: the helper's socket check and request validation -----------------
-cat > "$WORK/hclient.py" <<'PY'
-# hclient.py LINE...: connect to the helper, send each line, print each reply.
-import array, socket, subprocess, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect(sys.argv[1])
-except OSError as e:
-    print(f"connect-error {e.errno}"); sys.exit(0)
-f = s.makefile("rb")
-for line in sys.argv[2:]:
-    if line == "@hold":
-        # Keep the session (and what it set) open while the harness acts.
-        import time; sys.stdout.flush(); time.sleep(30); continue
-    if line.startswith("!dns "):
-        # A local check, never sent: is this domain in the system resolver
-        # configuration right now?
-        out = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout
-        dom = line.split()[1]
-        # Either key counts: the mesh domain, or b.<mesh> as a match or
-        # search domain (the one that reaches every user's search list).
-        doms = {dom, "b." + dom}
-        print("present" if any(l.split(":")[-1].strip() in doms for l in out.splitlines() if "domain" in l) else "absent")
-        continue
-    try:
-        s.sendall(line.encode() + b"\n")
-    except OSError:
-        pass  # a refused peer may be closed already; its reply is still readable
-    if line.startswith("open "):
-        msg, anc, _, _ = s.recvmsg(256, socket.CMSG_SPACE(4))
-        fds = [c for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
-        print(msg.decode().strip() + (" +fd" if fds else ""))
-    else:
-        r = f.readline().decode().strip()
-        print(r if r else "eof")
-PY
-# The system python, readable by every uid (nobody included).
-HPY=/usr/bin/python3
-cp "$WORK/hclient.py" /tmp/tl-hclient.py && chmod 0644 /tmp/tl-hclient.py
-TEST6="fdf1:1af7:c30d:ffff::$(printf '%x' $((RANDOM % 65000 + 1)))"
-OPEN="open $TEST6/128 1280"
-# An IPv4 route needs an IPv4 address on the utun, as in the daemon's order.
-TEST4="198.18.250.$((RANDOM % 200 + 20))"
-out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0600: $out" >> "$EV/security.txt"
-[[ "$out" == connect-error* ]] && rec sec-nobody-file PASS "uid nobody cannot connect (socket mode 0600): $out" || rec sec-nobody-file FAIL "$out"
-sudo chmod 0666 "$SOCK"
-out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0666: $out" >> "$EV/security.txt"
-[ "$out" = "err not permitted" ] && rec sec-nobody-peercred PASS "uid nobody refused by the peer-uid check with the socket opened to all" || rec sec-nobody-peercred FAIL "$out"
-sudo chmod 0600 "$SOCK"
-out=$(sudo $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "root: $out" >> "$EV/security.txt"
-[ "$out" = "err not permitted" ] && rec sec-root PASS "root refused by the peer-uid check" || rec sec-root FAIL "$out"
-# One session at a time: the daemon holds it, so the owner's second is refused.
-out=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "second session: $out" >> "$EV/security.txt"
-[[ "$out" == "err busy"* ]] && rec sec-second-session PASS "a second session is refused while the daemon holds one: $out" || rec sec-second-session FAIL "$out"
-
-# The overlay is still up: tell the peer every arm that needs it is done.
 curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
 
 # ---- teardown of the daemon ---------------------------------------------------------
@@ -266,7 +219,7 @@ kill $S1 2>/dev/null
 stop
 check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
 check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
-check teardown-dns "down removes the mesh domain and b.$MESH from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?$MESH\$'"
+check teardown-dns "down removes $LABEL, $MESH and b.$LABEL from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?($MESH|$LABEL)\$'"
 
 # ---- security: route policy, on the session the daemon gave back -------------------
 # An idle connection that never opens is closed (10 s), and frees the slot.

@@ -51,6 +51,16 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
 /// Longest request line accepted; the longest valid one is well under this.
+/// The helper's protocol and behaviour version, recorded in its plist at
+/// install. Bump it ONLY when what the helper accepts or does changes; a
+/// tunlion of another build with the same protocol needs no reinstall.
+/// 1: `dns set <label>`. 2: `dns set <label> [<local name>]`, the DNS keys
+/// removed on SIGTERM, and a long line refused without ending the session.
+/// An older helper refuses what it does not know (its parser is strict), so a
+/// newer request fails closed there; the daemon then registers the label
+/// alone.
+pub const PROTOCOL: u32 = 2;
+
 /// Longer than the longest valid request (`dns set` with two 63-byte labels,
 /// 135 bytes); a longer line gets an error reply, never the end of the session.
 const MAX_LINE: usize = 160;
@@ -987,6 +997,17 @@ ff00::/8                                ::1                                     
         assert_eq!(doms, vec!["corp.example".to_string(), "vpn.corp".to_string()]);
         assert_eq!(crate::l3::dns::domain_taken("lab", &doms), None, "our stale keys never block our own name");
         assert_eq!(crate::l3::dns::domain_taken("corp", &doms), Some("vpn.corp"), "another resolver's still do");
+    }
+
+    /// Fail closed across protocols: a request form this helper does not
+    /// know is refused whole, never half-applied (an older helper refuses
+    /// `dns set <label> <local name>` the same way this one refuses a third
+    /// domain or a new verb).
+    #[test]
+    fn unknown_request_forms_are_refused() {
+        for bad in ["dns set a b c", "dns add lab", "dns set", "names on", "route add", "open"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     /// Every reply is one line, so a multi-line error never shifts the
