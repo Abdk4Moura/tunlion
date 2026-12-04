@@ -162,7 +162,8 @@ mod remember_wait_tests {
     fn a_finished_send_waits_for_the_remember_answer_bounded() {
         let t0 = Instant::now();
         let mut since = None;
-        assert!(!remember_answer_pending(false, false, &mut since, t0), "nothing offered");
+        assert!(!remember_answer_pending(false, false, &mut since, t0), "a plain send never waits");
+        assert!(since.is_none(), "and starts no wait");
         assert!(!remember_answer_pending(true, true, &mut since, t0), "answered");
         assert!(remember_answer_pending(true, false, &mut since, t0), "offered, unanswered: wait");
         assert!(remember_answer_pending(true, false, &mut since, t0 + REMEMBER_ANSWER_WAIT - Duration::from_secs(1)));
@@ -3528,6 +3529,11 @@ pub(crate) async fn send_cmd(
                     }
                 }
             }
+            // Ctrl-C while only the remember answer is awaited: every file is
+            // delivered, so stop waiting and finish (the remember is undone).
+            Ev::Interrupted if remember_wait_since.is_some() => {
+                remember_wait_since = Some(Instant::now() - REMEMBER_ANSWER_WAIT);
+            }
             Ev::Interrupted => {
                 // Only a transfer that started can have left a partial there.
                 let started_any = {
@@ -3743,7 +3749,17 @@ pub(crate) async fn send_cmd(
             if !out.is_empty() && out.iter().all(|o| o.done) {
                 // A remember is kept only with the receiver's answer: wait for
                 // it, bounded, before finishing (an unanswered one is undone).
+                let first_wait = remember_wait_since.is_none();
                 if remember_answer_pending(remember_offer.is_some(), remember_acked, &mut remember_wait_since, Instant::now()) {
+                    if first_wait {
+                        ui::say(&ui::paint(
+                            ui::Tone::Dim,
+                            &format!(
+                                "  waiting up to {}s for the receiver to answer the offer to remember it (Ctrl-C stops waiting; nothing is kept without an answer)",
+                                REMEMBER_ANSWER_WAIT.as_secs()
+                            ),
+                        ));
+                    }
                     continue;
                 }
                 if let Some(t) = conn.transport() {
