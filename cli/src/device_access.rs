@@ -45,7 +45,7 @@ fn end_text(u: i64) -> String {
     if u == tunlion_access::FOREVER {
         String::new()
     } else {
-        format!(" until {}", crate::ask_window::end_text(u.max(0) as u64))
+        format!(" · until {}", crate::ask_window::end_text(u.max(0) as u64))
     }
 }
 

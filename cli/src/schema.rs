@@ -40,7 +40,7 @@ pub(crate) const SPECS: &[Spec] = &[
         examples: &[
             "tunlion allow laptops shell servers",
             "tunlion allow everyone files all --until revoked",
-            "tunlion allow ana-laptop connect pop-os/jellyfin --until \"2026-12-21 08:27\"",
+            "tunlion allow ana-laptop connect pop-os/jellyfin --until 2026-12-21",
             "tunlion allow macs-macbook-pro shell pop-os --exception --until 1h   # past pop-os's never switch, passkey",
         ],
         prompts: &[
