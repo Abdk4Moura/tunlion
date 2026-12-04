@@ -130,7 +130,7 @@ pub use park::{
     sweep_arm, ParkKind, ParkedOpen,
 };
 pub use state::{
-    proven_hold_registered, release_withheld_at_deadline, settle_proven_hold, CompletionInFlight, DeferredControl,
+    drop_cut_hold, proven_hold_registered, release_withheld_at_deadline, settle_proven_hold, CompletionInFlight, DeferredControl,
     ProvenHolds, RecvState, WithheldReady,
 };
 pub(crate) use tasks::SyncTask;

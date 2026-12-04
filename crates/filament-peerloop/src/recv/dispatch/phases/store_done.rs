@@ -216,7 +216,9 @@ impl RecvLoop<'_> {
                         }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
-                            st.pending_proven.lock().unwrap().remove(&pid);
+                            // Nothing is released for a cut device's link, not
+                            // even at the deadline.
+                            crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
                                 conn,
