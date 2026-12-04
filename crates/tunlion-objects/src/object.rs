@@ -167,8 +167,11 @@ pub enum Object {
     Link { mesh: Hash, petname: String, until: Option<Time> },
     /// An introduction, device layer: the signer paired `subject`.
     Pair { subject: DeviceKey, until: Option<Time>, introduced_by: Option<DeviceKey> },
-    /// The signer publishes a service.
-    Publish { service: String, port: u16 },
+    /// The signer publishes a service: `service` is its id, which grants
+    /// name, so they follow a rename; `name` is what the device calls it. The
+    /// latest publish of a service (greatest `at`, the signer's clock) decides
+    /// its name, port and end; `until` absent is "until revoked".
+    Publish { service: String, name: String, port: u16, until: Option<Time>, at: Time },
     Grant(Grant),
     /// Names the grant it revokes by hash.
     Revoke { grant: Hash },
@@ -314,7 +317,12 @@ impl Object {
                 .put("subject", bytes(subject))
                 .opt("until", until.map(uint))
                 .opt("introduced_by", introduced_by.as_ref().map(|d| bytes(d))),
-            Object::Publish { service, port } => m.put("service", text(service)).put("port", uint(*port as u64)),
+            Object::Publish { service, name, port, until, at } => m
+                .put("service", text(service))
+                .put("name", text(name))
+                .put("port", uint(*port as u64))
+                .opt("until", until.map(uint))
+                .put("at", uint(*at)),
             Object::Grant(g) => return grant_value(g),
             Object::Revoke { grant } => m.put("grant", bytes(grant)),
             Object::Never { device, verb } => m.put("device", bytes(device)).put("verb", text(verb.name())),
@@ -398,10 +406,13 @@ impl Object {
             },
             Kind::Publish => Object::Publish {
                 service: get_text(f.req("service")?)?,
+                name: get_text(f.req("name")?)?,
                 port: u16::try_from(get_uint(f.req("port")?)?)
                     .ok()
                     .filter(|p| *p != 0)
                     .ok_or(Refusal::Malformed)?,
+                until: f.opt("until", get_uint)?,
+                at: get_uint(f.req("at")?)?,
             },
             Kind::Grant => unreachable!("parsed above"),
             Kind::Revoke => Object::Revoke { grant: arr(f.req("grant")?)? },

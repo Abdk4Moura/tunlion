@@ -345,6 +345,11 @@ pub fn bridge_store(
         window: DEFAULT_FAIL_CLOSED_WINDOW,
     };
 
+    // The fail-closed window is the smallest one any live credential set, at
+    // any rank, while the engine's mesh end counts only rank-2 Mesh objects.
+    // The two rules differ on purpose: a smaller window only refuses
+    // outsiders sooner (it narrows), whereas an end set at rank 1 could
+    // revive a mesh that ended.
     if !mesh_windows.is_empty() {
         let probe = Engine::new(&objects, &local, &world, now.min(i64::MAX as u64) as i64);
         if let Some(w) = mesh_windows
@@ -510,12 +515,15 @@ fn convert_object(
                 signer,
             })
         }
-        Object::Publish { service, port } => {
+        Object::Publish { service, name, port, until, at } => {
             let dev = signer_pk.device_key()?;
             Some(AccessObject::Publish {
                 device: device_id(&dev),
                 service: service.clone(),
+                name: name.clone(),
                 port: *port,
+                until: to_time(*until),
+                at: (*at).min(i64::MAX as u64) as i64,
                 signer,
             })
         }
@@ -3606,7 +3614,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "jellyfin".into(), port: 8096 },
+                Object::Publish { service: "jellyfin".into(), name: "jellyfin".into(), port: 8096, until: None, at: 0 },
             ))
             .unwrap();
         pstore
@@ -3651,7 +3659,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "metrics".into(), port: 9100 },
+                Object::Publish { service: "metrics".into(), name: "metrics".into(), port: 9100, until: None, at: 0 },
             ))
             .unwrap();
         pstore
@@ -4510,7 +4518,13 @@ mod tests {
             .map(|p| {
                 sign_ed(
                     &out_kp,
-                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16 },
+                    Object::Publish {
+                        service: format!("svc-{p}"),
+                        name: format!("svc-{p}"),
+                        port: 8000 + p as u16,
+                        until: None,
+                        at: 0,
+                    },
                 )
                 .encode()
             })
@@ -4800,7 +4814,13 @@ mod tests {
             .map(|i| {
                 sign_ed(
                     &runner_kp,
-                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16 },
+                    Object::Publish {
+                        service: format!("r-{i}"),
+                        name: format!("r-{i}"),
+                        port: 9000 + i as u16,
+                        until: None,
+                        at: 0,
+                    },
                 )
                 .encode()
             })
@@ -5318,7 +5338,10 @@ mod tests {
                     &kp,
                     Object::Publish {
                         service: format!("svc-{i}"),
+                        name: format!("svc-{i}"),
                         port: 9100 + i,
+                        until: None,
+                        at: 0,
                     },
                 ))
                 .unwrap();

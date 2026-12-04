@@ -14,10 +14,14 @@
 //! The rules are `docs/design-access.md` and CONTRACT.md "Access model"
 //! (A1-A14). `proofs/access_model.py` is the reference: this crate must
 //! reproduce its decisions and reasons, and the tests replay every row of
-//! `proofs/access_vectors.json`.
+//! `proofs/access_vectors.json`. [`codes`] mints and redeems long codes
+//! (temporary connections from any device) and [`names`] resolves service and
+//! device names; both replay the model's code and name cases.
 
+pub mod codes;
 pub mod engine;
 pub mod filter;
+pub mod names;
 pub mod net;
 pub mod objects;
 pub mod packet;

@@ -225,7 +225,15 @@ impl View {
         }
         for (port, allow) in &st.host.exposed {
             let service = format!("port-{port}");
-            objects.push(Object::Publish { device: ME.into(), service: service.clone(), port: *port, signer: me.clone() });
+            objects.push(Object::Publish {
+                device: ME.into(),
+                service: service.clone(),
+                name: service.clone(),
+                port: *port,
+                until: FOREVER,
+                at: 0,
+                signer: me.clone(),
+            });
             for pid in &pids {
                 let named = match allow {
                     Some(list) if !list.is_empty() => list.iter().any(|n| crate::mesh::sanitize_host(n) == st.peers[*pid].name),
@@ -649,7 +657,7 @@ mod tests {
 
         // Publish 8096 and grant connect to ci group and outsider.
         store
-            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), port: 8096 }), &v)
+            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), name: "jellyfin".into(), port: 8096, until: None, at: 0 }), &v)
             .unwrap();
         store
             .insert(
@@ -786,6 +794,20 @@ mod tests {
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
 
+        // A rename (a later publish of the same service ID) keeps its grants;
+        // a later publish that has ended ends the share at the packet level.
+        let pub_at = |name: &str, until: Option<u64>, at: u64| {
+            sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), name: name.into(), port: 8096, until, at })
+        };
+        store.insert(&pub_at("media", None, 10), &v).unwrap();
+        g.refresh(HostAccess { store: Some(Arc::new(store.clone())), ..host.clone() }, ifaces.clone(), &[a(ME4)]);
+        assert!(g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a(ME4), 8096)), "a renamed share keeps its grant");
+        assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)));
+        store.insert(&pub_at("media", Some(2400), 20), &v).unwrap();
+        g.refresh(HostAccess { store: Some(Arc::new(store.clone())), ..host.clone() }, ifaces.clone(), &[a(ME4)]);
+        assert!(!g.inbound("out", &build::tcp(a("198.18.0.9"), 40000, a(ME4), 8096)), "an ended share is refused");
+        assert!(!g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)), "an ended share is refused");
+
         // When a store is present without self_key, build a fail-closed empty view.
         let g_nokey = Gate::new(vec![a(ME4)]);
         g_nokey.refresh(
@@ -804,5 +826,96 @@ mod tests {
             !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
             "present store without self_key must fail closed, never fall back to legacy"
         );
+    }
+
+    /// A temporary mesh ends: the key-joined peer (whose membership rests on
+    /// the mesh) is refused, while an outsider this device paired and granted
+    /// itself keeps its access (device layer). Real signatures through the store.
+    #[test]
+    fn store_backed_gate_ends_the_mesh_layer_with_a_temporary_mesh() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{
+            authkey_seed, owner_fingerprint, redeem_bytes, CredKind, Credential, Grant, GrantVerb, Grantee, KeyId,
+            Object, PublicKey, Signed, Store, Target,
+        };
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        use tunlion_owner_proof::OwnerVerifier;
+
+        fn gen_kp() -> (Ed25519KeyPair, [u8; 32]) {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        }
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sign_p = |obj: Object| {
+            let sk = phrase.signing_key();
+            Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode()
+        };
+        let (me_kp, me_dev) = gen_kp();
+        let sign_d = |obj: Object| Signed::sign(obj, PublicKey::ed25519(me_dev), |m| me_kp.sign(m).as_ref().to_vec()).encode();
+        let (_ci_kp, ci_dev) = gen_kp();
+        let (_out_kp, out_dev) = gen_kp();
+        let v = OwnerVerifier::tunlion();
+        let mut store = Store::new(owner_fingerprint(&phrase.signing_key().public_key()));
+        let cred = Credential {
+            kind: CredKind::Phrase,
+            key: phrase.signing_key().public_key(),
+            label: "paper".into(),
+            held_on: None,
+        };
+        let key_id: KeyId = [5u8; 8];
+        let ak_kp = Ed25519KeyPair::from_seed_unchecked(&authkey_seed(&key_id, &[6u8; 16])).unwrap();
+        let ak_pub: [u8; 32] = ak_kp.public_key().as_ref().try_into().unwrap();
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &ci_dev, 1, 1000)).as_ref().try_into().unwrap();
+        let grant = |from: Grantee| {
+            Object::Grant(Grant {
+                from,
+                verb: GrantVerb::Connect,
+                target: Target::Service(me_dev, "web".into()),
+                until: None,
+            })
+        };
+        for raw in [
+            sign_p(Object::Genesis { cred }),
+            sign_p(Object::Mesh { window: 3600, until: Some(2000) }),
+            sign_p(Object::Enrol { device: me_dev, until: None }),
+            sign_p(Object::AuthKey {
+                key_id,
+                public: ak_pub,
+                groups: vec!["ci".into()],
+                uses: None,
+                expires: 100_000,
+                ephemeral: false,
+            }),
+            sign_d(Object::Redeem { key_id, device: ci_dev, nonce: 1, at: 1000, proof }),
+            sign_d(Object::Publish { service: "web".into(), name: "web".into(), port: 8080, until: None, at: 0 }),
+            sign_d(grant(Grantee::Group("ci".into()))),
+            sign_d(Object::Pair { subject: out_dev, until: None, introduced_by: None }),
+            sign_d(grant(Grantee::Device(out_dev))),
+        ] {
+            store.insert(&raw, &v).unwrap();
+        }
+        let g = Gate::new(vec![a(ME4)]);
+        let ifaces = (vec![a(ME4)], vec![]);
+        let at = |now| HostAccess {
+            self_key: Some(me_dev),
+            store: Some(Arc::new(store.clone())),
+            local: LocalState { last_heard: 1500, ..Default::default() },
+            now_utc: now,
+            ..Default::default()
+        };
+        g.refresh(at(1500), ifaces.clone(), &[a(ME4)]);
+        g.peer_up("ci", "runner", vec![a("198.18.0.8")], PeerRelation::KeyJoined, Some(ci_dev));
+        g.peer_up("out", "guest", vec![a("198.18.0.9")], PeerRelation::Paired, Some(out_dev));
+        let ci = || build::tcp(a("198.18.0.8"), 40000, a(ME4), 8080);
+        let out = || build::tcp(a("198.18.0.9"), 40000, a(ME4), 8080);
+        // control: while the mesh lives, both reach the service
+        assert!(g.inbound("ci", &ci()), "the key-joined peer while the mesh lives");
+        assert!(g.inbound("out", &out()), "the paired outsider while the mesh lives");
+        g.refresh(at(2500), ifaces, &[a(ME4)]);
+        assert!(!g.inbound("ci", &ci()), "the mesh ended: the key-joined peer is refused");
+        assert!(g.inbound("out", &out()), "the mesh ended: the device's own pair and grant stand");
     }
 }

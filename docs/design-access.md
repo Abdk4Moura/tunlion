@@ -371,15 +371,63 @@ Connect with Ana's laptop
                           [ Show code ]  [ Long code to send later ]
 ```
 
+- **Long codes from any device.** Any device mints one with its own device
+  key; no owner proof. The device keeps it **in memory only** (the PAKE secret
+  never enters the store or the disk; a restart ends it). It carries what the
+  guest is shown before accepting: the device and its device-key
+  fingerprint, what the guest may do **on that device only** (verbs or
+  services it publishes), what the device asks to do on the guest ("Also let
+  me reach"), the lifetime (a duration counted from redemption, a date, or
+  "Keep") and an expiry of at most 7 days.
+  - The guest checks the key its PAKE ended with against the code's
+    fingerprint, so whoever learns the code cannot play the minter.
+  - It works once: the minter marks it used before signing anything, so a
+    second or concurrent attempt is refused, and shows "redeemed by
+    <device>". The code is a bearer secret (whoever redeems first wins) and
+    does not name the guest's key.
+  - On redemption each side signs, with its own device key, a `Pair` for the
+    other and its grants **on itself**, until the end; the guest signs only
+    what it accepted. A service the guest opens for the code is published
+    under the code's own service ID (`<minter key>/<code>/<service>`), which
+    no other minter can pick, and the guest refuses a code whose ID it already
+    publishes, so the code never ends, renames, revives or opens another share
+    of that service.
+  - The new pair also carries every live grant the engine would match for
+    that party on either side, whoever signed it: the device's own grants to
+    it (for example from an earlier connection whose pair ended), to a group
+    it is in or to all, and owner-proof grants. The redemption screen shows
+    them on each side ("Ana will also be able to: shell, from your grant of
+    3 Dec").
+  - A code is never about a third device and never signed with owner proof.
+    A browser with its own device key redeems the same way. Borrowing a box: the Mac mints a code that
+  asks for a shell and one port for 2 hours; the box redeems it; at the end
+  both sides' objects end and every decision about the two is what it was.
+- **Owner proof decides only for devices of its mesh.** A device in no mesh (a
+  borrowed box, a one-shot guest) holds no owner key to verify it against, so
+  an owner-proof grant never opens it; only its own grants do.
 - **Temporary meshes** (a LAN party): the owner key has an end date, every
-  enrolled device expires with it, and the key is discarded afterwards.
+  enrolled device expires with it, and the key is discarded afterwards. Only
+  rank 2 (a passkey or the phrase) signs a `Mesh` object, so an owner-device
+  key left behind cannot revive it. What ends with the mesh: enrolments and
+  key joins, owner-proof grants, links (and with them everything a linked
+  mesh's members reached), group and service tags (so every group rule), and
+  shares to Everyone. What stays: each device's own pairs and grants to
+  devices it paired (device layer), and freezes, removals, revokes and remote
+  nevers, which only narrow.
 - **Services.** `tl share 8096` suggests a name (process, well-known port, page
   title, Docker name); Enter accepts. Discovery lists "found 3 things you could
-  share" but never shares on its own. Clashes become `jellyfin.home-nas`;
-  grants follow renames.
+  share" but never shares on its own. A share is a `Publish` (service ID, name,
+  port, lifetime, the device's time) and a grant. The latest publish of a
+  service decides its name, port and end, so `tl share` again renames it or
+  ends it early. Grants name the service ID, so they follow renames and a name
+  never decides access.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied; no `.mesh`. Outsiders see their own petname for you:
-  `jellyfin.abdul`.
+  `jellyfin.abdul`. Resolution is the viewer's: its own petnames win over any
+  name a service chose; `name.petname` is that device's service; a bare name
+  resolves only when exactly one service has it (a clash resolves to neither,
+  so `jellyfin.home-nas` is needed for both); names compare lower-case and
+  must be DNS labels (no dots), so the answer never depends on arrival order.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -609,7 +657,7 @@ verify path.
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
 | `Pair` | the device | outside device key, until, introduced_by |
-| `Publish` | the device | service name, port |
+| `Publish` | the device | service ID, name, port, until, the device's time |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
 | `Revoke` | grant signer, target, or owner proof | grant hash |
 | `Never` | owner proof (remote, on only) | device, service |
@@ -635,6 +683,10 @@ engine:
   - grant witnesses, including route prefixes;
   - revoke (a strip check);
   - auth-key joins against an independent ground truth;
+  - temporary meshes (every third scenario's mesh ends): once it ends only
+    the device layer remains;
+  - shares: a lifetime, a later publish ending it, and renaming every service
+    changing no decision;
   - liveness.
 
   The thief may take the Mac and sign with its keys, including credentials it
@@ -651,12 +703,23 @@ engine:
   - batches;
   - requests (3,656 states);
   - history chains;
-  - the stateful inbound filter (8,720 packets, both address families: foreign
+  - long codes (14,400 cases: minters with and without a mesh and frozen, an
+    earlier code's share on the guest under the same code ID,
+    guests including the minter, offers including one beyond the minter, asks
+    and what is accepted (including more than was asked), lifetimes including
+    ones already over, expiry, the minter's state (fresh, redeemed, unknown
+    after a restart), an impostor playing the minter, a second redemption, a
+    mesh that ends first, and third parties holding live, ended and dormant
+    shares of the asked service; a code changes no decision about anyone else
+    and none about its parties after it ends);
+  - names (2,304 cases: clashes, case, dotted names, petname clashes, order);
+  - the stateful inbound filter (8,840 packets, including a share that
+    ended and two live services on one port, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;
     link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
     never routing).
-- **Mutants:** 45, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones.
+- **Mutants:** 73, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones; the full tier runs the lifetime, share, link and mesh mutants again without the fixed cases, so the random invariants must catch them on their own.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
   weighted towards allows, never and cascade cases, plus fixtures so every
   reason appears whatever the sampling (passkey exceptions, rank-2 freezes that

@@ -9,7 +9,9 @@ use std::net::IpAddr;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tunlion_access::codes::{self, Code, CodeState, Item, Life, Redemption};
 use tunlion_access::filter::{self, Conntrack, Own};
+use tunlion_access::names::{self, Resolved};
 use tunlion_access::packet::{self, build, Body, Flow, Packet};
 use tunlion_access::*;
 
@@ -66,24 +68,13 @@ fn world() -> World {
             .map(|(c, d)| (c.to_string(), d.to_string()))
             .collect(),
         device_groups: s(&["laptops", "servers", "ci"]),
-        listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
+        listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22])), ("solo", ports(&[8888]))]
             .into_iter()
             .map(|(d, p)| (d.to_string(), p))
             .collect(),
         interfaces,
         overlays: vec!["100.64.0.0/10".parse().unwrap(), "fd7a:115c:a1e0::/48".parse().unwrap()],
         window: 24,
-    }
-}
-
-/// SERVICES: the port behind each published service name.
-fn service_port(d: &str, svc: &str) -> u16 {
-    match (d, svc) {
-        ("pop", "jellyfin") => 8096,
-        ("pop", "ssh") => 22,
-        ("dovm", "web") => 8080,
-        ("mac", "dev") => 3000,
-        _ => panic!("no service {svc} on {d}"),
     }
 }
 
@@ -197,11 +188,15 @@ fn object(v: &Value) -> Option<Object> {
             introduced_by: a[4].as_str().map(String::from),
             signer: signer(last),
         },
-        "publish" => {
-            let (d, svc) = (st(&a[1]), st(&a[2]));
-            let port = service_port(&d, &svc);
-            Object::Publish { device: d, service: svc, port, signer: signer(last) }
-        }
+        "publish" => Object::Publish {
+            device: st(&a[1]),
+            service: st(&a[2]),
+            name: st(&a[3]),
+            port: a[4].as_u64().unwrap() as u16,
+            until: time(&a[5]),
+            at: time(&a[6]),
+            signer: signer(last),
+        },
         "grant" => Object::Grant(grant(a)),
         "revoke" => Object::Revoke { grant: grant(a[1].as_array().unwrap()), signer: signer(last) },
         "never" => Object::Never { device: st(&a[1]), verb: verb(a[2].as_str().unwrap()), signer: signer(last) },
@@ -294,7 +289,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 217, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 279, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
     println!("replayed {} decision rows: {reasons:?}", rows.len());
 }
@@ -361,7 +356,7 @@ fn every_filter_packet_case_matches_the_model() {
     let (mut parsed, mut passes, mut failures) = (0, 0, Vec::new());
     for (i, c) in cases.iter().enumerate() {
         let (case, want) = (c[0].as_array().unwrap(), c[1].as_bool().unwrap());
-        let key = format!("{}{}", case[0].as_bool().unwrap() as u8, case[1].as_bool().unwrap() as u8);
+        let key = format!("{}{}{}", case[0].as_bool().unwrap() as u8, case[1].as_bool().unwrap() as u8, st(&case[8]));
         let e = &engines[&key];
         let peer = st(&case[2]);
         let src: IpAddr = st(&case[3]).parse().unwrap();
@@ -408,7 +403,285 @@ fn every_filter_packet_case_matches_the_model() {
         passes += usize::from(got);
     }
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
-    assert_eq!(cases.len(), 8720, "filter case count changed; regenerate and update");
+    assert_eq!(cases.len(), 8840, "filter case count changed; regenerate and update");
     assert!(passes > 0 && passes < cases.len(), "both verdicts must occur");
     println!("replayed {} filter cases ({passes} pass), {parsed} of them also from raw bytes", cases.len());
+}
+
+// --- long codes -------------------------------------------------------------------
+
+/// The model's code worlds (`code_world` with the mesh that never ends):
+/// "plain", and "frozen" where the minter pop is frozen.
+fn code_world(name: &str) -> (Vec<Object>, BTreeMap<Id, Local>) {
+    let v = vectors();
+    let setup = &v["code_setup"][name];
+    let objs = setup["objects"].as_array().unwrap().iter().filter_map(object).collect();
+    (objs, locals(&setup["local"]))
+}
+
+/// The model's `SERVICES` for the services a code asks a guest to open.
+fn guest_port(d: &str, svc: &str) -> u16 {
+    match (d, svc) {
+        ("solo" | "ana" | "phone", "jupyter") => 8888,
+        other => panic!("no guest service {other:?}"),
+    }
+}
+
+fn item(v: &Value) -> Item {
+    let a = v.as_array().unwrap();
+    match a[0].as_str().unwrap() {
+        "connect" => Item::Connect(st(a.last().unwrap())),
+        x => Item::Use(verb(x)),
+    }
+}
+
+fn life(v: &Value) -> Life {
+    let a = v.as_array().unwrap();
+    match a[0].as_str().unwrap() {
+        "for" => Life::For(time(&a[1])),
+        "until" => Life::Until(time(&a[1])),
+        "keep" => Life::Keep,
+        k => panic!("life {k}"),
+    }
+}
+
+fn offer(v: &Value) -> Vec<(Item, Id)> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let o = o.as_array().unwrap();
+            let it = match o[0].as_str().unwrap() {
+                "connect" => Item::Connect(st(&o[2])),
+                x => Item::Use(verb(x)),
+            };
+            (it, st(&o[1]))
+        })
+        .collect()
+}
+
+fn ask_items(v: &Value) -> Vec<Item> {
+    v.as_array().unwrap().iter().map(item).collect()
+}
+
+fn code(v: &Value) -> Code {
+    let a = v.as_array().unwrap();
+    Code {
+        id: st(&a[1]),
+        minter: st(&a[2]),
+        minter_key: st(&a[3]),
+        offer: offer(&a[4]),
+        ask: ask_items(&a[5]),
+        life: life(&a[6]),
+        expires: time(&a[7]),
+    }
+}
+
+fn code_state(v: &Value) -> Option<CodeState> {
+    match v {
+        Value::Null => None,
+        Value::Array(a) if a[0] == "fresh" => Some(CodeState::Fresh),
+        Value::Array(a) if a[0] == "redeemed" => Some(CodeState::Redeemed(st(&a[1]))),
+        x => panic!("code state {x}"),
+    }
+}
+
+/// The model writes "until revoked" as 10**6; the engine's is `FOREVER`.
+const MODEL_FOREVER: Time = 1_000_000;
+
+fn model_time(o: Object) -> Object {
+    let t = |u: Time| if u == FOREVER { MODEL_FOREVER } else { u };
+    match o {
+        Object::Pair { target, subject, until, introduced_by, signer } => {
+            Object::Pair { target, subject, until: t(until), introduced_by, signer }
+        }
+        Object::Grant(g) => Object::Grant(Grant { until: t(g.until), ..g }),
+        Object::Publish { device, service, name, port, until, at, signer } => {
+            Object::Publish { device, service, name, port, until: t(until), at, signer }
+        }
+        o => o,
+    }
+}
+
+fn sorted(o: Vec<Object>) -> Vec<Object> {
+    let mut o: Vec<Object> = o.into_iter().map(model_time).collect();
+    o.sort_by_key(|x| format!("{x:?}"));
+    o
+}
+
+fn object_set(v: &Value) -> Vec<Object> {
+    sorted(v.as_array().unwrap().iter().map(|x| object(x).unwrap()).collect())
+}
+
+#[test]
+fn every_long_code_case_matches_the_model() {
+    let v = vectors();
+    let w = world();
+    let worlds: BTreeMap<&str, (Vec<Object>, BTreeMap<Id, Local>)> =
+        ["plain", "frozen"].into_iter().map(|n| (n, code_world(n))).collect();
+    let rows = v["codes"].as_array().unwrap();
+    let (mut mints, mut redeems, mut refusals, mut activations) = (0, 0, BTreeSet::new(), 0);
+    for (i, r) in rows.iter().enumerate() {
+        let want = &r["result"];
+        match r["kind"].as_str().unwrap() {
+            "mint" => {
+                let (objs, local) = &worlds[r["world"].as_str().unwrap()];
+                let e = Engine::new(objs, local, &w, time(&r["now"]));
+                let minter = st(&r["minter"]);
+                let draft = Code {
+                    id: "c1".into(),
+                    minter_key: format!("key:{minter}"),
+                    minter,
+                    offer: offer(&r["offer"]),
+                    ask: ask_items(&r["ask"]),
+                    life: life(&r["life"]),
+                    expires: time(&r["expires"]),
+                };
+                let got = codes::mint(&e, draft);
+                match (&got, want.as_str()) {
+                    (Err(x), Some(w)) => {
+                        assert_eq!(x.as_str(), w, "mint row {i}");
+                        refusals.insert(w.to_string());
+                    }
+                    (Ok(c), None) => assert_eq!(*c, code(want), "mint row {i}"),
+                    _ => panic!("mint row {i}: got {got:?}, model {want}"),
+                }
+                mints += 1;
+            }
+            "redeem" => {
+                let c = code(&r["code"]);
+                let accepted = ask_items(&r["accepted"]);
+                let guest = st(&r["guest"]);
+                let guest_key = format!("key:{guest}");
+                let peer_key = st(&r["peer_key"]);
+                let mut state = code_state(&r["state"]);
+                let published: Vec<Id> = r["published"].as_array().unwrap().iter().map(st).collect();
+                let red = Redemption {
+                    at: time(&r["at"]),
+                    guest: &guest,
+                    guest_key: &guest_key,
+                    peer_key: &peer_key,
+                    accepted: &accepted,
+                    published: &published,
+                };
+                if let Value::Array(act) = &r["activated"] {
+                    // what the redemption screen shows each side: the grants the new pair lets apply
+                    let (objs, local) = &worlds["plain"];
+                    let e = Engine::new(objs, local, &w, time(&r["at"]));
+                    let grants = |v: &Value| -> Vec<Object> { object_set(v) };
+                    let got = |t: &str, s: &str| sorted(codes::activated(&e, t, s).into_iter().map(Object::Grant).collect());
+                    assert_eq!(got(&c.minter, &guest), grants(&act[0]), "redeem row {i}: the minter's activated grants");
+                    assert_eq!(got(&guest, &c.minter), grants(&act[1]), "redeem row {i}: the guest's activated grants");
+                    activations += usize::from(!act[0].as_array().unwrap().is_empty() || !act[1].as_array().unwrap().is_empty());
+                }
+                let got = codes::redeem(&mut state, &c, &red, &|svc| guest_port(&guest, svc));
+                assert_eq!(state, code_state(&r["state_after"]), "redeem row {i}: the minter's state for the code");
+                match (got, want.as_str()) {
+                    (Err(x), Some(w)) => {
+                        assert_eq!(x.as_str(), w, "redeem row {i}");
+                        refusals.insert(w.to_string());
+                    }
+                    (Ok((mine, theirs)), None) => {
+                        assert_eq!(sorted(mine), object_set(&want[0]), "redeem row {i}: the minter's objects");
+                        assert_eq!(sorted(theirs), object_set(&want[1]), "redeem row {i}: the guest's objects");
+                    }
+                    (got, _) => panic!("redeem row {i}: got {got:?}, model {want}"),
+                }
+                redeems += 1;
+            }
+            k => panic!("code row kind {k}"),
+        }
+    }
+    // Not vacuous: both kinds, and every refusal.
+    assert!(mints > 0 && redeems > 0);
+    let all =
+        ["FROZEN", "EXPIRES", "LIFE", "SCOPE", "UNPUBLISHED", "IMPOSTOR", "USED", "EXPIRED", "SELF", "UNSHOWN", "TAKEN"];
+    assert!(activations > 0, "some redemption must activate an earlier grant");
+    assert_eq!(refusals, all.iter().map(|x| x.to_string()).collect(), "every refusal must occur");
+    println!("replayed {mints} mints and {redeems} redemptions; refusals {refusals:?}");
+}
+
+/// The demo, from the engine's side: the Mac borrows a box for 2 hours with a
+/// long code; the box lets it in until then, and then not; the code works
+/// once, only from the Mac's key, and never touches the box's other shares.
+#[test]
+fn a_borrowed_box_lets_the_minter_in_until_the_code_ends() {
+    let w = world();
+    let (objs, local) = code_world("plain");
+    let mac = Engine::new(&objs, &local, &w, 0);
+    let ask = vec![Item::Use(Verb::Shell), Item::Connect("jupyter".into())];
+    let draft = Code {
+        id: "c1".into(),
+        minter: "mac".into(),
+        minter_key: "key:mac".into(),
+        offer: vec![],
+        ask: ask.clone(),
+        life: Life::For(2),
+        expires: 3,
+    };
+    let c = codes::mint(&mac, draft).unwrap();
+    let none: Vec<Id> = vec![];
+    let red = |at, peer_key| Redemption { at, guest: "solo", guest_key: "key:solo", peer_key, accepted: &ask, published: &none };
+    let mut state = Some(CodeState::Fresh);
+    assert_eq!(codes::redeem(&mut state, &c, &red(1, "key:eve"), &|_| 8888), Err(codes::Refusal::Impostor));
+    assert_eq!(state, Some(CodeState::Fresh), "an impostor changes nothing");
+    let (mine, theirs) = codes::redeem(&mut state, &c, &red(1, "key:mac"), &|_| 8888).unwrap();
+    assert_eq!(state, Some(CodeState::Redeemed("key:solo".into())), "the minter sees who redeemed it");
+    assert_eq!(codes::redeem(&mut state, &c, &red(1, "key:mac"), &|_| 8888), Err(codes::Refusal::Used));
+    assert_eq!(codes::redeem(&mut None, &c, &red(1, "key:mac"), &|_| 8888), Err(codes::Refusal::Used));
+    let all: Vec<Object> = objs.iter().cloned().chain(mine).chain(theirs).collect();
+    let sid = codes::code_service("key:mac", "c1", "jupyter");
+    let jupyter = Ask::Connect(Service::Named(sid.clone()));
+    // the same minter's next code with the same ID: the guest refuses it
+    let published = vec![sid.clone()];
+    let again = Redemption { at: 1, guest: "solo", guest_key: "key:solo", peer_key: "key:mac", accepted: &ask, published: &published };
+    assert_eq!(codes::redeem(&mut Some(CodeState::Fresh), &c, &again, &|_| 8888), Err(codes::Refusal::Taken));
+    // pop's earlier code (the same code ID, another minter) keeps its own share
+    let earlier = Ask::Connect(Service::Named(codes::code_service("key:pop", "c1", "jupyter")));
+    for (now, want) in [(1, true), (2, true), (3, false)] {
+        let e = Engine::new(&all, &local, &w, now);
+        assert_eq!(e.decide("solo", "mac", &Ask::Use(Verb::Shell)).0, want, "shell at {now}");
+        assert_eq!(e.decide("solo", "mac", &jupyter).0, want, "jupyter at {now}");
+        assert!(!e.decide("solo", "pop", &Ask::Use(Verb::Shell)).0, "a third device at {now}");
+        // ana's grant on solo's own (never published) jupyter stays dormant
+        assert!(!e.decide("solo", "ana", &Ask::Connect(Service::Named("jupyter".into()))).0, "ana at {now}");
+        assert_eq!(e.port_allowed("solo", "mac", 8888).0, want, "the filter at {now}");
+        assert!(e.decide("solo", "pop", &earlier).0, "pop's earlier code share at {now}");
+        assert!(e.port_allowed("solo", "pop", 8888).0, "pop through the filter at {now}");
+    }
+    let mut fresh = Some(CodeState::Fresh);
+    assert_eq!(codes::redeem(&mut fresh, &c, &red(3, "key:mac"), &|_| 8888), Err(codes::Refusal::Expired));
+}
+
+// --- names ------------------------------------------------------------------------
+
+#[test]
+fn every_name_case_matches_the_model() {
+    let v = vectors();
+    let rows = v["names"].as_array().unwrap();
+    let mut kinds = BTreeSet::new();
+    for (i, r) in rows.iter().enumerate() {
+        let services: Vec<(Id, Id, String)> = r["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (st(&s[0]), st(&s[1]), st(&s[2])))
+            .collect();
+        let pets: BTreeMap<Id, String> = r["petnames"].as_object().unwrap().iter().map(|(d, p)| (d.clone(), st(p))).collect();
+        let got = names::resolve(r["query"].as_str().unwrap(), &services, &pets);
+        let want = match &r["result"] {
+            Value::Null => None,
+            Value::Array(a) if a[0] == "dev" => Some(Resolved::Device(st(&a[1]))),
+            Value::Array(a) => Some(Resolved::Service(st(&a[1]), st(&a[2]))),
+            x => panic!("name result {x}"),
+        };
+        assert_eq!(got, want, "name row {i}: {r}");
+        kinds.insert(match &got {
+            None => 0,
+            Some(Resolved::Device(_)) => 1,
+            Some(Resolved::Service(..)) => 2,
+        });
+    }
+    assert_eq!(kinds.len(), 3, "every kind of answer must occur");
+    println!("replayed {} name cases", rows.len());
 }

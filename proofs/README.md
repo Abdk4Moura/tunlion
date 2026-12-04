@@ -561,7 +561,9 @@ rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen owner device can
 sign, and exhaustive checks of stolen-key enrolments, auth-key redemptions,
 batches, requests,
-history chains and the stateful per-peer inbound filter. Every mutant must fail.
+history chains, the stateful per-peer inbound filter, long codes (temporary
+connections from any device) and name resolution. A third of the random
+scenarios run a temporary mesh that ends. Every mutant must fail.
 `access_vectors.json` samples every decision reason for the Rust replay.
 
 ```

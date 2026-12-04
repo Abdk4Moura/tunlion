@@ -1472,7 +1472,16 @@ fn migrate_legacy_config_into_store(
             ps,
             &self_pk,
             &sign_device,
-            Object::Publish { service: svc.clone(), port: binding.port },
+            Object::Publish {
+                service: svc.clone(),
+                name: svc.clone(),
+                port: binding.port,
+                until: None,
+                at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            },
             inserted_count,
         )?;
         match &binding.peers {

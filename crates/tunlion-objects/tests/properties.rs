@@ -100,7 +100,7 @@ fn signers_by_kind() {
     assert_eq!(st.insert(&stranger.raw(g(&stranger)), &Ed25519), Err(Refusal::SignerNotAllowed));
     assert_eq!(st.insert(&stranger.raw(g(&phrase)), &Ed25519), Err(Refusal::SignerNotAllowed));
     // device-layer objects take any device key, and only a device key
-    assert!(st.insert(&device.raw(Object::Publish { service: "web".into(), port: 80 }), &Ed25519).is_ok());
+    assert!(st.insert(&device.raw(Object::Publish { service: "web".into(), name: "web".into(), port: 80, until: None, at: 0 }), &Ed25519).is_ok());
     // a batch is owner proof
     let batch = Object::Batch { items: vec![BatchItem { queued_by: device.public, object: Object::Remove { device: [5; 32] } }] };
     assert_eq!(st.insert(&device.raw(batch.clone()), &Ed25519), Err(Refusal::UnknownSigner));
@@ -141,7 +141,7 @@ fn a_second_signature_scheme_plugs_in() {
     let rm = Signed::sign(Object::CredRm { key: Key::new(3).pk() }, passkey.clone(), stand_in_sig);
     assert!(st.insert(&rm.encode(), &WithStandIn).is_ok());
     // a P-256 key is never a device key
-    let publish = Signed::sign(Object::Publish { service: "web".into(), port: 80 }, passkey, stand_in_sig);
+    let publish = Signed::sign(Object::Publish { service: "web".into(), name: "web".into(), port: 80, until: None, at: 0 }, passkey, stand_in_sig);
     assert_eq!(st.insert(&publish.encode(), &WithStandIn), Err(Refusal::SignerNotAllowed));
 }
 
@@ -160,7 +160,7 @@ fn dedupe_and_queries() {
     assert_eq!(st.get(&h).unwrap().sig, Signed::decode(&freeze).unwrap().sig);
     let len = st.len();
     st.insert(&phrase.raw(Object::Unfreeze { freeze: h }), &Ed25519).unwrap();
-    st.insert(&pop.raw(Object::Publish { service: "jellyfin".into(), port: 8096 }), &Ed25519).unwrap();
+    st.insert(&pop.raw(Object::Publish { service: "jellyfin".into(), name: "jellyfin".into(), port: 8096, until: None, at: 0 }), &Ed25519).unwrap();
     assert_eq!(st.len(), len + 2);
     assert_eq!(st.of_kind(Kind::Freeze).count(), 1);
     assert_eq!(st.about(&Ref::Device(pop.public)).count(), 2);

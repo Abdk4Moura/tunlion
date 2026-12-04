@@ -136,11 +136,13 @@ impl<'a> Engine<'a> {
         };
         e.rank2();
         e.cuts();
+        // only rank 2 (a passkey or the phrase) signs a Mesh object, so an
+        // owner-device key that outlives a temporary mesh cannot revive it
         e.mesh_until = e
             .objs
             .iter()
             .filter_map(|o| match o {
-                Object::Mesh { until, signer } if e.cred_ok(signer) => Some(*until),
+                Object::Mesh { until, signer } if e.cred_ok(signer) && e.rank(signer) == 2 => Some(*until),
                 _ => None,
             })
             .max()
@@ -382,6 +384,11 @@ impl<'a> Engine<'a> {
         self.mesh_until
     }
 
+    /// Owner-proof objects (enrolments, tags, links, grants) end with the mesh.
+    pub fn mesh_live(&self) -> bool {
+        self.mesh_until > self.now
+    }
+
     fn enrolments(&self, d: &str) -> Vec<Time> {
         self.objs
             .iter()
@@ -530,12 +537,13 @@ impl<'a> Engine<'a> {
     }
 
     pub fn groups(&self, d: &str) -> BTreeSet<Id> {
+        let live = self.mesh_live();
         let mut g: BTreeSet<Id> = self
             .objs
             .iter()
             .filter_map(|o| match o {
                 Object::Tag { device, group, signer }
-                    if device == d && self.cred_ok(signer) && self.world.device_groups.contains(group) =>
+                    if live && device == d && self.cred_ok(signer) && self.world.device_groups.contains(group) =>
                 {
                     Some(group.clone())
                 }
@@ -561,14 +569,40 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// When our link to mesh `m` ends: its live owner-proof `Link`, capped at
+    /// our own mesh (a link is owner proof, so it ends with the mesh).
+    fn link_until(&self, m: &str) -> Time {
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |l| l.min(self.mesh_until))
+    }
+
+    /// The live linked meshes that `s` is a member of.
+    fn live_links<'b>(&'b self, s: &'b str) -> impl Iterator<Item = &'b Id> + 'b {
+        self.link_member(s).filter(move |m| self.link_until(m) > self.now)
+    }
+
+    /// When the linked mesh `t` and `s` share ends (0: they share none).
+    fn shared_link_until(&self, t: &str, s: &str) -> Time {
+        self.live_links(s)
+            .filter(|m| {
+                self.objs.iter().any(|o| matches!(o, Object::LinkEnrol { device, mesh } if device == t && mesh == *m))
+            })
+            .map(|m| self.link_until(m))
+            .max()
+            .unwrap_or(0)
+    }
+
     fn shares_mesh(&self, t: &str, s: &str) -> Option<Inside> {
         if self.in_mesh(t) && self.in_mesh(s) {
             return Some(Inside::Own);
         }
-        let linked = self.link_member(s).any(|m| {
-            self.objs.iter().any(|o| matches!(o, Object::LinkEnrol { device, mesh } if device == t && mesh == m))
-        });
-        linked.then_some(Inside::Linked)
+        (self.shared_link_until(t, s) > self.now).then_some(Inside::Linked)
     }
 
     fn intro_until(&self, t: &str, s: &str) -> Time {
@@ -584,13 +618,7 @@ impl<'a> Engine<'a> {
             }
         }
         for m in self.link_member(s) {
-            let links = self.objs.iter().filter_map(|o| match o {
-                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
-                _ => None,
-            });
-            if let Some(l) = links.max() {
-                best = best.max(l.min(self.mesh_until));
-            }
+            best = best.max(self.link_until(m));
         }
         best
     }
@@ -603,7 +631,7 @@ impl<'a> Engine<'a> {
             Grantee::Group(g) => self.groups(s).contains(g),
             Grantee::All => self.everyone(s),
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.everyone(s),
-            Grantee::Mesh(m) => self.link_member(s).any(|x| x == m),
+            Grantee::Mesh(m) => self.live_links(s).any(|x| x == m),
         }
     }
 
@@ -618,7 +646,7 @@ impl<'a> Engine<'a> {
             Some(svc) => match tgt {
                 Target::Service(d, x) => d == t && x == svc,
                 Target::Device(d) => d == t,
-                Target::ServiceGroup(g) => self.objs.iter().any(|o| {
+                Target::ServiceGroup(g) => self.mesh_live() && self.objs.iter().any(|o| {
                     matches!(o, Object::SvcTag { device, service, group, signer }
                         if device == t && service == svc && group == g && self.cred_ok(signer))
                 }),
@@ -631,7 +659,9 @@ impl<'a> Engine<'a> {
         if matches!(sg, Signer::Device(d) if d == t) {
             return true;
         }
-        self.cred_ok(sg) && !self.local(t).local_only
+        // owner proof decides only for a device of its mesh: a device in no
+        // mesh (a borrowed box, a one-shot guest) holds no owner key to verify
+        self.cred_ok(sg) && self.in_mesh(t) && !self.local(t).local_only
     }
 
     /// Never routed: our own interface addresses, the overlay (v4 and v6),
@@ -659,7 +689,7 @@ impl<'a> Engine<'a> {
     fn grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
         let base = match self.shares_mesh(t, s) {
             Some(Inside::Own) => self.member_until(s),
-            Some(Inside::Linked) => FOREVER,
+            Some(Inside::Linked) => self.shared_link_until(t, s),
             None => self.intro_until(t, s),
         };
         let mut end = g.until.min(base);
@@ -732,32 +762,61 @@ impl<'a> Engine<'a> {
         self.local(t).explicit_only.unwrap_or_else(|| self.world.owner_devices.contains(t))
     }
 
-    /// The port of `t`'s published service `name`, if `t` published it.
-    fn published(&self, t: &str, name: &str) -> Option<u16> {
-        self.objs.iter().find_map(|o| match o {
-            Object::Publish { device, service, port, signer: Signer::Device(sd) }
-                if device == t && service == name && sd == t =>
-            {
-                Some(*port)
-            }
-            _ => None,
-        })
-    }
-
-    /// The service `t` published on `port`, as the filter asks about it: a
-    /// published name, else the bare port.
-    pub fn service_on(&self, t: &str, port: u16) -> Service {
+    /// The latest publish of `service` by `t` itself: the greatest `at`; on
+    /// a tie the earliest end, then the least name, so the answer never
+    /// depends on the order objects arrived.
+    fn last_publish(&self, t: &str, svc: &str) -> Option<(&Id, u16, Time)> {
         self.objs
             .iter()
-            .find_map(|o| match o {
-                Object::Publish { device, service, port: p, signer: Signer::Device(sd) }
-                    if device == t && *p == port && sd == t =>
+            .filter_map(|o| match o {
+                Object::Publish { device, service, name, port, until, at, signer: Signer::Device(sd) }
+                    if device == t && service == svc && sd == t =>
                 {
-                    Some(Service::Named(service.clone()))
+                    Some((*at, *until, name, *port))
                 }
                 _ => None,
             })
-            .unwrap_or(Service::Port(port))
+            .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)))
+            .map(|(_, until, name, port)| (name, port, until))
+    }
+
+    /// The port of `t`'s service `svc` (its id), while its latest publish is live.
+    fn published(&self, t: &str, svc: &str) -> Option<u16> {
+        self.last_publish(t, svc).filter(|(_, _, until)| *until > self.now).map(|(_, port, _)| port)
+    }
+
+    /// `t`'s live services: id, name and port, by id.
+    pub fn services(&self, t: &str) -> Vec<(Id, Id, u16)> {
+        let ids: BTreeSet<&Id> = self
+            .objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Publish { device, service, .. } if device == t => Some(service),
+                _ => None,
+            })
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let (name, port, until) = self.last_publish(t, id)?;
+                (until > self.now).then(|| (id.clone(), name.clone(), port))
+            })
+            .collect()
+    }
+
+    /// What the filter asks for a packet to `port`: every live service on
+    /// that port (any of them may allow), else the bare port.
+    pub fn service_on(&self, t: &str, port: u16) -> Vec<Service> {
+        let svcs: Vec<Service> = self
+            .services(t)
+            .into_iter()
+            .filter(|(_, _, p)| *p == port)
+            .map(|(id, _, _)| Service::Named(id))
+            .collect();
+        if svcs.is_empty() {
+            vec![Service::Port(port)]
+        } else {
+            svcs
+        }
     }
 
     /// May `s` do `ask` on `t`?
@@ -818,8 +877,48 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The filter's question for a new packet to one of `t`'s own addresses.
+    /// The filter's question for a new packet to one of `t`'s own addresses:
+    /// allowed when any live service on that port allows (each grant still
+    /// decides only for its own service); else the first refusal.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
-        self.decide(t, s, &Ask::Connect(self.service_on(t, port)))
+        let mut first = None;
+        for svc in self.service_on(t, port) {
+            let d = self.decide(t, s, &Ask::Connect(svc));
+            if d.0 {
+                return d;
+            }
+            first.get_or_insert(d);
+        }
+        first.expect("service_on is never empty")
+    }
+
+    /// What a pair of `t`'s for `s` can carry: every live, unrevoked grant
+    /// this engine would match for `s` on `t` (its from, target and signer,
+    /// for any verb and any live service of `t`), whoever signed it. Some may
+    /// already apply through a shared mesh or an older pair; the new pair can
+    /// outlive those, so a redemption screen shows them all.
+    pub fn pair_grants(&self, t: &str, s: &str) -> Vec<Grant> {
+        let svcs: Vec<Id> = self.services(t).into_iter().map(|(id, _, _)| id).collect();
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Grant(g)
+                    if self.from_matches(&g.from, s)
+                        && self.signer_may(&g.signer, t)
+                        && (self.to_matches(&g.target, t, None)
+                            || svcs.iter().any(|x| self.to_matches(&g.target, t, Some(x.as_str()))))
+                        && g.until > self.now
+                        && !self.is_revoked(g) =>
+                {
+                    Some(g.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The time this engine decides at.
+    pub fn now(&self) -> Time {
+        self.now
     }
 }
