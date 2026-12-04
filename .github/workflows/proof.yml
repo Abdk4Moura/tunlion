@@ -50,14 +50,18 @@ jobs:
         run: python3 proofs/transport_lifecycle_model.py
       - name: Model-check transport upgrade (destroy-then-race vs build-alongside)
         run: python3 proofs/transport_upgrade_model.py
-      - name: Model-check fleet auto-mesh (convergence / revocation / intruder)
+      - name: Model-check fleet auto-mesh on Enrol / Remove / Freeze (convergence / cascade / thief, with mutants)
         run: python3 proofs/fleet_automesh_model.py
+      - name: Model-check fleet auto-mesh v1 (roster and DeviceCert v1; retires with that code in step 4)
+        run: python3 proofs/fleet_automesh_v1_model.py
       - name: Model-check fleet trust (owner-signed grant sets; forgery / replay / expiry / deny)
         run: python3 proofs/fleet_trust_model.py
       - name: Model-check stall ladder (calibration and recovery boundary)
         run: python3 proofs/stall_ladder_model.py
-      - name: Model-check pairing certificate delivery (identity-expose, with mutants)
+      - name: Model-check signed-object delivery after a code ceremony (Enrol, Pair; with mutants)
         run: python3 proofs/identity_expose_model.py
+      - name: Model-check identity-expose v1 (version mix, browser path; retires with that code in step 4)
+        run: python3 proofs/identity_expose_v1_model.py
       - name: Link manager model (placement + upgrade verify)
         run: python3 proofs/link_manager_model.py
       - name: Model-check capability ledger (CONTRACT.md laws L1-L13)
@@ -93,3 +97,18 @@ jobs:
           python-version: "3.12"
       - name: Access model reference, full tier (with mutants and vector drift)
         run: python3 proofs/access_model.py --self-test
+
+  # Fleet auto-mesh, full tier: N=4 with churn and the thief with a third
+  # honest device (the spite-freeze path). Too large for every pull request
+  # and for a shared box; nightly and on demand, like access-model-full.
+  fleet-automesh-full:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fleet auto-mesh model, full tier (with its mutants)
+        run: python3 proofs/fleet_automesh_model.py --full
