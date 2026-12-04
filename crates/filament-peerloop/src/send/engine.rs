@@ -1298,7 +1298,7 @@ mod tests {
 /// browser's record, `provesKey`): offers go only to a link that answered our
 /// challenge with that key, bound to the link (`0x03`). Pure over its inputs
 /// except the challenge nonce.
-pub(crate) struct KeyGate {
+pub struct KeyGate {
     key: [u8; 32],
     own: [u8; 32],
     nonces: HashMap<String, [u8; 32]>,
@@ -1306,7 +1306,7 @@ pub(crate) struct KeyGate {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum KeyAnswer {
+pub enum KeyAnswer {
     Proven,
     Refused(String),
     Ignored,
@@ -1314,7 +1314,7 @@ pub(crate) enum KeyAnswer {
 
 impl KeyGate {
     /// The gate for the device recorded as `name`, when its key must be proven.
-    pub(crate) fn for_record(host: &dyn HostServices, name: &str) -> Option<KeyGate> {
+    pub fn for_record(host: &dyn HostServices, name: &str) -> Option<KeyGate> {
         if !host.device_proves_key(name) {
             return None;
         }
@@ -1325,12 +1325,12 @@ impl KeyGate {
         Some(KeyGate { key, own, nonces: HashMap::new(), proven: None })
     }
 
-    pub(crate) fn proven_on(&self, pid: &str) -> bool {
+    pub fn proven_on(&self, pid: &str) -> bool {
         self.proven.as_deref() == Some(pid)
     }
 
     /// The challenge for link `pid`, once per link.
-    pub(crate) fn challenge(&mut self, pid: &str) -> Option<Value> {
+    pub fn challenge(&mut self, pid: &str) -> Option<Value> {
         if self.nonces.contains_key(pid) {
             return None;
         }
@@ -1347,7 +1347,7 @@ impl KeyGate {
 
     /// The peer's answer on `pid` (`identity-expose` or `identity-unavailable`),
     /// with the link's DTLS fingerprints.
-    pub(crate) fn answer(&mut self, pid: &str, v: &Value, fps: Option<(&str, &str)>) -> KeyAnswer {
+    pub fn answer(&mut self, pid: &str, v: &Value, fps: Option<(&str, &str)>) -> KeyAnswer {
         let Some(nonce) = self.nonces.get(pid) else { return KeyAnswer::Ignored };
         if v["nonce"].as_str() != Some(hex::encode(nonce).as_str()) {
             return KeyAnswer::Ignored;
