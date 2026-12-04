@@ -167,11 +167,17 @@ impl Host<'_> {
     }
 }
 
-/// Parse `netstat -rn` into (prefix, interface) pairs. macOS abbreviates IPv4
-/// destinations: `10.20/16` is 10.20.0.0/16, `192.168.64` (no length) is the
-/// /24 its octets imply, four octets are a host. Scopes (`%en0`) are dropped.
-/// Lines that are not routes (headers, `default`) are skipped.
-pub fn parse_routes(netstat: &str) -> Vec<(Prefix, String)> {
+/// Parse `netstat -rnW` into (prefix, interface) pairs, STRICTLY: the helper
+/// decides on this table, so an unreadable one refuses the request rather
+/// than passing every overlap check.
+///
+/// macOS abbreviates IPv4 destinations: `10.20/16` is 10.20.0.0/16,
+/// `192.168.64` (no length) is the /24 its octets imply, four octets are a
+/// host. Scopes (`%en0`) are dropped. Inside the `Internet:` and
+/// `Internet6:` sections every line but the column header and `default`
+/// routes must parse; the interface column is found from that header. Both
+/// sections and a loopback route on lo0 must be present.
+pub fn parse_routes(netstat: &str) -> Result<Vec<(Prefix, String)>, String> {
     fn dest(d: &str) -> Option<Prefix> {
         let (a, len) = match d.split_once('/') {
             Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
@@ -190,14 +196,47 @@ pub fn parse_routes(netstat: &str) -> Vec<(Prefix, String)> {
         let implied = if octets.len() == 4 { 32 } else { 8 * octets.len() as u8 };
         Prefix::new(IpAddr::V4(Ipv4Addr::from(full)), len.unwrap_or(implied))
     }
-    netstat
-        .lines()
-        .filter_map(|l| {
-            let t: Vec<&str> = l.split_whitespace().collect();
-            let (d, dev) = (t.first()?, t.get(3)?);
-            Some((dest(d)?, dev.to_string()))
-        })
-        .collect()
+    let mut routes = Vec::new();
+    let (mut v4, mut v6) = (false, false);
+    // (inside a section, the Netif column once its header is seen)
+    let mut section: Option<Option<usize>> = None;
+    for line in netstat.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        match line.trim() {
+            "Internet:" => {
+                v4 = true;
+                section = Some(None);
+                continue;
+            }
+            "Internet6:" => {
+                v6 = true;
+                section = Some(None);
+                continue;
+            }
+            "" => continue,
+            _ => {}
+        }
+        let Some(netif) = section else { continue };
+        if t.first() == Some(&"Destination") {
+            let i = t.iter().position(|c| *c == "Netif").ok_or_else(|| format!("no Netif column in {line:?}"))?;
+            section = Some(Some(i));
+            continue;
+        }
+        let i = netif.ok_or_else(|| format!("route line before the column header: {line:?}"))?;
+        if t.first() == Some(&"default") {
+            continue;
+        }
+        let p = t.first().and_then(|d| dest(d)).ok_or_else(|| format!("unparseable route: {line:?}"))?;
+        let dev = t.get(i).ok_or_else(|| format!("route without an interface: {line:?}"))?;
+        routes.push((p, dev.to_string()));
+    }
+    if !(v4 && v6) {
+        return Err("the routing table lacks its Internet or Internet6 section".into());
+    }
+    if !routes.iter().any(|(p, d)| d == "lo0" && p.addr.is_loopback()) {
+        return Err("the routing table has no loopback route".into());
+    }
+    Ok(routes)
 }
 
 /// May `req` run now? `opened` is whether this connection already has a utun.
@@ -452,11 +491,12 @@ mod shell {
 
     /// The live routing table, both families.
     fn routing_table() -> Result<Vec<(Prefix, String)>> {
-        let out = crate::l3::command("/usr/sbin/netstat").arg("-rn").output().context("exec netstat")?;
+        let out = crate::l3::command("/usr/sbin/netstat").arg("-rnW").output().context("exec netstat")?;
         if !out.status.success() {
-            bail!("netstat -rn: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("netstat -rnW: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(parse_routes(&String::from_utf8_lossy(&out.stdout)))
+        parse_routes(&String::from_utf8_lossy(&out.stdout))
+            .map_err(|e| anyhow!("routing table unreadable, so the request is refused: {e}"))
     }
 
     /// Does the routing table now hold exactly `net` on `dev`?
@@ -613,7 +653,7 @@ ff00::/8                                ::1                                     
 
     /// A Mac on a home LAN, with loopback, after this connection opened utun4.
     fn host<'a>(own: &'a [IpAddr], addrs: &'a [IpAddr], subnets: &'a [Prefix]) -> Host<'a> {
-        let routes: &'static [(Prefix, String)] = Box::leak(parse_routes(NETSTAT).into_boxed_slice());
+        let routes: &'static [(Prefix, String)] = Box::leak(parse_routes(NETSTAT).expect("sample parses").into_boxed_slice());
         Host { addrs, subnets, routes, own, own_if: Some("utun4"), allow: &[] }
     }
 
@@ -733,7 +773,7 @@ ff00::/8                                ::1                                     
 
     #[test]
     fn netstat_destinations_parse_as_macos_abbreviates_them() {
-        let r = parse_routes(NETSTAT);
+        let r = parse_routes(NETSTAT).expect("sample parses");
         let has = |d: &str, dev: &str| r.iter().any(|(q, i)| *q == p(d) && i == dev);
         assert!(has("10.20.0.0/16", "utun3"), "{r:?}");
         // What the helper checks after `route add` to own the route.
@@ -746,6 +786,27 @@ ff00::/8                                ::1                                     
         assert!(has("fdf1:1af7:c30d:1:2:3:4:5/128", "lo0"));
         assert!(has("fe80::/64", "lo0"));
         assert!(!r.iter().any(|(q, _)| q.len == 0), "default routes and headers are skipped");
+    }
+
+    #[test]
+    fn an_unreadable_routing_table_refuses() {
+        let with = |from: &str, to: &str| {
+            assert!(NETSTAT.contains(from), "{from}");
+            NETSTAT.replacen(from, to, 1)
+        };
+        let cases = [
+            ("empty output", String::new()),
+            ("hex mask", with("10.20/16           link#17", "10.20&0xffff0000  link#17")),
+            ("truncated IPv6", with("fdf1:1af7:c30d:1:2:3:4:5   ", "fdf1:1af7:c30d:1:2:3:")),
+            ("no interface", with("10.20/16           link#17            UCS                 utun3", "10.20/16           link#17")),
+            ("no IPv6 section", NETSTAT.split("Internet6:").next().unwrap().to_string()),
+            ("no loopback", NETSTAT.lines().filter(|l| !l.contains("lo0")).collect::<Vec<_>>().join("\n")),
+            ("no header", NETSTAT.lines().filter(|l| !l.starts_with("Destination")).collect::<Vec<_>>().join("\n")),
+        ];
+        for (what, text) in cases {
+            assert!(parse_routes(&text).is_err(), "{what} must refuse:\n{text}");
+        }
+        assert!(parse_routes(NETSTAT).is_ok());
     }
 
     #[test]
