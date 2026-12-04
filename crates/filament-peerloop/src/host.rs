@@ -356,9 +356,10 @@ pub trait HostServices: Send + Sync + 'static {
         std::fs::create_dir_all(dir)
     }
     /// Publish a finalized receive: the `.part` already holds the bytes; the
-    /// ordinary create mode is applied through the handle before rename
-    /// (`recv::publish_received_file`). A host overrides it only to model a
-    /// filesystem it does not have.
+    /// ordinary create mode (0644 under the umask) is applied through the
+    /// handle before rename (`recv::publish_received_file`). Every host in
+    /// the tree takes this default (the CLI, the Core, the sim); none
+    /// overrides it, so the delivered mode is one rule everywhere.
     fn publish_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
         crate::recv::publish_received_file(file)
     }

@@ -8785,7 +8785,7 @@ async fn lan_duplicates_count_only_proven_links() {
     let lan = |pid: &str| {
         let mut l = direct_link(pid, "sib", "sib", FakeQuic::flowing());
         l.trusted = false;
-        l.direct_route = filament_transport::lan::ROUTE_LAN;
+        l.direct_route = filament_transport::lan::ROUTE_LAN.into();
         l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
         l
     };
