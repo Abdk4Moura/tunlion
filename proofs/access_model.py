@@ -28,6 +28,11 @@ Invariants:
               a passkey or the phrase, or revives itself
   NEVER       a device's own never (or a remote never set with owner proof)
               refuses, unless a live passkey exception names that subject and verb
+  LIFT        a remote never stops applying only by a lift that names it, signed
+              at rank 2 (a passkey or the phrase) and made on a device that is
+              not frozen or removed; a rank-1 owner-device key never lifts one,
+              a cut device's lift never counts, and nothing lifts a device's
+              own never
   OWNERSHELL  owner devices refuse shell unless admin opened it there
   EXPOSE      a port is reached without a published service and a grant only by
               an owner-enrolled member of the mesh, on a device that is not
@@ -173,6 +178,7 @@ def in_prefix(addr, prefix):
 #   ("publish", T, svc, T)
 #   ("grant", frm, verb, tgt, until, s)        verb "route:<cidr>" for routes
 #   ("revoke", grant_obj, s)   ("never", T, verb, s)
+#   ("lift", never_obj, made_on, s)            rank-2 only; made_on: the device it was made on
 #   ("exception", T, S, verb, until, s)        rank-2 only
 #   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
 #   ("redeem", kid, dev, nonce, at, proof, recorder)   proof = "sig:"+pub
@@ -552,9 +558,22 @@ class Engine:
                    (self.rank(o[-1]) == 2 or MUTANT == "exception-by-device-key")
                    for o in self.of("exception"))
 
+    def lifted(self, n):
+        """A lift names the remote never `n`, signed at rank 2 and made on a
+        device that is not cut."""
+        return any(l[1] == n and (self.rank(l[-1]) == 2 or (MUTANT == "lift-rank1" and self.cred_ok(l[-1])))
+                   and (self.device_ok(l[2]) or MUTANT == "lift-cut-device")
+                   for l in self.of("lift"))
+
     def never(self, t, verb):
         loc = self.local.get(t, {})
-        remote = any(o[1:3] == (t, verb) and self.cred_ok(o[-1]) for o in self.of("never"))
+        remote = any(o[1:3] == (t, verb) and self.cred_ok(o[-1]) and not self.lifted(o) for o in self.of("never"))
+        if MUTANT == "lift-any-never" and any(l[1][1:3] == (t, verb) and self.rank(l[-1]) == 2
+                                              and self.device_ok(l[2]) for l in self.of("lift")):
+            remote = False
+        if MUTANT == "lift-local" and any(l[1][1:3] == (t, verb) and self.rank(l[-1]) == 2
+                                          and self.device_ok(l[2]) for l in self.of("lift")):
+            return remote and MUTANT != "remote-never-ignored"
         return verb in loc.get("never", ()) or (remote and MUTANT != "remote-never-ignored")
 
     def heard_recently(self, t):
@@ -752,6 +771,10 @@ def random_action(rng, objs, now, thief, passkeys):
     if r < 0.55:
         return ("obj", ("exception", t, rng.choice(OWN), rng.choice(VERBS), now + 1, rng.choice(creds)))
     if r < 0.57:
+        nevers = [o for o in objs if o[0] == "never"]
+        if nevers and rng.random() < 0.5:
+            # a lift, made on one of our devices (often the Mac a thief may hold)
+            return ("obj", ("lift", rng.choice(nevers), rng.choice(("mac",) + OWN), rng.choice(creds)))
         return ("obj", ("never", t, rng.choice(VERBS), rng.choice(creds)))
     if r < 0.60:
         return ("obj", ("link", "L", until, rng.choice(creds)))
@@ -917,9 +940,16 @@ def check_decision(e, objs, local, now, q, got, tr):
                    and e.cred_ok(o[-1]) for o in e.objs):
             return f"NEVER violated: {t} lets {s} {verb} through on an exception no passkey made"
         return None
-    if verb in loc.get("never", ()) or any(o[0] == "never" and o[1:3] == (t, verb) and e.cred_ok(o[-1])
-                                          for o in e.objs):
+    if verb in loc.get("never", ()):
         return f"NEVER violated: {t} allows {s} {verb} although its never switch is on"
+    for n in e.objs:
+        if n[0] != "never" or n[1:3] != (t, verb) or not e.cred_ok(n[-1]):
+            continue
+        lifts = [l for l in e.objs if l[0] == "lift" and l[1] == n]
+        if not lifts:
+            return f"NEVER violated: {t} allows {s} {verb} although a remote never is on"
+        if not any(l[-1] in tr["honest2"] and l[-1] in e.r2 and l[2] not in tr["cut"] for l in lifts):
+            return f"LIFT violated: {t} allows {s} {verb} although no lift of its remote never was signed at rank 2 on a live device"
     if verb == "shell" and t in OWNER_DEVICES and not loc.get("admin_shell_open"):
         return f"OWNERSHELL violated: owner device {t} allows shell to {s}"
     witnesses = []
@@ -1293,6 +1323,57 @@ def batch_check():
         if "pkT" in e.r2:
             return "BATCH violated: a batch added a credential"
     return None
+
+
+# --- lifts: switching off a remote never ---------------------------------------------
+
+LIFT_MUTANTS = [
+    ("lift-rank1", "a rank-1 owner-device key lifts a remote never"),
+    ("lift-cut-device", "a lift made on a frozen or removed device counts"),
+    ("lift-any-never", "a lift switches off every never on that device and verb, not only the one it names"),
+    ("lift-local", "a lift switches off a device's own never"),
+]
+
+
+def lift_check():
+    """LIFT, exhaustive: every signer (the passkeys, the phrase, both owner-device
+    keys, device keys) x the device the lift was made on x which device is cut
+    (none, the Mac at rank 2, a removed x1, the phone at rank 1) x a removed
+    passkey x a second never by another signer x the device's own never. The
+    expected answer is stated from the rule, not from the engine."""
+    n = 0
+    for passkeys in (True, False):
+        objs, local = genesis(passkeys)
+        for d in local:
+            local[d]["last_heard"] = 5
+        g = "pk1" if passkeys else "phrase"
+        rank2 = {"pk1", "pk2", "phrase"} if passkeys else {"phrase"}
+        n1 = ("never", "pop", "files", g)
+        n2 = ("never", "pop", "files", "okphone")
+        cuts = (((), set()), ((("freeze", "mac", g),), {"mac"}), ((("remove", "x1", g),), {"x1"}),
+                ((("freeze", "phone", "okmac"),), {"phone"}))
+        extras = (((), set()), ((("cred_rm", "pk2", "pk1"),), {"pk2"})) if passkeys else (((), set()),)
+        for cutobjs, cut in cuts:
+            for extra, removed in extras:
+                for sg in sorted(rank2) + ["okmac", "okphone", "pop", "mac"]:
+                    for made_on in ("mac", "phone", "pop", "dovm", "x1"):
+                        for nevers in ((n1,), (n1, n2)):
+                            for own_never in (False, True):
+                                n += 1
+                                loc = {d: dict(x, never=set(x["never"])) for d, x in local.items()}
+                                if own_never:
+                                    loc["pop"]["never"] = {"files"}
+                                lift = ("lift", n1, made_on, sg)
+                                e = Engine(objs + list(cutobjs) + list(extra) + list(nevers) + [lift], loc, 5)
+                                got = e.decide("pop", "dovm", "files")
+                                lifts = sg in rank2 - removed and made_on not in cut
+                                n2_stands = len(nevers) == 2 and "phone" not in cut
+                                ok = lifts and not n2_stands and not own_never
+                                if got != ((True, "GRANT") if ok else (False, "NEVER")):
+                                    why = ("lifted" if got[0] else "kept") + f" by a lift signed {sg} made on {made_on}"
+                                    return n, (f"LIFT violated: pop's never {why} (cut {sorted(cut)}, removed "
+                                               f"{sorted(removed)}, nevers {len(nevers)}, own never {own_never}): {got}")
+    return n, None
 
 
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
@@ -1825,8 +1906,10 @@ def _filter_check(mutant=None, collect=None):
 ENGINE_MUTANTS = [
     ("chain-allowed", "NOCHAIN", "another of my devices' introduction lets an outsider reach this one"),
     ("no-cascade", "CASCADE|KEYJOIN", "an introduction or enrolment outlives its end"),
-    ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),
-    ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
+    ("rules-beat-never", "NEVER|OWNERSHELL|LIFT", "a rule overrides a device's never switch"),
+    ("remote-never-ignored", "NEVER|LIFT", "a never set with owner proof is ignored"),
+    ("lift-rank1", "LIFT", "a rank-1 owner-device key lifts a remote never"),
+    ("lift-cut-device", "LIFT", "a lift made on a frozen or removed device counts"),
     ("no-exception", "LIVE", "a passkey exception is not honoured"),
     ("exception-by-device-key", "NEVER", "an owner key on a device can make an exception"),
     ("owner-shell-open", "OWNERSHELL", "owner devices are open to shell"),
@@ -1926,6 +2009,26 @@ def fixture_rows():
             ("pop", "x1", "files", None))
         row("mutual-rank1", objs + [("freeze", "phone", "okmac"), ("freeze", "mac", "okphone")], local, 5,
             ("pop", "mac", "files", None))
+        # lifts: a remote never on pop's files, switched off at rank 2 on a live
+        # device; a rank-1 lift, a lift made on the frozen Mac, a lift of the
+        # other never, and pop's own never all leave it standing
+        nv = ("never", "pop", "files", g)
+        q = ("pop", "dovm", "files", None)
+        row("never-remote", objs + [nv], local, 5, q, expect=(False, "NEVER"))
+        row("lift-rank2", objs + [nv, ("lift", nv, "phone", g)], local, 5, q, expect=(True, "GRANT"))
+        lift_items = (("lift", nv, "phone", "-"),)
+        row("lift-in-batch", objs + [nv, ("batch", lift_items, H(lift_items), g)], local, 5, q,
+            expect=(True, "GRANT"))
+        row("lift-rank1", objs + [nv, ("lift", nv, "phone", "okphone")], local, 5, q, expect=(False, "NEVER"))
+        row("lift-cut-device", objs + [("freeze", "mac", g), nv, ("lift", nv, "mac", g)], local, 5, q,
+            expect=(False, "NEVER"))
+        row("lift-removed-device", objs + [("remove", "x1", g), nv, ("lift", nv, "x1", g)], local, 5, q,
+            expect=(False, "NEVER"))
+        nv2 = ("never", "pop", "files", "okphone")
+        row("lift-other-never", objs + [nv, nv2, ("lift", nv, "phone", g)], local, 5, q, expect=(False, "NEVER"))
+        own = {d: dict(x, never=set(x["never"])) for d, x in local.items()}
+        own["pop"]["never"] = {"files"}
+        row("lift-own-never", objs + [nv, ("lift", nv, "phone", g)], own, 5, q, expect=(False, "NEVER"))
         row("cascade", objs + [("enrol", "x1", 4, g)], local, 5, ("pop", "x1", "files", None))
         row("until-cascade", objs + [("enrol", "x1", 9, g),
                                      ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
@@ -2076,7 +2179,8 @@ def main(argv):
     checks = [("adversary", adversarial_check), ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
-              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
+              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check),
+              ("lift", lift_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -2137,6 +2241,8 @@ def main(argv):
         ok &= report("keep-all", "STOLEN", "the removal keeps what the thief added", with_mutant("keep-all", stolen_check))
         for m, what in BATCH_MUTANTS:
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))
+        for m, what in LIFT_MUTANTS:
+            ok &= report(m + " (lift)", "LIFT", what, with_mutant(m, lift_check)[1])
         for m, what in REQUEST_MUTANTS:
             ok &= report(m, "REQUEST", what, request_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
