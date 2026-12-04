@@ -35,6 +35,12 @@ getrandom = "0.2"
 # so the same code builds native and wasm32; portable and AVX2 code formally
 # verified (hax, F*). Pinned exactly, as spake2 is.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+# Seals every DataChannel message after the link key exchange (src/channel.rs).
+# Pure Rust, so the CLI and the browser's wasm module run the same code.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # OsRng -> crypto.getRandomValues in the browser; wasm-bindgen surface lives in

@@ -33,7 +33,7 @@ function routeMeta(route, T) {
 const RELAY_EXPLAINER =
   'Routed through a TURN server, not a direct link. Still end-to-end encrypted; the relay forwards bytes it can’t read.'
 
-const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, be right back' }
+const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, be right back', refused: 'refused' }
 
 // A single tappable action row. ≥44px tall for touch; accent only when primary.
 function ActionRow({ glyph, label, hint, onClick, tone, accent, T, danger, autoFocus }) {
@@ -164,6 +164,7 @@ export default function DeviceSheet({ peer, anchorRect, narrow, sendFirst, T, D,
         </div>
       )}
       <InfoLine label="status" value={PEER_STATUS_LABEL[peer.status] || peer.status} color={sc} T={T} />
+      {peer.status === 'refused' && peer.refusal && <InfoLine label="why" value={peer.refusal} color={sc} T={T} />}
       <InfoLine label="shell" value={peer.shell ? 'offered (it decides who may use it)' : 'not offered'} T={T} />
       {known && <InfoLine label="paired" value="remembered" color={accent} T={T} />}
       {peer.lastSeen && <InfoLine label="last seen" value={peer.lastSeen} T={T} />}

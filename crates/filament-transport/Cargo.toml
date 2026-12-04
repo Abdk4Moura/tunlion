@@ -83,6 +83,9 @@ socket2 = { version = "0.5", features = ["all"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset", "system-proxy"] }
 tunlion-lan = { path = "../tunlion-lan", version = "0.1.0" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
+# The DataChannel link key exchange and message sealing (filament_pair::channel),
+# the same code the browser runs through the wasm module.
+filament-pair = { path = "../filament-pair", version = "0.1.3" }
 
 
 [target.'cfg(unix)'.dependencies]

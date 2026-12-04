@@ -457,6 +457,7 @@ export function useTunlion() {
         stores: { partials: partialsRef.current, outgoing: outgoingRef.current },
         sendSignal: (data) => sigRef.current.signal(id, data),
         onStatus: (status) => updatePeer(id, { status }),
+        onRefused: (refusal) => updatePeer(id, { status: 'refused', refusal }),
         onTransfer: (t) => {
           upsertTransfer(t)
           // Receive with code: typing the code was the consent, as on the CLI
