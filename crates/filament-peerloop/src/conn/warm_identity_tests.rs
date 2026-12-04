@@ -8750,7 +8750,7 @@ fn an_unverified_lan_fleet_link_has_a_deadline() {
     let mut l = direct_link("lan-9", "sib", "sib", FakeQuic::flowing());
     l.trusted = false;
     l.verified_name = None;
-    l.direct_route = filament_transport::lan::ROUTE_LAN;
+    l.direct_route = filament_transport::lan::ROUTE_LAN.into();
     l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
     l.established_at = Some(Instant::now());
     assert!(is_unverified_lan_fleet(&l));
@@ -8761,13 +8761,13 @@ fn an_unverified_lan_fleet_link_has_a_deadline() {
     let mut verified = direct_link("lan-a", "sib", "sib", FakeQuic::flowing());
     verified.trusted = false;
     verified.verified_name = None;
-    verified.direct_route = filament_transport::lan::ROUTE_LAN;
+    verified.direct_route = filament_transport::lan::ROUTE_LAN.into();
     verified.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
     verified.admit_fleet([1; 32], [2; 32], u64::MAX);
     assert!(!lan_fleet_overdue(&verified, later), "a verified sibling stays");
 
     let mut paired_lan = direct_link("lan-b", "box", "box", FakeQuic::flowing());
-    paired_lan.direct_route = filament_transport::lan::ROUTE_LAN;
+    paired_lan.direct_route = filament_transport::lan::ROUTE_LAN.into();
     paired_lan.lan_binding = Some(crate::conn::LanBinding { name: "box".into(), device: Some(("box".into(), "s".into())) });
     assert!(!lan_fleet_overdue(&paired_lan, later));
 
