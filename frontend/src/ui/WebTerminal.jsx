@@ -749,14 +749,13 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         ptyOpenLinkRef.current = null
         setStatus('closed')
         if (!refusal) { term.write('\r\n\x1b[90m( session ended )\x1b[0m\r\n'); return }
-        // Refused by the device: say why, and the one command that fixes it
-        // when it is a missing grant (the CLI's remedy for the same codes).
+        // Refused by the device: say why, and who can fix it when it is a
+        // missing grant (the CLI's remedy for the same codes).
         const where = peerName ? `'${peerName}'` : 'that device'
-        const me = refusal.as || 'this-browser'
         if (ASKABLE[refusal.code] && !askOnRefusal(refusal)) return
         const grant = { 'shell-off': 1, 'not-granted': 1, 'tunnel-off': 1, revoked: 1 }[refusal.code]
         term.write(`\r\n\x1b[31mshell refused: ${String(refusal.err).replace(/ \[request [0-9]+: [a-z]+\]$/, '')}\x1b[0m\r\n`)
-        if (grant) term.write(`\x1b[90mto allow it, run this on ${where}:\x1b[0m\r\n  tunlion grant ${me} shell\r\n`)
+        if (grant) term.write(`\x1b[90mthe owner of ${where} can grant this device shell there with owner proof:\x1b[0m\r\n  tunlion pending add grant\r\n`)
       }
       l.onPtyReady = () => {
         if (linkRef.current !== l) return

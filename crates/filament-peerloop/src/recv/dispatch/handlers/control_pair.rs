@@ -195,7 +195,7 @@ impl RecvLoop<'_> {
             // idempotent — if DirectReady already challenged this pid the call is a
             // no-op and does not clobber the in-flight nonce. The transport exists by
             // construction (this handler was reached by a control message on it).
-            if host.cap_authoritative() {
+            {
                 let needs_proven = conn
                     .link(&pid)
                     .map(|l| {

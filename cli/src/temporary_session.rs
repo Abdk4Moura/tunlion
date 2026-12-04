@@ -398,7 +398,7 @@ impl Session {
                             let result = if folder {
                                 engine.serve_folder(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             } else {
-                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::identity::now_secs()).await
+                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             };
                             if let Err(error) = result {
                                 let _ = mux.transport().send_control(&json!({"type":"l2-close","sid":sid,"err":error.to_string()})).await;
@@ -759,7 +759,7 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
                                 return;
                             }
                             match tokio::time::timeout(std::time::Duration::from_secs(10), ack).await {
-                                Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None).await,
+                                Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None, None).await,
                                 outcome => {
                                     let reason = match outcome {
                                         Ok(Ok(OpenOutcome::Refused(reason))) => reason,

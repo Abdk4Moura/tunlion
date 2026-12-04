@@ -146,7 +146,7 @@ pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     first: PipeItem,
     rx: mpsc::Receiver<PipeItem>,
 ) {
-    serve_stream(mux, sid, sock, rx, true, Some(first), None).await;
+    serve_stream(mux, sid, sock, rx, true, Some(first), None, None).await;
 }
 
 /// [`serve_verified_stream`] that returns the trailing close instead of
@@ -159,7 +159,7 @@ pub async fn serve_verified_stream_until_close<S: AsyncRead + AsyncWrite + Unpin
     first: PipeItem,
     rx: mpsc::Receiver<PipeItem>,
 ) -> crate::l2::mux::StreamEnd {
-    crate::l2::mux::serve_stream_until_close(mux, sid, sock, rx, Some(first), None).await
+    crate::l2::mux::serve_stream_until_close(mux, sid, sock, rx, Some(first), None, None).await
 }
 
 /// WARM pty (daemon side): open a PTY on the peer over an EXISTING link's `mux`,
@@ -272,7 +272,7 @@ pub async fn serve_opened_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
     stream: S,
     rx: mpsc::Receiver<PipeItem>,
 ) {
-    serve_stream(mux, sid, stream, rx, true, None, None).await;
+    serve_stream(mux, sid, stream, rx, true, None, None, None).await;
 }
 
 // Keep the Duration import meaningful on non-unix builds, where the verify

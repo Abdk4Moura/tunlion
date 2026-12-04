@@ -5,9 +5,9 @@
 //! already imports. The two helpers whose callers live in modules this slice may
 //! not edit (`recv_cmd`, `renewal_lifecycle`) stay in `host_impl`: they render
 //! and read the keystore, which is the host's job, and re-exporting them here
-//! keeps `crate::conn::dropped_no_transport` and `owner_pub_for_resources`
+//! keeps `crate::conn::dropped_no_transport`
 //! resolving unchanged.
 #![allow(unused_imports)]
 
-pub(crate) use crate::host_impl::{dropped_no_transport, owner_pub_for_resources};
+pub(crate) use crate::host_impl::dropped_no_transport;
 pub(crate) use filament_peerloop::conn::*;

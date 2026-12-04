@@ -34,17 +34,6 @@
       ]
     },
     {
-      "path": "cli/tests/cap-verbs-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cap-verbs-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
       "path": "cli/tests/config-scope-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/config-scope-gates.sh",
@@ -243,17 +232,6 @@
       ]
     },
     {
-      "path": "cli/tests/devices-write-race-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/devices-write-race-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
       "path": "cli/tests/exec-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/exec-gates.sh",
@@ -342,24 +320,6 @@
       ]
     },
     {
-      "path": "cli/tests/fleet-trust-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/fleet-trust-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
-      "path": "cli/tests/fleet-terminal-withdrawal-gates.sh",
-      "disposition": "diagnostic",
-      "issue": "https://github.com/Abdk4Moura/tunlion/issues/661",
-      "owner": "appropriator",
-      "expires": "2026-12-31"
-    },
-    {
       "path": "cli/tests/revocation-live-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/revocation-live-gates.sh",
@@ -396,17 +356,6 @@
       "path": "cli/tests/access-length-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/access-length-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
-      "path": "cli/tests/grant-for-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/grant-for-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -506,17 +455,6 @@
       "path": "cli/tests/daemon-stop-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/daemon-stop-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
-      "path": "cli/tests/reenrol-advice-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/reenrol-advice-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -655,17 +593,14 @@
       "path": "cli/tests/lib/fixture.sh",
       "disposition": "support",
       "invoked_by": [
-        "cli/tests/devices-write-race-gates.sh",
         "cli/tests/ephemeral-runner-gates.sh",
         "cli/tests/expiry-race-gates.sh",
         "cli/tests/fleet-automesh-gates.sh",
         "cli/tests/fleet-cert-gates.sh",
         "cli/tests/fleet-send-serverless-gates.sh",
-        "cli/tests/fleet-trust-gates.sh",
         "cli/tests/forward-refusal-gates.sh",
         "cli/tests/access-length-gates.sh",
         "cli/tests/approve-widen-gates.sh",
-        "cli/tests/grant-for-gates.sh",
         "cli/tests/invite-expiry-gates.sh",
         "cli/tests/invite-withdraw-gates.sh",
         "cli/tests/l2-revoke-gates.sh",
@@ -674,15 +609,34 @@
         "cli/tests/net-blockers-gates.sh",
         "cli/tests/pty-resume-gates.sh",
         "cli/tests/pty-revoke-gates.sh",
-        "cli/tests/reenrol-advice-gates.sh",
         "cli/tests/revocation-live-gates.sh",
         "cli/tests/roster-gates.sh",
         "cli/tests/shell-exit-gates.sh",
         "cli/tests/shell-hangup-gates.sh",
-        "cli/tests/shell-posture-gates.sh",
         "cli/tests/sibling-shell-refusal-gates.sh",
         "cli/tests/term-restore-gates.sh",
         "cli/tests/warm-hold-idle-gates.sh"
+      ]
+    },
+    {
+      "path": "cli/tests/lib/access.sh",
+      "disposition": "support",
+      "invoked_by": [
+        "cli/tests/ask-tty-gates.sh",
+        "cli/tests/daemon-path-gates.sh",
+        "cli/tests/exec-gates.sh",
+        "cli/tests/exec-stream-gates.sh",
+        "cli/tests/hostile-env-gates.sh",
+        "cli/tests/identity-relink-gates.sh",
+        "cli/tests/l2-gates.sh",
+        "cli/tests/mount-gates.sh",
+        "cli/tests/scripting-contract-gates.sh",
+        "cli/tests/send-warm-gates.sh",
+        "cli/tests/shell-gates.sh",
+        "cli/tests/ssh-ca-gates.sh",
+        "cli/tests/ssh-gates.sh",
+        "cli/tests/state-ux-gates.sh",
+        "cli/tests/transport-gates.sh"
       ]
     },
     {
@@ -690,7 +644,6 @@
       "disposition": "support",
       "invoked_by": [
         "cli/tests/ack-loss-repro.sh",
-        "cli/tests/cap-verbs-gates.sh",
         "cli/tests/config-scope-gates.sh",
         "cli/tests/core-receive-relay-nat-gates.sh",
         "cli/tests/daemon-path-gates.sh",
@@ -872,17 +825,6 @@
       "path": "cli/tests/shell-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/shell-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
-      "path": "cli/tests/shell-posture-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/shell-posture-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -1084,17 +1026,6 @@
       "invoked_by": []
     },
     {
-      "path": "proofs/capability_ledger_model.py",
-      "disposition": "required",
-      "entrypoint": "python3 proofs/capability_ledger_model.py",
-      "matrix": [
-        {
-          "platform": "portable",
-          "topology": "model-checker"
-        }
-      ]
-    },
-    {
       "path": "proofs/card_vectors.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/card_vectors.py --check",
@@ -1153,28 +1084,6 @@
       "path": "proofs/fleet_automesh_v1_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/fleet_automesh_v1_model.py",
-      "matrix": [
-        {
-          "platform": "portable",
-          "topology": "model-checker"
-        }
-      ]
-    },
-    {
-      "path": "proofs/fleet_trust_model.py",
-      "disposition": "required",
-      "entrypoint": "python3 proofs/fleet_trust_model.py",
-      "matrix": [
-        {
-          "platform": "portable",
-          "topology": "model-checker"
-        }
-      ]
-    },
-    {
-      "path": "proofs/two_store_end_model.py",
-      "disposition": "required",
-      "entrypoint": "python3 proofs/two_store_end_model.py --self-test",
       "matrix": [
         {
           "platform": "portable",

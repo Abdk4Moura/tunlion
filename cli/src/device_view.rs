@@ -10,7 +10,7 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
-use crate::device_caps::effective_device_caps;
+use crate::device_access::effective_device_caps;
 use crate::devices_store::{devices_path, devices_upsert_atomic};
 use crate::fleet_ui;
 use crate::identity;
@@ -278,8 +278,8 @@ pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
     }
 }
 
-/// THE device-expiry sentence. `devices` and `devices --caps` both print it,
-/// so one device never reads "cert expires in 90d" on one screen and "no
+/// THE device-expiry sentence. `devices` and the dashboard both print it, so
+/// one device never reads "cert expires in 90d" on one screen and "no
 /// expiry" on the other. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
     let Some(expires) = cert_expires else {
@@ -355,7 +355,8 @@ fn device_caps_summary(caps: &[String], tier: fleet_ui::devices::DeviceTier) -> 
 /// else the issuer key held in my own device certificate (the owner I joined
 /// under). A device whose cert chains to THIS key is fleet, not external; so
 /// a spoke stops filing its owner under "other people". Shared by `devices`
-/// and `devices --caps` so the two cannot disagree on who is fleet.
+/// and the dashboard's permission rows so the two cannot disagree on who is
+/// fleet.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
     load_owner_key()
         .map(|key| key.public_key_bytes())
@@ -403,7 +404,7 @@ pub(crate) fn tier_for(
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
-/// The capability view (`devices --caps`) keeps `tier_for`. Pure.
+/// The dashboard's permission rows keep `tier_for`. Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
     same_owner: Option<&[u8; 32]>,
@@ -551,7 +552,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let ended = records
                 .iter()
                 .find(|r| r["name"].as_str() == Some(name.as_str()))
-                .map(|r| crate::device_caps::device_access_json(r, now)["state"].as_str().unwrap_or("").to_string())
+                .map(|r| crate::device_access::device_access_json(r, now)["state"].as_str().unwrap_or("").to_string())
                 .filter(|st| st == "expired" || st == "lapsed");
             let own_ended_here = own_ended
                 .as_ref()
@@ -572,23 +573,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 "no access (revoked)".to_string()
             } else if sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)) {
                 "no access (removed by your owner)".to_string()
-            } else if let Some(p) = sibling_pub {
-                let mut sib_caps = vec!["transfer".to_string()];
-                sib_caps.extend(caps.iter().cloned());
-                // Owner grants: only those this device's fleet.owner_grants lets
-                // apply count; the rest are named as held but not applied.
-                let store = crate::devices_store::store();
-                let (applied, held_only) = store.fleet_grant_caps_split(&p, now);
-                sib_caps.extend(applied);
-                let mut row = format!("your device · {}", device_caps_summary(&sib_caps, tier));
-                if !held_only.is_empty() {
-                    row.push_str(&format!(
-                        " · {} not applied: fleet.owner_grants={}",
-                        held_only.join(", "),
-                        store.owner_grant_policy().as_str()
-                    ));
-                }
-                row
+            } else if sibling_pub.is_some() {
+                format!("your device · {}", device_caps_summary(&caps, tier))
             } else if let Some(own) = own_ended_here {
                 own_access_expired_label(own.expires)
             } else if let Some(st) = &ended {

@@ -94,7 +94,7 @@ class DevicePolicyMappingTest {
     @Test fun forgetReceiptNamesExactlyWhatTheLocalStoresDid() {
         val notice = removalNotice(CoreRemovalReceipt(
             mode = CoreRemovalMode.FORGET, name = "laptop", deviceKey = "ab".repeat(32),
-            refusedUntil = 1_900_000_000L, grantsRevoked = 3, recordRemoved = true,
+            refusedUntil = 1_900_000_000L, recordRemoved = true,
             sessions = CoreSessionsSummary.ENDS_ON_RECHECK, localOnly = true,
             keyBlockWritten = true, keyBlocksLifted = emptyList(),
         ))
@@ -102,7 +102,6 @@ class DevicePolicyMappingTest {
         assertEquals("laptop", notice.forgottenName)
         assertTrue(notice.lines.any { it == "The device record was removed from this phone." })
         assertTrue(notice.lines.any { it == "A key block now refuses the old device key until 2030-03-17T17:46:40Z." })
-        assertTrue(notice.lines.any { it == "3 owner-signed grant(s) were revoked." })
         assertTrue(notice.lines.any { it.contains("No live session was ended by this call") })
         assertTrue(notice.lines.any { it == "This phone wrote its own stores only. The device was not contacted and has not acknowledged anything." })
         // Nothing claims the device removed its own record.
@@ -112,7 +111,7 @@ class DevicePolicyMappingTest {
     @Test fun cutOffAndRestoreReceiptsReadTheirOwnMode() {
         val cut = removalNotice(CoreRemovalReceipt(
             mode = CoreRemovalMode.CUT_OFF, name = "guest", deviceKey = null, refusedUntil = null,
-            grantsRevoked = 0, recordRemoved = false, sessions = CoreSessionsSummary.ENDS_ON_RECHECK,
+            recordRemoved = false, sessions = CoreSessionsSummary.ENDS_ON_RECHECK,
             localOnly = true, keyBlockWritten = false, keyBlocksLifted = emptyList(),
         ))
         assertEquals("Cut off on this phone.", cut.title)
@@ -122,7 +121,7 @@ class DevicePolicyMappingTest {
 
         val restore = removalNotice(CoreRemovalReceipt(
             mode = CoreRemovalMode.RESTORE, name = "laptop", deviceKey = "ab".repeat(32), refusedUntil = null,
-            grantsRevoked = 0, recordRemoved = false, sessions = CoreSessionsSummary.NOT_TOUCHED,
+            recordRemoved = false, sessions = CoreSessionsSummary.NOT_TOUCHED,
             localOnly = true, keyBlockWritten = false,
             keyBlocksLifted = listOf(CoreLiftedKeyBlock("laptop", 1_700_000_000L, "ab".repeat(32))),
         ))

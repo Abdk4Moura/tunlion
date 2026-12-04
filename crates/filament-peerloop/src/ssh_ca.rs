@@ -24,10 +24,6 @@ use crate::conn::Conn;
 #[cfg(feature = "ssh-sign")]
 use crate::recv::dispatch::{park_on_deny, ParkKind, ParkedOpen};
 #[cfg(feature = "ssh-sign")]
-use crate::shell_gate::{gather_shell_gate_inputs, ssh_gate_decision, ShellPolicy};
-#[cfg(feature = "ssh-sign")]
-use filament_cap::capability::CAP_SHELL;
-#[cfg(feature = "ssh-sign")]
 use filament_transport::net::Transport;
 
 /// Hard max certificate lifetime: 24h, per contract. The setting clamps here.
@@ -48,10 +44,6 @@ pub trait SshCaHost: Send + Sync {
     fn shell_user(&self) -> Option<String>;
     /// The process user (password database on unix), if resolvable.
     fn serving_user(&self) -> Option<String>;
-    /// The legacy `capExpires.<capability>` deadline for a device.
-    fn device_cap_expiry(&self, name: &str, capability: &str) -> Option<u64>;
-    /// The capability store exactly as its loader returns it.
-    fn cap_store(&self) -> Vec<Value>;
 }
 
 /// Parse a ttl value (plain seconds or `30m`/`1h`/`1d` durations) and clamp
@@ -130,73 +122,6 @@ pub fn validity_interval(ttl_secs: u64) -> String {
     format!("-{}m:+{}s", CERT_SKEW_SECS / 60, ttl_secs)
 }
 
-/// Grant-expiry bound (relative seconds) from both stores: the legacy
-/// device capExpires.shell for the name, plus fleet cap_grant ops naming the
-/// peer's user key (target kind 0x00) or its device key (0x01, what a
-/// per-device `grant` now signs). Most restrictive wins; absent everywhere means
-/// unexpiring (None). Expired clamps to 0 via saturating_sub, which the
-/// validity clamp then refuses. `now_secs` is a parameter (not read) so
-/// tests pin time instead of racing it.
-pub fn grant_expiry_secs(
-    host: &dyn SshCaHost,
-    device_name: &str,
-    user_pub: Option<[u8; 32]>,
-    device_pub: Option<[u8; 32]>,
-    now_secs: u64,
-) -> Option<u64> {
-    let mut best: Option<u64> = None;
-    let mut consider = |exp: u64| {
-        best = Some(best.map_or(exp, |b: u64| b.min(exp)));
-    };
-    if let Some(e) = host.device_cap_expiry(device_name, "shell") {
-        consider(e);
-    }
-    let user_key = user_pub.map(hex::encode);
-    let device_key = device_pub.map(hex::encode);
-    if user_key.is_some() || device_key.is_some() {
-        // Highest-version row per (grantor, target kind) (dispatch.rs:1624
-        // pattern): newer ops supersede, so an expired v1 must not shadow a
-        // live v2 (and a revoked-then-regranted pair resolves to the live row,
-        // because a revoke leaves a tombstone, which is not a `cap_grant`).
-        // Across grantors and target kinds the tightest wins.
-        let mut latest: std::collections::HashMap<(&str, u64), &Value> =
-            std::collections::HashMap::new();
-        let store = host.cap_store();
-        for e in store.iter().filter(|e| {
-            let wanted = match e["targetKind"].as_u64().unwrap_or(0) {
-                0x00 => user_key.as_deref(),
-                0x01 => device_key.as_deref(),
-                _ => None,
-            };
-            e["type"].as_str() == Some("cap_grant")
-                && e["resource"].as_str() == Some("self")
-                && e["permissions"]
-                    .as_array()
-                    .is_some_and(|p| p.iter().any(|c| c.as_str() == Some("shell")))
-                && wanted.is_some()
-                && e["target"].as_str() == wanted
-        }) {
-            let g = (
-                e["grantor"].as_str().unwrap_or(""),
-                e["targetKind"].as_u64().unwrap_or(0),
-            );
-            let v = e["version"].as_u64().unwrap_or(0);
-            let cur = latest
-                .get(&g)
-                .and_then(|c| c["version"].as_u64())
-                .unwrap_or(0);
-            if v >= cur {
-                latest.insert(g, e);
-            }
-        }
-        for e in latest.values() {
-            if let Some(x) = e["expires"].as_u64() {
-                consider(x);
-            }
-        }
-    }
-    best.map(|e| e.saturating_sub(now_secs))
-}
 
 /// Check the CA key file: must exist and (unix) be exactly 0600. A group- or
 /// world-readable CA key refuses -- fail closed, never sign anyway.
@@ -583,7 +508,6 @@ pub async fn handle_ssh_sign(
     pid: &str,
     t: Arc<dyn Transport>,
     v: &Value,
-    shell_policy: &ShellPolicy,
     parked: &mut Vec<ParkedOpen>,
 ) {
     use serde_json::json;
@@ -626,9 +550,9 @@ pub async fn handle_ssh_sign(
             .await;
         return;
     }
-    // Gate first (same function, same inputs as pty/exec): no grant, no cert.
-    let (dev, inputs) = gather_shell_gate_inputs(conn, pid, shell_policy, CAP_SHELL);
-    if let Err(cap_reason) = ssh_gate_decision(&inputs, conn.host.as_ref()) {
+    // Gate first (the same question pty and exec ask): no grant, no cert.
+    let gate = crate::shell_gate::shell_gate(conn, pid);
+    if !gate.allowed() {
         // Settle-then-evaluate: the verdict above may rest on stale
         // (unproven) identity. Park for re-drive on proof when the deny
         // is attributable to it; otherwise the live verdict stands.
@@ -636,6 +560,7 @@ pub async fn handle_ssh_sign(
         // deny now goes through the generic settle refusal (with the
         // retryable reason) rather than the generic ssh-sign refusal, so
         // the initiator can distinguish "retry" from "refused".
+        let reason = gate.refusal().reason;
         let known = |p: &[u8; 32]| conn.host.device_known(p);
         let revoked = |p: &[u8; 32]| conn.host.cert_revoked_for(Some(p));
         let delegated = |p: &[u8; 32]| {
@@ -643,12 +568,10 @@ pub async fn handle_ssh_sign(
                 .delegated_access_for(p)
                 .is_some_and(|a| a.expired(conn.host.now_secs()))
         };
-        let denied = |n: &str, c: &str| conn.host.device_capability_denied(n, c);
         if park_on_deny(
             &known,
             &revoked,
             &delegated,
-            &denied,
             conn.host.gate_settle_ms(),
             parked,
             conn,
@@ -657,20 +580,17 @@ pub async fn handle_ssh_sign(
             &t,
             sid,
             v,
-            cap_reason.as_deref().unwrap_or("shell capability not granted"),
+            &reason,
+            Some(gate.verdict.reason),
         )
         .await
         {
             return;
         }
-        refuse(
-            &t,
-            sid,
-            cap_reason.unwrap_or_else(|| "shell capability not granted".to_string()),
-        )
-        .await;
+        refuse(&t, sid, reason).await;
         return;
     }
+    let dev = gate.device.clone();
     // -I always carries the LINK-verified name, never the asserted one: a
     // lying id would poison audit, so on mismatch the verified name wins
     // and the attempt is logged loudly (the spoof fails closed: the cert
@@ -702,16 +622,12 @@ pub async fn handle_ssh_sign(
             return;
         }
     };
-    let (peer_device, peer_user) = {
-        let az = crate::shell_gate::peer_authz(conn, pid);
-        let (idev, iusr, _, _, _, _) = az.parts();
-        (idev.copied(), iusr.copied())
-    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let grant_remaining = grant_expiry_secs(host, &verified, peer_user, peer_device, now);
+    // The certificate never outlives the grant that allowed it.
+    let grant_remaining = gate.verdict.until.map(|end| end.saturating_sub(now));
     let ttl = match clamp_validity_secs(grant_remaining, req.ttl_secs, setting_ttl) {
         Ok(s) => s,
         Err(e) => {

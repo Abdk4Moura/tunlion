@@ -242,12 +242,11 @@ for them. Requirements:
   needs elevation.
 - **Add the inbound firewall rule** during install (netsh on Windows) so direct
   QUIC is not silently blocked.
-- **Security:** a privileged always-on daemon plus `--shell` can spawn an
-  owner-equivalent shell. Shell-enabled startup requires `--shell-user` or the
-  explicit `--i-know` acknowledgement, enforced by `require_shell_owner_ack`.
-  `--shell-user` has a real Unix permission boundary; Windows does not support
-  another-user execution and remains explicitly unsupported. The acknowledgement
-  does not make shell bounded, and root adds machine-wide reach. Default
+- **Security:** a privileged always-on daemon can serve an owner-equivalent
+  shell to a device the access engine allows `Use(Shell)`; `up` warns when its
+  store holds such a grant. `--shell-user` has a real Unix permission boundary;
+  Windows does not support another-user execution and serves only the linked
+  medium token. Root adds machine-wide reach. Default
   `--install` is networking-only; shell stays a deliberate extra step.
 
 ### Non-elevated: userspace overlay plus a proxy, zero install

@@ -81,6 +81,12 @@ pub fn validate_expect_sha256(value: Option<&str>) -> Result<()> {
     }
 }
 
+/// The refusal a one-shot receive records for a sender it cut at bind
+/// (frozen or removed in this device's access store). Pure.
+pub fn cut_sender_refusal(sender: &str) -> String {
+    format!("declined everything from '{sender}': device revoked (frozen or removed in this device's access store)")
+}
+
 /// The real producer of the one-shot "nothing arrived" failure.
 pub fn receive_timeout_failure(secs: u64) -> DispatchFailure {
     DispatchFailure {
@@ -109,4 +115,24 @@ pub(super) fn sha256_matches(expected: &str, offered: Option<&str>) -> bool {
 /// The shared cancellation error.
 pub fn cancelled() -> anyhow::Error {
     anyhow::anyhow!("cancelled")
+}
+
+#[cfg(test)]
+mod cut_sender_tests {
+    use super::cut_sender_refusal;
+    use crate::recv::report::{OutcomeKind, RecvReport, RefusalClass};
+
+    /// A sender cut at bind ends a one-shot receive as a denial that says why:
+    /// nothing stored, the refusal names the device and the revocation.
+    #[test]
+    fn a_cut_sender_is_a_denied_outcome_that_says_revoked() {
+        let report = RecvReport::new();
+        assert!(report.refused_outcome().is_none());
+        let msg = cut_sender_refusal("test-a");
+        report.note_refused("test-a", 0, "device-revoked", &msg, RefusalClass::Denied);
+        let out = report.refused_outcome().expect("a refusal is an outcome");
+        assert_eq!(out.kind, OutcomeKind::Denied);
+        assert!(out.message.contains("declined") && out.message.contains("revoked"), "{}", out.message);
+        assert!(report.since_last_refusal().is_some(), "the exit check keys on the refusal time");
+    }
 }

@@ -1,8 +1,8 @@
 // sshkeys — thin CLI shim over the standalone `authkeys-managed` crate.
 //
 // The managed-ssh logic (managed keypair, private known_hosts, the removable
-// `# BEGIN/END tunlion-managed <device>` authorized_keys block, and the
-// bootstrap cache) now lives in `authkeys-managed`, which is decoupled from the
+// removal of `# BEGIN/END tunlion-managed <device>` authorized_keys blocks that
+// older builds wrote, and the bootstrap cache) now lives in `authkeys-managed`, which is decoupled from the
 // CLI's config-dir resolution: every config-rooted function takes
 // `config_dir: &Path`. This shim injects `crate::settings::config_dir()` and
 // re-exports the config-independent items verbatim, so every existing
@@ -15,14 +15,22 @@ use std::path::PathBuf;
 // Config-independent surface: re-exported directly (authorized_keys_path is
 // $HOME-rooted; validate/strip/has_block/host_pubkeys read no config dir).
 pub use authkeys_managed::{
-    authorized_keys_path, has_block, host_pubkeys, install_authorized_key, remove_authorized_key,
-    strip_block, validate_pubkey,
+    authorized_keys_path, host_pubkeys, remove_device_blocks, validate_pubkey,
 };
 
 // Config-rooted surface: forward with the CLI's config dir injected.
 
 pub fn managed_key_path() -> PathBuf {
     authkeys_managed::managed_key_path(&crate::settings::config_dir())
+}
+
+/// Where the certificate for the managed key lives. OpenSSH loads
+/// `<IdentityFile>-cert.pub` on its own, so sshfs and rsync, which pass the
+/// managed key as their IdentityFile, present the certificate with it.
+pub fn managed_cert_path() -> PathBuf {
+    let mut p = managed_key_path().into_os_string();
+    p.push("-cert.pub");
+    PathBuf::from(p)
 }
 
 pub fn known_hosts_path() -> PathBuf {
