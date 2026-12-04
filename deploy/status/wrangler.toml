@@ -11,7 +11,7 @@ routes = [
 ]
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [[kv_namespaces]]
 binding = "STATUS"

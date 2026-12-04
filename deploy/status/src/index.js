@@ -1,20 +1,29 @@
 // tunlion status page.
 //
-// A Cron Trigger probes each hosted service every 5 minutes and stores the
-// result in KV. GET / renders a small HTML page from that record and
-// GET /api/status returns the same data as JSON.
+// A Cron Trigger probes each hosted service every minute. GET / renders a
+// small HTML page from the stored record and GET /api/status returns the same
+// data as JSON.
 //
-// KV layout: one key, "state", holding every check's latest result plus a
-// per-day tally (checks up, checks total, latency sum) for the last 90 UTC
-// days. One read per page view and one write per cron run keeps it well
-// inside the KV free tier.
+// KV layout: one key, "state", holding every check's latest written result,
+// a per-day tally (up minutes, total minutes, latency sum, latency samples)
+// for the last 90 UTC days, and recent incidents. A run writes only on a
+// 5-minute checkpoint or when a service changes state (see ledger.js), which
+// keeps it inside the 1,000 free KV writes a day.
 
 import { connect } from "cloudflare:sockets";
+import { MINUTE, applyRun, dayKey, emptyState, normDay } from "./ledger.js";
 
 const STATE_KEY = "state";
 const HISTORY_DAYS = 90;
-// A check older than this is shown as "unknown" rather than trusted.
-const STALE_MS = 20 * 60 * 1000;
+// The stored result is rewritten at least every 5 minutes. One older than
+// this is shown as "unknown" rather than trusted.
+const STALE_MS = 15 * 60 * 1000;
+const RECENT_INCIDENTS = 10;
+
+// The last state this isolate wrote. KV is eventually consistent, so a read
+// in the next minute can miss that write; when the isolate is reused (common
+// for a cron in one location) this copy wins if it is newer.
+let lastWritten = null;
 
 const SERVICES = [
   {
@@ -76,25 +85,28 @@ async function runChecks(env, now) {
   const results = await Promise.all(
     SERVICES.map(async (svc) => [svc.id, await probeWithRetry(svc.probe, env, timeoutMs)]),
   );
-  const state = await loadState(env);
-  const today = dayKey(now);
-  const oldest = dayKey(now - (HISTORY_DAYS - 1) * 86400000);
-  for (const [id, result] of results) {
-    const check = (state.checks[id] ||= { last: null, days: {} });
-    check.last = { ...result, at: new Date(now).toISOString() };
-    const day = (check.days[today] ||= [0, 0, 0]);
-    day[1] += 1;
-    if (result.ok) {
-      day[0] += 1;
-      day[2] += result.latencyMs;
-    }
-    // Compact: drop anything outside the rolling window.
-    for (const key of Object.keys(check.days)) {
-      if (key < oldest) delete check.days[key];
-    }
+  // One read per run, after the probes, so it is as fresh as it can be.
+  let state = await loadState(env);
+  if (lastWritten && (state.writtenAt || "") < lastWritten.writtenAt) {
+    console.log(JSON.stringify({ event: "stale-read", read: state.writtenAt || null, local: lastWritten.writtenAt }));
+    state = JSON.parse(lastWritten.json);
   }
-  await env.STATUS.put(STATE_KEY, JSON.stringify(state));
-  console.log(JSON.stringify({ event: "checks", at: new Date(now).toISOString(), results: Object.fromEntries(results) }));
+  const run = applyRun(state, results, now, HISTORY_DAYS);
+  if (run.write) {
+    const json = JSON.stringify(state);
+    await env.STATUS.put(STATE_KEY, json);
+    lastWritten = { writtenAt: state.writtenAt, json };
+  }
+  console.log(
+    JSON.stringify({
+      event: "checks",
+      at: new Date(now).toISOString(),
+      wrote: run.write,
+      checkpoint: run.checkpoint,
+      transitions: run.transitions,
+      results: Object.fromEntries(results),
+    }),
+  );
   return state;
 }
 
@@ -210,16 +222,12 @@ function errorText(err, timeoutMs) {
 
 async function loadState(env) {
   const state = await env.STATUS.get(STATE_KEY, "json");
-  return state && state.checks ? state : { version: 1, checks: {} };
-}
-
-function dayKey(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
+  return state && state.checks ? state : emptyState();
 }
 
 function buildView(state, env, now) {
   const services = SERVICES.map((svc) => {
-    const check = state.checks[svc.id] || { last: null, days: {} };
+    const check = state.checks[svc.id] || { last: null, days: {}, incidents: [] };
     const last = check.last;
     let status = "unknown";
     if (last && now - Date.parse(last.at) <= STALE_MS) status = last.ok ? "up" : "down";
@@ -229,19 +237,19 @@ function buildView(state, env, now) {
     let total = 0;
     for (let i = HISTORY_DAYS - 1; i >= 0; i--) {
       const date = dayKey(now - i * 86400000);
-      const d = check.days[date];
+      const d = check.days[date] && normDay(check.days[date]);
       if (d && d[1] > 0) {
         up += d[0];
         total += d[1];
         days.push({
           date,
-          up: d[0],
-          total: d[1],
+          upMinutes: d[0],
+          totalMinutes: d[1],
           uptime: round(d[0] / d[1]),
-          avgLatencyMs: d[0] ? Math.round(d[2] / d[0]) : null,
+          avgLatencyMs: d[3] ? Math.round(d[2] / d[3]) : null,
         });
       } else {
-        days.push({ date, up: 0, total: 0, uptime: null, avgLatencyMs: null });
+        days.push({ date, upMinutes: 0, totalMinutes: 0, uptime: null, avgLatencyMs: null });
       }
     }
     return {
@@ -249,20 +257,36 @@ function buildView(state, env, now) {
       name: svc.name,
       target: svc.detail(env),
       status,
-      lastCheckedAt: last ? last.at : null,
+      lastRecordedAt: last ? last.at : null,
       latencyMs: last ? last.latencyMs : null,
       error: last && !last.ok ? last.error || "check failed" : null,
       uptime90d: total ? round(up / total) : null,
       days,
+      incidents: (check.incidents || []).map((inc) => incidentView(inc, now)),
     };
   });
+  const incidents = services
+    .flatMap((s) => s.incidents.map((inc) => ({ service: s.name, ...inc })))
+    .sort((a, b) => (a.start < b.start ? 1 : a.start > b.start ? -1 : 0))
+    .slice(0, RECENT_INCIDENTS);
   const statuses = services.map((s) => s.status);
   const overall = statuses.includes("down")
     ? "degraded"
     : statuses.every((s) => s === "up")
       ? "operational"
       : "unknown";
-  return { generatedAt: new Date(now).toISOString(), overall, services };
+  return { generatedAt: new Date(now).toISOString(), checkEveryMinutes: 1, overall, services, incidents };
+}
+
+function incidentView(inc, now) {
+  const end = inc.end == null ? null : inc.end;
+  return {
+    start: new Date(inc.start).toISOString(),
+    end: end == null ? null : new Date(end).toISOString(),
+    ongoing: end == null,
+    minutes: Math.max(1, Math.round(((end == null ? now : end) - inc.start) / MINUTE)),
+    error: inc.error || null,
+  };
 }
 
 function round(x) {
@@ -288,14 +312,41 @@ function pct(x) {
   return `${p >= 99.995 ? "100" : p.toFixed(2)}%`;
 }
 
-function ago(iso, now) {
-  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
-  if (s < 90) return `${s} s ago`;
-  const m = Math.round(s / 60);
-  if (m < 90) return `${m} min ago`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h} h ago`;
-  return `${Math.round(h / 24)} days ago`;
+function duration(minutes) {
+  if (minutes < 60) return `about ${minutes} min`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (h < 48) return m ? `about ${h} h ${m} min` : `about ${h} h`;
+  return `about ${Math.round(h / 24)} days`;
+}
+
+// "2026-12-04 19:17"
+function utcMinute(iso) {
+  return iso.slice(0, 16).replace("T", " ");
+}
+
+function renderIncident(inc) {
+  const start = utcMinute(inc.start);
+  let text;
+  if (inc.ongoing) {
+    text = `down since ${start} UTC (ongoing, ${duration(inc.minutes)} so far)`;
+  } else {
+    const end = utcMinute(inc.end);
+    const endText = end.slice(0, 10) === start.slice(0, 10) ? end.slice(11) : end;
+    text = `down ${start} to ${endText} UTC (${duration(inc.minutes)})`;
+  }
+  const err = inc.error ? ` <span class="why">${esc(inc.error)}</span>` : "";
+  return `<li><strong>${esc(inc.service)}</strong>: ${esc(text)}${err}</li>`;
+}
+
+function renderIncidents(view) {
+  const body = view.incidents.length
+    ? `<ul class="inc">${view.incidents.map(renderIncident).join("")}</ul>`
+    : `<p class="meta">No incidents recorded in the last ${HISTORY_DAYS} days.</p>`;
+  return `<section class="svc" aria-labelledby="h-incidents">
+  <h2 id="h-incidents">Recent incidents</h2>
+  ${body}
+</section>`;
 }
 
 function dayClass(d) {
@@ -305,10 +356,8 @@ function dayClass(d) {
   return "down";
 }
 
-function renderService(s, now) {
-  const checked = s.lastCheckedAt
-    ? `Last checked <time datetime="${esc(s.lastCheckedAt)}">${esc(ago(s.lastCheckedAt, now))}</time>`
-    : "Not checked yet";
+function renderService(s) {
+  const checked = s.lastRecordedAt ? "Checked every minute" : "Not checked yet";
   const latency = s.status === "up" && s.latencyMs !== null ? `, ${s.latencyMs} ms` : "";
   const err = s.error && s.status === "down" ? `<p class="err">${esc(s.error)}</p>` : "";
   const bars = s.days
@@ -316,7 +365,7 @@ function renderService(s, now) {
       const label =
         d.uptime === null
           ? `${d.date}: no data`
-          : `${d.date}: ${pct(d.uptime)} up (${d.up} of ${d.total} checks)` +
+          : `${d.date}: ${pct(d.uptime)} up (${d.upMinutes} of ${d.totalMinutes} minutes)` +
             (d.avgLatencyMs !== null ? `, average ${d.avgLatencyMs} ms` : "");
       return `<li class="b ${dayClass(d)}" title="${esc(label)}"><span class="sr">${esc(label)}</span></li>`;
     })
@@ -334,7 +383,6 @@ function renderService(s, now) {
 }
 
 function renderPage(view) {
-  const now = Date.parse(view.generatedAt);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -371,6 +419,9 @@ code{font:.85em ui-monospace,SFMono-Regular,Menlo,monospace}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .legend{display:flex;flex-wrap:wrap;gap:14px;color:var(--muted);font-size:.8rem;margin:0 0 20px;padding:0;list-style:none}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.inc{margin:8px 0 0;padding:0 0 0 18px;font-size:.9rem}
+.inc li{margin:4px 0}
+.why{display:block;color:var(--muted);font-size:.8rem}
 footer{color:var(--muted);font-size:.8rem}
 footer p{margin:0 0 8px}
 @media (max-width:480px){.bars{gap:1px;height:30px}.b{border-radius:1px}}
@@ -382,15 +433,16 @@ footer p{margin:0 0 8px}
 <h1><a href="https://tunlion.autumated.com">tunlion</a> status</h1>
 </header>
 <p class="overall ${view.overall}" role="status">${OVERALL_TEXT[view.overall]}</p>
-${view.services.map((s) => renderService(s, now)).join("\n")}
+${view.services.map(renderService).join("\n")}
 <ul class="legend" aria-label="Legend">
 <li><i style="background:var(--up)"></i>99.9% or more</li>
 <li><i style="background:var(--part)"></i>95 to 99.9%</li>
 <li><i style="background:var(--down)"></i>Below 95%</li>
 <li><i style="background:var(--none)"></i>No data</li>
 </ul>
+${renderIncidents(view)}
 <footer>
-<p>Checks run every 5 minutes from Cloudflare's network. Days are UTC. A failed check is retried once before it counts as down.</p>
+<p>Checks run every minute from Cloudflare's network. Days are UTC. A failed check is retried once before it counts as down, and an outage is counted in whole minutes from the first failed check to the first passing one. An outage shorter than a minute can fall between two checks.</p>
 <p>The signaling check requests <code>/health</code> and expects HTTP 200. The relay check opens TCP to port 443, completes a TLS handshake and gets an answer to a STUN binding request over it. That shows the relay is reachable over TLS and responding. It is not a full TURN allocation, and relaying over UDP is not tested, since Workers cannot send UDP.</p>
 <p>Page generated <time datetime="${view.generatedAt}">${view.generatedAt.replace("T", " ").slice(0, 19)} UTC</time>. Machine-readable: <a href="/api/status">/api/status</a>.</p>
 </footer>
