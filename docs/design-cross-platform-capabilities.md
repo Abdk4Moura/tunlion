@@ -221,8 +221,8 @@ privileged: systemd with CAP_NET_ADMIN on Linux, a LaunchDaemon as root on macOS
 a Windows Service as LocalSystem. Because the service is privileged it creates the
 kernel TUN itself (wintun / utun / `/dev/net/tun`), at boot, once. The result is
 Tailscale parity: every native app (ssh, curl, the browser, anything) reaches
-`<peer>.mesh` transparently through the kernel route, MagicDNS resolves via the
-hosts file, and the user's own `tunlion` commands are unprivileged clients of the
+`<device>` and `<device>.<mesh name>` transparently through the kernel route, the device-name responder resolves
+them through split DNS, and the user's own `tunlion` commands are unprivileged clients of the
 service. One UAC or pkexec prompt at install, never again.
 
 This is the whole answer to "kernelspace on Windows without much ado": the user
@@ -263,7 +263,7 @@ The one thing kernel TUN gives that userspace cannot is transparent access from
 *arbitrary native apps* to *arbitrary* overlay addresses. tunlion already closes
 that with `tunlion proxy`, a local SOCKS5 proxy (Tailscale's userspace-networking
 model): point a browser, curl, git, or ssh's ProxyCommand at it and
-`<peer>.mesh:<port>` rides the mesh, while non-mesh hosts go direct. To make that
+`<device>:<port>` rides the mesh, while non-mesh hosts go direct. To make that
 comfortable rather than a manual chore:
 
 - **Run the proxy as part of `tunlion up`** when kernel TUN is unavailable, on a
@@ -273,7 +273,7 @@ comfortable rather than a manual chore:
   proxy), matching Tailscale.
 - **Print copy-paste config** for the common tools (`ALL_PROXY`, `git http.proxy`,
   ssh `ProxyCommand`), and optionally serve a PAC file so a browser routes only
-  `*.mesh` through the proxy and everything else direct.
+  bare device names and `*.<mesh name>` through the proxy and everything else direct.
 
 The mental model: elevated is transparent and native, non-elevated is zero-install
 and proxy-mediated, and both deliver the full tunlion feature set. The user picks

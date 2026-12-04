@@ -352,20 +352,22 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
                 crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
                 crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
             }
-            if let Some(d) = host.resolver_domains.iter().find(|d| *d == l || d.ends_with(&format!(".{l}"))) {
-                return Err(format!("another resolver already handles {d}"));
+            if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
+                return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
             }
         }
     }
     Ok(())
 }
 
-/// The domains `scutil --dns` lists for every resolver (`domain : x` lines),
-/// lower-case, without a trailing dot. Pure.
+/// Every domain `scutil --dns` lists, for every resolver: match domains
+/// (`domain : x`) and search domains (`search domain[n] : x`), lower-case,
+/// without a trailing dot. Pure.
 pub fn parse_resolver_domains(scutil_dns: &str) -> Vec<String> {
     let mut out: Vec<String> = scutil_dns
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("domain"))
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("search domain").map(|r| r.trim_start_matches(|c: char| c == '[' || c == ']' || c.is_ascii_digit())).or_else(|| l.strip_prefix("domain")))
         .filter_map(|rest| rest.trim_start().strip_prefix(':'))
         .map(crate::l3::dns::canonical)
         .filter(|d| !d.is_empty())
@@ -375,13 +377,18 @@ pub fn parse_resolver_domains(scutil_dns: &str) -> Vec<String> {
     out
 }
 
+/// Where the mesh domain sits in the system search list: after every
+/// service's own domains (lower orders are tried first), so a bare name the
+/// host's networks know keeps resolving there.
+pub const SEARCH_ORDER: u32 = 2_000_000;
+
 /// The `scutil` script for a `dns` request: write [`DNS_KEY`] with the
-/// responder as the only server and `label` as the only match domain, or
-/// remove it. Pure.
+/// responder as the only server, `label` as the only match domain, and the
+/// search order last; or remove it. Pure.
 pub fn dns_script(label: Option<DnsLabel>) -> String {
     match label {
         Some(l) => format!(
-            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {}\nset {DNS_KEY}\nquit\n",
+            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY}\nquit\n",
             crate::l3::dns::RESPONDER_V6,
             l.as_str()
         ),
@@ -557,8 +564,10 @@ mod shell {
             .stderr(Stdio::piped())
             .spawn()
             .context("exec scutil")?;
-        child.stdin.take().expect("piped").write_all(script.as_bytes())?;
+        // Wait on every path, so a failed write leaves no zombie.
+        let wrote = child.stdin.take().expect("piped").write_all(script.as_bytes());
         let out = child.wait_with_output()?;
+        wrote?;
         // scutil reports a failed command on stdout and still exits 0.
         let said = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !said.trim().is_empty() {
@@ -849,7 +858,7 @@ ff00::/8                                ::1                                     
         assert!(validate(&req, true, &base).unwrap_err().contains("could not check"));
         // A domain another resolver (a VPN) handles, or one under it, is theirs.
         let vpn: &'static [String] = Box::leak(vec!["corp.lab".to_string()].into_boxed_slice());
-        assert!(validate(&req, true, &with(Upstream::Absent, vpn)).unwrap_err().contains("corp.lab"));
+        assert!(validate(&req, true, &with(Upstream::Absent, vpn)).unwrap_err().contains("corp.lab"), "a domain under the label is taken");
         let same: &'static [String] = Box::leak(vec!["lab".to_string()].into_boxed_slice());
         assert!(validate(&req, true, &with(Upstream::Absent, same)).is_err());
         let unrelated: &'static [String] = Box::leak(vec!["local".to_string(), "flab".to_string()].into_boxed_slice());
@@ -862,11 +871,21 @@ ff00::/8                                ::1                                     
         let Ok(Request::Dns(l)) = parse("dns set lab") else { panic!() };
         assert_eq!(
             dns_script(l),
-            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nset {DNS_KEY}\nquit\n")
+            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SearchOrder # 2000000\nset {DNS_KEY}\nquit\n")
         );
         assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nquit\n"));
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";
-        assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "local".to_string()]);
+        assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "home".to_string(), "local".to_string()]);
+        // The host's own search domain `lan` is taken: `dns set lan` is refused.
+        let scutil_lan = "resolver #1\n  search domain[0] : lan\n  search domain[1] : Office.Example.\n  nameserver[0] : 192.168.1.1\n";
+        let doms: &'static [String] = Box::leak(parse_resolver_domains(scutil_lan).into_boxed_slice());
+        assert_eq!(doms, ["lan".to_string(), "office.example".to_string()]);
+        let (addrs, subnets) = lan();
+        let own = [a(ME6)];
+        let h = Host { upstream: crate::l3::dns::Upstream::Absent, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        assert!(validate(&parse("dns set lan").unwrap(), true, &h).unwrap_err().contains("already resolves lan"));
+        assert!(validate(&parse("dns set example").unwrap(), true, &h).unwrap_err().contains("office.example"));
+        assert_eq!(validate(&parse("dns set meshlab").unwrap(), true, &h), Ok(()));
     }
 
     fn lan() -> (Vec<IpAddr>, Vec<Prefix>) {

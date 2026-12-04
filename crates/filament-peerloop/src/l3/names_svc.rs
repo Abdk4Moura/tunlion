@@ -1,35 +1,40 @@
 //! The imperative shell around `dns`: builds the served zone from the verified
 //! name table, the owner's mesh name, and the host checks that need I/O (the
-//! hosts file, upstream DNS), and registers the mesh domain with the OS.
+//! hosts file, the system resolver), and registers the mesh domain with the OS.
 //!
-//! Fail closed for bare names: a bare name is served only after the upstream
-//! check answered that it does not exist there. An unsettled check (offline,
-//! no nameserver) keeps the last settled answer; a name never settled is not
-//! served bare until it is, and `<name>.<mesh>` resolves meanwhile.
+//! Fail closed for bare names: a bare name is served only after the system
+//! resolver answered that the name does not exist elsewhere. An unsettled
+//! check (offline, no nameserver) keeps the last settled answer, which is
+//! persisted across restarts; a name never settled is not served bare until it
+//! is, and `<name>.<mesh>` resolves meanwhile.
+//!
+//! Rebuilds are single-flight: a refresh while one runs marks it to run once
+//! more, so they never pile up behind slow lookups, and the OS registration
+//! always follows the newest inputs.
 
-use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::dns::{self, Entry, Upstream, Zone};
 use super::gate::HostAccess;
 use crate::host::LogSink;
 
-/// How long an upstream answer about a name is trusted.
-const CHECKED_FOR: Duration = Duration::from_secs(600);
+/// How long a settled answer about a name is trusted before it is re-checked.
+const CHECKED_FOR: u64 = 600;
 /// How soon an unsettled check is retried.
-const RETRY_AFTER: Duration = Duration::from_secs(30);
-/// One upstream query's wait.
-const QUERY_WAIT: Duration = Duration::from_millis(1200);
+const RETRY_AFTER: u64 = 30;
 /// Periodic rebuild: picks up a new mesh name and retries unsettled checks.
 const REBUILD_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
-    checked: HashMap<String, (Upstream, Instant)>,
+    /// name -> (verdict, unix seconds checked). Only settled verdicts persist.
+    checked: BTreeMap<String, (Upstream, u64)>,
     /// What the OS was last told: `Some(mesh)` once registration ran.
     registered: Option<Option<String>>,
 }
@@ -40,23 +45,44 @@ pub(crate) struct NameService {
     dev: Option<String>,
     access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     pub(crate) log: Arc<dyn LogSink>,
-    zone: RwLock<(u64, Zone)>,
-    seq: AtomicU64,
+    /// Where settled verdicts persist (`None`: memory only).
+    cache: Option<PathBuf>,
+    zone: RwLock<Zone>,
     state: Mutex<State>,
+    running: AtomicBool,
+    again: AtomicBool,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl NameService {
-    pub(crate) fn new(dev: Option<String>, access: Arc<dyn Fn() -> HostAccess + Send + Sync>, log: Arc<dyn LogSink>) -> NameService {
-        NameService { dev, access, log, zone: RwLock::new((0, Zone::default())), seq: AtomicU64::new(0), state: Mutex::new(State::default()) }
+    pub(crate) fn new(
+        dev: Option<String>,
+        access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
+        log: Arc<dyn LogSink>,
+        cache: Option<PathBuf>,
+    ) -> NameService {
+        let checked = cache.as_deref().map(load_checked).unwrap_or_default();
+        NameService {
+            dev,
+            access,
+            log,
+            cache,
+            zone: RwLock::new(Zone::default()),
+            state: Mutex::new(State { checked, ..State::default() }),
+            running: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+        }
     }
 
     /// The zone served now.
     pub(crate) fn zone(&self) -> Zone {
-        self.zone.read().map(|z| z.1.clone()).unwrap_or_default()
+        self.zone.read().map(|z| z.clone()).unwrap_or_default()
     }
 
-    /// Rebuild from `entries` off the caller's task. A rebuild that finishes
-    /// after a newer one never replaces it.
+    /// Rebuild from `entries` off the caller's task.
     pub(crate) fn refresh(self: &Arc<Self>, entries: Vec<Entry>) {
         if let Ok(mut st) = self.state.lock() {
             st.entries = entries;
@@ -65,11 +91,30 @@ impl NameService {
     }
 
     fn rebuild_soon(self: &Arc<Self>) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let me = self.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(move || me.rebuild(seq));
+        // Single flight: a rebuild already running picks this one up.
+        if self.running.swap(true, Ordering::AcqRel) {
+            self.again.store(true, Ordering::Release);
+            return;
         }
+        let me = self.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.running.store(false, Ordering::Release);
+            return;
+        };
+        rt.spawn_blocking(move || {
+            loop {
+                me.again.store(false, Ordering::Release);
+                me.rebuild();
+                if !me.again.swap(false, Ordering::AcqRel) {
+                    break;
+                }
+            }
+            me.running.store(false, Ordering::Release);
+            // A refresh that arrived between the last check and the store.
+            if me.again.swap(false, Ordering::AcqRel) {
+                me.rebuild_soon();
+            }
+        });
     }
 
     /// Keep the zone current: a mesh name signed elsewhere arrives by gossip,
@@ -86,30 +131,31 @@ impl NameService {
         }))
     }
 
-    fn rebuild(&self, seq: u64) {
-        let mesh = (self.access)().store.as_deref().and_then(crate::access_store::current_mesh_name);
+    fn rebuild(&self) {
+        let now = now_secs();
+        let raw_mesh = (self.access)().store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
         let hosts = read_hosts_names();
-        let (servers, search) = read_resolv_conf();
+        let search = host_search_domains();
         let entries = self.state.lock().map(|st| st.entries.clone()).unwrap_or_default();
         let labels: BTreeSet<String> = entries.iter().map(|e| dns::canonical(&e.name)).collect();
-        let now = Instant::now();
         let stale: Vec<String> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             labels
                 .iter()
                 .filter(|l| !hosts.contains(*l))
                 .filter(|l| match st.checked.get(*l) {
-                    Some((Upstream::Unknown, at)) => now.duration_since(*at) >= RETRY_AFTER,
-                    Some((_, at)) => now.duration_since(*at) >= CHECKED_FOR,
+                    Some((Upstream::Unknown, at)) => now.saturating_sub(*at) >= RETRY_AFTER,
+                    Some((_, at)) => now.saturating_sub(*at) >= CHECKED_FOR,
                     None => true,
                 })
                 .cloned()
                 .collect()
         };
         let fresh: Vec<(String, Upstream)> =
-            stale.into_iter().map(|l| (l.clone(), check_upstream(&l, &servers, &search, mesh.as_deref()))).collect();
+            stale.into_iter().map(|l| (l.clone(), check_elsewhere(&l, &search, raw_mesh.as_deref()))).collect();
         let shadowed: BTreeSet<String> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
             for (l, v) in fresh {
                 // An unsettled answer never replaces a settled one; it only
                 // schedules the retry.
@@ -117,7 +163,13 @@ impl NameService {
                     (Upstream::Unknown, Some((prev, _))) if *prev != Upstream::Unknown => *prev,
                     _ => v,
                 };
+                changed |= keep != Upstream::Unknown;
                 st.checked.insert(l, (keep, now));
+            }
+            if changed {
+                if let Some(path) = &self.cache {
+                    save_checked(path, &st.checked);
+                }
             }
             labels
                 .iter()
@@ -125,39 +177,88 @@ impl NameService {
                 .cloned()
                 .collect()
         };
-        let zone = Zone::new(mesh.as_deref(), entries, &shadowed);
+        let zone = Zone::new(raw_mesh.as_deref(), entries, &shadowed);
         for (name, why) in zone.unserved() {
             self.log.debug(&format!("  names: '{name}' not served: {why}"));
         }
+        // Only the validated name the zone holds ever reaches the OS.
+        let mesh = zone.mesh().map(str::to_string);
         if let Ok(mut z) = self.zone.write() {
-            if seq >= z.0 {
-                *z = (seq, zone);
-            }
+            *z = zone;
         }
         let Some(dev) = &self.dev else { return };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.registered.as_ref() != Some(&mesh) {
-            match register(dev, mesh.as_deref()) {
-                Ok(()) => {
-                    match &mesh {
-                        Some(m) => self.log.say(&format!("  device names: `<device>` and `<device>.{m}` resolve on this host")),
-                        None => self.log.debug("  device names: no mesh name set (`tunlion set mesh-name <name>`)"),
-                    }
-                    st.registered = Some(mesh);
-                }
-                Err(e) => {
-                    self.log.say(&format!("  device names are not registered with the system resolver: {e}"));
-                    // Do not retry every rebuild; a new mesh name tries again.
-                    st.registered = Some(mesh);
-                }
+        if st.registered.as_ref() == Some(&mesh) {
+            return;
+        }
+        // A mesh name the host already uses for its own names (a LAN search or
+        // routing domain) would capture them: never registered.
+        let taken = mesh.as_deref().and_then(|m| dns::domain_taken(m, &host_domains(dev, &search)).map(str::to_string));
+        let result = match (&mesh, &taken) {
+            (Some(m), Some(d)) => Err(format!("this host already resolves {d}, which the mesh name {m} would capture")),
+            _ => register(dev, mesh.as_deref()),
+        };
+        match result {
+            Ok(()) => match &mesh {
+                Some(m) => self.log.say(&format!("  device names: `<device>` and `<device>.{m}` resolve on this host")),
+                None => self.log.debug("  device names: no mesh name set (`tunlion set mesh-name <name>`)"),
+            },
+            Err(e) => {
+                let _ = register(dev, None);
+                self.log.say(&format!("  device names are not registered with the system resolver: {e}"));
+            }
+        }
+        // Not retried every rebuild: a new mesh name tries again.
+        st.registered = Some(mesh);
+    }
+}
+
+impl Drop for NameService {
+    /// A root macOS daemon registered the key itself: withdraw it with the
+    /// endpoint (a helper session withdraws its own when it closes; a Linux
+    /// link's DNS settings go with the link).
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
+            if matches!(st.registered, Some(Some(_))) {
+                let _ = register(dev, None);
             }
         }
     }
 }
 
-/// Names the hosts file gives (outside the legacy tunlion block).
+fn load_checked(path: &std::path::Path) -> BTreeMap<String, (Upstream, u64)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return BTreeMap::new() };
+    let Ok(v) = serde_json::from_str::<BTreeMap<String, (String, u64)>>(&text) else { return BTreeMap::new() };
+    v.into_iter()
+        .filter_map(|(k, (verdict, at))| match verdict.as_str() {
+            "absent" => Some((k, (Upstream::Absent, at))),
+            "resolves" => Some((k, (Upstream::Resolves, at))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn save_checked(path: &std::path::Path, checked: &BTreeMap<String, (Upstream, u64)>) {
+    let v: BTreeMap<&String, (&str, u64)> = checked
+        .iter()
+        .filter_map(|(k, (verdict, at))| match verdict {
+            Upstream::Absent => Some((k, ("absent", *at))),
+            Upstream::Resolves => Some((k, ("resolves", *at))),
+            Upstream::Unknown => None,
+        })
+        .collect();
+    if let Ok(text) = serde_json::to_string(&v) {
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Names the hosts file gives.
 fn read_hosts_names() -> BTreeSet<String> {
-    std::fs::read_to_string(hosts_path()).map(|t| dns::hosts_file_names(&t, dns::LEGACY_HOSTS_BEGIN)).unwrap_or_default()
+    std::fs::read_to_string(hosts_path()).map(|t| dns::hosts_file_names(&t)).unwrap_or_default()
 }
 
 fn hosts_path() -> std::path::PathBuf {
@@ -172,39 +273,112 @@ fn hosts_path() -> std::path::PathBuf {
     }
 }
 
-/// The upstream servers and search domains. systemd-resolved's own upstream
-/// list is preferred: its stub (127.0.0.53) would answer from every source,
-/// this responder included.
+/// The resolv.conf this host's own lookups use: systemd-resolved's full list
+/// (every link's search domains) where it runs, else /etc/resolv.conf. macOS
+/// reads only /etc/resolv.conf.
 fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
-    for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+    #[cfg(target_os = "linux")]
+    let paths = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"];
+    #[cfg(not(target_os = "linux"))]
+    let paths = ["/etc/resolv.conf"];
+    for path in paths {
         if let Ok(text) = std::fs::read_to_string(path) {
-            return dns::resolv_conf(&text);
+            let (servers, search) = dns::resolv_conf(&text);
+            // Never our own responder, nor anything in the overlay.
+            let servers = servers
+                .into_iter()
+                .filter(|ip| match ip {
+                    IpAddr::V6(a) => !filament_overlay::prefix_contains_v6(a),
+                    IpAddr::V4(a) => !filament_overlay::prefix_contains_v4(a),
+                })
+                .collect();
+            return (servers, search);
         }
     }
     (Vec::new(), Vec::new())
+}
+
+fn host_search_domains() -> Vec<String> {
+    read_resolv_conf().1
+}
+
+/// Every domain this host resolves by itself, not counting link `dev` (ours).
+/// Linux with systemd-resolved: every other link's routing and search domains
+/// and the global ones, read per link so our own registration never counts.
+/// Elsewhere: the resolv.conf search list.
+fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(o) = super::command("resolvectl").arg("domain").output() {
+        if o.status.success() {
+            return dns::resolvectl_domains(&String::from_utf8_lossy(&o.stdout), dev);
+        }
+    }
+    let _ = dev;
+    search.to_vec()
+}
+
+/// Does `label` resolve anywhere else on this host: as an absolute name, or
+/// under one of the host's own search domains (the mesh name excluded)? Asked
+/// through the system resolver, so each form goes where the host's own
+/// lookups for it go (split DNS, the hosts file, LLMNR).
+fn check_elsewhere(label: &str, search: &[String], mesh: Option<&str>) -> Upstream {
+    let verdicts: Vec<Upstream> = dns::shadow_queries(label, search, mesh).iter().map(|n| system_lookup(&format!("{n}."))).collect();
+    dns::fold_verdicts(&verdicts)
+}
+
+/// One absolute name through the system resolver. Pure apart from the call.
+#[cfg(unix)]
+fn system_lookup(name: &str) -> Upstream {
+    let Ok(c) = std::ffi::CString::new(name) else { return Upstream::Unknown };
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: a valid C string, null service and hints, an out pointer that
+    // is freed below whenever the call succeeded.
+    let rc = unsafe { libc::getaddrinfo(c.as_ptr(), std::ptr::null(), std::ptr::null(), &mut res) };
+    if rc == 0 {
+        unsafe { libc::freeaddrinfo(res) };
+        return Upstream::Resolves;
+    }
+    gai_verdict(rc)
+}
+
+/// A getaddrinfo failure: "no such name" settles it, anything else does not.
+#[cfg(unix)]
+fn gai_verdict(rc: libc::c_int) -> Upstream {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let absent = rc == libc::EAI_NONAME || rc == libc::EAI_NODATA;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let absent = rc == libc::EAI_NONAME;
+    if absent { Upstream::Absent } else { Upstream::Unknown }
+}
+
+#[cfg(not(unix))]
+fn system_lookup(name: &str) -> Upstream {
+    use std::net::ToSocketAddrs;
+    match (name, 0).to_socket_addrs() {
+        Ok(_) => Upstream::Resolves,
+        Err(_) => Upstream::Unknown,
+    }
 }
 
 /// Does `name` exist in the host's upstream DNS as a domain (a top-level
 /// domain such as `dev`)? Asks for its SOA and NS records.
 pub fn public_domain_check(name: &str) -> Upstream {
     let (servers, _) = read_resolv_conf();
-    let responses: Vec<_> = [dns::TYPE_SOA, dns::TYPE_NS].iter().map(|t| ask_upstream(&dns::canonical(name), *t, &servers)).collect();
+    let responses: Vec<_> =
+        [dns::TYPE_SOA, dns::TYPE_NS].iter().map(|t| ask_upstream(&dns::canonical(name), *t, &servers)).collect();
     dns::upstream_verdict(&responses)
 }
 
-/// Ask the upstream servers about `label` and its search-domain forms.
-fn check_upstream(label: &str, servers: &[IpAddr], search: &[String], mesh: Option<&str>) -> Upstream {
-    let mut responses = Vec::new();
-    for name in dns::shadow_queries(label, search, mesh) {
-        for qtype in [dns::TYPE_A, dns::TYPE_AAAA] {
-            responses.push(ask_upstream(&name, qtype, servers));
-        }
-    }
-    dns::upstream_verdict(&responses)
+/// The host's own domains (search and, on Linux, every link's routing and
+/// search domains), for refusing a mesh name that would capture one.
+pub fn host_domains_now() -> Vec<String> {
+    host_domains(crate::mesh::IFNAME, &host_search_domains())
 }
 
 /// One query, to the first server that answers.
 fn ask_upstream(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<dns::Response> {
+    use std::net::{SocketAddr, UdpSocket};
+    const QUERY_WAIT: Duration = Duration::from_millis(1200);
     let mut id = [0u8; 2];
     getrandom::getrandom(&mut id).ok()?;
     let id = u16::from_be_bytes(id);
@@ -219,8 +393,8 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<dns::Respo
             continue;
         }
         let mut buf = [0u8; 1500];
-        let deadline = Instant::now() + QUERY_WAIT;
-        while Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + QUERY_WAIT;
+        while std::time::Instant::now() < deadline {
             let Ok(n) = sock.recv(&mut buf) else { break };
             match dns::parse_response(&buf[..n]) {
                 Ok(r) if r.id == id => return Some(r),
@@ -232,12 +406,27 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<dns::Respo
 }
 
 /// Remove the hosts-file block earlier versions wrote, once, keeping every
-/// other line byte for byte. Silent when there is none or it cannot be written.
+/// other line byte for byte. Written to a sibling file and renamed over the
+/// original (crash-safe); where rename cannot work (a bind-mounted file in a
+/// container), one in-place write. Silent when there is no block.
 pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
     let path = hosts_path();
     let Ok(text) = std::fs::read_to_string(&path) else { return };
     let Some(clean) = dns::strip_legacy_hosts_block(&text) else { return };
-    match std::fs::write(&path, clean) {
+    let tmp = path.with_extension("tunlion.tmp");
+    let atomic = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.set_permissions(std::fs::metadata(&path)?.permissions())?;
+        f.write_all(clean.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    let result = atomic.or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, &clean)
+    });
+    match result {
         Ok(()) => log.debug("  names: removed the old tunlion block from the hosts file"),
         Err(e) => log.say(&format!(
             "  the hosts file still holds an old tunlion block ({e}); remove the lines between `{}` and `{}`",
@@ -252,26 +441,35 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
 #[cfg(target_os = "linux")]
 fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
     // systemd-resolved, per link: only queries under the mesh name (and bare
-    // names, through the search domain) reach the responder, and the link never
-    // becomes a default DNS route. Without resolved nothing is registered:
-    // rewriting resolv.conf would fight its owner (NetworkManager, dhclient)
-    // and put every lookup through this responder.
+    // names, through the search domain) reach the responder. `default-route
+    // false` goes FIRST, so the link is never a default DNS route in between;
+    // a failure part way reverts the link. Without resolved nothing is
+    // registered: rewriting resolv.conf would fight its owner (NetworkManager,
+    // dhclient) and put every lookup through this responder.
     let plan: Vec<Vec<String>> = match mesh {
         Some(m) => vec![
+            vec!["default-route".into(), dev.into(), "false".into()],
             vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
             vec!["domain".into(), dev.into(), m.into()],
-            vec!["default-route".into(), dev.into(), "false".into()],
         ],
         None => vec![vec!["revert".into(), dev.into()]],
     };
-    for args in plan {
+    for args in &plan {
         super::tun::raise_net_admin_ambient();
         let out = super::command("resolvectl")
-            .args(&args)
+            .args(args)
             .output()
-            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); use `tunlion ssh` or the proxy meanwhile"))?;
-        if !out.status.success() {
-            return Err(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); use `tunlion ssh` or the proxy meanwhile"));
+        let failed = match out {
+            Ok(o) if o.status.success() => None,
+            Ok(o) => Some(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            if mesh.is_some() {
+                let _ = super::command("resolvectl").args(["revert", dev]).output();
+            }
+            return Err(e);
         }
     }
     Ok(())

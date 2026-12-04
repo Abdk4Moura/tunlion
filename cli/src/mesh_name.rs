@@ -32,6 +32,9 @@ pub(crate) fn set_cmd(name: &str, json: bool) -> Result<()> {
     if let Some(why) = dns::mesh_name_problem(&name) {
         crate::bail_usage!("{why}");
     }
+    if let Some(d) = dns::domain_taken(&name, &filament_peerloop::l3::host_domains_now()) {
+        crate::bail_usage!("this device already resolves {d} on its own network; '{name}' would capture those names. Choose another mesh name");
+    }
     if let Some(why) = refusal(&name, filament_peerloop::l3::public_domain_check(&name)) {
         crate::bail_usage!("{why}");
     }

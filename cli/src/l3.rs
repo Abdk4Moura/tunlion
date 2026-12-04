@@ -17,7 +17,7 @@ pub(crate) fn mesh_name() -> Option<String> {
     if !PersistentAccessStore::exists(&dir) {
         return None;
     }
-    current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store())
+    current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store(), crate::identity::now_secs())
 }
 
 /// `host` without this mesh's suffix (`dovm.home` -> `dovm`). Pure.

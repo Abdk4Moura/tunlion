@@ -61,8 +61,10 @@ const MAX_JUMPS: usize = 16;
 const HOST_NAMES: &[&str] = &["localhost", "localhost4", "localhost6", "localdomain", "broadcasthost", "ip6-localhost", "ip6-loopback"];
 
 /// Domains a mesh name may not take: special-use names (RFC 6761, 6762, 7686,
-/// 8375) whose resolution the OS already defines.
-const RESERVED_MESH: &[&str] = &["local", "localhost", "localdomain", "arpa", "invalid", "onion", "test", "example", "home"];
+/// 8375, 9476) whose resolution the OS already defines, and `internal` (left
+/// to private networks, which use it for their own names).
+const RESERVED_MESH: &[&str] =
+    &["local", "localhost", "localdomain", "arpa", "invalid", "onion", "test", "example", "home", "alt", "internal"];
 
 // ------------------------------------------------------------------- names --
 
@@ -103,27 +105,55 @@ pub fn servable(name: &str) -> bool {
     label_ok(&n) && !n.bytes().all(|c| c.is_ascii_digit()) && !HOST_NAMES.contains(&n.as_str())
 }
 
-/// The names a hosts file gives, outside a block `skip_block` starts (the
-/// legacy tunlion block, which is ours and is being removed). Pure.
-pub fn hosts_file_names(text: &str, skip_block: &str) -> BTreeSet<String> {
+/// The names a hosts file gives. Pure.
+pub fn hosts_file_names(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let mut in_block = false;
     for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with(skip_block) {
-            in_block = true;
-            continue;
-        }
-        if in_block {
-            in_block = !t.starts_with(LEGACY_HOSTS_END);
-            continue;
-        }
-        let t = t.split('#').next().unwrap_or("");
+        let t = line.split('#').next().unwrap_or("");
         for name in t.split_whitespace().skip(1) {
             out.insert(canonical(name));
         }
     }
     out
+}
+
+/// The domain among `domains` that `label` would capture as a mesh name: one
+/// equal to it, or one under it (`lan` captures `office.lan`). Pure.
+pub fn domain_taken<'a>(label: &str, domains: &'a [String]) -> Option<&'a str> {
+    let l = canonical(label);
+    domains
+        .iter()
+        .map(|d| d.trim_start_matches('~'))
+        .find(|d| {
+            let d = canonical(d);
+            !d.is_empty() && (d == l || d.ends_with(&format!(".{l}")))
+        })
+}
+
+/// Every link's domains from `resolvectl domain` output, except link `skip`'s
+/// (ours). Routing-only domains keep no `~`. Pure.
+pub fn resolvectl_domains(text: &str, skip: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((head, doms)) = line.split_once(':') else { continue };
+        if !skip.is_empty() && head.contains(&format!("({skip})")) {
+            continue;
+        }
+        out.extend(doms.split_whitespace().map(|d| canonical(d.trim_start_matches('~'))).filter(|d| !d.is_empty()));
+    }
+    out
+}
+
+/// Fold verdicts about one name's forms: any form resolving means it
+/// resolves; all absent means absent; anything else is unsettled. Pure.
+pub fn fold_verdicts(v: &[Upstream]) -> Upstream {
+    if v.contains(&Upstream::Resolves) {
+        Upstream::Resolves
+    } else if !v.is_empty() && v.iter().all(|x| *x == Upstream::Absent) {
+        Upstream::Absent
+    } else {
+        Upstream::Unknown
+    }
 }
 
 /// The markers of the hosts-file block earlier versions wrote. Only ever read
@@ -350,7 +380,9 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
     if qclass != CLASS_IN && qclass != CLASS_ANY {
         return Answer::refused();
     }
-    if labels.is_empty() || labels.iter().any(|l| l.is_empty() || !l.is_ascii()) {
+    // A label we could never have issued (a dot, a space, anything but
+    // a-z 0-9 and inner hyphens) names nothing of ours.
+    if labels.is_empty() || labels.iter().any(|l| !label_ok(&String::from_utf8_lossy(l).to_ascii_lowercase())) {
         return Answer::refused();
     }
     let qname = labels.iter().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).collect::<Vec<_>>().join(".");
@@ -766,7 +798,7 @@ mod tests {
     fn mesh_name_rules() {
         assert_eq!(mesh_name_problem("home-lab"), None);
         assert_eq!(mesh_name_problem("Abdul"), None);
-        for bad in ["", "a.b", "local", "localhost", "arpa", "onion", "-x", "x-", "123", "a b", "home"] {
+        for bad in ["", "a.b", "local", "localhost", "arpa", "onion", "-x", "x-", "123", "a b", "home", "alt", "internal", "~.", "a\"b", "com.example"] {
             assert!(mesh_name_problem(bad).is_some(), "{bad}");
         }
         // An unusable mesh name serves bare names only.
@@ -859,9 +891,12 @@ mod tests {
     #[test]
     fn hosts_file_and_legacy_block() {
         let text = "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n# BEGIN tunlion-mesh (managed by tunlion; edits here are overwritten)\nfdf1:1af7:c30d::1 dovm.mesh\n# END tunlion-mesh\n::1 ip6-localhost\n";
-        let names = hosts_file_names(text, LEGACY_HOSTS_BEGIN);
+        let names = hosts_file_names(text);
         assert!(names.contains("printer") && names.contains("printer.lan") && names.contains("localhost"));
-        assert!(!names.contains("dovm.mesh") && !names.contains("office"));
+        assert!(!names.contains("office"));
+        // Lines after an unterminated old block still count.
+        let names = hosts_file_names("# BEGIN tunlion-mesh x\n10.0.0.9 nas\n");
+        assert!(names.contains("nas"));
         assert_eq!(
             strip_legacy_hosts_block(text).unwrap(),
             "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n::1 ip6-localhost\n"
@@ -869,6 +904,36 @@ mod tests {
         assert_eq!(strip_legacy_hosts_block("127.0.0.1 localhost\n"), None);
         // Unterminated: not what we wrote, left alone.
         assert_eq!(strip_legacy_hosts_block("a\n# BEGIN tunlion-mesh x\nb\n"), None);
+    }
+
+    #[test]
+    fn a_mesh_name_never_captures_a_host_domain() {
+        let doms: Vec<String> = ["corp.example", "lan", "~office.lan", "eu.internal.cloudapp.net"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(domain_taken("lan", &doms), Some("lan"));
+        assert_eq!(domain_taken("LAN", &doms), Some("lan"));
+        assert_eq!(domain_taken("example", &doms), Some("corp.example"));
+        assert_eq!(domain_taken("net", &doms), Some("eu.internal.cloudapp.net"));
+        assert_eq!(domain_taken("meshlab", &doms), None);
+        assert_eq!(domain_taken("ple", &doms), None, "a suffix that is not a whole label is not taken");
+        let rc = "Global: corp.example\nLink 2 (eth0): lan ~office.lan\nLink 6 (tunlion0): meshlab\n";
+        assert_eq!(resolvectl_domains(rc, "tunlion0"), vec!["corp.example", "lan", "office.lan"]);
+        assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Resolves]), Upstream::Resolves);
+        assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Absent]), Upstream::Absent);
+        assert_eq!(fold_verdicts(&[Upstream::Absent, Upstream::Unknown]), Upstream::Unknown);
+        assert_eq!(fold_verdicts(&[]), Upstream::Unknown);
+    }
+
+    /// The largest answer (a 255-byte NXDOMAIN name plus the SOA) fits a
+    /// 512-byte UDP reply, so no truncation handling is needed.
+    #[test]
+    fn every_answer_fits_plain_udp() {
+        let z = zone(Some("lab"), &[("dovm", 1)], &[]);
+        let long = format!("{}.lab", ["a".repeat(61); 4].join("."));
+        let q = build_query(1, &long, TYPE_AAAA).unwrap();
+        let r = respond(&q, &z).unwrap();
+        assert!(r.len() <= 512, "{}", r.len());
+        // Labels we could never issue are not ours.
+        assert_eq!(ask(&z, "dovm_x.lab", TYPE_AAAA).rcode, REFUSED);
     }
 
     #[test]

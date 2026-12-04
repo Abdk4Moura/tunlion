@@ -39,7 +39,7 @@ use filament_transport::net::Transport;
 pub mod dns;
 pub mod exit_route;
 mod names_svc;
-pub use names_svc::public_domain_check;
+pub use names_svc::{host_domains_now, public_domain_check};
 pub mod gate;
 pub mod tun;
 
@@ -73,6 +73,9 @@ pub struct L3Options {
     /// (settings, `expose`, fleet role). Defaults to none: no fleet, nothing
     /// exposed, so a peer reaches nothing it was not explicitly given.
     pub access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
+    /// Where the device-name checks' settled verdicts persist, so a daemon
+    /// restarted offline still serves the bare names it had cleared.
+    pub names_cache: Option<std::path::PathBuf>,
 }
 
 impl Default for L3Options {
@@ -84,6 +87,7 @@ impl Default for L3Options {
             log: Arc::new(NoLog),
             next_seq: Arc::new(move || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             access: Arc::new(HostAccess::default),
+            names_cache: None,
         }
     }
 }
@@ -500,7 +504,7 @@ impl L3 {
         mode: L3Mode,
         opts: L3Options,
     ) -> Result<Arc<L3>> {
-        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access } = opts;
+        let L3Options { advertised_prefixes, signaling_addrs, log, next_seq, access, names_cache } = opts;
         cidr.split('/')
             .next()
             .and_then(|a| a.parse::<IpAddr>().ok())
@@ -554,6 +558,7 @@ impl L3 {
             if userspace { None } else { Some(tun.name().to_string()) },
             access.clone(),
             log.clone(),
+            names_cache,
         ));
         // The inbound gate. Our overlay addresses are ours even where no
         // interface carries them (the userspace netstack).
@@ -2190,6 +2195,7 @@ mod tests {
                 None,
                 std::sync::Arc::new(super::HostAccess::default),
                 std::sync::Arc::new(crate::host::NoLog),
+                None,
             )),
             endpoint_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             gate: std::sync::Arc::new(super::gate::Gate::new(Vec::new())),
