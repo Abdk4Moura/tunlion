@@ -48,6 +48,11 @@ export function resendDelay(step) {
 /// the peer via the server. `getFingerprints()` returns {mine, theirs} once SDP
 /// is exchanged (or null). `getStaleFingerprints()` returns the {mine, theirs}
 /// of earlier, closed links to the same peer (newest first).
+/// What a person sees when the other side reports that the code did not match
+/// (the CLI's PEER_REFUSED). Unauthenticated: it only ends a ceremony that has
+/// not settled.
+export const PEER_REFUSED = 'the other device could not confirm the code: wrong code, or the connection is being tampered with'
+
 export class PakeCeremony {
   constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, getStaleFingerprints = () => [], now = () => Date.now() }) {
     this.nameplate = nameplate
@@ -119,8 +124,15 @@ export class PakeCeremony {
   /// Handle an inbound opaque signal. Returns true if it was a PAKE message
   /// (and thus consumed); false if it should fall through to WebRTC.
   onSignal(data) {
-    if ((data?.type === 'pake-msg' || data?.type === 'pake-confirm') && data.v !== PAKE_VERSION) {
-      this.aborted = OLD_PEER
+    const pake = data?.type === 'pake-msg' || data?.type === 'pake-confirm' || data?.type === 'pake-refused'
+    if (pake && data.v !== PAKE_VERSION) {
+      // A settled ceremony keeps its outcome: a stray old frame changes nothing.
+      if (!this.secret) this.aborted = OLD_PEER
+      return true
+    }
+    // The peer's confirmation check failed: end a ceremony that has not settled.
+    if (data?.type === 'pake-refused') {
+      if (!this.secret) this.aborted = PEER_REFUSED
       return true
     }
     if (data?.type === 'pake-msg') {
@@ -187,6 +199,8 @@ export class PakeCeremony {
       this.staleConfirms += 1
     } else {
       this.aborted = 'key confirmation failed: wrong code or tampering (a server cannot forge this)'
+      // Tell the other side, so it ends with this instead of waiting out its deadline.
+      this.sendSignal({ type: 'pake-refused', v: PAKE_VERSION, np: this.nameplate })
     }
   }
 

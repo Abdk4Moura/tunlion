@@ -3,6 +3,7 @@
 // browser wasm builds. Re-exporting keeps the wasm-bindgen surface (mod wasm in
 // filament-pair's lib.rs) and every public fn available under `filament_pake::*`.
 //
-// The GATE4 parity bins (src/bin/adversary.rs, native_side.rs) `use
-// filament_pake::…` and resolve through this re-export unchanged.
+// Browser/native agreement is pinned by known-answer vectors
+// (crates/filament-pair/vectors/pair_session_v1.json), checked by the crate's
+// tests and by the browser test against this module.
 pub use filament_pair::*;

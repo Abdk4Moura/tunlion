@@ -2138,7 +2138,7 @@ pub(crate) async fn send_cmd(
                 // DISCARD the secret (transfer never persists it).
                 if matches!(
                     data["type"].as_str(),
-                    Some("pake-msg") | Some("pake-confirm")
+                    Some("pake-msg") | Some("pake-confirm") | Some("pake-refused")
                 ) {
                     if let Some(cer) = send_cer.as_mut() {
                         // Concurrent code sends on one device share the auto
@@ -2231,6 +2231,11 @@ pub(crate) async fn send_cmd(
                                 }
                             }
                             PakeInbound::Abort(why) => {
+                                // Tell the other side the code did not match, so it ends with
+                                // that instead of waiting out its deadline.
+                                if let Some(refusal) = cer.take_refusal() {
+                                    sio.emit("signal", json!({ "to": from, "data": refusal })).await.ok();
+                                }
                                 ui::clear_sticky();
                                 bail!(
                                     "transfer REFUSED: {why}. Nothing was sent; ask for a FRESH code."

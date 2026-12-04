@@ -37,6 +37,9 @@ getrandom = "0.2"
 # covers on every target. Pinned exactly, as spake2 is.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
 
+[dev-dependencies]
+serde_json = "1"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # OsRng -> crypto.getRandomValues in the browser; wasm-bindgen surface lives in
 # the (cfg-gated) `mod wasm` inside lib.rs.

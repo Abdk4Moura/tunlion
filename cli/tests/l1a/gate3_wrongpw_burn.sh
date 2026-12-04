@@ -39,15 +39,23 @@ for i in $(seq 1 50); do
   kill -0 $CLA 2>/dev/null || break; sleep 0.5
 done
 wait $CLA 2>/dev/null
-# Creator may still be waiting on its grace; give it a moment then stop it.
-sleep 2; kill $CRE 2>/dev/null; wait $CRE 2>/dev/null
+# The creator must END on its own: either its own confirmation check fails,
+# or the claimer tells it the code did not match. A creator still waiting
+# here is the old behaviour (a timeout instead of a refusal).
+CRE_ENDED=0
+for i in $(seq 1 40); do kill -0 $CRE 2>/dev/null || { CRE_ENDED=1; break; }; sleep 0.5; done
+kill $CRE 2>/dev/null; wait $CRE 2>/dev/null
 
 echo "--- claimer log (tail) ---"; tail -6 "$T/g3/claimer.log"
 
 # 1) Claimer must NOT have stored a secret.
 STORED_B=$(cat "$T/g3/cfgB/devices.json" 2>/dev/null | grep -c '"secret"')
-# 2) Claimer must REFUSE (confirmation failure), not silently agree.
-REFUSED=$(grep -ciE 'REFUSED|confirmation failed|tamper|wrong code|disconnected|could not connect' "$T/g3/claimer.log")
+# 2) BOTH sides must end on a refusal that names the code: their own failed
+#    confirmation check, or the other side's report of it. A disconnect or a
+#    timeout is not a refusal.
+SAYS='key confirmation failed|could not confirm the code'
+REFUSED=$(grep -ciE "$SAYS" "$T/g3/claimer.log")
+REFUSED_CRE=$(grep -ciE "$SAYS" "$T/g3/creator.log")
 
 # 3) Nameplate is BURNED: a fresh claim of the same nameplate finds nothing.
 TUNLION_CONFIG_DIR=$T/g3/cfgC \
@@ -60,9 +68,10 @@ echo "--- reclaim log (tail) ---"; tail -4 "$T/g3/reclaim.log"
 
 echo "claimer stored secret count : $STORED_B (want 0)"
 echo "claimer refused             : $REFUSED (want >=1)"
+echo "creator refused             : $REFUSED_CRE (want >=1), ended on its own: $CRE_ENDED (want 1)"
 echo "nameplate burned on reclaim : $BURNED (want >=1)"
 
-if [ "$STORED_B" = "0" ] && [ "$REFUSED" -ge 1 ] && [ "$BURNED" -ge 1 ]; then
+if [ "$STORED_B" = "0" ] && [ "$REFUSED" -ge 1 ] && [ "$REFUSED_CRE" -ge 1 ] && [ "$CRE_ENDED" = "1" ] && [ "$BURNED" -ge 1 ]; then
   echo "GATE3 PASS: wrong password refused, nothing stored, nameplate burned (no silent retry)"
   exit 0
 fi

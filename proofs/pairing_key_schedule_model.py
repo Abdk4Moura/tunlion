@@ -156,7 +156,10 @@ def run(schedule, attack):
     if ct_seen and ct_seen[0] == "ct" and ct_seen[1] == "D" and ct_seen[2] == "A":
         knowledge.add(ss_of(ct_seen))
     ss_D = ss_of(ct_seen) if ct_seen else None
-    T_D = (KEM, tuple(sorted([str(X), str(y_seen)])), ekD, ct_seen)
+    # D's transcript names ITS OWN encapsulation key; the mutant names the key
+    # it received with the peer's element instead.
+    ek_in_T_D = ("ek", "E") if schedule.mutant == "decap-received-ek" else ekD
+    T_D = (KEM, tuple(sorted([str(X), str(y_seen)])), ek_in_T_D, ct_seen)
     k_D = schedule.kdf(K_D, ss_D, T_D) if (K_D and ct_seen) else None
     mac_E_seen = attack["macE"](mac_E, schedule, knowledge, K_D, ss_D, T_D)
     accept_D = bool(k_D) and mac_E_seen == schedule.mac(schedule.mac_key(K_D, k_D), "E->D")
@@ -175,7 +178,7 @@ def knows(knowledge, term):
         return False
     if term in knowledge:
         return True
-    if term[0] in ("K", "K-mismatch"):
+    if term[0] in ("K", "K-mismatch", "K-vs-A"):
         return False
     if term[0] == "ss":
         return term in knowledge
@@ -235,10 +238,9 @@ def passive_dl_breaks(schedule):
         T = (KEM, tuple(sorted([str(X), str(Y)])), ekD, ct)
         k = schedule.kdf(K, r["ss_E"], T)
         key = schedule.mac_key(K, k)
-        # The attacker can evaluate this candidate only if the key needs no
-        # unknown secret beyond K.
-        needs_ss = key is k and schedule.mutant != "kem-omitted"
-        if not needs_ss and schedule.mac(key, "E->D") == mac_E:
+        # Decided by what the attacker can build: the DL oracle hands it this
+        # candidate's K, nothing else (ss stays unknown).
+        if knows({K}, key) and schedule.mac(key, "E->D") == mac_E:
             hits.append(g)
     return hits
 
@@ -283,6 +285,7 @@ MUTANTS = {
     "kem-omitted": "P1",
     "transcript-free": "P2",
     "mac-on-spake": "P1/P2",
+    "decap-received-ek": "P4",
 }
 
 

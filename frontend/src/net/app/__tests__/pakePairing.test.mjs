@@ -4,7 +4,7 @@
 // is a stand-in with the same shape as the WASM one (K depends on the password
 // and both elements; each side's MAC binds its own fingerprint), so these pin
 // the ceremony's state machine, not the cryptography (the Rust tests do that).
-import { PakeCeremony, resendDelay } from '../pakePairing.js'
+import { PakeCeremony, resendDelay, PEER_REFUSED } from '../pakePairing.js'
 
 let ok = true
 const check = (label, cond, detail = '') => {
@@ -151,8 +151,12 @@ check('backoff: 250 then 500, 1000, capped at 2000',
   r.run(3000)
   check('wrong code: nobody confirms', !r.a.secret && !r.b.secret)
   check('wrong code: refused', !!r.a.aborted || !!r.b.aborted)
+  // Both sides end refused: the one whose check failed tells the other, which
+  // ends with the wrong-code sentence instead of waiting out its deadline.
+  check('wrong code: both sides end refused', !!r.a.aborted && !!r.b.aborted, `${r.a.aborted} / ${r.b.aborted}`)
+  check('wrong code: one side ends on the peer\'s refusal', r.a.aborted === PEER_REFUSED || r.b.aborted === PEER_REFUSED)
   check('wrong code: one SPAKE2 finish per side', r.a.fake.finishes <= 1 && r.b.fake.finishes <= 1)
-  const els = new Set([...r.sent.a.map((p) => p.msg)])
+  const els = new Set([...r.sent.a.filter((p) => p.type !== 'pake-refused').map((p) => p.msg)])
   check('every copy carries the same element', els.size === 1)
   const after = r.sent.a.length + r.sent.b.length
   for (const c of [r.a, r.b]) for (let i = 0; i < 50; i++) c.tick()
@@ -241,6 +245,17 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
   // A wrong code across the same relink is still refused.
   const wrong = relinkRig({ pwB: 'brave-ottar' })
   check('relink: a wrong code is still refused', !wrong.a.secret && !wrong.b.secret && (!!wrong.a.aborted || !!wrong.b.aborted))
+}
+
+// --- a settled ceremony ignores a late refusal ----------------------------------
+{
+  const r = rig({})
+  r.run(3000)
+  const before = r.a.secret
+  check('settled: confirmed first', !!before)
+  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  r.a.onSignal({ type: 'pake-confirm', v: 2, np: r.a.nameplate, mac: 'x' })
+  check('settled: a late refusal or old frame changes nothing', r.a.secret === before && !r.a.aborted)
 }
 
 if (!ok) { console.log('FAIL'); process.exit(1) }

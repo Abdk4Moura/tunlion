@@ -38,7 +38,12 @@ use filament_transport::clock::Instant;
 use crate::retry::Resend;
 
 /// Why a pairing with a build that predates the ML-KEM exchange is refused.
-pub(crate) const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
+pub(crate) /// What a person sees when the other side reports that the code did not match
+/// (its confirmation check failed). Unauthenticated: it only ends a ceremony
+/// that has not settled, which dropping frames could do anyway.
+pub(crate) const PEER_REFUSED: &str = "the other device could not confirm the code: wrong code, or the connection is being tampered with";
+
+const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
 key exchange; update both devices, then pair again";
 
 /// The capability set v2 first-pairing / ephemeral transfer-auth agrees on.
@@ -154,6 +159,8 @@ pub struct Ceremony {
     confirmed_fingerprints: Option<(String, String)>,
     /// Abort reason if the ceremony was refused (wrong code / tampering / etc.).
     aborted: Option<String>,
+    /// The refusal to tell the peer, once, after our confirmation check failed.
+    refusal_out: Option<Value>,
     sent_msg: bool,
     sent_confirm: bool,
     /// Re-sends whichever of our element / confirmation is current until the
@@ -246,6 +253,7 @@ impl Ceremony {
             secret: None,
             confirmed_fingerprints: None,
             aborted: None,
+            refusal_out: None,
             sent_msg: false,
             sent_confirm: false,
             resend: Resend::default(),
@@ -338,6 +346,13 @@ impl Ceremony {
     #[cfg(test)]
     pub fn aborted(&self) -> Option<&String> {
         self.aborted.as_ref()
+    }
+
+    /// The refusal frame to send the peer, once, after our confirmation check
+    /// failed: so the other side ends with "wrong code" instead of waiting
+    /// out its deadline. Callers send it before acting on the abort.
+    pub fn take_refusal(&mut self) -> Option<Value> {
+        self.refusal_out.take()
     }
 
     /// The opaque `signal` payload carrying our SPAKE2 element: the first time
@@ -479,9 +494,14 @@ impl Ceremony {
         }
         // No compatibility: a payload of any other version is a build without
         // the ML-KEM exchange, and pairing with it is refused.
-        if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm"))
+        if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm") | Some("pake-refused"))
             && data["v"].as_u64() != Some(PAKE_VERSION)
         {
+            // A settled ceremony keeps its outcome: a stray old frame after
+            // confirmation changes nothing.
+            if self.secret.is_some() {
+                return Inbound::Consumed;
+            }
             self.aborted = Some(OLD_PEER.to_string());
             return Inbound::Abort(OLD_PEER.to_string());
         }
@@ -493,6 +513,15 @@ impl Ceremony {
                 Ok(()) => Inbound::Consumed,
                 Err(abort) => abort,
             },
+            // The peer's confirmation check failed. Ends only a ceremony that
+            // has not settled (a confirmed one keeps its outcome).
+            Some("pake-refused") => {
+                if self.secret.is_some() {
+                    return Inbound::Consumed;
+                }
+                self.aborted = Some(PEER_REFUSED.to_string());
+                Inbound::Abort(PEER_REFUSED.to_string())
+            }
             Some("pake-confirm") => {
                 // Our copy of the peer's element was lost: its confirmation
                 // carries the same element, so derive K from that first.
@@ -558,6 +587,7 @@ impl Ceremony {
                     Inbound::Consumed
                 } else {
                     self.aborted = Some("key confirmation failed".to_string());
+                    self.refusal_out = Some(json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": self.nameplate }));
                     Inbound::Abort(
                         "key confirmation failed: wrong code, or the connection is being tampered with (a server cannot forge this)".to_string(),
                     )
@@ -653,6 +683,41 @@ mod tests {
         assert_eq!(a.secret(), b.secret(), "both sides agree the SAME secret");
         assert_eq!(a.secret().unwrap().len(), 64);
         assert!(a.aborted().is_none() && b.aborted().is_none());
+    }
+
+    /// A wrong code: the decapsulating side's check fails first and it never
+    /// confirms. It hands back one refusal frame, and the encapsulating side
+    /// ends on it with the wrong-code sentence instead of waiting out its
+    /// deadline. Both password orders.
+    #[test]
+    fn a_wrong_code_reaches_the_encapsulating_side_as_a_refusal() {
+        for (pa, pb) in [("brave-otter", "tidy-walrus"), ("tidy-walrus", "brave-otter")] {
+            let (mut a, mut b) = run_pair(pa, pb, "314");
+            assert!(b.aborted().is_some(), "the decapsulating side refused");
+            assert!(a.aborted().is_none(), "the encapsulating side is still waiting");
+            let refusal = b.take_refusal().expect("a refusal for the peer");
+            assert_eq!(refusal["type"], "pake-refused");
+            assert!(b.take_refusal().is_none(), "sent once");
+            match a.on_signal(&refusal, None) {
+                Inbound::Abort(why) => assert_eq!(why, PEER_REFUSED),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+            assert!(a.secret().is_none() && b.secret().is_none());
+        }
+    }
+
+    /// A settled ceremony keeps its outcome: neither a refusal nor a stray
+    /// old-version frame after confirmation aborts it.
+    #[test]
+    fn a_settled_ceremony_ignores_a_late_refusal_or_old_frame() {
+        let (mut a, mut b) = run_pair("brave-otter", "brave-otter", "314");
+        assert!(a.secret().is_some() && b.secret().is_some());
+        assert!(b.take_refusal().is_none(), "an honest run refuses nothing");
+        let late = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&late, None), Inbound::Consumed));
+        let old = json!({ "type": "pake-confirm", "v": 2, "np": "314", "mac": "x" });
+        assert!(matches!(a.on_signal(&old, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && a.secret().is_some());
     }
 
     #[test]
