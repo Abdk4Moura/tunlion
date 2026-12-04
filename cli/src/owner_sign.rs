@@ -148,9 +148,7 @@ pub(crate) fn queued_exit() -> anyhow::Error {
 
 /// The one-line note a queued change prints.
 pub(crate) fn queued_text(added: usize, count: usize) -> String {
-    format!(
-        "queued for owner confirmation ({added} new, {count} pending): a person confirms with `tunlion pending confirm`"
-    )
+    format!("queued for owner confirmation ({added} new, {count} pending): a person confirms with `tunlion pending confirm`")
 }
 
 pub(crate) fn short(h: &Hash) -> String {

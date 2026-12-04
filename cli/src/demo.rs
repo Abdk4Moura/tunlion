@@ -132,7 +132,7 @@ pub(crate) static STEPS: &[Step] = &[
             Say("Remote shell is off until you allow it. With owner proof, let your laptops in:"),
             Run { on: "laptop", cmd: "tunlion grant group:laptops shell --on all --yes" },
             Out("ok grant: from group laptops may open a shell on all devices until revoked"),
-            Out("  queued for owner confirmation (1 new, 1 pending): a person confirms with `tunlion pending confirm`"),
+            Out("  queued for owner confirmation: a person confirms with `tunlion pending confirm`"),
             Run { on: "laptop", cmd: "tunlion pending confirm" },
             Out("ok Applied batch (1 items, hash 3f9a1c2e7b40)"),
             Say("Now from the laptop. No sshd and no open port needed:"),

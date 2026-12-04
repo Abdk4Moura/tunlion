@@ -119,7 +119,7 @@ pub fn render_stolen_response() -> String {
         line2 = "    already holds. There is no server to phone; no global kill-switch exists (by design).",
         what_do = ui::paint(Tone::Bold, "    What you CAN do right now:"),
         revoke = format!(
-            "      • tunlion freeze <device>\n\
+            "      • tunlion freeze <device>   (owner proof; if it was queued: tunlion pending confirm)\n\
              {}\n\
              {}",
             ui::paint(Tone::Dim, "                                   tells your OTHER devices to stop trusting the stolen one"),

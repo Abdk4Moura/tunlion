@@ -441,6 +441,9 @@ const LOGS_CODES: &[i32] = &[0, 1, 2, 130, 143];
 const DOWN_CODES: &[i32] = &[0, 1, 2, 6];
 const PAIRING_CODES: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 9, 12, 13, 130, 143];
 const ACCESS_CODES: &[i32] = &[0, 1, 2, 3, 4, 9, 12, 130, 143];
+/// The access commands that need owner proof for another device: they queue
+/// (17) when no person is at the prompt.
+const OWNER_CHANGE_CODES: &[i32] = &[0, 1, 2, 3, 4, 9, 12, 17, 130, 143];
 const LOCAL_CODES: &[i32] = &[0, 1, 2, 3, 9, 12];
 /// `skill`: a refused or unresolvable target is 2, a full disk 12.
 const SKILL_CODES: &[i32] = &[0, 1, 2, 12];
@@ -463,8 +466,9 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "up" => UP_CODES,
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
-        "init" | "add" | "join" | "pair" | "depart" | "enroll" | "grant" | "revoke" => PAIRING_CODES,
-        "setup" | "owner" | "pending" | "key" | "keys" => ACCESS_CODES,
+        "init" | "add" | "join" | "pair" | "depart" | "enroll" => PAIRING_CODES,
+        "setup" | "owner" | "pending" | "key" | "keys" | "grants" | "history" => ACCESS_CODES,
+        "grant" | "revoke" | "never" | "enrol" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
         "demo" => DEMO_CODES,
@@ -500,6 +504,7 @@ fn code_meaning(verb: &str, code: i32) -> &'static str {
         (_, 14) => "the daemon exited because its event loop stalled past the limit (restart it, or let a service manager do so)",
         (_, 15) => "a daemon is running but does not respond (it may be stalled; `tunlion down` stops it)",
         (_, 16) => "a daemon is already running for this config directory; nothing was started (`tunlion status`, `tunlion down --yes`, `tunlion logs -f`)",
+        (_, 17) => "queued for owner proof, not signed: a person confirms with `tunlion pending confirm`",
         (_, 13) => "the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA: set SSL_CERT_FILE)",
         (_, EXEC_CANNOT_RUN) => "the remote command was found but cannot be executed there",
         (_, EXEC_NOT_FOUND) => "the remote command is not on the remote daemon's PATH",
@@ -1033,7 +1038,7 @@ mod tests {
         let kinds = [
             ("Other", 1), ("Usage", 2), ("UnknownDevice", 3), ("Denied", 4),
             ("StillRelayed", 5), ("Unreachable", 6), ("Network", 7), ("Partial", 8),
-            ("NoIdentity", 9), ("LocalResource", 12), ("TlsCertificate", 13),
+            ("NoIdentity", 9), ("LocalResource", 12), ("TlsCertificate", 13), ("Queued", 17),
         ];
         assert_eq!(kinds.len(), ExitKind::ALL.len(), "a new kind needs a row here");
         // status_cmd.rs is not scanned: it also holds `up --detach`'s helpers

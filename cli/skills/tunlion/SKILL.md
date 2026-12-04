@@ -48,7 +48,7 @@ the exit codes that command can return.
 | 12 | `local_resource` | disk, quota, open files or memory ran out here | stop and report |
 | 13 | `tls_certificate` | the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA) | stop; tell the user to set `SSL_CERT_FILE` to their CA bundle |
 | 16 | | `up` (no `--detach`): a daemon already runs here; nothing was started | it is up: carry on (`tunlion status --json` shows it) |
-| 17 | | `grant`, `revoke`, `never`, `enrol`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
+| 17 | `queued` | `grant`, `revoke`, `never`, `enrol`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
 | 126 / 127 | | `exec`: remote command not executable / not on PATH | fix the command name or path |
 | 130 / 143 | | interrupted / terminated | report; do not retry automatically |
 | 141 | | output closed early (`| head`) | expected for piped reads |
