@@ -4023,7 +4023,7 @@ fn bare_existing_path_is_send() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t),),
+        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4132,7 +4132,7 @@ fn replay_arguments_quote_spaces_and_single_quotes() {
 fn code_shaped_existing_path_stays_send() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4143,15 +4143,15 @@ fn code_shaped_existing_path_stays_send() {
 fn bare_code_width_decides_pair_vs_recv() {
     let known: std::collections::HashSet<String> = std::collections::HashSet::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t), None),
         BareTarget::Add
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
 }
@@ -4161,7 +4161,7 @@ fn bare_code_width_decides_pair_vs_recv() {
 fn bare_known_device_is_shell() {
     let known: std::collections::HashSet<String> = ["dovm"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("dovm", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("dovm", &|_| false, &|t| known.contains(t), None),
         BareTarget::Shell
     );
 }
@@ -4172,7 +4172,7 @@ fn device_colon_port_is_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t), None),
         BareTarget::Forward {
             lport: "5432".into(),
             peer: "laptop".into(),
@@ -4199,25 +4199,28 @@ fn forward_rewrite_argv_shape() {
 fn device_colon_notaport_is_not_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
-    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t));
+    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t), None);
     assert!(
         !matches!(t, BareTarget::Forward { .. }),
         "laptop:notaport must not classify as forward, got {t:?}"
     );
 }
 
-/// `device.mesh:port` routes to reach.
+/// `<device>.<mesh name>[:port]` routes to reach; the retired fixed `.mesh`
+/// suffix means nothing.
 #[test]
-fn device_mesh_port_is_reach() {
+fn device_under_the_mesh_name_is_reach() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("gpu.mesh:8080", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh:8080".into())
+        classify_bare_token("gpu.home:8080", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home:8080".into())
     );
     assert_eq!(
-        classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh".into())
+        classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home".into())
     );
+    assert_eq!(classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t), Some("home")), BareTarget::Unknown);
+    assert_eq!(classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), None), BareTarget::Unknown);
 }
 
 /// A bare token that is BOTH a file and a known device is ambiguous. The
@@ -4227,7 +4230,7 @@ fn file_and_device_is_ambiguous() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("laptop", &|_| true, &|t| known.contains(t), None),
         BareTarget::AmbiguousFileDevice
     );
 }
@@ -4238,7 +4241,7 @@ fn unknown_token_is_unknown() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t), None),
         BareTarget::Unknown
     );
 }
@@ -4640,7 +4643,7 @@ fn the_default_device_name_is_the_short_hostname() {
     assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
     assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
     assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
-    // Characters a `.mesh` label cannot carry become single dashes, never
+    // Characters a DNS label cannot carry become single dashes, never
     // leading or trailing ones.
     assert_eq!(l("my_box  two"), "my-box-two");
     assert_eq!(l("-edge-"), "edge");

@@ -217,7 +217,7 @@ pub(crate) async fn send_cmd(
             if fleet_indexed_name(target) {
                 bail!(
                     "send --to '{target}': that is a fleet device, reachable on the mesh but not yet a `send` target. \
-                     Use its mesh address ({target}.mesh) for now, or pair with it directly."
+                     Use its overlay name ({target}) for now, or pair with it directly."
                 );
             }
             bail!(
@@ -640,7 +640,7 @@ pub(crate) async fn send_cmd(
                 bail!(
                     "send --to '{t}': your daemon has no verified link to it right now, so it \
                      cannot broker a private rendezvous. Start `tunlion up` on both devices and \
-                     retry, or use its mesh address ({t}.mesh)."
+                     retry, or use its overlay name ({t})."
                 );
             }
         }

@@ -1072,7 +1072,7 @@ fn check_revision(s: &AgreementSnapshot, revision: u64) -> Result<(), AccessErro
     Ok(())
 }
 
-/// ASCII DNS label only. This is a label, not a `.mesh` readiness claim.
+/// ASCII DNS label only. This is a label, not a name-resolution readiness claim.
 pub fn dns_label(raw: &str) -> String {
     let mut label = String::new();
     for b in raw.bytes() {

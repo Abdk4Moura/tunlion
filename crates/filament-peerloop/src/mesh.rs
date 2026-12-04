@@ -8,7 +8,7 @@
 //! and this module defines the object that host hands back.
 //!
 //! What lives here is pure: the interface name the loop must name to the kernel,
-//! the mode selector, the `<name>.mesh` sanitizer, the advertised-prefix parse
+//! the mode selector, the device-name sanitizer, the advertised-prefix parse
 //! and the two-gate route rule. None of it touches a file, a setting or a
 //! terminal, so a caller can test the routing policy without a TUN.
 
@@ -122,7 +122,7 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The `<name>.mesh` label for a peer's overlay entry: the name its link
+/// The device name for a peer's overlay entry: the name its link
 /// PROVED (a pair proof or a certificate), else the first 20 hex characters
 /// (80 bits, as strong as the overlay address) of its verified overlay key. A name a peer chose for itself in its signaling
 /// presence never becomes a mesh name.
@@ -145,7 +145,7 @@ pub fn is_key_name(name: &str) -> bool {
     (20..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Which verified overlay peer a `<name>.mesh` dial means, from each verified
+/// Which verified overlay peer a device-name dial means, from each verified
 /// peer's proved link name (if any) and overlay key: a proved name equal to
 /// `name`, or, for a key name, a key starting with it. A presence name never
 /// matches. `None` when nothing matches or more than one device does.
@@ -168,7 +168,7 @@ pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Op
     hit
 }
 
-/// `<name>.mesh` label sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
+/// Device-name sanitizer: keep [a-z0-9.-], strip `user@`, trim dashes.
 ///
 /// Pure so the same rule names the local record and a peer's record.
 pub fn sanitize_host(name: &str) -> String {
@@ -189,7 +189,7 @@ pub fn sanitize_host(name: &str) -> String {
 
 /// `Kabir-MacBook.local` -> `kabir-macbook`: the first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// `<name>.mesh` label. Falls back to "device" when nothing usable is left.
+/// DNS label. Falls back to "device" when nothing usable is left.
 pub fn short_host_label(host: &str) -> String {
     let first = host.trim().split('.').next().unwrap_or("");
     let mut label = String::new();
@@ -268,7 +268,7 @@ pub trait MeshListener: Send + Sync {
 /// The mesh packet endpoint the receive loop drives.
 ///
 /// Every method is a decision the loop already made, carried out by the host:
-/// install or retract a route, record a peer's `<name>.mesh` address, sign this
+/// install or retract a route, record a peer's name and address, sign this
 /// node's announce, or open a connection over the overlay. The host owns the
 /// device and the files; the loop owns the policy.
 ///
@@ -297,10 +297,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
     }
     /// This node's identity addrs, when it has a signing identity.
     fn identity_addrs(&self) -> Option<(Ipv6Addr, Ipv4Addr)>;
-    /// Record `name` -> overlay addresses for MagicDNS and refresh the host file.
+    /// Record `name` -> overlay addresses in the name table.
     async fn names_insert(&self, pid: &str, name: &str, v6: Ipv6Addr, v4: Option<Ipv4Addr>);
-    /// Refresh the host's MagicDNS block from the recorded names.
-    async fn refresh_hosts(&self);
+    /// Rebuild the served names from the recorded ones.
+    async fn refresh_names(&self);
     /// Sign this node's address bound to `cb`; `None` without an identity.
     fn make_announce(&self, cb: &[u8]) -> Option<Announce>;
     /// Correct a peer's recorded name after its certificate names it.
@@ -337,7 +337,8 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn set_peer_subnets(&self, pid: &str, t: &Arc<dyn Transport>, cidrs: &[String]);
     /// The overlay address recorded for a link id.
     async fn peer_overlay_of(&self, pid: &str) -> Option<IpAddr>;
-    /// Resolve a verified peer name to its v6 overlay address.
+    /// Resolve a device name (bare or `<name>.<mesh>`) to its v6 overlay
+    /// address: exactly one device, or nothing.
     async fn addr_of(&self, name: &str) -> Option<Ipv6Addr>;
     /// Open an overlay connection to `dst:port`.
     async fn dial(&self, dst: Ipv6Addr, port: u16) -> Result<Box<dyn MeshStream>, String>;

@@ -1,5 +1,5 @@
 //! `tunlion expose <port>`: publish a local service on this device's L3 overlay
-//! address so paired peers reach it at `<this-device>.mesh:<port>`, like a
+//! address so paired peers reach it at `<this-device>:<port>`, like a
 //! Tailscale-served port. The daemon binds the overlay address (a ULA reachable
 //! only over tunlion0) and splices each connection to a local target; nothing is
 //! exposed on any public or LAN interface. Config lives in `expose.json` next to
@@ -191,7 +191,7 @@ pub async fn expose_cmd(
                 scope_str(&peers),
                 ui::paint(ui::Tone::Dim, &format!("[bound on the overlay, daemon pid {daemon}]")),
             ));
-            // Without a TUN, peers reach this port as <this-device>.mesh through
+            // Without a TUN, peers reach this port as <this-device> through
             // their SOCKS proxy, and this side reaches theirs the same way; say how.
             if let Some(p) = crate::proxy_state::current() {
                 ui::say(&crate::proxy_state::mesh_hint(&p));
@@ -297,7 +297,7 @@ async fn print_list() -> Result<()> {
     let state = bound_state(daemon);
     let l3 = crate::l3_state::current().await;
     let l3_ready = crate::l3_state::is_ready(&l3);
-    ui::say("  exposed on this device's .mesh address:");
+    ui::say("  exposed on this device's overlay address:");
     for b in cfg {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
         // never bound is what let addr+expose look trustworthy with no endpoint.

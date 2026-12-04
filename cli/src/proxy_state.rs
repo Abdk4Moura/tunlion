@@ -57,7 +57,7 @@ pub(crate) fn addr(info: &ProxyInfo) -> String {
 /// apart from the token path; it never contains the token.
 pub(crate) fn curl_line(info: &ProxyInfo) -> String {
     format!(
-        "curl -x \"socks5h://{PROXY_USER}:$(cat '{}')@{}\" http://<peer>.mesh:8080/",
+        "curl -x \"socks5h://{PROXY_USER}:$(cat '{}')@{}\" http://<device>:8080/",
         proxy_token_path().display(),
         addr(info)
     )
@@ -80,7 +80,7 @@ pub(crate) fn to_json(info: Option<&ProxyInfo>) -> Value {
 /// Human lines for `status`: where the proxy is and how to use it.
 pub(crate) fn status_lines(info: &ProxyInfo) -> Vec<String> {
     vec![
-        format!("  SOCKS5 proxy on {} (reaches <peer>.mesh with no TUN)", addr(info)),
+        format!("  SOCKS5 proxy on {} (reaches devices by name with no TUN)", addr(info)),
         format!(
             "    user `{PROXY_USER}`, password in {} (owner-only)",
             proxy_token_path().display()
@@ -90,10 +90,10 @@ pub(crate) fn status_lines(info: &ProxyInfo) -> Vec<String> {
 }
 
 /// The hint `addr` and `expose` print when there is no kernel route to
-/// `<peer>.mesh` and the proxy is the way in.
+/// a device and the proxy is the way in.
 pub(crate) fn mesh_hint(info: &ProxyInfo) -> String {
     format!(
-        "  no TUN here: reach <peer>.mesh names through the SOCKS5 proxy on {}, e.g.\n    {}",
+        "  no TUN here: reach devices by name through the SOCKS5 proxy on {}, e.g.\n    {}",
         addr(info),
         curl_line(info)
     )
@@ -123,7 +123,7 @@ mod tests {
         assert!(line.starts_with("curl -x \"socks5h://tunlion:$(cat '"), "{line}");
         assert!(line.contains(&proxy_token_path().display().to_string()), "{line}");
         assert!(line.contains("@127.0.0.1:1080\""), "{line}");
-        assert!(line.contains("<peer>.mesh"), "{line}");
+        assert!(line.contains("http://<device>:8080/"), "{line}");
         let v = to_json(Some(&i));
         assert_eq!(v["running"], json!(true));
         assert_eq!(v["addr"], json!("127.0.0.1:1080"));
@@ -141,7 +141,7 @@ mod tests {
         assert!(lines.contains("127.0.0.1:1080"), "{lines}");
         assert!(lines.contains(&curl_line(&i)), "{lines}");
         let hint = mesh_hint(&i);
-        assert!(hint.contains(".mesh") && hint.contains(&curl_line(&i)), "{hint}");
+        assert!(hint.contains("devices by name") && hint.contains(&curl_line(&i)), "{hint}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub trait MeshTunnel: Send + Sync + 'static {
     fn is_userspace(&self) -> bool;
     fn identity_addrs(&self) -> Option<(Ipv6Addr, Ipv4Addr)>;
     async fn names_insert(&self, _pid: &str, _name: &str, _v6: Ipv6Addr, _v4: Option<Ipv4Addr>) {}
-    async fn refresh_hosts(&self) {}
+    async fn refresh_names(&self) {}
     async fn rename_peer(&self, _pid: &str, _name: &str) -> bool {
         false
     }

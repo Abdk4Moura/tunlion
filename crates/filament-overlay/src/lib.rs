@@ -116,6 +116,16 @@ const V4_HOST_MASK: u32 = 0x0001_FFFF;
 const ADDR_V4_DOMAIN: &[u8] = b"filament/overlay-v4-addr/v1\0";
 
 /// The v4 overlay prefix as a CIDR string for route installation.
+/// Is `a` inside the overlay v6 prefix?
+pub fn prefix_contains_v6(a: &Ipv6Addr) -> bool {
+    a.octets()[..PREFIX.len()] == PREFIX
+}
+
+/// Is `a` inside the overlay v4 prefix (198.18.0.0/15)?
+pub fn prefix_contains_v4(a: &std::net::Ipv4Addr) -> bool {
+    u32::from(*a) & !V4_HOST_MASK == u32::from_be_bytes(V4_PREFIX)
+}
+
 pub fn prefix_v4_cidr() -> String {
     format!("{}/{}", std::net::Ipv4Addr::from(V4_PREFIX), V4_PREFIX_LEN)
 }

@@ -125,5 +125,6 @@ fn pac_file_returns_correct_socks_port() {
 
     // Must have valid PAC structure
     assert!(pac_content.contains("FindProxyForURL"), "PAC should contain FindProxyForURL");
-    assert!(pac_content.contains(".mesh"), "PAC should handle .mesh domains");
+    assert!(pac_content.contains("isPlainHostName(host)"), "PAC should send bare device names to the proxy");
+    assert!(!pac_content.contains(".mesh"), "the fixed .mesh suffix is gone");
 }
