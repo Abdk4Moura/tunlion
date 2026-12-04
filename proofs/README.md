@@ -361,6 +361,7 @@ both ends' engines enrol the other, and churn. Run it:
 ```
 python3 fleet_automesh_model.py         # PR tiers plus the mutation controls
 python3 fleet_automesh_model.py 2       # only the thief and spite tiers
+python3 fleet_automesh_model.py 3       # only Thief N=3 (atomic sweep, about 840 MB)
 python3 fleet_automesh_model.py m       # only the mutation controls
 python3 fleet_automesh_model.py --full  # nightly tier (proof.yml fleet-automesh-full)
 ```
@@ -371,6 +372,7 @@ python3 fleet_automesh_model.py --full  # nightly tier (proof.yml fleet-automesh
 | **1 Degraded** | Freeze and Remove by the owner, gossip lag, removal keep, offline/online churn | S1-S4 below, and no trap: every honest device that was not frozen or removed ends enrolled and meshed, so a keep takes effect |
 | **2 Thief** | the mac's key enrols the thief's device directly or through a rank-1 key it adds, signs a spite Freeze or Remove, a forged Enrol is injected; the owner freezes the mac | admission needs a credential-signed Enrol (S1); once a device holds the mac's Freeze, nothing enrolled through the mac's key keeps a link (S4); spite cuts lapse and the fleet reconverges |
 | **2 Spite** | the same thief without its own device, against a third honest device (N=3) | a device that learns of its own spite Freeze or Remove is back once the owner freezes the mac |
+| **3 Thief N=3** | the thief's own device and a third honest device, the sweep inside the insert (atomic) | x1 and pop both enrolled through okmac: pop is kept, x1 is not |
 
 Safety: S1 admission needs a credential-signed Enrol; S3 a device with no
 store admits no one; S4 a held rank-2 Freeze or Remove closes the link,
@@ -385,9 +387,11 @@ GoodNet  N=2 -> 2 (smoke)   N=3 -> 50 (smoke)   N=4 -> 3778
 Degraded N=3 cuts=1 churn -> 5752   N=3 cuts=2 churn -> 35592
 Thief    N=2 cuts=1 churn -> 10664  N=2 cuts=2 churn -> 27032
 Spite    N=3 cuts=1 churn -> 22088  N=3 cuts=2 -> 14010
+Thief    N=3 cuts=1 atomic -> 75313  N=3 cuts=2 atomic -> 164842
 ```
 
-0 safety violations, 0 trap states; about 8 s and 130 MB.
+0 safety violations, 0 trap states. Tiers 0 to 2 and the mutants: about 8 s
+and 130 MB. Tier 3: about 12 s and 840 MB (run by CI, too large for do-vm).
 
 `--full` (nightly job `fleet-automesh-full`), measured on a 16 GB lease:
 
@@ -397,8 +401,8 @@ Spite    N=3 cuts=2 churn -> 56040
 mutant sweep-named-only at N=4 -> caught (S4)
 ```
 
-Degraded N=4 with churn and the thief's own device with N=3 pass 2,500,000
-states (over 11 GB) and are not run anywhere.
+Degraded N=4 with churn, and Thief N=3 with the separate sweep step, each pass
+2,500,000 states (over 11 GB) and are not run anywhere.
 
 ### Negative controls (why a green run means something)
 
@@ -465,8 +469,9 @@ receiver B; the relay loses up to F frames and reorders the rest; A sends at
 most R copies before its deadline; and one frame may be injected: a stale
 acknowledgement, or a candidate object written as `access_model.py` objects
 (an Enrol signed by no credential, an Enrol by a rank-1 key whose device is
-frozen, an Enrol of another device, a bundle from another mesh, a Pair signed
-by another key, a Pair naming another device). The receiver's check asks the
+frozen, an Enrol of another device, a bundle from another mesh, an expired
+Enrol, an ended mesh, a key join without an enrolment, a Pair signed by
+another key, a Pair naming another device). The receiver's check asks the
 engine: a bundle is kept when its genesis is the one the code named and
 `Engine(bundle).owner_enrolled(self)`; a Pair when `intro_until(peer, self)` is
 live. Proven for each kind, F in 0..R and every injection: no side reports
@@ -478,7 +483,8 @@ reachable and fails both sides (P6).
 
 Mutants that must be caught: send-once, ok-without-ack, no-wait, ack-once,
 no-linger, no-promise, ack-unbound, no-signer-check (today's presence-only
-`store_has_enrol`), no-subject-check, no-genesis-check.
+`store_has_enrol`), no-subject-check, no-genesis-check, ignore-until,
+member-until. 49,674 states, about 7 s and 20 MB.
 
 | model | code |
 |---|---|

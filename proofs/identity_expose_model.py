@@ -43,7 +43,9 @@ acknowledgement of a different object ("stale-ack"), or one of the candidate
 objects in BAD below, written as proofs/access_model.py objects: an Enrol
 signed by no credential, an Enrol signed by a rank-1 key whose device is
 frozen in the same bundle, an Enrol of another device (another joiner of the
-same accept-join batch), a bundle from another mesh, a Pair signed by a key
+same accept-join batch), a bundle from another mesh, an Enrol whose lifetime
+has passed, a mesh that has ended, a key join (membership without an
+enrolment with owner proof), a Pair signed by a key
 other than the confirmed one, a Pair naming another device. Timers
 follow the establishment model's rule: a deadline or quiet timer fires only
 when what it waits for is genuinely absent.
@@ -118,6 +120,12 @@ BAD = {
                                ("enrol", JOINER, F_, "okmac")),
         "other-subject": _MESH + (("enrol", "dovm", F_, ROOT),),
         "other-mesh": (("genesis", "pk2", 2, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
+        "expired-enrol": _MESH + (("enrol", JOINER, 0, ROOT),),
+        "ended-mesh": (("genesis", ROOT, 2, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
+        # a key join is membership, not an enrolment with owner proof
+        "key-joined": _MESH + (("enrol", "dovm", F_, ROOT),
+                               ("authkey", "kid1", ("ci",), None, F_, False, "pubk", ROOT),
+                               ("redeem", "kid1", JOINER, "n1", 0, "sig:pubk", "dovm")),
     },
     "pair": {
         "unsigned": (("pair", PEER, ME, F_, None, "eve"),),
@@ -137,6 +145,11 @@ def accept(kind, objs, mutant=None):
             return any(o[0] == "enrol" and o[1] == JOINER for o in objs)
         if mutant == "no-subject-check":
             return any(e.owner_enrolled(o[1]) for o in objs if o[0] == "enrol")
+        if mutant == "ignore-until":
+            return e.device_ok(JOINER) and any(
+                o[0] == "enrol" and o[1] == JOINER and e.cred_ok(o[-1]) for o in objs)
+        if mutant == "member-until":
+            return e.member_until(JOINER) > 1
         return e.owner_enrolled(JOINER)
     if mutant == "no-signer-check":
         return any(o[0] == "pair" and o[1:3] == (PEER, ME) for o in objs)
@@ -161,6 +174,8 @@ MUTANTS = {
     "no-signer-check": "the receiver keeps any object naming it (today's store_has_enrol)",
     "no-subject-check": "the receiver keeps an object enrolling or pairing another device",
     "no-genesis-check": "the receiver keeps a bundle from a mesh the code did not name",
+    "ignore-until": "the receiver ignores the Enrol's and the mesh's lifetimes",
+    "member-until": "the receiver takes any membership (a key join) for an enrolment",
 }
 
 

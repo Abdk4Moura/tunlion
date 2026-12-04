@@ -1767,15 +1767,18 @@ device's local settings or switches.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
   a held head is reported to every device that can confirm owner actions.
   Detection is made by receivers.
-  An auto-mesh link between two devices of the mesh opens only when each
-  end's engine, over the objects that end holds, counts the other as enrolled
-  with owner proof, and either end's sweep closes it for both. A device whose
-  own objects no longer enrol it still links with devices its engine enrols.
-  Model: `proofs/fleet_automesh_model.py` (mutants `one-sided`,
-  `self-lapsed-refuses`).
 - A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.
+- A15 **Auto-mesh.** An auto-mesh link between two devices enrolled with owner
+  proof opens only when each end's engine, over the objects that end holds,
+  counts the other as enrolled with owner proof. After each insert a device
+  closes, for both ends, every link whose peer its engine no longer counts
+  (not only peers a Freeze or Remove names). A device whose own objects no
+  longer enrol it still links with a device whose engine enrols it and which
+  its own engine enrols. Key-joined devices are not auto-meshed. Model:
+  `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
+  `self-lapsed-refuses`).
 
 ## Shadow accounting classes
 

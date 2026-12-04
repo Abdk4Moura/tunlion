@@ -128,12 +128,17 @@ taken effect), every enrolled device is online with no sweep pending, they
 all hold the same signed objects, and each knows exactly the others. "No
 reachable state is a trap."
 
-Tiers: GoodNet, Degraded, Thief and Spite (the thief without its own device,
-against a third honest device) on every pull request (`python3
-fleet_automesh_model.py`, about 8 s and 130 MB); `--full` (nightly, in the
-proof workflow's scheduled job) adds Degraded N=4 with a cut and Spite N=3
-with two cuts and churn. Degraded N=4 with churn and the thief's own device
-with N=3 pass 2,500,000 states (over 11 GB) and are not run.
+Tiers on every pull request (`python3 fleet_automesh_model.py`):
+  0 GoodNet N=2, 3 (smoke), 4: 3,778 states
+  1 Degraded N=3 churn: 5,752 (one cut), 35,592 (two cuts)
+  2 Thief N=2 churn: 10,664, 27,032; Spite N=3: 22,088 (one cut, churn),
+    14,010 (two cuts). Tiers 0 to 2 and the mutants: about 8 s, 130 MB.
+  3 Thief N=3 with the sweep inside the insert (atomic): 75,313 (one cut),
+    164,842 (two cuts), about 12 s and 840 MB; too large for do-vm's limit.
+`--full` (nightly, in the proof workflow's scheduled job) adds Degraded N=4
+with a cut (525,684) and Spite N=3 with two cuts and churn (56,040).
+Degraded N=4 with churn, and Thief N=3 with the separate sweep step, each
+pass 2,500,000 states (over 11 GB) and are not run.
 
 MUTATION CONTROLS
 -----------------
@@ -182,6 +187,7 @@ assert am.HELD_ON[K1] == "mac" and NAMES[OWNER_DEV] == "mac"
 assert T2 not in am.HELD_ON and FAKE in am.HELD_ON
 
 MUTANT = None
+ATOMIC = False             # run the sweep inside the insert (see successors)
 
 
 def enrol(dev, signer):
@@ -304,10 +310,20 @@ def successors(state, n, max_cut, allow_offline, thief):
 
     def insert(d2, i, objs):
         # The store insert and the sweep are separate steps: gossip can carry
-        # the new objects onward before this device closes any link.
+        # the new objects onward before this device closes any link. With
+        # ATOMIC the sweep runs inside the insert (a smaller state space).
         if not objs <= d2[i][H]:
             d2[i][H] = d2[i][H] | objs
             d2[i][P] = True
+            if ATOMIC:
+                do_sweep(d2, i)
+
+    def do_sweep(d2, a):
+        kept = sweep(d2[a][H], d2[a][K], n)
+        for b in d2[a][K] - kept:          # the link closes for both ends
+            d2[b][K] = d2[b][K] - {a}
+        d2[a][K] = kept
+        d2[a][P] = False
 
     def mac_cut_by_owner():
         return any(o[0] in ("freeze", "remove") and o[1] == "mac" and o[-1] in RANK2 for o in every)
@@ -388,11 +404,7 @@ def successors(state, n, max_cut, allow_offline, thief):
     for a in range(total):
         if devs[a][P]:
             d2 = copy()
-            kept = sweep(d2[a][H], d2[a][K], n)
-            for b in d2[a][K] - kept:      # the link closes for both ends
-                d2[b][K] = d2[b][K] - {a}
-            d2[a][K] = kept
-            d2[a][P] = False
+            do_sweep(d2, a)
             emit(f"sweep({a})", d2)
 
     for a, b in product(range(total), repeat=2):
@@ -533,8 +545,13 @@ def backward_can_reach_goal(seen, edges, n):
     return good
 
 
-def run(label, n, max_cut, allow_offline, thief=False, quiet=False):
-    seen, edges, err = explore(n, max_cut, allow_offline, thief)
+def run(label, n, max_cut, allow_offline, thief=False, quiet=False, atomic=False):
+    global ATOMIC
+    ATOMIC = atomic
+    try:
+        seen, edges, err = explore(n, max_cut, allow_offline, thief)
+    finally:
+        ATOMIC = False
     if err:
         if not quiet:
             print(f"  {label:<30} FAILED: {err[:400]}")
@@ -604,13 +621,20 @@ TIERS = {
           "  against a third honest device.",
           [("Thief N=2 cuts=1 churn", 2, 1, True, True), ("Thief N=2 cuts=2 churn", 2, 2, True, True),
            ("Spite N=3 cuts=1 churn", 3, 1, True, "spite"), ("Spite N=3 cuts=2", 3, 2, False, "spite")]),
+    # The thief's own device beside a third honest device (x1 and pop both
+    # enrolled through okmac; pop kept, x1 not) fits only with the atomic sweep:
+    # 75,313 and 164,842 states, up to about 840 MB. Not for do-vm.
+    "3": ("Tier 3 Thief N=3: the thief's own device and a third honest device, with the\n"
+          "  sweep inside the insert (atomic).",
+          [("Thief N=3 cuts=1 atomic", 3, 1, False, True, True),
+           ("Thief N=3 cuts=2 atomic", 3, 2, False, True, True)]),
 }
 # Measured on a 16 GB lease: Degraded N=4 cuts=1 is 525,684 states (32 s,
 # 3 GB). Degraded N=4 with churn and the thief's own device with N=3 each
 # pass 2,500,000 states (over 11 GB) and are not run anywhere.
 FULL_TIERS = [
-    ("Degraded N=4 cuts=1", 4, 1, False, False),
-    ("Spite N=3 cuts=2 churn", 3, 2, True, "spite"),
+    ("Degraded N=4 cuts=1", 4, 1, False, False, False),
+    ("Spite N=3 cuts=2 churn", 3, 2, True, "spite", False),
 ]
 
 
@@ -642,8 +666,8 @@ def main():
 
     if full:
         print("\nFull tier (nightly): N=4 with a cut, and the spite path with two cuts and churn.")
-        for label, n, c, off, th in FULL_TIERS:
-            ok &= run(label, n, c, off, th)[0]
+        for label, n, c, off, th, atomic in FULL_TIERS:
+            ok &= run(label, n, c, off, th, atomic=atomic)[0]
         print("\nFull-tier mutation controls.")
         ok &= run_mutants(FULL_MUTANTS)
     else:
@@ -651,8 +675,8 @@ def main():
             if only not in (None, key):
                 continue
             print("\n" + title)
-            for label, n, c, off, th in runs:
-                ok &= run(label, n, c, off, th)[0]
+            for label, n, c, off, th, *atomic in runs:
+                ok &= run(label, n, c, off, th, atomic=bool(atomic and atomic[0]))[0]
         if only in (None, "m"):
             print("\nMutation controls: each mutant MUST fail, or the tier proves nothing.")
             ok &= run_mutants(MUTANTS)
