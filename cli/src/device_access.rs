@@ -164,7 +164,7 @@ pub(crate) fn device_view_cmd(device: &str, json_out: bool) -> Result<()> {
         }
     }
     ui::say(&format!(
-        "Change: tunlion block {name} shell · tunlion unblock {name} shell · tunlion allow <who> <verb> {name} · tunlion tag {name} <group>"
+        "Change: `tunlion block {name} shell` · `tunlion unblock {name} shell` · `tunlion allow <who> <verb> {name}` · `tunlion tag {name} <group>`"
     ));
     Ok(())
 }

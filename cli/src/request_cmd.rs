@@ -55,7 +55,7 @@ pub(crate) async fn ask_cmd(target: String, verb: Option<String>, for_: Option<S
         }
         (GrantVerb::Connect, snap.target(&target, true)?)
     } else {
-        let v = verb.ok_or_else(|| err(ExitKind::Usage, "what for? tunlion ask <device> files|folders|shell (or <device>/<service>)"))?;
+        let v = verb.ok_or_else(|| err(ExitKind::Usage, "what for? `tunlion ask <device> shell` (or files, or folders), or `tunlion ask <device>/<service>`"))?;
         (GrantVerb::Use(parse_use_verb(&v)?), Target::Device(snap.device_or_err(&target)?))
     };
     let note = clean_note(note.as_deref())?;
