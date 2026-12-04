@@ -193,7 +193,7 @@ def make(kind, body, sk, pub):
 # sig64, groups (sorted unique text array), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
-OWNER = {"mesh", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
          "never", "exception", "authkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem"}
 EITHER = {"grant", "revoke", "answer"}
@@ -203,6 +203,7 @@ GRANT_FIELDS = [("from", "grantee", 1), ("verb", "gverb", 1), ("target", "target
 SCHEMA = {
     "genesis": [("cred", "cred", 1)],
     "mesh": [("window", "uint", 1), ("until", "uint", 0)],
+    "meshname": [("name", "text", 1), ("at", "uint", 1)],
     "cred_add": [("cred", "cred", 1)],
     "cred_rm": [("key", "pk", 1)],
     "enrol": [("device", "dev", 1), ("until", "uint", 0)],
@@ -439,6 +440,7 @@ def samples():
     add("cred-add-device-key", "cred_add",
         {"cred": {"kind": "device", "key": ed(OKMAC_PUB), "label": "mac", "held_on": MAC_PUB}}, P)
     add("mesh", "mesh", {"window": DAY}, P)
+    add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
     add("enrol-until", "enrol", {"device": X1_PUB, "until": NOW + 30 * DAY}, (OKMAC, OKMAC_PUB))
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))

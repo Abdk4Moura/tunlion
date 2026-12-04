@@ -211,12 +211,12 @@ fi
 # ASSERTION: warm ssh < 5s AND L3 path is exercised.
 say E
 
-# SYNTHETIC L3-DOWN REPRO: register boxb.mesh in /etc/hosts with a fake overlay
+# SYNTHETIC L3-DOWN REPRO: register boxb in /etc/hosts with a fake overlay
 # address so l3_mesh_addr() returns Some (the L3 path is triggered), but keep the
 # overlay DOWN so the revive path is exercised (same condition as popos/agboola).
 FAKE_L3_ADDR="fdf1:1af7:c30d:dead:beef::1"
-echo "$FAKE_L3_ADDR boxb.mesh" >> /etc/hosts
-cleanup_hosts() { sed -i "/$FAKE_L3_ADDR boxb\.mesh/d" /etc/hosts 2>/dev/null; }
+echo "$FAKE_L3_ADDR boxb" >> /etc/hosts
+cleanup_hosts() { sed -i "/$FAKE_L3_ADDR boxb$/d" /etc/hosts 2>/dev/null; }
 trap cleanup_hosts EXIT
 
 # Use the existing boxb setup (sshd already running, bootstrap cached).

@@ -381,11 +381,14 @@ Connect with Ana's laptop
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
   - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    `<device>.<mesh name>`. The mesh name is an owner-signed, local-only
+    `<device>.<mesh name>` (`ssh dovm.lion` for a mesh named `lion`). The mesh name is an owner-signed, local-only
     choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
-    answers these names from a DNS stub, and the OS sends it only the mesh
-    domain (split DNS) with the mesh name added as a search domain, which is
-    what resolves a bare name. Nothing is written to `/etc/hosts`.
+    answers these names from a DNS stub. The OS sends it only the mesh domain
+    (split DNS, routing only) and searches `b.<mesh name>`: a bare `printer`
+    reaches the stub as `printer.b.<mesh name>`. No device may be named `b`.
+    Nothing is written to `/etc/hosts`. On Linux this needs systemd-resolved
+    and a daemon running as root (the system service); otherwise nothing is
+    registered and names work through the proxy and `tunlion ssh`.
   - **Where names come from:** proofs, the owner's petnames, or the device's
     key (an unproved member is named by 20 hex characters of its key). Never a
     name a peer chose for itself.
@@ -394,16 +397,26 @@ Connect with Ana's laptop
     (above: `jellyfin.home-nas`).
   - **The mesh name** is one DNS label that is neither a public top-level
     domain (`com`, `dev`, ...) nor a special-use name (`local`, `localhost`,
-    `arpa`, `onion`, `test`, `invalid`, `example`, `home`); it is refused
-    when set otherwise.
+    `arpa`, `onion`, `test`, `invalid`, `example`, `home`, `alt`,
+    `internal`), nor a domain this host already resolves (a search or
+    routing domain of its own, or the last label of one, such as a LAN's
+    `lan`). It is refused when set otherwise, and every device skips a
+    stored name that breaks these rules or is dated more than ten minutes
+    ahead.
   - **Shadowing.** `<device>.<mesh name>` is ours to answer and is always
-    served (unless two devices share the name). A **bare** device name is
-    served only while it resolves nowhere else on the host: not `localhost`
-    or another loopback name, not in the hosts file, and no upstream DNS
-    answer (A or AAAA) for the name or for the name under one of the host's
-    own search domains (the mesh name excluded). The last settled upstream
-    answer is reused while offline; a bare name never yet checked is not
-    served until it can be, and its qualified form still resolves.
+    served (unless two devices share the name). A **bare** device name
+    (asked bare, or as `<name>.b.<mesh name>`) is served only while it
+    resolves nowhere else on the host: not `localhost` or another loopback
+    name, not in the hosts file, and no answer from the host's own resolver
+    for the name or for the name under one of the host's own search domains.
+    Then only the host's answer is positive, so the host's name wins without
+    depending on the order the OS asks its resolvers in (systemd-resolved
+    does not order them). The last settled answer is kept across restarts
+    and reused while offline; a bare name never yet checked is not served
+    until it can be, and its full form still resolves. A name that resolved
+    elsewhere is checked again within a minute. These checks send device
+    names to the host's DNS servers. Not checked: a single-label name a LAN
+    host answers only over LLMNR or mDNS; there, both may answer.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -852,14 +865,14 @@ simpler.
   - **Label.** Derived from the mesh root (the genesis credential's
     fingerprint), in base32. It changes only with a new identity (a new
     genesis, section 16); adding or removing credentials does not change it.
-  - **Length and collisions.** At least 10 characters (50 bits), at most the
-    whole fingerprint. The first mesh to publish a prefix keeps it; a later
+  - **Length and collisions.** 10 characters (50 bits), owner-decided,
+    lengthened only on a collision, up to the whole fingerprint. The first mesh to publish a prefix keeps it; a later
     collider gets the next length. The label users see is the one the service
     confirmed, never one computed locally from a fingerprint. Residual: the
     fingerprint is public (join codes, mesh IDs), so squatting a chosen
     10-character prefix costs about 2^50 key generations, roughly 13 GPU-days.
-    The squatter gains the short label (confusion), never access. Whether to
-    start at 16 characters (80 bits) is with the owner.
+    The squatter gains the short label (confusion or denial of service), never
+    access. The owner accepts this residual.
   - **Who may publish.** A request signed by any live owner credential,
     carrying the chain from the genesis (Genesis plus the CredAdd and CredRm
     objects that make that credential live). The service verifies the chain

@@ -70,6 +70,7 @@ impl RecvLoop<'_> {
             ref mut l2_enabled,
             ref mut l2_muxes,
             ref mut parked_opens,
+            ref mut pty_bindings,
             run: RunArgs {
                 ref mut shell_policy,
                 ..
@@ -77,6 +78,23 @@ impl RecvLoop<'_> {
             ..
         } = *self;
         let conn = &mut **conn;
+        // #927: the initiator closing a PTY stream it opened ends THIS
+        // attachment. Resolved BEFORE `on_close` below drops the stream, while
+        // its owner can still be checked. Without it the session stayed bound
+        // to a sid nobody reads: never detached, so never reaped as idle, and
+        // holding its global PTY slot until the 8 h lifetime cap.
+        if v["type"].as_str() == Some("l2-close") {
+            if let Some(sid) = l2::wire_sid(&v) {
+                crate::recv::servers::shell::pty_stream_closed(
+                    &ports,
+                    &pid,
+                    sid,
+                    &*l2_muxes,
+                    &mut *pty_bindings,
+                )
+                .await;
+            }
+        }
         // A warm exec's refusal/expiry arrives as `l2-close` for
         // its sid. Hand the FULL frame to the initiator waiter
         // BEFORE `on_close` retires the stream, so the CLI can

@@ -503,8 +503,10 @@ fn spawn_ssh(
 /// UserKnownHostsFile) with a `tunlion netcat` ProxyCommand. No prompts, no
 /// ~/.ssh, no key copying. The bootstrap is the deny-by-default gate: if the
 /// peer lacks the `shell` cap we abort HERE, before invoking ssh.
-/// Resolve `<peer>.mesh` (the MagicDNS /etc/hosts entry) to its overlay socket
-/// address. `Some` iff the peer is on the overlay (has a route); the address is the
+/// Resolve a device's name (`<device>.<mesh>`, or the bare name while no mesh
+/// name is set) through the system resolver, which the daemon's responder
+/// answers, to its overlay socket address. Only an overlay address counts: a
+/// bare name a LAN host also answers to is never taken for the device. `Some` iff the peer is on the overlay (has a route); the address is the
 /// crypto-derived, STABLE overlay IP (only the transport swaps under it on a
 /// repair), so it's a valid target to probe/connect across repairs. `None` means
 /// the peer isn't on the mesh at all -> the caller goes straight to the L2 tunnel.
@@ -513,8 +515,11 @@ fn spawn_ssh(
 #[cfg(target_os = "linux")]
 fn l3_mesh_addr(peer: &str, port: u16) -> Option<(String, std::net::SocketAddr)> {
     use std::net::ToSocketAddrs;
-    let name = format!("{}.mesh", crate::l3::sanitize_host(peer));
-    let addr = (name.as_str(), port).to_socket_addrs().ok()?.next()?;
+    let name = crate::l3::device_host(&crate::l3::sanitize_host(peer), crate::l3::mesh_name().as_deref());
+    let addr = (name.as_str(), port).to_socket_addrs().ok()?.find(|a| match a.ip() {
+        std::net::IpAddr::V6(v6) => filament_overlay::prefix_contains_v6(&v6),
+        std::net::IpAddr::V4(v4) => filament_overlay::prefix_contains_v4(&v4),
+    })?;
     Some((name, addr))
 }
 
@@ -573,7 +578,7 @@ pub(crate) async fn ensure_peer_bootstrap(
     peer: &str,
     relay: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let _host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -592,7 +597,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
     rport: u16,
     cert_only: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let host = ssh_host_alias(peer);
 
     let cached = if crate::sshkeys::host_pinned(&host) {
@@ -624,7 +629,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
 
 /// Invalidate bootstrap cache and re-bootstrap a peer (for retry after exit 255).
 pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool, cert_only: bool) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -684,8 +689,8 @@ pub(crate) fn ssh_transport_args(
     args
 }
 
-/// Build the L3 direct destination for sshfs/rsync (login@peer.mesh). The mesh
-/// overlay (TUN) and its `.mesh` MagicDNS entries are Linux-only, so on other
+/// Build the L3 direct destination for sshfs/rsync (login@<device>.<mesh>). The
+/// kernel overlay path with system name registration is Linux-only, so on other
 /// platforms there is no L3 path: return `None` and let the caller fall back to
 /// the L2 tunnel (same semantics as "peer isn't on the mesh").
 #[cfg(not(target_os = "linux"))]
@@ -693,7 +698,7 @@ pub(crate) fn l3_dest(_info: &PeerSshInfo) -> Option<String> {
     None
 }
 
-/// Build the L3 direct destination for sshfs/rsync (login@peer.mesh).
+/// Build the L3 direct destination for sshfs/rsync (login@<device>.<mesh>).
 #[cfg(target_os = "linux")]
 pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
     let peer = peer_from_ssh_host_alias(&info.host);
@@ -713,7 +718,7 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
 }
 
 pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) -> Result<()> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
 
     // CERT MODE: `shell --ssh` authenticates with an ephemeral certificate,
     // so this bootstrap fetches host keys + sshd status only and installs

@@ -73,7 +73,7 @@ HANDLE with `replace_if_exists = 0`; publication is atomic on one volume, an
 existing name is never replaced, and `PublishedDownload::durable` is false when
 the best-effort directory flush is unavailable. Cancellation, revocation or a
 short read leaves no destination name and removes private staging. This is a
-protocol endpoint, not an OS mount or `.mesh` DNS claim; the UI says so and adds
+protocol endpoint, not an OS mount or device-name DNS claim; the UI says so and adds
 no mount/route.
 
 ## Lifecycle guarantees and limits
@@ -103,7 +103,7 @@ no mount/route.
   restart persistence. A durable daemon handoff/readiness protocol is not present.
 - DNS labels normalize to ASCII and allocate base, base-1, base-2, etc., checking
   remembered and active names without overwriting. Labels remain stable for the
-  agreement, are released at end, and never imply DNS integration. No `.mesh`
+  agreement, are released at end, and never imply DNS integration. No device-name
   endpoint, mount path or OS route is advertised by this module.
 
 ## Endpoint and authority readiness

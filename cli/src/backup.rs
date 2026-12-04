@@ -33,7 +33,7 @@ pub async fn backup_cmd(
     let info = crate::l2::ensure_peer_bootstrap(server, peer, relay).await?;
 
     // Build rsync command. Use -e to specify the remote shell.
-    // For L3 direct: rsync -e "ssh <opts>" source login@peer.mesh:dest
+    // For L3 direct: rsync -e "ssh <opts>" source login@<device>.<mesh>:dest
     // For L2 fallback: rsync -e "ssh <opts> -o ProxyCommand=..." source login@tunlion-peer:dest
     let mut cmd = crate::platform::command("rsync");
     cmd.arg("-avz");
@@ -49,7 +49,7 @@ pub async fn backup_cmd(
     }
 
     // Build the ssh command for rsync -e.
-    let peer_name = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer_name = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let mut ssh_cmd = crate::platform::command("ssh");
     ssh_cmd
         .arg("-o").arg(format!("IdentityFile={}", info.key_path.display()))
@@ -64,7 +64,7 @@ pub async fn backup_cmd(
     let dest_token;
     if let Some(dest) = crate::l2::l3_dest(&info) {
         crate::ui::debug("backing up over the L3 overlay (survives link repairs)");
-        // dest is "login@peer.mesh", use it directly.
+        // dest is "login@<device>.<mesh>", use it directly.
         dest_token = dest;
     } else {
         // L2 fallback: add ProxyCommand.
