@@ -7,7 +7,8 @@
 //! supplies a backend that implements exactly that surface:
 //!
 //! - Linux (`linux`):  `/dev/net/tun` + `TUNSETIFF` ioctl, iproute2, CAP_NET_ADMIN.
-//! - macOS (`macos`):  `utun` via a PF_SYSTEM control socket, `ifconfig`/`route`, root.
+//! - macOS (`macos`):  `utun` via a PF_SYSTEM control socket, `ifconfig`/`route`, root
+//!   or the network helper (`utun_helper`).
 //! - Windows (`windows`): Wintun (`wintun.dll`), the IP Helper API, Administrator.
 //!
 //! `recv`/`send` always exchange bare IP packets with `l3.rs`; any per-OS framing
@@ -190,6 +191,9 @@ pub use linux::{add_addr, add_route, del_route, ensure_hosts_writable, ensure_ne
 
 #[cfg(target_os = "macos")]
 mod macos;
+// The macOS network helper's protocol and policy. Pure parts compile (and are
+// tested) everywhere; the socket and utun shell is macOS-only.
+pub mod utun_helper;
 #[cfg(target_os = "macos")]
 pub use macos::{add_addr, add_route, del_route, ensure_hosts_writable, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, KernelTun};
 

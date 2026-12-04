@@ -1365,6 +1365,28 @@
         "scripts/demo/recordings/pairing-shell.sh",
         "scripts/demo/recordings/server-down.sh"
       ]
+    },
+    {
+      "path": "scripts/macos-utun-helper-acceptance.sh",
+      "disposition": "required",
+      "entrypoint": "bash scripts/macos-utun-helper-acceptance.sh target/debug/tunlion WORK INVITE_DIR",
+      "matrix": [
+        {
+          "platform": "macos",
+          "topology": "two-leased-hosts"
+        }
+      ]
+    },
+    {
+      "path": "scripts/macos-utun-helper-linux-peer.sh",
+      "disposition": "required",
+      "entrypoint": "bash scripts/macos-utun-helper-linux-peer.sh start target/debug/tunlion WORK",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "two-leased-hosts"
+        }
+      ]
     }
   ],
   "verdict_debt": [

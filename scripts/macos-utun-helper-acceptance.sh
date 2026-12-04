@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# The macOS end of .github/workflows/macos-utun-helper.yml, on a disposable
+# GitHub-hosted Mac (passwordless sudo). Proves the network helper end to end:
+#
+#   fallback    no helper: a user daemon runs userspace and says how to fix it
+#   install     `up --install --yes` (non-interactive) states the plan and
+#               installs: root-owned signed binary, plist, owner-only socket
+#   handoff     a USER daemon gets a kernel utun: the helper (root) and the
+#               daemon (user) each hold the utun's control socket, overlay
+#               addresses and routes are on that utun
+#   outbound    curl (an ordinary app) reaches the Linux peer's overlay address
+#               through the utun, byte-exact
+#   inbound     from the Linux peer: an exposed port answers; an unshared port
+#               with a live listener is refused by the gate (drops counted);
+#               the same port answers once shared (control)
+#   security    a non-owner uid and root are refused by the socket check;
+#               invalid routes and addresses are refused; a valid one is the
+#               control; the default route is untouched
+#   teardown    `down` removes the utun and its routes; `uninstall --yes`
+#               removes the helper; the next daemon falls back to userspace
+#
+#   $1 = tunlion binary   $2 = work dir   $3 = invite dir (from the Linux job)
+set -uo pipefail
+BIN="$1"; WORK="$2"; INV="$3"
+EV="$WORK/evidence"; CFG="$WORK/config"; H="$WORK/home"
+mkdir -p "$EV" "$CFG" "$H"
+SOCK=/var/run/autumated.tunlion.utun-helper.sock
+HBIN=/Library/PrivilegedHelperTools/autumated.tunlion.utun-helper
+PLIST=/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist
+LABEL=autumated.tunlion.utun-helper
+MAC_NAME="${MAC_NAME:-mac-utun}"
+# The daemon and CLI run as THIS (non-root) user, with a private HOME and config.
+T() { env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never TUNLION_NONINTERACTIVE=1 "$BIN" "$@" </dev/null; }
+log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$EV/mac.log"; }
+fails=0
+rec() { # rec NAME PASS|FAIL detail
+  echo "$1 $2 $3" | tee -a "$EV/results.txt"; [ "$2" = PASS ] || fails=$((fails+1)); }
+check() { local name="$1" detail="$2"; shift 2; if "$@" >>"$EV/mac.log" 2>&1; then rec "$name" PASS "$detail"; else rec "$name" FAIL "$detail"; fi; }
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
+
+PEER_V4=$(cat "$INV/peer-v4.txt"); PEER_V6=$(cat "$INV/peer-v6.txt"); PEER_NAME=$(cat "$INV/peer-name.txt")
+log "binary $("$BIN" --version) sha256 $(shasum -a 256 "$BIN" | cut -d' ' -f1); uid $(id -u); peer $PEER_NAME $PEER_V6 $PEER_V4"
+
+wait_l3() { # wait_l3 MODE -> prints the addr json
+  local j=""
+  for _ in $(seq 1 60); do
+    j=$(T addr --json 2>/dev/null) || true
+    if printf '%s' "$j" | python3 -c 'import json,sys; l=json.load(sys.stdin).get("l3") or {}; sys.exit(0 if l.get("state")=="ready" and l.get("mode")==sys.argv[1] else 1)' "$1" 2>/dev/null; then
+      printf '%s' "$j"; return 0
+    fi
+    sleep 2
+  done
+  printf '%s' "$j"; return 1
+}
+daemon_pid() { T status --json 2>/dev/null | json 'd.get("pid") or ""'; }
+start() { T up --detach >>"$EV/mac.log" 2>&1; }
+stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
+
+# ---- join ------------------------------------------------------------------
+T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
+T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
+
+# ---- fallback: no helper ----------------------------------------------------
+[ ! -e "$PLIST" ] && [ ! -e "$SOCK" ] || rec fallback FAIL "a helper is already installed"
+start
+j=$(wait_l3 userspace); ok=$?
+T status > "$EV/status-fallback.txt" 2>&1
+[ $ok = 0 ] && rec fallback-userspace PASS "no helper: L3 ready in userspace mode" || rec fallback-userspace FAIL "$j"
+check fallback-status "status says userspace and how to add the helper" \
+  grep -q "overlay: userspace" "$EV/status-fallback.txt"
+check fallback-hint "status names tunlion up --install" grep -q "tunlion up --install" "$EV/status-fallback.txt"
+stop
+
+# ---- install (non-interactive, --yes) -----------------------------------------
+T up --install --yes > "$EV/install.txt" 2>&1; rc=$?
+cat "$EV/install.txt" >> "$EV/mac.log"
+# The user LaunchAgent `up --install` also wrote runs with the real HOME; this
+# test drives its own daemon, so unload it.
+launchctl bootout "gui/$(id -u)/autumated.tunlion" >/dev/null 2>&1 || true
+check install-plan "non-interactive run states every root step" bash -c \
+  "grep -q 'codesign --sign -' '$EV/install.txt' && grep -q '$PLIST' '$EV/install.txt' && grep -q 'uid $(id -u) only' '$EV/install.txt' && grep -q 'network helper installed' '$EV/install.txt'"
+[ $rc = 0 ] && rec install-exit PASS "up --install --yes exit 0" || rec install-exit FAIL "exit $rc"
+{ ls -l "$HBIN" "$PLIST" "$SOCK"; codesign -dv "$HBIN" 2>&1; sudo launchctl print "system/$LABEL" | head -30; } > "$EV/install-files.txt" 2>&1
+check install-binary "helper binary root:wheel 0755" test "$(stat -f '%Su:%Sg %Lp' "$HBIN")" = "root:wheel 755"
+check install-plist "plist root:wheel 0644" test "$(stat -f '%Su:%Sg %Lp' "$PLIST")" = "root:wheel 644"
+check install-sign "helper ad-hoc signed" grep -q "Signature=adhoc" "$EV/install-files.txt"
+check install-socket "socket owned by uid $(id -u), mode 600" test "$(stat -f '%u %Lp' "$SOCK")" = "$(id -u) 600"
+HPID=$(sudo launchctl print "system/$LABEL" 2>/dev/null | awk '/^\tpid = /{print $3}')
+check install-root "helper process runs as root (pid $HPID)" test "$(ps -o user= -p "$HPID" | tr -d ' ')" = root
+
+# ---- handoff: a user daemon gets the kernel utun --------------------------------
+ifconfig -l > "$EV/ifaces-before.txt"
+start
+j=$(wait_l3 kernel); ok=$?
+printf '%s\n' "$j" > "$EV/addr-kernel.json"
+[ $ok = 0 ] && rec handoff-kernel PASS "user daemon: L3 ready in kernel mode" || rec handoff-kernel FAIL "$j"
+MY_V6=$(printf '%s' "$j" | json 'd["overlayV6"]'); MY_V4=$(printf '%s' "$j" | json 'd["overlayV4"]')
+DPID=$(daemon_pid)
+check handoff-user "daemon (pid $DPID) runs as $(id -un), not root" test "$(ps -o user= -p "$DPID" | tr -d ' ')" = "$(id -un)"
+UTUN=$(ifconfig | awk -v a="$MY_V6" '/^utun[0-9]+:/{i=$1; sub(":","",i)} $1=="inet6" && $2==a {print i}')
+log "overlay v6=$MY_V6 v4=$MY_V4 on '$UTUN'"
+{ ifconfig "$UTUN"; netstat -rn -f inet6 | grep -i "$UTUN"; netstat -rn -f inet | grep -i "$UTUN"; } > "$EV/utun.txt" 2>&1
+check handoff-utun "overlay v6 is on $UTUN" test -n "$UTUN"
+check handoff-v4 "overlay v4 $MY_V4 is on $UTUN" bash -c "ifconfig '$UTUN' | grep -q 'inet $MY_V4 '"
+check handoff-route6 "fdf1:1af7:c30d::/48 routes to $UTUN" bash -c "netstat -rn -f inet6 | grep -E '^fdf1:1af7:c30d::/48 .*$UTUN'"
+check handoff-route4 "198.18/15 routes to $UTUN" bash -c "netstat -rn -f inet | grep -E '^198\\.18(/15|\\.0/15|\\.0\\.0/15) .*$UTUN'"
+UNIT=$(( ${UTUN#utun} + 1 ))
+sudo lsof -nP -p "$DPID","$HPID" 2>/dev/null | grep -i "utun_control" > "$EV/lsof-utun.txt"
+check handoff-fd-daemon "daemon holds the utun control socket (unit $UNIT)" bash -c "awk -v p=$DPID '\$2==p' '$EV/lsof-utun.txt' | grep -q 'unit $UNIT]'"
+check handoff-fd-helper "helper holds the same utun (unit $UNIT)" bash -c "awk -v p=$HPID '\$2==p' '$EV/lsof-utun.txt' | grep -q 'unit $UNIT]'"
+T status > "$EV/status-kernel.txt" 2>&1
+check handoff-status "status says overlay: kernel" grep -q "overlay: kernel" "$EV/status-kernel.txt"
+
+# ---- outbound: curl over the overlay to the Linux peer --------------------------
+route -n get -inet6 "$PEER_V6" > "$EV/route-get-peer.txt" 2>&1
+check outbound-path "the kernel routes $PEER_V6 via $UTUN" grep -q "interface: $UTUN" "$EV/route-get-peer.txt"
+want=$(cat "$INV/token.sha256")
+for a in "[$PEER_V6]" "$PEER_V4"; do
+  got=$(env -u http_proxy -u https_proxy -u all_proxy curl -fsS --max-time 15 -g "http://$a:8766/token.txt" | shasum -a 256 | cut -d' ' -f1)
+  [ "$got" = "$want" ] && rec "outbound-$a" PASS "curl http://$a:8766 byte-exact" || rec "outbound-$a" FAIL "sha $got != $want"
+done
+
+# ---- inbound: the gate on this Mac, probed from the Linux peer ------------------
+probe() { curl -fsS --max-time 20 -g "http://[$PEER_V6]:8766/probe/$MY_V6/$1" | json 'd["rc"]'; }
+python3 -m http.server 9081 --bind 127.0.0.1 >"$EV/srv-9081.log" 2>&1 & S1=$!
+python3 -m http.server 8082 --bind :: >"$EV/srv-8082.log" 2>&1 & S2=$!
+sleep 1
+T expose 8081 --to 127.0.0.1:9081 >>"$EV/mac.log" 2>&1
+sleep 4
+rc=$(probe 8081); [ "$rc" = 0 ] && rec inbound-allowed PASS "peer reaches exposed :8081 (curl rc 0)" || rec inbound-allowed FAIL "curl rc $rc"
+check inbound-control-listener "the unshared :8082 listener answers on $MY_V6 locally" \
+  curl -fsS --max-time 5 -g "http://[$MY_V6]:8082/"
+drops() { T status --json 2>/dev/null | python3 -c '
+import json,sys
+def walk(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "drops" and isinstance(v, dict):
+                yield sum(int(x.get("port", 0)) for x in v.values() if isinstance(x, dict))
+            else:
+                yield from walk(v)
+    elif isinstance(o, list):
+        for v in o: yield from walk(v)
+print(sum(walk(json.load(sys.stdin))))'; }
+d0=$(drops)
+rc=$(probe 8082); d1=$(drops)
+[ "$rc" != 0 ] && [ -n "$rc" ] && rec inbound-denied PASS "peer refused at unshared :8082 (curl rc $rc)" || rec inbound-denied FAIL "curl rc '$rc'"
+[ "${d1:-0}" -gt "${d0:-0}" ] && rec inbound-denied-gate PASS "gate port drops $d0 -> $d1" || rec inbound-denied-gate FAIL "gate port drops $d0 -> $d1"
+T status --json > "$EV/status-after-denied.json" 2>&1
+kill $S2 2>/dev/null; sleep 1
+python3 -m http.server 9082 --bind 127.0.0.1 >"$EV/srv-9082.log" 2>&1 & S3=$!
+sleep 1
+T expose 8082 --to 127.0.0.1:9082 >>"$EV/mac.log" 2>&1
+sleep 4
+rc=$(probe 8082); [ "$rc" = 0 ] && rec inbound-control-shared PASS "same :8082 answers once shared (curl rc 0)" || rec inbound-control-shared FAIL "curl rc $rc"
+
+# ---- security: the helper's socket check and request validation -----------------
+cat > "$WORK/hclient.py" <<'PY'
+# hclient.py LINE...: connect to the helper, send each line, print each reply.
+import array, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(sys.argv[1])
+except OSError as e:
+    print(f"connect-error {e.errno}"); sys.exit(0)
+f = s.makefile("rb")
+for line in sys.argv[2:]:
+    try:
+        s.sendall(line.encode() + b"\n")
+    except OSError:
+        pass  # a refused peer may be closed already; its reply is still readable
+    if line.startswith("open "):
+        msg, anc, _, _ = s.recvmsg(256, socket.CMSG_SPACE(4))
+        fds = [c for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
+        print(msg.decode().strip() + (" +fd" if fds else ""))
+    else:
+        r = f.readline().decode().strip()
+        print(r if r else "eof")
+PY
+# The system python, readable by every uid (nobody included).
+HPY=/usr/bin/python3
+cp "$WORK/hclient.py" /tmp/tl-hclient.py && chmod 0644 /tmp/tl-hclient.py
+TEST6="fdf1:1af7:c30d:ffff::$(printf '%x' $((RANDOM % 65000 + 1)))"
+OPEN="open $TEST6/128 1280"
+out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0600: $out" >> "$EV/security.txt"
+[[ "$out" == connect-error* ]] && rec sec-nobody-file PASS "uid nobody cannot connect (socket mode 0600): $out" || rec sec-nobody-file FAIL "$out"
+sudo chmod 0666 "$SOCK"
+out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0666: $out" >> "$EV/security.txt"
+[ "$out" = "err not permitted" ] && rec sec-nobody-peercred PASS "uid nobody refused by the peer-uid check with the socket opened to all" || rec sec-nobody-peercred FAIL "$out"
+sudo chmod 0600 "$SOCK"
+out=$(sudo $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "root: $out" >> "$EV/security.txt"
+[ "$out" = "err not permitted" ] && rec sec-root PASS "root refused by the peer-uid check" || rec sec-root FAIL "$out"
+netstat -rn > "$EV/routes-before-sec.txt"
+DEF_BEFORE=$(netstat -rn | grep -E '^default' | sort)
+LANIP=$(ipconfig getifaddr en0 2>/dev/null || true)
+LAN24="${LANIP%.*}.0/24"
+replies=()
+while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" \
+  "route add 10.99.0.0/24" "$OPEN" \
+  "route add 0.0.0.0/0" "route add 0.0.0.0/1" "route add 128.0.0.0/1" "route add ::/0" "route add 8000::/1" \
+  "route add 127.0.0.0/8" "route add 224.0.0.0/4" "route add fe80::/10" \
+  "route add $LAN24" "route add fdf1:1af7:c30d::/48" "route add 198.18.0.0/15" \
+  "route add 10.99.0.1/24" "route add 10.99.0.0/24 -interface en0" "addr 10.0.0.1/32" "addr $MY_V4/32" \
+  "route del 10.98.0.0/24" "$OPEN" "open fd00::1/128 1280" \
+  "route add 10.99.0.0/24")
+printf '%s\n' "${replies[@]}" > "$EV/security-replies.txt"
+names=(before-open open default-v4 half-v4-low half-v4-high default-v6 half-v6 loopback multicast linklocal lan other-overlay-v6 other-overlay-v4 host-bits extra-token addr-not-overlay addr-other-iface del-not-added second-open open-outside control-valid)
+for i in "${!names[@]}"; do echo "${names[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
+[ "${replies[0]}" = "err open first" ] && rec sec-before-open PASS "route before open refused" || rec sec-before-open FAIL "${replies[0]}"
+[[ "${replies[1]}" == "ok utun"*" +fd" ]] && rec sec-open PASS "owner gets a utun and its fd: ${replies[1]}" || rec sec-open FAIL "${replies[1]}"
+bad=0
+for i in $(seq 2 19); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT refused: ${names[$i]}: ${replies[$i]}"; }; done
+[ -n "$LANIP" ] || { bad=1; log "no en0 address to test the LAN refusal"; }
+[ $bad = 0 ] && rec sec-invalid PASS "18 invalid requests refused (defaults, halves, reserved, LAN $LAN24, another utun's overlay, host bits, extra tokens, foreign addrs, second open)" || rec sec-invalid FAIL "see security.txt"
+[ "${replies[20]}" = ok ] && rec sec-control-valid PASS "a valid subnet route is accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[20]}"
+[ "$(netstat -rn | grep -E '^default' | sort)" = "$DEF_BEFORE" ] && rec sec-default-intact PASS "default routes unchanged" || rec sec-default-intact FAIL "default routes changed"
+# The test connection closed: its utun and route are gone with it.
+sleep 1
+check sec-session-cleanup "the test connection's utun and route went with it" bash -c "! netstat -rn -f inet | grep -q '^10\\.99'"
+
+# ---- teardown ---------------------------------------------------------------------
+kill $S1 $S3 2>/dev/null
+stop
+check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
+check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
+T uninstall --yes > "$EV/uninstall.txt" 2>&1; rc=$?
+cat "$EV/uninstall.txt" >> "$EV/mac.log"
+[ $rc = 0 ] && rec uninstall-exit PASS "uninstall --yes exit 0" || rec uninstall-exit FAIL "exit $rc"
+check uninstall-files "plist, binary and socket removed" bash -c "[ ! -e '$PLIST' ] && [ ! -e '$HBIN' ] && [ ! -e '$SOCK' ]"
+check uninstall-unloaded "launchd no longer has the helper" bash -c "! sudo launchctl print system/$LABEL >/dev/null 2>&1"
+check uninstall-process "helper process gone" bash -c "! ps -p $HPID >/dev/null"
+start
+j=$(wait_l3 userspace); ok=$?
+[ $ok = 0 ] && rec uninstall-fallback PASS "after uninstall the daemon falls back to userspace" || rec uninstall-fallback FAIL "$j"
+stop
+
+curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 \
+  || curl -fsS --max-time 10 "http://$PEER_V4:8766/done" >/dev/null 2>&1 || true
+cp "$CFG"/daemon.log "$EV/" 2>/dev/null; sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
+log "results: $(grep -c ' PASS ' "$EV/results.txt") pass, $fails fail"
+[ $fails = 0 ]
