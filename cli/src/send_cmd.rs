@@ -212,7 +212,9 @@ pub(crate) async fn send_cmd(
             .any(|(n, _)| n.eq_ignore_ascii_case(target))
             || (fleet_indexed_name(target)
                 && (ctl::daemon_present().await
-                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")));
+                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")))
+            // A member through an auth key: reached over the daemon's link.
+            || crate::device_names::is_key_member_only(target);
         if !known {
             if fleet_indexed_name(target) {
                 bail!(
@@ -452,14 +454,32 @@ pub(crate) async fn send_cmd(
     // that link fails; when there is not, nothing changes. Codes and --relay
     // keep their own paths. Asked before anything is offered, so a miss is
     // free.
+    // A device known here only through its auth key has no pair secret: the
+    // daemon's link to it is the only way to it, relayed or not, and a send
+    // to it never looks for it any other way (never by a presence name).
+    let key_target: Option<String> = to
+        .as_deref()
+        .filter(|_| !use_code)
+        .filter(|t| crate::device_names::is_key_member_only(t))
+        .map(str::to_string);
+    if relay {
+        if let Some(n) = key_target.as_deref() {
+            crate::bail_usage!(
+                "--relay asks for a link of this send's own, and '{n}' is reached only over the link this device's daemon holds with it; drop --relay"
+            );
+        }
+    }
     let warm_name: Option<String> = to
         .as_deref()
         .filter(|_| !use_code && !relay)
-        .and_then(|t| daemon_link_name(t, &devices_load(), fleet_indexed_name));
+        .and_then(|t| daemon_link_name(t, &devices_load(), fleet_indexed_name).or_else(|| key_target.clone()));
     let send_ids: Vec<String> = outgoing.iter().map(|o| o.id.clone()).collect();
     let mut warm: Option<crate::send_warm::WarmSendLink> = None;
     if let Some(n) = warm_name.as_deref() {
-        warm = crate::send_warm::try_send_link(n, &send_ids, false).await;
+        warm = crate::send_warm::try_send_link(n, &send_ids, key_target.is_some()).await;
+    }
+    if let (Some(n), None) = (key_target.as_deref(), warm.as_ref()) {
+        return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
     }
     // The daemon may hold a link that is not direct (a relay). Only direct
     // links are taken while the server works, because the send's own build
@@ -776,7 +796,10 @@ pub(crate) async fn send_cmd(
     if let Some(a) = send_span.0.as_mut() {
         a.enter(crate::diag::Phase::Presence);
     }
-    if let Some((n, sec)) = &known_target {
+    if let Some(n) = key_target.as_deref() {
+        // Rides the daemon's link (taken above); nothing to subscribe to.
+        ui::say(&format!("  sending to {} over this device's daemon link", ui::paint(ui::Tone::Bold, n)));
+    } else if let Some((n, sec)) = &known_target {
         ui::say(&format!(
             "  waiting for known device {}",
             ui::paint(ui::Tone::Bold, n)
@@ -842,7 +865,7 @@ pub(crate) async fn send_cmd(
         send_log.clone(),
         crate::host_impl::cli_host(),
     );
-    if known_target.is_some() {
+    if known_target.is_some() || key_target.is_some() {
         conn.to_filter = None; // identity supersedes name matching
     }
     conn.lan = lan_svc;
@@ -858,12 +881,24 @@ pub(crate) async fn send_cmd(
             // shared fleet channel never adopts it.
             Some((n, sec)) if !fleet_target => {
                 let t: Arc<dyn Transport> = w.transport.clone();
-                if conn.adopt_warm_link(&w.pid, t.clone(), n, sec, w.route.clone()) {
+                if conn.adopt_warm_link(&w.pid, t.clone(), n, Some(sec), w.route.clone()) {
                     w.transport.start(w.pid.clone(), tx.clone());
                     ui::debug(&format!("send: riding the local daemon's warm link to '{n}'"));
                     let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
                     warm_pid = Some(w.pid.clone());
                     warm_link = Some(w.transport.clone());
+                }
+            }
+            None => {
+                if let Some(n) = key_target.as_deref() {
+                    let t: Arc<dyn Transport> = w.transport.clone();
+                    if conn.adopt_warm_link(&w.pid, t.clone(), n, None, w.route.clone()) {
+                        w.transport.start(w.pid.clone(), tx.clone());
+                        ui::debug(&format!("send: riding the local daemon's link to '{n}'"));
+                        let _ = tx.send(Ev::sourced_channel_ready(w.pid.clone(), t));
+                        warm_pid = Some(w.pid.clone());
+                        warm_link = Some(w.transport.clone());
+                    }
                 }
             }
             _ => {}
@@ -876,6 +911,9 @@ pub(crate) async fn send_cmd(
                 sess.channels = vec![channel_of(sec)];
                 sess.emit(&sio, "subscribe", json!({ "channels": [channel_of(sec)] }))
                     .await;
+            }
+            if let Some(n) = key_target.as_deref() {
+                return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(n)));
             }
         }
     }
@@ -1129,7 +1167,11 @@ pub(crate) async fn send_cmd(
             }
         }
         // Waiting for the daemon's repaired link (see above).
-        if let (Some(until), Some((n, sec))) = (warm_retry_until, known_target.clone()) {
+        let retry_target: Option<(String, Option<String>)> = known_target
+            .clone()
+            .map(|(n, sec)| (n, Some(sec)))
+            .or_else(|| key_target.clone().map(|n| (n, None)));
+        if let (Some(until), Some((n, sec))) = (warm_retry_until, retry_target) {
             let mut go_cold = false;
             if warm_retry_task.as_ref().is_some_and(|t| t.is_finished()) {
                 let got = match warm_retry_task.take() {
@@ -1145,7 +1187,7 @@ pub(crate) async fn send_cmd(
                             }
                         }
                         let t: Arc<dyn Transport> = w.transport.clone();
-                        if conn.adopt_warm_link(&w.pid, t.clone(), &n, &sec, w.route.clone()) {
+                        if conn.adopt_warm_link(&w.pid, t.clone(), &n, sec.as_deref(), w.route.clone()) {
                             w.transport.start(w.pid.clone(), tx.clone());
                             ui::debug(&format!(
                                 "send: riding the local daemon's repaired link to '{n}' ({})",
@@ -1176,6 +1218,10 @@ pub(crate) async fn send_cmd(
                 }));
             }
             if go_cold {
+                let Some(sec) = sec else {
+                    // A key-joined device: nothing to connect to on our own.
+                    return Err(exit_codes::err(ExitKind::Unreachable, crate::l2::key_member_unreachable(&n)));
+                };
                 ui::debug(&format!(
                     "send: the local daemon has no link to '{n}' to offer; connecting on our own"
                 ));
@@ -2344,9 +2390,13 @@ pub(crate) async fn send_cmd(
                     // matches on its exact authenticated DEVICE reservation while
                     // that binding is still the store's. Either way this decides
                     // which link is the target, not what it may do.
+                    // A member through an auth key has no secret to match: its
+                    // target is the daemon's link to it, which the daemon placed
+                    // by the key that link authenticated.
                     let proves_target = known_target
                         .as_ref()
-                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec));
+                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec))
+                        || (key_target.is_some() && warm_pid.as_deref() == Some(pid.as_str()));
                     if proves_target {
                         if let Some(old) = conn.active.clone() {
                             ui::debug(&format!(

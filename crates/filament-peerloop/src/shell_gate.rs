@@ -149,6 +149,7 @@ pub(crate) mod link_fixture {
             established_at: None,
             peer_daemon: false,
             identity_device_pub: device,
+            announced_device_pub: None,
             identity_user_pub: user,
             identity_binding: BindingStrength::Proven,
             identity_state: IdentityState::Resolved,
@@ -230,6 +231,36 @@ mod tests {
         let rig = Rig::new();
         rig.mesh.grant(rig.peer, tunlion_objects::Verb::Files);
         assert!(!rig.gate(Some(rig.peer), None).await.allowed());
+    }
+
+    /// A link met on an access channel: no pair, no certificate, no proved
+    /// name; only the key a verified overlay announce proved on it.
+    async fn announced_gate(rig: &Rig, announced: [u8; 32]) -> ShellGate {
+        let host = rig.host();
+        let mut l = link(host.clone(), None, None);
+        l.verified_name = None;
+        l.identity_binding = filament_cap::capability::BindingStrength::None;
+        l.identity_state = filament_cap::capability::IdentityState::Pending;
+        l.announced_device_pub = Some(announced);
+        let (conn, _far) = conn_with(host, l).await;
+        shell_gate(&conn, PID)
+    }
+
+    /// The engine decides a link known only by its announced key exactly as
+    /// it decides any other: a grant allows, no grant refuses, and the key
+    /// being known grants nothing by itself.
+    #[tokio::test]
+    async fn a_link_known_by_its_announced_key_is_decided_by_the_engine() {
+        let rig = Rig::new();
+        let refused = announced_gate(&rig, rig.peer).await;
+        assert!(!refused.allowed(), "known, not granted: refused");
+        assert_eq!(refused.device_pub, Some(rig.peer));
+        assert_eq!(refused.verdict.reason, tunlion_access::Reason::NoGrant);
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let allowed = announced_gate(&rig, rig.peer).await;
+        assert!(allowed.allowed(), "the grant for that key allows");
+        // Another announced key is not the granted one.
+        assert!(!announced_gate(&rig, key()).await.allowed());
     }
 
     #[tokio::test]

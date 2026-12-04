@@ -89,34 +89,139 @@ pub(crate) fn ambiguous_msg(input: &str, hits: &[String]) -> String {
     )
 }
 
-/// Every device name this machine knows: each stored record (with or without
-/// a pair secret) and each sibling on the owner-signed roster.
-pub(crate) fn known_device_names() -> Vec<String> {
-    let mut known: Vec<String> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
-        .unwrap_or_default()
+/// A device this machine can address: the name it goes by here and, when
+/// known, its device key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub(crate) name: String,
+    pub(crate) key: Option<[u8; 32]>,
+    /// The name a request for this device is sent under, when it is not
+    /// `name`: the key name of a member through an auth key that a local
+    /// record names but no pairing proves (the daemon places it by its key).
+    pub(crate) addr: Option<String>,
+}
+
+impl Known {
+    pub(crate) fn named(name: &str) -> Known {
+        Known { name: name.to_string(), key: None, addr: None }
+    }
+}
+
+/// The access store's members through an auth key, other than this device;
+/// empty when this device holds no access store.
+pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMember> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return Vec::new();
+    }
+    let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let mut members = filament_peerloop::authkey_access::key_members(
+        ps.store(),
+        me.as_ref(),
+        ps.local_state(),
+        crate::identity::now_secs(),
+    );
+    members.retain(|m| Some(m.device) != me);
+    members
+}
+
+/// Every device this machine knows, from `records` (the device store), the
+/// names of paired devices, the owner-signed roster and the key members.
+/// A key member with a record is known once, by the record's name. Pure.
+pub(crate) fn known_from(
+    records: &[serde_json::Value],
+    paired: &[String],
+    roster: &[String],
+    key_members: &[[u8; 32]],
+) -> Vec<Known> {
+    let mut known: Vec<Known> = records
         .iter()
-        .filter_map(|r| r["name"].as_str().map(str::to_string))
+        .filter_map(|r| {
+            let name = r["name"].as_str()?.to_string();
+            let key = r["deviceCert"]["devicePub"]
+                .as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+            Some(Known { name, key, addr: None })
+        })
         .collect();
-    for (n, _) in crate::devices_load() {
-        if !known.contains(&n) {
-            known.push(n);
+    for n in paired.iter().chain(roster) {
+        if !known.iter().any(|k| &k.name == n) {
+            known.push(Known::named(n));
         }
     }
-    for n in crate::roster::roster_device_names() {
-        if !known.contains(&n) {
-            known.push(n);
+    for key in key_members {
+        match known.iter_mut().find(|k| k.key.as_ref() == Some(key)) {
+            // A record names it, but no pairing proves that name on a link:
+            // requests go by its key name.
+            Some(k) if !paired.contains(&k.name) => k.addr = Some(filament_peerloop::petname::key_name(key)),
+            Some(_) => {}
+            None => known.push(Known { name: filament_peerloop::petname::key_name(key), key: Some(*key), addr: None }),
         }
     }
     known
 }
 
+/// Every device this machine knows: each stored record (with or without a
+/// pair secret), each sibling on the owner-signed roster, and each device
+/// that is a member of this mesh through an auth key.
+pub(crate) fn known_devices() -> Vec<Known> {
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(crate::devices_store::devices_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let paired: Vec<String> = crate::devices_load().into_iter().map(|(n, _)| n).collect();
+    let keys: Vec<[u8; 32]> = key_members_here().iter().map(|m| m.device).collect();
+    known_from(&records, &paired, &crate::roster::roster_device_names(), &keys)
+}
+
+/// Resolve `input` against `known`: a name first (exact, then forgiving, as
+/// [`resolve`]), else a key name or longer key prefix (20 to 64 hex) that
+/// names exactly one known device key. A prefix of two devices' keys is
+/// ambiguous, never a guess. Pure.
+pub(crate) fn resolve_known(input: &str, known: &[Known]) -> Resolution {
+    let names: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
+    let addr_of = |n: &str| known.iter().find(|k| k.name == n).and_then(|k| k.addr.clone()).unwrap_or_else(|| n.to_string());
+    match resolve(input, &names) {
+        Resolution::NoMatch => {}
+        Resolution::Exact(n) | Resolution::Unique(n) if names_two_keys(&n, known) => {
+            return Resolution::Ambiguous(vec![n.clone(), n]);
+        }
+        Resolution::Exact(n) => return Resolution::Exact(addr_of(&n)),
+        Resolution::Unique(n) => return Resolution::Unique(addr_of(&n)),
+        r => return r,
+    }
+    let mut hits: Vec<&Known> = Vec::new();
+    for k in known {
+        let Some(key) = k.key else { continue };
+        if filament_peerloop::petname::key_name_matches(input, &key) && !hits.iter().any(|h| h.key == Some(key)) {
+            hits.push(k);
+        }
+    }
+    match hits.len() {
+        0 => Resolution::NoMatch,
+        1 => Resolution::Unique(hits[0].addr.clone().unwrap_or_else(|| hits[0].name.clone())),
+        _ => Resolution::Ambiguous(hits.iter().map(|h| h.name.clone()).collect()),
+    }
+}
+
+/// Do two known devices with different keys go by `name`? (Two key members
+/// whose keys share their first 80 bits.) Pure.
+fn names_two_keys(name: &str, known: &[Known]) -> bool {
+    let mut keys = known.iter().filter(|k| k.name == name).filter_map(|k| k.key);
+    match keys.next() {
+        Some(first) => keys.any(|k| k != first),
+        None => false,
+    }
+}
+
 /// Resolve one device argument against `known`: the canonical name for an
 /// exact or unique match, the input unchanged when nothing matches (so each
 /// verb keeps its own unknown-device answer), and exit 3 when it is ambiguous.
-pub(crate) fn resolve_arg_in(input: &str, known: &[String]) -> Result<String> {
-    match resolve(input, known) {
+pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
+    match resolve_known(input, known) {
         Resolution::Exact(n) => Ok(n),
         Resolution::Unique(n) => {
             ui::say(&ui::paint(ui::Tone::Dim, &format!("  {input} \u{2192} {n}")));
@@ -128,6 +233,16 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[String]) -> Result<String> {
         )),
         Resolution::NoMatch => Ok(input.to_string()),
     }
+}
+
+/// Is `name` (as resolved) a device known here only as a member through an
+/// auth key: no pair secret, no roster entry? Such a device is reached only
+/// over the link the daemon holds with it.
+pub(crate) fn is_key_member_only(name: &str) -> bool {
+    if crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    key_members_here().iter().any(|m| filament_peerloop::petname::key_name(&m.device) == name)
 }
 
 /// Normalize a name the person is GIVING a device. Says the final name when it
@@ -150,7 +265,7 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
 
 /// `device:rest` targets (`forward laptop:5432`, `sync dir laptop:dir`):
 /// resolve the device part, keep the rest byte for byte.
-fn resolve_prefixed(target: &str, known: &[String], split_last: bool) -> Result<String> {
+fn resolve_prefixed(target: &str, known: &[Known], split_last: bool) -> Result<String> {
     let at = if split_last { target.rfind(':') } else { target.find(':') };
     match at {
         Some(i) if i > 0 => {
@@ -171,9 +286,9 @@ fn is_add_kind(who: &str) -> bool {
 /// device are resolved to the stored spelling.
 pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
     // Read the store lazily: most verbs name no device.
-    let mut cache: Option<Vec<String>> = None;
-    let mut known = || -> Vec<String> { cache.get_or_insert_with(known_device_names).clone() };
-    let opt = |v: Option<String>, known: &mut dyn FnMut() -> Vec<String>| -> Result<Option<String>> {
+    let mut cache: Option<Vec<Known>> = None;
+    let mut known = || -> Vec<Known> { cache.get_or_insert_with(known_devices).clone() };
+    let opt = |v: Option<String>, known: &mut dyn FnMut() -> Vec<Known>| -> Result<Option<String>> {
         v.map(|d| resolve_arg_in(&d, &known())).transpose()
     };
     Ok(match cmd {
@@ -281,11 +396,12 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             // `add <who>` names a device of yours, or is a kind word. A name is
             // normalized, then matched to an existing device so `add popos`
             // re-adds the `pop-os` you already have instead of a second row.
-            let norm_select = |v: String, known: &[String]| -> Result<String> {
+            let norm_select = |v: String, known: &[Known]| -> Result<String> {
                 if is_add_kind(&v) {
                     return Ok(v);
                 }
-                match resolve(&v, known) {
+                let known: Vec<String> = known.iter().map(|k| k.name.clone()).collect();
+                match resolve(&v, &known) {
                     Resolution::Exact(n) => Ok(n),
                     Resolution::Unique(n) => {
                         ui::say(&ui::paint(ui::Tone::Dim, &format!("  {v} \u{2192} {n}")));
@@ -371,6 +487,7 @@ mod tests {
             }
             other => panic!("expected ambiguous, got {other:?}"),
         }
+        let known: Vec<Known> = known.iter().map(|n| Known::named(n)).collect();
         let err = resolve_arg_in("PopOS", &known).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);
     }
@@ -386,11 +503,77 @@ mod tests {
 
     #[test]
     fn device_prefixed_targets_keep_their_tail() {
-        let known = names(&["pop-os"]);
+        let known = vec![Known::named("pop-os")];
         assert_eq!(resolve_prefixed("PopOS:5432", &known, true).unwrap(), "pop-os:5432");
         assert_eq!(resolve_prefixed("popos:dir/a:b", &known, false).unwrap(), "pop-os:dir/a:b");
         assert_eq!(resolve_prefixed("nobody:22", &known, true).unwrap(), "nobody:22");
         assert_eq!(resolve_prefixed("5432", &known, true).unwrap(), "5432");
+    }
+
+    fn rec(name: &str, key: [u8; 32]) -> serde_json::Value {
+        serde_json::json!({ "name": name, "deviceCert": { "devicePub": hex::encode(key) } })
+    }
+
+    /// A key-joined device is known by its key name, or by the petname of a
+    /// record that carries its key; never twice, and never by a name it chose.
+    #[test]
+    fn a_key_member_is_known_by_its_petname_else_its_key_name() {
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["pop-os"]), &names(&["mac"]), &[a, b]);
+        let names_of: Vec<&str> = known.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names_of, vec!["runner-1", "pop-os", "mac", "a1a1a1a1a1a1a1a1a1a1"]);
+        assert_eq!(known[3].key, Some(a));
+        assert_eq!(known.iter().filter(|k| k.key == Some(b)).count(), 1);
+    }
+
+    #[test]
+    fn a_key_name_or_unique_key_prefix_resolves_to_the_device() {
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["pop-os"]), &[], &[a, b]);
+        let full_a = hex::encode(a);
+        for typed in ["a1a1a1a1a1a1a1a1a1a1"] {
+            assert_eq!(resolve_known(typed, &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
+        }
+        for typed in [full_a.as_str(), &full_a[..30], &full_a.to_ascii_uppercase()[..24]] {
+            assert_eq!(resolve_known(typed, &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()), "{typed}");
+        }
+        // A key member a record names without a pairing goes by its key name.
+        assert_eq!(resolve_known(&hex::encode(b), &known), Resolution::Unique("b2b2b2b2b2b2b2b2b2b2".into()));
+        assert_eq!(resolve_known("runner-1", &known), Resolution::Exact("b2b2b2b2b2b2b2b2b2b2".into()));
+        // Shorter than a key name, or a prefix of nothing: no match.
+        assert_eq!(resolve_known(&full_a[..16], &known), Resolution::NoMatch);
+        assert_eq!(resolve_known("cccccccccccccccccccc", &known), Resolution::NoMatch);
+    }
+
+    /// A key member a local record names without a pairing is resolved by
+    /// that petname, and requests go by its key name (the daemon places an
+    /// unproved link by its key, never by a petname).
+    #[test]
+    fn a_petnamed_key_member_is_addressed_by_its_key_name() {
+        let (a, b) = ([0xa1; 32], [0xb2; 32]);
+        let known = known_from(&[rec("runner-1", a), rec("laptop", b)], &names(&["laptop"]), &[], &[a, b]);
+        assert_eq!(resolve_known("runner-1", &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
+        assert_eq!(resolve_known("Runner 1", &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
+        assert_eq!(resolve_known(&hex::encode(a), &known), Resolution::Unique("a1a1a1a1a1a1a1a1a1a1".into()));
+        // A paired device keeps its petname: its link proves it.
+        assert_eq!(resolve_known("laptop", &known), Resolution::Exact("laptop".into()));
+        assert_eq!(resolve_known(&hex::encode(b), &known), Resolution::Unique("laptop".into()));
+    }
+
+    #[test]
+    fn a_key_prefix_of_two_devices_is_refused() {
+        let mut a = [0x11; 32];
+        let mut b = [0x11; 32];
+        a[31] = 1;
+        b[31] = 2;
+        let known = known_from(&[], &[], &[], &[a, b]);
+        // Both have the same key name, so the key name alone is ambiguous too.
+        let kn = filament_peerloop::petname::key_name(&a);
+        assert!(matches!(resolve_known(&kn, &known), Resolution::Ambiguous(_)), "one name, two keys");
+        let err = resolve_arg_in(&hex::encode(a)[..40], &known).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);
+        // The full key is unique.
+        assert!(matches!(resolve_known(&hex::encode(b), &known), Resolution::Unique(_)));
     }
 
     #[test]

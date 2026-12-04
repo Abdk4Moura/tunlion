@@ -167,6 +167,12 @@ pub(crate) async fn up_cmd(
     shell_user: Option<String>,
     no_proxy_fallback: bool,
 ) -> Result<()> {
+    // A device that left its mesh (an ephemeral `down`) does not serve again
+    // from this config directory, with or without a key, by any way in (the
+    // verb, the first-run offer, a service). First, before anything starts.
+    if let Some(e) = crate::auth_keys::departed_refusal(crate::auth_keys::departed_at()) {
+        return Err(e);
+    }
     let UpMode {
         install,
         system,

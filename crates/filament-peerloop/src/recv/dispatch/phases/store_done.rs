@@ -1289,10 +1289,10 @@ async fn retire_cut_devices(
 ) -> usize {
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for (pid, l) in &conn.links {
-        let dk = l.identity_device_pub;
-        #[cfg(feature = "mesh")]
-        let dk = dk.or_else(|| l3_verified.get(pid).copied());
-        if dk.is_some_and(|k| cut_keys.contains(&k)) {
+        // Every key the link names, proved or merely claimed: a teardown
+        // errs toward closing (`access_gate::link_named_keys`).
+        let named: Vec<[u8; 32]> = crate::access_gate::link_named_keys(l).collect();
+        if named.iter().any(|k| cut_keys.contains(k)) {
             let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
             let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
             refusal.annotate(&mut f);
@@ -1344,13 +1344,14 @@ async fn evict_lapsed_devices(
 ) -> usize {
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for (pid, l) in &conn.links {
-        let dk = l.identity_device_pub;
-        #[cfg(feature = "mesh")]
-        let dk = dk.or_else(|| l3_verified.get(pid).copied());
-        if let Some((_, reason)) = dk.and_then(|k| lapsed.iter().find(|(lk, _)| *lk == k)) {
+        // Every key the link names, proved or merely claimed: a teardown
+        // errs toward closing (`access_gate::link_named_keys`).
+        let named: Vec<[u8; 32]> = crate::access_gate::link_named_keys(l).collect();
+        if let Some((_, reason)) = named.iter().find_map(|k| lapsed.iter().find(|(lk, _)| lk == k)) {
             let f = json!({
                 "type": crate::authkey_access::AUTHKEY_DENY_TYPE,
                 "reason": reason,
+                "code": crate::refusal::Code::MembershipEnded.as_wire(),
             });
             doomed.push((pid.clone(), l.shown().to_string(), f));
         }

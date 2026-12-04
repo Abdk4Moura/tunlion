@@ -255,6 +255,7 @@ fn locals(v: &Value) -> BTreeMap<Id, Local> {
                 explicit_only: b("explicit_only"),
                 admin_shell_open: b("admin_shell_open").unwrap_or(false),
                 local_only: b("local_only").unwrap_or(false),
+                left: l.get("left").map(time),
             };
             (d.clone(), local)
         })
@@ -315,7 +316,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 252, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 258, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");

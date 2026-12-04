@@ -129,7 +129,7 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
 pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
     match verified_name {
         Some(n) => n.to_string(),
-        None => hex::encode(&key[..10]),
+        None => crate::petname::key_name(key),
     }
 }
 
@@ -140,23 +140,18 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
     proven_name.map(sanitize_host)
 }
 
-/// Is `name` a device-key name: 20 to 64 hex characters (a key prefix)?
-pub fn is_key_name(name: &str) -> bool {
-    (20..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Which verified overlay peer a `<name>.mesh` dial means, from each verified
 /// peer's proved link name (if any) and overlay key: a proved name equal to
 /// `name`, or, for a key name, a key starting with it. A presence name never
 /// matches. `None` when nothing matches or more than one device does.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
     let want = sanitize_host(name);
-    let key_prefix = is_key_name(name).then(|| name.to_ascii_lowercase());
+
     let mut hit: Option<[u8; 32]> = None;
     for (proved, key) in peers {
         // DNS names are case-insensitive: `NAS` and `nas` are one name.
         let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = key_prefix.as_deref().is_some_and(|p| hex::encode(key).starts_with(p));
+        let by_key = crate::petname::key_name_matches(name, key);
         if !(by_name || by_key) {
             continue;
         }

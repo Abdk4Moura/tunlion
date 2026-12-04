@@ -158,6 +158,11 @@ pub struct LocalState {
     /// Setup completed all initial steps (genesis, mesh, enrolment, posture).
     #[serde(default)]
     pub setup_complete: bool,
+    /// When this device left its mesh: `tunlion down` on a device that joined
+    /// with an ephemeral auth key. Its own decisions treat its key membership
+    /// as ended from then on, whatever its store still holds.
+    #[serde(default)]
+    pub departed_at: Option<u64>,
 }
 
 impl LocalState {
@@ -330,6 +335,7 @@ pub fn bridge_store(
                 explicit_only: local_state.explicit_only,
                 admin_shell_open: local_state.admin_shell_open,
                 local_only: local_state.local_only,
+                left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
             },
         );
     }
@@ -678,11 +684,7 @@ pub fn member_keys(
 /// The one member whose device key starts with `name` (20 to 64 hex
 /// characters); `None` for any other name, no match, or more than one.
 pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let name = name.to_ascii_lowercase();
-    if !(20..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut hits = members.iter().filter(|k| device_id(k).starts_with(&name));
+    let mut hits = members.iter().filter(|k| crate::petname::key_name_matches(name, k));
     let first = *hits.next()?;
     hits.next().is_none().then_some(first)
 }

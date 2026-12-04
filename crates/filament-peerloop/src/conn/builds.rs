@@ -1340,6 +1340,7 @@ impl Conn {
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(&built.peer_id).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
+                announced_device_pub: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
@@ -1652,13 +1653,19 @@ impl Conn {
 
     /// The name a link-keyed reply (the `reach-pong` registry) may key this link
     /// by: a PROVEN `verified_name`, else the canonical current-store name of an
-    /// exact authenticated LAN DEVICE binding. Display/roster names are NEVER
-    /// used; a revoked, unbound or fleet link answers `None`.
+    /// exact authenticated LAN DEVICE binding, else the key name of the device
+    /// key the link authenticated (a key-joined device, placed by that name:
+    /// `link_manager::eligible`). Display/roster names are NEVER used; a
+    /// revoked, unbound or keyless link answers `None`.
     pub fn link_peer_name(&self, pid: &str) -> Option<String> {
         self.links
             .get(pid)
             .and_then(|l| l.verified_name.clone())
             .or_else(|| self.authenticated_lan_peer(pid))
+            .or_else(|| {
+                let l = self.links.get(pid)?;
+                crate::access_gate::peer_device_key(l).map(|k| crate::petname::key_name(&k))
+            })
     }
 
 
