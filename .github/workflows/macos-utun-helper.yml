@@ -42,7 +42,12 @@ env:
   MAC_NAME: mac-utun
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+
   linux-peer:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -81,6 +86,8 @@ jobs:
           retention-days: 14
 
   macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

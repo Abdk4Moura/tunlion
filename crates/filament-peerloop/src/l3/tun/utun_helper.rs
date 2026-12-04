@@ -230,7 +230,7 @@ mod shell {
             bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
         }
         std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
-        eprintln!("tunlion utun helper: serving uid {owner} on {SOCKET}");
+        eprintln!("network helper: serving uid {owner} on {SOCKET}");
         for conn in listener.incoming() {
             match conn {
                 Ok(s) => {

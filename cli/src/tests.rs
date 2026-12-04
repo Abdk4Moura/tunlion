@@ -3142,6 +3142,9 @@ fn printed_hints_name_verbs_that_exist() {
         .collect();
     // `tunlion <file>` is the bare-send form, and `tunlion --help` etc.
     valid.insert("--help".into());
+    // `utun-helper` is the macOS network helper's entry, routed in `main`
+    // before clap so the root process parses nothing else (utun_helper.rs).
+    valid.insert("utun-helper".into());
     // "tunlion" is also an ordinary noun in our own prose: "the tunlion
     // daemon", "local tunlion state", "no active tunlion mounts". These
     // are the words that legitimately follow it there. A NEW one trips this
