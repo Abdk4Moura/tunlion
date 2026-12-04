@@ -197,7 +197,7 @@ mod macos;
 // tested) everywhere; the socket and utun shell is macOS-only.
 pub mod utun_helper;
 #[cfg(target_os = "macos")]
-pub use macos::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, KernelTun};
+pub use macos::{add_addr, add_route, del_route, ensure_net_admin_for_l3, l3_blocker, l3_grant_pending, set_mesh_dns, KernelTun};
 
 #[cfg(target_os = "android")]
 mod android;

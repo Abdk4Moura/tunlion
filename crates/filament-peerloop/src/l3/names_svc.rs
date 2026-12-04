@@ -277,7 +277,14 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS: one volatile dynamic-store key naming the responder for the mesh
+/// domain (also a search domain), through the network helper when not root.
+#[cfg(target_os = "macos")]
+fn register(_dev: &str, mesh: Option<&str>) -> Result<(), String> {
+    super::tun::set_mesh_dns(mesh).map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn register(_dev: &str, _mesh: Option<&str>) -> Result<(), String> {
     Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
 }
