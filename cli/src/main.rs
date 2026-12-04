@@ -622,12 +622,8 @@ impl UiCapability {
                     anyhow::bail!("cancelled");
                 }
             } else {
-                use std::io::Write;
-                eprint!("{action} [y/N] ");
-                let _ = std::io::stderr().flush();
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line).ok();
-                if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                let line = prompt_line(&format!("{action} [y/N] ")).unwrap_or_default();
+                if !matches!(line.to_ascii_lowercase().as_str(), "y" | "yes") {
                     anyhow::bail!("cancelled");
                 }
             }
@@ -1209,13 +1205,26 @@ pub(crate) use dlog;
 
 
 
+/// Ask one line on stderr and return it trimmed. Esc and end of input are a
+/// cancel (an error); Ctrl-C exits 130 like the signal would.
 fn prompt_line(prompt: &str) -> Result<String> {
-    use std::io::Write;
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    answer_line(prompt, false)
+}
+
+/// [`prompt_line`] with nothing echoed, for secrets.
+pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
+    answer_line(prompt, true)
+}
+
+fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
+    match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
+        codeentry::LineAnswer::Line(line) => Ok(line.trim().to_string()),
+        codeentry::LineAnswer::Cancelled => Err(policy::cancelled()),
+        codeentry::LineAnswer::Interrupted => {
+            codeentry::leave_alt_screen();
+            exit_codes::interrupted_exit(exit_codes::INTERRUPTED)
+        }
+    }
 }
 
 fn command_arg(value: &str) -> String {

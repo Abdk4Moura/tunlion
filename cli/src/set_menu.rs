@@ -683,7 +683,8 @@ fn render_line(prompt: &str, text: &str, tone: Tone, steer: &str) {
 }
 
 fn ask_line(s: &Setting, current: &str) -> Result<Edited> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::event::{self, Event, KeyEventKind};
+    use codeentry::LineKey;
     let prompt = format!("{}: ", s.key);
     let mut text = current.to_string();
     let guard = codeentry::RawGuard::enable_inline()?;
@@ -694,22 +695,15 @@ fn ask_line(s: &Setting, current: &str) -> Result<Edited> {
         if k.kind == KeyEventKind::Release {
             continue;
         }
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Char('c') if ctrl => break Edited::Interrupted,
-            KeyCode::Char('\u{3}') => break Edited::Interrupted,
-            KeyCode::Char('u') if ctrl => text.clear(),
-            KeyCode::Backspace => {
-                text.pop();
-            }
-            KeyCode::Esc => break Edited::Back,
-            KeyCode::Enter => match settings::validate(s, &text) {
+        match codeentry::line_key(&mut text, &k) {
+            LineKey::Interrupt => break Edited::Interrupted,
+            LineKey::Cancel => break Edited::Back,
+            LineKey::Submit => match settings::validate(s, &text) {
                 Ok(v) if v == current => break Edited::Unchanged,
                 Ok(_) => break Edited::Value(text.trim().to_string(), false),
                 Err(_) => {}
             },
-            KeyCode::Char(c) if !c.is_control() && !ctrl && text.len() + c.len_utf8() <= 4096 => text.push(c),
-            _ => {}
+            LineKey::Edit => {}
         }
     };
     codeentry::write_frame("\r\x1b[2K");

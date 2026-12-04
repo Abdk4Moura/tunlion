@@ -111,19 +111,13 @@ pub(crate) fn recover_identity(
     } else if let Some(fd) = words_fd {
         read_owner_only_fd(fd)?
     } else if caps.interactive {
-        use crossterm::{execute, terminal};
-        let mut err = std::io::stderr();
-        execute!(
-            err,
-            terminal::EnterAlternateScreen,
-            terminal::Clear(terminal::ClearType::All)
-        )?;
+        crate::codeentry::enter_alt_screen()?;
         eprintln!("  Enter your 12 recovery words.");
         eprintln!(
             "  They remain visible while you correct them; this screen is cleared afterward."
         );
         let result = prompt_line("\n  words: ");
-        let _ = execute!(err, terminal::LeaveAlternateScreen);
+        crate::codeentry::leave_alt_screen();
         result?
     } else {
         bail!("non-interactive recovery requires --words-file <path> or --words-fd <fd>");

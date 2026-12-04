@@ -778,18 +778,8 @@ fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     norm_cand.starts_with(&norm_dir)
 }
 
-fn read_prompt_line(prompt: &str) -> Result<String> {
-    let mut err_out = std::io::stderr().lock();
-    err_out.write_all(prompt.as_bytes())?;
-    err_out.flush()?;
-    drop(err_out);
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
-}
-
 fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
-    let ans = read_prompt_line(prompt)?;
+    let ans = crate::prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
     }
@@ -864,7 +854,7 @@ pub(crate) fn sign_with_owner_auth(
             }
         }
         let words = Zeroizing::new(
-            crate::platform::read_secret_line("  Enter 12-word recovery phrase: ")?,
+            crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
         );
         let phrase = RecoveryPhrase::parse(&words)
             .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
@@ -1730,7 +1720,7 @@ pub(crate) async fn setup_cmd(
         ui::say("  1. Send files (recommended)  [default]");
         ui::say("  2. Files and shared folders");
         ui::say("  3. Everything, including shell (homelabs)");
-        let ans = read_prompt_line("  Choice [1]: ")?;
+        let ans = crate::prompt_line("  Choice [1]: ")?;
         if ans.is_empty() {
             Posture::Files
         } else {
@@ -1744,7 +1734,7 @@ pub(crate) async fn setup_cmd(
         let p = match phrase_file {
             Some(ref path) => read_phrase_input(path)?,
             None => {
-                let words = Zeroizing::new(crate::platform::read_secret_line(
+                let words = Zeroizing::new(crate::prompt_secret(
                     "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
                 )?);
                 RecoveryPhrase::parse(&words)
@@ -1788,7 +1778,7 @@ pub(crate) async fn setup_cmd(
             ui::critical(&format!("  {line}"));
         }
         ui::critical("");
-        let _ = read_prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
+        let _ = crate::prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
     }
 
     if let Some(ref n) = name {

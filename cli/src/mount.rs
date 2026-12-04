@@ -978,11 +978,7 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
 
                 if item_type == "device" {
                     println!();
-                    print!("  Remote path on {}: ", crate::ui::paint_when(crate::ui::stdout_color(), crate::ui::Tone::Bold, &name));
-                    std::io::stdout().flush()?;
-                    let mut remote = String::new();
-                    std::io::stdin().read_line(&mut remote)?;
-                    let remote = remote.trim().to_string();
+                    let remote = crate::prompt_line(&format!("  Remote path on {}: ", crate::ui::paint(crate::ui::Tone::Bold, &name)))?;
                     if remote.is_empty() {
                         bail!("remote path is required");
                     }
@@ -991,11 +987,8 @@ pub async fn interactive_mount_fancy(server: &str, relay: bool) -> Result<()> {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| name.clone());
-                    print!("  Local mount point [{}]: ", crate::ui::paint_when(crate::ui::stdout_color(), crate::ui::Tone::Dim, &default_local));
-                    std::io::stdout().flush()?;
-                    let mut local = String::new();
-                    std::io::stdin().read_line(&mut local)?;
-                    let local = if local.trim().is_empty() { 
+                    let local = crate::prompt_line(&format!("  Local mount point [{}]: ", crate::ui::paint(crate::ui::Tone::Dim, &default_local)))?;
+                    let local = if local.is_empty() { 
                         default_local 
                     } else { 
                         let p = local.trim().to_string();

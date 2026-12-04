@@ -269,11 +269,7 @@ pub(crate) fn ensure_user_key_inner() -> Result<(identity::UserKey, bool)> {
 fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
     use crossterm::{execute, terminal};
     let mut err = std::io::stderr();
-    execute!(
-        err,
-        terminal::EnterAlternateScreen,
-        terminal::Clear(terminal::ClearType::All)
-    )?;
+    crate::codeentry::enter_alt_screen()?;
     let result = (|| -> Result<()> {
         eprintln!(
             "{}",
@@ -326,7 +322,7 @@ fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
         }
         Ok(())
     })();
-    let _ = execute!(err, terminal::LeaveAlternateScreen);
+    crate::codeentry::leave_alt_screen();
     result
 }
 
@@ -621,9 +617,11 @@ pub(crate) async fn init_experience(
         // `init --yes` from a pipe to "install a service", which is how the
         // capability harness (two piped `init --yes` at setup) started hanging
         // on macOS and Windows.
+        // Esc declines: it never installs a service.
         caps.yes
-            || !prompt_line("  Stay available in the background? [Y/n]: ")?
-                .eq_ignore_ascii_case("n")
+            || prompt_line("  Stay available in the background? [Y/n]: ")
+                .map(|answer| !answer.eq_ignore_ascii_case("n"))
+                .unwrap_or(false)
     } else {
         false
     };
