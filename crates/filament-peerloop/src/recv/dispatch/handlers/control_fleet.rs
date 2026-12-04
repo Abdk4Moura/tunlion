@@ -406,11 +406,28 @@ impl RecvLoop<'_> {
                         // Two siblings that dialed each other over local
                         // discovery hold two links: keep the one the lower
                         // device key dialed, on both ends (#932).
-                        if let Some(mine) = ports.identity.local_device_cert() {
-                            for dup in crate::lan_glue::lan_duplicates_for(conn, &mine.device_pub, &ok.device_pub) {
-                                log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
-                                conn.drop_link(&dup);
-                            }
+                        // A dropped link leaves the way the revoked arm above
+                        // makes one leave: its fleet state and any sync task
+                        // go with it. If the link this hello came over is the
+                        // one dropped, nothing below applies to it.
+                        let dups = ports
+                            .identity
+                            .local_device_cert()
+                            .map(|mine| crate::lan_glue::lan_duplicates_for(conn, &mine.device_pub, &ok.device_pub))
+                            .unwrap_or_default();
+                        let dropped_self = dups.contains(&pid);
+                        for dup in dups {
+                            log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
+                            fleet_pending.remove(&dup);
+                            fleet_verified.remove(&dup);
+                            fleet_standing.forget(&dup);
+                            fleet_deferred_offers.retain(|(p, _, _)| p != &dup);
+                            // Drop first: its close releases a sync task parked in a write.
+                            conn.drop_link(&dup);
+                            sync_tasks.cancel_sync_for_pid(&dup, log.as_ref()).await;
+                        }
+                        if dropped_self {
+                            return;
                         }
                         // Overwritten below by the fresh-hello decision.
                         let mut fhello_outcome =

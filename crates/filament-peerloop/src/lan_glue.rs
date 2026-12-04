@@ -265,6 +265,30 @@ pub const LAN_FLEET_VERIFY_DEADLINE: Duration = Duration::from_secs(30);
 /// fleet secret is held by every member, a former one included, so holding
 /// it may open links but must not open them without limit.
 pub const LAN_UNVERIFIED_PER_ADDR: usize = 4;
+/// Unverified fleet-keyed LAN links held at once from all addresses. A host
+/// with many addresses (an IPv6 /64 is one source here, see
+/// [`source_bucket`]) or many hosts must not hold the listener open without
+/// limit either.
+pub const LAN_UNVERIFIED_TOTAL: usize = 16;
+
+/// The source an unverified link is counted against: an IPv4 address (a
+/// v4-mapped v6 is its v4), or an IPv6 /64, which one host can fill with
+/// addresses at will. Pure.
+pub fn source_bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+/// May one more unverified fleet link from `bucket` be held, given how many
+/// are held from it and in all? Pure.
+pub fn admit_unverified(from_bucket: usize, total: usize) -> bool {
+    from_bucket < LAN_UNVERIFIED_PER_ADDR && total < LAN_UNVERIFIED_TOTAL
+}
 
 /// A LAN link that only the fleet secret opened and whose fleet-hello has not
 /// verified: no pair-device binding, not pair-proven, and no certificate
@@ -285,23 +309,30 @@ pub fn lan_fleet_overdue(link: &crate::conn::Link, now: Instant) -> bool {
             .is_some_and(|t| now.saturating_duration_since(t) >= LAN_FLEET_VERIFY_DEADLINE)
 }
 
-/// Unverified fleet-keyed LAN links whose far end is at `ip`.
-fn unverified_lan_fleet_from(conn: &Conn, ip: IpAddr) -> usize {
-    conn.links
-        .values()
-        .filter(|l| is_unverified_lan_fleet(l))
-        .filter(|l| l.transport.as_ref().and_then(|t| t.remote_addr()).is_some_and(|a| a.ip().to_canonical() == ip.to_canonical()))
-        .count()
+/// Unverified fleet-keyed LAN links: from `ip`'s source bucket, and in all.
+fn unverified_lan_fleet_counts(conn: &Conn, ip: IpAddr) -> (usize, usize) {
+    let bucket = source_bucket(ip);
+    let mut from = 0;
+    let mut total = 0;
+    for l in conn.links.values().filter(|l| is_unverified_lan_fleet(l)) {
+        total += 1;
+        if l.transport.as_ref().and_then(|t| t.remote_addr()).is_some_and(|a| source_bucket(a.ip()) == bucket) {
+            from += 1;
+        }
+    }
+    (from, total)
 }
 
 /// Handle `Ev::Lan(Linked)` the same way in every loop: seed, then announce
 /// the transport as `Ev::DirectReady`, which starts its reader only after the
 /// ready event is queued (the order `UnreadTransport` exists to keep). An
-/// inbound fleet-keyed link past the per-address cap is closed unread.
+/// inbound fleet-keyed link past the per-source or the total cap is closed
+/// unread.
 pub fn on_linked(conn: &mut Conn, tx: &UnboundedSender<Ev>, ev: LanEvent, log: &dyn crate::host::LogSink) {
     if let LanEvent::Linked { pid, name, secret, fleet, attempt, transport, remote, dialer } = ev {
-        if fleet && !dialer && unverified_lan_fleet_from(conn, remote.ip()) >= LAN_UNVERIFIED_PER_ADDR {
-            log.debug(&format!("lan: refused a fleet link from {remote}: {LAN_UNVERIFIED_PER_ADDR} unverified already"));
+        let (from, total) = unverified_lan_fleet_counts(conn, remote.ip());
+        if fleet && !dialer && !admit_unverified(from, total) {
+            log.debug(&format!("lan: refused a fleet link from {remote}: {from} unverified from its source, {total} in all"));
             transport.transport().force_close();
             return;
         }
@@ -332,13 +363,16 @@ pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<Stri
 }
 
 /// The LAN links to the verified sibling `device_pub` this end should drop
-/// ([`lan_duplicates`]), given our own certificate key.
+/// ([`lan_duplicates`]), given our own certificate key. Only links on which
+/// that key is PROVEN count: a link that merely carries the key unproven is
+/// neither kept nor dropped here.
 pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
     let mut links: Vec<(String, bool)> = conn
         .links
         .iter()
         .filter(|(_, l)| {
             l.direct_route == lan::ROUTE_LAN
+                && l.identity_binding == filament_cap::capability::BindingStrength::Proven
                 && l.identity_device_pub.as_ref() == Some(device_pub)
                 && l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead())
         })
@@ -428,6 +462,25 @@ pub fn keys(host: &dyn crate::host::HostServices, fleet_rv: Option<String>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #965 review: unverified fleet links are capped per source and in all,
+    /// and a source is an IPv4 address or an IPv6 /64.
+    #[test]
+    fn unverified_fleet_links_are_capped_per_source_and_in_all() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(source_bucket(a), source_bucket(b), "one /64 is one source");
+        assert_ne!(source_bucket(a), source_bucket(c));
+        let v4: IpAddr = "192.168.1.4".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.168.1.4".parse().unwrap();
+        assert_eq!(source_bucket(mapped), v4);
+        assert_eq!(source_bucket(v4), v4);
+        assert!(admit_unverified(LAN_UNVERIFIED_PER_ADDR - 1, 0));
+        assert!(!admit_unverified(LAN_UNVERIFIED_PER_ADDR, 0));
+        assert!(!admit_unverified(0, LAN_UNVERIFIED_TOTAL));
+        assert!(admit_unverified(0, LAN_UNVERIFIED_TOTAL - 1));
+    }
 
     /// #932 review: two siblings that dialed each other hold two links each;
     /// both keep the one the lower key dialed and drop the other, and a side
