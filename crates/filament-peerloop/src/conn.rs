@@ -958,6 +958,8 @@ pub struct StoreView {
 #[derive(Debug, Clone)]
 pub struct IdentityFacts {
     pub cert: Option<filament_id::DeviceCert>,
+    /// The record's key is proven on each link, never inferred from it.
+    pub proves_key: bool,
     pub ceiling: Option<Vec<String>>,
     pub principal: Option<crate::host::PersistedPrincipal>,
 }
@@ -986,7 +988,8 @@ impl StoreView {
             .map(|(name, _)| {
                 let cert = host.device_cert_for(name);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal })
+                let proves_key = host.device_proves_key(name);
+                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);

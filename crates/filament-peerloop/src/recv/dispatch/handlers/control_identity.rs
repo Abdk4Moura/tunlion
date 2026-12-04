@@ -118,7 +118,7 @@ impl RecvLoop<'_> {
     }
 
     /// `Some("identity-expose")`.
-    pub(in crate::recv::dispatch) fn on_identity_expose(
+    pub(in crate::recv::dispatch) async fn on_identity_expose(
         &mut self,
         pid: String,
         v: Value,
@@ -158,8 +158,17 @@ impl RecvLoop<'_> {
         // writes: off the loop, in order (StoreLane). The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
+        // A link-bound (0x03) proof signs this link's DTLS fingerprints.
+        let fps = match conn.link(&pid) {
+            Some(l) => match &l.peer {
+                Some(p) => p.fingerprints().await,
+                None => None,
+            },
+            None => None,
+        };
+        let link_fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
         if let Some(cert) =
-            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces)
+            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
             let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();

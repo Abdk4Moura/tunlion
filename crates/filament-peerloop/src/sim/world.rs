@@ -484,6 +484,7 @@ impl RecvIdentity for SimIdentity {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<filament_id::DeviceCert> {
         let (_, m) = self.prover()?;
         match crate::recv::identity::verify_expose(
@@ -492,6 +493,7 @@ impl RecvIdentity for SimIdentity {
             v,
             identity_nonces,
             Some(m.device_pub()),
+            link_fps,
         ) {
             Ok(cert) => Some(cert),
             Err(why) => {

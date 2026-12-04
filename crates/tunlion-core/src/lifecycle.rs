@@ -276,7 +276,7 @@ impl Core {
         let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&self.dir)
             .map_err(|e| CoreError::Config(e.to_string()))?;
         let signed = if grant {
-            filament_peerloop::access_gate::grant_here_in(&mut ps, self_key, &sign, subject, verb, None)
+            filament_peerloop::access_gate::grant_here_in(&mut ps, self_key, &sign, subject, verb, None, now)
                 .map_err(CoreError::Config)?;
             true
         } else {

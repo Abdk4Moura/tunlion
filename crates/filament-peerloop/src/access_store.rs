@@ -409,7 +409,14 @@ fn convert_target(t: &Target) -> AccessTarget {
     }
 }
 
-fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
+/// A wire grant as the engine's. A grant naming a pair this store does not
+/// hold as a pair converts to nothing (fail closed): it never reads as a
+/// grant made under no introduction.
+fn convert_grant(store: &Store, g: &Grant, signer: AccessSigner, creds: &BTreeSet<PublicKey>) -> Option<AccessGrant> {
+    let intro = match &g.intro {
+        None => None,
+        Some(h) => Some(resolve_pair(store, h, creds)?),
+    };
     let verb = match g.verb {
         GrantVerb::Use(v) => AccessGrantVerb::Use(convert_verb(v)),
         GrantVerb::Connect => AccessGrantVerb::Connect,
@@ -420,8 +427,27 @@ fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
         verb,
         target: convert_target(&g.target),
         until: to_time(g.until),
+        intro,
         signer,
     })
+}
+
+fn pair_of(signer_pk: &PublicKey, subject: &DeviceKey, until: Option<Time>, introduced_by: &Option<DeviceKey>, signer: AccessSigner) -> Option<tunlion_access::Pair> {
+    let target = signer_pk.device_key()?;
+    Some(tunlion_access::Pair {
+        target: device_id(&target),
+        subject: device_id(subject),
+        until: to_time(until),
+        introduced_by: introduced_by.as_ref().map(device_id),
+        signer,
+    })
+}
+
+fn resolve_pair(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Pair> {
+    let s = store.get(h)?;
+    let Object::Pair { subject, until, introduced_by } = &s.object else { return None };
+    let signer = signer_for(&s.signer, Kind::Pair, creds)?;
+    pair_of(&s.signer, subject, *until, introduced_by, signer)
 }
 
 fn resolve_freeze(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Freeze> {
@@ -435,8 +461,8 @@ fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
     let s = store.get(h)?;
     let signer = signer_for(&s.signer, s.object.kind(), creds)?;
     match &s.object {
-        Object::Grant(g) => convert_grant(g, signer),
-        Object::Answer { scope: Some(g), .. } => convert_grant(g, signer),
+        Object::Grant(g) => convert_grant(store, g, signer, creds),
+        Object::Answer { scope: Some(g), .. } => convert_grant(store, g, signer, creds),
         _ => None,
     }
 }
@@ -503,14 +529,7 @@ fn convert_object(
             signer,
         }),
         Object::Pair { subject, until, introduced_by } => {
-            let target = signer_pk.device_key()?;
-            Some(AccessObject::Pair {
-                target: device_id(&target),
-                subject: device_id(subject),
-                until: to_time(*until),
-                introduced_by: introduced_by.as_ref().map(device_id),
-                signer,
-            })
+            Some(AccessObject::Pair(pair_of(signer_pk, subject, *until, introduced_by, signer)?))
         }
         Object::Publish { service, port } => {
             let dev = signer_pk.device_key()?;
@@ -521,7 +540,7 @@ fn convert_object(
                 signer,
             })
         }
-        Object::Grant(g) => Some(AccessObject::Grant(convert_grant(g, signer)?)),
+        Object::Grant(g) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
         Object::Revoke { grant } => Some(AccessObject::Revoke {
             grant: resolve_grant(store, grant, creds)?,
             signer,
@@ -616,7 +635,7 @@ fn convert_object(
         }
         Object::Answer { request, scope: Some(g) } => {
             match store.get(request).map(|s| &s.object) {
-                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(g, signer)?)),
+                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
                 _ => None,
             }
         }
@@ -3734,6 +3753,7 @@ mod tests {
         let shell_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Group("laptops".into()),
                 verb: GrantVerb::Use(Verb::Shell),
                 target: Target::Group("servers".into()),
@@ -3744,12 +3764,10 @@ mod tests {
         pstore.insert_signed(&shell_grant).unwrap();
 
         // Batch: Publish + Grant connect for guest (Pair + Publish + Connect).
-        pstore
-            .insert_signed(&sign_ed(
-                &srv_kp,
-                Object::Pair { subject: guest_dev, until: Some(20_000), introduced_by: None },
-            ))
-            .unwrap();
+        let guest_pair =
+            sign_ed(&srv_kp, Object::Pair { subject: guest_dev, until: Some(20_000), introduced_by: None });
+        let guest_pair_hash = guest_pair.hash();
+        pstore.insert_signed(&guest_pair).unwrap();
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
@@ -3760,6 +3778,7 @@ mod tests {
             .insert_signed(&sign_ed(
                 &srv_kp,
                 Object::Grant(Grant {
+                    intro: Some(guest_pair_hash),
                     from: Grantee::Device(guest_dev),
                     verb: GrantVerb::Connect,
                     target: Target::Service(srv_dev, "jellyfin".into()),
@@ -3805,6 +3824,7 @@ mod tests {
             .insert_signed(&sign_ed(
                 &srv_kp,
                 Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Connect,
                     target: Target::Service(srv_dev, "metrics".into()),
@@ -3886,6 +3906,7 @@ mod tests {
         let u_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(u_dev),
                 verb: GrantVerb::Use(Verb::Folders),
                 target: Target::Device(srv_dev),
@@ -4254,6 +4275,7 @@ mod tests {
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(mac_dev),
                 verb: GrantVerb::Use(Verb::Shell),
                 target: Target::Device(srv_dev),
@@ -4530,6 +4552,7 @@ mod tests {
         let real_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(a_dev),
                 verb: GrantVerb::Use(Verb::Files),
                 target: Target::Device(a_dev),

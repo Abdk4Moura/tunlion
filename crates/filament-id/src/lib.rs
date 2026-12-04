@@ -573,6 +573,32 @@ pub fn possession_msg_legacy(confirm_mac: &[u8], device_pub: &[u8; 32]) -> Vec<u
     v
 }
 
+/// The `0x03` (link) possession binding: both DTLS fingerprints of the link the
+/// proof travels on, and the verifier's nonce. A proof made for one link (and
+/// one challenge) verifies on no other. Fingerprints are uppercased and sorted,
+/// so both ends compute the same value.
+///
+/// SHA-256("filament-identity-link-binding-v1\0" || u32be len(lo) || lo ||
+/// u32be len(hi) || hi || nonce)
+pub fn link_binding(fp_a: &str, fp_b: &str, nonce: &[u8; 32]) -> [u8; 32] {
+    use sha2_pake::Digest;
+    let a = fp_a.trim().to_ascii_uppercase();
+    let b = fp_b.trim().to_ascii_uppercase();
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut h = Sha256::new();
+    h.update(LINK_BINDING_LABEL);
+    h.update((lo.len() as u32).to_be_bytes());
+    h.update(lo.as_bytes());
+    h.update((hi.len() as u32).to_be_bytes());
+    h.update(hi.as_bytes());
+    h.update(nonce);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
+const LINK_BINDING_LABEL: &[u8] = b"filament-identity-link-binding-v1\0";
+
 /// Compute SHA-256 of canonical caps string (for possession binding).
 pub fn caps_digest(caps_canon: &str) -> [u8; 32] {
     use sha2_pake::{Digest, Sha256};

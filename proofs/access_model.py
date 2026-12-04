@@ -542,11 +542,20 @@ class Engine:
             return self.lo_decide(t, s, arg)[1]
         return verb, arg
 
+    def intro_held(self, g):
+        """A grant naming an introduction counts only if that pair is held and
+        signed by the device it names as target (on the wire the target IS the
+        signer); one naming anything else is not a grant this device holds."""
+        p = intro_of(g)
+        return p is None or (p in self.set and p[0] == "pair" and p[-1] == p[1])
+
     def matching(self, t, s, verb, arg):
         if verb == "connect":
             arg = self.lo_service(t, arg)
         svc = arg if verb == "connect" else None
         for g in self.of("grant"):
+            if not self.intro_held(g) and MUTANT != "grant-any-intro":
+                continue
             if not self.verb_matches(g[2], verb, t, arg):
                 continue
             if not self.from_matches(g[1], s) or not self.to_matches(g[3], t, svc):
@@ -691,7 +700,7 @@ class Engine:
                 continue
             if not self.from_matches(g[1], s) or not self.to_matches(g[3], t, None):
                 continue
-            if not self.signer_may(g[-1], t) or g in self.revoked:
+            if not self.signer_may(g[-1], t) or g in self.revoked or not self.intro_held(g):
                 continue
             if self.grant_end(g, t, s) > self.now:
                 return True
@@ -743,7 +752,7 @@ def random_action(rng, objs, now, thief, passkeys):
         if verb == "route":
             verb = "route:" + rng.choice(("192.168.1.0/24", "0.0.0.0/0", "100.64.0.0/10"))
         sg = rng.choice((t, t, rng.choice(OWN), rng.choice(creds)))
-        pairs = [o for o in objs if o[0] == "pair" and frm == ("dev", o[2]) and o[1] == t]
+        pairs = [o for o in objs if o[0] == "pair" and frm == ("dev", o[2]) and o[1] == t and o[-1] == t]
         if pairs:
             return ("obj", ("grant", frm, verb, tgt, until, pairs[-1], sg))
         return ("obj", ("grant", frm, verb, tgt, until, sg))

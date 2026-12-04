@@ -590,7 +590,7 @@ impl<'a> Engine<'a> {
     fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
-            let Object::Pair { target, subject, until, signer, .. } = o else { continue };
+            let Object::Pair(Pair { target, subject, until, signer, .. }) = o else { continue };
             let Signer::Device(sd) = signer else { continue };
             if subject != s || !self.device_ok(sd) {
                 continue;
@@ -599,16 +599,7 @@ impl<'a> Engine<'a> {
                 best = best.max(*until);
             }
         }
-        for m in self.link_member(s) {
-            let links = self.objs.iter().filter_map(|o| match o {
-                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
-                _ => None,
-            });
-            if let Some(l) = links.max() {
-                best = best.max(l.min(self.mesh_until));
-            }
-        }
-        best
+        best.max(self.link_until(s))
     }
 
     // --- grants ---
@@ -690,13 +681,57 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// How long `s` stays introduced to `t` through a mesh link (0: not linked).
+    fn link_until(&self, s: &str) -> Time {
+        let mut best = 0;
+        for m in self.link_member(s) {
+            let links = self.objs.iter().filter_map(|o| match o {
+                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
+                _ => None,
+            });
+            if let Some(l) = links.max() {
+                best = best.max(l.min(self.mesh_until));
+            }
+        }
+        best
+    }
+
+    /// How long the pair `p` introduces `s` to `t`: a held pair, signed by
+    /// `t`, of `s`. 0 for anything else, so a grant made under it rests on
+    /// nothing.
+    fn pair_until(&self, p: Option<&Pair>, t: &str, s: &str) -> Time {
+        let Some(p) = p else { return 0 };
+        let by_t = matches!(&p.signer, Signer::Device(d) if d == t);
+        if p.target != t || p.subject != s || !by_t || !self.device_ok(t) {
+            return 0;
+        }
+        if !self.objs.iter().any(|o| matches!(o, Object::Pair(h) if h == p)) {
+            return 0;
+        }
+        p.until
+    }
+
+    /// A grant naming an introduction counts only if that pair is held and
+    /// signed by the device it names as target; one naming anything else is
+    /// not a grant this device holds (the store drops it the same way).
+    fn intro_held(&self, g: &Grant) -> bool {
+        let Some(p) = &g.intro else { return true };
+        matches!(&p.signer, Signer::Device(d) if *d == p.target)
+            && self.objs.iter().any(|o| matches!(o, Object::Pair(h) if h == p))
+    }
+
     fn grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
+        let intro = g.intro.as_ref();
         let base = match self.shares_mesh(t, s) {
             Some(Inside::Own) => self.member_until(s),
             Some(Inside::Linked) => FOREVER,
-            None => self.intro_until(t, s),
+            None => self.link_until(s).max(self.pair_until(intro, t, s)),
         };
         let mut end = g.until.min(base);
+        if intro.is_some() {
+            // it ends with the introduction it was made under
+            end = end.min(self.pair_until(intro, t, s));
+        }
         if !matches!(&g.signer, Signer::Device(d) if d == t) {
             end = end.min(self.mesh_until);
         }
@@ -749,7 +784,8 @@ impl<'a> Engine<'a> {
         };
         self.objs.iter().filter_map(move |o| match o {
             Object::Grant(g)
-                if self.verb_matches(&g.verb, ask, t)
+                if self.intro_held(g)
+                    && self.verb_matches(&g.verb, ask, t)
                     && self.from_matches(&g.from, s)
                     && self.to_matches(&g.target, t, svc)
                     && self.signer_may(&g.signer, t) =>
@@ -981,6 +1017,7 @@ impl<'a> Engine<'a> {
                     && self.from_matches(&g.from, s)
                     && self.to_matches(&g.target, t, None)
                     && self.signer_may(&g.signer, t)
+                    && self.intro_held(g)
                     && !self.is_revoked(g)
                     && self.grant_end(g, t, s) > self.now
             }

@@ -143,7 +143,20 @@ fn grant(a: &[Value]) -> Grant {
         _ if v.starts_with("route:") => GrantVerb::Route(v["route:".len()..].parse().unwrap()),
         _ => GrantVerb::Use(verb(v)),
     };
-    Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), signer: signer(&a[5]) }
+    // ("grant", frm, verb, tgt, until, s) or, made under a pair,
+    // ("grant", frm, verb, tgt, until, intro, s)
+    let intro = (a.len() == 7).then(|| pair(a[5].as_array().unwrap()));
+    Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), intro, signer: signer(a.last().unwrap()) }
+}
+
+fn pair(a: &[Value]) -> Pair {
+    Pair {
+        target: st(&a[1]),
+        subject: st(&a[2]),
+        until: time(&a[3]),
+        introduced_by: a[4].as_str().map(String::from),
+        signer: signer(a.last().unwrap()),
+    }
 }
 
 /// `H(items)` in the model: sha256 of `json.dumps(items, sort_keys=True)`,
@@ -190,13 +203,7 @@ fn object(v: &Value) -> Option<Object> {
         "link" => Object::Link { mesh: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "lmember" => Object::LinkMember { device: st(&a[1]), mesh: st(&a[2]) },
         "lenrol" => Object::LinkEnrol { device: st(&a[1]), mesh: st(&a[2]) },
-        "pair" => Object::Pair {
-            target: st(&a[1]),
-            subject: st(&a[2]),
-            until: time(&a[3]),
-            introduced_by: a[4].as_str().map(String::from),
-            signer: signer(last),
-        },
+        "pair" => Object::Pair(pair(a)),
         "publish" => {
             let (d, svc) = (st(&a[1]), st(&a[2]));
             let port = service_port(&d, &svc);

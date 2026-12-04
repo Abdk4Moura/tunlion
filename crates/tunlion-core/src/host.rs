@@ -198,6 +198,10 @@ impl HostServices for CoreHost {
         self.store.device_cert_for(name)
     }
 
+    fn device_proves_key(&self, name: &str) -> bool {
+        self.store.device_proves_key(name)
+    }
+
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         let record = self
             .store
@@ -524,9 +528,10 @@ impl RecvIdentity for CoreIdentity {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert> {
         self.identity
-            .verify_identity_expose(conn, pid, v, identity_nonces)
+            .verify_identity_expose(conn, pid, v, identity_nonces, link_fps)
     }
     fn record_exposed_identity(
         &self,

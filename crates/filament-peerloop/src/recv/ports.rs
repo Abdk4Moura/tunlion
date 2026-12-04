@@ -161,6 +161,7 @@ pub trait RecvIdentity: Send + Sync {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert>;
     /// The durable side of a verified proof: store the provisional identity
     /// record for link `pid`, read the principal the device records give
@@ -616,6 +617,7 @@ pub mod test_support {
             _: &str,
             _: &Value,
             _: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+            _: Option<(&str, &str)>,
         ) -> Option<DeviceCert> {
             fail()
         }

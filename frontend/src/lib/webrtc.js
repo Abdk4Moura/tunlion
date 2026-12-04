@@ -12,6 +12,7 @@
 //   failed       -> connection/transfer error
 import { log } from './log.js'
 import * as linkdiag from './linkdiag.js'
+import { answerChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -857,11 +858,13 @@ export class PeerLink {
   _onControl(msg) {
     switch (msg.type) {
       case 'identity-nonce-challenge':
-        // A code ceremony asks the sender to prove a device certificate. The
-        // browser holds no certificate, so answer explicitly. The CLI can then
-        // classify this peer as an anonymous code transfer instead of leaving
-        // identity Pending until the code's hold expires.
-        this._control({ type: 'identity-unavailable', nonce: msg.nonce })
+        // The device asks this browser to prove its device key on THIS link:
+        // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
+        // that holds no key answers so explicitly, and the device treats it
+        // as an anonymous code transfer peer instead of waiting for a proof.
+        answerChallenge(msg, this.fingerprints())
+          .then((reply) => this._control(reply))
+          .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))
         return
       case 'caps':
         this.peerShell = !!msg.shell

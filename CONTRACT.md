@@ -434,11 +434,42 @@ may carry direct candidates, but it never supplies that secret.
   possession proof remains a failure. A browser that predates the marker (an
   older cached page) sends no kind, so it keeps the old native classification
   and warning until it reloads; `direct:false` is never used as a substitute.
-- A browser has no device key, so it cannot join a fleet. A CLI `add` that asked
-  for "another device I own" and completes with a browser is a successful
-  pairing for files and shell, not a failed enrolment: it exits 0 and says that
-  a browser cannot join the fleet. A native peer that offers no key, or offers
-  one that does not prove possession, still fails.
+- A browser is a device with a key (below, "Browser device keys"), but it
+  cannot join a fleet. A CLI `add` that asked for "another device I own" and
+  completes with a browser is a successful pairing, not a failed enrolment: it
+  exits 0 and says that a browser cannot join the fleet. A native peer that
+  offers no key, or offers one that does not prove possession, still fails.
+
+### Browser device keys
+
+- A browser holds one Ed25519 device key, made with WebCrypto as
+  non-extractable and kept in IndexedDB (`frontend/src/lib/deviceKey.js`). It
+  travels as a self-certificate (`userPub == devicePub`), which names the key
+  and grants nothing: what the browser may do on a device is that device's
+  engine decision, from the `Pair` and grants a pairing by code made for the
+  key. Clearing site data makes a new key, a new device that starts with
+  nothing. Ed25519 only (Chrome and Edge 137+, Firefox 129+, Safari 17+); a
+  browser without it holds no key, answers `identity-unavailable`, and is
+  refused by every device.
+- **Proof on every link, bound to the link.** To `identity-nonce-challenge`
+  `{nonce, receiver_device_pub}` the browser answers `identity-expose`
+  `{v:2, binding_type:3, nonce, cert, possession_sig}`: a signature over
+  `filament_id::possession_msg(0x03, link_binding, scope User, caps "transfer",
+  cert hash, its key, receiver key)`, where `link_binding =
+  SHA-256("filament-identity-link-binding-v1\0" || u32be len(lo) || lo ||
+  u32be len(hi) || hi || nonce)` over both DTLS fingerprints of the link
+  (uppercased, sorted). A proof verifies on no other link and for no other
+  challenge. Vectors: `proofs/browser_key_vectors.json`.
+- **Pairing.** After the PAKE confirmation (which binds the same two
+  fingerprints), `add`/`pair` challenges its browser partner over signaling and
+  does not complete until the key is proven (15 s), else it fails and stores
+  nothing. It then records the browser's certificate with `provesKey: true`
+  and signs a `Pair` for the key and, made under it, a grant for each verb of
+  `--allow` (default files), all ending together: `--expires`, else 24 h. A
+  native outsider pair is recorded the same way (default 24 h).
+- **Never inferred.** A record marked `provesKey` is never resolved from its
+  stored certificate after a pair proof: the pair secret is readable by the
+  page and the key is not, so only a link that proved the key has it.
 
 Thus "first contact rides WebRTC" is correct for first contact with an unknown
 peer, and is required by the authentication order. It is not a statement that
@@ -1399,7 +1430,13 @@ device's local settings or switches.
   owner proof.
 - A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
   rests on; owner-proof objects end with the mesh; a device's own pairs and
-  grants do not end with the mesh.
+  grants do not end with the mesh. A grant belongs to the introduction it was
+  made under: a `Grant` names that `Pair` by hash (`intro`) and ends with it,
+  and an outsider is allowed by a grant only when the grant names a live pair,
+  signed by the target, of that subject. A new introduction (pairing again,
+  same key or new) starts with only the grants made under it and never revives
+  an older one; a grant naming a pair the store does not hold is not a grant
+  (model: INTRO, mutant `grant-any-intro`).
 - A6 **No automatic chaining.** An outsider reaches a device only through a
   pair that device signed (direct or `introduced_by`), or a mesh link made with
   owner proof.
