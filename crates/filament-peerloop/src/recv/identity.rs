@@ -98,7 +98,11 @@ impl IdentityService {
     /// The one invalid-expose drop path: one user-visible line per
     /// `(pid, why)` for this instance, plus a debug line for every occurrence.
     fn reject_expose(&self, pid: &str, why: &'static str) -> bool {
-        self.note_drop(pid, why);
+        // A second answer to a challenge already settled (a device answers
+        // every challenge it gets) is routine: debug only.
+        if why != NO_CHALLENGE_HELD {
+            self.note_drop(pid, why);
+        }
         self.log
             .debug(&format!("identity-expose dropped for {pid}: {why}"));
         false
@@ -611,6 +615,9 @@ impl IdentityService {
     }
 }
 
+/// The refusal for an answer with no challenge held on its link.
+pub const NO_CHALLENGE_HELD: &str = "no challenge is held for this link (proof arrived on a different link?)";
+
 /// How long a self-certificate made for one proof lives.
 pub const SELF_CERT_TTL_SECS: u64 = 24 * 3600;
 
@@ -668,7 +675,7 @@ pub fn verify_expose(
     link_fps: Option<(&str, &str)>,
 ) -> std::result::Result<DeviceCert, &'static str> {
     let Some((held_nonce, _ts, _held_recv_dpub)) = identity_nonces.get(pid) else {
-        return Err("no challenge is held for this link (proof arrived on a different link?)");
+        return Err(NO_CHALLENGE_HELD);
     };
     let cert = check_expose(v, held_nonce, own_dpub, link_fps)?;
     // A fleet-admitted sibling link may only be proven by the key it was
