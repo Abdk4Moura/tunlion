@@ -756,3 +756,144 @@ fn peer_observed_address_supersedes_whoami() {
         );
     });
 }
+
+/// A quinn client config as a build without the hybrid group makes it: ring's
+/// default groups (X25519, P-256, P-384) and protocol versions.
+fn classical_client_config() -> quinn::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(handshake::AcceptAnyCert(provider)))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap()))
+}
+
+/// A quinn server config as a build without the hybrid group makes it.
+fn classical_server_config() -> quinn::ServerConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let ck = rcgen::generate_simple_self_signed(vec!["filament-direct".to_string()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(ck.cert.der().clone())], key.into())
+        .unwrap();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap()))
+}
+
+/// Dial `server` from a fresh endpoint with `client`, both ends driven, bounded.
+async fn dial_once(
+    server: quinn::ServerConfig,
+    client: quinn::ClientConfig,
+) -> (Result<quinn::Connection, quinn::ConnectionError>, Result<quinn::Connection, quinn::ConnectionError>) {
+    let acc = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).expect("acceptor");
+    let addr = acc.local_addr().unwrap();
+    let dial = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("dialer");
+    let run = async {
+        tokio::join!(
+            async { dial.connect_with(client, addr, "filament-direct").expect("connect").await },
+            async { acc.accept().await.expect("accept").await },
+        )
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), run)
+        .await
+        .expect("dial_once: the handshake neither completed nor failed within 20s")
+}
+
+#[tokio::test]
+async fn direct_links_negotiate_the_hybrid_group() {
+    let (d, a) = dial_once(server_config().unwrap(), client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(negotiated_group(&d), Some(rustls::NamedGroup::X25519MLKEM768));
+    assert_eq!(negotiated_group(&a), Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
+#[tokio::test]
+async fn the_pairing_carrier_negotiates_the_hybrid_group() {
+    let (d, a) = dial_once(server_config_lan().unwrap(), pair_client_config().unwrap()).await;
+    let (d, a) = (d.expect("dialer handshake"), a.expect("acceptor handshake"));
+    assert_eq!(negotiated_group(&d), Some(rustls::NamedGroup::X25519MLKEM768));
+    assert_eq!(negotiated_group(&a), Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
+#[tokio::test]
+async fn a_classical_dialer_is_refused() {
+    let (d, a) = dial_once(server_config().unwrap(), classical_client_config()).await;
+    let a = a.expect_err("the acceptor must refuse an X25519-only dialer");
+    let d = d.expect_err("the dialer sees the refusal");
+    assert!(kx_refusal(&a), "{a:?}");
+    assert!(kx_refusal(&d), "{d:?}");
+    let said = handshake_error(a, "accept handshake").to_string();
+    assert!(said.contains("DIRECT-KX-REFUSED") && said.contains("X25519MLKEM768"), "{said}");
+}
+
+#[tokio::test]
+async fn a_classical_acceptor_is_refused() {
+    let (d, a) = dial_once(classical_server_config(), client_config().unwrap()).await;
+    let d = d.expect_err("a hybrid-only dialer cannot complete with an X25519-only acceptor");
+    assert!(kx_refusal(&d), "{d:?}");
+    assert!(kx_refusal(&a.expect_err("the acceptor fails too")));
+}
+
+/// The refusal check names only the handshake-failure close, not every close.
+#[test]
+fn kx_refusal_is_only_the_handshake_failure() {
+    let other = quinn::ConnectionError::TimedOut;
+    assert!(!kx_refusal(&other));
+    let closed = |code: u8| {
+        quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::crypto(code),
+            frame_type: None,
+            reason: bytes::Bytes::new(),
+        })
+    };
+    assert!(kx_refusal(&closed(40)));
+    assert!(!kx_refusal(&closed(120)), "no_application_protocol is not a key exchange refusal");
+}
+
+/// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
+/// `negotiated_group`) puts an `expect` on the key exchange group inside
+/// `handshake_data()`. On an ESTABLISHED connection the group is always
+/// there; on a server mid-handshake (after a HelloRetryRequest) it is not, so
+/// a `Connecting::handshake_data` call would let a hostile client panic the
+/// endpoint task. Feature unification applies it to every quinn connection in
+/// the binary, so every call site is pinned here: a new one fails this test
+/// until someone checks it runs on an established `quinn::Connection` only.
+#[test]
+fn handshake_data_is_read_only_on_established_connections() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let needle = [".handshake", "_data("].concat();
+    let mut sites = Vec::new();
+    let mut stack = vec![root.join("crates"), root.join("cli/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("direct/tests.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(&needle) && !line.trim_start().starts_with("//") {
+                        sites.push(format!("{}:{}", p.strip_prefix(&root).unwrap().display(), i + 1));
+                    }
+                }
+            }
+        }
+    }
+    sites.sort();
+    let files: Vec<&str> = sites.iter().map(|s| s.rsplit_once(':').unwrap().0).collect();
+    assert_eq!(
+        files,
+        ["crates/filament-transport/src/direct/handshake.rs", "crates/filament-transport/src/lan.rs"],
+        "every handshake_data() call must be on an established quinn::Connection: {sites:?}"
+    );
+}

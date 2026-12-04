@@ -124,6 +124,11 @@ pub(crate) fn classify(url: &str) -> Option<Upstream> {
     Some(Upstream { kind, host: u.host, port: u.port })
 }
 
+/// The host and port of a `turns:` (TLS over TCP) URL.
+pub(crate) fn tls_upstream(url: &str) -> Option<(String, u16)> {
+    classify(url).filter(|u| u.kind == StreamKind::Tls).map(|u| (u.host, u.port))
+}
+
 /// True for a URL webrtc-ice itself turns into a relay candidate.
 fn is_udp_turn(url: &str) -> bool {
     matches!(

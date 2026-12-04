@@ -1,0 +1,6 @@
+[env]
+# libcrux-ml-kem (the ML-KEM-768 half of the hybrid key exchange) builds its
+# NEON code on aarch64 unless this is set. That code is outside the crate's
+# formal verification claim; the portable code it falls back to is inside it.
+# One encapsulation or decapsulation per handshake, so speed is not a factor.
+LIBCRUX_DISABLE_SIMD128 = "1"
