@@ -145,6 +145,7 @@ impl Conn {
         let Some(svc) = self.lan.as_ref() else { return 0 };
         let n = addrs.len();
         if n > 0 {
+            self.log.debug(&format!("lan: dialing {name} at {addrs:?}{}", if fleet { " (fleet key)" } else { "" }));
             svc.dial(LanKey { name: name.to_string(), secret: secret.to_string(), fleet }, addrs);
         }
         n
