@@ -218,7 +218,7 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     route(true, cidr, dev)
 }
 
-/// Route the mesh label and the alias (at most two domains; empty
+/// Route the mesh label and the local mesh name (at most two domains; empty
 /// withdraws) to the device-name responder, through the network helper when
 /// not root.
 pub fn set_mesh_dns(domains: &[&str]) -> Result<()> {

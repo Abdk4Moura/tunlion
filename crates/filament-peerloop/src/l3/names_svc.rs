@@ -74,7 +74,7 @@ pub(crate) fn backoff(attempts: u32) -> u64 {
     (30u64 << attempts.min(5)).min(600)
 }
 
-/// What the OS should hold: each of our domains (the label, then the alias)
+/// What the OS should hold: each of our domains (the label, then the local mesh name)
 /// except one this host already resolves, which it would capture. Pure.
 pub(crate) fn desired(apexes: &[String], host_domains: &[String]) -> Vec<String> {
     apexes.iter().filter(|a| dns::domain_taken(a, host_domains).is_none()).cloned().collect()
@@ -253,7 +253,7 @@ impl NameService {
     fn rebuild(&self) {
         let now = now_secs();
         let access = (self.access)();
-        // The label is the mesh's own (from its root); the alias, if any, is
+        // The label is the mesh's own (from its root); the local mesh name, if any, is
         // the owner-signed mesh name.
         let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
         let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
@@ -320,7 +320,7 @@ impl NameService {
                 .cloned()
                 .collect()
         };
-        let zone = Zone::new(label.as_deref(), entries, &shadowed).with_alias(alias.as_deref());
+        let zone = Zone::new(label.as_deref(), entries, &shadowed).with_local_name(alias.as_deref());
         for (name, why) in zone.unserved() {
             self.log.debug(&format!("  names: '{name}' not served: {why}"));
         }
@@ -850,7 +850,7 @@ polkit.addRule(function(action, subject) {{
 
 /// macOS: one volatile dynamic-store key naming the responder for the mesh
 /// domain (also a search domain), through the network helper when not root.
-/// macOS: the label and the alias, through the network helper when not root
+/// macOS: the label and the local mesh name, through the network helper when not root
 /// (it takes at most two domains, each checked).
 #[cfg(target_os = "macos")]
 fn register(_dev: &str, domains: &[String]) -> Result<(), String> {

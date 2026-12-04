@@ -11,7 +11,7 @@ pub use filament_peerloop::l3::*;
 
 /// This mesh's names for its devices (`<device>.<name>`): the mesh label,
 /// from the mesh root and the same on every member, then the owner's
-/// optional alias (`set mesh-name`). Empty before setup or a join.
+/// optional local mesh name (`set mesh-name`). Empty before setup or a join.
 pub(crate) fn mesh_names() -> Vec<String> {
     use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
     let dir = crate::platform::Paths::config_dir();
@@ -24,14 +24,14 @@ pub(crate) fn mesh_names() -> Vec<String> {
     label.into_iter().chain(alias).collect()
 }
 
-/// The name devices are shown under: the alias when the owner set one, else
+/// The name devices are shown under: the local mesh name when the owner set one, else
 /// the mesh label.
 pub(crate) fn mesh_name() -> Option<String> {
     mesh_names().pop()
 }
 
-/// The owner's alias alone (`set mesh-name`), if set.
-pub(crate) fn mesh_alias() -> Option<String> {
+/// The owner's local mesh name alone (`set mesh-name`), if set.
+pub(crate) fn local_mesh_name() -> Option<String> {
     use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
     let dir = crate::platform::Paths::config_dir();
     PersistentAccessStore::exists(&dir).then_some(())?;

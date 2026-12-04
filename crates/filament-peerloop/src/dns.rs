@@ -119,11 +119,14 @@ pub fn bare_domain(mesh: &str) -> String {
 /// Characters in the mesh label: 50 bits.
 pub const MESH_LABEL_LEN: usize = 10;
 
-/// The mesh label: the first 50 bits of the mesh root (the genesis
+/// The mesh label, for LOCAL resolution only (`<device>.<label>` on the
+/// mesh's own devices): the first 50 bits of the mesh root (the genesis
 /// credential's fingerprint, which every member holds as its mesh ID), in
-/// lower-case RFC 4648 base32. The same label as `<label>.tunlion.net`
-/// (design section 20). Every device of one mesh computes the same label,
-/// and it changes only with a new genesis. Pure.
+/// lower-case RFC 4648 base32. It is derived the way design section 20
+/// derives the tunlion.net label, but it is not that public name: the public
+/// label is only what the publish service confirms (longer on a collision).
+/// Every device of one mesh computes the same label, and it changes only with
+/// a new genesis. Pure.
 pub fn mesh_label(root: &[u8; 32]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut bits: u64 = 0;
@@ -255,8 +258,8 @@ pub enum Lookup<'a> {
 pub struct Zone {
     /// The mesh label (the root-derived default name).
     mesh: Option<String>,
-    /// The owner's optional alias, resolved alongside the label.
-    alias: Option<String>,
+    /// The owner's optional local mesh name, resolved alongside the label.
+    local_name: Option<String>,
     entries: Vec<Entry>,
     shadowed: BTreeSet<String>,
 }
@@ -278,13 +281,13 @@ impl Zone {
         }
         out.sort_by(|a, b| (&a.name, a.v6).cmp(&(&b.name, b.v6)));
         let mesh = mesh.map(canonical).filter(|m| mesh_name_problem(m).is_none());
-        Zone { mesh, alias: None, entries: out, shadowed: shadowed.iter().map(|s| canonical(s)).collect() }
+        Zone { mesh, local_name: None, entries: out, shadowed: shadowed.iter().map(|s| canonical(s)).collect() }
     }
 
-    /// Also answer under `alias` (the owner-signed mesh name), when valid
+    /// Also answer under the local mesh name (the owner-signed mesh name), when valid
     /// and not the label itself.
-    pub fn with_alias(mut self, alias: Option<&str>) -> Zone {
-        self.alias = alias.map(canonical).filter(|a| mesh_name_problem(a).is_none() && Some(a) != self.mesh.as_ref());
+    pub fn with_local_name(mut self, name: Option<&str>) -> Zone {
+        self.local_name = name.map(canonical).filter(|a| mesh_name_problem(a).is_none() && Some(a) != self.mesh.as_ref());
         self
     }
 
@@ -294,13 +297,13 @@ impl Zone {
         self.mesh.as_deref()
     }
 
-    pub fn alias(&self) -> Option<&str> {
-        self.alias.as_deref()
+    pub fn local_name(&self) -> Option<&str> {
+        self.local_name.as_deref()
     }
 
-    /// Every domain this zone answers under: the label, then the alias.
+    /// Every domain this zone answers under: the label, then the local mesh name.
     pub fn apexes(&self) -> Vec<&str> {
-        self.mesh.iter().chain(self.alias.iter()).map(String::as_str).collect()
+        self.mesh.iter().chain(self.local_name.iter()).map(String::as_str).collect()
     }
 
     /// The apex `qname` is at or under, if any.
@@ -841,10 +844,10 @@ mod tests {
         assert_eq!(mesh_name_problem(&mesh_label(&root)), None);
     }
 
-    /// Both the label and the alias resolve; the alias never replaces it.
+    /// Both the label and the local mesh name resolve; the local mesh name never replaces it.
     #[test]
-    fn the_alias_resolves_alongside_the_label() {
-        let z = zone(Some("aerukz4jvp"), &[("dovm", 1)], &[]).with_alias(Some("lion"));
+    fn the_local_name_resolves_alongside_the_label() {
+        let z = zone(Some("aerukz4jvp"), &[("dovm", 1)], &[]).with_local_name(Some("lion"));
         for q in ["dovm.aerukz4jvp", "dovm.lion", "dovm.b.aerukz4jvp", "dovm.b.lion", "dovm"] {
             assert_eq!(z.resolve(q).map(|e| e.v6), Some(v6(1)), "{q}");
         }
@@ -853,9 +856,9 @@ mod tests {
         assert_eq!(ask(&z, "nope.lion", TYPE_AAAA).rcode, NXDOMAIN);
         assert_eq!(ask(&z, "nope.aerukz4jvp", TYPE_AAAA).rcode, NXDOMAIN);
         assert_eq!(ask(&z, "dovm.other", TYPE_AAAA).rcode, REFUSED);
-        // An invalid alias, or the label again, adds nothing.
-        assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_alias(Some("local")).apexes(), vec!["aerukz4jvp"]);
-        assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_alias(Some("aerukz4jvp")).apexes(), vec!["aerukz4jvp"]);
+        // An invalid local mesh name, or the label again, adds nothing.
+        assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_local_name(Some("local")).apexes(), vec!["aerukz4jvp"]);
+        assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_local_name(Some("aerukz4jvp")).apexes(), vec!["aerukz4jvp"]);
     }
 
     /// Android's Builder gets the responder always, and `b.<mesh>` as its

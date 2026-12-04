@@ -232,6 +232,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // or its record does not name the live pid.
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
+                // The local names this device answers to: null before
+                // `tunlion setup` (no mesh root, no label yet).
+                "names": crate::names_doctor::status_names_json(&crate::l3::mesh_names()),
                 // A running daemon's inbox that is missing or not a directory
                 // (null when fine, or when no daemon runs).
                 "inbox_problem": pid
@@ -334,6 +337,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(&crate::l3::mesh_names())));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,
