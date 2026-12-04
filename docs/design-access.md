@@ -392,10 +392,12 @@ Connect with Ana's laptop
     no other minter can pick, and the guest refuses a code whose ID it already
     publishes, so the code never ends, renames, revives or opens another share
     of that service.
-  - The new pair also lets apply any live grant either side had already
-    signed to the other (for example from an earlier connection whose pair
-    ended). The redemption screen shows them on each side ("Ana will also be
-    able to: shell, from your grant of 3 Dec").
+  - The new pair also carries every live grant the engine would match for
+    that party on either side, whoever signed it: the device's own grants to
+    it (for example from an earlier connection whose pair ended), to a group
+    it is in or to all, and owner-proof grants. The redemption screen shows
+    them on each side ("Ana will also be able to: shell, from your grant of
+    3 Dec").
   - A code is never about a third device and never signed with owner proof.
     A browser with its own device key redeems the same way. Borrowing a box: the Mac mints a code that
   asks for a shell and one port for 2 hours; the box redeems it; at the end
@@ -717,7 +719,7 @@ engine:
     address, including loopback, a Docker bridge and a public address;
     link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
     never routing).
-- **Mutants:** 72, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones; the full tier runs the lifetime, share, link and mesh mutants again without the fixed cases, so the random invariants must catch them on their own.
+- **Mutants:** 73, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones; the full tier runs the lifetime, share, link and mesh mutants again without the fixed cases, so the random invariants must catch them on their own.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
   weighted towards allows, never and cascade cases, plus fixtures so every
   reason appears whatever the sampling (passkey exceptions, rank-2 freezes that

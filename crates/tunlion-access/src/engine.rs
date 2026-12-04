@@ -892,16 +892,21 @@ impl<'a> Engine<'a> {
         first.expect("service_on is never empty")
     }
 
-    /// The grants `t` already signed to device `s`, on `t` itself, live and
-    /// unrevoked: what a new pair between them lets apply.
-    pub fn own_grants_to(&self, t: &str, s: &str) -> Vec<Grant> {
+    /// What a pair of `t`'s for `s` can carry: every live, unrevoked grant
+    /// this engine would match for `s` on `t` (its from, target and signer,
+    /// for any verb and any live service of `t`), whoever signed it. Some may
+    /// already apply through a shared mesh or an older pair; the new pair can
+    /// outlive those, so a redemption screen shows them all.
+    pub fn pair_grants(&self, t: &str, s: &str) -> Vec<Grant> {
+        let svcs: Vec<Id> = self.services(t).into_iter().map(|(id, _, _)| id).collect();
         self.objs
             .iter()
             .filter_map(|o| match o {
                 Object::Grant(g)
-                    if matches!(&g.signer, Signer::Device(d) if d == t)
-                        && matches!(&g.from, Grantee::Device(d) if d == s)
-                        && matches!(&g.target, Target::Device(d) | Target::Service(d, _) if d == t)
+                    if self.from_matches(&g.from, s)
+                        && self.signer_may(&g.signer, t)
+                        && (self.to_matches(&g.target, t, None)
+                            || svcs.iter().any(|x| self.to_matches(&g.target, t, Some(x.as_str()))))
                         && g.until > self.now
                         && !self.is_revoked(g) =>
                 {

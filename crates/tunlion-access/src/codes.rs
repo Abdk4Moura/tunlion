@@ -24,8 +24,8 @@
 //! ends, renames, revives or opens another share of that service. Nothing
 //! here is about a third device, and nothing is signed with owner proof.
 //!
-//! A new pair also lets apply the grants either side had already signed to
-//! the other ([`activated`]); the redemption screen shows them.
+//! A new pair also lets apply every grant the engine would match for that
+//! pair, whoever signed it ([`activated`]); the redemption screen shows them.
 
 use crate::engine::Engine;
 use crate::objects::*;
@@ -164,10 +164,12 @@ pub fn code_service(minter_key: &str, code_id: &str, svc: &str) -> Id {
     format!("{minter_key}/{code_id}/{svc}")
 }
 
-/// The grants `t` already signed to `s`, live and unrevoked, that a new pair
-/// between them lets apply. The redemption screen shows them on each side.
+/// What the new pair lets apply on `t` for `s`: every live, unrevoked grant
+/// the engine would match for that pair, whoever signed it (`t`'s own grants
+/// to `s`, to a group `s` is in or on all, and owner-proof grants). The
+/// redemption screen shows them on each side.
 pub fn activated(e: &Engine, t: &str, s: &str) -> Vec<Grant> {
-    e.own_grants_to(t, s)
+    e.pair_grants(t, s)
 }
 
 /// What one redemption gives: what the minter signs and what the guest signs.

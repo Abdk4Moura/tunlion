@@ -1651,11 +1651,23 @@ def code_service(minter_key, cid, svc, mutant=None):
 
 
 def activated(e, t, s, mutant=None):
-    """The grants t already signed to s, on t, live and unrevoked: what a new
-    pair between them lets apply. The redemption screen shows them."""
-    return sorted((g for g in e.of("grant") if g[-1] == t and g[1] == ("dev", s)
-                   and ((g[4] > e.now and g not in e.revoked) or mutant == "activated-shows-ended")
-                   and (g[3] == ("dev", t) or g[3][:2] == ("svc", t))), key=repr)
+    """What a new pair of t's for s can carry: every live, unrevoked grant the
+    engine itself would match for s on t (its from, target and signer, for
+    any verb and any live service of t), whoever signed it: t's own grants to
+    s, to a group s is in or on all, and owner-proof grants. Some may already
+    apply (a shared mesh, an older pair); the pair can outlive those, so the
+    redemption screen shows them all."""
+    svcs = [sid for sid, _, _ in e.services(t)]
+    out = []
+    for g in e.of("grant"):
+        if mutant == "activated-by-fields":
+            ok = g[-1] == t and g[1] == ("dev", s) and (g[3] == ("dev", t) or g[3][:2] == ("svc", t))
+        else:
+            ok = e.from_matches(g[1], s) and e.signer_may(g[-1], t) and (
+                e.to_matches(g[3], t, None) or any(e.to_matches(g[3], t, x) for x in svcs))
+        if ok and ((g[4] > e.now and g not in e.revoked) or mutant == "activated-shows-ended"):
+            out.append(g)
+    return sorted(out, key=repr)
 
 
 def redeem(state, code, at, guest, peer_key, accepted, published=frozenset(), mutant=None):
@@ -1747,6 +1759,10 @@ def code_world(mesh, frozen=False, mutant=None):
         ("grant", ("dev", "pop"), "connect", ("svc", "ana", "jupyter"), FOREVER, "ana"),
         ("pair", "solo", "ana", FOREVER, None, "solo"),
         ("grant", ("dev", "ana"), "connect", ("svc", "solo", "jupyter"), FOREVER, "solo"),
+        # grants ana would get on pop once pop pairs her: an owner-proof one,
+        # and pop's own one on all
+        ("grant", ("dev", "ana"), "shell", ("dev", "pop"), FOREVER, "pk1"),
+        ("grant", ("dev", "ana"), "folders", ("all",), FOREVER, "pop"),
         # pop's earlier grants to solo: one revoked, one already ended
         ("grant", ("dev", "solo"), "files", ("dev", "pop"), 50, "pop"),
         ("revoke", ("grant", ("dev", "solo"), "files", ("dev", "pop"), 50, "pop"), "pop"),
@@ -1887,9 +1903,9 @@ def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, c
                         # or a live, unrevoked grant t itself had already signed
                         # to s, which the code's pair (an introduction) now lets
                         # apply; the redemption screen showed it
-                        prior = any(o[2] == verb and o[3] in (("dev", t), ("svc", t, arg)) and o[4] > now
-                                    and o not in e1.revoked and o in shown_before[0 if t == minter else 1]
-                                    for o in activated(e1, t, s))
+                        prior = any(o[2] == verb and e1.to_matches(o[3], t, arg if verb == "connect" else None)
+                                    and o[4] > now and o not in e1.revoked
+                                    for o in shown_before[0 if t == minter else 1])
                         if (verb, arg) not in lhs and not prior:
                             return f"CODE violated: {q} allowed beyond what the code offered or the guest accepted"
                     if now < until and not a0[0] and t == minter and (verb, arg) in [(v, x) for v, d, x in offer] \
@@ -2074,6 +2090,7 @@ CODE_MUTANTS = [
     ("code-id-minter-chosen", "a code's service ID is only what the minter chose, so another minter's code collides"),
     ("code-taken-ignored", "the guest accepts a code whose service ID it already publishes"),
     ("activated-shows-ended", "the redemption shows earlier grants that ended or were revoked"),
+    ("activated-by-fields", "the redemption shows only t's own grants naming s and t, not every grant the pair activates"),
 ]
 NAME_MUTANTS = [
     ("name-first-wins", "a bare name two services share resolves to one"),
