@@ -177,6 +177,12 @@ async function heldKey(page) {
 }
 
 async function pairInPage(page, code, { viaLink = false } = {}) {
+  // The code box is on Home.
+  const radio = page.getByRole('radio', { name: 'Remember a device' }).first();
+  if (!(await radio.isVisible().catch(() => false))) {
+    const home = page.getByRole('button', { name: /^Home/ });
+    if (await home.count()) await home.first().click().catch(() => {});
+  }
   if (!viaLink) {
     await page.getByRole('radio', { name: 'Remember a device' }).first().click();
     await page.locator('#tl-code-w').fill(code);
@@ -354,12 +360,14 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   const logsC = [];
   const add3 = await startAdd(['--allow', 'transfer,shell', '--expires', '75s']);
   const pageC = await openPage(ctxC, `${BASE}/`, logsC);
-  const t3 = Date.now();
   await pairInPage(pageC, add3.code);
   await add3.done();
+  // The pair (and its grants) end 75 s after `add` recorded them, which is
+  // before it exits; 90 s after the exit is past that end.
+  const t3 = Date.now();
   await waitOnline(pageC, daemonName);
   const before = await tryShell(pageC, daemonName);
-  const wait = 80000 - (Date.now() - t3);
+  const wait = 90000 - (Date.now() - t3);
   if (wait > 0) await sleep(wait);
   await pageC.reload({ waitUntil: 'domcontentloaded' });
   await waitOnline(pageC, daemonName);
