@@ -675,11 +675,11 @@ pub fn member_keys(
     keys.into_iter().filter(|k| engine.in_mesh(&device_id(k))).collect()
 }
 
-/// The one member whose device key starts with `name` (16 to 64 hex
+/// The one member whose device key starts with `name` (20 to 64 hex
 /// characters); `None` for any other name, no match, or more than one.
 pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
     let name = name.to_ascii_lowercase();
-    if !(16..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !(20..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut hits = members.iter().filter(|k| device_id(k).starts_with(&name));
@@ -3259,6 +3259,27 @@ pub fn mesh_join_device_signing_bytes(
     out.extend_from_slice(owner_nonce);
     out.extend_from_slice(joiner_nonce);
     out.extend_from_slice(device_pub);
+    out
+}
+
+/// The joiner's acknowledgement that it opened the bundle `bundle_id`: a MAC
+/// under the code's MAC key, which only the owner run and the joiner hold
+/// (a relay or the signaling server cannot forge it), bound to the joiner's
+/// device key and nonce.
+pub fn mesh_join_ack_mac(
+    code: &MeshJoinCode,
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    bundle_id: &str,
+) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"ack\0");
+    ctx.update(joiner_nonce);
+    ctx.update(device_pub);
+    ctx.update(bundle_id.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
     out
 }
 

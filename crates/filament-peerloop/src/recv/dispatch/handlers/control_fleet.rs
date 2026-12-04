@@ -639,13 +639,14 @@ impl RecvLoop<'_> {
                                 }
                             }
                             // The overlay route was installed at announce
-                            // time, when this link had no name yet, so its
-                            // MagicDNS entry still reads as the placeholder.
-                            // Correct it now that the certificate has named
-                            // the device.
+                            // time under the device's key name. A PROVED
+                            // petname replaces it; a claimed name does not
+                            // (it stays a key name, in MagicDNS and the gate).
                             #[cfg(feature = "mesh")]
-                            if let Some(l3) = l3.as_ref() {
-                                if l3.rename_peer(&pid, &sanitize_host(&shown)).await {
+                            if let (Some(l3), Some(name)) =
+                                (l3.as_ref(), crate::mesh::fleet_overlay_name(proven_name.as_deref()))
+                            {
+                                if l3.rename_peer(&pid, &name).await {
                                     l3.refresh_hosts().await;
                                 }
                             }
@@ -1088,14 +1089,18 @@ impl RecvLoop<'_> {
                                     "  {} L3 peer {l3_name}.mesh ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
                                 ));
-                                let store = ports.store.clone();
-                                let who_owned = who.to_string();
-                                tokio::spawn(async move {
-                                    let _ = crate::sim_rt::run_blocking(move || {
-                                        store.devices_touch(&who_owned, Some(ip), Some(v4));
-                                    })
-                                    .await;
-                                });
+                                // Only under a name the link proved.
+                                if let Some(record) = crate::mesh::overlay_record_name(
+                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                ) {
+                                    let store = ports.store.clone();
+                                    tokio::spawn(async move {
+                                        let _ = crate::sim_rt::run_blocking(move || {
+                                            store.devices_touch(&record, Some(ip), Some(v4));
+                                        })
+                                        .await;
+                                    });
+                                }
 
                                 // Subnet routes, after the peer is on
                                 // the overlay. Three conditions, in

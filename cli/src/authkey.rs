@@ -71,14 +71,40 @@ mod tests {
     #[test]
     fn only_tunlion_auth_key_is_read_from_the_environment() {
         assert_eq!(super::AUTH_KEY_ENV, "TUNLION_AUTH_KEY");
-        // The source names no other variable: older spellings are not read.
-        let src = include_str!("authkey.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap()];
-        for old in [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")] {
-            assert!(!code.contains(old), "{old} is still read");
-        }
         assert!(super::from_env_value(None).unwrap().is_none());
         assert!(super::from_env_value(Some("  ".into())).unwrap().is_none());
+        // No source file in the CLI or the peer loop names an older spelling
+        // outside its test module. The needles are built so this file does
+        // not match itself.
+        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut scanned = 0usize;
+        let mut hits = Vec::new();
+        for dir in [root.join("src"), root.join("../crates/filament-peerloop/src")] {
+            let mut stack = vec![dir];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        let src = std::fs::read_to_string(&p).unwrap();
+                        let code = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
+                        scanned += 1;
+                        for n in old {
+                            if code.contains(n) {
+                                hits.push(format!("{} names {n}", p.display()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(scanned > 100, "scanned only {scanned} files");
+        assert!(hits.is_empty(), "{hits:?}");
+        // `up` takes the key out of its environment before anything is spawned.
+        let dispatch = include_str!("dispatch.rs");
+        assert!(dispatch.contains("std::env::remove_var(crate::authkey::AUTH_KEY_ENV)"));
     }
 
     #[test]

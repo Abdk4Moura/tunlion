@@ -109,14 +109,15 @@ impl RecvLoop<'_> {
                             .peer_present(t.is_alive(), l.direct, t.heard_ms(), t.idle_ms())
                     })
                 })
-                .map(|(_, l)| l.shown().to_string())
+                // Only under a proved name: a name a peer gave itself must
+                // not keep another device's record "last seen".
+                .filter_map(|(_, l)| crate::mesh::overlay_record_name(l.verified_name.as_deref()))
                 .collect();
-            for who in live {
+            for record in live {
                 let store = ports.store.clone();
-                let who_owned = who.to_string();
                 tokio::spawn(async move {
                     let _ = crate::sim_rt::run_blocking(move || {
-                        store.devices_touch(&who_owned, None, None);
+                        store.devices_touch(&record, None, None);
                     })
                     .await;
                 });
@@ -388,6 +389,7 @@ impl RecvLoop<'_> {
                 ref access_cache,
                 ref mut ephemeral_last_seen,
                 ephemeral_watch_start,
+                ref mut mesh_backoff,
                 ..
             },
             #[cfg(feature = "mesh")]
@@ -411,6 +413,7 @@ impl RecvLoop<'_> {
             return;
         }
         let now_sec = crate::access_store::now_utc_secs();
+        crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
@@ -422,6 +425,13 @@ impl RecvLoop<'_> {
             if let Some(dk) = dk {
                 ephemeral_last_seen.insert(dk, now_sec);
                 peers.push((pid.clone(), dk));
+                // A presence uid that now carries a proved, uncut key is not
+                // the device that was turned away under it.
+                if !access_cache.is_peer_cut(&dk) {
+                    if let Some(uid) = l.uid.as_deref() {
+                        mesh_backoff.remove(uid);
+                    }
+                }
             }
         }
         let mut selected = Vec::new();

@@ -91,6 +91,7 @@ fn summary_json(k: &AuthKeySummary) -> Value {
         "ephemeral": k.ephemeral,
         "revoked": k.revoked,
         "revoked_at": k.revoked_at,
+        "used_up_at": k.used_up_at,
         "expired": k.expired,
         "open": k.open_for_joins(),
         "signer_live": k.signer_live,
@@ -307,6 +308,11 @@ pub(crate) fn self_ephemeral() -> bool {
     )
 }
 
+/// `up` was given a key it had no use for: said, and a nonzero exit, rather
+/// than serving as if the key had done something.
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to a mesh, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+
 /// Whether some auth material is a `tlk_` token rather than an invitation.
 pub(crate) fn is_tlk(material: &str) -> bool {
     material.trim_start().starts_with(TLK_PREFIX)
@@ -317,10 +323,7 @@ pub(crate) fn is_tlk(material: &str) -> bool {
 pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     if PersistentAccessStore::exists(&config_dir) {
-        if !json_output {
-            ui::say("  this device already belongs to a mesh; the auth key was not used");
-        }
-        return Ok(());
+        return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
     }
     let token = AuthKeyToken::parse(material)
         .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;

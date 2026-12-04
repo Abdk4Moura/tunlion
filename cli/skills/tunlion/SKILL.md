@@ -94,7 +94,7 @@ TUNLION_AUTH_KEY=tlk_... tunlion up --detach
 
 `up --auth-key-file -` (stdin) and `up --auth-key <token>` work too; prefer
 the environment or stdin, since argv shows in `ps`. A member is reached by its
-device key as a name (`<16+ hex>.mesh`), never by a name it chose itself. `up` never
+device key as a name (`<20+ hex>.mesh`), never by a name it chose itself. `up` never
 prints the token. The device joins only the key's groups: it is never part of
 Everyone and reaches only what those groups are granted. With `--ephemeral` it
 leaves on `tunlion down`. `tunlion keys --json` lists keys, their uses and the

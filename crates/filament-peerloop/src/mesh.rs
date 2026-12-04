@@ -123,19 +123,33 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
 }
 
 /// The `<name>.mesh` label for a peer's overlay entry: the name its link
-/// PROVED (a pair proof or a certificate), else the first 16 hex characters of
-/// its verified overlay key. A name a peer chose for itself in its signaling
+/// PROVED (a pair proof or a certificate), else the first 20 hex characters
+/// (80 bits, as strong as the overlay address) of its verified overlay key. A name a peer chose for itself in its signaling
 /// presence never becomes a mesh name.
 pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
     match verified_name {
         Some(n) => n.to_string(),
-        None => hex::encode(&key[..8]),
+        None => hex::encode(&key[..10]),
     }
 }
 
-/// Is `name` a device-key name: 16 to 64 hex characters (a key prefix)?
+/// The device record an overlay announce may update (its stored overlay
+/// address and last-seen): only the record named by the name the link PROVED.
+/// A link with no proved name updates no record, whatever its presence says.
+pub fn overlay_record_name(verified_name: Option<&str>) -> Option<String> {
+    verified_name.map(str::to_string)
+}
+
+/// The overlay name a verified fleet hello may give its entry: its proved
+/// petname, sanitized. A claimed name renames nothing; the entry keeps its
+/// key name.
+pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
+    proven_name.map(sanitize_host)
+}
+
+/// Is `name` a device-key name: 20 to 64 hex characters (a key prefix)?
 pub fn is_key_name(name: &str) -> bool {
-    (16..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
+    (20..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Which verified overlay peer a `<name>.mesh` dial means, from each verified
@@ -345,6 +359,33 @@ mod dial_name_tests {
     use super::{l3_peer_name, resolve_dial_peer};
 
     #[test]
+    fn unproved_links_update_no_record_and_rename_nothing() {
+        use super::{fleet_overlay_name, overlay_record_name};
+        // A link that only claims "nas" touches no device record and keeps
+        // its key name; a proved name does both.
+        assert_eq!(overlay_record_name(None), None);
+        assert_eq!(overlay_record_name(Some("nas")).as_deref(), Some("nas"));
+        assert_eq!(fleet_overlay_name(None), None);
+        assert_eq!(fleet_overlay_name(Some("Nas Box")), Some(super::sanitize_host("Nas Box")));
+        // The handlers go through these: no record write or rename keyed by
+        // the displayed (possibly claimed) name.
+        for (file, src) in [
+            ("channel_ready.rs", include_str!("recv/dispatch/handlers/channel_ready.rs")),
+            ("control_fleet.rs", include_str!("recv/dispatch/handlers/control_fleet.rs")),
+            ("upkeep.rs", include_str!("recv/dispatch/phases/upkeep.rs")),
+        ] {
+            let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            for bad in [
+                concat!("devices_touch(&", "who"),
+                concat!("rename_peer(&pid, &sanitize_host(&", "shown"),
+                concat!(".map(|(_, l)| l.", "shown().to_string())"),
+            ] {
+                assert!(!code.contains(bad), "{file} still has {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn a_presence_name_never_resolves_and_ambiguity_refuses() {
         let a = [0xaa; 32];
         let b = [0xbb; 32];
@@ -352,11 +393,12 @@ mod dial_name_tests {
         assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a)]), Some(a));
         assert_eq!(resolve_dial_peer("nas", &[(None, b)]), None);
         // An unproved peer is named by its key, and resolves only by it.
-        assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbb");
-        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
+        assert_eq!(l3_peer_name(None, &b), "bbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbbbbbb", &[(None, b)]), Some(b));
         assert_eq!(resolve_dial_peer(&hex::encode(b), &[(None, b)]), Some(b));
-        // Too short a prefix is not a key name.
+        // Too short a prefix is not a key name (64 bits is not enough).
         assert_eq!(resolve_dial_peer("bbbb", &[(None, b)]), None);
+        assert_eq!(resolve_dial_peer("bbbbbbbbbbbbbbbb", &[(None, b)]), None);
         // Two devices answering one name: refused.
         assert_eq!(resolve_dial_peer("nas", &[(Some("nas".into()), a), (Some("NAS".into()), b)]), None);
         // The same device over two links is not ambiguous.

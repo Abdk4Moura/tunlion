@@ -2180,6 +2180,15 @@ pub(in crate::recv::dispatch) fn note_mesh_backoff(
     map.insert(uid.to_string(), (now + mesh_backoff_delay(level), level));
 }
 
+/// Forget backoff entries that ended long enough ago that the next refusal
+/// would start over anyway (bounds the map against rotating uids).
+pub(in crate::recv::dispatch) fn prune_mesh_backoff(
+    map: &mut HashMap<String, (Instant, u32)>,
+    now: Instant,
+) {
+    map.retain(|_, (until, _)| now < *until + MESH_BACKOFF_MAX);
+}
+
 /// Whether adopting the presence `uid` from an access channel waits for now.
 pub(in crate::recv::dispatch) fn mesh_backoff_active(
     map: &HashMap<String, (Instant, u32)>,
@@ -2212,5 +2221,10 @@ mod mesh_backoff_tests {
         assert!(mesh_backoff_active(&m, Some("u"), now + Duration::from_secs(59)));
         assert!(!mesh_backoff_active(&m, Some("v"), now));
         assert!(!mesh_backoff_active(&m, None, now));
+        // Entries are pruned once they ended a full cap ago.
+        super::prune_mesh_backoff(&mut m, now + Duration::from_secs(59));
+        assert!(m.contains_key("u"));
+        super::prune_mesh_backoff(&mut m, now + Duration::from_secs(60) + MESH_BACKOFF_MAX);
+        assert!(m.is_empty());
     }
 }

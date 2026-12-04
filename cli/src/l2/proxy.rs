@@ -649,9 +649,7 @@ pub(crate) fn mesh_verdict(l2: Option<&str>, l3: Option<&str>) -> Option<MeshFai
     })
 }
 
-/// True when `peer` names a paired device, by name or by the `.mesh` spelling
-/// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
-/// The mesh member a key name (16 to 64 hex characters) names in this
+/// The mesh member a key name (20 to 64 hex characters) names in this
 /// device's access store, if exactly one does.
 fn access_member_for(peer: &str) -> Option<[u8; 32]> {
     use filament_peerloop::access_store::{PersistentAccessStore, member_by_key_name, member_keys};
@@ -665,6 +663,8 @@ fn access_member_for(peer: &str) -> Option<[u8; 32]> {
     member_by_key_name(&members, peer)
 }
 
+/// True when `peer` names a paired device, by name or by the `.mesh` spelling
+/// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
 fn mesh_peer_known(peer: &str) -> bool {
     let norm = |s: &str| -> String {
         s.chars()
@@ -751,7 +751,7 @@ async fn serve_mesh_connect(
     let paired = mesh_peer_known(&peer);
     // A device in an access mesh (setup, join, or an auth key) also reaches
     // members it never paired with, over the overlay only, and only by a name
-    // the store gives them: their device key (or a 16+ hex prefix of it). The
+    // the store gives them: their device key (or a 20+ hex prefix of it). The
     // daemon dials the overlay address of exactly that key.
     let member = if paired { None } else { access_member_for(&peer) };
     if !paired && member.is_none() {

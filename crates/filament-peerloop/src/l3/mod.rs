@@ -1510,10 +1510,18 @@ fn render_hosts(current: &str, entries: &[(String, Ipv6Addr, Option<Ipv4Addr>)])
     // Dedup exact (name, v6_addr) pairs: the names table is keyed per-link, so a
     // peer that reconnected under several link ids can appear more than once and
     // would otherwise emit duplicate /etc/hosts lines.
+    // A name that two devices (two different addresses) answer to is left out
+    // entirely: a resolver would pick one of them, so neither is published.
+    let mut addrs_of: std::collections::HashMap<String, std::collections::HashSet<Ipv6Addr>> =
+        std::collections::HashMap::new();
+    for (n, v6, _) in entries {
+        addrs_of.entry(n.to_ascii_lowercase()).or_default().insert(*v6);
+    }
     let mut seen = std::collections::HashSet::new();
     let live: Vec<&(String, Ipv6Addr, Option<Ipv4Addr>)> = entries
         .iter()
         .filter(|(n, _, _)| is_safe_mesh_name(n))
+        .filter(|(n, _, _)| addrs_of.get(&n.to_ascii_lowercase()).is_some_and(|a| a.len() == 1))
         .filter(|(n, v6, _)| seen.insert((n.clone(), *v6)))
         .collect();
     if !live.is_empty() {
@@ -2455,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn magicdns_same_name_different_peers_both_emitted() {
+    fn magicdns_same_name_different_peers_publishes_neither() {
         use super::Transport;
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -2475,19 +2483,21 @@ mod tests {
             assert!(l3.is_verified_peer(v6b).await);
             assert!(l3.is_verified_peer(v4a).await);
             assert!(l3.is_verified_peer(v4b).await);
-            // render_hosts emits both entries (DNS round-robin)
+            // A name two devices answer to is published for neither: a resolver
+            // would hand out one of them. A unique name next to it still is.
             let base = "";
             let entries: Vec<(String, std::net::Ipv6Addr, Option<std::net::Ipv4Addr>)> = vec![
                 ("host1".into(), "fdf1:1af7:c30d::aa".parse().unwrap(), Some("198.18.1.1".parse().unwrap())),
                 ("host1".into(), "fdf1:1af7:c30d::bb".parse().unwrap(), Some("198.18.2.2".parse().unwrap())),
+                ("host2".into(), "fdf1:1af7:c30d::cc".parse().unwrap(), None),
+                ("host3".into(), "fdf1:1af7:c30d::dd".parse().unwrap(), None),
+                ("host3".into(), "fdf1:1af7:c30d::dd".parse().unwrap(), None),
             ];
             let out = render_hosts(base, &entries);
-            // Both v6 addresses should appear as host1.mesh
-            assert!(out.contains("fdf1:1af7:c30d::aa host1.mesh"));
-            assert!(out.contains("fdf1:1af7:c30d::bb host1.mesh"));
-            // Both v4 addresses should appear as host1.mesh
-            assert!(out.contains("198.18.1.1 host1.mesh"));
-            assert!(out.contains("198.18.2.2 host1.mesh"));
+            assert!(!out.contains("host1.mesh"), "{out}");
+            assert!(out.contains("fdf1:1af7:c30d::cc host2.mesh"));
+            // The same device under two links is one name, published once.
+            assert_eq!(out.matches("host3.mesh").count(), 1, "{out}");
         });
     }
 
@@ -2508,14 +2518,14 @@ mod tests {
             // Both are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
-            // render_hosts deduplicates by (sanitized_name, v6) - different v6 means both emitted
+            // Names differing only in case are one DNS name: two devices
+            // answering to it means neither is published.
             let entries: Vec<(String, std::net::Ipv6Addr, Option<std::net::Ipv4Addr>)> = vec![
-                ("host1".into(), "fdf1:1af7:c30d::aa".parse().unwrap(), None),
+                ("Host1".into(), "fdf1:1af7:c30d::aa".parse().unwrap(), None),
                 ("host1".into(), "fdf1:1af7:c30d::bb".parse().unwrap(), None),
             ];
             let out = render_hosts("", &entries);
-            assert!(out.contains("fdf1:1af7:c30d::aa host1.mesh"));
-            assert!(out.contains("fdf1:1af7:c30d::bb host1.mesh"));
+            assert!(!out.to_ascii_lowercase().contains("host1.mesh"), "{out}");
         });
     }
 

@@ -403,6 +403,11 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   expiry, use count, the public key derived from the secret, and the owner
   proof. A redemption reaches a mesh member anyway (to count uses), so the
   token need not be self-contained.
+- **Finding members.** A joiner meets members on a channel derived from the
+  key ID and the key's public key, so only a token holder finds them. Members
+  meet each other on a channel derived from the mesh's genesis; a device that
+  once held the mesh's objects (a removed device, or a key-joined device whose
+  membership ended) can still compute it.
 - **Redemption.**
   - The joining device signs ("redeem", key ID, its own device key, the
     admitting member's nonce, time) with the key derived from the secret.

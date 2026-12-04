@@ -263,6 +263,11 @@ pub(crate) async fn up_cmd(
         } else if crate::identity_flow::up_needs_identity().is_some() {
             crate::identity_flow::join_cmd(caps, server, relay, None, None, None, None, Some(material))
                 .await?;
+        } else {
+            return Err(crate::exit_codes::err(
+                crate::exit_codes::ExitKind::Usage,
+                crate::auth_keys::KEY_NOT_USED_HAS_IDENTITY,
+            ));
         }
     }
     let daemon_argv = daemon.daemon_argv();

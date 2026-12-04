@@ -1171,6 +1171,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::sshd::arm_ssh_ca_for_serving().await;
             }
             let daemon = up_daemon.unwrap_or_default();
+            // Read the key once, then take it out of this process's
+            // environment so no daemon or child spawned from here inherits it
+            // (`/proc/<pid>/environ` of a detached daemon would hold it for
+            // its life). Single-threaded here, like the set_var above.
+            let key = crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?;
+            unsafe { std::env::remove_var(crate::authkey::AUTH_KEY_ENV) };
             up_cmd(
                 &server,
                 crate::up_logs::UpMode {
@@ -1182,7 +1188,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 &daemon,
                 dir,
                 &ui_caps,
-                crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?,
+                key,
                 relay,
                 shell,
                 shell_only,

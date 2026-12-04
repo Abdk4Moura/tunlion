@@ -23,7 +23,8 @@ use filament_peerloop::access_store::{
     AccessLock, DEFAULT_JOIN_CODE_TTL_SECS, HISTORY_DENIED_CAP, MAX_MESH_JOIN_BUNDLE_BYTES,
     MAX_OWN_HISTORY_ENTRIES, MeshJoinCode, PersistentAccessStore, activate_from_join_bundle,
     bridge_store, cred_id, device_id, effective_now, hash_id, mesh_join_bundle_sealed_len,
-    mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac, now_utc_secs,
+    mesh_join_ack_mac, mesh_join_challenge_mac, mesh_join_device_signing_bytes, mesh_join_proof_mac,
+    now_utc_secs,
     is_owner_enrolled, open_mesh_join_bundle, parse_device_id, repair_store, seal_mesh_join_bundle,
     verify_mesh_join_challenge_mac, verify_mesh_join_proof,
 };
@@ -1203,9 +1204,6 @@ fn is_queued_claim(c: &StoredJoinCode) -> bool {
     c.claimed_by.is_some() && c.claim_token.as_deref() == Some(QUEUED_CLAIM_TOKEN)
 }
 
-/// Turn this run's claims into queued claims: still bound to the same device,
-/// no longer released by this run, and usable for up to a day so the device
-/// can fetch its bundle once its Enrol is confirmed.
 /// How often an unacknowledged join bundle is sent again, and how long the
 /// owner keeps trying before it reports the device as not delivered.
 pub(crate) const BUNDLE_RESEND_EVERY: Duration = Duration::from_secs(2);
@@ -1218,8 +1216,12 @@ pub(crate) const JOIN_ACK_LINGER: Duration = Duration::from_secs(6);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BundleDelivery {
     pub(crate) peer: String,
-    /// Names this exact bundle; the joiner's acknowledgement must repeat it.
+    /// Names this exact bundle; the joiner computes it from the bytes it
+    /// received and its acknowledgement repeats it.
     pub(crate) id: String,
+    /// The MAC the acknowledgement must carry (hex): under the code's MAC key,
+    /// over the joiner's nonce, its device key and `id`.
+    pub(crate) ack_mac: String,
     pub(crate) acked: bool,
 }
 
@@ -1234,13 +1236,18 @@ pub(crate) fn bundle_id(nonce: &[u8; 12], ct: &[u8]) -> String {
 }
 
 /// Mark the delivery an acknowledgement is for: from that joiner, naming that
-/// bundle. Anything else binds nothing. Pure.
+/// bundle, with the MAC only the joiner can make. Anything else binds
+/// nothing. Pure.
 pub(crate) fn bind_join_ack(deliveries: &mut [BundleDelivery], from: &str, data: &Value) -> bool {
     if data["type"].as_str() != Some("mesh-join-ack") {
         return false;
     }
     let Some(id) = data["bundle"].as_str() else { return false };
-    match deliveries.iter_mut().find(|d| d.peer == from && d.id == id) {
+    let Some(mac) = data["mac"].as_str() else { return false };
+    match deliveries
+        .iter_mut()
+        .find(|d| d.peer == from && d.id == id && d.ack_mac.eq_ignore_ascii_case(mac))
+    {
         Some(d) => {
             d.acked = true;
             true
@@ -1263,6 +1270,9 @@ pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, n
     activated && linger_until.is_some_and(|t| now >= t)
 }
 
+/// Turn this run's claims into queued claims: still bound to the same device,
+/// no longer released by this run, and usable for up to a day so the device
+/// can fetch its bundle once its Enrol is confirmed.
 fn queue_join_code_claims(
     config_dir: &Path,
     claimed: &[(String, String)],
@@ -2948,12 +2958,17 @@ pub(crate) async fn owner_cmd(
                     "data": {
                         "type": "mesh-join-bundle",
                         "channel": j.channel,
-                        "id": id,
                         "nonce": hex::encode(nonce),
                         "bundle": URL_SAFE_NO_PAD.encode(&ct),
                     }
                 }));
-                deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, acked: false });
+                let ack_mac = hex::encode(mesh_join_ack_mac(
+                    &slots[j.slot_idx].parsed,
+                    &j.joiner_nonce,
+                    &j.device_pub,
+                    &id,
+                ));
+                deliveries.push(BundleDelivery { peer: j.peer_id.clone(), id, ack_mac, acked: false });
             }
             for m in &messages {
                 sio.emit("signal", m.clone()).await.ok();
@@ -3045,15 +3060,16 @@ pub(crate) async fn owner_cmd(
                 }
                 if !undelivered.is_empty() {
                     ui::say(&format!(
-                        "{} {} device(s) did not confirm receiving their bundle:",
-                        ui::paint(ui::Tone::Warn, "not delivered"),
+                        "{} {} device(s) did not confirm their bundle; they may not have received it:",
+                        ui::paint(ui::Tone::Warn, "unconfirmed"),
                         undelivered.len()
                     ));
                     for j in &undelivered {
                         ui::say(&format!("  {} ({})", j.name, device_id(&j.device_pub)));
                     }
-                    ui::say("  Their codes stay reserved for them: run `tunlion join <code>` again on each,");
-                    ui::say("  with `tunlion owner accept-join` running here.");
+                    ui::say("  Each is already enrolled in your mesh. If one did not join, run `tunlion join <code>`");
+                    ui::say("  on it again with `tunlion owner accept-join` running here (its code stays reserved");
+                    ui::say("  for it); if it joined, nothing is left to do. If it should not be a member, remove it.");
                 }
                 if !awaiting.is_empty() {
                     ui::say(&format!(
@@ -3137,6 +3153,8 @@ pub(crate) async fn join_mesh_cmd(
     // acknowledgement can be lost).
     let mut activated_bundle: Option<(String, String)> = None;
     let mut linger_until: Option<Instant> = None;
+    // Why the last bundle received was not taken, if one was refused.
+    let mut last_bundle_refusal: Option<String> = None;
 
     while (started.elapsed() < deadline || enrolled_by_owner)
         && !joiner_may_leave(enrolled_by_owner, linger_until, Instant::now())
@@ -3243,62 +3261,85 @@ pub(crate) async fn join_mesh_cmd(
                                 ));
                             }
                             Some("mesh-join-bundle") => {
-                                let id = data["id"].as_str().unwrap_or_default().to_string();
+                                // A frame that does not decode, open or verify
+                                // is dropped unacknowledged and the wait goes
+                                // on: whoever sent it, it changes nothing.
+                                // The reason is kept for the timeout message.
+                                let opened = (|| -> Result<(String, [u8; 12], Vec<u8>)> {
+                                    let nonce = decode_hex_fixed::<12>(
+                                        data["nonce"].as_str().unwrap_or_default(),
+                                        "nonce",
+                                    )?;
+                                    let ct_b64 = data["bundle"].as_str().unwrap_or_default();
+                                    let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
+                                    if ct_b64.len() > max_b64_len {
+                                        bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
+                                    }
+                                    let ct = URL_SAFE_NO_PAD
+                                        .decode(ct_b64)
+                                        .context("decode mesh join bundle")?;
+                                    // Named here from the bytes received,
+                                    // never by the sender.
+                                    Ok((bundle_id(&nonce, &ct), nonce, ct))
+                                })();
+                                let (id, nonce, ct) = match opened {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        last_bundle_refusal = Some(format!("{e:#}"));
+                                        continue;
+                                    }
+                                };
+                                let ack = json!({
+                                    "to": from,
+                                    "data": {
+                                        "type": "mesh-join-ack",
+                                        "channel": channel,
+                                        "bundle": id,
+                                        "mac": hex::encode(mesh_join_ack_mac(&code, &joiner_nonce, &self_dev, &id)),
+                                    },
+                                });
                                 if let Some((ref peer, ref got)) = activated_bundle {
                                     // A resend of the bundle we already hold:
-                                    // acknowledge it again, nothing else.
+                                    // acknowledge it again and stay until the
+                                    // copies stop for a quiet spell.
                                     if *peer == from && *got == id {
-                                        let _ = sio.emit(
-                                            "signal",
-                                            json!({
-                                                "to": from,
-                                                "data": { "type": "mesh-join-ack", "channel": channel, "bundle": id },
-                                            }),
-                                        ).await;
+                                        let _ = sio.emit("signal", ack).await;
+                                        linger_until = Some(Instant::now() + JOIN_ACK_LINGER);
                                     }
                                     continue;
                                 }
                                 let Some(ononce) = owner_nonce_for_peer.get(&from).copied() else {
                                     continue;
                                 };
-                                let nonce = decode_hex_fixed::<12>(
-                                    data["nonce"].as_str().unwrap_or_default(),
-                                    "nonce",
-                                )?;
-                                let ct_b64 = data["bundle"].as_str().unwrap_or_default();
-                                let max_b64_len = (MAX_MESH_JOIN_BUNDLE_BYTES / 3 + 1) * 4;
-                                if ct_b64.len() > max_b64_len {
-                                    bail!("mesh join bundle exceeds maximum size of {MAX_MESH_JOIN_BUNDLE_BYTES} bytes");
-                                }
-                                let ct = URL_SAFE_NO_PAD
-                                    .decode(ct_b64)
-                                    .context("decode mesh join bundle")?;
-                                let frames = open_mesh_join_bundle(
+                                let activated = open_mesh_join_bundle(
                                     &code,
                                     &ononce,
                                     &joiner_nonce,
                                     &self_dev,
                                     &nonce,
                                     &ct,
-                                )?;
-                                let verifier = OwnerVerifier::tunlion();
-                                let _ps = activate_from_join_bundle(
-                                    &config_dir,
-                                    &self_dev,
-                                    code.root,
-                                    &frames,
-                                    now_utc_secs(),
-                                    &verifier,
-                                )?;
-                                activated_frames_len = frames.len();
+                                )
+                                .and_then(|frames| {
+                                    let verifier = OwnerVerifier::tunlion();
+                                    activate_from_join_bundle(
+                                        &config_dir,
+                                        &self_dev,
+                                        code.root,
+                                        &frames,
+                                        now_utc_secs(),
+                                        &verifier,
+                                    )?;
+                                    Ok(frames.len())
+                                });
+                                match activated {
+                                    Ok(n) => activated_frames_len = n,
+                                    Err(e) => {
+                                        last_bundle_refusal = Some(format!("{e:#}"));
+                                        continue;
+                                    }
+                                }
                                 enrolled_by_owner = true;
-                                let _ = sio.emit(
-                                    "signal",
-                                    json!({
-                                        "to": from,
-                                        "data": { "type": "mesh-join-ack", "channel": channel, "bundle": id },
-                                    }),
-                                ).await;
+                                let _ = sio.emit("signal", ack).await;
                                 activated_bundle = Some((from.clone(), id));
                                 linger_until = Some(Instant::now() + JOIN_ACK_LINGER);
                             }
@@ -3316,6 +3357,12 @@ pub(crate) async fn join_mesh_cmd(
     }
 
     if !enrolled_by_owner {
+        if let Some(why) = last_bundle_refusal {
+            return Err(err(
+                ExitKind::Denied,
+                &format!("a join bundle arrived but was not taken ({why}); nothing was joined"),
+            ));
+        }
         return Err(err(
             ExitKind::Network,
             "timed out waiting for owner to accept join code; check that `tunlion owner accept-join` is running with matching code",
@@ -4412,22 +4459,57 @@ mod tests {
     }
 
     #[test]
+    fn joiner_drops_a_bundle_it_cannot_take_and_keeps_waiting() {
+        // identity_expose_model: a frame that fails the receiver's check is
+        // dropped unacknowledged (P5). The joiner's bundle arm records the
+        // reason and continues; it does not return on open or activate.
+        let src = include_str!("owner_proof.rs");
+        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
+        let start = code.find(concat!("let opened = (|| -> Result<(String, [u8; 12], ", "Vec<u8>)>")).unwrap();
+        let end = start + code[start..].find("activated_bundle = Some((from.clone(), id));").unwrap();
+        let arm = &code[start..end];
+        let after_closure = &arm[arm.find("})();").unwrap()..];
+        assert_eq!(after_closure.matches("last_bundle_refusal = Some").count(), 2);
+        assert!(!after_closure.contains(")?;\n                                let verifier"));
+        assert!(!after_closure.contains("bail!("));
+        let open_at = after_closure.find("open_mesh_join_bundle(").unwrap();
+        assert!(after_closure[open_at..].starts_with("open_mesh_join_bundle(") && !after_closure[open_at..after_closure.find(".and_then(").unwrap()].contains("?"));
+        // A re-acknowledged copy extends the stay.
+        let r = after_closure.find("A resend of the bundle we already hold").unwrap();
+        let reack = &after_closure[r..r + after_closure[r..].find("continue;").unwrap()];
+        assert!(reack.contains("linger_until = Some(Instant::now() + JOIN_ACK_LINGER)"));
+    }
+
+    #[test]
     fn join_bundle_delivery_needs_a_bound_ack_resends_and_lingers() {
+        let code = MeshJoinCode { root: [1; 32], secret: [2; 16] };
+        let (jn1, jn2) = ([3u8; 32], [4u8; 32]);
+        let (dev1, dev2) = ([5u8; 32], [6u8; 32]);
+        let mac = |jn: &[u8; 32], dev: &[u8; 32], id: &str| hex::encode(mesh_join_ack_mac(&code, jn, dev, id));
         let mut ds = vec![
-            BundleDelivery { peer: "p1".into(), id: "b1".into(), acked: false },
-            BundleDelivery { peer: "p2".into(), id: "b2".into(), acked: false },
+            BundleDelivery { peer: "p1".into(), id: "b1".into(), ack_mac: mac(&jn1, &dev1, "b1"), acked: false },
+            BundleDelivery { peer: "p2".into(), id: "b2".into(), ack_mac: mac(&jn2, &dev2, "b2"), acked: false },
         ];
-        // Unbound acknowledgements bind nothing: no id, another bundle's id,
-        // the right id from another peer, or another message type.
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack"})));
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b2"})));
-        assert!(!bind_join_ack(&mut ds, "p2", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
-        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-pending", "bundle": "b1"})));
+        let ack = |id: &str, m: &str| json!({"type": "mesh-join-ack", "bundle": id, "mac": m});
+        // Unbound acknowledgements bind nothing: no id, no MAC, another
+        // bundle's id, the right id from another peer, a MAC made by another
+        // joiner or over another id, or another message type.
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "mac": mac(&jn1, &dev1, "b1")})));
+        assert!(!bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b2", &mac(&jn2, &dev2, "b2"))));
+        assert!(!bind_join_ack(&mut ds, "p2", &ack("b1", &mac(&jn1, &dev1, "b1"))));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn2, &dev2, "b1"))));
+        assert!(!bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b2"))));
+        assert!(!bind_join_ack(
+            &mut ds,
+            "p1",
+            &json!({"type": "mesh-join-pending", "bundle": "b1", "mac": mac(&jn1, &dev1, "b1")})
+        ));
         assert!(ds.iter().all(|d| !d.acked), "nothing reported delivered without its ack");
         // Unacked bundles are sent again once the interval passed, not before.
         assert!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY / 2).is_empty());
         assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![0, 1]);
-        assert!(bind_join_ack(&mut ds, "p1", &json!({"type": "mesh-join-ack", "bundle": "b1"})));
+        assert!(bind_join_ack(&mut ds, "p1", &ack("b1", &mac(&jn1, &dev1, "b1"))));
         assert_eq!(bundles_to_resend(&ds, BUNDLE_RESEND_EVERY), vec![1]);
         // A joiner that activated stays until its linger passes.
         let now = Instant::now();

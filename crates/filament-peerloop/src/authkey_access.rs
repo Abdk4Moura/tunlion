@@ -37,6 +37,9 @@ const KEY_ID_DOMAIN: &[u8] = b"tunlion/authkey-id/v1\0";
 /// What a joiner's device key signs alongside the redemption: possession of
 /// the device key being admitted, bound to the admitter's challenge.
 const DEVICE_PROOF_DOMAIN: &[u8] = b"tunlion/authkey-device/v1\0";
+/// What a joiner's hello is signed over with the token-derived key, so a
+/// member spends a challenge slot only on a token holder.
+const HELLO_DOMAIN: &[u8] = b"tunlion/authkey-hello/v1\0";
 
 pub const AUTHKEY_HELLO_TYPE: &str = "authkey-redeem-hello";
 pub const AUTHKEY_CHALLENGE_TYPE: &str = "authkey-redeem-challenge";
@@ -58,6 +61,9 @@ const EXPIRED_GRACE_SECS: u64 = 86_400;
 /// Outstanding challenges one member holds per key, and in all. Each costs a
 /// store pass; anyone holding a token could otherwise open links without limit.
 pub const MAX_CHALLENGES_PER_KEY: usize = 8;
+/// What a member answers when its slots for a key are taken; a joiner treats
+/// it as temporary.
+pub const BUSY_REASON: &str = "busy, try again shortly";
 pub const MAX_CHALLENGES: usize = 64;
 const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -308,6 +314,9 @@ pub struct AuthKeySummary {
     pub revoked: bool,
     /// When a live credential revoked it, if one did.
     pub revoked_at: Option<u64>,
+    /// When its last use was taken (the recorder time of the redemption that
+    /// reached its use count), for a key with a count that is used up.
+    pub used_up_at: Option<u64>,
     pub expired: bool,
     /// The record's signer is a live credential (not cut, not removed).
     pub signer_live: bool,
@@ -325,12 +334,13 @@ impl AuthKeySummary {
     }
 
     /// Whether members still listen on this key's channel at `now`: while it
-    /// is not revoked and has not been expired for longer than
-    /// `EXPIRED_GRACE_SECS` (to answer "expired" or "used up").
+    /// is not revoked, and for `EXPIRED_GRACE_SECS` after it expired or was
+    /// used up (to answer why), not longer.
     pub fn answered_at(&self, now: u64) -> bool {
         self.signer_live
             && self.revoked_at.is_none_or(|r| now < r)
             && now < self.expires.saturating_add(EXPIRED_GRACE_SECS)
+            && self.used_up_at.is_none_or(|u| now < u.saturating_add(EXPIRED_GRACE_SECS))
     }
 
     /// Why a new device may not redeem this key, if it may not.
@@ -366,6 +376,11 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             .collect();
         devices.sort();
         let revoked_at = engine.key_revoked_at(&kid);
+        let used_up_at = uses.and_then(|limit| {
+            let mut times: Vec<i64> = admitted.iter().map(|(_, t)| *t).collect();
+            times.sort_unstable();
+            (limit > 0).then(|| times.get(limit as usize - 1).map(|t| (*t).max(0) as u64)).flatten()
+        });
         out.push(AuthKeySummary {
             key_id: kid,
             public: *public,
@@ -377,6 +392,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             ephemeral: *ephemeral,
             revoked: revoked_at <= now as i64,
             revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
+            used_up_at,
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
@@ -470,12 +486,24 @@ pub fn verify_depart_msg(v: &Value) -> Option<(DeviceKey, u64)> {
     Some((dk, at))
 }
 
-pub fn make_hello_msg(key_id: &KeyId, device: &DeviceKey) -> Value {
-    json!({
+/// What a hello's signature covers: the key ID and the device asking.
+pub fn hello_signing_bytes(key_id: &KeyId, device: &DeviceKey) -> Vec<u8> {
+    let mut out = HELLO_DOMAIN.to_vec();
+    out.extend_from_slice(key_id);
+    out.extend_from_slice(device);
+    out
+}
+
+/// A hello signed with the token-derived key.
+pub fn make_hello_msg(token: &AuthKeyToken, device: &DeviceKey) -> Result<Value> {
+    let kp = token.keypair()?;
+    let sig = kp.sign(&hello_signing_bytes(&token.key_id, device));
+    Ok(json!({
         "type": AUTHKEY_HELLO_TYPE,
-        "key_id": key_id_str(key_id),
+        "key_id": key_id_str(&token.key_id),
         "device": device_id(device),
-    })
+        "sig": B64.encode(sig.as_ref()),
+    }))
 }
 
 pub fn make_proof_msg(key_id: &KeyId, nonce: u64, at: u64, proof: &[u8; 64], device_sig: &[u8]) -> Value {
@@ -586,11 +614,26 @@ impl AdmitterState {
         if let Some(reason) = key_refusal(ps.store(), self_key, ps.local_state(), &key_id, now) {
             return make_deny_msg(reason);
         }
+        // Only a token holder gets a challenge (and so a slot): the hello must
+        // verify against the public key of the live record for this key.
+        let sig = v.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
+        let signed = sig.is_some_and(|sig| {
+            let msg = hello_signing_bytes(&key_id, &device);
+            ps.store().of_kind(Kind::AuthKey).any(|(_, r)| match &r.object {
+                Object::AuthKey { key_id: k, public, .. } if *k == key_id => {
+                    UnparsedPublicKey::new(&ED25519, public).verify(&msg, &sig).is_ok()
+                }
+                _ => false,
+            })
+        });
+        if !signed {
+            return make_deny_msg("this hello is not signed by the key");
+        }
         let per_key = self.pending.values().filter(|c| c.key_id == key_id).count();
         if !self.pending.contains_key(pid)
             && (per_key >= MAX_CHALLENGES_PER_KEY || self.pending.len() >= MAX_CHALLENGES)
         {
-            return make_deny_msg("busy, try again shortly");
+            return make_deny_msg(BUSY_REASON);
         }
         let mut nb = [0u8; 8];
         if getrandom::getrandom(&mut nb).is_err() {
@@ -1024,7 +1067,7 @@ mod tests {
         pid: &str,
         now: u64,
     ) -> (Value, Option<Hash>) {
-        let ch = state.handle_hello(ps, adm.1, pid, &make_hello_msg(&tok.key_id, joiner.1), now);
+        let ch = state.handle_hello(ps, adm.1, pid, &make_hello_msg(tok, joiner.1).unwrap(), now);
         if ch["type"] != AUTHKEY_CHALLENGE_TYPE {
             return (ch, None);
         }
@@ -1094,7 +1137,7 @@ mod tests {
         let mut state = AdmitterState::default();
         // The wrong secret for this key ID: the proof does not verify.
         let wrong = AuthKeyToken::from_parts(tok.key_id, [0x77; 16]);
-        let ch = state.handle_hello(&ps, &adm, "w", &make_hello_msg(&tok.key_id, &j1), 1000);
+        let ch = state.handle_hello(&ps, &adm, "w", &make_hello_msg(&tok, &j1).unwrap(), 1000);
         let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
         let dsig = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j1, nonce, at));
         let deny = state.handle_proof(
@@ -1107,7 +1150,7 @@ mod tests {
         );
         assert_eq!(deny["reason"], "invalid redemption proof");
         // A device key the joiner does not hold.
-        let ch = state.handle_hello(&ps, &adm, "x", &make_hello_msg(&tok.key_id, &j2), 1000);
+        let ch = state.handle_hello(&ps, &adm, "x", &make_hello_msg(&tok, &j2).unwrap(), 1000);
         let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
         let not_j2 = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j2, nonce, at));
         let deny = state.handle_proof(
@@ -1121,7 +1164,7 @@ mod tests {
         assert_eq!(deny["reason"], "invalid device proof");
         assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "refusals record nothing");
         // Expired.
-        let deny = state.handle_hello(&ps, &adm, "e", &make_hello_msg(&tok.key_id, &j1), 10_000);
+        let deny = state.handle_hello(&ps, &adm, "e", &make_hello_msg(&tok, &j1).unwrap(), 10_000);
         assert_eq!(deny["reason"], "this key has expired");
 
         let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "p1", 1000);
@@ -1156,13 +1199,17 @@ mod tests {
         // One use: the next device is refused, and the channel closes.
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j2_kp, &j2), "p2", 1010);
         assert_eq!(deny["reason"], "this key was used up");
-        // Still answered (with the reason) until it expires, then for the grace.
+        // Still answered (with the reason) for a day after its last use was
+        // taken (at 1000), then not: a spent token no longer finds members,
+        // although the key has not expired.
         assert_eq!(
             active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1010),
             vec![authkey_channel(&tok.key_id, &tok.public_key().unwrap())]
         );
-        assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 10_000 + EXPIRED_GRACE_SECS)
-            .is_empty());
+        let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
+        assert_eq!(k.used_up_at, Some(1000));
+        assert!(!k.answered_at(1000 + EXPIRED_GRACE_SECS));
+        assert!(k.answered_at(1000 + EXPIRED_GRACE_SECS - 1));
         let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
         assert_eq!((k.used, k.devices.clone()), (1, vec![device_id(&j1)]));
     }
@@ -1223,7 +1270,7 @@ mod tests {
         let mut ps = fake.store(&d.0);
         ps.insert_signed(&copied).unwrap();
         let mut state = AdmitterState::default();
-        let ch = state.handle_hello(&ps, &imp, "i", &make_hello_msg(&tok.key_id, &_j), 1000);
+        let ch = state.handle_hello(&ps, &imp, "i", &make_hello_msg(&tok, &_j).unwrap(), 1000);
         assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE, "the impostor itself would admit");
         let e = check_challenge(&tok, &ch).unwrap_err().to_string();
         assert!(e.contains("not in the mesh this key was made in"), "{e}");
@@ -1340,7 +1387,7 @@ mod tests {
         let mut state = AdmitterState::default();
         // A hello for a removed device gets an ordinary challenge: the
         // refusal comes only after the device proves the token and its key.
-        let ch = state.handle_hello(&ps, &adm, "h", &make_hello_msg(&tok.key_id, &gone), 1000);
+        let ch = state.handle_hello(&ps, &adm, "h", &make_hello_msg(&tok, &gone).unwrap(), 1000);
         assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE);
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&gone_kp, &gone), "g", 1000);
         assert_eq!(deny["reason"], "this device was removed from the mesh");
@@ -1362,14 +1409,23 @@ mod tests {
         let mut state = AdmitterState::default();
         for i in 0..MAX_CHALLENGES_PER_KEY {
             let (_, dk) = gen_ed25519();
-            let ch = state.handle_hello(&ps, &adm, &format!("p{i}"), &make_hello_msg(&tok.key_id, &dk), 1000);
+            let ch = state.handle_hello(&ps, &adm, &format!("p{i}"), &make_hello_msg(&tok, &dk).unwrap(), 1000);
             assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE);
         }
         let (_, dk) = gen_ed25519();
-        let busy = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok.key_id, &dk), 1000);
-        assert_eq!(busy["reason"], "busy, try again shortly");
+        // Knowing the key ID is not enough to take a slot: an unsigned hello,
+        // or one signed with another secret, is refused and holds nothing.
+        let mut unsigned = make_hello_msg(&tok, &dk).unwrap();
+        unsigned.as_object_mut().unwrap().remove("sig");
+        let wrong = AuthKeyToken::from_parts(tok.key_id, [0x42; 16]);
+        for (pid, msg) in [("u1", unsigned), ("u2", make_hello_msg(&wrong, &dk).unwrap())] {
+            let deny = state.handle_hello(&ps, &adm, pid, &msg, 1000);
+            assert_eq!(deny["reason"], "this hello is not signed by the key", "{deny}");
+        }
+        let busy = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok, &dk).unwrap(), 1000);
+        assert_eq!(busy["reason"], BUSY_REASON);
         // They expire with their TTL, and the slot frees.
-        let ok = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok.key_id, &dk), 1000 + CHALLENGE_TTL_SECS + 1);
+        let ok = state.handle_hello(&ps, &adm, "extra", &make_hello_msg(&tok, &dk).unwrap(), 1000 + CHALLENGE_TTL_SECS + 1);
         assert_eq!(ok["type"], AUTHKEY_CHALLENGE_TYPE);
     }
 
@@ -1383,13 +1439,13 @@ mod tests {
         let members = crate::access_store::member_keys(ps.store(), Some(&a), ps.local_state(), 1000);
         assert_eq!(members, vec![a]);
         let ha = device_id(&a);
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..16]), Some(a));
+        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..20]), Some(a));
         assert_eq!(crate::access_store::member_by_key_name(&members, &ha.to_uppercase()), Some(a));
-        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..8]), None, "too short");
-        assert_eq!(crate::access_store::member_by_key_name(&members, &device_id(&b)[..16]), None, "not a member");
+        assert_eq!(crate::access_store::member_by_key_name(&members, &ha[..16]), None, "too short");
+        assert_eq!(crate::access_store::member_by_key_name(&members, &device_id(&b)[..20]), None, "not a member");
         assert_eq!(crate::access_store::member_by_key_name(&members, "nas"), None);
         let same = [a, { let mut x = a; x[31] ^= 1; x }];
-        assert_eq!(crate::access_store::member_by_key_name(&same, &ha[..16]), None, "ambiguous");
+        assert_eq!(crate::access_store::member_by_key_name(&same, &ha[..20]), None, "ambiguous");
     }
 
     #[test]
