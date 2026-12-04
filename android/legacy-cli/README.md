@@ -19,6 +19,6 @@ replacements are:
   typed device facts.
 - `DeviceAuthorityUiTest` for the relationship and action-state UI contract.
 
-The app packages `libtunlion_core.so` only. The Android app workflow fails the
+The app packages `libtunlion_core.so` only. The `Android` workflow fails the
 build if the APK contains a `libtunlion_cli.so` entry, a `tunlion` executable
 asset, or any other `assets/` payload.
