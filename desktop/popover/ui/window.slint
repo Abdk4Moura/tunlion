@@ -2358,7 +2358,6 @@ export component AppWindow inherits Window {
                     }
                     // The result of the last action.
                     if root.status != 0 && root.toast == "": Rectangle {
-                        min-height: 36px;
                         height: max(36px, st-text.preferred-height + 16px);
                         accessible-role: AccessibleRole.text;
                         accessible-label: root.status-text;
