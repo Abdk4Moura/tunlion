@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn every_answer_fits_plain_udp() {
         let z = zone(Some("lab"), &[("dovm", 1)], &[]);
-        let long = format!("{}.lab", ["a".repeat(61); 4].join("."));
+        let long = format!("{}.lab", vec!["a".repeat(61); 4].join("."));
         let q = build_query(1, &long, TYPE_AAAA).unwrap();
         let r = respond(&q, &z).unwrap();
         assert!(r.len() <= 512, "{}", r.len());
