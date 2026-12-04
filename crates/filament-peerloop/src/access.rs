@@ -724,7 +724,7 @@ impl AgreementEngine {
             let session_id = format!("agreement\u{1}{id}\u{1}{sid:#x}");
             let session = match attach_pty(
                 &mux, mux.transport(), sid, session_id.clone(), request.cols, request.rows,
-                request.term, argv, None, false, None, backend.as_ref(),
+                request.term, argv, None, false, None, None, backend.as_ref(),
                 || account.revalidate().map_err(|error| error.to_string()),
             ).await {
                 Ok(session) => session,
@@ -1262,6 +1262,8 @@ mod tests {
             }
             fn shell_argv(&self, _: &Option<String>) -> Vec<String> { panic!("resolved argv before admission") }
             fn user_drop_available(&self, _: &Option<String>) -> bool { panic!("checked a user drop") }
+            async fn evict_detached(&self, _: &str, _: crate::recv::servers::shell::Eviction) -> usize { panic!("evicted a session") }
+            async fn end_device(&self, _: &[u8; 32]) -> usize { panic!("ended a device's sessions") }
         }
 
         /// Proves the endpoint never reaches program resolution, the account

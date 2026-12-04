@@ -1124,6 +1124,12 @@ pub(crate) enum Cmd {
     /// once by serving `up --shell` (use `up --shell-only a,b` to scope it).
     /// With `--ssh`: runs your real ssh over the data channel via ProxyCommand
     /// (reuses your keys, known_hosts, and ~/.ssh/config).
+    ///
+    /// Closing the terminal ends the remote shell. A dropped connection keeps
+    /// it for up to 10 minutes and the client reattaches. To keep a shell
+    /// past its terminal, name it: with TUNLION_SHELL_SESSION=<name> a closed
+    /// terminal only detaches the shell, which survives for up to 10 minutes
+    /// and is picked up by the next `tunlion shell` run with the same name.
     Shell {
         /// Known device (petname) to open a shell on
         peer: Option<String>,

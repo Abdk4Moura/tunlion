@@ -1001,6 +1001,36 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // liveness.
     idev: Option<[u8; 32]>,
 ) {
+    let end = serve_stream_until_close(mux.clone(), sid, sock, rx, first, idev).await;
+    if send_close {
+        if let Some(close) = end.close {
+            let _ = mux.transport.send_control(&close).await;
+        }
+    }
+}
+
+/// How a bridged stream ended, before its trailing close is sent.
+pub struct StreamEnd {
+    /// The `l2-close` this side owes the peer, if any (`None`: teardown owns
+    /// the close, so none must be sent twice).
+    pub close: Option<Value>,
+    /// True when this bridge ended the stream (its local socket ended, or a
+    /// revocation), false when the PEER closed it first (or teardown did). A
+    /// caller that must say something before the close (the warm PTY bridge's
+    /// hangup) needs to know which.
+    pub ended_here: bool,
+}
+
+/// [`serve_stream`] without the trailing close: returns it instead, so a caller
+/// can send something first.
+pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mux: Arc<Mux>,
+    sid: u32,
+    sock: S,
+    rx: mpsc::Receiver<PipeItem>,
+    first: Option<PipeItem>,
+    idev: Option<[u8; 32]>,
+) -> StreamEnd {
     // Caller sets TCP_NODELAY where applicable (a unix socket has none); split
     // generically so the same plumbing serves a TcpStream OR a local UnixStream
     // (the warm-link reuse path bridges a unix socket to an L2 stream).
@@ -1114,23 +1144,22 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }
-    // The stream may already be gone (teardown). Remove if still present.
-    mux.streams.lock().await.remove(&sid);
-    if send_close {
-        let close = if let Some(reason) = revoked_reason {
-            json!({ "type": "l2-close", "sid": sid, "err": reason })
-        } else {
-            match read_result {
-                Some(Ok(Ok(()))) => json!({ "type": "l2-close", "sid": sid }), // clean FIN
-                Some(Ok(Err(e))) => json!({ "type": "l2-close", "sid": sid, "err": e.to_string() }),
-                Some(Err(_aborted)) => return, // teardown owns the close; don't double-send
-                // Peer FIN or link death: ack a close so the peer reaps its half (a
-                // no-op if the transport is already gone).
-                None => json!({ "type": "l2-close", "sid": sid }),
-            }
-        };
-        let _ = mux.transport.send_control(&close).await;
-    }
+    // The stream may already be gone (teardown, or the peer's close). Remove
+    // if still present: whether it was is who ended it.
+    let ended_here = mux.streams.lock().await.remove(&sid).is_some();
+    let close = if let Some(reason) = revoked_reason {
+        Some(json!({ "type": "l2-close", "sid": sid, "err": reason }))
+    } else {
+        match read_result {
+            Some(Ok(Ok(()))) => Some(json!({ "type": "l2-close", "sid": sid })), // clean FIN
+            Some(Ok(Err(e))) => Some(json!({ "type": "l2-close", "sid": sid, "err": e.to_string() })),
+            Some(Err(_aborted)) => None, // teardown owns the close; don't double-send
+            // Peer FIN or link death: ack a close so the peer reaps its half (a
+            // no-op if the transport is already gone).
+            None => Some(json!({ "type": "l2-close", "sid": sid })),
+        }
+    };
+    StreamEnd { close, ended_here }
 }
 
 // ------------------------------------------------------------- ACCEPTOR side --
