@@ -13,6 +13,17 @@ routes = [
 [triggers]
 crons = ["* * * * *"]
 
+# The state lives in one SQLite-backed Durable Object (src/store.js).
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "StatusStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StatusStore"]
+
+# Read once, to seed the Durable Object with the 90-day history it kept
+# before. Nothing writes to it any more.
 [[kv_namespaces]]
 binding = "STATUS"
 id = "2de7b069a4b54dd38191eb08c567be8d"

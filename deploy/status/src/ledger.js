@@ -1,94 +1,69 @@
 // Pure bookkeeping for the status page: no I/O, so it runs under plain node
-// for the tests in ../test.
+// for the tests in ../test. The StatusStore Durable Object (store.js) calls
+// it once a minute with that minute's probe results and saves the result.
 //
-// The cron probes every minute but KV on the free plan allows 1,000 writes a
-// day, so a run only writes when:
-//   (a) the minute is a multiple of 5 (a checkpoint), which counts the
-//       minutes since the previous checkpoint into the per-day tallies, or
-//   (b) a service changed state (up to down or down to up), so an outage is
-//       recorded within a minute with its start time.
+// Each probe accounts for its own minute: the per-day tally adds one total
+// minute and, if the probe passed, one up minute. A down minute is therefore
+// never counted as up, and a minute with no probe (the cron did not run) is
+// a gap, not up time.
 //
 // Outages are kept as incidents [start, end) on minute boundaries. A probe
 // that fails at minute T opens an incident at T; the first probe that passes
-// after it, at minute U, closes it at U. That counts U - T minutes as down.
-// At a checkpoint the up minutes are the minutes elapsed minus the down
-// minutes that overlap the window, so a down minute is never counted as up.
+// after it, at minute U, closes it at U. A failure at 19:17 that passes again
+// at 19:18 is a one-minute incident and one down minute.
 
 export const MINUTE = 60000;
 const DAY = 86400000;
-export const CHECKPOINT_EVERY_MIN = 5;
-// A checkpoint never counts more than this many minutes back. If the cron
-// stopped for longer, the gap is unknown, not up.
-export const MAX_WINDOW_MS = 30 * MINUTE;
 export const INCIDENT_CAP = 50;
-// Hard ceiling on change-driven writes per UTC day, so a flapping service
-// cannot push the total past the 1,000 free KV writes (288 checkpoints plus
-// this stays at or below 888).
-export const TRANSITION_WRITES_PER_DAY = 600;
 
 export function dayKey(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
 export function emptyState() {
-  return { version: 2, checks: {} };
+  return { version: 3, lastMinute: null, checks: {} };
 }
 
 // Day tally: [up minutes, total minutes, latency sum, latency samples].
-// Version 1 stored [checks up, checks total, latency sum of up checks] with
-// one check every 5 minutes; convert those to minutes.
+// Version 1 (KV, one check every 5 minutes) stored
+// [checks up, checks total, latency sum of up checks]; convert to minutes.
 export function normDay(d) {
   if (!d) return [0, 0, 0, 0];
   if (d.length === 3) return [d[0] * 5, d[1] * 5, d[2], d[0]];
   return d;
 }
 
-function openIncident(check) {
-  const last = check.incidents[check.incidents.length - 1];
-  return last && last.end == null ? last : null;
-}
-
-// Down minutes of one service inside [a, b).
-export function downMinutes(incidents, a, b) {
-  let ms = 0;
-  for (const inc of incidents) {
-    const s = Math.max(a, inc.start);
-    const e = Math.min(b, inc.end == null ? b : inc.end);
-    if (e > s) ms += e - s;
+// Builds the first Durable Object state from the old KV record (or nothing).
+export function seedFrom(old) {
+  const state = emptyState();
+  if (!old || !old.checks) return state;
+  for (const [id, check] of Object.entries(old.checks)) {
+    const days = {};
+    for (const [key, d] of Object.entries(check.days || {})) days[key] = normDay(d);
+    state.checks[id] = { last: check.last || null, days, incidents: check.incidents || [] };
   }
-  return Math.min(b - a, ms) / MINUTE;
+  return state;
 }
 
-// Adds [a, b) to the day tallies, split at UTC midnight.
-function countWindow(check, a, b) {
-  let s = a;
-  while (s < b) {
-    const e = Math.min(b, (Math.floor(s / DAY) + 1) * DAY);
-    const key = dayKey(s);
-    const day = (check.days[key] = normDay(check.days[key]));
-    const total = (e - s) / MINUTE;
-    const down = downMinutes(check.incidents, s, e);
-    day[0] += total - down;
-    day[1] += total;
-    s = e;
-  }
-}
-
-// Applies one cron run to `state` (mutated in place).
+// Applies one minute's probe results to `state` (mutated in place).
 // results: [[serviceId, { ok, latencyMs, error? }], ...]
-// Returns { write, checkpoint, transitions } where `write` says whether the
-// caller should put the state back to KV.
+// Returns { recorded, transitions }. `recorded` is false when this minute
+// was already recorded (a repeated or late cron run), and nothing changes.
 export function applyRun(state, results, now, historyDays) {
   const t = Math.floor(now / MINUTE) * MINUTE;
-  const checkpoint = (t / MINUTE) % CHECKPOINT_EVERY_MIN === 0;
-  const today = dayKey(t);
+  if (state.lastMinute != null && t <= state.lastMinute) return { recorded: false, transitions: [] };
+  state.lastMinute = t;
   state.checks ||= {};
+  const today = dayKey(t);
+  const oldestDay = dayKey(t - (historyDays - 1) * DAY);
+  const oldestMs = Date.parse(oldestDay + "T00:00:00Z");
 
   const transitions = [];
   for (const [id, result] of results) {
     const check = (state.checks[id] ||= { last: null, days: {}, incidents: [] });
     check.incidents ||= [];
-    const open = openIncident(check);
+    const prev = check.incidents[check.incidents.length - 1];
+    const open = prev && prev.end == null ? prev : null;
     if (!result.ok && !open) {
       check.incidents.push({ start: t, end: null, error: result.error || "check failed" });
       transitions.push({ id, to: "down" });
@@ -96,31 +71,16 @@ export function applyRun(state, results, now, historyDays) {
       open.end = t;
       transitions.push({ id, to: "up" });
     }
-  }
 
-  const budget = state.transitionWrites && state.transitionWrites.day === today
-    ? state.transitionWrites
-    : { day: today, n: 0 };
-  const transitionWrite = transitions.length > 0 && budget.n < TRANSITION_WRITES_PER_DAY;
-  const write = checkpoint || transitionWrite;
-  if (!write) return { write, checkpoint, transitions };
-
-  const oldestDay = dayKey(t - (historyDays - 1) * DAY);
-  const oldestMs = Date.parse(oldestDay + "T00:00:00Z");
-  for (const [id, result] of results) {
-    const check = state.checks[id];
     check.last = { ...result, at: new Date(t).toISOString() };
-    if (checkpoint) {
-      if (check.cp != null && check.cp < t) {
-        countWindow(check, Math.max(check.cp, t - MAX_WINDOW_MS), t);
-      }
-      check.cp = t;
-      if (result.ok) {
-        const day = (check.days[today] = normDay(check.days[today]));
-        day[2] += result.latencyMs;
-        day[3] += 1;
-      }
+    const day = (check.days[today] = normDay(check.days[today]));
+    day[1] += 1;
+    if (result.ok) {
+      day[0] += 1;
+      day[2] += result.latencyMs;
+      day[3] += 1;
     }
+
     for (const key of Object.keys(check.days)) {
       if (key < oldestDay) delete check.days[key];
     }
@@ -128,9 +88,5 @@ export function applyRun(state, results, now, historyDays) {
       .filter((inc) => inc.end == null || inc.end >= oldestMs)
       .slice(-INCIDENT_CAP);
   }
-  if (transitions.length > 0 && !checkpoint) budget.n += 1;
-  state.transitionWrites = budget;
-  state.version = 2;
-  state.writtenAt = new Date(t).toISOString();
-  return { write, checkpoint, transitions };
+  return { recorded: true, transitions };
 }

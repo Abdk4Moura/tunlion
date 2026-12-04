@@ -32,53 +32,65 @@ Both are cached for 60 seconds.
 
 ## Storage
 
-One KV key, `state`, in the `tunlion-status` namespace (binding `STATUS`). Per
-service it holds the latest written result, a per-UTC-day tally
+The state lives in one SQLite-backed Durable Object, `StatusStore` (binding
+`STORE`, instance name `status`, code in `src/store.js`). The cron Worker runs
+the probes, then makes one RPC call, `record(results, now)`, and the object
+reads the state, applies the minute and writes it back. The page and
+`/api/status` call `snapshot()`. The counting itself is in `src/ledger.js`,
+which has no I/O.
+
+Per service the state holds the latest result, a per-UTC-day tally
 `[up minutes, total minutes, latency sum, latency samples]` for the last 90
 days, and up to 50 incidents (`{start, end, error}` on minute boundaries,
-`end` null while ongoing). The bookkeeping lives in `src/ledger.js`, which has
-no I/O.
+`end` null while ongoing).
 
-### Write budget
+Each probe accounts for its own minute, so a down minute is never counted as
+up, and a minute the cron did not run is a gap rather than up time. A failure
+at 19:17 that passes again at 19:18 is a one-minute incident and one down
+minute. An outage shorter than a minute can still fall between two probes. A
+repeated cron run for a minute already recorded changes nothing.
 
-Workers KV on the free plan allows 1,000 writes a day (and 100,000 reads).
-Writing every minute would be 1,440, so a run reads the state once and writes
-only when:
+Why a Durable Object and not KV: KV is eventually consistent, so the next
+minute's read can miss the previous minute's write and lose a one-minute
+outage. A Durable Object's storage is strongly consistent and one instance
+handles one call at a time, so every run sees the run before it.
 
-1. the minute is a multiple of 5 (a checkpoint). It adds the minutes since
-   the previous checkpoint to the day tally: up minutes are the minutes
-   elapsed minus the incident minutes overlapping that window, so a down
-   minute is never counted as up. 1,440 / 5 = 288 writes a day.
-2. a service changes state (up to down, or down to up). It is written in the
-   same minute, so an incident's start is recorded within a minute. That is
-   2 writes per incident (start and end), fewer when a change lands on a
-   checkpoint or both services change in the same minute.
+### Free plan budget
 
-Expected: 288 + 2 per incident, so 288 on a quiet day and 290 with one
-incident. Change-driven writes are capped at 600 a UTC day, so even a service
-flapping every minute stays at or below 888. Past the cap a change waits for
-the next checkpoint. Reads are 1,440 a day from the cron plus one per uncached
-page view; cron runs count as 1,440 of the 100,000 requests a day.
+Durable Objects limits on the Workers Free plan (SQLite backend only), per
+day unless noted, against what this uses:
 
-An outage is counted in whole minutes, from the first failed probe to the
-first passing one. A failure at 19:17 that passes again at 19:18 is one down
-minute. An outage shorter than a minute can fall between two probes. A
-checkpoint counts at most 30 minutes back, so a stalled cron leaves a gap
-instead of counting unknown time as up. Version 1 tallies (checks every 5
-minutes) are converted to minutes on read.
+| Limit | Free | Used | Margin |
+| --- | --- | --- | --- |
+| Requests | 100,000 | 1,440 cron calls + 1 per page or API view | 3x holds up to about 31,900 views a day |
+| Rows written | 100,000 | 1,440 (one `put` of one key a minute) + 1 once at seeding | 69x |
+| Rows read | 5,000,000 | 1,440 + 1 per view | over 1,000x |
+| Duration | 13,000 GB-s | under 180 GB-s (see below) | over 70x |
+| Stored data | 5 GB total | a few tens of KB | huge |
 
-The stored result changes only on a write, so the page says "Checked every
-minute" rather than a last-checked time. A result older than 15 minutes is
-shown as "Unknown", so a stalled cron cannot keep showing green.
+Duration is billed at 128 MB while the object is active. It holds no
+WebSockets or timers, so it can hibernate between calls and is billed only for
+the call itself, a few milliseconds, because the probes run in the Worker, not
+in the object. Even at a full second per call: 1,440 s x 0.125 GB = 180 GB-s.
 
-KV is eventually consistent: a read in another location can miss a write made
-up to about a minute earlier. If the next run reads such a stale copy, it can
-shift an incident's start or end by a minute or, for an outage that lasted a
-single minute, miss it. The Worker keeps the last state it wrote in memory and
-prefers it when the KV copy is older (`writtenAt`), which covers a reused
-isolate, and logs `stale-read` when that happens. If those logs show it
-matters, the fix is a Durable Object for the state, which is strongly
-consistent and also on the free plan.
+Page views are also Worker requests (100,000 a day on Free, shared with the
+cron's 1,440), so that limit is reached no later than the object's. Both pages
+send `cache-control: max-age=60`.
+
+Writing every minute fits with that much room, so there is no checkpoint
+scheme: one row written a minute.
+
+### Migration from KV
+
+Before this, the state was one KV key, `state`, written every 5 minutes. On
+its first call the object reads that key once (binding `STATUS`), converts
+its per-day check counts to minutes (one check stood for 5 minutes), and
+stores the result. Nothing writes to KV any more; the namespace and binding
+can be removed once the object is seeded. `wrangler.toml` has the
+`[[migrations]]` entry with `new_sqlite_classes = ["StatusStore"]`.
+
+A result older than 5 minutes is shown as "Unknown", so a stalled cron
+cannot keep showing green.
 
 ## Deploy
 
@@ -96,7 +108,8 @@ wrangler creates its DNS record and certificate.
 
 ## Local testing
 
-The counting logic has node tests (no install needed):
+The counting logic and the Durable Object (with a stand-in for its storage)
+have node tests, no install needed:
 
 ```sh
 npm test
@@ -120,4 +133,4 @@ npx wrangler dev --test-scheduled \
 
 `example.com:443` completes TLS but does not speak STUN, so the relay shows
 "Down" with "reply is not a STUN response". A failing run takes a few seconds
-longer (timeout plus retry) before the result lands in KV.
+longer (timeout plus retry) before the result lands in the Durable Object.

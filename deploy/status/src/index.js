@@ -1,29 +1,22 @@
 // tunlion status page.
 //
-// A Cron Trigger probes each hosted service every minute. GET / renders a
-// small HTML page from the stored record and GET /api/status returns the same
-// data as JSON.
-//
-// KV layout: one key, "state", holding every check's latest written result,
-// a per-day tally (up minutes, total minutes, latency sum, latency samples)
-// for the last 90 UTC days, and recent incidents. A run writes only on a
-// 5-minute checkpoint or when a service changes state (see ledger.js), which
-// keeps it inside the 1,000 free KV writes a day.
+// A Cron Trigger probes each hosted service every minute and hands the
+// results to the StatusStore Durable Object (store.js), which keeps the
+// state: every check's latest result, a per-day tally (up minutes, total
+// minutes, latency sum, latency samples) for the last 90 UTC days, and recent
+// incidents. GET / renders a small HTML page from it and GET /api/status
+// returns the same data as JSON.
 
 import { connect } from "cloudflare:sockets";
-import { MINUTE, applyRun, dayKey, emptyState, normDay } from "./ledger.js";
+import { MINUTE, dayKey, normDay } from "./ledger.js";
 
-const STATE_KEY = "state";
+export { StatusStore } from "./store.js";
+
 const HISTORY_DAYS = 90;
-// The stored result is rewritten at least every 5 minutes. One older than
-// this is shown as "unknown" rather than trusted.
-const STALE_MS = 15 * 60 * 1000;
+// Probes run every minute. A result older than this is shown as "unknown"
+// rather than trusted, so a stalled cron cannot keep showing green.
+const STALE_MS = 5 * 60 * 1000;
 const RECENT_INCIDENTS = 10;
-
-// The last state this isolate wrote. KV is eventually consistent, so a read
-// in the next minute can miss that write; when the isolate is reused (common
-// for a cron in one location) this copy wins if it is newer.
-let lastWritten = null;
 
 const SERVICES = [
   {
@@ -85,29 +78,17 @@ async function runChecks(env, now) {
   const results = await Promise.all(
     SERVICES.map(async (svc) => [svc.id, await probeWithRetry(svc.probe, env, timeoutMs)]),
   );
-  // One read per run, after the probes, so it is as fresh as it can be.
-  let state = await loadState(env);
-  if (lastWritten && (state.writtenAt || "") < lastWritten.writtenAt) {
-    console.log(JSON.stringify({ event: "stale-read", read: state.writtenAt || null, local: lastWritten.writtenAt }));
-    state = JSON.parse(lastWritten.json);
-  }
-  const run = applyRun(state, results, now, HISTORY_DAYS);
-  if (run.write) {
-    const json = JSON.stringify(state);
-    await env.STATUS.put(STATE_KEY, json);
-    lastWritten = { writtenAt: state.writtenAt, json };
-  }
+  const run = await store(env).record(results, now);
   console.log(
     JSON.stringify({
       event: "checks",
       at: new Date(now).toISOString(),
-      wrote: run.write,
-      checkpoint: run.checkpoint,
+      recorded: run.recorded,
       transitions: run.transitions,
       results: Object.fromEntries(results),
     }),
   );
-  return state;
+  return run;
 }
 
 // One quick retry so a single dropped packet does not paint a red day.
@@ -220,9 +201,13 @@ function errorText(err, timeoutMs) {
 
 // ---------------------------------------------------------------- state
 
+// The one StatusStore instance.
+function store(env) {
+  return env.STORE.get(env.STORE.idFromName("status"));
+}
+
 async function loadState(env) {
-  const state = await env.STATUS.get(STATE_KEY, "json");
-  return state && state.checks ? state : emptyState();
+  return store(env).snapshot();
 }
 
 function buildView(state, env, now) {
@@ -257,7 +242,7 @@ function buildView(state, env, now) {
       name: svc.name,
       target: svc.detail(env),
       status,
-      lastRecordedAt: last ? last.at : null,
+      lastCheckedAt: last ? last.at : null,
       latencyMs: last ? last.latencyMs : null,
       error: last && !last.ok ? last.error || "check failed" : null,
       uptime90d: total ? round(up / total) : null,
@@ -275,7 +260,7 @@ function buildView(state, env, now) {
     : statuses.every((s) => s === "up")
       ? "operational"
       : "unknown";
-  return { generatedAt: new Date(now).toISOString(), checkEveryMinutes: 1, overall, services, incidents };
+  return { generatedAt: new Date(now).toISOString(), overall, services, incidents };
 }
 
 function incidentView(inc, now) {
@@ -356,8 +341,20 @@ function dayClass(d) {
   return "down";
 }
 
-function renderService(s) {
-  const checked = s.lastRecordedAt ? "Checked every minute" : "Not checked yet";
+function ago(iso, now) {
+  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
+  if (s < 90) return `${s} s ago`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} days ago`;
+}
+
+function renderService(s, now) {
+  const checked = s.lastCheckedAt
+    ? `Last checked <time datetime="${esc(s.lastCheckedAt)}">${esc(ago(s.lastCheckedAt, now))}</time>`
+    : "Not checked yet";
   const latency = s.status === "up" && s.latencyMs !== null ? `, ${s.latencyMs} ms` : "";
   const err = s.error && s.status === "down" ? `<p class="err">${esc(s.error)}</p>` : "";
   const bars = s.days
@@ -383,6 +380,7 @@ function renderService(s) {
 }
 
 function renderPage(view) {
+  const now = Date.parse(view.generatedAt);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -433,7 +431,7 @@ footer p{margin:0 0 8px}
 <h1><a href="https://tunlion.autumated.com">tunlion</a> status</h1>
 </header>
 <p class="overall ${view.overall}" role="status">${OVERALL_TEXT[view.overall]}</p>
-${view.services.map(renderService).join("\n")}
+${view.services.map((s) => renderService(s, now)).join("\n")}
 <ul class="legend" aria-label="Legend">
 <li><i style="background:var(--up)"></i>99.9% or more</li>
 <li><i style="background:var(--part)"></i>95 to 99.9%</li>
