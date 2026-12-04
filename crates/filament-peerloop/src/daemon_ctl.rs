@@ -398,11 +398,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
             held.push((entry, RouteFacts::of(link)));
         }
     }
+    // Read concurrently, so the reply waits one budget at most, not one per
+    // link (the client gives up after a second).
     tokio::spawn(async move {
-        let mut links = Vec::with_capacity(held.len());
-        for (mut entry, facts) in held {
-            entry["route"] = json!(link_route(facts).await);
-            links.push(entry);
+        let (mut links, facts): (Vec<Value>, Vec<RouteFacts>) = held.into_iter().unzip();
+        let mut reads = tokio::task::JoinSet::new();
+        for (i, f) in facts.into_iter().enumerate() {
+            reads.spawn(async move { (i, link_route(f).await) });
+        }
+        while let Some(read) = reads.join_next().await {
+            if let Ok((i, route)) = read {
+                links[i]["route"] = json!(route);
+            }
         }
         req.reply(&json!({ "ok": true, "links": links })).await;
     });
