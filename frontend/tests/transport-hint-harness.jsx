@@ -107,6 +107,8 @@ function measureReady({ honorHint, delayMs }) {
         if (status === 'ready') finish({ readyMs: performance.now() - t0 })
         if (status === 'failed') finish({ error: 'browser link failed' })
       },
+      // A refused link never reports ready: say why instead of timing out.
+      onRefused: (line) => finish({ error: `browser link refused: ${line}` }),
     })
     while (toBrowser.length) browser.enqueueSignal(toBrowser.shift())
 
