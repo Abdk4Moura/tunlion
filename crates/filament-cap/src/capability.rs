@@ -57,66 +57,6 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Is `candidate` contained within any of `allowed`?
-///
-/// CONTAINMENT, not equality, and the direction matters more than anything else
-/// in this file. A ceiling of `10.0.0.0/8` permits advertising `10.66.0.0/24`,
-/// because the narrower prefix carries strictly less traffic. The reverse must
-/// be refused: a ceiling of `10.66.0.0/24` must NOT permit `10.0.0.0/8`, and a
-/// ceiling of anything must not permit `0.0.0.0/0`. Getting that backwards would
-/// let a member widen its own grant into an exit node, which is the exact hole
-/// this scoping exists to close.
-///
-/// Family-crossing never matches: a v4 ceiling cannot authorise a v6 prefix.
-pub fn cidr_within_any(candidate: &str, allowed: &[String]) -> bool {
-    let Some((c_net, c_len)) = parse_cidr(candidate) else {
-        return false;
-    };
-    allowed.iter().any(|a| {
-        let Some((a_net, a_len)) = parse_cidr(a) else {
-            return false;
-        };
-        // The candidate must be at least as SPECIFIC as the allowance, and sit
-        // inside it. `c_len >= a_len` is what refuses widening.
-        c_len >= a_len && same_family(&c_net, &a_net) && masked_eq(&c_net, &a_net, a_len)
-    })
-}
-
-fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
-    let (net, len) = s.trim().split_once('/')?;
-    let net: std::net::IpAddr = net.trim().parse().ok()?;
-    let len: u8 = len.trim().parse().ok()?;
-    let max = if net.is_ipv4() { 32 } else { 128 };
-    if len > max {
-        return None;
-    }
-    Some((net, len))
-}
-
-fn same_family(a: &std::net::IpAddr, b: &std::net::IpAddr) -> bool {
-    a.is_ipv4() == b.is_ipv4()
-}
-
-/// Compare the first `len` bits of two addresses of the same family.
-fn masked_eq(a: &std::net::IpAddr, b: &std::net::IpAddr, len: u8) -> bool {
-    // A zero-length prefix matches everything in its family, and shifting by the
-    // full width is undefined, so it is handled before any shift happens.
-    if len == 0 {
-        return true;
-    }
-    match (a, b) {
-        (std::net::IpAddr::V4(x), std::net::IpAddr::V4(y)) => {
-            let mask = u32::MAX << (32 - len);
-            (u32::from(*x) & mask) == (u32::from(*y) & mask)
-        }
-        (std::net::IpAddr::V6(x), std::net::IpAddr::V6(y)) => {
-            let mask = u128::MAX << (128 - len);
-            (u128::from(*x) & mask) == (u128::from(*y) & mask)
-        }
-        _ => false,
-    }
-}
-
 pub fn normalize_cidr(cidr: &str) -> Result<String> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let t = cidr.trim();
@@ -211,13 +151,10 @@ pub enum PrincipalKind {
 mod tests {
     use super::*;
 
+    /// Route containment is the access engine's (`Engine::route_prefix_allowed`
+    /// and the ROUTEPREFIX vectors); this crate only normalizes a prefix.
     #[test]
-    fn cidr_containment_never_widens() {
-        let allowed = vec!["10.0.0.0/8".to_string()];
-        assert!(cidr_within_any("10.66.0.0/24", &allowed));
-        assert!(!cidr_within_any("0.0.0.0/0", &allowed));
-        assert!(!cidr_within_any("10.0.0.0/8", &["10.66.0.0/24".to_string()]));
-        assert!(!cidr_within_any("fd00::/64", &allowed), "family-crossing never matches");
+    fn a_prefix_normalizes_to_its_network() {
         assert_eq!(normalize_cidr(" 10.0.0.5/24 ").unwrap(), "10.0.0.0/24");
     }
 
