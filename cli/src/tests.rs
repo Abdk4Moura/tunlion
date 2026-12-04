@@ -5409,6 +5409,7 @@ fn ml_kem_calls_are_the_portable_instantiation() {
     }
     assert!(bad.is_empty(), "ML-KEM must be called through mlkem768::portable: {bad:?}");
     assert!(portable >= 4, "the check found the portable calls it pins ({portable})");
+}
 
 /// `tunlion init` certifies the device key this device already holds: it never
 /// replaces `overlay.ed25519`, so every Pair and grant naming that key holds.
