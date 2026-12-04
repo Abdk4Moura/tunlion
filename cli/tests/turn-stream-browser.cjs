@@ -12,6 +12,11 @@ const fs = require('fs');
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ acceptDownloads: true });
   page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 200)));
+  // Diagnostic run: the app's own trace, timestamped, on this log.
+  if (process.env.TSG_BROWSER_TRACE) {
+    await page.addInitScript(() => { try { localStorage.setItem('tunlionLog', 'trace') } catch {} });
+    page.on('console', (m) => console.log(`[console ${new Date().toISOString().slice(11, 23)}] ${m.type()} ${m.text().slice(0, 400)}`));
+  }
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   console.log('[pw] app loaded', url);
 

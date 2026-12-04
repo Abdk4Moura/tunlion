@@ -40,7 +40,7 @@ jobs:
   turn-stream:
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -66,19 +66,44 @@ jobs:
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
 
-      # The bridge unit tests include a real webrtc-rs TURN client and server
-      # allocating and relaying through the TCP bridge.
-      - name: Bridge unit tests
-        run: cargo test -p tunlion-transport --lib turn_bridge
+      # DIAGNOSTIC (diag/turn-browser-restart, never merged): the browser
+      # cells ten times each against main and against #998, with trace logs
+      # from both sides.
+      - name: Build main and #998
+        run: |
+          set -e
+          cargo build --release -p tunlion --bin tunlion
+          mkdir -p "$RUNNER_TEMP/bins" && cp target/release/tunlion "$RUNNER_TEMP/bins/main"
+          git fetch --no-tags origin work/hybrid-kex-2:refs/remotes/origin/work/hybrid-kex-2
+          git worktree add "$RUNNER_TEMP/c998" origin/work/hybrid-kex-2
+          (cd "$RUNNER_TEMP/c998" && cargo build --release -p tunlion --bin tunlion)
+          cp "$RUNNER_TEMP/c998/target/release/tunlion" "$RUNNER_TEMP/bins/pr998"
+          git -C "$RUNNER_TEMP/c998" rev-parse HEAD > "$RUNNER_TEMP/bins/pr998.sha"
+          git rev-parse HEAD > "$RUNNER_TEMP/bins/main.sha"
+          sha256sum "$RUNNER_TEMP"/bins/main "$RUNNER_TEMP"/bins/pr998
+          cat "$RUNNER_TEMP"/bins/*.sha
 
-      - name: Build the CLI
-        run: cargo build --release -p tunlion --bin tunlion
-
-      - name: TURN TCP/TLS gates
+      - name: Browser cells x10, main and #998 interleaved
         env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-          TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
-        run: bash cli/tests/turn-stream-gates.sh
+          TSG_BROWSER_TRACE: "1"
+        run: |
+          set +e
+          T="$RUNNER_TEMP/turn-stream-evidence"; mkdir -p "$T"
+          for i in $(seq 1 10); do
+            for b in main pr998; do
+              E="$T/$b-$i"
+              TUNLION_BIN="$RUNNER_TEMP/bins/$b" TURN_GATE_CELLS="C2 C4" TURN_GATE_EVIDENCE="$E" \
+                timeout 900 bash cli/tests/turn-stream-gates.sh > "$E.log" 2>&1
+              rc=$?
+              for c in C2 C4; do
+                if grep -q "PASS: $c: browser received byte for byte" "$E.log"; then r=pass; else r=FAIL; fi
+                echo "TALLY $b round=$i cell=$c $r" | tee -a "$T/tally.txt"
+              done
+              echo "  ($b round $i gate rc=$rc)"
+            done
+          done
+          echo "== totals"; for b in main pr998; do for c in C2 C4; do
+            echo "$b $c fail=$(grep -c "TALLY $b .* cell=$c FAIL" "$T/tally.txt")/10"; done; done | tee -a "$T/tally.txt"
 
       - name: Upload evidence
         if: always()
