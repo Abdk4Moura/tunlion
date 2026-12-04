@@ -1815,7 +1815,7 @@ fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<Strin
 /// G: `forward` rides the shell grant, so a device without one was refused
 /// with the shell remedy (a grant, or a re-enrolment for a ceiling) even for a
 /// port the peer had EXPOSED, which needs no shell at all. For a refusal about
-/// shell, also name the route that works for an exposed port: `<peer>.mesh`,
+/// shell, also name the route that works for an exposed port: the device name,
 /// directly with a kernel TUN or through the daemon's SOCKS5 proxy. Pure.
 #[cfg(feature = "forward-server")]
 pub(crate) fn forward_exposed_note(peer: &str, rport: u16, reason: &str) -> Option<String> {
@@ -1826,7 +1826,7 @@ pub(crate) fn forward_exposed_note(peer: &str, rport: u16, reason: &str) -> Opti
         Code::ShellOff | Code::TunnelOff | Code::NotGranted | Code::Revoked | Code::Ceiling
     )
     .then(|| {
-        let host = format!("{}.mesh", peer.to_ascii_lowercase());
+        let host = crate::l3::device_host(peer, crate::l3::mesh_name().as_deref());
         format!(
             "If '{peer}' exposed port {rport} (`tunlion expose {rport}` there), no shell is needed: \
              open {host}:{rport} directly, or through the SOCKS5 proxy `tunlion up` runs here \
@@ -1948,7 +1948,7 @@ pub async fn dial_cmd(peer: &str, port: u16) -> Result<()> {
     match crate::ctl::try_dial(peer, port).await {
         Some(sock) => pump_stdio_over(sock).await,
         None => bail!(
-            "could not dial {peer}.mesh:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)"
+            "could not dial {peer}:{port} over the overlay (is the daemon up, the peer paired, and the port expose'd on it?)"
         ),
     }
 }
@@ -2986,7 +2986,7 @@ mod forward_exposed_note_tests {
             "shell not granted to 'b' here",
         ] {
             let n = forward_exposed_note("Alpha", 7777, reason).unwrap_or_else(|| panic!("{reason}"));
-            assert!(n.contains("alpha.mesh:7777") && n.contains("expose 7777") && n.contains("SOCKS5"), "{n}");
+            assert!(n.contains("alpha:7777") && n.contains("expose 7777") && n.contains("SOCKS5"), "{n}");
         }
         assert!(forward_exposed_note("alpha", 7777, "connection refused").is_none());
     }
@@ -3139,7 +3139,7 @@ mod forward_refusal_tests {
         assert!(e.contains("tunnelling is off"), "{e}");
     }
 
-    /// The proxy answers a `.mesh` CONNECT with the RFC 1928 code that names
+    /// The proxy answers a device CONNECT with the RFC 1928 code that names
     /// what the peer said. It used to answer 0x00 before asking, then hang.
     #[test]
     fn mesh_verdict_maps_the_peers_answer_to_a_socks_reply() {

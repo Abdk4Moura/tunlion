@@ -100,7 +100,7 @@ auto-mesh admit a peer over a relay link.
 ## Verification
 
 Item 1 is verified live: a fresh install with no `tun-addr` in its config brings
-up `tunlion0` dual-stack with a working `<name>.mesh`.
+up `tunlion0` dual-stack with working device names (`<name>`, `<name>.<mesh name>`).
 
 Item 2 is verified working end to end. With the direct ladder refused, two
 daemons hold a DataChannel link, exchange nonces, announce, install routes both

@@ -91,7 +91,7 @@ except socket.timeout:
 except Exception as e:
     print("rep=none secs=%.1f (%s)" % (time.time() - t, e))
 PY
-# $1 = host.mesh, $2 = port. Prints "rep=N secs=S [http=CODE]".
+# $1 = device name, $2 = port. Prints "rep=N secs=S [http=CODE]".
 socks() { "$PYV" "$WORK/socks.py" 127.0.0.1 "$SOCKS_PORT" "$(cat "$DA/proxy.token" 2>/dev/null)" "$1" "$2"; }
 rep_of()  { printf '%s' "$1" | sed -n 's/.*rep=\([0-9a-z]*\).*/\1/p'; }
 secs_of() { printf '%s' "$1" | sed -n 's/.*secs=\([0-9.]*\).*/\1/p'; }
@@ -208,7 +208,7 @@ await_link() {
 say "P1/P2: SOCKS answers a denied port and an unknown peer fast"
 start_bravo off
 # The documented shape, `tunlion forward <device>:<port> --socks`: the target
-# is required by the parser and the proxy then serves every <peer>.mesh. It is
+# is required by the parser and the proxy then serves every device name. It is
 # the same proxy_serve the daemon's auto-proxy runs, on a port of our own so
 # the two daemons on this runner cannot race for 1080.
 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward bravo:39777 --socks --port "$SOCKS_PORT" >"$WORK/proxy.log" 2>&1 &
@@ -218,7 +218,7 @@ grep -qs "SOCKS5 proxy on" "$WORK/proxy.log" || { echo "proxy did not start:"; t
 await_link
 
 A_MARK=$(wc -l <"$WORK/up.log" 2>/dev/null || echo 0)
-r=$(socks bravo.mesh 39090); echo "## P1 bravo.mesh:39090 -> $r"
+r=$(socks bravo 39090); echo "## P1 bravo:39090 -> $r"
 # What alpha's daemon decided while answering P1 (warm link chosen, refused
 # or zombie). Printed every time so a slow pass is as explainable as a fail.
 tail -n +"$((A_MARK + 1))" "$WORK/up.log" 2>/dev/null | grep -Ei 'warm|zombie|link|left|supersed|bravo' | head -30 | sed 's/^/##   alpha: /'
@@ -227,9 +227,9 @@ if [ "$(rep_of "$r")" = "2" ] && le "$(secs_of "$r")" 5; then
 else
   bad "P1: denied port answered '$r' (want rep=2 within 5s)"
 fi
-r=$(socks nosuch.mesh 80); echo "## P2 nosuch.mesh:80 -> $r"
+r=$(socks nosuch 80); echo "## P2 nosuch:80 -> $r"
 if [ "$(rep_of "$r")" = "4" ] && le "$(secs_of "$r")" 2; then
-  ok "P2: an unknown peer got REP 0x04 in $(secs_of "$r")s"
+  ok "P2: an unknown name got REP 0x04 in $(secs_of "$r")s"
 else
   bad "P2: unknown peer answered '$r' (want rep=4 within 2s)"
 fi
@@ -238,7 +238,7 @@ say "P6/P7: an EXPOSED port, nothing listening and then something (L2 off: only 
 env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 >"$WORK/expose-p6.out" 2>&1
 sed 's/^/   /' "$WORK/expose-p6.out"
 sleep 3
-r=$(socks bravo.mesh 39557); echo "## P6 bravo.mesh:39557 (exposed, nothing listening) -> $r"
+r=$(socks bravo 39557); echo "## P6 bravo:39557 (exposed, nothing listening) -> $r"
 if [ "$(rep_of "$r")" = "5" ] && le "$(secs_of "$r")" 5; then
   ok "P6: an exposed port with nothing listening got REP 0x05 in $(secs_of "$r")s, not 'granted' and then held"
 else
@@ -247,7 +247,7 @@ fi
 ( cd "$WORK" && $PYV -m http.server 39557 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! >"$WORK/http-p7.pid" )
 FIX_PIDS+=($(cat "$WORK/http-p7.pid"))
 sleep 2
-r=$(socks bravo.mesh 39557); echo "## P7 bravo.mesh:39557 (exposed, live) -> $r"
+r=$(socks bravo 39557); echo "## P7 bravo:39557 (exposed, live) -> $r"
 if [ "$(rep_of "$r")" = "0" ] && [ "$(http_of "$r")" = "200" ]; then
   ok "P7: the same exposed port, now live, is carried (HTTP 200)"
 else
@@ -260,13 +260,13 @@ start_bravo on
 FIX_PIDS+=($(cat "$WORK/http.pid"))
 sleep 2
 await_link
-r=$(socks bravo.mesh 39777); echo "## P3 bravo.mesh:39777 -> $r"
+r=$(socks bravo 39777); echo "## P3 bravo:39777 -> $r"
 if [ "$(rep_of "$r")" = "0" ] && [ "$(http_of "$r")" = "200" ]; then
   ok "P3: a permitted live port is carried (HTTP 200)"
 else
   bad "P3: the control failed ('$r'); P1/P2/P4 prove nothing if every CONNECT fails"
 fi
-r=$(socks bravo.mesh 39998); echo "## P4 bravo.mesh:39998 -> $r"
+r=$(socks bravo 39998); echo "## P4 bravo:39998 -> $r"
 if [ "$(rep_of "$r")" = "5" ] && le "$(secs_of "$r")" 5; then
   ok "P4: nothing listening on the peer's port got REP 0x05 in $(secs_of "$r")s"
 else
@@ -319,7 +319,7 @@ else
 fi
 
 say "P5: SOCKS to the offline peer"
-r=$(socks bravo.mesh 39777); echo "## P5 bravo.mesh:39777 (bravo dead) -> $r"
+r=$(socks bravo 39777); echo "## P5 bravo:39777 (bravo dead) -> $r"
 if [ "$(rep_of "$r")" = "4" ] && le "$(secs_of "$r")" 15; then
   ok "P5: the offline peer got REP 0x04 in $(secs_of "$r")s"
 else

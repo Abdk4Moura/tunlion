@@ -274,11 +274,11 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
                 me.display()
             );
         }
-        // A non-root L3 node also needs write on /etc/hosts to publish MagicDNS
-        // names; grant the narrow per-file ACL here too so a plain `tunlion
-        // update` is all it takes (no separate `set tun-addr` step). No-op for
-        // root or if already granted.
-        crate::tun::ensure_hosts_writable();
+    }
+    // Earlier versions granted this user write on /etc/hosts for device
+    // names, which no longer live there: take that grant back.
+    if let Some(line) = crate::platform::remove_old_hosts_grant() {
+        ui::say(&line);
     }
     // Reload a running daemon onto the new binary with no manual restart. A
     // supervised daemon (systemd) takes the graceful SIGTERM path - which cleanly

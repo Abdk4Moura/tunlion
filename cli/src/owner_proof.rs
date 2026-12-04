@@ -292,6 +292,7 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         Object::Mesh { window, until } => {
             format!("mesh window {window}s ({})", fmt_until(*until))
         }
+        Object::MeshName { name, .. } => format!("name this mesh '{name}' (devices answer as <device>.{name})"),
         Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
         Object::CredRm { key } => format!("remove credential {}", cred_id(key)),
         // The full key: the person confirming compares it with the joining
@@ -3407,6 +3408,30 @@ pub(crate) async fn join_mesh_cmd(
     Ok(())
 }
 
+/// Queue one owner-proof object for `tunlion pending confirm` to sign.
+pub(crate) fn queue_pending(config_dir: &Path, obj: &Object, json_output: bool) -> Result<()> {
+    let qb = crate::overlay::overlay_pubkey_bytes()?;
+    let entry = build_pending_entry(obj, qb, Some(crate::display_name()))?;
+    let mut entries = load_pending_entries(config_dir)?;
+    entries.push(entry.clone());
+    let plan = build_batch_plan(&entries, &qb)?;
+    save_pending_entries(config_dir, &entries)?;
+    let summary = describe_object(obj);
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "queued",
+            "kind": entry.kind,
+            "summary": summary,
+            "count": entries.len(),
+            "needs_review": plan.needs_review,
+        }));
+    } else {
+        ui::say(&format!("{} Queued: {} ({} pending)", ui::paint(ui::Tone::Ok, "ok"), summary, entries.len()));
+    }
+    Ok(())
+}
+
 pub(crate) async fn pending_cmd(
     action: Option<PendingAction>,
     json_output: bool,
@@ -3465,36 +3490,7 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => {
-            let obj = build_pending_object(&action)?;
-            let qb = crate::overlay::overlay_pubkey_bytes()?;
-            let qb_name = Some(crate::display_name());
-            let entry = build_pending_entry(&obj, qb, qb_name)?;
-            let mut entries = load_pending_entries(&config_dir)?;
-            let self_dev = qb;
-            entries.push(entry.clone());
-            let plan = build_batch_plan(&entries, &self_dev)?;
-            save_pending_entries(&config_dir, &entries)?;
-            let summary = describe_object(&obj);
-            if json_output {
-                ui::json_out(&json!({
-                    "ok": true,
-                    "action": "queued",
-                    "kind": entry.kind,
-                    "summary": summary,
-                    "count": entries.len(),
-                    "needs_review": plan.needs_review,
-                }));
-            } else {
-                ui::say(&format!(
-                    "{} Queued: {} ({} pending)",
-                    ui::paint(ui::Tone::Ok, "ok"),
-                    summary,
-                    entries.len()
-                ));
-            }
-            Ok(())
-        }
+        PendingAction::Add { action } => queue_pending(&config_dir, &build_pending_object(&action)?, json_output),
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {

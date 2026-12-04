@@ -274,6 +274,7 @@ impl HostServices for CliHost {
             log: Arc::new(CliLog),
             next_seq: Arc::new(move || seq.next()),
             access: Arc::new(crate::l3::access_inputs),
+            names_cache: Some(crate::settings::config_dir().join("names-checked.json")),
         };
         let mesh = filament_peerloop::l3::L3::start_with(cidr, mtu, identity, mode, opts)
             .map_err(|e| e.to_string())?;
