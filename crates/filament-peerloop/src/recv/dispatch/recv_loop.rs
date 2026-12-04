@@ -153,6 +153,13 @@ pub(super) struct StoreReads {
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
     pub(super) denied_history_rate: HashMap<[u8; 32], Instant>,
+    pub(super) authkey_admitter: std::sync::Arc<std::sync::Mutex<crate::authkey_access::AdmitterState>>,
+    pub(super) authkey_channels: std::collections::BTreeSet<String>,
+    pub(super) mesh_root_channel: Option<String>,
+    pub(super) ephemeral_last_seen: std::collections::BTreeMap<[u8; 32], u64>,
+    /// When this loop started watching for ephemeral key-joined devices.
+    pub(super) ephemeral_watch_start: u64,
+    pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
 }
 
 /// The signaling self-heal: when the server was last heard, the reconnect

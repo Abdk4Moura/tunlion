@@ -154,7 +154,10 @@ pub(crate) fn up_needs_identity() -> Option<anyhow::Error> {
         return None;
     }
     let raw = std::fs::read_to_string(crate::devices_store::devices_path()).ok();
-    up_refused_for_identity(has_identity(), raw.as_deref()).then(|| {
+    // A device that joined an access mesh (`setup`, `join <code>`, or an auth
+    // key) has members to serve.
+    let in_mesh = filament_peerloop::access_store::PersistentAccessStore::exists(&dir);
+    up_refused_for_identity(has_identity() || in_mesh, raw.as_deref()).then(|| {
         crate::exit_codes::err(crate::exit_codes::ExitKind::NoIdentity, UP_NEEDS_IDENTITY_MSG)
     })
 }
@@ -637,6 +640,7 @@ pub(crate) async fn init_experience(
             &crate::up_logs::DaemonOpts::default(),
             Some(inbox.clone()),
             caps,
+            None,
             None,
             relay,
             false,

@@ -456,7 +456,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" | "grant" | "revoke" | "promote" | "demote" => PAIRING_CODES,
-        "setup" | "owner" | "pending" => ACCESS_CODES,
+        "setup" | "owner" | "pending" | "key" | "keys" => ACCESS_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
         "demo" => DEMO_CODES,

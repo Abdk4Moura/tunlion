@@ -783,7 +783,7 @@ fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
 }
 
-fn sign_with_owner_auth(
+pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
     object: Object,
     auth: &OwnerAuthArgs,
@@ -864,7 +864,7 @@ fn sign_with_owner_auth(
     }
 }
 
-fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
+pub(crate) fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
     if let Some((key_hex, next_count)) = update {
         let mut counters = load_webauthn_counters(config_dir)?;
         counters.insert(key_hex, next_count);
@@ -873,7 +873,7 @@ fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> R
     Ok(())
 }
 
-fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
+pub(crate) fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
     if !PersistentAccessStore::exists(config_dir) {
         return Err(err(
             ExitKind::NoIdentity,
@@ -890,7 +890,7 @@ fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<
     Ok(ps)
 }
 
-fn print_or_json_challenge(
+pub(crate) fn print_or_json_challenge(
     object: &Object,
     ps: Option<&PersistentAccessStore>,
     auth: &OwnerAuthArgs,

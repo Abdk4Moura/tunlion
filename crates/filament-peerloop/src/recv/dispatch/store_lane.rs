@@ -129,12 +129,37 @@ pub(super) enum StoreDone {
     GossipOutbound {
         messages: Vec<(String, Value)>,
     },
+    /// The periodic access tick: gossip to send, the auth-key and mesh
+    /// channels to listen on, and key-joined peers whose membership ended.
+    AccessTick {
+        messages: Vec<(String, Value)>,
+        authkey_channels: std::collections::BTreeSet<String>,
+        mesh_channel: Option<String>,
+        lapsed_devices: Vec<([u8; 32], &'static str)>,
+    },
     /// Local access store changed (CLI `access-sync`): cut newly frozen/removed
-    /// peers, refresh L3 gate, and gossip to live peers before replying.
+    /// peers, refresh L3 gate, sync authkey/mesh channels, and gossip to live peers.
     AccessSynced {
         req: Req,
         newly_cut_devices: Vec<[u8; 32]>,
         gossip_messages: Vec<(String, Value)>,
+        authkey_channels: std::collections::BTreeSet<String>,
+        mesh_channel: Option<String>,
+        lapsed_devices: Vec<([u8; 32], &'static str)>,
+    },
+    /// Off-loop auth-key challenge/redemption result ready to send to `pid`.
+    AuthKeyHandled {
+        pid: String,
+        reply: Value,
+        gossip_messages: Vec<(String, Value)>,
+        newly_cut_devices: Vec<[u8; 32]>,
+        authkey_channels: Option<std::collections::BTreeSet<String>>,
+    },
+    /// Verified ephemeral auth-key departure recorded as `Object::Left`.
+    AuthKeyDeparted {
+        device: [u8; 32],
+        gossip_messages: Vec<(String, Value)>,
+        newly_cut_devices: Vec<[u8; 32]>,
     },
 }
 
