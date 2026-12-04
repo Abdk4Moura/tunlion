@@ -59,7 +59,18 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: cli/tests/package-lock.json
+          cache-dependency-path: |
+            cli/tests/package-lock.json
+            frontend/package-lock.json
+      # The browser cells load this tree's web app (production API), so a
+      # change to the browser's link code is tested against the CLI it ships
+      # with, not against the deployed app.
+      - name: Build the web app
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          cp -r dist "$RUNNER_TEMP/dist-prod"
       - name: Install Playwright and Chromium
         working-directory: cli/tests
         run: |
@@ -78,6 +89,7 @@ jobs:
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
           TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
+          TSG_FRONTEND_DIST: ${{ runner.temp }}/dist-prod
         run: bash cli/tests/turn-stream-gates.sh
 
       - name: Upload evidence

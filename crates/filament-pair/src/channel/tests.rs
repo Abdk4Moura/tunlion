@@ -169,12 +169,8 @@ fn vector_json() -> serde_json::Value {
 
 #[test]
 fn the_shared_vectors_match() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vectors/channel_v1.json");
-    let want = vector_json();
-    if std::env::var_os("TUNLION_WRITE_CHANNEL_VECTORS").is_some() {
-        std::fs::write(path, serde_json::to_string_pretty(&want).unwrap() + "\n").unwrap();
-    }
+    // A literal path, so the build (and CI's impact analysis) knows the input.
     let have: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).expect("vectors file")).expect("vectors json");
-    assert_eq!(have, want, "the channel vectors changed: the wire format is frozen");
+        serde_json::from_str(include_str!("../../vectors/channel_v1.json")).expect("vectors json");
+    assert_eq!(have, vector_json(), "the channel vectors changed: the wire format is frozen");
 }

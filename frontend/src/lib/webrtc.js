@@ -11,7 +11,6 @@
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
 import { log } from './log.js'
-import { pakeReady } from './pairing.js'
 import { ChannelKex, openSealed } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
@@ -372,7 +371,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onRefused, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, loadKex, onStatus, onRefused, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -400,6 +399,9 @@ export class PeerLink {
     this.onClose = onClose || (() => {}) // closed: gets this link's identities (or null)
     // The link key exchange refused this link: gets the sentence to show.
     this.onRefused = onRefused || (() => {})
+    // Loads the link key exchange's wasm bindings (pairing.js channelKexApi).
+    // Without one no channel can be keyed, so every link is refused.
+    this.loadKex = loadKex || (() => Promise.reject(new Error('no link key exchange module')))
     this._keys = null // the wasm ChannelKeys once the link key exchange keyed the channel
     this._kex = null
     this._refusal = null
@@ -735,7 +737,7 @@ export class PeerLink {
   }
 
   _startKex(channel) {
-    pakeReady().then(
+    this.loadKex().then(
       (api) => {
         if (this._closed || channel !== this._raw) return
         const fps = this._dtlsFingerprints()
