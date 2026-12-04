@@ -33,6 +33,8 @@ LABEL = b"tunlion-channel-kex-v1"
 KEM_NAME = b"ML-KEM-768"
 INFO_OFFERER = b"tunlion-channel-kex-v1 offerer to answerer"
 INFO_ANSWERER = b"tunlion-channel-kex-v1 answerer to offerer"
+# Reserved (channel.rs module comment), not yet derived by the code.
+INFO_WIREGUARD_PSK = b"tunlion-channel-kex-v1 wireguard-psk"
 MAGIC = b"TLKX"
 EK_LEN, CT_LEN = 1184, 1088
 
@@ -82,6 +84,7 @@ def main():
         "link identity",
         v["link_identity_offerer"] == f"{v['fp_offerer']} KEX {binding.hex().upper()}",
     )
+    check("reserved labels are distinct", len({INFO_OFFERER, INFO_ANSWERER, INFO_WIREGUARD_PSK}) == 3)
     # A check must be able to fail: one flipped bit of the shared secret.
     wrong = hkdf(binding, bytes([ss[0] ^ 1]) + ss[1:], INFO_OFFERER)
     check("mutation: a different secret seals differently", seal(wrong, 0, 0, control).hex() != v["offerer_sealed"][0])

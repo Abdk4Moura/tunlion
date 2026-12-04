@@ -301,7 +301,9 @@ def adv_steps(adv, frm, to, know, inj, mut):
             for msg in made:
                 t2 = dict(to)
                 t2[target] = to[target] + (msg,)
-                moves.append((dict(frm), t2, set(know), inj - 1))
+                # It knows whatever it put in what it made (the secret of
+                # its own ciphertext, for one).
+                moves.append((dict(frm), t2, learn(know, msg), inj - 1))
     return moves
 
 

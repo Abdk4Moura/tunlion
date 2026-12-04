@@ -1182,6 +1182,28 @@
       ]
     },
     {
+      "path": "proofs/channel_data_gate_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/channel_data_gate_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/channel_kex_vectors.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/channel_kex_vectors.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/pairing_key_schedule_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/pairing_key_schedule_model.py",

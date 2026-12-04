@@ -887,6 +887,10 @@ pub struct Conn {
     /// ChannelReady). On deadline expiry with no DirectReady the entry is
     /// dropped and the normal WebRTC `establish` runs; the fallback is unchanged.
     pub direct_pending: SimHashMap<String, DirectPending>,
+    /// Links the link key exchange refused, by the peer's name (or uid, or
+    /// sid when it has neither): the reason and when (unix seconds). `status`
+    /// shows them until the peer links again.
+    pub refused: SimHashMap<String, (String, u64)>,
     pub direct: DirectRaceState,
     pub promote: PromotionController,
     /// RESILIENCE bookkeeping (stall/relay/warm/upgrade); see ResilienceState.
@@ -1246,6 +1250,7 @@ impl Conn {
             sources: SourceRouting::default(),
             recv_done: false,
             direct_pending: SimHashMap::default(),
+            refused: SimHashMap::default(),
             direct: DirectRaceState::default(),
             lan: None,
             lan_hello_answered: SimHashSet::default(),
@@ -2493,6 +2498,16 @@ impl Conn {
         if l.peer.is_none() {
             return;
         }
+        if s == "closed" || s == "failed" {
+            if let Some(why) = l.peer.as_ref().and_then(|p| p.refusal()) {
+                let name = refused_name(l, pid);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.refused.insert(name, (why, now));
+            }
+        }
         // C26: collect the announcement, print after the borrow ends so the
         // roster can read every link.
         let mut announce: Option<(&'static str, Tone, &'static str)> = None;
@@ -3338,4 +3353,14 @@ mod ice_fallback_tests {
         assert!(cfg.ice_servers.iter().all(net::is_stun_only), "the fallback must never claim a relay");
         assert!(cfg.chunk_size > 0 && cfg.chunk_size <= 64 * 1024);
     }
+}
+
+/// The name a refused link is shown under: the proved name, else the name its
+/// expected secret is stored under, else the peer's uid, else its sid.
+pub fn refused_name(l: &Link, pid: &str) -> String {
+    l.verified_name
+        .clone()
+        .or_else(|| l.expected_secret.as_ref().map(|(n, _)| n.clone()))
+        .or_else(|| l.uid.clone())
+        .unwrap_or_else(|| pid.to_string())
 }

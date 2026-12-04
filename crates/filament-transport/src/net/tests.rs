@@ -686,10 +686,11 @@ async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio:
     .expect("in-memory SCTP handshake timed out");
     let client = Arc::new(client.expect("sctp client handshake"));
     let server = Arc::new(server.expect("sctp server handshake"));
+    let existing: Vec<RawDataChannel> = Vec::new();
     let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
             RawDataChannel::dial(&client, 100, DataChannelConfig { label: "filament".into(), ..Default::default() }),
-            RawDataChannel::accept(&server, DataChannelConfig::default(), &Vec::<RawDataChannel>::new()),
+            RawDataChannel::accept(&server, DataChannelConfig::default(), &existing),
         )
     })
     .await

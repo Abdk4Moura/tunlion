@@ -403,6 +403,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
             held.push((entry, RouteFacts::of(link)));
         }
     }
+    let refused = refused_json(&conn.refused, held.iter().filter_map(|(e, _)| e["name"].as_str()));
     // Read concurrently, so the reply waits one budget at most, not one per
     // link (the client gives up after a second).
     tokio::spawn(async move {
@@ -416,7 +417,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 links[i]["route"] = json!(route);
             }
         }
-        req.reply(&json!({ "ok": true, "links": links })).await;
+        req.reply(&json!({ "ok": true, "links": links, "refused": refused })).await;
     });
 }
 
@@ -1147,5 +1148,44 @@ mod warm_pty_end_tests {
         record_warm_pty_exit("s-exited");
         assert_eq!(take_warm_pty_end("s-exited").as_deref(), Some(WARM_PTY_EXITED));
         assert_eq!(take_warm_pty_end("s-exited"), None, "the query consumes it");
+    }
+}
+
+/// The refused links `status` shows: every recorded refusal whose peer is not
+/// linked now, sorted by name. Pure.
+pub fn refused_json<'a>(
+    refused: &crate::sim_rt::SimHashMap<String, (String, u64)>,
+    linked: impl Iterator<Item = &'a str>,
+) -> Value {
+    let linked: std::collections::HashSet<&str> = linked.collect();
+    let mut out: Vec<(&String, &(String, u64))> =
+        refused.iter().filter(|(name, _)| !linked.contains(name.as_str())).collect();
+    out.sort_by(|a, b| a.0.cmp(b.0));
+    Value::Array(
+        out.into_iter()
+            .map(|(name, (reason, at))| json!({ "name": name, "reason": reason, "at": at }))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_peer_is_listed_with_its_reason_until_it_links_again() {
+        let mut refused = crate::sim_rt::SimHashMap::default();
+        refused.insert("old-laptop".to_string(), ("the other device did not run it".to_string(), 7));
+        refused.insert("phone".to_string(), ("no answer".to_string(), 9));
+        let v = refused_json(&refused, ["laptop"].into_iter());
+        assert_eq!(
+            v,
+            json!([
+                { "name": "old-laptop", "reason": "the other device did not run it", "at": 7 },
+                { "name": "phone", "reason": "no answer", "at": 9 },
+            ])
+        );
+        let v = refused_json(&refused, ["phone"].into_iter());
+        assert_eq!(v.as_array().unwrap().len(), 1, "a peer linked again is no longer shown refused");
     }
 }

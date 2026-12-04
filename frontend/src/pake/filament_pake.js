@@ -1,6 +1,208 @@
 /* @ts-self-types="./filament_pake.d.ts" */
 
 /**
+ * The answerer's half: the answer to send, then the keys.
+ */
+export class ChannelAnswer {
+    static __wrap(ptr) {
+        const obj = Object.create(ChannelAnswer.prototype);
+        obj.__wbg_ptr = ptr;
+        ChannelAnswerFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ChannelAnswerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_channelanswer_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    answer() {
+        const ret = wasm.channelanswer_answer(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * The keys; a second call throws.
+     * @returns {ChannelKeys}
+     */
+    keys() {
+        const ret = wasm.channelanswer_keys(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ChannelKeys.__wrap(ret[0]);
+    }
+}
+if (Symbol.dispose) ChannelAnswer.prototype[Symbol.dispose] = ChannelAnswer.prototype.free;
+
+/**
+ * Both directions of a keyed link.
+ */
+export class ChannelKeys {
+    static __wrap(ptr) {
+        const obj = Object.create(ChannelKeys.prototype);
+        obj.__wbg_ptr = ptr;
+        ChannelKeysFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ChannelKeysFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_channelkeys_free(ptr, 0);
+    }
+    /**
+     * The link identity a proof binds for one end (see `channel::link_identity`).
+     * @param {string} fingerprint
+     * @returns {string}
+     */
+    linkIdentity(fingerprint) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ptr0 = passStringToWasm0(fingerprint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.channelkeys_linkIdentity(this.__wbg_ptr, ptr0, len0);
+            deferred2_0 = ret[0];
+            deferred2_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Open a sealed message: one kind byte (0 control, 1 frame), then the
+     * body. Throws when it does not authenticate.
+     * @param {Uint8Array} msg
+     * @returns {Uint8Array}
+     */
+    open(msg) {
+        const ptr0 = passArray8ToWasm0(msg, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.channelkeys_open(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * Seal a control message (the JSON text).
+     * @param {string} text
+     * @returns {Uint8Array}
+     */
+    sealControl(text) {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.channelkeys_sealControl(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * Seal a data frame (`[sid][offset][payload]`).
+     * @param {Uint8Array} frame
+     * @returns {Uint8Array}
+     */
+    sealFrame(frame) {
+        const ptr0 = passArray8ToWasm0(frame, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.channelkeys_sealFrame(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+}
+if (Symbol.dispose) ChannelKeys.prototype[Symbol.dispose] = ChannelKeys.prototype.free;
+
+/**
+ * The offerer's half of the link key exchange (`channel`): the side that
+ * created the DataChannel sends `offer()` first.
+ */
+export class ChannelOfferer {
+    static __wrap(ptr) {
+        const obj = Object.create(ChannelOfferer.prototype);
+        obj.__wbg_ptr = ptr;
+        ChannelOffererFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ChannelOffererFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_channelofferer_free(ptr, 0);
+    }
+    /**
+     * Take the answer; throws the refusal sentence when it is not one.
+     * Consumes the key pair: a second call throws.
+     * @param {Uint8Array} answer
+     * @param {string} fp_offerer
+     * @param {string} fp_answerer
+     * @returns {ChannelKeys}
+     */
+    finish(answer, fp_offerer, fp_answerer) {
+        const ptr0 = passArray8ToWasm0(answer, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(fp_offerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(fp_answerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.channelofferer_finish(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ChannelKeys.__wrap(ret[0]);
+    }
+    /**
+     * Vector seam: the key pair from a fixed 64-byte seed.
+     * @param {Uint8Array} seed
+     * @returns {ChannelOfferer}
+     */
+    static fromSeed(seed) {
+        const ptr0 = passArray8ToWasm0(seed, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.channelofferer_fromSeed(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ChannelOfferer.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.channelofferer_new();
+        this.__wbg_ptr = ret;
+        ChannelOffererFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    offer() {
+        const ret = wasm.channelofferer_offer(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+}
+if (Symbol.dispose) ChannelOfferer.prototype[Symbol.dispose] = ChannelOfferer.prototype.free;
+
+/**
  * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
  * the secret scalar and the decapsulation key.
  */
@@ -194,6 +396,68 @@ export function canonicalCaps(caps) {
 }
 
 /**
+ * Answer an offer; throws the refusal sentence when it is not one.
+ * @param {Uint8Array} offer
+ * @param {string} fp_offerer
+ * @param {string} fp_answerer
+ * @returns {ChannelAnswer}
+ */
+export function channelAnswer(offer, fp_offerer, fp_answerer) {
+    const ptr0 = passArray8ToWasm0(offer, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fp_offerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(fp_answerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.channelAnswer(ptr0, len0, ptr1, len1, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ChannelAnswer.__wrap(ret[0]);
+}
+
+/**
+ * Vector seam: [`channel_answer`] with fixed encapsulation coins.
+ * @param {Uint8Array} offer
+ * @param {string} fp_offerer
+ * @param {string} fp_answerer
+ * @param {Uint8Array} coins
+ * @returns {ChannelAnswer}
+ */
+export function channelAnswerWithCoins(offer, fp_offerer, fp_answerer, coins) {
+    const ptr0 = passArray8ToWasm0(offer, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fp_offerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(fp_answerer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passArray8ToWasm0(coins, wasm.__wbindgen_malloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.channelAnswerWithCoins(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ChannelAnswer.__wrap(ret[0]);
+}
+
+/**
+ * The refusal sentence, so the browser shows the CLI's words.
+ * @returns {string}
+ */
+export function channelRefusalLine() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.channelRefusalLine();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * Constant-time MAC comparison exposed for the browser verify step.
  * @param {Uint8Array} a
  * @param {Uint8Array} b
@@ -378,6 +642,15 @@ function __wbg_get_imports() {
     };
 }
 
+const ChannelAnswerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_channelanswer_free(ptr, 1));
+const ChannelKeysFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_channelkeys_free(ptr, 1));
+const ChannelOffererFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_channelofferer_free(ptr, 1));
 const PakeSessionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_pakesession_free(ptr, 1));
@@ -489,6 +762,12 @@ function passStringToWasm0(arg, malloc, realloc) {
 
     WASM_VECTOR_LEN = offset;
     return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
 }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });

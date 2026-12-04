@@ -25,6 +25,13 @@
 //! carries the binding after each DTLS fingerprint. A key exchange that was
 //! not the one both ends ran therefore fails those proofs.
 //!
+//! Reserved for derived keys (not derived here yet): further secrets come from
+//! the same HKDF (salt = binding, ikm = ss_mlkem) with their own info labels,
+//! never from the two direction keys. `tunlion-channel-kex-v1 wireguard-psk`
+//! is reserved for a WireGuard preshared key bound to a link keyed here; a
+//! direct QUIC link exports its own with the TLS exporter label
+//! `tunlion-wg-psk-v1`.
+//!
 //! No compatibility: a first message that is not an offer (or an answer) is a
 //! peer without this exchange, and the link is refused.
 //!

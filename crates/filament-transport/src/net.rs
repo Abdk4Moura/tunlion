@@ -2874,7 +2874,12 @@ async fn open_keyed(
             .unwrap_or(Err(KexFailure::TimedOut));
             let (sealer, mut opener) = match keyed {
                 Ok(keys) => {
-                    kex_state.lock().expect("kex state").binding = Some(keys.binding());
+                    let binding = keys.binding();
+                    crate::hooks::trace(&format!(
+                        "tunlion: CHANNEL-KEYED ({peer_id}: binding {})",
+                        binding[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    ));
+                    kex_state.lock().expect("kex state").binding = Some(binding);
                     keys.split()
                 }
                 Err(why) => {

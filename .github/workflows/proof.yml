@@ -62,6 +62,10 @@ jobs:
         run: python3 proofs/identity_expose_model.py
       - name: Model-check the pairing key schedule (SPAKE2 combined with ML-KEM-768; with mutants)
         run: python3 proofs/pairing_key_schedule_model.py
+      - name: Channel data gate model (key exchange before data)
+        run: python3 proofs/channel_data_gate_model.py
+      - name: Channel key exchange vectors (independent key schedule)
+        run: python3 proofs/channel_kex_vectors.py
       - name: Model-check identity-expose v1 (version mix, browser path; retires with that code in step 4)
         run: python3 proofs/identity_expose_v1_model.py
       - name: Link manager model (placement + upgrade verify)
