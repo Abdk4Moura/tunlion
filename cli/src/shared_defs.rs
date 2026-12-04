@@ -56,6 +56,13 @@ pub(crate) static REMEMBER_STORED: std::sync::atomic::AtomicBool =
 pub(crate) static REMEMBER_STORED_AS: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 
+/// Set once a sending `--remember` recorded the introduction in the access
+/// store (a `Pair` for the receiver's proven device key). A remember the
+/// receiver accepted but whose introduction was never recorded is undone at
+/// the end: the record would name a device the engine knows nothing of.
+pub(crate) static REMEMBER_INTRODUCED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Set once the receiver answered the remember offer (yes or no), so the
 /// outcome has been said.
 pub(crate) static REMEMBER_ANSWERED: std::sync::atomic::AtomicBool =

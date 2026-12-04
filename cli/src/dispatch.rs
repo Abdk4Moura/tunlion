@@ -651,7 +651,21 @@ pub(crate) async fn async_main() -> Result<()> {
             };
             if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
                 let answered = crate::shared_defs::REMEMBER_ANSWERED.load(std::sync::atomic::Ordering::Relaxed);
-                let stored = crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed);
+                let mut stored = crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed);
+                // Fail closed: kept by both, but the receiver never proved its
+                // device key, so no introduction was recorded. Undo our half.
+                if stored && answered && !crate::shared_defs::REMEMBER_INTRODUCED.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(as_name) = crate::shared_defs::REMEMBER_STORED_AS.lock().ok().and_then(|g| g.clone()) {
+                        let _ = crate::devices_store::store().devices_remove(&as_name);
+                    }
+                    ui::caution(
+                        "not remembered: the receiver did not prove its device key, so this device recorded no introduction and kept nothing",
+                        None,
+                        &[],
+                    );
+                    stored = false;
+                    let _ = stored;
+                }
                 // The true final outcome only. "remembered this device as"
                 // is no longer printed before the receiver answers, so a
                 // decline ("declined to be remembered, nothing stored") is

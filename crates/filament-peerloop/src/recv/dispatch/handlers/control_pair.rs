@@ -38,8 +38,44 @@ impl RecvLoop<'_> {
             let ceremony_peer = recv_code_path
                 && *recv_pake_done
                 && conn.holds_code_authority(&pid).await;
+            // The sender's device key, proven on this link (the challenge at
+            // the code ceremony's confirm): what the remember introduces. A
+            // sender that has not proved one is not remembered (fail closed).
+            let proven_key = conn.link(&pid).and_then(|l| {
+                (l.identity_binding == filament_cap::capability::BindingStrength::Proven)
+                    .then_some(l.identity_device_pub)
+                    .flatten()
+            });
             let kept = match (&remember, ceremony_peer) {
-                (Some(name), true) => match ports.store.devices_store_remembered(name, &sec) {
+                (Some(_), true) if proven_key.is_none() => {
+                    log.say(&log.paint(
+                        Tone::Warn,
+                        "  not remembered: the sender has not proved its device key on this link",
+                    ));
+                    false
+                }
+                (Some(name), true) => match ports.store.devices_store_remembered(name, &sec).and_then(|stored| {
+                    // The introduction, in the access store: a `Pair` for the
+                    // sender's key and the default grant (files) under it,
+                    // 24 h, signed with this device's key. Without it the next
+                    // send is refused, so a failure undoes the record.
+                    let dir = conn.host.config_dir();
+                    let key = crate::recv::store::OverlayKey::new(dir.join("overlay.ed25519"));
+                    let until = crate::access_store::now_utc_secs() + 24 * 3600;
+                    match crate::access_gate::introduce_as(
+                        &dir,
+                        &key,
+                        proven_key.expect("checked above"),
+                        until,
+                        &[tunlion_access::Verb::Files],
+                    ) {
+                        Ok(_) => Ok(stored),
+                        Err(e) => {
+                            let _ = ports.store.devices_remove(&stored);
+                            Err(anyhow::anyhow!("could not record the introduction: {e}"))
+                        }
+                    }
+                }) {
                     Ok(stored) => {
                         ports
                             .env
