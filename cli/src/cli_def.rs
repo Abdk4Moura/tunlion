@@ -906,12 +906,9 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// List grants by the name `tunlion revoke` takes.
-    Grants {
-        /// Include revoked and ended grants
-        #[arg(long)]
-        all: bool,
-    },
+    /// List grants by the name `tunlion revoke` takes, with whether each
+    /// counts now.
+    Grants,
     /// Revoke a grant by its name (from `tunlion grants`). A grant on this
     /// device, or signed by it, this device revokes itself; any other needs
     /// owner proof.
@@ -938,12 +935,9 @@ pub(crate) enum Cmd {
     },
     /// Freeze a lost or stolen device (owner proof): its sessions close
     /// everywhere and nothing its keys sign counts. Offers to revoke the auth
-    /// keys created on it.
+    /// keys created on it (at a prompt you may keep them open).
     Freeze {
         device: String,
-        /// Leave the auth keys created on it open
-        #[arg(long)]
-        keep_keys: bool,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
@@ -966,16 +960,14 @@ pub(crate) enum Cmd {
         auth: OwnerAuthArgs,
     },
     /// Remove a device for good (owner proof), choosing keep or remove for
-    /// each thing its owner key added. Without a prompt, freezes, removals
-    /// and revokes it signed are kept and the rest removed, unless named.
+    /// each thing its owner key added. Without a prompt, only what --keep
+    /// names is kept.
     Remove {
         device: String,
-        /// Keep (re-sign) an item it added, by the first characters of its name
+        /// Keep (re-sign) an item it added, by the first characters of its
+        /// name. Without a prompt, nothing else is kept.
         #[arg(long, value_name = "NAME")]
         keep: Vec<String>,
-        /// Remove an item it added that would be kept by default
-        #[arg(long, value_name = "NAME")]
-        drop: Vec<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },

@@ -264,21 +264,19 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     })
 }
 
-/// `tunlion grants`: every grant held, by the name `revoke` takes.
-pub(crate) fn grants_cmd(all: bool, json_out: bool) -> Result<()> {
+/// `tunlion grants`: every grant held, by the name `revoke` takes, with
+/// whether it counts now.
+pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let rows: Vec<GrantRow> = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs())
-        .into_iter()
-        .filter(|r| all || r.counts())
-        .collect();
+    let rows: Vec<GrantRow> = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     if json_out {
         ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me)).collect::<Vec<_>>() }));
         return Ok(());
     }
     if rows.is_empty() {
-        ui::say(if all { "No grants." } else { "No grants count now (`tunlion grants --all` lists ended ones)." });
+        ui::say("No grants.");
         return Ok(());
     }
     for r in &rows {
@@ -297,7 +295,7 @@ pub(crate) fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a Gr
     let hits: Vec<&GrantRow> = rows.iter().filter(|r| hash_id(&r.name).starts_with(&t)).collect();
     match hits.as_slice() {
         [one] => Ok(one),
-        [] => bail_usage!("no grant {t} here (see `tunlion grants --all`)"),
+        [] => bail_usage!("no grant {t} here (see `tunlion grants`)"),
         _ => bail_usage!("{t} matches {} grants; give more of the name", hits.len()),
     }
 }

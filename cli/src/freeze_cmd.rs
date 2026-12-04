@@ -64,8 +64,9 @@ fn key_text(k: &AuthKeySummary) -> String {
     ))
 }
 
-/// `tunlion freeze <device> [--keep-keys]`.
-pub(crate) async fn freeze_cmd(device: String, keep_keys: bool, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+/// `tunlion freeze <device>`. The auth keys created on it are revoked with
+/// the freeze unless a person at the prompt keeps them (design section 5).
+pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
@@ -76,7 +77,7 @@ pub(crate) async fn freeze_cmd(device: String, keep_keys: bool, auth: OwnerAuthA
     let keys = keys_created_on(&all_keys, &dev);
     let name = label(&dev);
     let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let mut revoke_keys = !keep_keys;
+    let mut revoke_keys = true;
     if mode == Mode::Sign {
         ui::say(&format!("Freeze {name}? ({})", device_id(&dev)));
         ui::say("  Its sessions close everywhere now, and everything it added stops counting");
@@ -89,12 +90,10 @@ pub(crate) async fn freeze_cmd(device: String, keep_keys: bool, auth: OwnerAuthA
                 if keys.len() == 1 { "" } else { "s" },
                 keys.iter().map(|k| key_text(k)).collect::<Vec<_>>().join("; ")
             ));
-            if !keep_keys {
-                revoke_keys = confirm_yes_no(
-                    &format!("  Revoke {} too? [Y/n]: ", if keys.len() == 1 { "it" } else { "them" }),
-                    true,
-                )?;
-            }
+            revoke_keys = confirm_yes_no(
+                &format!("  Revoke {} too? [Y/n]: ", if keys.len() == 1 { "it" } else { "them" }),
+                true,
+            )?;
         }
         if !confirm_yes_no(&format!("  Freeze {name} now? [y/N]: "), false)? {
             return Err(err(ExitKind::Usage, "cancelled"));
@@ -305,12 +304,12 @@ pub(crate) fn undone(store: &Store, it: &AddedItem) -> bool {
 }
 
 /// The keep decision for each item. With a person at the prompt the default
-/// is [`default_keep`]; without one, only what `keep` names is kept. `keep`
-/// and `drop` name items by a prefix of their name. Pure.
+/// is [`default_keep`] (the person then answers for each item); without
+/// one, only what `keep` names is kept. `keep` names items by a prefix of
+/// their name. Pure.
 pub(crate) fn plan_keep(
     items: &[AddedItem],
     keep: &[String],
-    drop: &[String],
     protected: &BTreeSet<DeviceKey>,
     prompted: bool,
 ) -> Vec<bool> {
@@ -321,9 +320,7 @@ pub(crate) fn plan_keep(
     items
         .iter()
         .map(|it| {
-            keepable(&it.object)
-                && !named(drop, it)
-                && (named(keep, it) || (prompted && default_keep(&it.object, protected)))
+            keepable(&it.object) && (named(keep, it) || (prompted && default_keep(&it.object, protected)))
         })
         .collect()
 }
@@ -355,11 +352,10 @@ fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<Dev
     out
 }
 
-/// `tunlion remove <device> [--keep <name>]... [--drop <name>]...`.
+/// `tunlion remove <device> [--keep <name>]...`.
 pub(crate) async fn remove_cmd(
     device: String,
     keep: Vec<String>,
-    drop: Vec<String>,
     auth: OwnerAuthArgs,
     json_out: bool,
     yes: bool,
@@ -374,7 +370,7 @@ pub(crate) async fn remove_cmd(
         added_by_device(ps.store(), &dev).into_iter().filter(|it| !undone(ps.store(), it)).collect();
     let protected = protected_devices(&ps, &me);
     let mode = owner_sign::mode_here(json_out, yes, &auth)?;
-    let mut keeps = plan_keep(&items, &keep, &drop, &protected, mode == Mode::Sign);
+    let mut keeps = plan_keep(&items, &keep, &protected, mode == Mode::Sign);
     if mode == Mode::Sign {
         ui::say(&format!("Remove {name} ({})", device_id(&dev)));
         ui::say("  Removal is permanent. A recovered device comes back only as a new device.");
@@ -490,13 +486,12 @@ mod tests {
         let items = vec![x1, fr, gr, cred, spite, kr, ak];
         let protected: BTreeSet<DeviceKey> = [me].into();
         // a person at the prompt: only the freeze of another device is pre-ticked
-        assert_eq!(plan_keep(&items, &[], &[], &protected, true), vec![false, true, false, false, false, false, false]);
+        assert_eq!(plan_keep(&items, &[], &protected, true), vec![false, true, false, false, false, false, false]);
         // no person: nothing is kept unless named
-        assert_eq!(plan_keep(&items, &[], &[], &protected, false), vec![false; 7]);
-        // named: the rule is kept, the freeze dropped; a credential or an auth key never
+        assert_eq!(plan_keep(&items, &[], &protected, false), vec![false; 7]);
+        // named: the rule is kept; a credential or an auth key never
         let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
-        let drop = vec![hex::encode([2u8; 4])];
-        assert_eq!(plan_keep(&items, &keep, &drop, &protected, true), vec![false, false, true, false, false, false, false]);
+        assert_eq!(plan_keep(&items, &keep, &protected, false), vec![false, false, true, false, false, false, false]);
     }
 
     #[test]

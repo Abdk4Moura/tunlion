@@ -2113,15 +2113,15 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Grant { from, verb, on, until, auth } => {
             crate::grant_cmd::grant_cmd(from, verb, on, until, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Grants { all } => crate::grant_cmd::grants_cmd(all, ui_caps.json || cli.json),
+        Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
         Cmd::Revoke { grant, auth } => {
             crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Never { device, verb, off, auth } => {
             crate::grant_cmd::never_cmd(device, verb, off, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Freeze { device, keep_keys, auth } => {
-            crate::freeze_cmd::freeze_cmd(device, keep_keys, auth, ui_caps.json || cli.json, cli.yes).await
+        Cmd::Freeze { device, auth } => {
+            crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::Enrol { device, until, auth } => {
             crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
@@ -2129,8 +2129,8 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Remove { device, keep, drop, auth } => {
-            crate::freeze_cmd::remove_cmd(device, keep, drop, auth, ui_caps.json || cli.json, cli.yes).await
+        Cmd::Remove { device, keep, auth } => {
+            crate::freeze_cmd::remove_cmd(device, keep, auth, ui_caps.json || cli.json, cli.yes).await
         }
         Cmd::History { device } => crate::history_cmd::history_cmd(device, ui_caps.json || cli.json),
         Cmd::Mount {
