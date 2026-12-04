@@ -26,9 +26,7 @@ const SERVICES = [
   {
     id: "relay",
     name: "Relay (TURN over TLS)",
-    // The relay has no tunlion-branded hostname yet (its certificate covers
-    // only its current name), so the page shows the protocol, not the host.
-    detail: (env) => `TURN over TLS, port ${env.RELAY_PORT}`,
+    detail: (env) => `${env.RELAY_HOST}:${env.RELAY_PORT}`,
     probe: probeRelay,
   },
 ];

@@ -22,7 +22,7 @@
   connect (`cli/src/net.rs:867`, `fetch_config` -> `{server}/api/config`).
 
 **TURN is a separate tier, not part of "be a rendezvous."**
-`turn.filament.autumated.com` (`deploy/README.md:11`) is a bulk relay, obtained
+`turn.tunlion.autumated.com` (`deploy/README.md:11`) is a bulk relay, obtained
 dynamically via `/api/config`, kept regional and metered per
 `docs/design-edge-signaling.md:92`. Being a rendezvous is signaling + presence +
 config, none of which touch peer bytes.

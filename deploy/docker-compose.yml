@@ -130,7 +130,7 @@ services:
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
       - ./coturn/start.sh:/etc/coturn/start.sh:ro
-      # TLS cert (Let's Encrypt for turn.filament.autumated.com) for turns: on 443.
+      # TLS cert (Let's Encrypt for turn.tunlion.autumated.com) for turns: on 443.
       - ./coturn/cert.pem:/etc/coturn/cert.pem:ro
       - ./coturn/pkey.pem:/etc/coturn/pkey.pem:ro
     # The TURN secret must never be on the command line: argv is readable by
