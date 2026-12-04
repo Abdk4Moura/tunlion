@@ -878,14 +878,14 @@ ff00::/8                                ::1                                     
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";
         assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "home".to_string(), "local".to_string()]);
         // The host's own search domain `lan` is taken: `dns set lan` is refused.
-        let scutil_lan = "resolver #1\n  search domain[0] : lan\n  search domain[1] : Office.Example.\n  nameserver[0] : 192.168.1.1\n";
+        let scutil_lan = "resolver #1\n  search domain[0] : lan\n  search domain[1] : Office.Corp.\n  nameserver[0] : 192.168.1.1\n";
         let doms: &'static [String] = Box::leak(parse_resolver_domains(scutil_lan).into_boxed_slice());
-        assert_eq!(doms, ["lan".to_string(), "office.example".to_string()]);
+        assert_eq!(doms, ["lan".to_string(), "office.corp".to_string()]);
         let (addrs, subnets) = lan();
         let own = [a(ME6)];
         let h = Host { upstream: crate::l3::dns::Upstream::Absent, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
         assert!(validate(&parse("dns set lan").unwrap(), true, &h).unwrap_err().contains("already resolves lan"));
-        assert!(validate(&parse("dns set example").unwrap(), true, &h).unwrap_err().contains("office.example"));
+        assert!(validate(&parse("dns set corp").unwrap(), true, &h).unwrap_err().contains("office.corp"));
         assert_eq!(validate(&parse("dns set meshlab").unwrap(), true, &h), Ok(()));
     }
 
