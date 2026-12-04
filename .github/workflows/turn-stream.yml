@@ -25,6 +25,20 @@ on:
       - 'cli/tests/turn-stream-gates.sh'
       - 'cli/tests/turn-stream-browser.cjs'
       - '.github/workflows/turn-stream.yml'
+  # On main the deployed web app is tested too (the `deployed` variant), so
+  # drift between the deployed app and the released CLI shows after merge.
+  push:
+    branches: [main]
+    paths:
+      - 'crates/filament-transport/src/turn_bridge.rs'
+      - 'crates/filament-transport/src/turn_bridge_tests.rs'
+      - 'crates/filament-transport/src/net.rs'
+      - 'crates/filament-transport/src/net/**'
+      - 'crates/filament-transport/src/http.rs'
+      - 'crates/filament-transport/Cargo.toml'
+      - 'cli/tests/turn-stream-gates.sh'
+      - 'cli/tests/turn-stream-browser.cjs'
+      - '.github/workflows/turn-stream.yml'
   workflow_dispatch: {}
 
 concurrency:
@@ -38,6 +52,7 @@ env:
 
 jobs:
   turn-stream:
+    # This tree's web app under the production origin, against this tree's CLI.
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -97,5 +112,65 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: turn-stream-evidence
+          path: ${{ runner.temp }}/turn-stream-evidence
+          if-no-files-found: warn
+
+  turn-stream-deployed:
+    # The DEPLOYED web app against this tree's CLI: on main and manual runs
+    # only (on a pull request the deployed app is another version than the
+    # CLI by design), so drift between the two shows after merge.
+    name: turn stream gates (ubuntu, netns, deployed app)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            cli/tests/package-lock.json
+            frontend/package-lock.json
+      # The browser cells load this tree's web app (production API), so a
+      # change to the browser's link code is tested against the CLI it ships
+      # with, not against the deployed app.
+      - name: Install Playwright and Chromium
+        working-directory: cli/tests
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      # The bridge unit tests include a real webrtc-rs TURN client and server
+      # allocating and relaying through the TCP bridge.
+      - name: Bridge unit tests
+        run: cargo test -p tunlion-transport --lib turn_bridge
+
+      - name: Build the CLI
+        run: cargo build --release -p tunlion --bin tunlion
+
+      - name: TURN TCP/TLS gates
+        env:
+          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
+        run: bash cli/tests/turn-stream-gates.sh
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turn-stream-evidence-deployed
           path: ${{ runner.temp }}/turn-stream-evidence
           if-no-files-found: warn
