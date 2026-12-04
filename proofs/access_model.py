@@ -1086,6 +1086,28 @@ def introduce(objs, t, s, until, verbs, mutant=None):
     return out
 
 
+def approve(objs, t, s, verb, until, now, mutant=None):
+    """An approved request, as the product signs it: t's grant to s of `verb`,
+    made under t's NEWEST live pair of s (the one its latest pairing wrote),
+    ending no later than that pair."""
+    live = [o for o in objs if o[0] == "pair" and o[1:3] == (t, s) and o[-1] == t and o[3] > now]
+    if not live:
+        return objs
+    pair = max(live, key=lambda p: p[3]) if mutant == "approve-longest-pair" else live[-1]
+    tgt = ("svc", t, "jellyfin") if verb == "connect" else ("dev", t)
+    return list(objs) + [("grant", ("dev", s), verb, tgt, min(until, pair[3]), pair, t)]
+
+
+def repair_approve(objs, verb):
+    """Paired for long with shell, paired again for a short while with files,
+    then a request for `verb` approved with no end: (objects, query, the end
+    the approval must have, the new pairing's)."""
+    long = ("pair", "pop", "ana", 40, None, "pop")
+    o = introduce(objs + [long, intro_grant("shell", long, 40)], "pop", "ana", 9, ["files"])
+    o = approve(o, "pop", "ana", verb, FOREVER, 5, MUTANT if MUTANT == "approve-longest-pair" else None)
+    return o, ("pop", "ana", verb, "jellyfin" if verb == "connect" else None), 9
+
+
 def intro_cases(objs, verb):
     """ana (a browser, or any outsider) paired with pop by code, its grant of
     `verb`, and what a new introduction must not revive: (name, objects,
@@ -1134,6 +1156,13 @@ def fixed_cases():
             allow = Engine(o, local, 5).decide(*q)[0]
             if allow != (name == "named"):
                 return f"INTRO violated: {name}: pop {'allows' if allow else 'refuses'} {q[1]} {verb}"
+        # an approval after pairing again rests on the NEW pairing, not the
+        # older, longer one whose grants that pairing revoked
+        if verb != "shell":
+            o, q, end = repair_approve(objs, verb)
+            got = Engine(o, local, 5).grant_until(*q)
+            if got != end:
+                return f"INTRO violated: repair-approve: pop's approval of {verb} to ana ends {got}, not with the new pairing at {end}"
     e = Engine(objs + [("enrol", "x1", 4, "pk1")], local, 5)
     if e.decide("pop", "x1", "files")[0]:
         return "CASCADE violated: a grant outlived the enrolment it rests on"
@@ -1738,6 +1767,7 @@ ENGINE_MUTANTS = [
     ("grant-any-intro", "INTRO", "a grant counts under any introduction of its subject, so pairing again revives it"),
     ("intro-shell-only", "INTRO", "a shell grant counts under any introduction of its subject (other verbs are right)"),
     ("repair-keeps-old", "INTRO", "pairing again keeps what the earlier live pairing granted"),
+    ("approve-longest-pair", "INTRO", "an approval after pairing again rests on the older, longer pairing"),
     ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),
     ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
     ("no-exception", "LIVE", "a passkey exception is not honoured"),
@@ -1843,6 +1873,9 @@ def fixture_rows():
         for verb in INTRO_VERBS:
             for name, o, q in intro_cases(objs, verb):
                 row(f"intro-{name}-{verb}", o, local, 5, q)
+            if verb != "shell":
+                o, q, _ = repair_approve(objs, verb)
+                row(f"intro-repair-approve-{verb}", o, local, 5, q)
         row("until-cascade", objs + [("enrol", "x1", 9, g),
                                      ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
             local, 5, ("pop", "x1", "files", None))

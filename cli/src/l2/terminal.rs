@@ -1198,8 +1198,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         }
                     }
                     None => format!(
-                        "if this device should have a shell there, its owner can grant one with owner proof: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
+                        "if this device should have a shell there: {}",
+                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::shell_remedy_command(peer))
                     ),
                 };
                 // A capacity refusal is not a missing grant: its reason already
@@ -1276,10 +1276,17 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                         &format!("tunlion shell {} --request", crate::refusal::word(peer))
                                     )
                                 ),
-                                format!(
-                                    "or its owner grants it outright, with owner proof: {}",
-                                    crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
-                                ),
+                                if crate::refusal::peer_in_my_mesh(peer) {
+                                    format!(
+                                        "or its owner grants it outright, with owner proof: {}",
+                                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
+                                    )
+                                } else {
+                                    format!(
+                                        "or '{peer}' pairs this device again, with shell: {}",
+                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --allow transfer,shell")
+                                    )
+                                },
                             ],
                         );
                         std::process::exit(1);

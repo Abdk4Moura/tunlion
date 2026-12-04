@@ -1344,6 +1344,7 @@ impl Conn {
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
                 host: self.host.clone(),
             },

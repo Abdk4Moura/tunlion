@@ -1037,8 +1037,13 @@ async fn drive_over(
                     continue;
                 }
                 if let Some(gate) = key_gate.as_mut() {
-                    if !gate.proven_on(&pid) {
-                        if let Some(challenge) = gate.challenge(&pid) {
+                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                        Some(p) => p.fingerprints().await,
+                        None => None,
+                    };
+                    let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                    if !gate.proven_on(&pid, fps) {
+                        if let Some(challenge) = gate.challenge(&pid, fps) {
                             t.send_control(&challenge).await.map_err(internal)?;
                         }
                         continue;
@@ -1296,13 +1301,17 @@ mod tests {
 
 /// The send side of a device whose key proves itself on every link (a
 /// browser's record, `provesKey`): offers go only to a link that answered our
-/// challenge with that key, bound to the link (`0x03`). Pure over its inputs
-/// except the challenge nonce.
+/// challenge with that key, bound to the link's DTLS fingerprints (`0x03`),
+/// and only while the link still has those fingerprints (a transport rebuilt
+/// under the same link id proves again). Pure over its inputs except the
+/// challenge nonce.
 pub struct KeyGate {
     key: [u8; 32],
     own: [u8; 32],
-    nonces: HashMap<String, [u8; 32]>,
-    proven: Option<String>,
+    /// Per link: the nonce sent and the fingerprints it was sent on.
+    nonces: HashMap<String, ([u8; 32], (String, String))>,
+    /// The link and fingerprints the key was proven on.
+    proven: Option<(String, (String, String))>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1325,18 +1334,25 @@ impl KeyGate {
         Some(KeyGate { key, own, nonces: HashMap::new(), proven: None })
     }
 
-    pub fn proven_on(&self, pid: &str) -> bool {
-        self.proven.as_deref() == Some(pid)
+    /// Proven on `pid`, with the fingerprints it has now (`fps`: ours, theirs).
+    pub fn proven_on(&self, pid: &str, fps: Option<(&str, &str)>) -> bool {
+        match (&self.proven, fps) {
+            (Some((p, (a, b))), Some(cur)) => p == pid && crate::conn::same_fps((a, b), cur),
+            _ => false,
+        }
     }
 
-    /// The challenge for link `pid`, once per link.
-    pub fn challenge(&mut self, pid: &str) -> Option<Value> {
-        if self.nonces.contains_key(pid) {
+    /// The challenge for link `pid` on fingerprints `fps`: once per link and
+    /// fingerprints (a rebuilt transport is challenged again). None while the
+    /// fingerprints are unknown.
+    pub fn challenge(&mut self, pid: &str, fps: Option<(&str, &str)>) -> Option<Value> {
+        let fps = fps?;
+        if self.nonces.get(pid).is_some_and(|(_, (a, b))| crate::conn::same_fps((a, b), fps)) {
             return None;
         }
         let mut nonce = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).ok()?;
-        self.nonces.insert(pid.to_string(), nonce);
+        self.nonces.insert(pid.to_string(), (nonce, (fps.0.to_string(), fps.1.to_string())));
         Some(json!({
             "type": "identity-nonce-challenge",
             "nonce": hex::encode(nonce),
@@ -1346,10 +1362,12 @@ impl KeyGate {
     }
 
     /// The peer's answer on `pid` (`identity-expose` or `identity-unavailable`),
-    /// with the link's DTLS fingerprints.
+    /// with the link's fingerprints now. An answer that cannot be checked yet
+    /// (fingerprints unknown, or not the ones challenged on) is not an answer.
     pub fn answer(&mut self, pid: &str, v: &Value, fps: Option<(&str, &str)>) -> KeyAnswer {
-        let Some(nonce) = self.nonces.get(pid) else { return KeyAnswer::Ignored };
-        if v["nonce"].as_str() != Some(hex::encode(nonce).as_str()) {
+        let Some(cur) = fps else { return KeyAnswer::Ignored };
+        let Some((nonce, (a, b))) = self.nonces.get(pid) else { return KeyAnswer::Ignored };
+        if !crate::conn::same_fps((a, b), cur) || v["nonce"].as_str() != Some(hex::encode(nonce).as_str()) {
             return KeyAnswer::Ignored;
         }
         if v["type"].as_str() == Some("identity-unavailable") {
@@ -1358,9 +1376,9 @@ impl KeyGate {
         if v["binding_type"].as_u64() != Some(0x03) {
             return KeyAnswer::Refused("not a link-bound proof".into());
         }
-        match crate::recv::identity::check_expose(v, nonce, Some(self.own), fps) {
+        match crate::recv::identity::check_expose(v, nonce, Some(self.own), Some(cur)) {
             Ok(cert) if cert.device_pub == self.key => {
-                self.proven = Some(pid.to_string());
+                self.proven = Some((pid.to_string(), (cur.0.to_string(), cur.1.to_string())));
                 KeyAnswer::Proven
             }
             Ok(_) => KeyAnswer::Refused("it answered with another key".into()),
@@ -1425,13 +1443,14 @@ mod key_gate_tests {
         let (d, kp, host) = vector();
         let fps = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
         let mut gate = KeyGate::for_record(&host, "browser").expect("a provesKey record is gated");
-        assert!(!gate.proven_on("l1"), "nothing is proven before a challenge");
-        let ch = gate.challenge("l1").expect("one challenge per link");
-        assert!(gate.challenge("l1").is_none());
+        assert!(!gate.proven_on("l1", Some(fps)), "nothing is proven before a challenge");
+        assert!(gate.challenge("l1", None).is_none(), "no challenge while the fingerprints are unknown");
+        let ch = gate.challenge("l1", Some(fps)).expect("one challenge per link and fingerprints");
+        assert!(gate.challenge("l1", Some((fps.1, fps.0))).is_none());
         // The pair-secret holder without the key: it can only say it has none.
         let none = json!({"type": "identity-unavailable", "nonce": ch["nonce"].clone()});
         assert!(matches!(gate.answer("l1", &none, Some(fps)), KeyAnswer::Refused(_)));
-        assert!(!gate.proven_on("l1"));
+        assert!(!gate.proven_on("l1", Some(fps)));
         // Another key, properly bound: refused.
         let other = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
         let mut other_cert = host.cert.clone();
@@ -1446,17 +1465,27 @@ mod key_gate_tests {
         let mut wrong = answer(&d, &other, &other_cert, &ch, fps);
         wrong["cert"] = other_cert.to_json();
         assert!(matches!(gate.answer("l1", &wrong, Some(fps)), KeyAnswer::Refused(_)));
-        // The recorded key, on another link's fingerprints: refused.
-        let elsewhere = answer(&d, &kp, &host.cert, &ch, ("AA:BB", fps.1));
+        // The recorded key, signed for another link's fingerprints: refused.
+        let elsewhere = answer(&d, &kp, &host.cert, &ch, ("SHA-256 AA:BB", fps.1));
         assert!(matches!(gate.answer("l1", &elsewhere, Some(fps)), KeyAnswer::Refused(_)));
-        // A stale nonce is not an answer at all.
+        // A stale nonce, or fingerprints not known yet: not an answer at all.
         let mut stale = answer(&d, &kp, &host.cert, &ch, fps);
         stale["nonce"] = json!(hex::encode([1u8; 32]));
         assert_eq!(gate.answer("l1", &stale, Some(fps)), KeyAnswer::Ignored);
-        // The recorded key, bound to this link: proven, on this link only.
         let ok = answer(&d, &kp, &host.cert, &ch, (fps.1, fps.0));
+        assert_eq!(gate.answer("l1", &ok, None), KeyAnswer::Ignored);
+        // The recorded key, bound to this link: proven, on this link only.
         assert_eq!(gate.answer("l1", &ok, Some(fps)), KeyAnswer::Proven);
-        assert!(gate.proven_on("l1") && !gate.proven_on("l2"));
+        assert!(gate.proven_on("l1", Some(fps)) && !gate.proven_on("l2", Some(fps)));
+        // The same link id, its transport rebuilt with other fingerprints:
+        // not proven, and challenged again before anything is offered.
+        let rebuilt = (fps.0, "SHA-256 10:32:54:76:98:BA:DC:FE:00");
+        assert!(!gate.proven_on("l1", Some(rebuilt)), "a proof holds only on the fingerprints it signed");
+        let again = gate.challenge("l1", Some(rebuilt)).expect("the rebuilt transport is challenged again");
+        assert_ne!(again["nonce"], ch["nonce"]);
+        let reproof = answer(&d, &kp, &host.cert, &again, rebuilt);
+        assert_eq!(gate.answer("l1", &reproof, Some(rebuilt)), KeyAnswer::Proven);
+        assert!(gate.proven_on("l1", Some(rebuilt)));
     }
 
     #[test]

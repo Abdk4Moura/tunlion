@@ -27,8 +27,8 @@ assert.equal(hex(certSig), v.cert.sig, 'self-certificate signature')
 // Node has no IndexedDB: no key is held, so the answer says so.
 const challenge = { type: 'identity-nonce-challenge', nonce: v.nonce, receiver_device_pub: v.receiver_device_pub }
 const fps = { mine: v.fp_browser, theirs: v.fp_daemon }
-assert.deepEqual(await answerChallenge(challenge, fps), { type: 'identity-unavailable', nonce: v.nonce })
+assert.deepEqual(await answerChallenge(challenge, fps), { type: 'identity-unavailable', nonce: v.nonce, reason: 'no-key' })
 // No fingerprints, or a malformed challenge: never a proof.
-assert.equal((await answerChallenge(challenge, null)).type, 'identity-unavailable')
+assert.equal((await answerChallenge(challenge, null)).reason, 'link')
 assert.equal((await answerChallenge({ ...challenge, nonce: 'zz' }, fps)).type, 'identity-unavailable')
 console.log('deviceKey: 8 checks pass')

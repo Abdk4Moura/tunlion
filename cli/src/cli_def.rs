@@ -462,7 +462,7 @@ pub(crate) enum Cmd {
         via: Option<String>,
         /// Use the local network only, with no server: a plain pairing, no
         /// owner certificate. Both devices must be on the same multicast or
-        /// broadcast LAN.
+        /// broadcast LAN. Each side lets the other send it files for 24 hours.
         #[arg(long)]
         nearby: bool,
         /// Withdraw an outstanding invitation so it can never be claimed

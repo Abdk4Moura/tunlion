@@ -467,6 +467,10 @@ pub struct Link {
     pub identity_state: IdentityState,
     /// Identity cert expiry (unix seconds). None = no cert resolved.
     pub identity_cert_expires: Option<u64>,
+    /// The DTLS fingerprints (ours, theirs) the identity was proven on by a
+    /// link-bound (`0x03`) proof. A proof holds only while the link's
+    /// current fingerprints are these: a rebuilt transport proves again.
+    pub identity_proven_fps: Option<(String, String)>,
     /// Principal kind: OwnerDevice or Delegated { caps }. A Delegated
     /// principal CANNOT exist without its ceiling — the compiler enforces it.
     pub principal_kind: PrincipalKind,
@@ -1076,13 +1080,32 @@ impl Conn {
 
 /// Whether `link` may carry what is meant for the device recorded as `name`:
 /// always, unless that record's key proves itself (`provesKey`, a browser),
-/// in which case only a link that proved exactly that key by possession.
-pub fn link_proves_recorded_key(host: &dyn HostServices, link: &Link, name: &str) -> bool {
+/// in which case only a link that proved exactly that key by possession, on
+/// the DTLS fingerprints it has now (`current`: ours, theirs).
+pub fn link_proves_recorded_key(
+    host: &dyn HostServices,
+    link: &Link,
+    name: &str,
+    current: Option<(&str, &str)>,
+) -> bool {
     if !host.device_proves_key(name) {
         return true;
     }
     let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
-    link.identity_binding == BindingStrength::Proven && link.identity_device_pub == Some(key)
+    let same_link = match (&link.identity_proven_fps, current) {
+        (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
+        _ => false,
+    };
+    link.identity_binding == BindingStrength::Proven && link.identity_device_pub == Some(key) && same_link
+}
+
+/// Two fingerprint pairs name the same link (either order, any case).
+pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
+    let norm = |(a, b): (&str, &str)| {
+        let (a, b) = (a.trim().to_ascii_uppercase(), b.trim().to_ascii_uppercase());
+        if a <= b { (a, b) } else { (b, a) }
+    };
+    norm(x) == norm(y)
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as

@@ -56,6 +56,38 @@ fn known_key_hex(name: &str) -> String {
         .unwrap_or_else(|| format!("<{}-key>", word(name)))
 }
 
+/// Whether this device and `peer` are both members of this device's mesh, so
+/// an owner-proof grant between them counts. A device that is only paired
+/// with `peer` is not: a grant for it is made under the pairing, on `peer`.
+pub(crate) fn peer_in_my_mesh(peer: &str) -> bool {
+    use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
+    let dir = crate::settings::config_dir();
+    let (Some(theirs), Ok(mine)) = (
+        crate::device_view::device_cert_for(peer).map(|c| c.device_pub),
+        crate::overlay::overlay_pubkey_bytes(),
+    ) else {
+        return false;
+    };
+    if !PersistentAccessStore::has_files(&dir) {
+        return false;
+    }
+    PersistentAccessStore::open(&dir).is_ok_and(|ps| {
+        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+        members.contains(&mine) && members.contains(&theirs)
+    })
+}
+
+/// What lets THIS device open a shell on `peer`: for a device of the same
+/// mesh, the owner-proof grant; for one it is only paired with, the ask its
+/// owner approves there (which is made under the pairing).
+pub(crate) fn shell_remedy_command(peer: &str) -> String {
+    if peer_in_my_mesh(peer) {
+        owner_grant_shell_on(peer)
+    } else {
+        format!("tunlion shell {} --request", word(peer))
+    }
+}
+
 /// The owner-proof command that lets THIS device open a shell on `peer`, with
 /// both keys filled in, so it can be copied and run on the owner's device.
 pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
@@ -128,16 +160,31 @@ pub(crate) fn remedy_with(
         // A grant is a signed object now: on that device, or with owner
         // proof (`tunlion pending add grant`); the command that names it for
         // one device lands with the grant verbs.
-        Code::ShellOff | Code::NotGranted => (
+        Code::ShellOff | Code::NotGranted if peer_in_my_mesh(peer) => (
             format!(
                 "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."
             , owner_grant_shell_on(peer)),
             None,
         ),
-        Code::TunnelOff => (
+        // Only paired with it: an owner-proof grant would rest on no
+        // introduction there. What works is an ask its owner approves there,
+        // or pairing again with shell allowed.
+        Code::ShellOff | Code::NotGranted => (
+            format!(
+                "this device holds no shell grant on '{peer}'. Ask for one ({}), or have '{peer}' pair this device again with `tunlion add --allow transfer,shell`."
+            , shell_remedy_command(peer)),
+            None,
+        ),
+        Code::TunnelOff if peer_in_my_mesh(peer) => (
             format!(
                 "this device holds no grant to open that port on '{peer}'. Its owner can grant one with owner proof ({})."
             , owner_grant_connect_on(peer)),
+            None,
+        ),
+        Code::TunnelOff => (
+            format!(
+                "this device holds no grant to open that port on '{peer}'. Its owner can share that port with this device there; a pairing grants only what it allowed."
+            ),
             None,
         ),
         Code::Revoked => (
@@ -336,7 +383,12 @@ mod tests {
         assert!(!r.reason.contains("serving is off"), "{}", r.reason);
         assert!(r.reason.contains("not granted"), "{}", r.reason);
         let msg = explain("exec", "p1-a", &r.reason, Some(r.code), r.as_name.as_deref());
-        assert!(msg.contains("tunlion pending add grant"), "{msg}");
+        // p1-a is not in this (empty) mesh: only paired, so the remedy is the
+        // ask its owner approves, or pairing again, never an owner-proof grant
+        // that would rest on no introduction there.
+        assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
+        assert!(msg.contains("tunlion add --allow transfer,shell"), "{msg}");
+        assert!(!msg.contains("pending add grant"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
     }
 
@@ -388,8 +440,14 @@ mod tests {
             assert!(!reason.contains("TUNLION_L2"), "{reason}");
             let msg = explain("exec", "beta", reason, Some(code), Some("alpha"));
             assert!(!msg.contains("up --shell"), "{msg}");
-            assert_eq!(msg.matches("tunlion ").count(), 1, "{msg}");
-            assert!(msg.contains("tunlion pending add grant"), "{msg}");
+            // beta is only paired here (no mesh): the ask and pairing again,
+            // or (a port) its owner sharing it; no owner-proof grant.
+            assert!(!msg.contains("pending add grant"), "{msg}");
+            if code == Code::ShellOff {
+                assert!(msg.contains("tunlion shell beta --request"), "{msg}");
+            } else {
+                assert!(msg.contains("share that port"), "{msg}");
+            }
         }
         // What older peers send is still the same cause.
         for legacy in [
@@ -398,7 +456,7 @@ mod tests {
         ] {
             assert!(code_from_reason(legacy).is_some(), "{legacy}");
             let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(msg.contains("tunlion pending add grant"), "{msg}");
+            assert!(!msg.contains("pending add grant"), "{msg}");
             assert!(!msg.contains("up --shell"), "{msg}");
         }
     }

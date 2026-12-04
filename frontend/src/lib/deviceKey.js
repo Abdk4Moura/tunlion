@@ -160,17 +160,20 @@ export async function devicePubHex() {
 /// `identity-unavailable` when this browser holds no key or the link's
 /// fingerprints are not known (never a proof that is not bound to the link).
 export async function answerChallenge(challenge, fps) {
-  const unavailable = { type: 'identity-unavailable', nonce: challenge?.nonce }
+  // `reason` says why, for the device to word its refusal: this browser
+  // holds no key, or this link names no single certificate to bind to.
+  const unavailable = (reason) => ({ type: 'identity-unavailable', nonce: challenge?.nonce, reason })
   const nonce = unhex(challenge?.nonce)
   const receiver = unhex(challenge?.receiver_device_pub)
-  if (!nonce || nonce.length !== 32 || !receiver || receiver.length !== 32 || !fps?.mine || !fps?.theirs) return unavailable
+  if (!nonce || nonce.length !== 32 || !receiver || receiver.length !== 32) return unavailable('malformed')
+  if (!fps?.mine || !fps?.theirs) return unavailable('link')
   let rec
   try {
     rec = await deviceKey()
   } catch {
-    return unavailable
+    return unavailable('no-key')
   }
-  if (hex(receiver) === rec.cert.devicePub) return unavailable // our own key, reflected
+  if (hex(receiver) === rec.cert.devicePub) return unavailable('reflected') // our own key
   const msg = await linkPossessionMessage(nonce, fps.mine, fps.theirs, rec.cert, receiver)
   const sig = new Uint8Array(await crypto.subtle.sign('Ed25519', rec.privateKey, msg))
   return {

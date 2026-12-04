@@ -329,18 +329,28 @@ mod proves_key_tests {
     fn only_a_link_that_proved_the_recorded_key_carries_what_is_meant_for_it() {
         let d: serde_json::Value = serde_json::from_str(BROWSER_KEY).unwrap();
         let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let (a, b) = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
         let browser = Records { cert: cert.clone(), proves_key: true };
         let host: Arc<dyn HostServices> = Arc::new(Records { cert: cert.clone(), proves_key: true });
         let mut l = link(host, Some(cert.device_pub), None);
         l.identity_binding = BindingStrength::Proven;
-        assert!(crate::conn::link_proves_recorded_key(&browser, &l, NAME), "proved, the recorded key");
+        l.identity_proven_fps = Some((a.to_string(), b.to_string()));
+        let ok = |l: &Link, cur| crate::conn::link_proves_recorded_key(&browser, l, NAME, cur);
+        assert!(ok(&l, Some((b, a))), "proved, the recorded key, on this link (either order)");
+        assert!(!ok(&l, Some((a, "SHA-256 00:11"))), "the same link id, a rebuilt transport: prove again");
+        assert!(!ok(&l, None), "fingerprints unknown");
         l.identity_binding = BindingStrength::Inferred;
-        assert!(!crate::conn::link_proves_recorded_key(&browser, &l, NAME), "the pair secret alone");
+        assert!(!ok(&l, Some((a, b))), "the pair secret alone");
         l.identity_binding = BindingStrength::Proven;
         l.identity_device_pub = Some([7; 32]);
-        assert!(!crate::conn::link_proves_recorded_key(&browser, &l, NAME), "another key");
+        assert!(!ok(&l, Some((a, b))), "another key");
         let native = Records { cert, proves_key: false };
-        assert!(crate::conn::link_proves_recorded_key(&native, &l, NAME), "a native record is not gated");
+        assert!(crate::conn::link_proves_recorded_key(&native, &l, NAME, None), "a native record is not gated");
+        // The warm send asks the same question, and says why it refuses.
+        l.identity_device_pub = Some(browser.cert.device_pub);
+        assert_eq!(crate::l2::warm_send::key_refusal(&browser, &l, NAME, Some((a, b))), None);
+        l.identity_binding = BindingStrength::Inferred;
+        assert!(crate::l2::warm_send::key_refusal(&browser, &l, NAME, Some((a, b))).is_some());
     }
 
     #[test]

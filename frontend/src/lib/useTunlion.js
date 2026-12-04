@@ -945,7 +945,9 @@ export function useTunlion() {
         if (data?.type === 'identity-nonce-challenge') {
           const partner = pakePeerRef.current === from || pakeDoneRef.current?.peerId === from
           const fps = linksRef.current.get(from)?.fingerprints() || null
-          if (partner && fps) {
+          if (partner) {
+            // Without a single fingerprint pair this says so (`link`), and
+            // the pairing fails with that reason rather than waiting.
             answerChallenge(data, fps).then((reply) => sigRef.current?.signal(from, reply))
           }
           return
