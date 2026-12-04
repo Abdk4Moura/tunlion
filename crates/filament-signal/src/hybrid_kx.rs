@@ -7,9 +7,11 @@
 //! * client: ML-KEM-768 encapsulation key (1184 bytes) || X25519 (32 bytes)
 //! * server: ML-KEM-768 ciphertext (1088 bytes) || X25519 (32 bytes)
 //!
-//! X25519 is ring's, through rustls. ML-KEM-768 is `libcrux-ml-kem` (pure Rust;
-//! its portable and AVX2 code is formally verified with hax and F*), so the tree
-//! stays free of C crypto libraries and builds for every target unchanged.
+//! X25519 is ring's, through rustls. ML-KEM-768 is `libcrux-ml-kem` (pure
+//! Rust), always its `portable` instantiation, which its formal verification
+//! (hax, F*) covers on every target: the crate's default entry points pick
+//! NEON on aarch64 at run time, which that claim does not cover. One
+//! encapsulation or decapsulation per handshake, so speed is not a factor.
 //!
 //! Two providers, one per kind of peer:
 //!
@@ -118,7 +120,7 @@ impl SupportedKxGroup for Hybrid {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let classical = rustls::crypto::ring::kx_group::X25519.start()?;
         let mut seed = random::<64>()?;
-        let pair = mlkem768::generate_key_pair(seed);
+        let pair = mlkem768::portable::generate_key_pair(seed);
         seed.zeroize();
         let (dk, ek) = pair.into_parts();
         let mut share = Vec::with_capacity(EK_LEN + X25519_LEN);
@@ -136,12 +138,12 @@ impl SupportedKxGroup for Hybrid {
         let (ek, x) = client_share.split_at(EK_LEN);
         let ek = mlkem768::MlKem768PublicKey::try_from(ek).map_err(|_| INVALID_SHARE)?;
         // FIPS 203 input check before encapsulating.
-        if !mlkem768::validate_public_key(&ek) {
+        if !mlkem768::portable::validate_public_key(&ek) {
             return Err(INVALID_SHARE);
         }
         let cl = rustls::crypto::ring::kx_group::X25519.start_and_complete(x)?;
         let mut coins = random::<32>()?;
-        let (ct, mut ss) = mlkem768::encapsulate(&ek, coins);
+        let (ct, mut ss) = mlkem768::portable::encapsulate(&ek, coins);
         coins.zeroize();
         let mut share = Vec::with_capacity(CT_LEN + X25519_LEN);
         share.extend_from_slice(ct.as_slice());
@@ -189,7 +191,7 @@ impl ActiveKeyExchange for Active {
         let ct = mlkem768::MlKem768Ciphertext::try_from(ct).map_err(|_| INVALID_SHARE)?;
         let mut me = self;
         let dk = mlkem768::MlKem768PrivateKey::from(&me.dk);
-        let mut ss: [u8; SS_LEN] = mlkem768::decapsulate(&dk, &ct);
+        let mut ss: [u8; SS_LEN] = mlkem768::portable::decapsulate(&dk, &ct);
         let mut dk: [u8; DK_LEN] = dk.into();
         dk.zeroize();
         me.dk.zeroize();
