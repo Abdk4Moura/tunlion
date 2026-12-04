@@ -25,7 +25,8 @@
 //   D2  an expired grant: shell allowed before (control), refused after the
 //       pairing's --expires with an ended reason
 //   D3  cleared IndexedDB: the old pair secret alone opens nothing (no key);
-//       pairing again starts with only the new grants (files yes, shell no)
+//       with the rest of the site data cleared too, pairing again starts with
+//       only the new grants (files yes, shell no)
 //   D4  a revoked grant (Revoke with owner proof, naming the files grant
 //       the pairing made): files allowed before (control), refused after
 //   D5  a frozen device (Freeze with owner proof): files allowed before
@@ -390,6 +391,10 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   record('D3a cleared IndexedDB: the old pair secret alone opens nothing',
     key3 && key3.pub !== key1.pub && !stale.ran && !staleSend,
     `new key ${key3?.pub !== key1.pub}; shell ${stale.ran}; files ${staleSend}; daemon ${JSON.stringify(gateLines(offA))}`);
+  // Then the rest of the site data goes too (what "clear site data" does):
+  // the browser pairs again from nothing.
+  await page.evaluate(() => { try { localStorage.removeItem('filament-known-devices') } catch {} });
+  await page.reload({ waitUntil: 'domcontentloaded' });
   const add4 = await startAdd([]);
   const repaired = await pairInPage(page, add4.code);
   await add4.done();
