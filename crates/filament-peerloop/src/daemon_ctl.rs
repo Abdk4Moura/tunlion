@@ -266,10 +266,10 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     // connect to this peer on the next cycle if it drops)
     let link = conn.link(&pid);
     let direct = link.map(|l| l.direct).unwrap_or(false);
-    let route = match link {
-        Some(l) => link_route(RouteFacts::of(l)).await,
-        None => "relay".to_string(),
-    };
+    // The route and the path detail are read in the task below, not here:
+    // each is a bounded read of the ICE agent (up to PC_OP_INLINE_BUDGET),
+    // and the event loop only takes what they need.
+    let facts = link.map(RouteFacts::of);
     // Path detail: name the interface the link's local end sits on, classify the
     // remote address, and (for webrtc) report the candidate types + whether the
     // path is relayed. The daemon holds the link AND runs on the same box as the
@@ -277,18 +277,15 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     // renders the fields. This is the data that answers "is it the tailnet?"
     // (e.g. local 100.x on a tailscale0 iface) instead of inferring it.
     let peer_ref = link.and_then(|l| l.peer.clone());
-    let path = net::describe_path(t.as_ref(), peer_ref.as_deref())
-        .await
-        .to_json();
     let mut reply = json!({
         "ok": true,
         "warm": true,
         "direct": direct,
-        "route": route,
+        "route": net::ROUTE_UNKNOWN,
         "remote_addr": t.remote_addr().map(|a| a.to_string()),
         "rtt_ms": t.rtt_ms(),
         "verified": link.and_then(|l| l.verified_name.clone()),
-        "path": path,
+        "path": Value::Null,
     });
     // Confirm the far end is there before saying so: one reach-ping round
     // trip, bounded. Spawned, so the event loop never waits on the peer (F8).
@@ -303,8 +300,13 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
                 tokio::time::timeout(window, probe.answered()).await,
                 Ok(true)
             );
+        let alive_ms = t0.elapsed().as_millis() as u64;
+        if let Some(f) = facts {
+            reply["route"] = json!(link_route(f).await);
+        }
+        reply["path"] = net::describe_path(t.as_ref(), peer_ref.as_deref()).await.to_json();
         if ok {
-            reply["alive_ms"] = json!(t0.elapsed().as_millis() as u64);
+            reply["alive_ms"] = json!(alive_ms);
             req.reply(&reply).await;
         } else {
             // Drop the waiter before answering so a late pong cannot find it.
@@ -323,7 +325,8 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
 /// label; a WebRTC link's path is whatever its selected ICE pair is, which is
 /// "direct over <iface>" unless TURN carries it (#944: `list-warm` called
 /// every link that was not direct QUIC "relay"). A pair that cannot be read
-/// right now stays "relay", as the warm ping always answered.
+/// right now is "unknown": saying "relay" for it warned about a relay that
+/// may not be there, and saying anything direct would claim what nobody saw.
 ///
 /// Reading the pair can wait up to `PC_OP_INLINE_BUDGET`, so a caller that
 /// answers several links runs this off the event loop (`handle_list_warm`).
@@ -332,19 +335,19 @@ pub async fn link_route(route: RouteFacts) -> String {
         (Some(p), false) => p.route().await,
         _ => None,
     };
-    route_label(route.direct, route.direct_route, ice)
+    route_label(route.direct, &route.direct_route, ice)
 }
 
 /// What [`link_route`] needs from a link, owned, so it can be read in a task.
 pub struct RouteFacts {
     pub direct: bool,
-    pub direct_route: &'static str,
+    pub direct_route: String,
     pub peer: Option<std::sync::Arc<net::Peer>>,
 }
 
 impl RouteFacts {
     pub fn of(link: &crate::conn::Link) -> Self {
-        RouteFacts { direct: link.direct, direct_route: link.direct_route, peer: link.peer.clone() }
+        RouteFacts { direct: link.direct, direct_route: link.direct_route.clone(), peer: link.peer.clone() }
     }
 }
 
@@ -353,7 +356,7 @@ pub fn route_label(direct: bool, direct_route: &str, ice: Option<String>) -> Str
     if direct {
         direct_route.to_string()
     } else {
-        ice.unwrap_or_else(|| net::ROUTE_RELAY.to_string())
+        ice.unwrap_or_else(|| net::ROUTE_UNKNOWN.to_string())
     }
 }
 
@@ -392,6 +395,8 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "verified": name,
                 "path": Value::Null,
                 "pid": pid,
+                // Overwritten by the read below; kept if that read fails.
+                "route": net::ROUTE_UNKNOWN,
             }))
         })();
         if let Some(entry) = entry {
@@ -937,8 +942,8 @@ mod route_label_tests {
     fn a_webrtc_link_is_named_by_its_selected_pair() {
         assert_eq!(route_label(false, "direct-quic", Some("direct over eth0".into())), "direct over eth0");
         assert_eq!(route_label(false, "direct-quic", Some("relay".into())), "relay");
-        // Unreadable pair: the warm ping's long-standing answer.
-        assert_eq!(route_label(false, "direct-quic", None), "relay");
+        // Unreadable pair: not known, so not claimed either way.
+        assert_eq!(route_label(false, "direct-quic", None), "unknown");
         // A direct QUIC link keeps its own label; no ICE pair is consulted.
         assert_eq!(route_label(true, "direct-quic", Some("relay".into())), "direct-quic");
         assert_eq!(route_label(true, "lan", None), "lan");

@@ -492,7 +492,7 @@ impl RecvLoop<'_> {
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
             let is_direct = l.direct;
-            let direct_route = l.direct_route;
+            let direct_route = l.direct_route.clone();
             if let Some(p) = l.peer.clone() {
                 let log = log.clone();
                 let host = host.clone();
@@ -528,7 +528,7 @@ impl RecvLoop<'_> {
                         Tone::Dim,
                         &format!(
                             "route: {}",
-                            crate::conn::shown_direct_route(direct_route, &t)
+                            crate::conn::shown_direct_route(&direct_route, &t)
                         )
                     )
                 ));

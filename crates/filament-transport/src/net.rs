@@ -148,6 +148,9 @@ fn is_keepalive(v: &Value) -> bool {
 /// this returned "relay", so the banner it promises on every relayed transfer
 /// never printed once.
 pub const ROUTE_RELAY: &str = "relay";
+/// A link whose path could not be read (its ICE pair was not available in
+/// time). Shown as is: never mapped to relay or to direct.
+pub const ROUTE_UNKNOWN: &str = "unknown";
 
 /// P0 (GAP-1): default no-progress threshold (ms) for the bytes-moved stall
 /// watchdog. An in-flight transfer whose link's `idle_ms()` exceeds this, while
