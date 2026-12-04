@@ -2,36 +2,57 @@
 /* eslint-disable */
 
 /**
- * A live SPAKE2 session for the browser. Owns the secret scalar; consumed
- * by `finish`.
+ * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
+ * the secret scalar and the decapsulation key.
  */
 export class PakeSession {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Consume the peer's element; derive K (held internally). Returns true
-     * on success. After this, `confirm_mac`/`secret` are available.
+     * Decapsulating side: take the peer's ciphertext. false if malformed.
      */
-    finish(peer_msg: Uint8Array): boolean;
+    absorbCiphertext(ct: Uint8Array): boolean;
+    /**
+     * The ciphertext to send with our confirmation (encapsulating side).
+     */
+    ciphertext(): Uint8Array | undefined;
+    /**
+     * Consume the peer's element and encapsulation key (empty when the
+     * payload had none). Returns "ok", "wait" (this side encapsulates and
+     * has no key yet; nothing consumed) or "malformed".
+     */
+    finish(peer_msg: Uint8Array, peer_ek: Uint8Array): string;
+    /**
+     * Whether the peer's element was consumed.
+     */
+    hasK(): boolean;
+    /**
+     * Whether the session key exists (both halves in).
+     */
+    hasKey(): boolean;
+    /**
+     * Our ML-KEM-768 encapsulation key, sent with the element.
+     */
+    kemKey(): Uint8Array;
     /**
      * The 33-byte outbound SPAKE2 element to relay to the peer.
      */
     message(): Uint8Array;
     /**
-     * Begin symmetric SPAKE2 with OsRng (crypto.getRandomValues).
+     * Begin with the OS CSPRNG (crypto.getRandomValues).
      */
     constructor(password: Uint8Array, nameplate: Uint8Array);
     /**
-     * §4 confirmation MAC THIS side sends. Handles fingerprint sorting +
-     * symmetric role derivation so the browser can't get it wrong.
+     * The confirmation MAC THIS side sends; None until the session key
+     * exists. Handles fingerprint sorting + symmetric role derivation.
      */
     ourConfirm(my_fp: string, their_fp: string, caps: string): Uint8Array | undefined;
     /**
-     * §5.1 derived 64-hex pinned secret. None until `finish` succeeds.
+     * The 64-hex pinned secret, from the session key.
      */
     secret(): string | undefined;
     /**
-     * Verify the peer's confirmation MAC under our K. true == confirmed.
+     * Verify the peer's confirmation MAC under the session key.
      */
     verifyPeerConfirm(my_fp: string, their_fp: string, caps: string, received: Uint8Array): boolean;
 }
@@ -69,7 +90,12 @@ export interface InitOutput {
     readonly __wbg_pakesession_free: (a: number, b: number) => void;
     readonly pakesession_new: (a: number, b: number, c: number, d: number) => number;
     readonly pakesession_message: (a: number) => [number, number];
-    readonly pakesession_finish: (a: number, b: number, c: number) => number;
+    readonly pakesession_kemKey: (a: number) => [number, number];
+    readonly pakesession_finish: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly pakesession_hasK: (a: number) => number;
+    readonly pakesession_hasKey: (a: number) => number;
+    readonly pakesession_ciphertext: (a: number) => [number, number];
+    readonly pakesession_absorbCiphertext: (a: number, b: number, c: number) => number;
     readonly pakesession_ourConfirm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly pakesession_verifyPeerConfirm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => number;
     readonly pakesession_secret: (a: number) => [number, number];

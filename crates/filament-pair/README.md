@@ -11,16 +11,19 @@ native and in the browser (wasm32).
 
 ## What's inside
 
-- **Symmetric SPAKE2** — `start()` returns a 33-byte outbound element + opaque
-  state; `finish()` consumes the peer's element and returns the shared value `K`
-  (both peers may initiate; both must pass the identical password and identity).
-- **Key confirmation** — `confirm_mac(K, dir, fp_lo, fp_hi, caps)` folds the
-  **sorted transport fingerprints** and the **agreed capability set** into the
-  confirmation MAC, so a middlebox that swaps the transport certificate or rewrites
-  the capabilities breaks confirmation instead of going unnoticed.
-- **Secret derivation** — `secret_from_k(K)` HKDFs to the 32-byte pinned secret
-  (agreed, never transmitted).
-- **Word lists** — the `words` module for rendering/parsing the human code.
+- **A pairing `Session`**: symmetric SPAKE2 (both peers may initiate; both must
+  pass the identical password and identity) combined with an ML-KEM-768
+  exchange. Each side sends its 33-byte element and an encapsulation key; the
+  side whose element sorts higher encapsulates and sends the ciphertext. The
+  session key is HKDF-SHA256 over `K_spake2 || ss_mlkem`, salted with a hash of
+  the transcript (both elements, the encapsulation key, the ciphertext). It is a
+  combiner, not a post-quantum PAKE.
+- **Key confirmation**: `confirm_mac(k, dir, fp_lo, fp_hi, caps, scope)` folds the
+  **sorted transport fingerprints**, the **agreed capability set** and the scope
+  into the confirmation MAC under the session key.
+- **Secret derivation**: `secret_from_k(k)` HKDFs the session key to the 32-byte
+  pinned secret (agreed, never transmitted).
+- **Word lists**: the `words` module for rendering/parsing the human code.
 
 Production randomness is `OsRng` (getrandom / `crypto.getRandomValues`).
 
