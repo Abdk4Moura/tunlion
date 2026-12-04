@@ -18,7 +18,7 @@ binding = "STATUS"
 id = "2de7b069a4b54dd38191eb08c567be8d"
 
 [vars]
-API_HEALTH_URL = "https://api.filament.autumated.com/health"
+API_HEALTH_URL = "https://api.tunlion.autumated.com/health"
 RELAY_HOST = "turn.filament.autumated.com"
 RELAY_PORT = "443"
 PROBE_TIMEOUT_MS = "8000"

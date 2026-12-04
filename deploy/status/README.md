@@ -11,7 +11,7 @@ retry before a failure counts:
 
 | Check | How | Up when |
 | --- | --- | --- |
-| Signaling and API | `GET https://api.filament.autumated.com/health` | HTTP 200 |
+| Signaling and API | `GET https://api.tunlion.autumated.com/health` | HTTP 200 |
 | Relay | TCP to `turn.filament.autumated.com:443` with `connect()` and `secureTransport: "on"`, then a STUN Binding Request over the TLS stream | TLS handshake completes (certificate valid for the hostname) and coturn answers with a Binding Success |
 
 The relay check proves the relay is reachable over TLS and that coturn is
