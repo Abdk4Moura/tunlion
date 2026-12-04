@@ -108,8 +108,8 @@ pub(crate) enum ExitKind {
     LocalResource,
     /// An owner-proof change was queued, not signed: no person was at the
     /// prompt (no terminal, `--json` or `--yes`). It waits in `tunlion
-    /// pending` until a person confirms it. Its `--json` result says
-    /// `"queued": true`.
+    /// pending` until a person confirms it. Its `--json` result has
+    /// `"ok": false`, `"queued": true` and `error.code` `queued`.
     Queued,
 }
 

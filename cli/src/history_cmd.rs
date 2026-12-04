@@ -66,7 +66,7 @@ pub(crate) fn history_cmd(device: Option<String>, json_out: bool) -> Result<()> 
         ui::say(&format!(
             "{} {name}'s history was changed{} ({kind} at entry {seq}).",
             ui::paint(ui::Tone::Warn, "!"),
-            after.map(|t| format!(" after {}", crate::ask_window::end_text(t))).unwrap_or_default()
+            after.map(|t| [" after ", crate::ask_window::end_text(t).as_str()].concat()).unwrap_or_default()
         ));
         ui::say(&format!(
             "  {} entries are held, none verified. Nothing is frozen automatically: check {name}, then decide.",

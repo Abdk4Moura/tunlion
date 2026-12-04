@@ -116,7 +116,7 @@ pub(crate) async fn freeze_cmd(device: String, keep_keys: bool, auth: OwnerAuthA
             let (added, count, review) = owner_sign::queue(&objects, me)?;
             if json_out {
                 ui::json_out(&json!({
-                    "ok": true, "action": "freeze", "device": device_id(&dev), "queued": true,
+                    "ok": false, "error": owner_sign::queued_error(), "action": "freeze", "device": device_id(&dev), "queued": true,
                     "revoke_keys": revoked, "added": added, "pending": count, "needs_review": review,
                 }));
             } else {
@@ -171,7 +171,7 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
             let (added, count, review) = owner_sign::queue(&[object], me)?;
             if json_out {
                 ui::json_out(&json!({
-                    "ok": true, "action": "enrol", "device": id, "queued": true,
+                    "ok": false, "error": owner_sign::queued_error(), "action": "enrol", "device": id, "queued": true,
                     "added": added, "pending": count, "needs_review": review,
                 }));
             } else {
@@ -223,7 +223,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
             let (added, count, review) = owner_sign::queue(&objects, me)?;
             if json_out {
                 ui::json_out(&json!({
-                    "ok": true, "action": "unfreeze", "device": device_id(&dev), "queued": true,
+                    "ok": false, "error": owner_sign::queued_error(), "action": "unfreeze", "device": device_id(&dev), "queued": true,
                     "added": added, "pending": count, "needs_review": review,
                 }));
             } else {
@@ -425,7 +425,7 @@ pub(crate) async fn remove_cmd(
             let (added, count, review) = owner_sign::queue(&objects, me)?;
             if json_out {
                 ui::json_out(&json!({
-                    "ok": true, "action": "remove", "device": device_id(&dev), "queued": true, "items": item_json,
+                    "ok": false, "error": owner_sign::queued_error(), "action": "remove", "device": device_id(&dev), "queued": true, "items": item_json,
                     "added": added, "pending": count, "needs_review": review,
                 }));
             } else {

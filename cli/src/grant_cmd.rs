@@ -106,15 +106,19 @@ pub(crate) async fn grant_cmd(
     json_out: bool,
     yes: bool,
 ) -> Result<()> {
+    // What can be checked without any state is checked first: a bad verb or
+    // end is a usage error (exit 2) on any device.
+    let now = now_utc_secs();
+    let verb = parse_grant_verb(&verb)?;
+    let until = grant_until(until.as_deref(), now)?;
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let now = now_utc_secs();
     let grant = Grant {
         from: parse_grantee(&from, ps.store())?,
-        verb: parse_grant_verb(&verb)?,
+        verb,
         target: parse_target(on.as_deref(), me, ps.store())?,
-        until: grant_until(until.as_deref(), now)?,
+        until,
     };
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");
@@ -155,7 +159,7 @@ fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool)
 fn report_queued(action: &str, text: &str, added: usize, count: usize, review: bool, json_out: bool) -> Result<()> {
     if json_out {
         ui::json_out(&json!({
-            "ok": true, "action": action, "summary": text, "queued": true,
+            "ok": false, "error": owner_sign::queued_error(), "action": action, "summary": text, "queued": true,
             "added": added, "pending": count, "needs_review": review,
         }));
     } else {

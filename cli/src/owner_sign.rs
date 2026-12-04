@@ -146,6 +146,16 @@ pub(crate) fn queued_exit() -> anyhow::Error {
     crate::exit_codes::reported_because(ExitKind::Queued, "queued for owner confirmation")
 }
 
+/// The `error` object of a queued result: not done yet, so `ok` is false and
+/// the exit is 17, as for any result that is not a success (SKILL rule 2).
+pub(crate) fn queued_error() -> serde_json::Value {
+    serde_json::json!({
+        "code": "queued",
+        "exit": ExitKind::Queued.code(),
+        "message": "queued for owner confirmation: a person confirms with `tunlion pending confirm`",
+    })
+}
+
 /// The one-line note a queued change prints.
 pub(crate) fn queued_text(added: usize, count: usize) -> String {
     format!("queued for owner confirmation ({added} new, {count} pending): a person confirms with `tunlion pending confirm`")
