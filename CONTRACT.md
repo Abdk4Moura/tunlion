@@ -466,6 +466,15 @@ may carry direct candidates, but it never supplies that secret.
   whoever ran DTLS with it. The browser binds nothing when a description
   carries more than one distinct fingerprint (it answers
   `identity-unavailable`).
+- **Every identity proof is bound to its link.** Devices answer the same
+  way (`binding_type:3`), under their owner's or joined certificate, or a
+  self-certificate when they have no owner. The binding is the link's DTLS
+  fingerprints, or on a direct link `EXPORTER <HEX>` (twice), where HEX is
+  SHA-256("tunlion-identity-link-v1\0" || the RFC 5705 exporter both ends
+  derive). A frame with any other binding type is refused. A proof holds only
+  while the link rides the transport it was made on: an adoption onto another
+  transport proves again, and on a link a pair record authenticates, a proof
+  of a key other than the record's is refused.
 - **Sending to a browser.** A send to a record marked `provesKey` challenges
   the link the same way and offers only on a link that proved the recorded
   key; a link that holds the pair secret but not the key receives nothing.
