@@ -516,9 +516,10 @@ pub fn extend_args(device: &str, cap: &str, secs: u64) -> Vec<String> {
     vec!["grant".into(), device.into(), cap.into(), "--for".into(), format!("{}m", secs.div_ceil(60).max(1)), "-y".into()]
 }
 
-/// The argv that ends `cap` for `device` now: `revoke D CAP`.
+/// The argv that ends `cap` for `device` now: `revoke D CAP -y`. The press
+/// is the confirmation; from a non-TTY `revoke` refuses without `-y`.
 pub fn end_args(device: &str, cap: &str) -> Vec<String> {
-    vec!["revoke".into(), device.into(), cap.into()]
+    vec!["revoke".into(), device.into(), cap.into(), "-y".into()]
 }
 
 /// The Fleet page, read-only: (label, count, summary, action). Absent on a
@@ -989,7 +990,7 @@ mod tests {
         assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
         assert_eq!(ending_what(None, &caps), "files, shell");
         assert_eq!(extend_args("sam", "transfer", 3601), ["grant", "sam", "transfer", "--for", "61m", "-y"]);
-        assert_eq!(end_args("sam", "transfer"), ["revoke", "sam", "transfer"]);
+        assert_eq!(end_args("sam", "transfer"), ["revoke", "sam", "transfer", "-y"], "a press confirms; a non-TTY revoke needs -y");
     }
 
     #[test]
