@@ -778,7 +778,7 @@ impl L3 {
             .map(|(n, v6, v4)| dns::Entry { name: n.clone(), v6: *v6, v4: *v4 })
             .collect();
         let entries = self.names_svc.with_known(entries);
-        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_alias(zone.alias()).resolve(name).cloned()
+        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_local_name(zone.local_name()).resolve(name).cloned()
     }
 
     /// The names served right now (for status and the proxy).

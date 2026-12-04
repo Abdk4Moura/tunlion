@@ -3647,7 +3647,7 @@ mod tests {
     }
 
     /// The mesh label is the same on the owner after setup, after a restart,
-    /// after an alias is set, and on a member that joined with the mesh ID;
+    /// after a local mesh name is set, and on a member that joined with the mesh ID;
     /// none before the genesis; another mesh gets another label.
     #[test]
     fn the_mesh_label_is_one_per_mesh_and_never_moves() {
@@ -3668,7 +3668,7 @@ mod tests {
         let label = mesh_label_of(owner.store()).unwrap();
         assert_eq!(label, crate::dns::mesh_label(&root));
         assert_eq!(label.len(), crate::dns::MESH_LABEL_LEN);
-        // An alias changes nothing about the label.
+        // A local mesh name changes nothing about the label.
         owner.insert_signed(&sign_phrase(&phrase, Object::MeshName { name: "lion".into(), at: 1 })).unwrap();
         assert_eq!(mesh_label_of(owner.store()).as_deref(), Some(label.as_str()));
         drop(owner);

@@ -167,7 +167,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::l3::mesh_name().as_deref(),
             ) {
                 BareTarget::Help => {
-                    // `help` / `help <sub>` as an alias for `--help`. clap's built-in
+                    // `help` / `help <sub>` as a local mesh name for `--help`. clap's built-in
                     // `help` subcommand is not surfaced by `get_subcommands()` on the
                     // un-built command, so it never lands in `cmd_names` and the
                     // unknown-token guard would otherwise reject it. Rewrite it
@@ -718,7 +718,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if background {
                 // 0.8.5: receive --background was a second name for `up --install`
                 // (the same call), created because `up` was hidden. `up` is now
-                // visible, so the alias is gone. Teach, do not silently route.
+                // visible, so the local mesh name is gone. Teach, do not silently route.
                 bail!(
                     "`receive --background` was renamed: the always-on receiver is the daemon. Run `up --install` instead"
                 );
@@ -809,12 +809,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
             }
             let Some(name) = value else {
-                match (crate::l3::mesh_alias(), crate::l3::mesh_names().first()) {
+                match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
                     (Some(m), _) => crate::outln!("{m}"),
                     (None, Some(label)) => ui::say(&format!(
-                        "no alias: devices answer as <device>.{label}; add a friendlier name with `tunlion set mesh-name <name>`"
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
                     )),
-                    (None, None) => ui::say("no mesh yet: run `tunlion setup`"),
+                    (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
                 return Ok(());
             };

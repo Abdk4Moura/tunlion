@@ -1,6 +1,6 @@
-//! `tunlion set mesh-name <name>`: an optional alias for the mesh, so a device
+//! `tunlion set mesh-name <name>`: an optional local mesh name for the mesh, so a device
 //! answers as `<device>.<name>` as well as `<device>.<mesh label>` and its bare
-//! name. The label (from the mesh root) always resolves; the alias never
+//! name. The label (from the mesh root) always resolves; the local mesh name never
 //! replaces it. One owner-signed object for the whole mesh, queued like every
 //! owner change and signed by `tunlion pending confirm`. Local: never
 //! published anywhere.

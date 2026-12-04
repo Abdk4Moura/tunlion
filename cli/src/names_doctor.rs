@@ -6,10 +6,34 @@
 
 use crate::ui::Tone;
 
+/// Said by `status`, `doctor` and `set mesh-name` before the device has a mesh
+/// root: plainly, with nothing to choose.
+pub(crate) const BEFORE_SETUP: &str = "device names start after `tunlion setup` (or `tunlion join <code>` on another device of yours)";
+
+/// `status`'s names line: the local names, or when they start. `meshes` is
+/// `l3::mesh_names()` (the label, then the local mesh name). Pure.
+pub(crate) fn status_names_line(meshes: &[String]) -> String {
+    match meshes {
+        [] => BEFORE_SETUP.to_string(),
+        _ => format!(
+            "local names: <device>, {}",
+            meshes.iter().map(|m| format!("<device>.{m}")).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+/// `status --json`'s `names`. Pure.
+pub(crate) fn status_names_json(meshes: &[String]) -> serde_json::Value {
+    match meshes.split_first() {
+        None => serde_json::json!({ "started": false, "note": BEFORE_SETUP }),
+        Some((label, rest)) => serde_json::json!({ "started": true, "label": label, "local_name": rest.first() }),
+    }
+}
+
 /// What decides whether names reach the system resolver here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
-    /// The name devices are shown under (the alias, else the mesh label).
+    /// The name devices are shown under (the local mesh name, else the mesh label).
     pub mesh: Option<String>,
     /// Linux: systemd-resolved runs.
     pub resolved: bool,
@@ -24,6 +48,10 @@ pub(crate) struct Facts {
 /// The row: tone, word, detail, and what to do. Pure.
 pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option<String>) {
     const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion ssh`, the proxy)";
+    // Before setup there is nothing to register anywhere: say when names start.
+    if f.mesh.is_none() {
+        return (Tone::Warn, "NOT YET", BEFORE_SETUP.into(), None);
+    }
     if linux && !f.resolved {
         return (
             Tone::Warn,
@@ -48,20 +76,15 @@ pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option
             Some("`tunlion up --install` runs the service with a polkit rule for tunlion0 only".into()),
         );
     }
-    match &f.mesh {
-        Some(m) => (Tone::Ok, "system-wide", format!("<device> and <device>.{m}"), None),
-        None => (
-            Tone::Ok,
-            "bare names",
-            "<device> only: this device is in no mesh yet".into(),
-            Some("`tunlion setup` on your first device, `tunlion join <code>` on the others".into()),
-        ),
-    }
+    let m = f.mesh.as_deref().unwrap_or_default();
+    (Tone::Ok, "system-wide", format!("local names <device> and <device>.{m}"), None)
 }
 
 /// The facts on this host.
 pub(crate) fn facts() -> Facts {
-    let mesh = crate::l3::mesh_name();
+    // Every local name: the label, then the local mesh name.
+    let names = crate::l3::mesh_names();
+    let mesh = (!names.is_empty()).then(|| names.join(", <device>."));
     #[cfg(target_os = "linux")]
     {
         let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
@@ -86,6 +109,23 @@ pub(crate) fn facts() -> Facts {
 mod tests {
     use super::*;
 
+    /// `status` says when names start, before setup, and the local names
+    /// after; never a prompt for a mesh name.
+    #[test]
+    fn status_says_names_start_after_setup() {
+        let line = status_names_line(&[]);
+        assert_eq!(line, BEFORE_SETUP);
+        assert!(line.contains("device names start after `tunlion setup`"));
+        assert!(!line.contains("mesh-name"));
+        assert_eq!(status_names_json(&[])["started"], false);
+        assert_eq!(status_names_json(&[])["note"], BEFORE_SETUP);
+        let after = vec!["aerukz4jvp".to_string(), "lion".to_string()];
+        assert_eq!(status_names_line(&after), "local names: <device>, <device>.aerukz4jvp, <device>.lion");
+        assert_eq!(status_names_json(&after)["label"], "aerukz4jvp");
+        assert_eq!(status_names_json(&after)["local_name"], "lion");
+        assert!(!status_names_line(&after).contains("tunlion.net"));
+    }
+
     fn ok() -> Facts {
         Facts { mesh: Some("lion".into()), resolved: true, resolved_in_path: true, may_register: true }
     }
@@ -106,9 +146,11 @@ mod tests {
         let (_, word, _, hint) = row(true, &Facts { may_register: false, ..ok() });
         assert_eq!(word, "NOT REGISTERED");
         assert!(hint.unwrap().contains("up --install"));
-        let (_, word, _, hint) = row(true, &Facts { mesh: None, ..ok() });
-        assert_eq!(word, "bare names");
-        assert!(hint.unwrap().contains("tunlion setup"));
+        // Before setup: said plainly, nothing to choose, no mesh-name prompt.
+        for (linux, f) in [(true, Facts { mesh: None, ..ok() }), (false, Facts::default()), (true, Facts::default())] {
+            let (_, word, detail, hint) = row(linux, &f);
+            assert_eq!((word, detail.as_str(), hint), ("NOT YET", BEFORE_SETUP, None));
+        }
         // Elsewhere only the mesh name decides.
         assert_eq!(row(false, &Facts { mesh: Some("lion".into()), ..Facts::default() }).1, "system-wide");
     }

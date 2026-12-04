@@ -21,7 +21,7 @@
 //!
 //! `dns set <label> [<alias>]` points the system resolver at the device-name
 //! responder ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for
-//! AT MOST TWO domains, the mesh label and the owner's alias: one volatile
+//! AT MOST TWO domains, the mesh label and the owner's local mesh name: one volatile
 //! dynamic-store key ([`DNS_KEY`]) with the responder as its only server and
 //! those domains as its only match domains, and one ([`DNS_KEY_BARE`]) that
 //! searches `b.<label>` (bare names). It writes no file, survives no reboot,
@@ -100,7 +100,7 @@ impl std::fmt::Debug for DnsLabel {
 }
 
 /// The domains one `dns set` names: the mesh label, and at most one more
-/// (the alias), different from it. Fixed-size so a request stays `Copy`.
+/// (the local mesh name), different from it. Fixed-size so a request stays `Copy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DnsDomains {
     first: DnsLabel,
@@ -118,7 +118,7 @@ impl DnsDomains {
         }
     }
 
-    /// The label first, then the alias.
+    /// The label first, then the local mesh name.
     pub fn labels(&self) -> Vec<DnsLabel> {
         std::iter::once(self.first).chain(self.second).collect()
     }
