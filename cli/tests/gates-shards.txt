@@ -1,0 +1,20 @@
+# How gates-core.yml splits cli/tests/gates.sh into shards that run at the same time.
+#
+# One shard per line, "<name>: <gate ids>", ids as gates.sh's `if want <id>`
+# blocks name them. Each shard is a contiguous run of the suite in its own
+# order, so every gate still runs after the same gates it ran after before,
+# within its shard. Gates that share state stay together (14b and 14c reuse
+# gate 14's pairing; gates.sh refuses to split them).
+#
+# The ratchet job checks that these lines name every gate in gates.sh exactly
+# once, in the suite's order, and judges the shards' logs concatenated in this
+# order. A gate added to gates.sh without a line here fails that check.
+#
+# Balanced on measured CI durations (run 47380582232): core-1 ~95 s,
+# core-2 ~100 s, core-3 ~80 s, core-4 ~110 s. "unit" is gate 0 (cargo test),
+# which needs no release binary and so starts without waiting for the build.
+unit: 0
+core-1: 1 2 2b 3 4 5 6 7 8 9 12 10
+core-2: 11 11b 11c
+core-3: 13 14 14b 14c 15 16 17 17b 18
+core-4: 18b 19 20 21 22 T1 T1b T3 T3b T4 L2
