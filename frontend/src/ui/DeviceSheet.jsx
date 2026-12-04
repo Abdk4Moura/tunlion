@@ -164,7 +164,6 @@ export default function DeviceSheet({ peer, anchorRect, narrow, sendFirst, T, D,
         </div>
       )}
       <InfoLine label="status" value={PEER_STATUS_LABEL[peer.status] || peer.status} color={sc} T={T} />
-      {peer.status === 'refused' && peer.refusal && <InfoLine label="why" value={peer.refusal} color={sc} T={T} />}
       <InfoLine label="shell" value={peer.shell ? 'offered (it decides who may use it)' : 'not offered'} T={T} />
       {known && <InfoLine label="paired" value="remembered" color={accent} T={T} />}
       {peer.lastSeen && <InfoLine label="last seen" value={peer.lastSeen} T={T} />}
