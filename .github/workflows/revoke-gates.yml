@@ -239,7 +239,8 @@ jobs:
             [cli/tests/shell-hangup-gates.sh]=16
             [cli/tests/mount-revoke-gates.sh]=4
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
-            [cli/tests/l2-revoke-gates.sh]=4
+            # 5: gate D, revoking the grant (not freezing) ends a live forward.
+            [cli/tests/l2-revoke-gates.sh]=5
             # 7 = A-D2 + E (one explanation, every refused connection counted) +
             # F (a daemon with no link to the peer does not claim ready).
             [cli/tests/forward-refusal-gates.sh]=7
