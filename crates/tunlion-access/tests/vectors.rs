@@ -520,7 +520,7 @@ fn every_long_code_case_matches_the_model() {
     let worlds: BTreeMap<&str, (Vec<Object>, BTreeMap<Id, Local>)> =
         ["plain", "frozen"].into_iter().map(|n| (n, code_world(n))).collect();
     let rows = v["codes"].as_array().unwrap();
-    let (mut mints, mut redeems, mut refusals) = (0, 0, BTreeSet::new());
+    let (mut mints, mut redeems, mut refusals, mut activations) = (0, 0, BTreeSet::new(), 0);
     for (i, r) in rows.iter().enumerate() {
         let want = &r["result"];
         match r["kind"].as_str().unwrap() {
@@ -555,7 +555,25 @@ fn every_long_code_case_matches_the_model() {
                 let guest_key = format!("key:{guest}");
                 let peer_key = st(&r["peer_key"]);
                 let mut state = code_state(&r["state"]);
-                let red = Redemption { at: time(&r["at"]), guest: &guest, guest_key: &guest_key, peer_key: &peer_key, accepted: &accepted };
+                let published: Vec<Id> = r["published"].as_array().unwrap().iter().map(st).collect();
+                let red = Redemption {
+                    at: time(&r["at"]),
+                    guest: &guest,
+                    guest_key: &guest_key,
+                    peer_key: &peer_key,
+                    accepted: &accepted,
+                    published: &published,
+                };
+                if let Value::Array(act) = &r["activated"] {
+                    // what the redemption screen shows each side: the grants the new pair lets apply
+                    let (objs, local) = &worlds["plain"];
+                    let e = Engine::new(objs, local, &w, time(&r["at"]));
+                    let grants = |v: &Value| -> Vec<Object> { object_set(v) };
+                    let got = |t: &str, s: &str| sorted(codes::activated(&e, t, s).into_iter().map(Object::Grant).collect());
+                    assert_eq!(got(&c.minter, &guest), grants(&act[0]), "redeem row {i}: the minter's activated grants");
+                    assert_eq!(got(&guest, &c.minter), grants(&act[1]), "redeem row {i}: the guest's activated grants");
+                    activations += usize::from(!act[0].as_array().unwrap().is_empty() || !act[1].as_array().unwrap().is_empty());
+                }
                 let got = codes::redeem(&mut state, &c, &red, &|svc| guest_port(&guest, svc));
                 assert_eq!(state, code_state(&r["state_after"]), "redeem row {i}: the minter's state for the code");
                 match (got, want.as_str()) {
@@ -576,7 +594,9 @@ fn every_long_code_case_matches_the_model() {
     }
     // Not vacuous: both kinds, and every refusal.
     assert!(mints > 0 && redeems > 0);
-    let all = ["FROZEN", "EXPIRES", "LIFE", "SCOPE", "UNPUBLISHED", "IMPOSTOR", "USED", "EXPIRED", "SELF", "UNSHOWN"];
+    let all =
+        ["FROZEN", "EXPIRES", "LIFE", "SCOPE", "UNPUBLISHED", "IMPOSTOR", "USED", "EXPIRED", "SELF", "UNSHOWN", "TAKEN"];
+    assert!(activations > 0, "some redemption must activate an earlier grant");
     assert_eq!(refusals, all.iter().map(|x| x.to_string()).collect(), "every refusal must occur");
     println!("replayed {mints} mints and {redeems} redemptions; refusals {refusals:?}");
 }
@@ -600,7 +620,8 @@ fn a_borrowed_box_lets_the_minter_in_until_the_code_ends() {
         expires: 3,
     };
     let c = codes::mint(&mac, draft).unwrap();
-    let red = |at, peer_key| Redemption { at, guest: "solo", guest_key: "key:solo", peer_key, accepted: &ask };
+    let none: Vec<Id> = vec![];
+    let red = |at, peer_key| Redemption { at, guest: "solo", guest_key: "key:solo", peer_key, accepted: &ask, published: &none };
     let mut state = Some(CodeState::Fresh);
     assert_eq!(codes::redeem(&mut state, &c, &red(1, "key:eve"), &|_| 8888), Err(codes::Refusal::Impostor));
     assert_eq!(state, Some(CodeState::Fresh), "an impostor changes nothing");
@@ -609,7 +630,14 @@ fn a_borrowed_box_lets_the_minter_in_until_the_code_ends() {
     assert_eq!(codes::redeem(&mut state, &c, &red(1, "key:mac"), &|_| 8888), Err(codes::Refusal::Used));
     assert_eq!(codes::redeem(&mut None, &c, &red(1, "key:mac"), &|_| 8888), Err(codes::Refusal::Used));
     let all: Vec<Object> = objs.iter().cloned().chain(mine).chain(theirs).collect();
-    let jupyter = Ask::Connect(Service::Named(codes::code_service("c1", "jupyter")));
+    let sid = codes::code_service("key:mac", "c1", "jupyter");
+    let jupyter = Ask::Connect(Service::Named(sid.clone()));
+    // the same minter's next code with the same ID: the guest refuses it
+    let published = vec![sid.clone()];
+    let again = Redemption { at: 1, guest: "solo", guest_key: "key:solo", peer_key: "key:mac", accepted: &ask, published: &published };
+    assert_eq!(codes::redeem(&mut Some(CodeState::Fresh), &c, &again, &|_| 8888), Err(codes::Refusal::Taken));
+    // pop's earlier code (the same code ID, another minter) keeps its own share
+    let earlier = Ask::Connect(Service::Named(codes::code_service("key:pop", "c1", "jupyter")));
     for (now, want) in [(1, true), (2, true), (3, false)] {
         let e = Engine::new(&all, &local, &w, now);
         assert_eq!(e.decide("solo", "mac", &Ask::Use(Verb::Shell)).0, want, "shell at {now}");
@@ -618,6 +646,8 @@ fn a_borrowed_box_lets_the_minter_in_until_the_code_ends() {
         // ana's grant on solo's own (never published) jupyter stays dormant
         assert!(!e.decide("solo", "ana", &Ask::Connect(Service::Named("jupyter".into()))).0, "ana at {now}");
         assert_eq!(e.port_allowed("solo", "mac", 8888).0, want, "the filter at {now}");
+        assert!(e.decide("solo", "pop", &earlier).0, "pop's earlier code share at {now}");
+        assert!(e.port_allowed("solo", "pop", 8888).0, "pop through the filter at {now}");
     }
     let mut fresh = Some(CodeState::Fresh);
     assert_eq!(codes::redeem(&mut fresh, &c, &red(3, "key:mac"), &|_| 8888), Err(codes::Refusal::Expired));

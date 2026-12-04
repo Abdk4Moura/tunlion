@@ -1705,7 +1705,9 @@ device's local settings or switches.
   days), lives in the minter's memory only, and works once (marked used before
   anything is signed); each side signs only about itself, the guest only what
   it accepted, and a service the guest opens is published under the code's
-  own service ID.
+  own service ID (minter key, code, service), which the guest refuses if it
+  already publishes it. Grants either side had already signed to the other
+  apply again with the new pair, and the redemption shows them.
   Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
 - A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device

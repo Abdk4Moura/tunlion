@@ -1639,16 +1639,32 @@ def mint(e, minter, offer, ask, life, expires, cid="c1", mutant=None):
     return ("code", cid, minter, key_of(minter), tuple(offer), tuple(ask), life, expires)
 
 
-def code_service(cid, svc, mutant=None):
-    return svc if mutant == "code-reuses-service-id" else f"{cid}/{svc}"
+def code_service(minter_key, cid, svc, mutant=None):
+    """The ID a code's service is published under on the guest: the minter's
+    key, the code and the service, so no other minter can pick an ID that
+    collides with it (and the guest refuses one it already publishes)."""
+    if mutant == "code-reuses-service-id":
+        return svc
+    if mutant == "code-id-minter-chosen":
+        return f"{cid}/{svc}"
+    return f"{minter_key}/{cid}/{svc}"
 
 
-def redeem(state, code, at, guest, peer_key, accepted, mutant=None):
+def activated(e, t, s, mutant=None):
+    """The grants t already signed to s, on t, live and unrevoked: what a new
+    pair between them lets apply. The redemption screen shows them."""
+    return sorted((g for g in e.of("grant") if g[-1] == t and g[1] == ("dev", s)
+                   and ((g[4] > e.now and g not in e.revoked) or mutant == "activated-shows-ended")
+                   and (g[3] == ("dev", t) or g[3][:2] == ("svc", t))), key=repr)
+
+
+def redeem(state, code, at, guest, peer_key, accepted, published=frozenset(), mutant=None):
     """(the minter's new state for the code, result). The result is (what the
     minter signs, what the guest signs), or the reason it is refused. `state`
     is the minter's table entry (None: unknown here, e.g. after a restart);
     `peer_key` the key the guest's PAKE transcript ended with; `accepted` what
-    the guest accepted of the ask it was shown."""
+    the guest accepted of the ask it was shown; `published` the service IDs
+    the guest already publishes."""
     _, cid, minter, minter_key, offer, ask, life, expires = code
     if peer_key != minter_key and mutant != "code-impostor":
         return state, "IMPOSTOR"                 # the guest refuses; nobody signs
@@ -1663,6 +1679,9 @@ def redeem(state, code, at, guest, peer_key, accepted, mutant=None):
     until = code_end(life, at)
     if until <= at:
         return state, "LIFE"
+    if any(svc and code_service(minter_key, cid, svc, mutant) in published for v, svc in accepted) \
+            and mutant != "code-taken-ignored":
+        return state, "TAKEN"
     state = ("redeemed", key_of(guest))          # marked before anything is signed
     if mutant == "code-unshown":
         accepted = ask
@@ -1678,7 +1697,7 @@ def redeem(state, code, at, guest, peer_key, accepted, mutant=None):
     theirs = [("pair", guest, minter, until, None, guest)]
     for verb, svc in sorted(set(accepted), key=repr):
         if svc:
-            sid = code_service(cid, svc, mutant)
+            sid = code_service(minter_key, cid, svc, mutant)
             theirs.append(("publish", guest, sid, svc, SERVICES[guest][svc], until, at, guest))
             theirs.append(("grant", ("dev", minter), verb, ("svc", guest, sid), until, guest))
         else:
@@ -1690,7 +1709,9 @@ CODE_OFFERS = [(), (("files", "M", None),), (("shell", "M", None), ("files", "M"
                (("connect", "M", "jellyfin"),), (("folders", "dovm", None),)]
 CODE_ASKS = [(), (("shell", None),), (("shell", None), ("connect", "jupyter"))]
 CODE_LIVES = [("for", 2), ("until", 6), ("until", 1), ("keep",), ("for", 0), ("until", 0)]
-CODE_QUERIES = [(v, None) for v in VERBS] + [("connect", x) for x in ("jellyfin", "ssh", "jupyter", "c1/jupyter", "dev")]
+# an earlier code of pop's (c1, Keep) shares solo's jupyter with pop
+EARLIER_SID = "key:pop/c1/jupyter"
+CODE_QUERIES = [(v, None) for v in VERBS] + [("connect", x) for x in ("jellyfin", "ssh", "jupyter", EARLIER_SID, "dev")]
 CODE_CAST = ("mac", "pop", "ci1", "solo", "ana", "phone")
 CODE_STATES = ((("fresh",), 1, True), (("fresh",), 4, True), (("fresh",), 1, False),
                (("redeemed", "key:eve"), 1, True), (None, 1, True))
@@ -1708,12 +1729,15 @@ def baseline(mesh, objs, local, now, q):
     return memo[q]
 
 
-def code_world(mesh, frozen=False):
+def code_world(mesh, frozen=False, mutant=None):
     """The fleet, a shell grant for the phone, every device open to the mesh,
     and third parties' shares of the service a code asks for: the phone shares
-    jupyter with pop (live), ana shared it with pop (ended), and solo granted
-    it to ana before publishing it (dormant)."""
+    jupyter with pop (live), ana shared it with pop (ended), solo granted it to
+    ana before publishing it (dormant), and an earlier code of pop's (c1, kept)
+    shares solo's jupyter with pop under that code's ID."""
     objs, local = genesis(True, mesh)
+    earlier = ("code", "c1", "pop", key_of("pop"), (), (("connect", "jupyter"),), ("keep",), 3)
+    _, (m0, t0) = redeem(("fresh",), earlier, 0, "solo", key_of("pop"), (("connect", "jupyter"),), mutant=mutant)
     objs = objs + [
         ("grant", ("dev", "phone"), "shell", ("all",), FOREVER, "pk1"),
         ("publish", "phone", "jupyter", "notebook", 8888, FOREVER, 0, "phone"),
@@ -1723,7 +1747,11 @@ def code_world(mesh, frozen=False):
         ("grant", ("dev", "pop"), "connect", ("svc", "ana", "jupyter"), FOREVER, "ana"),
         ("pair", "solo", "ana", FOREVER, None, "solo"),
         ("grant", ("dev", "ana"), "connect", ("svc", "solo", "jupyter"), FOREVER, "solo"),
-    ] + ([("freeze", "pop", "pk1")] if frozen else [])
+        # pop's earlier grants to solo: one revoked, one already ended
+        ("grant", ("dev", "solo"), "files", ("dev", "pop"), 50, "pop"),
+        ("revoke", ("grant", ("dev", "solo"), "files", ("dev", "pop"), 50, "pop"), "pop"),
+        ("grant", ("dev", "solo"), "folders", ("dev", "pop"), 1, "pop"),
+    ] + m0 + t0 + ([("freeze", "pop", "pk1")] if frozen else [])
     for d in local:
         local[d]["last_heard"] = 1
         local[d]["explicit_only"] = False
@@ -1748,7 +1776,7 @@ def _code_check(mutant=None, collect=None):
     playing the minter, a second redemption, and a temporary mesh that ends
     first. Third parties hold shares of the service the code asks for."""
     n = 0
-    fobjs, flocal = code_world(FOREVER, frozen=True)
+    fobjs, flocal = code_world(FOREVER, frozen=True, mutant=mutant)
     code = mint(Engine(fobjs, flocal, 0), "pop", (), (), ("for", 2), 3, mutant=mutant)
     if collect is not None:
         collect.append({"kind": "mint", "world": "frozen", "minter": "pop", "offer": [], "ask": [],
@@ -1756,7 +1784,7 @@ def _code_check(mutant=None, collect=None):
     if code != "FROZEN":
         return 1, f"CODE violated: a frozen device minted a code ({code})"
     for mesh in (FOREVER, 5):
-        objs, local = code_world(mesh)
+        objs, local = code_world(mesh, mutant=mutant)
         for minter in ("mac", "pop", "ci1"):
             me = Engine(objs, local, 0)
             for offer in CODE_OFFERS:
@@ -1794,14 +1822,24 @@ def _code_check(mutant=None, collect=None):
 def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, collect):
     _, cid, minter, minter_key, offer, ask, life, expires = code
     peer = minter_key if honest else key_of("eve")
-    after_state, got = redeem(state, code, at, g, peer, accepted, mutant)
+    published = frozenset(o[2] for o in objs if o[0] == "publish" and o[1] == g and o[-1] == g)
+    after_state, got = redeem(state, code, at, g, peer, accepted, published, mutant=mutant)
+    e_at = Engine(objs, local, at)
+    shown_before = (activated(e_at, minter, g, mutant), activated(e_at, g, minter, mutant))
+    for side in shown_before:
+        for o in side:
+            if o[4] <= at or any(r[0] == "revoke" and r[1] == o for r in objs):
+                return f"CODE violated: the redemption shows {o}, a grant that has ended or was revoked"
     if collect is not None:
         collect.append({"kind": "redeem", "code": enc(code), "state": enc(state), "at": at, "guest": g,
-                        "peer_key": peer, "accepted": enc(accepted), "result": enc(got),
-                        "state_after": enc(after_state)})
+                        "peer_key": peer, "accepted": enc(accepted), "published": sorted(published),
+                        "result": enc(got), "state_after": enc(after_state),
+                        "activated": enc(shown_before) if not isinstance(got, str) else None})
     until = code_end(life, at)
+    taken = any(x and code_service(minter_key, cid, x) in published for v, x in accepted)
     expect = "IMPOSTOR" if not honest else "USED" if state != ("fresh",) else "EXPIRED" if at >= expires else \
-        "SELF" if g == minter else "UNSHOWN" if not set(accepted) <= set(ask) else "LIFE" if until <= at else None
+        "SELF" if g == minter else "UNSHOWN" if not set(accepted) <= set(ask) else "LIFE" if until <= at else \
+        "TAKEN" if taken else None
     if expect:
         if got != expect:
             return f"CODE violated: a redemption that must be refused ({expect}) gave {got}"
@@ -1812,7 +1850,7 @@ def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, c
         return f"CODE violated: a fresh, unused code was refused ({got})"
     if after_state != ("redeemed", key_of(g)):
         return f"CODE violated: the minter does not show who redeemed the code ({after_state})"
-    if not isinstance(redeem(after_state, code, at, "eve", minter_key, (), mutant)[1], str):
+    if not isinstance(redeem(after_state, code, at, "eve", minter_key, (), mutant=mutant)[1], str):
         return "CODE violated: a redeemed code was redeemed again"
     mine, theirs = got
     for side, who in ((mine, minter), (theirs, g)):
@@ -1820,7 +1858,8 @@ def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, c
             about = o[1] if o[0] in ("pair", "publish") else o[3][1] if o[3][0] in ("dev", "svc") else None
             if o[-1] != who or about != who:
                 return f"CODE violated: {who} signed {o}, which is not about itself or not with its device key"
-    shown = {(v, f"{cid}/{x}" if x else None) for v, x in accepted}
+    new_sid = code_service(minter_key, cid, "jupyter")
+    shown = {(v, code_service(minter_key, cid, x) if x else None) for v, x in accepted}
     if any(o[0] == "grant" and (o[2], o[3][2] if o[3][0] == "svc" else None) not in shown for o in theirs):
         return "CODE violated: the guest granted something it did not accept, or under another service's ID"
     after = objs + mine + theirs
@@ -1834,7 +1873,7 @@ def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, c
                 if t == s:
                     continue
                 party = {t, s} == {minter, g}
-                for verb, arg in (CODE_QUERIES if party else CODE_QUERIES[2:7]):
+                for verb, arg in (CODE_QUERIES if party else CODE_QUERIES[2:7]) + [("connect", new_sid)]:
                     q = (t, s, verb, arg)
                     a0, a1 = baseline(mesh, objs, local, now, q), e1.decide(*q)
                     if not party:
@@ -1845,10 +1884,12 @@ def code_case(mesh, objs, local, code, state, at, g, honest, accepted, mutant, c
                         return f"CODE violated: {q} still {a1} after the code's lifetime ended"
                     if a1[0] and not a0[0]:
                         lhs = [(v, x) for v, d, x in offer] if t == minter else shown
-                        # or a grant t itself had already signed to s, which the
-                        # code's pair (an introduction) now lets apply
-                        prior = any(o[0] == "grant" and o[-1] == t and o[1] == ("dev", s) and o[2] == verb
-                                    and o[3] in (("dev", t), ("svc", t, arg)) for o in objs)
+                        # or a live, unrevoked grant t itself had already signed
+                        # to s, which the code's pair (an introduction) now lets
+                        # apply; the redemption screen showed it
+                        prior = any(o[2] == verb and o[3] in (("dev", t), ("svc", t, arg)) and o[4] > now
+                                    and o not in e1.revoked and o in shown_before[0 if t == minter else 1]
+                                    for o in activated(e1, t, s))
                         if (verb, arg) not in lhs and not prior:
                             return f"CODE violated: {q} allowed beyond what the code offered or the guest accepted"
                     if now < until and not a0[0] and t == minter and (verb, arg) in [(v, x) for v, d, x in offer] \
@@ -1992,6 +2033,7 @@ ENGINE_MUTANTS = [
 # invariants must catch them on their own.
 RANDOM_TOO = ("share-outlives-mesh", "tag-outlives-mesh", "svctag-outlives-mesh", "publish-forever",
               "publish-any-live", "grant-follows-name", "owner-proof-outside", "link-outlives-mesh", "rank1-mesh")
+RANDOM_NIGHTLY = {"share-outlives-mesh"}     # the 40-scenario sample misses it; the full one catches it
 ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
     ("rank-uncapped", "ESCALATE", "a device-held key adds or removes passkeys or the phrase"),
@@ -2029,6 +2071,9 @@ CODE_MUTANTS = [
     ("code-owner-key", "a code's grants are signed with an owner key the minter holds"),
     ("code-impostor", "the guest signs for whoever completed the PAKE, not the minter's key"),
     ("code-reuses-service-id", "a code's publish reuses the asked service's ID, ending or reviving other shares"),
+    ("code-id-minter-chosen", "a code's service ID is only what the minter chose, so another minter's code collides"),
+    ("code-taken-ignored", "the guest accepts a code whose service ID it already publishes"),
+    ("activated-shows-ended", "the redemption shows earlier grants that ended or were revoked"),
 ]
 NAME_MUTANTS = [
     ("name-first-wins", "a bare name two services share resolves to one"),
@@ -2101,7 +2146,7 @@ def fixture_rows():
         code = mint(Engine(objs, local, 0), "mac", (), (("shell", None), ("connect", "jupyter")), ("for", 2), 3)
         _, (mine, theirs) = redeem(("fresh",), code, 1, "solo", key_of("mac"), (("shell", None), ("connect", "jupyter")))
         for now in (2, 3):
-            for q in (("solo", "mac", "shell", None), ("solo", "mac", "connect", "c1/jupyter"),
+            for q in (("solo", "mac", "shell", None), ("solo", "mac", "connect", "key:mac/c1/jupyter"),
                       ("solo", "mac", "connect", "jupyter"), ("solo", "pop", "shell", None), ("mac", "solo", "files", None)):
                 row("code-%s" % ("live" if now == 2 else "ended"), objs + mine + theirs, local, now, q)
         # a link ends with the mesh; only rank 2 extends a mesh
@@ -2255,7 +2300,7 @@ def main(argv):
         for m, expect, what in ENGINE_MUTANTS:
             if m not in RANDOM_TOO:
                 continue
-            if fast:
+            if fast and m in RANDOM_NIGHTLY:
                 print(f"  {m + ' (random)':<27} nightly     {expect}: {what}; without the fixed cases, full sample only")
                 continue
             SKIP_FIXED = True

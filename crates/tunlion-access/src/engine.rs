@@ -892,6 +892,26 @@ impl<'a> Engine<'a> {
         first.expect("service_on is never empty")
     }
 
+    /// The grants `t` already signed to device `s`, on `t` itself, live and
+    /// unrevoked: what a new pair between them lets apply.
+    pub fn own_grants_to(&self, t: &str, s: &str) -> Vec<Grant> {
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Grant(g)
+                    if matches!(&g.signer, Signer::Device(d) if d == t)
+                        && matches!(&g.from, Grantee::Device(d) if d == s)
+                        && matches!(&g.target, Target::Device(d) | Target::Service(d, _) if d == t)
+                        && g.until > self.now
+                        && !self.is_revoked(g) =>
+                {
+                    Some(g.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The time this engine decides at.
     pub fn now(&self) -> Time {
         self.now

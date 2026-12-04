@@ -345,6 +345,11 @@ pub fn bridge_store(
         window: DEFAULT_FAIL_CLOSED_WINDOW,
     };
 
+    // The fail-closed window is the smallest one any live credential set, at
+    // any rank, while the engine's mesh end counts only rank-2 Mesh objects.
+    // The two rules differ on purpose: a smaller window only refuses
+    // outsiders sooner (it narrows), whereas an end set at rank 1 could
+    // revive a mesh that ended.
     if !mesh_windows.is_empty() {
         let probe = Engine::new(&objects, &local, &world, now.min(i64::MAX as u64) as i64);
         if let Some(w) = mesh_windows

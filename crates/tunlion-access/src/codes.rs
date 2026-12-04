@@ -19,9 +19,13 @@
 //! Redeeming it makes, on each side, a pair for the other and that side's
 //! grants on itself, until the end, signed with that side's device key. A
 //! service the guest opens for the code is published under the code's own ID
-//! (`<code id>/<service>`), so the code never ends, renames, revives or opens
-//! another share of that service. Nothing here is about a third device, and
-//! nothing is signed with owner proof.
+//! (`<minter key>/<code id>/<service>`), which no other minter can pick, and
+//! the guest refuses a code whose ID it already publishes, so the code never
+//! ends, renames, revives or opens another share of that service. Nothing
+//! here is about a third device, and nothing is signed with owner proof.
+//!
+//! A new pair also lets apply the grants either side had already signed to
+//! the other ([`activated`]); the redemption screen shows them.
 
 use crate::engine::Engine;
 use crate::objects::*;
@@ -103,6 +107,8 @@ pub enum Refusal {
     SelfRedeem,
     /// The guest accepted something it was not asked.
     Unshown,
+    /// The guest already publishes a service under the code's service ID.
+    Taken,
 }
 
 impl Refusal {
@@ -118,6 +124,7 @@ impl Refusal {
             Refusal::Expired => "EXPIRED",
             Refusal::SelfRedeem => "SELF",
             Refusal::Unshown => "UNSHOWN",
+            Refusal::Taken => "TAKEN",
         }
     }
 }
@@ -150,9 +157,17 @@ pub fn mint(e: &Engine, draft: Code) -> Result<Code, Refusal> {
     Ok(draft)
 }
 
-/// The ID a code's service is published under on the guest.
-pub fn code_service(code_id: &str, svc: &str) -> Id {
-    format!("{code_id}/{svc}")
+/// The ID a code's service is published under on the guest: the minter's
+/// key, the code and the service, so no other minter can pick an ID that
+/// collides with it.
+pub fn code_service(minter_key: &str, code_id: &str, svc: &str) -> Id {
+    format!("{minter_key}/{code_id}/{svc}")
+}
+
+/// The grants `t` already signed to `s`, live and unrevoked, that a new pair
+/// between them lets apply. The redemption screen shows them on each side.
+pub fn activated(e: &Engine, t: &str, s: &str) -> Vec<Grant> {
+    e.own_grants_to(t, s)
 }
 
 /// What one redemption gives: what the minter signs and what the guest signs.
@@ -169,6 +184,8 @@ pub struct Redemption<'a> {
     pub peer_key: &'a str,
     /// What the guest accepted of the ask it was shown.
     pub accepted: &'a [Item],
+    /// The service IDs the guest already publishes.
+    pub published: &'a [Id],
 }
 
 /// Redeem `code`. `state` is the minter's entry for it (`None`: not held); on
@@ -200,6 +217,12 @@ pub fn redeem(
     if until <= at {
         return Err(Refusal::Life);
     }
+    let taken = accepted.iter().any(|a| {
+        matches!(a, Item::Connect(svc) if r.published.contains(&code_service(&code.minter_key, &code.id, svc)))
+    });
+    if taken {
+        return Err(Refusal::Taken);
+    }
     *state = Some(CodeState::Redeemed(r.guest_key.to_string()));
     let m = &code.minter;
     let pair = |target: &str, subject: &str| Object::Pair {
@@ -227,7 +250,7 @@ pub fn redeem(
         match item {
             Item::Use(v) => theirs.push(grant(m, GrantVerb::Use(*v), Target::Device(guest.into()), guest)),
             Item::Connect(svc) => {
-                let sid = code_service(&code.id, svc);
+                let sid = code_service(&code.minter_key, &code.id, svc);
                 theirs.push(Object::Publish {
                     device: guest.into(),
                     service: sid.clone(),

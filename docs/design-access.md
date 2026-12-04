@@ -388,8 +388,14 @@ Connect with Ana's laptop
   - On redemption each side signs, with its own device key, a `Pair` for the
     other and its grants **on itself**, until the end; the guest signs only
     what it accepted. A service the guest opens for the code is published
-    under the code's own service ID (`<code>/<service>`), so the code never
-    ends, renames, revives or opens another share of that service.
+    under the code's own service ID (`<minter key>/<code>/<service>`), which
+    no other minter can pick, and the guest refuses a code whose ID it already
+    publishes, so the code never ends, renames, revives or opens another share
+    of that service.
+  - The new pair also lets apply any live grant either side had already
+    signed to the other (for example from an earlier connection whose pair
+    ended). The redemption screen shows them on each side ("Ana will also be
+    able to: shell, from your grant of 3 Dec").
   - A code is never about a third device and never signed with owner proof.
     A browser with its own device key redeems the same way. Borrowing a box: the Mac mints a code that
   asks for a shell and one port for 2 hours; the box redeems it; at the end
@@ -695,7 +701,8 @@ engine:
   - batches;
   - requests (3,656 states);
   - history chains;
-  - long codes (14,400 cases: minters with and without a mesh and frozen,
+  - long codes (14,400 cases: minters with and without a mesh and frozen, an
+    earlier code's share on the guest under the same code ID,
     guests including the minter, offers including one beyond the minter, asks
     and what is accepted (including more than was asked), lifetimes including
     ones already over, expiry, the minter's state (fresh, redeemed, unknown
@@ -710,7 +717,7 @@ engine:
     address, including loopback, a Docker bridge and a public address;
     link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
     never routing).
-- **Mutants:** 69, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones; the full tier runs the lifetime, share, link and mesh mutants again without the fixed cases, so the random invariants must catch them on their own.
+- **Mutants:** 72, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones; the full tier runs the lifetime, share, link and mesh mutants again without the fixed cases, so the random invariants must catch them on their own.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
   weighted towards allows, never and cascade cases, plus fixtures so every
   reason appears whatever the sampling (passkey exceptions, rank-2 freezes that
