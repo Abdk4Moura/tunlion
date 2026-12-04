@@ -1450,7 +1450,7 @@ pub const MESH_NAME_SKEW: u64 = 600;
 /// The mesh name the owner set last: the newest VALID owner-signed mesh-name
 /// object, alone or in a batch (ties broken by the larger name, so every
 /// device picks the same one). Valid means a usable mesh name
-/// ([`crate::l3::dns::mesh_name_problem`]) dated no later than `now` plus
+/// ([`crate::dns::mesh_name_problem`]) dated no later than `now` plus
 /// [`MESH_NAME_SKEW`]: whatever was signed, nothing else reaches the system
 /// resolver, the proxy's PAC or a host string. Only verified objects reach a
 /// store.
@@ -1468,8 +1468,8 @@ pub fn current_mesh_name(store: &Store, now: u64) -> Option<String> {
         })
         .filter(|(at, name)| {
             *at <= now.saturating_add(MESH_NAME_SKEW)
-                && *name == crate::l3::dns::canonical(name)
-                && crate::l3::dns::mesh_name_problem(name).is_none()
+                && *name == crate::dns::canonical(name)
+                && crate::dns::mesh_name_problem(name).is_none()
         })
         .max()
         .map(|(_, name)| name)

@@ -60,6 +60,11 @@ const MIN_V6_LEN: u8 = 16;
 
 /// The dynamic-store key `dns set` writes. One per helper (one session).
 pub const DNS_KEY: &str = "State:/Network/Service/autumated.tunlion.utun-helper/DNS";
+/// The second key: `b.<mesh>` as a searched match domain (bare names). macOS
+/// puts a supplemental resolver's match domains on the search list unless
+/// told not to, per resolver, and ignores its `SearchDomains`; so the mesh
+/// (not searched) and `b.<mesh>` (searched, last) need one key each.
+pub const DNS_KEY_BARE: &str = "State:/Network/Service/autumated.tunlion.utun-helper.bare/DNS";
 
 /// A mesh name the helper may register: one DNS label passing
 /// [`crate::l3::dns::mesh_name_problem`]. Fixed-size so a request stays `Copy`.
@@ -388,12 +393,13 @@ pub const SEARCH_ORDER: u32 = 2_000_000;
 pub fn dns_script(label: Option<DnsLabel>) -> String {
     match label {
         Some(l) => format!(
-            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {}\nd.add SupplementalMatchDomainsNoSearch # 1\nd.add SearchDomains * {}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY}\nquit\n",
-            crate::l3::dns::RESPONDER_V6,
-            l.as_str(),
-            crate::l3::dns::bare_domain(l.as_str())
+            "d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {m}\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\n\
+             d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {b}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY_BARE}\nquit\n",
+            r = crate::l3::dns::RESPONDER_V6,
+            m = l.as_str(),
+            b = crate::l3::dns::bare_domain(l.as_str())
         ),
-        None => format!("remove {DNS_KEY}\nquit\n"),
+        None => format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"),
     }
 }
 
@@ -872,9 +878,9 @@ ff00::/8                                ::1                                     
         let Ok(Request::Dns(l)) = parse("dns set lab") else { panic!() };
         assert_eq!(
             dns_script(l),
-            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SupplementalMatchDomainsNoSearch # 1\nd.add SearchDomains * b.lab\nd.add SearchOrder # 2000000\nset {DNS_KEY}\nquit\n")
+            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\nd.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * b.lab\nd.add SearchOrder # 2000000\nset {DNS_KEY_BARE}\nquit\n")
         );
-        assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nquit\n"));
+        assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"));
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";
         assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "home".to_string(), "local".to_string()]);
         // The host's own search domain `lan` is taken: `dns set lan` is refused.

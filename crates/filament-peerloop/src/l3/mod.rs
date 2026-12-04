@@ -36,7 +36,7 @@ use crate::mesh::{MeshListener, MeshStream, MeshTunnel};
 use filament_overlay::{Announce, Identity};
 use filament_transport::net::Transport;
 
-pub mod dns;
+pub use crate::dns;
 pub mod exit_route;
 mod names_svc;
 pub use names_svc::{host_domains_now, public_domain_check};

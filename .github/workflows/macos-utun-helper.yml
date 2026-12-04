@@ -22,7 +22,7 @@ on:
     paths:
       - "crates/filament-peerloop/src/l3/tun/macos.rs"
       - "crates/filament-peerloop/src/l3/tun/utun_helper.rs"
-      - "crates/filament-peerloop/src/l3/dns.rs"
+      - "crates/filament-peerloop/src/dns.rs"
       - "crates/filament-peerloop/src/l3/names_svc.rs"
       - "cli/src/platform/utun_helper.rs"
       - "scripts/macos-utun-helper-*.sh"

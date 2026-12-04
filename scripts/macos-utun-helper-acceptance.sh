@@ -317,7 +317,9 @@ after=$(scutil --dns | grep -Ec "domain +: $FREE\$")
 printf 'remove %s\nquit\n' "$OKEY" | sudo scutil
 # A search domain this host already uses (a LAN `lan`), added as root: taken.
 SRCH="srch$MESH"; SKEY=State:/Network/Service/tunlion-ci-search/DNS
-printf 'd.init\nd.add ServerAddresses * 10.255.255.2\nd.add SearchDomains * %s\nset %s\nquit\n' "$SRCH" "$SKEY" | sudo scutil
+# A supplemental resolver's match domain is on the search list (as a LAN or
+# VPN search domain is): the case `search domain[n]` parsing must catch.
+printf 'd.init\nd.add ServerAddresses * 10.255.255.2\nd.add SupplementalMatchDomains * %s\nset %s\nquit\n' "$SRCH" "$SKEY" | sudo scutil
 scutil --dns > "$EV/scutil-dns-search.txt"
 sreply=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" "dns set $SRCH" | tail -1)
 printf 'remove %s\nquit\n' "$SKEY" | sudo scutil
