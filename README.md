@@ -6,6 +6,8 @@
 
 **Live:** [tunlion.autumated.com](https://tunlion.autumated.com)
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Abdk4Moura/tunlion?quickstart=1)
+
 ## 15-second demo
 
 On your machine:
@@ -137,6 +139,8 @@ cd frontend && npm install && npm run dev
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for quick-start steps, how to run tests for only the crate or area you changed, DCO/CLA rules, and where to ask questions ([GitHub Discussions](https://github.com/Abdk4Moura/tunlion/discussions)). See [docs/CODE-MAP.md](docs/CODE-MAP.md) for a map of crates, directories, and entry points.
+
+To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS Code dev container: the Rust toolchain, mold, Node 22 and Python come preinstalled and the CLI's dependencies are prebuilt. See [docs/DEVCONTAINER.md](docs/DEVCONTAINER.md).
 
 **How this is built:** The project owner designs the architecture, threat model, and specifications; code is written with AI agents under the owner's review, and the formal models (`proofs/`), unit tests, and two-machine integration gates (`cli/tests/`) are public in this repository.
 
