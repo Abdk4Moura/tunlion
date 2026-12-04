@@ -370,8 +370,7 @@ pub(crate) async fn up_cmd(
         // macOS: the user service runs unprivileged, so its kernel overlay
         // needs the network helper. Offered first, so the service's first
         // start already finds it.
-        #[cfg(target_os = "macos")]
-        crate::utun_helper::offer(caps);
+        platform::network_helper_offer(caps);
         // An Err here names the step that failed and the command to finish by
         // hand; nothing below claims success unless this returned Ok.
         host.install_user(&exe, &daemon_argv)?;

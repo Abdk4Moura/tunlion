@@ -309,8 +309,6 @@ mod transport_context;
 /// which macOS (also `unix`) lacks, so gate on `target_os`, not `unix`.
 #[cfg(l3)]
 mod tun;
-#[cfg(target_os = "macos")]
-mod utun_helper;
 /// L3 overlay manager (routes IP packets across peer links); Linux-only.
 #[cfg(l3)]
 mod l3;
@@ -1940,10 +1938,9 @@ fn main_inner() -> std::process::ExitCode {
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.
     // The macOS network helper runs as root: route it before any start-up
-    // reads config, settings or the environment (utun_helper.rs).
-    #[cfg(target_os = "macos")]
-    if std::env::args().nth(1).as_deref() == Some("utun-helper") {
-        return utun_helper::main(&std::env::args().skip(2).collect::<Vec<_>>());
+    // reads config, settings or the environment (platform/utun_helper.rs).
+    if let Some(code) = platform::network_helper_entry() {
+        return code;
     }
     ui::mark_start();
     // Before anything draws: a classic Windows console interprets escapes only

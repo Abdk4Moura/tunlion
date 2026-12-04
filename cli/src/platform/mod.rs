@@ -11,6 +11,8 @@ mod install_source;
 mod locks;
 mod process;
 mod service;
+#[cfg(target_os = "macos")]
+mod utun_helper;
 #[cfg(test)]
 mod tests;
 pub use control::{
@@ -1921,4 +1923,35 @@ fn a_stop_request_is_pid_scoped_and_dies_with_the_daemon() {
     // Gone with the daemon: nothing is left that a later process with this pid
     // would inherit.
     assert_eq!(ask_daemon_to_stop(pid).unwrap(), StopAsk::NoListener);
+}
+
+/// The macOS network helper's entry (`tunlion utun-helper ...`), checked
+/// before any other start-up. `None` when argv is not that, and everywhere
+/// but macOS.
+pub fn network_helper_entry() -> Option<std::process::ExitCode> {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("utun-helper") {
+        return Some(utun_helper::main(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
+    None
+}
+
+/// `up --install`: offer the macOS network helper (kernel overlay for a user
+/// daemon). Nothing to offer elsewhere.
+pub fn network_helper_offer(caps: &crate::UiCapability) {
+    #[cfg(target_os = "macos")]
+    utun_helper::offer(caps);
+    #[cfg(not(target_os = "macos"))]
+    let _ = caps;
+}
+
+/// `tunlion uninstall`: remove the macOS network helper. Nothing elsewhere.
+pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    return utun_helper::remove(caps);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = caps;
+        Ok(())
+    }
 }

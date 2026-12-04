@@ -1217,8 +1217,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
-            #[cfg(target_os = "macos")]
-            crate::utun_helper::remove(&ui_caps)?;
+            crate::platform::network_helper_remove(&ui_caps)?;
             crate::ui::say("  autostart removed");
             Ok(())
         }

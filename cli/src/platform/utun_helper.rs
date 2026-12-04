@@ -1,5 +1,7 @@
 //! Installing and removing the macOS network helper, and its entry point.
 //!
+//! macOS only; `platform` exposes it through portable functions.
+//!
 //! The helper (`filament_peerloop::l3::tun::utun_helper`) is this same binary,
 //! copied to a root-owned path and run by launchd as
 //! `<BINARY> utun-helper serve --owner-uid <uid>`. `main.rs` routes
@@ -38,7 +40,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("tunlion utun-helper: {e:#}");
+            ui::critical(&format!("utun-helper: {e:#}"));
             ExitCode::FAILURE
         }
     }
@@ -95,7 +97,7 @@ fn require_root() -> Result<()> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<()> {
-    let out = std::process::Command::new(program)
+    let out = crate::platform::command(program)
         .args(args)
         .output()
         .with_context(|| format!("exec {program}"))?;
@@ -134,7 +136,7 @@ fn install(owner: u32) -> Result<()> {
     run("/bin/launchctl", &["bootstrap", "system", PLIST])?;
     for _ in 0..50 {
         if Path::new(SOCKET).exists() {
-            println!("network helper installed: {BINARY}, serving uid {owner} on {SOCKET}");
+            ui::say(&format!("network helper installed: {BINARY}, serving uid {owner} on {SOCKET}"));
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -152,7 +154,7 @@ fn uninstall() -> Result<()> {
             _ => {}
         }
     }
-    println!("network helper removed");
+    ui::say("network helper removed");
     Ok(())
 }
 
@@ -160,7 +162,7 @@ fn uninstall() -> Result<()> {
 /// with `-n` (never prompting) otherwise.
 fn sudo(caps: &UiCapability, args: &[&str]) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut c = std::process::Command::new("/usr/bin/sudo");
+    let mut c = crate::platform::command("/usr/bin/sudo");
     if !caps.interactive {
         c.arg("-n");
     }
