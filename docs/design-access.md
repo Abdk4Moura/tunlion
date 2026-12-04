@@ -378,8 +378,13 @@ Connect with Ana's laptop
   share" but never shares on its own. Clashes become `jellyfin.home-nas`;
   grants follow renames.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
-  port implied; no `.mesh`. Outsiders see their own petname for you:
-  `jellyfin.abdul`.
+  port implied. A device answers to its bare name (`ssh dovm`) and to
+  `<device>.<mesh name>`, where the mesh name is an owner-signed, local-only
+  choice (there is no fixed `.mesh`). Names resolve through the daemon's DNS
+  stub and the OS's split DNS, never `/etc/hosts`. A name that would shadow a
+  real host, or that two devices share, resolves to nothing. Names come only
+  from proofs and petnames, never from a peer's self-chosen name. Outsiders
+  see their own petname for you: `jellyfin.abdul`.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -816,6 +821,25 @@ simpler.
   under your petname. Both owners agree once, verifying fingerprints. It
   carries their signed removals, and if those go stale their devices are
   refused. It can be pinned to specific devices of theirs.
+- **Global names under tunlion.net (decided).** `tunlion.net` is the
+  networking base; `tunlion.com` will be the site.
+  - **Self-certifying label.** Each mesh gets a DNS label derived from its
+    owner-key fingerprint: about 10 base32 characters (50 bits), lengthened
+    one character at a time on any collision. A device is then
+    `<device>.<label>.tunlion.net`.
+  - **Who may publish.** The DNS service publishes records under a label only
+    for requests signed by the owner key that the label is derived from. It
+    checks the derivation itself, so it holds no account state that could
+    grant a label to anyone else.
+  - **Friendly alias (optional).** An owner may claim one alias, first come
+    first served, with a signed claim. It is a convenience only: the label
+    stays the identity, and nothing trusts the alias for authority.
+  - **Rotation.** The label changes when the owner identity rotates (a new
+    owner key gives a new fingerprint). The alias may follow it to the new
+    label.
+  - **Local stays local.** The owner-chosen mesh name (`<device>.<mesh name>`,
+    section 8) is a petname for this mesh on its own devices. It is never
+    published under tunlion.net.
 - **Compact device certificates with ECQV** (SEC 4 implicit certificates on
   P-256, using the owner's crate `Abdk4Moura/ecqv`, which passes the CAMP/SCMS
   known-answer vectors and has not been independently audited).
