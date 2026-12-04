@@ -1955,3 +1955,22 @@ pub fn network_helper_remove(caps: &crate::UiCapability) -> anyhow::Result<()> {
         Ok(())
     }
 }
+
+/// A note when the installed macOS network helper is from another build
+/// than this binary (it is not updated with `tunlion update`). None
+/// elsewhere, or when it is current or absent.
+pub fn network_helper_note() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return utun_helper::stale_note();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// After `tunlion update` replaced the binary: the macOS network helper
+/// still runs the previous build. Say how to refresh it.
+pub fn network_helper_after_update() {
+    #[cfg(target_os = "macos")]
+    if filament_peerloop::l3::tun::utun_helper::installed() {
+        crate::ui::say("the network helper still runs the previous build; refresh it: tunlion up --install");
+    }
+}

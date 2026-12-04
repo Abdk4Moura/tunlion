@@ -118,29 +118,86 @@ fn overlay_v4() -> Prefix {
     filament_overlay::prefix_v4_cidr().parse().expect("overlay v4 prefix")
 }
 
-/// What the host already has, minus what this connection itself assigned.
-/// `addrs`/`subnets` come from every interface (`gate::interface_addrs`).
+/// Address space a route may use without the installer's allowlist: the
+/// overlay, RFC 1918, shared address space (100.64/10) and IPv6 ULA. A route
+/// into public space would capture every local user's traffic to it.
+fn private_prefixes() -> [Prefix; 5] {
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
+        .map(|s| s.parse().expect("built-in prefix"))
+}
+
+/// Is all of `net` inside `outer`?
+fn within(net: Prefix, outer: Prefix) -> bool {
+    outer.len <= net.len && outer.contains(net.addr)
+}
+
+/// What the host already has, minus what this connection itself owns.
 pub struct Host<'a> {
+    /// Every interface's addresses and IPv4 subnets (`gate::interface_addrs`).
     pub addrs: &'a [IpAddr],
     pub subnets: &'a [Prefix],
+    /// The routing table: each route and its interface ([`parse_routes`]).
+    pub routes: &'a [(Prefix, String)],
     /// Addresses this connection put on its own utun.
     pub own: &'a [IpAddr],
+    /// This connection's utun, once open.
+    pub own_if: Option<&'a str>,
+    /// Public prefixes the installer allowed (root-owned, from the plist).
+    pub allow: &'a [Prefix],
 }
 
 impl Host<'_> {
-    /// The first address or subnet held by an interface other than ours that
-    /// `net` would overlap.
+    /// The first address, subnet or route held by something other than this
+    /// connection that `net` would overlap. Default routes do not count; the
+    /// host routes macOS adds for our own addresses do not either.
     fn foreign_overlap(&self, net: Prefix) -> Option<String> {
         let mine = |a: &IpAddr| self.own.contains(a);
         if let Some(a) = self.addrs.iter().filter(|a| !mine(*a)).find(|a| net.contains(**a)) {
-            return Some(a.to_string());
+            return Some(format!("{a} on another interface"));
         }
-        self.subnets
+        if let Some(s) = self.subnets.iter().filter(|s| !mine(&s.addr)).find(|s| overlaps(net, **s)) {
+            return Some(format!("{}/{} on another interface", masked(*s), s.len));
+        }
+        self.routes
             .iter()
-            .filter(|s| !mine(&s.addr))
-            .find(|s| overlaps(net, **s))
-            .map(|s| format!("{}/{}", masked(*s), s.len))
+            .filter(|(r, dev)| r.len > 0 && Some(dev.as_str()) != self.own_if)
+            .filter(|(r, _)| !(r.len == if r.addr.is_ipv4() { 32 } else { 128 } && mine(&r.addr)))
+            .find(|(r, _)| overlaps(net, *r))
+            .map(|(r, dev)| format!("the existing route {}/{} via {dev}", masked(*r), r.len))
     }
+}
+
+/// Parse `netstat -rn` into (prefix, interface) pairs. macOS abbreviates IPv4
+/// destinations: `10.20/16` is 10.20.0.0/16, `192.168.64` (no length) is the
+/// /24 its octets imply, four octets are a host. Scopes (`%en0`) are dropped.
+/// Lines that are not routes (headers, `default`) are skipped.
+pub fn parse_routes(netstat: &str) -> Vec<(Prefix, String)> {
+    fn dest(d: &str) -> Option<Prefix> {
+        let (a, len) = match d.split_once('/') {
+            Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
+            None => (d, None),
+        };
+        let a = a.split('%').next()?;
+        if a.contains(':') {
+            return Prefix::new(IpAddr::V6(a.parse().ok()?), len.unwrap_or(128));
+        }
+        let octets: Vec<u8> = a.split('.').map(|o| o.parse().ok()).collect::<Option<_>>()?;
+        if octets.is_empty() || octets.len() > 4 {
+            return None;
+        }
+        let mut full = [0u8; 4];
+        full[..octets.len()].copy_from_slice(&octets);
+        let implied = if octets.len() == 4 { 32 } else { 8 * octets.len() as u8 };
+        Prefix::new(IpAddr::V4(Ipv4Addr::from(full)), len.unwrap_or(implied))
+    }
+    netstat
+        .lines()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            let (d, dev) = (t.first()?, t.get(3)?);
+            Some((dest(d)?, dev.to_string()))
+        })
+        .collect()
 }
 
 /// May `req` run now? `opened` is whether this connection already has a utun.
@@ -180,8 +237,14 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
             if let Some(s) = tunlion_access::net::special_prefixes().into_iter().find(|s| overlaps(net, *s)) {
                 return Err(format!("{net} overlaps reserved {s}"));
             }
+            let permitted = within(net, overlay_v6())
+                || within(net, overlay_v4())
+                || private_prefixes().into_iter().chain(host.allow.iter().copied()).any(|p| within(net, p));
+            if !permitted {
+                return Err(format!("{net} is public address space and not in the installed allowlist"));
+            }
             if let Some(other) = host.foreign_overlap(net) {
-                return Err(format!("{net} overlaps {other} on another interface"));
+                return Err(format!("{net} overlaps {other}"));
             }
         }
     }
@@ -192,6 +255,43 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
 /// a root daemon creates its own utun and never needs the helper.
 pub fn peer_allowed(peer_uid: Option<u32>, owner: u32) -> bool {
     peer_uid == Some(owner) && owner != 0
+}
+
+/// The helper serves ONE session (one utun) at a time. A second connection
+/// waits up to `wait` for the first to end (a daemon reopening its overlay
+/// closes the old session just before), then is refused.
+pub struct Slot {
+    busy: std::sync::Mutex<bool>,
+    freed: std::sync::Condvar,
+}
+
+/// Holds the slot; dropping it frees the slot.
+pub struct SlotGuard<'a>(&'a Slot);
+
+impl Slot {
+    pub const fn new() -> Slot {
+        Slot { busy: std::sync::Mutex::new(false), freed: std::sync::Condvar::new() }
+    }
+
+    pub fn take(&self, wait: std::time::Duration) -> Option<SlotGuard<'_>> {
+        let busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut busy, _) = self
+            .freed
+            .wait_timeout_while(busy, wait, |b| *b)
+            .unwrap_or_else(|p| p.into_inner());
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(SlotGuard(self))
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.0.freed.notify_all();
+    }
 }
 
 /// Is the helper installed here?
@@ -216,7 +316,8 @@ mod shell {
     // ---- the helper (root) ----------------------------------------------
 
     /// Listen on [`SOCKET`] and serve `owner` until killed. Run by launchd.
-    pub fn serve(owner: u32) -> Result<()> {
+    /// `allow`: public prefixes the installer permitted (from the plist).
+    pub fn serve(owner: u32, allow: Vec<Prefix>) -> Result<()> {
         if unsafe { libc::geteuid() } != 0 {
             bail!("the network helper must run as root");
         }
@@ -230,11 +331,12 @@ mod shell {
             bail!("chown {SOCKET}: {}", std::io::Error::last_os_error());
         }
         std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600))?;
-        eprintln!("network helper: serving uid {owner} on {SOCKET}");
+        eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
+        let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
             match conn {
                 Ok(s) => {
-                    std::thread::spawn(move || session(s, owner));
+                    std::thread::spawn(move || session(s, owner, allow));
                 }
                 Err(e) => eprintln!("accept: {e}"),
             }
@@ -252,19 +354,34 @@ mod shell {
         utun: Option<(OwnedFd, String)>,
         own: Vec<IpAddr>,
         routes: HashSet<Prefix>,
+        allow: &'static [Prefix],
     }
 
-    fn session(mut s: UnixStream, owner: u32) {
+    static SLOT: Slot = Slot::new();
+    /// How long a connection may sit idle before `open`. After `open` the
+    /// session is the daemon's and idles for as long as the overlay is up.
+    const OPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn session(mut s: UnixStream, owner: u32, allow: &'static [Prefix]) {
         let uid = peer_uid(&s);
         if !peer_allowed(uid, owner) {
             eprintln!("refused a connection from uid {uid:?}");
             let _ = s.write_all(b"err not permitted\n");
             return;
         }
-        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new() };
+        let Some(_slot) = SLOT.take(std::time::Duration::from_secs(2)) else {
+            eprintln!("refused a second session");
+            let _ = s.write_all(b"err busy: another session holds the helper\n");
+            return;
+        };
+        let _ = s.set_read_timeout(Some(OPEN_WITHIN));
+        let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
         while let Some(line) = read_line(&mut s) {
             let reply = match handle(&mut st, &line) {
-                Ok(Some((fd, name))) => send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd),
+                Ok(Some((fd, name))) => {
+                    let _ = s.set_read_timeout(None);
+                    send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd)
+                }
                 Ok(None) => s.write_all(b"ok\n"),
                 Err(e) => {
                     eprintln!("refused {line:?}: {e}");
@@ -283,7 +400,19 @@ mod shell {
     fn handle(st: &mut Session, line: &str) -> Result<Option<(RawFd, String)>, String> {
         let req = parse(line)?;
         let (addrs, subnets) = crate::l3::gate::interface_addrs();
-        validate(&req, st.utun.is_some(), &Host { addrs: &addrs, subnets: &subnets, own: &st.own })?;
+        let routes = match req {
+            Request::Route { .. } => routing_table().map_err(|e| format!("{e:#}"))?,
+            _ => Vec::new(),
+        };
+        let host = Host {
+            addrs: &addrs,
+            subnets: &subnets,
+            routes: &routes,
+            own: &st.own,
+            own_if: st.utun.as_ref().map(|(_, n)| n.as_str()),
+            allow: st.allow,
+        };
+        validate(&req, st.utun.is_some(), &host)?;
         let e = |e: anyhow::Error| format!("{e:#}");
         match req {
             Request::Open { addr, mtu } => {
@@ -306,6 +435,11 @@ mod shell {
                 }
                 let name = &st.utun.as_ref().expect("validated").1;
                 super::super::macos::route(add, &net.to_string(), name).map_err(e)?;
+                // `route add` reports success for a route that already exists
+                // ("File exists"). Own it only if the kernel now sends it here.
+                if add && !routes_here(net, name) {
+                    return Err(format!("{net} exists via another interface"));
+                }
                 if add {
                     st.routes.insert(net);
                 } else {
@@ -314,6 +448,25 @@ mod shell {
                 Ok(None)
             }
         }
+    }
+
+    /// The live routing table, both families.
+    fn routing_table() -> Result<Vec<(Prefix, String)>> {
+        let out = crate::l3::command("/usr/sbin/netstat").arg("-rn").output().context("exec netstat")?;
+        if !out.status.success() {
+            bail!("netstat -rn: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(parse_routes(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// Does the kernel route `net` out of `dev`?
+    fn routes_here(net: Prefix, dev: &str) -> bool {
+        let fam = if net.addr.is_ipv4() { "-inet" } else { "-inet6" };
+        crate::l3::command("/sbin/route")
+            .args(["-n", "get", fam, &net.to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == format!("interface: {dev}")))
+            .unwrap_or(false)
     }
 
     /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
@@ -361,6 +514,8 @@ mod shell {
 
     /// Ask the helper for a utun carrying `cidr` (`<overlay v6>/128`).
     pub fn client_open(cidr: &str, mtu: u32) -> Result<(OwnedFd, String)> {
+        // The helper serves one session: end ours before asking for another.
+        drop(SESSION.lock().unwrap_or_else(|p| p.into_inner()).take());
         let mut s = match UnixStream::connect(SOCKET) {
             Ok(s) => s,
             Err(_) if !installed() => bail!(
@@ -434,9 +589,37 @@ mod tests {
     const ME6: &str = "fdf1:1af7:c30d:1:2:3:4:5";
     const ME4: &str = "198.18.7.9";
 
-    /// A Mac on a home LAN, with loopback, after this connection opened its utun.
+    /// `netstat -rn` on a Mac with a LAN, a corporate VPN on utun3 that pushed
+    /// 10.20.0.0/16, and this connection's utun4 (its /48 and the host route
+    /// macOS adds on lo0 for its own address).
+    const NETSTAT: &str = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+10.20/16           link#17            UCS                 utun3
+10.99/24           link#18            UCS                 utun4
+127                127.0.0.1          UCS                   lo0
+127.0.0.1          127.0.0.1          UH                    lo0
+169.254            link#11            UCS                   en0      !
+192.168.1          link#11            UCS                   en0      !
+192.168.1.1/32     link#11            UCS                   en0      !
+192.168.1.20/32    link#11            UCS                   en0      !
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 fe80::%utun0                            UGcIg               utun0
+::1                                     ::1                                     UHL                   lo0
+fdf1:1af7:c30d::/48                     utun4                                   USc                 utun4
+fdf1:1af7:c30d:1:2:3:4:5                link#18                                 UHL                   lo0
+fe80::%lo0/64                           fe80::1%lo0                             UcI                   lo0
+ff00::/8                                ::1                                     UmCI                  lo0
+";
+
+    /// A Mac on a home LAN, with loopback, after this connection opened utun4.
     fn host<'a>(own: &'a [IpAddr], addrs: &'a [IpAddr], subnets: &'a [Prefix]) -> Host<'a> {
-        Host { addrs, subnets, own }
+        let routes: &'static [(Prefix, String)] = Box::leak(parse_routes(NETSTAT).into_boxed_slice());
+        Host { addrs, subnets, routes, own, own_if: Some("utun4"), allow: &[] }
     }
 
     fn lan() -> (Vec<IpAddr>, Vec<Prefix>) {
@@ -512,7 +695,7 @@ mod tests {
         assert_eq!(check("route add fdf1:1af7:c30d::/48", true), Ok(()), "own address is excluded");
         assert_eq!(check("route add 198.18.0.0/15", true), Ok(()));
         assert_eq!(check("route add 10.66.0.0/24", true), Ok(()));
-        assert_eq!(check("route add 10.0.0.0/8", true), Ok(()));
+        assert_eq!(check("route add 10.0.0.0/12", true), Ok(()));
         assert_eq!(check("route add fd00:66::/64", true), Ok(()));
     }
 
@@ -551,6 +734,78 @@ mod tests {
         }
         let e = validate(&parse("addr 198.18.200.1/32").unwrap(), true, &h).unwrap_err();
         assert!(e.contains("another interface"), "{e}");
+    }
+
+    #[test]
+    fn netstat_destinations_parse_as_macos_abbreviates_them() {
+        let r = parse_routes(NETSTAT);
+        let has = |d: &str, dev: &str| r.iter().any(|(q, i)| *q == p(d) && i == dev);
+        assert!(has("10.20.0.0/16", "utun3"), "{r:?}");
+        assert!(has("192.168.1.0/24", "en0"));
+        assert!(has("127.0.0.0/8", "lo0"));
+        assert!(has("127.0.0.1/32", "lo0"));
+        assert!(has("192.168.1.1/32", "en0"));
+        assert!(has("fdf1:1af7:c30d::/48", "utun4"));
+        assert!(has("fdf1:1af7:c30d:1:2:3:4:5/128", "lo0"));
+        assert!(has("fe80::/64", "lo0"));
+        assert!(!r.iter().any(|(q, _)| q.len == 0), "default routes and headers are skipped");
+    }
+
+    #[test]
+    fn public_prefixes_need_the_installed_allowlist() {
+        for r in ["1.1.1.0/24", "8.8.8.0/24", "17.0.0.0/8", "142.250.0.0/15", "2001:4860::/32", "2a00:1450::/32"] {
+            let e = check(&format!("route add {r}"), true).unwrap_err();
+            assert!(e.contains("public address space"), "{r}: {e}");
+        }
+        let (addrs, subnets) = lan();
+        let own = [a(ME6)];
+        let allow = [p("1.1.1.0/24")];
+        let h = Host { allow: &allow, ..host(&own, &addrs, &subnets) };
+        let route = |r: &str| validate(&parse(&format!("route add {r}")).unwrap(), true, &h);
+        assert_eq!(route("1.1.1.0/24"), Ok(()));
+        assert_eq!(route("1.1.1.128/25"), Ok(()));
+        assert!(route("1.1.0.0/16").is_err(), "wider than the allowlisted prefix");
+        assert!(route("8.8.8.0/24").is_err());
+    }
+
+    #[test]
+    fn routes_refuse_an_existing_route_on_another_interface() {
+        // Another VPN's 10.20.0.0/16: inside it, equal to it, or around it.
+        for r in ["10.20.0.0/24", "10.20.0.0/16", "10.0.0.0/8"] {
+            let e = check(&format!("route add {r}"), true).unwrap_err();
+            assert!(e.contains("existing route 10.20.0.0/16 via utun3"), "{r}: {e}");
+        }
+        // Nor can it be deleted through the helper.
+        let e = check("route del 10.20.0.0/16", true).unwrap_err();
+        assert!(e.contains("utun3"), "{e}");
+        // This connection's own routes and its own address's lo0 host route
+        // do not count against it.
+        assert_eq!(check("route add 10.99.0.0/24", true), Ok(()));
+        assert_eq!(check("route del 10.99.0.0/24", true), Ok(()));
+        assert_eq!(check("route add fdf1:1af7:c30d::/48", true), Ok(()));
+        assert_eq!(check("route add 10.30.0.0/16", true), Ok(()), "free private space");
+    }
+
+    #[test]
+    fn one_session_at_a_time() {
+        use std::time::Duration;
+        let slot = Slot::new();
+        let first = slot.take(Duration::ZERO).expect("free");
+        assert!(slot.take(Duration::from_millis(50)).is_none(), "a second session is refused");
+        drop(first);
+        let again = slot.take(Duration::ZERO).expect("freed when the first ends");
+        // A session that ends while the next one waits (a daemon reopening).
+        let slot = std::sync::Arc::new(Slot::new());
+        let held = std::sync::Arc::clone(&slot);
+        let t = std::thread::spawn(move || {
+            let g = held.take(Duration::ZERO).expect("free");
+            std::thread::sleep(Duration::from_millis(100));
+            drop(g);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(slot.take(Duration::from_secs(5)).is_some(), "the waiter gets it once freed");
+        t.join().unwrap();
+        drop(again);
     }
 
     #[test]

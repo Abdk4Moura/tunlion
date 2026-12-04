@@ -318,6 +318,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             }
         }
     }
+    if let Some(note) = crate::platform::network_helper_note() {
+        ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!")));
+    }
     if let Some((info, sup)) = daemon_version.filter(|(i, _)| i.stale_binary) {
         ui::say(&format!(
             "  {} {}",

@@ -12,12 +12,16 @@
 #               through the utun, byte-exact
 #   inbound     from the Linux peer: an exposed port answers; an unshared port
 #               with a live listener is refused by the gate (drops counted);
-#               the same port answers once shared (control)
-#   security    a non-owner uid and root are refused by the socket check;
-#               invalid routes and addresses are refused; a valid one is the
-#               control; the default route is untouched
+#               the same listener answers with explicit-only off (control)
+#   security    a non-owner uid and root are refused by the socket check; a
+#               second session is refused while the daemon holds one; an idle
+#               connection is closed; after `down` frees the session: public
+#               prefixes, defaults, reserved ranges and overlap with an
+#               existing route elsewhere are refused, that route cannot be
+#               deleted; private and overlay routes are the control; the
+#               default route is untouched
 #   teardown    `down` removes the utun and its routes; `uninstall --yes`
-#               removes the helper; the next daemon falls back to userspace
+#               removes the helper and its log; the next daemon falls back
 #
 #   $1 = tunlion binary   $2 = work dir   $3 = invite dir (from the Linux job)
 set -uo pipefail
@@ -199,6 +203,28 @@ out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 066
 sudo chmod 0600 "$SOCK"
 out=$(sudo $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "root: $out" >> "$EV/security.txt"
 [ "$out" = "err not permitted" ] && rec sec-root PASS "root refused by the peer-uid check" || rec sec-root FAIL "$out"
+# One session at a time: the daemon holds it, so the owner's second is refused.
+out=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "second session: $out" >> "$EV/security.txt"
+[[ "$out" == "err busy"* ]] && rec sec-second-session PASS "a second session is refused while the daemon holds one: $out" || rec sec-second-session FAIL "$out"
+
+# The overlay is still up: tell the peer every arm that needs it is done.
+curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
+
+# ---- teardown of the daemon ---------------------------------------------------------
+kill $S1 2>/dev/null
+stop
+check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
+check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
+
+# ---- security: route policy, on the session the daemon gave back -------------------
+# An idle connection that never opens is closed (10 s), and frees the slot.
+t0=$(date +%s)
+out=$($HPY -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print(repr(s.recv(64)))' "$SOCK" 2>&1)
+el=$(( $(date +%s) - t0 ))
+echo "idle: $out after ${el}s" >> "$EV/security.txt"
+[ "$out" = "b''" ] && [ "$el" -ge 9 ] && [ "$el" -le 20 ] && rec sec-idle-timeout PASS "an idle connection is closed after ${el}s" || rec sec-idle-timeout FAIL "$out after ${el}s"
+# Another VPN's route, as root (this harness), on lo0.
+sudo route -n add -net 10.20.0.0/16 -interface lo0 >>"$EV/mac.log" 2>&1
 netstat -rn > "$EV/routes-before-sec.txt"
 DEF_BEFORE=$(netstat -rn | grep -E '^default' | sort)
 LANIP=$(ipconfig getifaddr en0 2>/dev/null || true)
@@ -207,38 +233,37 @@ replies=()
 while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" \
   "route add 10.99.0.0/24" "$OPEN" \
   "route add 0.0.0.0/0" "route add 0.0.0.0/1" "route add 128.0.0.0/1" "route add ::/0" "route add 8000::/1" \
-  "route add 127.0.0.0/8" "route add 224.0.0.0/4" "route add fe80::/10" \
-  "route add $LAN24" "route add fdf1:1af7:c30d::/48" "route add 198.18.0.0/15" \
-  "route add 10.99.0.1/24" "route add 10.99.0.0/24 -interface en0" "addr 10.0.0.1/32" "addr $MY_V4/32" \
-  "route del 10.98.0.0/24" "$OPEN" "open fd00::1/128 1280" \
-  "route add 10.99.0.0/24")
+  "route add 127.0.0.0/8" "route add 224.0.0.0/4" "route add fe80::/10" "route add $LAN24" \
+  "route add 1.1.1.0/24" "route add 2001:4860::/32" \
+  "route add 10.20.0.0/24" "route add 10.20.0.0/16" "route del 10.20.0.0/16" \
+  "route add 10.99.0.1/24" "route add 10.99.0.0/24 -interface en0" "addr 10.0.0.1/32" \
+  "route del 10.98.0.0/24" "$OPEN" \
+  "route add 10.99.0.0/24" "route add fdf1:1af7:c30d::/48" "route add 198.18.0.0/15")
 printf '%s\n' "${replies[@]}" > "$EV/security-replies.txt"
-names=(before-open open default-v4 half-v4-low half-v4-high default-v6 half-v6 loopback multicast linklocal lan other-overlay-v6 other-overlay-v4 host-bits extra-token addr-not-overlay addr-other-iface del-not-added second-open open-outside control-valid)
+names=(before-open open default-v4 half-v4-low half-v4-high default-v6 half-v6 loopback multicast linklocal lan public-v4 public-v6 existing-inside existing-equal existing-delete host-bits extra-token addr-not-overlay del-not-added second-open control-private control-overlay-v6 control-overlay-v4)
 for i in "${!names[@]}"; do echo "${names[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
 [ "${replies[0]}" = "err open first" ] && rec sec-before-open PASS "route before open refused" || rec sec-before-open FAIL "${replies[0]}"
 [[ "${replies[1]}" == "ok utun"*" +fd" ]] && rec sec-open PASS "owner gets a utun and its fd: ${replies[1]}" || rec sec-open FAIL "${replies[1]}"
 bad=0
-for i in $(seq 2 19); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT refused: ${names[$i]}: ${replies[$i]}"; }; done
+for i in $(seq 2 20); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT refused: ${names[$i]}: ${replies[$i]}"; }; done
 [ -n "$LANIP" ] || { bad=1; log "no en0 address to test the LAN refusal"; }
-[ $bad = 0 ] && rec sec-invalid PASS "18 invalid requests refused (defaults, halves, reserved, LAN $LAN24, another utun's overlay, host bits, extra tokens, foreign addrs, second open)" || rec sec-invalid FAIL "see security.txt"
-[ "${replies[20]}" = ok ] && rec sec-control-valid PASS "a valid subnet route is accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[20]}"
+[ $bad = 0 ] && rec sec-invalid PASS "19 invalid requests refused (defaults, halves, reserved, LAN $LAN24, public, another route's prefix, host bits, extra tokens, foreign addr, second open)" || rec sec-invalid FAIL "see security.txt"
+[[ "${replies[11]}" == *"public address space"* && "${replies[12]}" == *"public address space"* ]] && rec sec-public PASS "public prefixes refused: ${replies[11]}" || rec sec-public FAIL "${replies[11]} / ${replies[12]}"
+[[ "${replies[13]}" == *"existing route 10.20.0.0/16 via lo0"* && "${replies[14]}" == *"existing route"* ]] && rec sec-existing-route PASS "overlap with an existing route elsewhere refused: ${replies[13]}" || rec sec-existing-route FAIL "${replies[13]} / ${replies[14]}"
+[[ "${replies[15]}" == err* ]] && netstat -rn -f inet | grep -q '^10\.20/16 .*lo0' && rec sec-existing-not-deleted PASS "the pre-existing route cannot be deleted and is still there: ${replies[15]}" || rec sec-existing-not-deleted FAIL "${replies[15]}"
+[ "${replies[21]}" = ok ] && [ "${replies[22]}" = ok ] && [ "${replies[23]}" = ok ] && rec sec-control-valid PASS "private and overlay routes are accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[21]} / ${replies[22]} / ${replies[23]}"
 [ "$(netstat -rn | grep -E '^default' | sort)" = "$DEF_BEFORE" ] && rec sec-default-intact PASS "default routes unchanged" || rec sec-default-intact FAIL "default routes changed"
+sudo route -n delete -net 10.20.0.0/16 -interface lo0 >>"$EV/mac.log" 2>&1
 # The test connection closed: its utun and route are gone with it.
 sleep 1
 check sec-session-cleanup "the test connection's utun and route went with it" bash -c "! netstat -rn -f inet | grep -q '^10\\.99'"
 
-# The overlay is still up: tell the peer every arm that needs it is done.
-curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
-
-# ---- teardown ---------------------------------------------------------------------
-kill $S1 2>/dev/null
-stop
-check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
-check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
+# ---- uninstall ----------------------------------------------------------------------
+sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
 T uninstall --yes > "$EV/uninstall.txt" 2>&1; rc=$?
 cat "$EV/uninstall.txt" >> "$EV/mac.log"
 [ $rc = 0 ] && rec uninstall-exit PASS "uninstall --yes exit 0" || rec uninstall-exit FAIL "exit $rc"
-check uninstall-files "plist, binary and socket removed" bash -c "[ ! -e '$PLIST' ] && [ ! -e '$HBIN' ] && [ ! -e '$SOCK' ]"
+check uninstall-files "plist, binary, socket and log removed" bash -c "[ ! -e '$PLIST' ] && [ ! -e '$HBIN' ] && [ ! -e '$SOCK' ] && [ ! -e /var/log/$LABEL.log ]"
 check uninstall-unloaded "launchd no longer has the helper" bash -c "! sudo launchctl print system/$LABEL >/dev/null 2>&1"
 check uninstall-process "helper process gone" bash -c "! ps -p $HPID >/dev/null"
 start
@@ -246,6 +271,6 @@ j=$(wait_l3 userspace); ok=$?
 [ $ok = 0 ] && rec uninstall-fallback PASS "after uninstall the daemon falls back to userspace" || rec uninstall-fallback FAIL "$j"
 stop
 
-cp "$CFG"/daemon.log "$EV/" 2>/dev/null; sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
+cp "$CFG"/daemon.log "$EV/" 2>/dev/null
 log "results: $(grep -c ' PASS ' "$EV/results.txt") pass, $fails fail"
 [ $fails = 0 ]
