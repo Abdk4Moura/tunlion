@@ -129,9 +129,6 @@ impl HostServices for CliHost {
     fn create_private_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
         crate::platform::create_private_dir_all(dir)
     }
-    fn publish_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
-        crate::platform::publish_received_file(file)
-    }
     fn extract_received_archive(
         &self,
         path: &std::path::Path,

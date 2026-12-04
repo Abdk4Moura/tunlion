@@ -356,9 +356,11 @@ pub trait HostServices: Send + Sync + 'static {
         std::fs::create_dir_all(dir)
     }
     /// Publish a finalized receive: the `.part` already holds the bytes; the
-    /// host applies the ordinary create mode through the handle before rename.
-    fn publish_received_file(&self, _file: &std::fs::File) -> std::io::Result<()> {
-        Ok(())
+    /// ordinary create mode is applied through the handle before rename
+    /// (`recv::publish_received_file`). A host overrides it only to model a
+    /// filesystem it does not have.
+    fn publish_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        crate::recv::publish_received_file(file)
     }
     /// Make a received file's bytes durable (fsync). The one place a receive
     /// waits for the disk, so a host (the sim) can model a slow one.

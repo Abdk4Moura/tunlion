@@ -233,7 +233,7 @@ pub(crate) async fn finalize_incoming(
     // an ordinary create would have given it, set through the handle (never a
     // path someone could swap for a symlink) before it is renamed into place.
     if !inc.part_path.as_os_str().is_empty() {
-        let _ = crate::platform::publish_received_file(&inc.file);
+        let _ = filament_peerloop::recv::publish_received_file(&inc.file);
     }
     drop(inc.file);
     let final_path = unique_path(dir, rename_to.unwrap_or(&inc.name));

@@ -865,6 +865,58 @@ pub async fn verify_incoming(inc: &IncomingFile) -> VerifyResult {
     decide_verify(recvd, inc.size, Some(got.as_deref() == Some(want.as_str())))
 }
 
+/// The process umask. Linux and Android read it from /proc/self/status (no
+/// side effect); other Unix learns it once by the set-and-restore dance,
+/// cached so the brief swap happens at most once per process. Non-Unix: 0.
+pub fn process_umask() -> u32 {
+    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UMASK.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(v) = s.lines().find_map(|l| l.strip_prefix("Umask:")) {
+                    if let Ok(m) = u32::from_str_radix(v.trim(), 8) {
+                        return m & 0o777;
+                    }
+                }
+            }
+            0o022
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        {
+            // SAFETY: umask has no memory arguments; the old value is put
+            // straight back.
+            let old = unsafe { libc::umask(0o077) };
+            unsafe { libc::umask(old) };
+            (old as u32) & 0o777
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    })
+}
+
+/// Give a finished receive the mode an ordinary create would have given it,
+/// 0644 under the umask, through the handle (never a path someone could swap
+/// for a symlink), before it is renamed into place. The partial was assembled
+/// owner-only (0600, `safe_create_part`); without this the delivered file
+/// stayed 0600, so a receiver run by another user than the one reading the
+/// inbox (a root service, the core-receive gate) left a file only it could
+/// read. Every host gets this: it is the receive contract, not a CLI choice.
+pub fn publish_received_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644 & !process_umask()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Create a FRESH .part file. Uses RESOLVE_BENEATH on Linux for the final
 /// component only (the download directory itself is opened by path and
 /// trusted), O_NOFOLLOW on other Unix, create_new
@@ -1677,6 +1729,30 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
     return open_regular_nonblocking(path, opts).await.map(tokio::fs::File::from_std);
     #[cfg(not(unix))]
     opts.open(path).await
+}
+
+/// The delivered-file mode is the library's, so every host gets it: a host
+/// that does not override `publish_received_file` (the Core receiver, the
+/// default `NoHost`) used to leave a finished receive owner-only, readable by
+/// nobody but the receiving user (core-receive-relay-nat R2, run 47261620106).
+#[cfg(all(test, unix))]
+mod published_mode_tests {
+    use crate::host::HostServices as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn a_finished_receive_gets_the_ordinary_mode_on_every_host() {
+        let d = std::env::temp_dir().join(format!("recv-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("f.part");
+        let f = super::safe_create_part(&p).await.unwrap().into_std().await;
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "a partial is owner-only");
+        crate::host::NoHost.publish_received_file(&f).unwrap();
+        let want = 0o644 & !super::process_umask();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(all(test, unix, not(feature = "mount-server")))]
