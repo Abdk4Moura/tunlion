@@ -381,7 +381,7 @@ Connect with Ana's laptop
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
   - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    `<device>.<mesh name>`. The mesh name is an owner-signed, local-only
+    `<device>.<mesh name>` (`ssh dovm.lion` for a mesh named `lion`). The mesh name is an owner-signed, local-only
     choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
     answers these names from a DNS stub. The OS sends it only the mesh domain
     (split DNS, routing only) and searches `b.<mesh name>`: a bare `printer`

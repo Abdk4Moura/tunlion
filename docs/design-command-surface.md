@@ -81,7 +81,7 @@ Legend: **keep** · **positional** (`tunlion <thing>`) · **merge→X** · **fla
 | pairing-code grammar (hyphenated speakable words) | `clever-lynx-63` | **receive** |
 | bare word = known device petname | `laptop` | **shell** |
 | `device:port` | `laptop:5432` | **forward** (local listener → peer port) |
-| `device.<mesh name>` / `device.<mesh name>:port` | `gpu.home:8080` | **reach** over the mesh |
+| `device.<mesh name>` / `device.<mesh name>:port` | `gpu.lion:8080` | **reach** over the mesh |
 | nothing, at a TTY | `tunlion` | guided picker |
 | nothing, non-TTY | (piped) | print help, non-zero exit (never block) |
 

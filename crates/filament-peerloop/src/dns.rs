@@ -1,5 +1,5 @@
 //! Device names for native tools: an authoritative-only DNS responder for a
-//! device's bare name (`dovm`) and `<device>.<mesh name>` (`dovm.home`), where
+//! device's bare name (`dovm`) and `<device>.<mesh name>` (`dovm.lion`), where
 //! the mesh name is the owner's signed, local-only choice.
 //!
 //! WHERE IT LIVES. At a reserved overlay address, [`RESPONDER_V6`], inside the
