@@ -515,7 +515,6 @@ async fn session_survives_detach_and_reattaches_with_replay() {
         vec!["/bin/cat".to_string()],
         guard,
         None,
-        false,
         None,
     )
     .await
@@ -600,7 +599,6 @@ async fn natural_session_exit_runs_the_installed_end_cleanup_once() {
         ],
         guard,
         None,
-        false,
         None,
     )
     .await
@@ -654,7 +652,6 @@ async fn reattach_with_resume_from_replays_only_what_was_missed() {
         vec!["/bin/cat".to_string()],
         guard,
         None,
-        false,
         None,
     )
     .await
@@ -726,7 +723,7 @@ async fn reattach_preserves_terminal_mode_bytes_without_injecting_resets() {
             sessions.clone(), id.clone(), ta.clone(), sid_a, 80, 24,
             "xterm-256color",
             argv,
-            PtyGuard::try_acquire().expect("slot"), None, false, None,
+            PtyGuard::try_acquire().expect("slot"), None, None,
         ).await.expect("spawn");
         tokio::time::timeout(Duration::from_secs(5), async {
             while ta.bytes_for(sid_a).len() < before.len() {

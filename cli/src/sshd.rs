@@ -366,9 +366,9 @@ fn arming_note(line: &str) {
 
 /// What sets the CA trust up, named as the commands that do it. Only
 /// `tunlion shell --ssh` needs it; plain `tunlion shell` and `exec` do not.
-pub const SSH_CA_SETUP: &str = "only `tunlion shell --ssh` needs it. It is set up when this device starts serving shells: `tunlion grant <device> shell`, or `tunlion up --shell --i-know`; either adds a per-user trust line to ~/.ssh/authorized_keys";
+pub const SSH_CA_SETUP: &str = "only `tunlion shell --ssh` needs it. It is set up when this device starts serving shells (`tunlion grant <device> shell`, then `tunlion up`), which adds a per-user trust line to ~/.ssh/authorized_keys";
 
-/// Best-effort arming for shell-serving flows (`up --shell`, `grant shell`):
+/// Best-effort arming for shell-serving flows (`up`, `grant shell`):
 /// ensure the CA block plus the daemon principals entry. Loud on any
 /// failure but always Ok: serving must not newly require root. Paths honor
 /// the test overrides, so e2e exercises the real writer, not a stub.
@@ -520,7 +520,6 @@ mod tests {
         ] {
             assert!(!e.contains("run the CA setup"), "{e}");
             assert!(e.contains("tunlion grant <device> shell"), "{e}");
-            assert!(e.contains("tunlion up --shell"), "{e}");
             assert!(e.contains("tunlion shell --ssh"), "{e}");
         }
         let _ = std::fs::remove_dir_all(&dir);

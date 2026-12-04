@@ -206,28 +206,26 @@ impl Core {
     /// taking an engine lease. An unreadable/corrupt store is an error, not an
     /// empty fleet. These facts never acknowledge a remote grant or removal.
     ///
-    /// This list view tolerates a corrupt capability store (it reads as no
-    /// owner-signed grants) so a damaged `caps.json` cannot hide the devices a
-    /// person needs in order to repair or forget one. The detailed
-    /// [`Core::device_policy`] is strict and reports the damage.
+    /// What a device holds here is the access engine's answer over this
+    /// device's access store; no store means nothing is held.
     pub fn devices(&self) -> Result<Vec<DeviceAccess>, CoreError> {
         let store = DeviceStore::open(&self.dir);
         let records = store.devices_snapshot().map_err(crate::store_err)?;
-        let cap_store = store.cap_store();
+        let granted = engine_grants(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
         records
             .iter()
             .map(|record| {
-                project_with(record, &store, owner, &cap_store, now, &profile)
+                project_with(record, &store, owner, &granted, now, &profile)
                     .map(access_from_policy)
             })
             .collect()
     }
 
-    /// One device's typed policy. Strict: a corrupt devices or capability store
-    /// is an error, not a silent "no policy". Read-only and local; no network
+    /// One device's typed policy. Strict: a corrupt devices store is an error,
+    /// not a silent "no policy". Read-only and local; no network
     /// work and no identity bootstrap.
     pub fn device_policy(&self, name: &str) -> Result<DevicePolicy, CoreError> {
         let store = DeviceStore::open(&self.dir);
@@ -236,13 +234,13 @@ impl Core {
             .iter()
             .find(|record| record["name"].as_str() == Some(name))
             .ok_or_else(|| CoreError::Usage(format!("no known device named '{name}'")))?;
-        let cap_store = store.cap_store_checked().map_err(crate::store_err)?;
+        let granted = engine_grants(&self.dir);
         let owner = store.owner_pub_for_resources(None);
         project_with(
             record,
             &store,
             owner,
-            &cap_store,
+            &granted,
             filament_id::now_secs(),
             &ProfileFacts::reduced(),
         )
@@ -251,9 +249,8 @@ impl Core {
 
 #[cfg(test)]
 fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess, CoreError> {
-    let cap_store = store.cap_store();
     let owner = store.owner_pub_for_resources(None);
-    project_with(record, store, owner, &cap_store, now, &ProfileFacts::reduced())
+    project_with(record, store, owner, &|_: &[u8; 32], _: &str| false, now, &ProfileFacts::reduced())
         .map(access_from_policy)
 }
 
@@ -261,7 +258,7 @@ fn project_with(
     record: &Value,
     store: &DeviceStore,
     owner: Option<[u8; 32]>,
-    cap_store: &[Value],
+    granted: &dyn Fn(&[u8; 32], &str) -> bool,
     now: u64,
     profile: &ProfileFacts,
 ) -> Result<DevicePolicy, CoreError> {
@@ -319,14 +316,11 @@ fn project_with(
                 .any(|entry| entry.as_str() == Some(capability))
         })
     };
-    let caps = record_caps(record, now);
+    // What the access engine allows this device's key here. A delegated
+    // device is also bounded by its enrolment ceiling.
     let held = |capability: &str| {
-        if delegated {
-            ceiling_covers(capability)
-        } else {
-            caps.iter().any(|entry| entry.as_str() == capability)
-                || signed_grant_holds(cap_store, owner, cert.as_ref(), capability, now)
-        }
+        key.as_ref().is_some_and(|k| granted(k, capability))
+            && (!delegated || ceiling_covers(capability))
     };
 
     let send = if revoked {
@@ -589,76 +583,39 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// `caps` reads as the transfer baseline), less any lapsed `capExpires` entry.
 /// Shared with `CoreHost::device_record_grants` so the projection and the
 /// gate read one source.
-pub(crate) fn record_caps(record: &Value, now: u64) -> Vec<String> {
-    let mut caps: Vec<String> = match record.get("caps").and_then(|caps| caps.as_array()) {
-        Some(entries) => entries
-            .iter()
-            .filter_map(|entry| entry.as_str().map(str::to_string))
-            .collect(),
-        // v1 records (no caps field) read as the transfer baseline.
-        None => vec![CAP_TRANSFER.to_string()],
-    };
-    if let Some(expiries) = record.get("capExpires").and_then(|value| value.as_object()) {
-        caps.retain(|capability| {
-            expiries
-                .get(capability)
-                .and_then(|value| value.as_u64())
-                .map(|expiry| now < expiry)
-                .unwrap_or(true)
-        });
+/// The access engine's "may this key do this here" over the store in `dir`.
+/// No store, no device key, or an unreadable store: nothing is held.
+fn engine_grants(dir: &std::path::Path) -> impl Fn(&[u8; 32], &str) -> bool {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let opened = PersistentAccessStore::has_files(dir)
+        .then(|| PersistentAccessStore::open(dir).ok())
+        .flatten();
+    // Read the key only when there is a store to ask: inspection must never
+    // create this device's identity.
+    let self_key = opened.as_ref().and_then(|_| {
+        filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"))
+            .public_key_bytes()
+            .ok()
+    });
+    move |subject: &[u8; 32], capability: &str| {
+        let (Some(ps), Some(me), Some(verb)) =
+            (opened.as_ref(), self_key.as_ref(), filament_peerloop::access_gate::verb_of_request(capability))
+        else {
+            return false;
+        };
+        filament_peerloop::access_gate::decide_in(
+            ps.store(),
+            ps.local_state(),
+            me,
+            subject,
+            &filament_peerloop::access_gate::use_ask(verb),
+            filament_id::now_secs(),
+        )
+        .allowed
     }
-    caps
 }
 
-/// Does an owner-signed grant in the capability store authorize `capability`
-/// for this device? Device-targeted grants are the default; a user-targeted
-/// grant is the documented per-person wildcard and is checked too.
-fn signed_grant_holds(
-    store: &[Value],
-    owner: Option<[u8; 32]>,
-    cert: Option<&DeviceCert>,
-    capability: &str,
-    now: u64,
-) -> bool {
-    let (Some(owner), Some(cert)) = (owner, cert) else {
-        return false;
-    };
-    let grantor = hex::encode(owner);
-    let device = hex::encode(cert.device_pub);
-    let user = hex::encode(cert.user_pub);
-    store.iter().any(|entry| {
-        if entry.get("type").and_then(|value| value.as_str()) != Some("cap_grant") {
-            return false;
-        }
-        if !entry["grantor"]
-            .as_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(&grantor))
-        {
-            return false;
-        }
-        if entry["resource"].as_str() != Some("self") {
-            return false;
-        }
-        let target_matches = match entry["targetKind"].as_u64().unwrap_or(0) {
-            0 => entry["target"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&user)),
-            1 => entry["target"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&device)),
-            _ => false,
-        };
-        target_matches
-            && entry["expires"]
-                .as_u64()
-                .map_or(true, |expires| now < expires)
-            && entry["permissions"].as_array().is_some_and(|permissions| {
-                permissions
-                    .iter()
-                    .any(|permission| permission.as_str() == Some(capability))
-            })
-    })
-}
+
 
 #[cfg(test)]
 mod tests {
@@ -719,13 +676,18 @@ mod tests {
     fn a_served_grant_is_pending_not_working_access() {
         let root = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(root.path());
-        let record = json!({"name":"alpha", "secret":"s".repeat(64), "caps":["shell"]});
+        let record = json!({"name":"alpha", "secret":"s".repeat(64), "deviceCert": {
+            "devicePub": hex::encode([7u8; 32]), "userPub": hex::encode([8u8; 32]),
+            "expires": u64::MAX, "issued": 1, "sig": hex::encode([0u8; 64]),
+        }});
         let profile = ProfileFacts {
             serves_terminal: true,
             serves_folder: false,
             delivery: DeliveryState { kind: DeliveryKind::NotTracked, at: None },
         };
-        let policy = project_with(&record, &store, None, &[], 10, &profile).unwrap();
+        // The access engine allows this key a shell here.
+        let granted = |k: &[u8; 32], c: &str| *k == [7u8; 32] && c == "shell";
+        let policy = project_with(&record, &store, None, &granted, 10, &profile).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -751,7 +713,7 @@ mod tests {
             &record,
             &store,
             None,
-            &[],
+            &|_: &[u8; 32], _: &str| false,
             10,
             &ProfileFacts::reduced(),
         )

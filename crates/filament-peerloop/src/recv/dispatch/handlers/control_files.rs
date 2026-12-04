@@ -369,7 +369,7 @@ impl RecvLoop<'_> {
                     !expired
                 }
             } else {
-                host.cap_authoritative() && challenge_in_flight && !proven
+                challenge_in_flight && !proven
             };
             if hold {
                 if identity_hold {
@@ -508,62 +508,22 @@ impl RecvLoop<'_> {
         let code_consent = recv_code_path
             && *recv_pake_done
             && conn.holds_code_authority(&pid).await;
-        let legacy_ok = offer_has_consent(
+        let consent = offer_has_consent(
             daemon,
             yes,
             consented,
-            consent_trusted,
             is_resume && offset > 0,
             code_consent,
         );
-        // Capability layer evaluated unconditionally (shadow samples the
-        // legacy-allowed population); legacy stands in shadow, cap gates
-        // under TUNLION_CAP_AUTHORITATIVE.
-        let authoritative = match &conn.store_view() {
-            Some(v) => v.cap_authoritative,
-            None => host.cap_authoritative(),
+        let (ok, refusal) = match &offer_files {
+            Some(files) => crate::recv::store::with_read_snapshot(files, || {
+                file_offer_gate(conn, &pid, daemon, consent, &sender_name, log.as_ref())
+            }),
+            None => file_offer_gate(conn, &pid, daemon, consent, &sender_name, log.as_ref()),
         };
-        // Fleet transfer scope, enforced by construction and VERIFIED
-        // here (not hardcoded `true`, which asserted a bound nothing
-        // checked). The offered name is basename-only (see ~14095:
-        // `Path::new(raw).file_name()`, "never trust a remote name with
-        // path separators") and lands in the receiver's OWN drop dir
-        // `dir`, which the sender cannot redirect. Assert the landing
-        // path is within `dir` so a future regression in the sanitizer
-        // or in how `dir` is derived TRIPS the gate (fails closed to
-        // grant-only) instead of silently widening scope. NOTE: this is
-        // a LEXICAL check; a symlink planted at the final `.part` create
-        // could still redirect the write; that is closed separately by the
-        // plain-file-only (O_NOFOLLOW/O_EXCL) write hardening tracked as
-        // a fleet-trust follow-up.
-        let landing = dir.join(&name);
-        let landing_in_bounds =
-            filament_transfer::path_bounds::path_within(&dir, &landing);
-        // Fleet auto-mesh: a sibling (certificate-admitted, never
-        // paired) lands a file only with an explicit grant, read
-        // before peer_authz resolves anything (see below).
-        let gate = |conn: &mut Conn| {
-            let sibling =
-                crate::shell_gate::sibling_facts(conn, &pid, cap::CAP_TRANSFER);
-            file_offer_transfer_gate(
-                conn,
-                &pid,
-                &sibling,
-                legacy_ok,
-                link_trusted,
-                authoritative,
-                landing_in_bounds,
-                &sender_name,
-                log.as_ref(),
-            )
-        };
-        let (ok, xfer_deny_reason, xfer_gate) = match &offer_files {
-            Some(files) => crate::recv::store::with_read_snapshot(files, || gate(&mut *conn)),
-            None => gate(&mut *conn),
-        };
-        // Under authoritative, a capability Deny hard-declines
-        // immediately: no prompt, skip the accept path entirely.
-        if let Some(reason) = cap::transfer_gate_decision(&xfer_gate, authoritative) {
+        // A refusal the person cannot answer: decline at once, no prompt.
+        if let Some(refusal) = refusal {
+            let reason = refusal.reason.clone();
             log.say(&log.paint(
                 Tone::Dim,
                 &format!("  declined {name} from {sender_name} ({reason})",),
@@ -580,9 +540,9 @@ impl RecvLoop<'_> {
                 &format!("declined {name} from {sender_name} ({reason})"),
                 RefusalClass::Denied,
             );
-            let r = t
-                .send_control(&policy_decline_msg(&id, Some(reason.as_str())))
-                .await;
+            let mut decline = policy_decline_msg(&id, Some(reason.as_str()));
+            refusal.annotate(&mut decline);
+            let r = t.send_control(&decline).await;
             peer_step(daemon, &pid, "decline", r, log.as_ref())?;
             if let Some(dk) = peer_dk {
                 if consent_trusted
@@ -597,6 +557,7 @@ impl RecvLoop<'_> {
             }
             return Ok(Step::NextPass);
         }
+        let xfer_deny_reason: Option<String> = None;
         if !ok {
             if !daemon && ports.env.interactive_terminal && xfer_deny_reason.is_none() {
                 st.pending.push_back((

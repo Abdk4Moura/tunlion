@@ -4,7 +4,7 @@
 //! These 28 items were the last block of definitions left in the crate root. They
 //! are consts and statics (limits, wire markers, env-gated test knobs), and small
 //! structs/enums that several modules exchange: RecvState, PeerAuthz, ServiceManager,
-//! ShellPolicy, DeadlineClock, PendingRequest, PartMeta, UiCapability,
+//! DeadlineClock, PendingRequest, PartMeta, UiCapability,
 //! TtyGuard, MountPlan, SendOutcome.
 //!
 //! NO item here carries a cfg attribute, so every re-export in the crate root is
@@ -144,11 +144,6 @@ pub(crate) use filament_peerloop::recv::store::{
 /// used as a capability key regardless.
 pub(crate) use filament_peerloop::limits::FLEET_LINK_NAME;
 
-// The auto-shell policy moved to `filament_peerloop::shell_gate` with the gate
-// that applies it (issue #465). Re-exported here so every CLI caller and the
-// `crate::ShellPolicy` re-export keep resolving.
-pub(crate) use filament_peerloop::shell_gate::ShellPolicy;
-
 /// One pending consent request, moved to `filament-peerloop::consent` so the
 /// receive loop can name it without a CLI type. Re-exported here: every stored
 /// field and JSON key is unchanged.
@@ -175,28 +170,6 @@ pub(crate) enum ServiceManager {
     SystemdSystem,
     SystemdUser,
 }
-
-/// Everything the capability gate needs to know about a peer, resolved once.
-///
-/// This preamble was written FIVE times in the daemon, identically: lazy-resolve
-/// the peer's identity from its stored certificate, then read binding, expiry,
-/// revocation and the auth-key ceiling off the link. Five copies of the inputs
-/// to an authorization decision.
-///
-/// This file already records what that shape costs. The four role-election bugs
-/// were ONE bug: an input trusted to be computed the same way in several places,
-/// with nothing enforcing it. Aimed at the gate that decides who may open a
-/// shell, mount a folder or receive a file, it is the same wager.
-///
-/// Checked before extracting, because a divergence would be a live bug rather
-/// than untidiness: all five DO reach cap_gate_effective with cert_revoked. Four
-/// compute it here and the transfer arm computed it a few lines later, after its
-/// trust floor. Ordering differed; the input did not. Two copies had also
-/// drifted in whitespace, which is the usual sign of paste.
-///
-/// Owned, not borrowed, so a caller can hold it while still using `conn`.
-// `PeerAuthz` and its resolver moved with the gate (issue #465).
-pub(crate) use filament_peerloop::shell_gate::PeerAuthz;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MountPlan {
@@ -272,7 +245,7 @@ pub(crate) struct TtyGuard {
 
 #[cfg(test)]
 mod tests {
-    use crate::{add_pending_request, PendingRequest, ShellPolicy, MAX_PENDING};
+    use crate::{add_pending_request, PendingRequest, MAX_PENDING};
 
     /// RC lab item 10: the default signaling server is the tunlion host.
     #[test]
@@ -300,32 +273,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shell_policy_gates_auto_shell() {
-        // `up` default: NOTHING auto-shells, a device needs an explicit grant.
-        let g = ShellPolicy::Granted;
-        assert!(!g.auto_allows("popos"));
-        assert!(
-            !g.enables_l2(),
-            "default must not silently enable the L2 acceptor"
-        );
-        // `up --shell`: every paired device auto-shells, and L2 is on.
-        let a = ShellPolicy::All;
-        assert!(a.auto_allows("popos") && a.auto_allows("anything"));
-        assert!(a.enables_l2());
-        // `up --shell-only popos,laptop`: only the listed petnames; others don't.
-        let o = ShellPolicy::Only(
-            ["popos".to_string(), "laptop".to_string()]
-                .into_iter()
-                .collect(),
-        );
-        assert!(o.auto_allows("popos") && o.auto_allows("laptop"));
-        assert!(
-            !o.auto_allows("stranger"),
-            "shell-only must not auto-shell unlisted devices"
-        );
-        assert!(o.enables_l2());
-    }
 
     #[test]
     fn consent_enqueue_max_evicts_oldest() {

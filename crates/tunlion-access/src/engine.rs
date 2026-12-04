@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use crate::net::special_prefixes;
+use crate::net::{special_prefixes, Prefix};
 use crate::objects::*;
 
 /// Why a decision came out the way it did. The names are the model's.
@@ -816,6 +816,44 @@ impl<'a> Engine<'a> {
                 self.by_grant(t, s, ask)
             }
         }
+    }
+
+    /// When the grants that allow `ask` end: the latest end among the live,
+    /// unrevoked grants that match, with their cascade applied. `None` when no
+    /// grant allows it (whatever else might). A query beside [`decide`], for a
+    /// caller that hands out something time-bound (an ssh certificate) and
+    /// must not let it outlive the grant.
+    ///
+    /// [`decide`]: Engine::decide
+    pub fn grant_until(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
+        self.matching(t, s, ask)
+            .filter(|g| !self.is_revoked(g))
+            .map(|g| self.grant_end(g, t, s))
+            .filter(|end| *end > self.now)
+            .max()
+    }
+
+    /// May `s` route the whole of `prefix` through `t`? Asked by `s` before it
+    /// installs a route `t` advertised: a live, unrevoked route grant on `t`
+    /// from `s` must contain the prefix, and the two must share a mesh
+    /// (outsiders route nothing). `prefix.addr` must be its network address.
+    /// Which destinations a packet may reach is still the filter's per-packet
+    /// question on `t`.
+    pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
+        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
+            return false;
+        }
+        self.objs.iter().any(|o| match o {
+            Object::Grant(g) => {
+                matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
+                    && self.from_matches(&g.from, s)
+                    && self.to_matches(&g.target, t, None)
+                    && self.signer_may(&g.signer, t)
+                    && !self.is_revoked(g)
+                    && self.grant_end(g, t, s) > self.now
+            }
+            _ => false,
+        })
     }
 
     /// The filter's question for a new packet to one of `t`'s own addresses.

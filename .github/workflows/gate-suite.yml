@@ -4,10 +4,6 @@
 # WHY THEY ARE WIRED HERE RATHER THAN MARKED DIAGNOSTIC. Every script below was
 # measured green against the exact commit that wires it, and each one asserts a
 # user-visible property rather than describing one:
-#   cap-verbs-gates.sh         a delegated device's authority is its enrolment
-#                              ceiling, so grant/revoke cannot bind for it
-#   devices-write-race-gates.sh a revoke that reports success must persist
-#                              (the sidecar-lock race, #238)
 #   roster-gates.sh            a spoke can SEE the mesh from the owner-signed
 #                              roster, and roster presence never authorises
 #   shell-gates.sh             a shell refusal reaches the initiator as a
@@ -165,8 +161,6 @@ on:
       - 'cli/tests/fixture-cleanup-gates.sh'
       - 'cli/tests/reach-until-direct-gates.sh'
       - 'cli/tests/exec-stream-gates.sh'
-      - 'cli/tests/cap-verbs-gates.sh'
-      - 'cli/tests/devices-write-race-gates.sh'
       - 'cli/tests/roster-gates.sh'
       - 'cli/tests/shell-gates.sh'
       - 'cli/tests/whoami-candidate-gates.sh'

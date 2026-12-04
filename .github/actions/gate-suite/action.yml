@@ -131,9 +131,6 @@ runs:
       run: |
         set -uo pipefail
         declare -A EXPECT=(
-          # 4: D (an already-covered grant exits 0) joined A/B/C.
-          [cli/tests/cap-verbs-gates.sh]=4
-          [cli/tests/devices-write-race-gates.sh]=2
           [cli/tests/roster-gates.sh]=8
           [cli/tests/shell-gates.sh]=12
           [cli/tests/whoami-candidate-gates.sh]=8
@@ -253,9 +250,7 @@ runs:
             SHARD_GATES=(
               cli/tests/daemon-path-gates.sh
               cli/tests/hostile-env-gates.sh
-              cli/tests/cap-verbs-gates.sh
               cli/tests/fixture-cleanup-gates.sh
-              cli/tests/devices-write-race-gates.sh
               cli/tests/roster-gates.sh
               cli/tests/shell-gates.sh
               cli/tests/reenrol-advice-gates.sh

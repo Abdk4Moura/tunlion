@@ -112,7 +112,7 @@ async fn shell_bootstrap(
         if remaining.is_zero() {
             break Err(anyhow!(
                 "shell bootstrap timed out with no answer from '{peer}'. If it is running \
-                 `tunlion up`, the shell acceptor may be off there (`tunlion up --shell`)."
+                 `tunlion up`, this device may hold no shell grant there."
             ));
         }
         match tokio::time::timeout(remaining, recv_selected_event(&mut rx, t.source_id())).await {

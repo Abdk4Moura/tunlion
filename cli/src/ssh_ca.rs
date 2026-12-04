@@ -14,7 +14,7 @@ use filament_peerloop::ssh_ca::SshCaHost as _;
 
 pub(crate) use filament_peerloop::ssh_ca::{
     build_sign_argv, ca_key_path, check_ca_key, check_ephemeral_pubkey, clamp_validity_secs,
-    daemon_username_from, format_issuance, grant_expiry_secs as grant_expiry_secs_in,
+    daemon_username_from, format_issuance,
     is_single_name, issued_path, load_issued, next_serial, parse_sign_request, parse_ttl_secs,
     read_serial, record_issuance, refuse_resign, secure_tempdir, serial_path,
     validity_interval, write_serial, IssuedCert, SignRequest, CERT_SKEW_SECS,
@@ -24,7 +24,7 @@ pub(crate) use filament_peerloop::ssh_ca::{
 pub(crate) use filament_peerloop::ssh_ca::sign;
 
 /// The CLI's host facts for the ssh-certificate signer: settings, the serving
-/// user, the device record's legacy expiry and the capability store.
+/// user.
 pub(crate) struct CliSshCaHost;
 
 impl filament_peerloop::ssh_ca::SshCaHost for CliSshCaHost {
@@ -41,17 +41,6 @@ impl filament_peerloop::ssh_ca::SshCaHost for CliSshCaHost {
     }
     fn serving_user(&self) -> Option<String> {
         crate::platform::current_username()
-    }
-    fn device_cap_expiry(&self, name: &str, capability: &str) -> Option<u64> {
-        let raw =
-            std::fs::read_to_string(crate::settings::config_dir().join("devices.json")).ok()?;
-        let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-        arr.iter()
-            .find(|d| d["name"].as_str() == Some(name))
-            .and_then(|d| d["capExpires"][capability].as_u64())
-    }
-    fn cap_store(&self) -> Vec<serde_json::Value> {
-        crate::capability::evaluation_cap_store(&crate::settings::config_dir())
     }
 }
 
@@ -76,43 +65,6 @@ pub(crate) fn valid_principal() -> Result<String> {
     filament_peerloop::ssh_ca::valid_principal(&CliSshCaHost)
 }
 
-/// Test/caller compatibility: the old config-dir signature over a host bound to
-/// that directory (the tests build fixtures there).
-#[allow(dead_code)]
-pub(crate) fn grant_expiry_secs(
-    config_dir: &std::path::Path,
-    device_name: &str,
-    user_pub: Option<[u8; 32]>,
-    device_pub: Option<[u8; 32]>,
-    now_secs: u64,
-) -> Option<u64> {
-    struct DirHost<'a>(&'a std::path::Path);
-    impl filament_peerloop::ssh_ca::SshCaHost for DirHost<'_> {
-        fn config_dir(&self) -> std::path::PathBuf {
-            self.0.to_path_buf()
-        }
-        fn cert_ttl_raw(&self) -> Option<String> {
-            None
-        }
-        fn shell_user(&self) -> Option<String> {
-            None
-        }
-        fn serving_user(&self) -> Option<String> {
-            None
-        }
-        fn device_cap_expiry(&self, name: &str, capability: &str) -> Option<u64> {
-            let raw = std::fs::read_to_string(self.0.join("devices.json")).ok()?;
-            let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-            arr.iter()
-                .find(|d| d["name"].as_str() == Some(name))
-                .and_then(|d| d["capExpires"][capability].as_u64())
-        }
-        fn cap_store(&self) -> Vec<serde_json::Value> {
-            crate::capability::evaluation_cap_store(self.0)
-        }
-    }
-    grant_expiry_secs_in(&DirHost(config_dir), device_name, user_pub, device_pub, now_secs)
-}
 
 /// This device's asserted id for sign requests: the configured name (env
 /// override wins, same resolution as everywhere else).
@@ -435,71 +387,6 @@ mod tests {
         assert_eq!(validity_interval(60), "-5m:+60s");
     }
 
-    #[test]
-    fn grant_expiry_reads_both_stores_most_restrictive_wins() {
-        let dir = std::env::temp_dir().join(format!("fil-sshca-exp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let now = 1_800_000_000u64;
-        // Absent everywhere: unexpiring.
-        assert_eq!(grant_expiry_secs(&dir, "boxA", None, None, now), None);
-        // Legacy device store: 10-minute shell grant.
-        std::fs::write(
-            dir.join("devices.json"),
-            r#"[{"name":"boxA","secret":"x","caps":["shell"],"capExpires":{"shell":1800000600}}]"#,
-        )
-        .unwrap();
-        let got = grant_expiry_secs(&dir, "boxA", None, None, now).expect("legacy expiry");
-        assert!(got <= 600 && got >= 590, "10-min grant clamps ttl, got {got}");
-        // Fleet cap store with a tighter 5-minute shell grant for the peer key.
-        let upub = [0x77u8; 32];
-        let grantor = "aa".repeat(32);
-        let row = |version: u64, expires: u64| {
-            format!(
-                r#"{{"type":"cap_grant","grantor":"{grantor}","version":{version},"resource":"self","permissions":["shell"],"target":"{}","expires":{expires}}}"#,
-                hex::encode(upub)
-            )
-        };
-        std::fs::write(
-            dir.join("caps.json"),
-            format!("[{0},{1}]", row(1, now - 10), row(2, now + 300)),
-        )
-        .unwrap();
-        // Expired v1 must NOT shadow live v2: highest version per grantor wins.
-        let got = grant_expiry_secs(&dir, "boxA", Some(upub), None, now).expect("fleet expiry");
-        assert!(got <= 300 && got >= 290, "v2 window wins over expired v1, got {got}");
-        // A per-device grant names the DEVICE key (target kind 0x01). Its
-        // window must bound the cert too, and only for that device key.
-        let dpub = [0x55u8; 32];
-        let dev_row = format!(
-            r#"{{"type":"cap_grant","grantor":"{grantor}","version":3,"resource":"self","permissions":["shell"],"targetKind":1,"target":"{}","expires":{}}}"#,
-            hex::encode(dpub),
-            now + 120
-        );
-        std::fs::write(
-            dir.join("caps.json"),
-            format!("[{0},{1}]", row(2, now + 300), dev_row),
-        )
-        .unwrap();
-        let got = grant_expiry_secs(&dir, "boxA", Some(upub), Some(dpub), now)
-            .expect("device-targeted expiry");
-        assert!(got <= 120 && got >= 110, "device grant window is read, got {got}");
-        let other = grant_expiry_secs(&dir, "boxA", Some(upub), Some([0x56u8; 32]), now)
-            .expect("user-wide expiry only");
-        assert!(
-            other <= 300 && other >= 290,
-            "another device's grant must not bound this one, got {other}"
-        );
-        // Expired clamps to zero (the validity clamp then refuses).
-        std::fs::write(
-            dir.join("devices.json"),
-            r#"[{"name":"boxA","secret":"x","caps":["shell"],"capExpires":{"shell":1799999999}}]"#,
-        )
-        .unwrap();
-        let _ = std::fs::remove_file(dir.join("caps.json"));
-        assert_eq!(grant_expiry_secs(&dir, "boxA", None, None, now), Some(0));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[cfg(unix)]
     #[tokio::test]

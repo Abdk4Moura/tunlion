@@ -635,8 +635,6 @@ impl AgreementEngine {
                 terminal_scope: None,
                 dev_name: None,
                 idev: None,
-                policy_allows: false,
-                admitted_via_ceiling: false,
             };
             let serving = crate::shell::exec_server::serve_exec(
                 mux.transport(), mux.clone(), sid, request, stdout, exec_ctl,
@@ -724,7 +722,7 @@ impl AgreementEngine {
             let session_id = format!("agreement\u{1}{id}\u{1}{sid:#x}");
             let session = match attach_pty(
                 &mux, mux.transport(), sid, session_id.clone(), request.cols, request.rows,
-                request.term, argv, None, false, None, backend.as_ref(),
+                request.term, argv, None, None, backend.as_ref(),
                 || account.revalidate().map_err(|error| error.to_string()),
             ).await {
                 Ok(session) => session,
@@ -993,7 +991,7 @@ impl AgreementEngine {
             let result = tokio::select! {
                 biased;
                 _ = deadline => Err(AccessError::Expired),
-                outcome = cancel.run(mux.clone().dial_and_serve(sid, service.target.ip().to_string(), service.target.port(), rx, Some(peer.0))) => match outcome {
+                outcome = cancel.run(mux.clone().dial_and_serve(sid, service.target.ip().to_string(), service.target.port(), rx, Some(peer.0), None)) => match outcome {
                     DriverOutcome::Cancelled => Err(AccessError::Ended),
                     // Dial success/failure is reported by the existing mux's
                     // l2-open-ack/l2-close, never invented as an endpoint here.

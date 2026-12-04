@@ -15,14 +15,6 @@ pub(crate) fn devices_json_envelope(rows: Vec<Value>, l3: Value) -> Value {
     })
 }
 
-/// The daemon's warm-link reply split by a liveness ping on each link
-/// (bounded, in parallel; never establishes anything). `links` keeps the
-/// links whose device is there now; `silent` names the devices whose link
-/// did not answer, which are offline whatever their `lastSeen` says.
-/// `None` stays `None`: no daemon means the rows assert nothing (#217).
-pub(crate) async fn answering_links_now() -> Option<Value> {
-    answering_links(ctl::try_list_warm().await).await
-}
 
 pub(super) async fn answering_links(warm: Option<Value>) -> Option<Value> {
     let warm = warm?;
@@ -129,7 +121,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
             let access = records
                 .iter()
                 .find(|r| r["name"].as_str() == Some(n.as_str()))
-                .map(|r| crate::device_caps::device_access_json(r, now))
+                .map(|r| crate::device_access::device_access_json(r, now))
                 .unwrap_or_else(|| json!({ "state": "active", "effectiveCaps": effective_device_caps(n) }));
             // `caps` IS the effective set: empty once the
             // device expired, lapsed or was revoked.
@@ -188,7 +180,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
 fn cap_ends_json(name: &str, caps: &Value, now: u64) -> Value {
     let mut out = serde_json::Map::new();
     for cap in caps.as_array().into_iter().flatten().filter_map(|c| c.as_str()) {
-        if let Some(Some(t)) = crate::device_caps::existing_cap_end(name, cap, now) {
+        if let Some(Some(t)) = crate::access_held_until(name, cap, now) {
             out.insert(cap.to_string(), json!(t));
         }
     }

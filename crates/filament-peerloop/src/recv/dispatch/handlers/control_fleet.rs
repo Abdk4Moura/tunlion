@@ -538,25 +538,6 @@ impl RecvLoop<'_> {
                                 }
                             }
                         }
-                        // Fleet policy push. Enrollment seeds a device
-                        // once; grants made LATER would never reach it,
-                        // so re-push on every verified hello. The peer
-                        // verifies each op against the owner key it
-                        // already holds, and merging is idempotent, so
-                        // repeating this is cheap and self-healing.
-                        {
-                            let ops = ports.store.owner_signed_cap_ops();
-                            if !ops.is_empty() {
-                                if let Some(t) = conn.transport_of(&pid) {
-                                    let _ = t
-                                        .send_control(&json!({
-                                            "type": "fleet-policy",
-                                            "ops": ops,
-                                        }))
-                                        .await;
-                                }
-                            }
-                        }
                         // Local discovery (#932): once the sibling's identity
                         // is proven it gets our addresses, so it can find us
                         // again with no server. Never before: the fleet-secret
@@ -1191,33 +1172,11 @@ impl RecvLoop<'_> {
                                         )
                                         .map(|v| v == "on" || v == "true")
                                         .unwrap_or(false);
-                                    // The OWNER's public key, which is
-                                    // not the same as holding the
-                                    // owner's signing key.
-                                    //
-                                    // FOUND BY RUNNING IT, not by a
-                                    // test: `UserKey::load` returns
-                                    // None on a JOINED device, because
-                                    // a fleet member has no user
-                                    // signing key. Deriving the
-                                    // resource from it therefore made
-                                    // every fleet member refuse every
-                                    // route, which is precisely the
-                                    // population subnet routes exist
-                                    // for. The owner's PUBLIC key is
-                                    // carried in the device's own
-                                    // certificate, which the owner
-                                    // signed, so a joined device knows
-                                    // it without holding anything
-                                    // secret.
-                                    let owner_pk =
-                                        ports.identity.owner_pub_for_resources();
-                                    let idev = conn
-                                        .link(&pid)
-                                        .and_then(|l| l.identity_device_pub);
-                                    let iusr = conn
-                                        .link(&pid)
-                                        .and_then(|l| l.identity_user_pub);
+                                    // The advertiser's authenticated
+                                    // device key: a route grant on it
+                                    // from this device must contain
+                                    // each prefix.
+                                    let idev = conn.authenticated_device_key(&pid);
                                     // A DELEGATED principal's authority
                                     // is its enrollment ceiling, which
                                     // the owner signed inside the
@@ -1265,8 +1224,9 @@ impl RecvLoop<'_> {
                                     let ceiling = host
                                         .principal_ceiling_for(&who)
                                         .unwrap_or_default();
-                                    let cap_entries = host.cap_store();
-                                    let cap_now = host.now_secs();
+                                    let granted = |cidr: &str| {
+                                        crate::access_gate::route_via(host.as_ref(), conn.access_cache(), idev, cidr)
+                                    };
                                     let RouteAcceptance {
                                         accepted: ok,
                                         declined,
@@ -1275,11 +1235,7 @@ impl RecvLoop<'_> {
                                         RoutePolicy {
                                             accept_routes: accept,
                                             ceiling: &ceiling,
-                                            owner_pub: owner_pk,
-                                            cap_store: &cap_entries,
-                                            device_pub: idev,
-                                            user_pub: iusr,
-                                            now: cap_now,
+                                            granted: &granted,
                                         },
                                     );
                                     if declined > 0 {
@@ -1386,55 +1342,6 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Some("fleet-grants")`.
-    pub(in crate::recv::dispatch) fn on_fleet_grants(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref host,
-            ref mut ports,
-            reads: StoreReads {
-                ref store_lane,
-                ..
-            },
-            ..
-        } = *self;
-        // Judged against this device's certificate and, on
-        // accept, stored (a durable write): both off the loop, in
-        // order with the roster writes (StoreLane). The loop only
-        // reports the outcome (StoreDone::FleetGrantsStored).
-        let (identity, host, v, now, pid) =
-            (ports.identity.clone(), host.clone(), v.clone(), identity::now_secs(), pid.clone());
-        store_lane.write(move || {
-            let epoch = v["epoch"].as_u64().unwrap_or(0);
-            let outcome = identity.local_device_cert().map(|cert| {
-                identity
-                    .verify_and_store_fleet_grants(&v, &cert.user_pub, &cert.device_pub, now)
-                    .map(|j| {
-                        // The set is kept whole (its signature
-                        // covers it); entries the local
-                        // fleet.owner_grants does not allow are
-                        // ignored at every use. Say which.
-                        let policy = host.fleet_owner_grant_policy();
-                        let mut ignored: Vec<String> = v["grants"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|g| g["cap"].as_str())
-                            .filter(|c| !policy.applies(c))
-                            .map(str::to_string)
-                            .collect();
-                        ignored.sort();
-                        ignored.dedup();
-                        (j, ignored, policy.as_str())
-                    })
-                    .map_err(|e| e.to_string())
-            });
-            StoreDone::FleetGrantsStored { pid, epoch, outcome }
-        });
-    }
 
     /// `Some("roster")`.
     pub(in crate::recv::dispatch) fn on_roster(

@@ -142,11 +142,6 @@ impl RecvLoop<'_> {
                         &format!("fhello-index pid={pid} {line} dev={}", hex::encode(device_pub)),
                     );
                 }
-                StoreDone::PolicyMerged { pid, new_ops } => {
-                    if new_ops > 0 {
-                        log.debug(&format!("fleet policy from {pid}: {new_ops} new op(s)"));
-                    }
-                }
                 StoreDone::LanLearned { pid, name, paired, learned } => {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
@@ -265,19 +260,6 @@ impl RecvLoop<'_> {
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::FleetGrantsStored { pid, epoch, outcome } => match outcome {
-                    None => {}
-                    Some(Ok((j, ignored, policy))) => {
-                        log.debug(&format!("fleet-grants: epoch {epoch} from {pid}: {j:?}"));
-                        if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
-                            log.debug(&format!(
-                                "fleet-grants: not applied: {} (fleet.owner_grants={policy})",
-                                ignored.join(", "),
-                            ));
-                        }
-                    }
-                    Some(Err(e)) => log.debug(&format!("fleet-grants: rejected: {e}")),
-                },
                 StoreDone::RosterStored { epoch, result } => match result {
                     Ok(true) => {
                         log.debug(&format!("roster: accepted epoch {epoch} from owner"));
@@ -563,13 +545,7 @@ impl RecvLoop<'_> {
                 StoreDone::DevicesScanned { seq, facts } => {
                     // The devices scan's reads, done off the loop
                     // (devices_scan.rs): apply them as the inline scan did,
-                    // and only for the scan that queued them. The ends it saw
-                    // are logged whichever scan it was: the read already
-                    // moved past them.
-                    let now_s = identity::now_secs();
-                    for (name, cap, at) in &facts.ended {
-                        log.say(&crate::consent::ended_log_line(name, cap, *at, now_s));
-                    }
+                    // and only for the scan that queued them.
                     let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;

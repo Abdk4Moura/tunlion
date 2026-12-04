@@ -69,7 +69,6 @@ const TESTS: &[(&str, &str)] = &[
     ("dispatch/tests/lifecycle_tests.rs", include_str!("lifecycle_tests.rs")),
     ("dispatch/tests/linked_fleet_offer_tests.rs", include_str!("linked_fleet_offer_tests.rs")),
     ("dispatch/tests/offer_consent_tests.rs", include_str!("offer_consent_tests.rs")),
-    ("dispatch/tests/pair_grant_tests.rs", include_str!("pair_grant_tests.rs")),
     ("dispatch/tests/pake_expired_tests.rs", include_str!("pake_expired_tests.rs")),
     ("dispatch/tests/peer_step_tests.rs", include_str!("peer_step_tests.rs")),
     ("dispatch/tests/quiet_exit_tests.rs", include_str!("quiet_exit_tests.rs")),
@@ -128,5 +127,5 @@ fn every_dispatch_file_is_scanned() {
     let mut expected: Vec<&str> = listed.iter().copied().filter(|p| *p != "dispatch.rs").collect();
     expected.sort();
     assert_eq!(declared, expected, "a listed file is not a module of recv::dispatch");
-    assert!(PRODUCTION.len() >= 40 && TESTS.len() >= 23, "the scanned set is not the whole module");
+    assert!(PRODUCTION.len() >= 40 && TESTS.len() >= 22, "the scanned set is not the whole module");
 }

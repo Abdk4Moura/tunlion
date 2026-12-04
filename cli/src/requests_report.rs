@@ -144,7 +144,7 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
-    let perms: Vec<Value> = crate::device_perms::all_device_perms(now).iter().map(crate::device_perms::to_json).collect();
+    let perms = crate::device_access::perms_json(&all);
     // An ask the device's access already covers is settled, not waiting
     // (read-only here: left in the store, out of the answer).
     let requests: Vec<crate::PendingRequest> =

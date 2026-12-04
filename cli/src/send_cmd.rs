@@ -16,7 +16,7 @@ use crate::command_arg;
 use crate::conn::Conn;
 use crate::conn::{AdoptSource, Presence, Rung};
 use crate::ctl;
-use crate::device_caps::devices_remove;
+
 use crate::device_cert_for;
 use crate::device_name_for_pub;
 use crate::devices_store::devices_load;
@@ -2882,7 +2882,7 @@ pub(crate) async fn send_cmd(
                         crate::shared_defs::REMEMBER_ANSWERED
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         if effect == RememberAck::Remove {
-                            devices_remove(&name)?;
+                            crate::devices_store::store().devices_remove(&name)?;
                             crate::shared_defs::REMEMBER_STORED
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
                             // The one outcome line: nothing said "remembered"

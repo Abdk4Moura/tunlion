@@ -268,7 +268,6 @@ pub async fn spawn_pty_session(
     // than an explicit grant: a narrowed ceiling must end it on the next
     // tick, exactly like a revocation. Grant-admitted sessions ignore the
     // ceiling (the grant authorizes); uncovered sessions never set this.
-    admitted_via_ceiling: bool,
     terminal_scope: Option<filament_peerloop::shell_gate::TerminalSessionScope>,
 ) -> Option<PtySessionHandle> {
     use std::io::{Read as _, Write as _};
@@ -413,13 +412,6 @@ pub async fn spawn_pty_session(
                     // Re-ask the gate. A revoked peer loses the live shell: tell
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).
-                    // A ceiling narrowed under a ceiling-admitted session ends
-                    // it the same way (re-read fresh; never cached at open).
-                    let ceiling_gone = admitted_via_ceiling
-                        && !crate::identity_state::ceiling_covers_action(
-                            idev.as_ref(),
-                            crate::capability::CAP_SHELL,
-                        );
                     // A lapsed deadline ends it too; unresolvable is no opinion.
                     let lapsed =
                         matches!(crate::identity_state::peer_liveness_alive(idev.as_ref()), Some(false));
@@ -427,7 +419,7 @@ pub async fn spawn_pty_session(
                     let grant_gone = terminal_scope.as_ref().is_some_and(|scope| {
                         scope.withdrawn(&crate::host_impl::CliHost)
                     });
-                    if cut.is_some() || ceiling_gone || lapsed || grant_gone {
+                    if cut.is_some() || lapsed || grant_gone {
                         let reason = match cut {
                             Some(c) => c.reason_for(idev.as_ref()),
                             None if grant_gone => terminal_scope

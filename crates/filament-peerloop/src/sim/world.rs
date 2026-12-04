@@ -21,7 +21,6 @@ use crate::recv::dispatch::{drive, RecvCleanup};
 use crate::recv::ports::test_support::{NoDaemon, NoIdentity, NoPrompt, NoPty, NoServers};
 use crate::recv::ports::{CertRenewal, RecvDaemon, RecvEnv, RecvIdentity, RecvPorts, RecvStore};
 use crate::recv::report::RecvReport;
-use crate::shell_gate::ShellPolicy;
 use crate::sim::assertions::{record_sometimes, reset_assertions, take_assertions, AssertionReport};
 use crate::sim::fleet::{SimFleet, SimFleetMember};
 use crate::sim::net::{Fault, NetTraceEvent, SimNetwork};
@@ -300,33 +299,11 @@ impl HostServices for SimHost {
             .ok_or_else(|| "this host has no overlay key store".to_string())
     }
 
-    fn device_allows(&self, _name: &str, capability: &str) -> bool {
-        capability == "transfer" || !self.peers.is_empty()
-    }
 
     fn device_record_revoked(&self, _name: &str) -> bool {
         false
     }
 
-    /// A file transfer from a proven, unrevoked peer that the legacy policy
-    /// allows is admitted, as production admits a trusted sibling's send.
-    /// Every other capability keeps the inert host's answer (deny).
-    fn cap_gate_effective(
-        &self,
-        gate: crate::host::CapGate<'_>,
-    ) -> filament_cap::capability::GateDecision {
-        use filament_cap::capability::{BindingStrength, GateDecision};
-        if gate.action == filament_cap::capability::CAP_TRANSFER
-            && gate.legacy_allowed
-            && gate.binding == BindingStrength::Proven
-            && !gate.cert_revoked
-            && !gate.denied
-        {
-            GateDecision::Allow
-        } else {
-            GateDecision::Deny { cap_reason: None }
-        }
-    }
 
     fn sync_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
         self.disk.file_sync();
@@ -1108,7 +1085,6 @@ fn spawn_daemon(
             None,
             true,
             None,
-            ShellPolicy::Granted,
             None,
             false,
             tctx,

@@ -22,13 +22,6 @@ pub enum ParkKind {
 }
 
 impl ParkKind {
-    /// The capability an explicit per-device deny would name for this kind.
-    pub(crate) fn denied_cap(self) -> &'static str {
-        match self {
-            ParkKind::Sync => cap::CAP_TRANSFER,
-            _ => "shell",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +157,6 @@ pub async fn park_on_deny(
     known_device: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
     revoked: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
     delegated_expired: &(dyn Fn(&[u8; 32]) -> bool + Send + Sync),
-    denied: &(dyn Fn(&str, &str) -> bool + Send + Sync),
     settle_ms: u64,
     parked: &mut Vec<ParkedOpen>,
     conn: &Conn,
@@ -175,14 +167,13 @@ pub async fn park_on_deny(
     v: &Value,
     gate_reason: &str,
 ) -> bool {
-    let (binding_proven, device_pub, generation, name) = match conn.link(pid) {
+    let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
             l.identity_binding == cap::BindingStrength::Proven,
             l.identity_device_pub,
             l.generation,
-            l.verified_name.clone(),
         ),
-        None => (false, None, 0, None),
+        None => (false, None, 0),
     };
     // Settled, revoked, or explicitly denied: the live verdict stands,
     // whatever it was, and the caller emits it (with its enqueue tell).
@@ -216,11 +207,6 @@ pub async fn park_on_deny(
     }
     if delegated_expired(&device_pub) {
         return false;
-    }
-    if let Some(n) = name.as_deref() {
-        if denied(n, kind.denied_cap()) {
-            return false;
-        }
     }
     let per_link = parked.iter().filter(|p| p.pid == pid).count();
     if !park_budget_ok(per_link, parked.len()) {

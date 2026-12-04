@@ -737,7 +737,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                             // The earliest end applies: an invitation's
                             // deadline or an owner grant's end before this
                             // one ends the access sooner. Say so.
-                            let held = crate::device_caps::existing_cap_end(peer, cap, crate::capability::now_secs());
+                            let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
                             if let Some(line) = clamped_line(peer, granted_expires, held) {
                                 ui::say(&format!("  {line}"));
                             }
@@ -748,7 +748,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                         _ => {
                             return Err(anyhow!(
                                 "the daemon accepted request {id} but its reply is missing {}; \
-                                 check `tunlion devices --caps` for what was granted",
+                                 check `tunlion devices --json` for what was granted",
                                 [("peer", peer.is_none()), ("capability", cap.is_none()), ("expiry", granted.is_none())]
                                     .iter()
                                     .filter(|(_, missing)| *missing)

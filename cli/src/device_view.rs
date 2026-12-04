@@ -10,7 +10,7 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
-use crate::device_caps::effective_device_caps;
+use crate::device_access::effective_device_caps;
 use crate::devices_store::{devices_path, devices_upsert_atomic};
 use crate::fleet_ui;
 use crate::identity;
@@ -551,7 +551,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             let ended = records
                 .iter()
                 .find(|r| r["name"].as_str() == Some(name.as_str()))
-                .map(|r| crate::device_caps::device_access_json(r, now)["state"].as_str().unwrap_or("").to_string())
+                .map(|r| crate::device_access::device_access_json(r, now)["state"].as_str().unwrap_or("").to_string())
                 .filter(|st| st == "expired" || st == "lapsed");
             let own_ended_here = own_ended
                 .as_ref()
@@ -572,23 +572,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 "no access (revoked)".to_string()
             } else if sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)) {
                 "no access (removed by your owner)".to_string()
-            } else if let Some(p) = sibling_pub {
-                let mut sib_caps = vec!["transfer".to_string()];
-                sib_caps.extend(caps.iter().cloned());
-                // Owner grants: only those this device's fleet.owner_grants lets
-                // apply count; the rest are named as held but not applied.
-                let store = crate::devices_store::store();
-                let (applied, held_only) = store.fleet_grant_caps_split(&p, now);
-                sib_caps.extend(applied);
-                let mut row = format!("your device · {}", device_caps_summary(&sib_caps, tier));
-                if !held_only.is_empty() {
-                    row.push_str(&format!(
-                        " · {} not applied: fleet.owner_grants={}",
-                        held_only.join(", "),
-                        store.owner_grant_policy().as_str()
-                    ));
-                }
-                row
+            } else if sibling_pub.is_some() {
+                format!("your device · {}", device_caps_summary(&caps, tier))
             } else if let Some(own) = own_ended_here {
                 own_access_expired_label(own.expires)
             } else if let Some(st) = &ended {

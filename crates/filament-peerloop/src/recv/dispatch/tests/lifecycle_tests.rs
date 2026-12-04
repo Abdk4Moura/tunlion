@@ -27,7 +27,6 @@ async fn invalid_receive_with(
         None,
         false,
         None,
-        ShellPolicy::Granted,
         None,
         false,
         filament_transport::TransportContext::default(),

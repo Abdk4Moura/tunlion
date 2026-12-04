@@ -51,7 +51,6 @@ pub(super) struct RunArgs<'a> {
     pub(super) remember: Option<String>,
     pub(super) daemon: bool,
     pub(super) output: Option<String>,
-    pub(super) shell_policy: ShellPolicy,
     pub(super) shell_user: Option<String>,
     #[cfg(unix)]
     pub(super) no_proxy_fallback: bool,
@@ -60,7 +59,6 @@ pub(super) struct RunArgs<'a> {
     pub(super) stop: &'a crate::driver::Cancellation,
     pub(super) to_stdout: bool,
     pub(super) my_uid: String,
-    pub(super) l2_launch: bool,
     pub(super) quiet_window: Duration,
     pub(super) fleet_offer_grace: Duration,
     pub(super) fleet_trace: Option<PathBuf>,

@@ -35,7 +35,7 @@ COMMANDS
     expose <port>          publish a local port on your mesh address
     mount <device> <dir> [local]  mount a remote folder over the mesh
   Serve
-    up                     serve: receive, mount (run attached; shell with --shell)
+    up                     serve: receive, mount, shell (run attached)
     up --install           the same, always-on (autostart at logon)
     up --detach            the same, detached in the background (no service manager)
     down                   stop the daemon
@@ -50,8 +50,6 @@ COMMANDS
     keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
     dashboard              devices, people, codes and asks in your browser
-    promote / demote       move a device a step: cut off, paired, your device, + shell
-    grant / revoke         give or take one capability on a device
     add --for runner       a temporary key for a CI or borrowed box; it runs `tunlion join <file>` (--reuse N for several)
     status                 what the daemon is doing / recently received
   Mesh
@@ -191,7 +189,7 @@ pub(crate) struct Cli {
     /// Independent of TTY: a pipe still gets human text unless --json is set.
     #[arg(long, global = true)]
     pub(crate) json: bool,
-    /// Auto-confirm prompts: down, reset, revoke, demote, devices
+    /// Auto-confirm prompts: down, reset, devices
     /// forget, unmount, unexpose, set --reset, add --for with remote
     /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead. On join it means no questions at all: join now and
@@ -469,7 +467,7 @@ pub(crate) enum Cmd {
         /// again, here or by the running receiver: the name it was made for,
         /// or its id from `tunlion devices --json`. At a terminal with no name,
         /// pick one. Devices that already joined with it keep their access;
-        /// cut one off with `tunlion demote <device> --to cut`.
+        /// cut one off with `tunlion devices forget <device>`.
         #[arg(
             long,
             value_name = "NAME",
@@ -519,12 +517,6 @@ pub(crate) enum Cmd {
     /// lapses you. A joined device's end-of-life verb.
     #[command(hide = true)]
     Depart,
-    /// Read-only checks for an operator; not a stable interface.
-    #[command(hide = true)]
-    Debug {
-        #[command(subcommand)]
-        action: DebugAction,
-    },
     // ── Devices ─────────────────────────────────────────────────────
     /// List known devices (trusted for --to and auto-accept)
     #[command(next_help_heading = "Devices")]
@@ -534,11 +526,6 @@ pub(crate) enum Cmd {
         /// Machine-readable JSON (for scripts): [{name, channel, caps}].
         #[arg(long)]
         json: bool,
-        /// What each device can do to this machine, and until when: one row per
-        /// capability with its source, expiry and whether the gate honours it
-        /// right now. Give a device name to show just that device. Read-only.
-        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DEVICE")]
-        caps: Option<String>,
     },
     /// Always-on receiver: trusted known devices only, invisible to strangers
     Up {
@@ -590,23 +577,6 @@ pub(crate) enum Cmd {
         /// `-` for stdin.
         #[arg(long, value_name = "PATH")]
         auth_key_file: Option<PathBuf>,
-        /// Serve a shell to ANY paired (proof-verified) device, with no per-device
-        /// `grant`: `tunlion shell <this>` (interactive), `tunlion exec <this> -- cmd`
-        /// (one command) and `tunlion shell <this> --ssh` (real ssh). Enables the
-        /// tunnel acceptor too (forward/netcat), so TUNLION_L2=1 is not needed.
-        /// Strangers still can't get in (pairing is required). On Unix, without
-        /// --shell-user the shell runs as you, so this also needs --i-know. On
-        /// Windows, this serves the linked medium token (never the Administrator
-        /// token, and never a fallback when there is no linked token); add
-        /// --i-know to allow an owner-equivalent fallback. --shell-user is
-        /// refused there.
-        /// To allow single devices instead: `tunlion grant <device> shell`.
-        #[arg(long)]
-        shell: bool,
-        /// Like --shell but ONLY for these devices (comma-separated petnames);
-        /// every other device still needs an explicit `grant <dev> shell`.
-        #[arg(long, value_name = "DEVICES")]
-        shell_only: Option<String>,
         /// The shell program to spawn for PTY sessions (overrides platform default).
         /// Can carry args: `--shell-program "bash -l"`, `"pwsh -NoLogo"`.
         /// Persistent: use `tunlion set shell-program "<program>"` for the daemon.
@@ -899,84 +869,6 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Grant a known device a capability (deny-by-default). `shell` permits
-    /// seamless `tunlion shell --ssh` into THIS machine, a separate consent from
-    /// file transfer; pairing alone never yields a shell.
-    ///
-    /// `tunlion grant <device> <capability>`, or `tunlion grant --tag <tag>
-    /// <capability>` to grant every device carrying that tag. `--for 7d` sets
-    /// when it ends (`--for never` for no end).
-    Grant {
-        /// Known device (petname). Omit it when --tag is given.
-        #[arg(value_name = "DEVICE")]
-        device: Option<String>,
-        /// Capability to grant (e.g. `shell`, or `route:10.0.0.0/24`)
-        #[arg(value_name = "CAPABILITY")]
-        capability: Option<String>,
-        /// Target a tag instead of a device
-        #[arg(long)]
-        tag: Option<String>,
-        /// Grant to the device's USER key instead: every device that user has
-        /// certified receives it (for your own fleet, that is every device).
-        #[arg(long, conflicts_with = "tag")]
-        user: bool,
-        /// Owner device only: grant it on ANOTHER of your devices instead of
-        /// this one. Signed by your owner key and delivered to that device; it
-        /// applies there to DEVICE as a device of yours, and a deny recorded on
-        /// that device still wins. `tunlion grant laptop shell --on server`.
-        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["tag", "user"])]
-        on: Option<String>,
-        /// When this access ends: a duration from now (30m, 1h, 7d) or
-        /// `never`. An earlier end applies at once. A later end, or never,
-        /// applies when the access is to this device; with --on it is that
-        /// device's to give, so it is refused and nothing changes. On an
-        /// invited device this moves its invitation end. Known limit: a
-        /// daemon run with blanket `up --shell` admits every device to shell
-        /// whatever end is set (#244); give shell per device instead.
-        #[arg(long = "for", value_name = "DURATION", conflicts_with_all = ["tag", "user"])]
-        for_: Option<String>,
-    },
-    /// Revoke one capability from a known device. To move a device a whole
-    /// step (cut off, paired, your device, your device + shell), use
-    /// `tunlion demote` / `tunlion promote`.
-    Revoke {
-        /// Known device (petname)
-        device: String,
-        /// Capability to revoke (e.g. `shell`)
-        capability: Option<String>,
-        /// Revoke a user-wide grant (one made with `grant --user`), which
-        /// removes it from every device of that user.
-        #[arg(long)]
-        user: bool,
-        /// Owner device only: withdraw a grant made with `grant --on DEVICE`.
-        #[arg(long, value_name = "DEVICE", conflicts_with = "user")]
-        on: Option<String>,
-    },
-    /// Move a device one step up its ladder: cut off > paired > your device >
-    /// your device + shell. `--to` jumps. At a terminal with no device, pick
-    /// one. Someone else's device moves through capability presets instead.
-    Promote {
-        /// Known device (petname); omit at a terminal to pick one
-        device: Option<String>,
-        /// Jump to a rung: cut, paired, device or shell
-        #[arg(long, value_name = "RUNG")]
-        to: Option<String>,
-        /// Machine-readable JSON result
-        #[arg(long)]
-        json: bool,
-    },
-    /// Move a device one step down its ladder: your device + shell > your
-    /// device > paired > cut off. `--to cut` cuts it off now.
-    Demote {
-        /// Known device (petname); omit at a terminal to pick one
-        device: Option<String>,
-        /// Jump to a rung: cut, paired, device or shell
-        #[arg(long, value_name = "RUNG")]
-        to: Option<String>,
-        /// Machine-readable JSON result
-        #[arg(long)]
-        json: bool,
-    },
     /// Mount a remote directory over Tunlion's native filesystem protocol.
     /// Read-only is the default; the remote share root and grant remain authoritative.
     Mount {
@@ -1113,15 +1005,8 @@ pub(crate) enum Cmd {
     },
     /// Open a shell on a device.
     ///
-    // #234: this said "The peer must explicitly authorize shell", which reads as
-    // per-device and is why `up --shell` surprised people: one flag on the
-    // acceptor admits every paired device, present and future. The behaviour is
-    // deliberate (see ShellPolicy::All); the sentence describing it was not.
-    // Rationale lives here, in a comment. The doc line below is what a user
-    // reads, so it states the two ways in and nothing else.
-    /// Default: Tunlion's native PTY. The peer must authorize shell, either
-    /// per-device with `grant <device> shell`, or for every paired device at
-    /// once by serving `up --shell` (use `up --shell-only a,b` to scope it).
+    /// Default: Tunlion's native PTY. The peer must hold a grant to open a
+    /// shell there (owner devices are closed to shell unless opened locally).
     /// With `--ssh`: runs your real ssh over the data channel via ProxyCommand
     /// (reuses your keys, known_hosts, and ~/.ssh/config).
     Shell {
@@ -1287,19 +1172,6 @@ pub(crate) enum IdAction {
         /// Read recovery words from an already-open file descriptor.
         #[arg(long, value_name = "FD", conflicts_with = "words_file")]
         words_fd: Option<i32>,
-    },
-}
-
-/// `tunlion debug ...`: read-only operator checks.
-#[derive(Subcommand)]
-pub(crate) enum DebugAction {
-    /// For every device and capability, what the gates allow now under the
-    /// earliest-end rule and under the rule before it, and each side's end.
-    /// Reads devices.json and caps.json; writes nothing.
-    GateDiff {
-        /// One JSON line instead of the text report
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1719,52 +1591,6 @@ mod tests {
         assert!(!names.iter().any(|n| n == "down"));
     }
 
-    /// `grant --tag <tag> <capability>` works as the help says: the device is
-    /// optional with --tag (it was a required positional, so the documented
-    /// form was a parse error).
-    #[test]
-    fn grant_takes_a_tag_instead_of_a_device() {
-        use crate::dispatch::grant_operands;
-        let get = |words: &[&str]| match parse(words).expect("parses").cmd {
-            Some(crate::Cmd::Grant { device, capability, tag, .. }) => (device, capability, tag),
-            _ => unreachable!(),
-        };
-        let (d, c, t) = get(&["grant", "--tag", "ci", "shell"]);
-        assert_eq!(grant_operands(d, c, t.as_deref()).unwrap(), (None, "shell".to_string()));
-        let (d, c, t) = get(&["grant", "laptop", "shell"]);
-        assert_eq!(
-            grant_operands(d, c, t.as_deref()).unwrap(),
-            (Some("laptop".to_string()), "shell".to_string())
-        );
-        let (d, c, t) = get(&["grant", "laptop"]);
-        assert!(grant_operands(d, c, t.as_deref()).is_err(), "a device grant needs a capability");
-        let (d, c, t) = get(&["grant", "--tag", "ci", "laptop", "shell"]);
-        assert!(grant_operands(d, c, t.as_deref()).is_err(), "--tag with a device is ambiguous");
-    }
-
-    /// `grant hostA port:8000` gets one answer on every device: `port` is not a
-    /// capability, and the fix is `expose 8000`. Valid specs still pass, so
-    /// the joined-device advice (which runs after this check) only ever names a
-    /// spec the owner's machine will accept.
-    #[test]
-    fn grant_spec_is_checked_before_any_advice() {
-        use crate::dispatch::validate_grant_spec;
-        let e = validate_grant_spec("port:8000").unwrap_err().to_string();
-        assert!(e.contains("not a capability"), "{e}");
-        assert!(e.contains("tunlion expose 8000"), "{e}");
-        assert!(!e.contains("tunlion grant"), "never suggest the refused spec: {e}");
-        for valid in crate::capability::CANONICAL_CAPABILITIES {
-            assert!(e.contains(valid), "the valid list must name {valid}: {e}");
-        }
-        let e = validate_grant_spec("port").unwrap_err().to_string();
-        assert!(e.contains("tunlion expose <port>"), "{e}");
-        assert!(validate_grant_spec("bogus").unwrap_err().to_string().contains("unknown capability"));
-        assert!(validate_grant_spec("route").is_err(), "route needs a prefix");
-        for ok in ["shell", "transfer", "mount", "route:10.0.0.0/24"] {
-            assert!(validate_grant_spec(ok).is_ok(), "{ok} must stay valid");
-        }
-    }
-
     /// The global -y help names `down`, which refuses without it from a pipe.
     #[test]
     fn yes_help_names_the_commands_that_need_it() {
@@ -1776,7 +1602,7 @@ mod tests {
             .and_then(|a| a.get_long_help().or(a.get_help()))
             .expect("--yes has help")
             .to_string();
-        for verb in ["down", "reset", "revoke", "unmount", "unexpose", "set --reset"] {
+        for verb in ["down", "reset", "unmount", "unexpose", "set --reset"] {
             assert!(help.contains(verb), "-y help does not mention {verb}: {help}");
         }
     }

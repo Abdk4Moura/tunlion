@@ -970,8 +970,6 @@ pub struct StoreView {
     pub devices: Vec<(String, String)>,
     pub revoked_records: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// Whether the capability engine is authoritative (a config read).
-    pub cap_authoritative: bool,
     /// What identity resolution reads, per paired device name, when the read
     /// was made for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
@@ -1000,7 +998,6 @@ impl StoreView {
             devices,
             revoked_records,
             fleet_rv_present: host.fleet_rv_present(),
-            cap_authoritative: host.cap_authoritative(),
             identity: None,
             files: None,
         }
@@ -1281,6 +1278,10 @@ impl Conn {
 
     pub fn set_access_cache(&mut self, cache: crate::access_store::SharedAccessStore) {
         self.access_cache = cache;
+    }
+
+    pub fn access_cache(&self) -> &crate::access_store::SharedAccessStore {
+        &self.access_cache
     }
 
     pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {

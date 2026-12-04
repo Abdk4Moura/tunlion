@@ -16,10 +16,9 @@
 //!     served stream runs. The host names the cut and its exact reason; an inert
 //!     host has no opinion, and an unidentified peer (`idev == None`) is never
 //!     cut here.
-//!   * `live_capability_cut` is asked only when `live_session_cut` found
-//!     nothing: the grant the stream rides may have been revoked under it (a
-//!     live ssh session whose `shell` grant is withdrawn), and that withdrawal
-//!     is a capability question, not a certificate or deadline one.
+//!   * a stream admitted by the access engine carries its question
+//!     ([`StreamRecheck`]) and asks it again on the same tick: a stream ends
+//!     when the engine no longer allows it.
 //!
 //! Everything else is pure policy over the `Transport` trait. Nothing in this
 //! file calls back into the CLI.
@@ -984,6 +983,22 @@ async fn dc_to_socket<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// The access question a served stream was admitted on, asked again while it
+/// lives.
+#[derive(Clone)]
+pub struct StreamRecheck {
+    pub cache: crate::access_store::SharedAccessStore,
+    pub ask: tunlion_access::Ask,
+}
+
+impl StreamRecheck {
+    /// The close reason when the engine no longer allows this stream.
+    pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
+        let v = crate::access_gate::decide_for(host, &self.cache, idev, &self.ask);
+        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, "forward", None).reason)
+    }
+}
+
 /// Wire a connected socket to stream `sid` whose inbound pipe (`rx`) is already
 /// registered. Spawns the write pump, stores the read pump's abort handle so
 /// teardown can wake it, and runs the read pump to completion. On exit, drops
@@ -1000,6 +1015,9 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // `None` for the warm/initiator bridges, which do not gate the peer's
     // liveness.
     idev: Option<[u8; 32]>,
+    // The access question this stream was admitted on, re-asked on every
+    // revocation tick: a stream ends when the engine no longer allows it.
+    recheck: Option<StreamRecheck>,
 ) {
     // Caller sets TCP_NODELAY where applicable (a unix socket has none); split
     // generically so the same plumbing serves a TcpStream OR a local UnixStream
@@ -1100,11 +1118,8 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 // it, the same way the pty and exec loops recheck their
                 // TerminalSessionScope. The session check keeps its reason
                 // precedence: forget/revoke/expiry above.
-                if let Some(reason) = mux
-                    .host
-                    .live_capability_cut(idev.as_ref(), filament_cap::capability::CAP_SHELL)
-                {
-                    hooks::critical("l2: peer's shell capability withdrawn, closing the live stream");
+                if let Some(reason) = recheck.as_ref().and_then(|r| r.withdrawn(mux.host.as_ref(), idev)) {
+                    hooks::critical("l2: the peer's access for this stream was withdrawn, closing it");
                     revoked_reason = Some(reason);
                     if let Some(r) = reader.take() { r.abort(); }
                     writer.abort();
@@ -1166,13 +1181,12 @@ impl Mux {
     pub async fn accept_control(
         &self,
         v: &Value,
-        trusted: bool,
         allow_nonloopback: bool,
     ) -> OpenVerdict {
-        // With `forward-server` off, the `l2-open` arm is compiled out and these
-        // two inputs are unused; keep the signature stable and silence the lint.
+        // With `forward-server` off, the `l2-open` arm is compiled out and this
+        // input is unused; keep the signature stable and silence the lint.
         #[cfg(not(feature = "forward-server"))]
-        let _ = (trusted, allow_nonloopback);
+        let _ = allow_nonloopback;
         match v["type"].as_str() {
             #[cfg(feature = "forward-server")]
             Some("l2-open") => {
@@ -1192,20 +1206,9 @@ impl Mux {
                     }
                     acc.insert(sid, ());
                 }
-                // ---- CAPABILITY GATE (placeholder; see TODO below) ----
-                // Today: the peer must be a remembered/trusted device (its
-                // pair-proof verified on this link, main.rs ~3111). That is the
-                // coarse stand-in for L1-a's per-cap model.
-                if !trusted {
-                    return OpenVerdict::Deny { sid, err: "denied" };
-                }
-                // TODO(L1-a caps): replace the bare `trusted` check above with the
-                // real capability decision once l1-a-pake merges. L1-a gives each
-                // device a record {name, secret, caps[]}; here we must require the
-                // `forward` cap (and `shell` for port 22) carried/proved in
-                // `v["cap"]` and bound to the DTLS fingerprints, deny-by-default.
-                // The whole L2 acceptor stays OFF unless TUNLION_L2=1 (opt-in).
-
+                // Who may open was decided by the access engine before this
+                // (`l2::forward::admit_forward_open`); the mux only applies the
+                // target, port and capacity rules.
                 let host = v["host"].as_str().unwrap_or("127.0.0.1").to_string();
                 let port = v["rport"]
                     .as_u64()
@@ -1297,6 +1300,7 @@ impl Mux {
         port: u16,
         rx: mpsc::Receiver<PipeItem>,
         idev: Option<[u8; 32]>,
+        recheck: Option<StreamRecheck>,
     ) {
         // The dial itself is the host's: a peer asked for a local socket, and
         // only the host may open one. With `forward-server` off, no dial
@@ -1321,7 +1325,7 @@ impl Mux {
                     .transport
                     .send_control(&json!({ "type": "l2-open-ack", "sid": sid, "credit": 0 }))
                     .await;
-                serve_stream(self.clone(), sid, sock, rx, true, None, idev).await;
+                serve_stream(self.clone(), sid, sock, rx, true, None, idev, recheck).await;
                 self.accepted.lock().await.remove(&sid);
             }
             Err(e) => {
@@ -1517,25 +1521,14 @@ mod tests {
         }
     }
 
-    /// A host whose two live re-checks the test controls: the certificate/
-    /// deadline cut (`live_session_cut`) and the capability cut
-    /// (`live_capability_cut`). The mux asks the first, then the second only
-    /// when the first found nothing. `capability_asked` records that order, and
-    /// `asked_actions` records exactly what the mux asked for.
+    /// A host whose certificate/deadline cut (`live_session_cut`) the test
+    /// controls.
     #[derive(Default)]
     struct TwoGateHost {
         cert_cut: StdMutex<Option<crate::host::LiveCut>>,
-        capability_cut: StdMutex<Option<String>>,
-        capability_asked: std::sync::atomic::AtomicBool,
-        asked_actions: StdMutex<Vec<String>>,
     }
 
     impl TwoGateHost {
-        fn with_capability(reason: &str) -> Arc<Self> {
-            let host = TwoGateHost::default();
-            *host.capability_cut.lock().unwrap() = Some(reason.to_string());
-            Arc::new(host)
-        }
         fn with_cert_cut(cause: LiveCutCause, reason: &str) -> Arc<Self> {
             let host = TwoGateHost::default();
             *host.cert_cut.lock().unwrap() = Some(crate::host::LiveCut {
@@ -1579,13 +1572,6 @@ mod tests {
         fn live_session_cut(&self, idev: Option<&[u8; 32]>) -> Option<crate::host::LiveCut> {
             idev.and_then(|_| self.cert_cut.lock().unwrap().clone())
         }
-        fn live_capability_cut(&self, idev: Option<&[u8; 32]>, action: &str) -> Option<String> {
-            idev?;
-            self.capability_asked
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.asked_actions.lock().unwrap().push(action.to_string());
-            self.capability_cut.lock().unwrap().clone()
-        }
         fn revoke_recheck_interval(&self) -> Duration {
             Duration::from_millis(1)
         }
@@ -1605,76 +1591,14 @@ mod tests {
         let (_client, socket) = tokio::io::duplex(64);
         let ended = tokio::time::timeout(
             bound,
-            serve_stream(mux.clone(), sid, socket, rx, true, None, Some([7; 32])),
+            serve_stream(mux.clone(), sid, socket, rx, true, None, Some([7; 32]), None),
         )
         .await
         .is_ok();
         (t, mux, ended)
     }
 
-    /// The defect this pins: a `shell` revoke has to end a stream that is
-    /// already established. `live_session_cut` reports nothing (the certificate
-    /// and invitation are intact), so the ticker's second question is the only
-    /// thing that can close it.
-    #[tokio::test]
-    async fn live_stream_closes_when_the_shell_capability_is_revoked() {
-        let reason = "shell revoked for 'peer' here";
-        let host = TwoGateHost::with_capability(reason);
-        let sid = L2_SID_BASE | 101;
-        let (t, mux, ended) = serve_until_terminal(host.clone(), sid, Duration::from_secs(5)).await;
-        assert!(ended, "a revoked shell capability must end the live stream");
-        assert_eq!(mux.live_streams().await, 0, "the stream must be retired");
-        let controls = t.controls.lock().unwrap();
-        assert!(
-            controls.iter().any(|v| v["type"] == "l2-close"
-                && v["sid"].as_u64() == Some(sid as u64)
-                && v["err"] == reason),
-            "the close must carry the capability reason, got: {controls:?}"
-        );
-        assert!(host.capability_asked.load(std::sync::atomic::Ordering::Relaxed));
-        let asked = host.asked_actions.lock().unwrap();
-        assert_eq!(asked.len(), 1, "the mux must ask once per tick it survives");
-        assert_eq!(asked[0], "shell", "the mux must ask for the capability the stream rides");
-        drop(asked);
-    }
 
-    /// An unrelated capability revoke (here `transfer`) changes no source the
-    /// shell stream rides: the ticker must not close a healthy stream.
-    #[tokio::test]
-    async fn live_stream_survives_an_unrelated_capability_revoke() {
-        use tokio::io::AsyncReadExt;
-        let host = Arc::new(TwoGateHost::default());
-        let t = MockTransport::new();
-        let mux = Mux::new(t.clone(), host.clone());
-        let sid = L2_SID_BASE | 102;
-        let rx = mux.register(sid).await.unwrap();
-        let (mut client, socket) = tokio::io::duplex(256);
-        let task = tokio::spawn(serve_stream(
-            mux.clone(),
-            sid,
-            socket,
-            rx,
-            true,
-            None,
-            Some([7; 32]),
-        ));
-        // Several recheck ticks, with the shell capability intact.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(mux.has_stream(sid).await, "an unrelated revoke closed the stream");
-        // The data plane still moves: an inbound frame reaches the local app.
-        mux.on_frame(sid, Bytes::from_static(b"PING")).await;
-        let mut got = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut got))
-            .await
-            .expect("the surviving stream still carries bytes")
-            .unwrap();
-        assert_eq!(&got, b"PING");
-        assert!(
-            t.controls.lock().unwrap().is_empty(),
-            "no close may be sent for a healthy stream"
-        );
-        task.abort();
-    }
 
     /// Reason precedence: forget/certificate revocation are decided by
     /// `live_session_cut` first, and the capability question is never allowed
@@ -1690,8 +1614,6 @@ mod tests {
             ),
         ] {
             let host = TwoGateHost::with_cert_cut(cause, reason);
-            // A capability cut is ALSO pending: it must not win.
-            *host.capability_cut.lock().unwrap() = Some("shell revoked for 'peer' here".into());
             let sid = L2_SID_BASE | 103;
             let (t, mux, ended) =
                 serve_until_terminal(host.clone(), sid, Duration::from_secs(5)).await;
@@ -1702,41 +1624,9 @@ mod tests {
                 controls.iter().any(|v| v["type"] == "l2-close" && v["err"] == reason),
                 "{cause:?} must close with '{reason}', got: {controls:?}"
             );
-            assert!(
-                !host.capability_asked.load(std::sync::atomic::Ordering::Relaxed),
-                "{cause:?}: the capability question must not be reached"
-            );
         }
     }
 
-    /// The no-revoke control: an intact capability survives its own recheck.
-    /// Without this, a ticker that closed every stream would pass the revoke
-    /// test above.
-    #[tokio::test]
-    async fn live_stream_with_an_intact_capability_is_not_closed() {
-        let host = Arc::new(TwoGateHost::default());
-        let t = MockTransport::new();
-        let mux = Mux::new(t.clone(), host);
-        let sid = L2_SID_BASE | 104;
-        let rx = mux.register(sid).await.unwrap();
-        let (_client, socket) = tokio::io::duplex(64);
-        let task = tokio::spawn(serve_stream(
-            mux.clone(),
-            sid,
-            socket,
-            rx,
-            true,
-            None,
-            Some([7; 32]),
-        ));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(mux.has_stream(sid).await, "the recheck closed an intact stream");
-        assert!(
-            t.controls.lock().unwrap().is_empty(),
-            "an intact capability must not send a close"
-        );
-        task.abort();
-    }
 
     /// INITIATOR-side warm exec routing: an ack/close reaches only the sid it
     /// names, a revocation reaches every in-flight exec on the link, and
@@ -1933,12 +1823,12 @@ mod tests {
         let ri = inert.register(sid).await.unwrap();
         tokio::join!(
             a.clone()
-                .dial_and_serve(sid, "127.0.0.1".into(), 9, ra, None),
+                .dial_and_serve(sid, "127.0.0.1".into(), 9, ra, None, None),
             b.clone()
-                .dial_and_serve(sid, "127.0.0.1".into(), 9, rb, None),
+                .dial_and_serve(sid, "127.0.0.1".into(), 9, rb, None, None),
             inert
                 .clone()
-                .dial_and_serve(sid, "127.0.0.1".into(), 9, ri, None),
+                .dial_and_serve(sid, "127.0.0.1".into(), 9, ri, None, None),
         );
         for (mux, transport, reason) in [
             (a, ta, "host-a"),
@@ -1966,8 +1856,8 @@ mod tests {
         let (_client_b, socket_b) = tokio::io::duplex(64);
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                serve_stream(a.clone(), sid, socket_a, ra, true, None, Some([1; 32])),
-                serve_stream(b.clone(), sid, socket_b, rb, true, None, Some([1; 32])),
+                serve_stream(a.clone(), sid, socket_a, ra, true, None, Some([1; 32]), None),
+                serve_stream(b.clone(), sid, socket_b, rb, true, None, Some([1; 32]), None),
             );
         })
         .await
@@ -2118,7 +2008,7 @@ mod tests {
         // Fill to the cap with accepted opens (they register pipes).
         for i in 0..MAX_STREAMS_PER_LINK as u32 {
             let sid = L2_SID_BASE | (i + 1);
-            match mux.accept_control(&open_msg(sid), true, false).await {
+            match mux.accept_control(&open_msg(sid), false).await {
                 OpenVerdict::Accept { .. } => {}
                 other => panic!(
                     "expected Accept under cap, got {:?}",
@@ -2129,7 +2019,7 @@ mod tests {
         assert_eq!(mux.live_streams().await, MAX_STREAMS_PER_LINK);
         // One more must be denied with the cap error, leaving the table unchanged.
         let over = L2_SID_BASE | 9999;
-        match mux.accept_control(&open_msg(over), true, false).await {
+        match mux.accept_control(&open_msg(over), false).await {
             OpenVerdict::Deny { sid, err } => {
                 assert_eq!(sid, over);
                 assert_eq!(err, "too many streams");
@@ -2310,7 +2200,7 @@ mod tests {
         assert_eq!(mux.live_streams().await, 1);
 
         // A peer now opens an l2 forward naming the SAME sid.
-        match mux.accept_control(&open_msg(sid), true, false).await {
+        match mux.accept_control(&open_msg(sid), false).await {
             OpenVerdict::Deny { sid: dsid, err } => {
                 assert_eq!(dsid, sid);
                 assert_eq!(err, "sid in use");
@@ -2379,7 +2269,7 @@ mod tests {
         let sid = L2_SID_BASE | 11;
         let rx = mux.register(sid).await.expect("fresh sid registers");
         mux.clone()
-            .dial_and_serve(sid, "127.0.0.1".to_string(), 9, rx, None)
+            .dial_and_serve(sid, "127.0.0.1".to_string(), 9, rx, None, None)
             .await;
         {
             let controls = t.controls.lock().unwrap();
@@ -2466,6 +2356,7 @@ mod tests {
             server_side,
             rx,
             true,
+            None,
             None,
             None,
         ));

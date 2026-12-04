@@ -204,19 +204,6 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
         Cmd::Doctor { device, watch, repeat, timeout, json } => {
             Cmd::Doctor { device: opt(device, &mut known)?, watch, repeat, timeout, json }
         }
-        Cmd::Grant { device, capability, tag, user, on, for_ } => {
-            // With --tag the single positional is the capability, not a device.
-            let device = if tag.is_some() { device } else { opt(device, &mut known)? };
-            // `--on <target>` names a device too (the owner grants ON it).
-            let on = opt(on, &mut known)?;
-            Cmd::Grant { device, capability, tag, user, on, for_ }
-        }
-        Cmd::Revoke { device, capability, user, on } => {
-            let on = opt(on, &mut known)?;
-            Cmd::Revoke { device: resolve_arg_in(&device, &known())?, capability, user, on }
-        }
-        Cmd::Promote { device, to, json } => Cmd::Promote { device: opt(device, &mut known)?, to, json },
-        Cmd::Demote { device, to, json } => Cmd::Demote { device: opt(device, &mut known)?, to, json },
         Cmd::Backup { peer, source, dest, exclude, dry_run, delete, options } => {
             let peer = resolve_arg_in(&peer, &known())?;
             Cmd::Backup { peer, source, dest, exclude, dry_run, delete, options }
@@ -229,11 +216,7 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;
             Cmd::Expose { port, to, peer, list, off }
         }
-        Cmd::Devices { action, json, caps } => {
-            let caps = match caps {
-                Some(c) if !c.is_empty() => Some(resolve_arg_in(&c, &known())?),
-                other => other,
-            };
+        Cmd::Devices { action, json } => {
             let action = match action {
                 Some(DevicesAction::Forget { name }) => {
                     Some(DevicesAction::Forget { name: resolve_arg_in(&name, &known())? })
@@ -248,7 +231,7 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
                 }),
                 None => None,
             };
-            Cmd::Devices { action, json, caps }
+            Cmd::Devices { action, json }
         }
         Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft } => {
             let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;

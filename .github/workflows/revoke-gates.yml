@@ -42,10 +42,6 @@
 # a real two-machine run, where renewal and a proof re-drive carried a guest
 # minutes past its invitation and forward ignored the end entirely.
 #
-# Also carries grant-for-gates: `grant <device> <cap> --for` sets the end of
-# access that already exists. The same held-session proof as invite-expiry
-# for an earlier end, and a later end through --on must not extend access.
-#
 # Also carries invite-withdraw-gates: `tunlion add --withdraw` disarms an
 # outstanding invitation. A claim with the withdrawn key is refused by the
 # RUNNING owner daemon, again after a restart, and from a 0.9.1 joiner, while
@@ -73,11 +69,9 @@ on:
       - 'cli/tests/exec-gates.sh'
       - 'cli/tests/sync-gates.sh'
       - 'cli/tests/fleet-cert-gates.sh'
-      - 'cli/tests/shell-posture-gates.sh'
       - 'cli/tests/forward-refusal-gates.sh'
       - 'cli/tests/revocation-live-gates.sh'
       - 'cli/tests/invite-expiry-gates.sh'
-      - 'cli/tests/grant-for-gates.sh'
       - 'cli/tests/approve-widen-gates.sh'
       - 'cli/tests/access-length-gates.sh'
       - 'cli/tests/ask-tty-gates.sh'
@@ -234,10 +228,6 @@ jobs:
             [cli/tests/mount-revoke-gates.sh]=4
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
             [cli/tests/l2-revoke-gates.sh]=4
-            # 4 = gates A/B/C + the setup-grant slot. The grant those gates
-            # depend on was never checked and in fact fails for the vouched
-            # record; the slot reports it (KNOWN-RED today, counted here).
-            [cli/tests/shell-posture-gates.sh]=4
             # 7 = A-D2 + E (one explanation, every refused connection counted) +
             # F (a daemon with no link to the peer does not claim ready).
             [cli/tests/forward-refusal-gates.sh]=7
@@ -250,16 +240,6 @@ jobs:
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).
             [cli/tests/invite-expiry-gates.sh]=17
-            # 21 = L0/L1 (a later end on this device's own access applies, and
-            # the guest works past its original end) + N1 (never is refused for
-            # an invited device) + D1 (a revoke stands) + E0 + the C0 alive
-            # control + E1..E7 (an earlier end cuts held exec and forward and
-            # refuses every new entry point; a later end cannot revive it) +
-            # B0..B3 (through --on a later end needs the target's consent and
-            # does not extend the access) + O1 (a local end cannot shorten an
-            # owner grant) + BC0 and B4/B5 (an exec and a shell held on the
-            # target are closed after the end).
-            [cli/tests/grant-for-gates.sh]=21
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
             # one changes nothing). 12: A5-A11 + A7b (bare approve grants the
@@ -306,11 +286,9 @@ jobs:
               SHARD_GATES=(
                 cli/tests/mount-revoke-gates.sh
                 cli/tests/l2-revoke-gates.sh
-                cli/tests/shell-posture-gates.sh
                 cli/tests/forward-refusal-gates.sh
                 cli/tests/revocation-live-gates.sh
                 cli/tests/invite-expiry-gates.sh
-                cli/tests/grant-for-gates.sh
                 cli/tests/approve-widen-gates.sh
                 cli/tests/access-length-gates.sh
                 cli/tests/ask-tty-gates.sh
@@ -404,24 +382,6 @@ jobs:
           set -uo pipefail
           g=cli/tests/sibling-shell-refusal-gates.sh
           want=15  # B 2, W 4x2, G1, GW x4
-          echo "gate tree: $(git rev-parse HEAD) ($g)"
-          code=0
-          out="$(timeout 600 bash "$g" 2>&1)" || code=$?
-          echo "$out"
-          got=$(printf '%s\n' "$out" | grep -cE '^(PASS|KNOWN-RED):' || true)
-          if [ "$code" -eq 124 ]; then echo "::error::$g HUNG (600s)"; exit 1; fi
-          if [ "$code" -ne 0 ]; then echo "::error::$g exited $code"; exit 1; fi
-          if [ "$got" -ne "$want" ]; then echo "::error::$g passed $got gates but $want were expected"; exit 1; fi
-          echo "$g: $got/$want gates passed"
-
-      - name: Run fleet trust gates
-        if: matrix.shard == 'fleet'
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/ci-test/tunlion
-        run: |
-          set -uo pipefail
-          g=cli/tests/fleet-trust-gates.sh
-          want=33  # 24 + fleet.owner_grants: KF1 (premise, refusal, log, view), KF2, KO (msg, refusal, exec, transfer)
           echo "gate tree: $(git rev-parse HEAD) ($g)"
           code=0
           out="$(timeout 600 bash "$g" 2>&1)" || code=$?

@@ -19,7 +19,7 @@ use crate::{
     cancelled, codeentry, devices_path, devices_store_v2,
     devices_upsert_atomic, direct, display_name, fleet, fleet_ui, fresh_secret, identity,
     interactive_allowed, load_owner_key, local_device_cert, local_device_cert_path,
-    looks_like_pake_code, merge_owner_cap_ops, mesh_enrolment, mk_uid, regex_lite_code, session,
+    looks_like_pake_code, mesh_enrolment, mk_uid, regex_lite_code, session,
     shutdown, store_provisional_identity, test_hooks, ui,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -52,29 +52,11 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
         &local_device_cert_path(),
         &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
     )?;
-    // The meeting point, and the owner-signed policy that makes it useful. Each
-    // op is verified against the owner key in the header, so this is a relay of
-    // the owner's decisions rather than trust in whoever transmitted them.
+    // The meeting point.
     if let Some(rv) = grant["fleet_rv"].as_str() {
         if let Err(e) = fleet::store_rv(rv) {
             ui::debug(&format!("fleet rendezvous secret not stored: {e}"));
         }
-    }
-    if let Some(hdr) = grant["cap_header"].as_object() {
-        let dir = crate::settings::config_dir();
-        let mut store = crate::capability::load_cap_store(&dir);
-        let already = store.iter().any(|e| {
-            e.get("type").and_then(|x| x.as_str()) == Some("cap_header")
-                && e["resource"].as_str() == Some("self")
-        });
-        if !already {
-            store.push(Value::Object(hdr.clone()));
-            let _ = crate::capability::save_cap_store(&dir, &store);
-        }
-    }
-    if let Some(ops) = grant.get("cap_ops").and_then(|v| v.as_array()) {
-        let added = merge_owner_cap_ops(ops);
-        ui::debug(&format!("mesh grant: merged {added} owner-signed ops"));
     }
     Ok(())
 }
@@ -834,7 +816,7 @@ pub(crate) fn shell_not_granted_hint(
     match grant_vs_ceiling(ceiling, "shell", false) {
         GrantVsCeiling::AlreadyCovered => None,
         GrantVsCeiling::Proceed => Some(format!(
-            "shell was not granted; to allow a terminal later:  tunlion grant {} shell",
+            "shell was not granted to {}; its owner can grant one later with owner proof (tunlion pending add grant)",
             crate::refusal::word(name)
         )),
         GrantVsCeiling::OutsideCeiling => {
@@ -1701,7 +1683,7 @@ async fn pair_with_purpose(
                             if crate::device_view::device_record_revoked(&n) {
                                 bail!(
                                     "{n} paired, but it is REVOKED on this device, so it stays refused. \
-                                     To let it back in:  tunlion promote {}",
+                                     To let it back in, forget it and pair again:  tunlion devices forget {}",
                                     crate::refusal::word(&n)
                                 );
                             }
@@ -2741,11 +2723,10 @@ mod promise_tests {
         };
         let caps = default_device_ceiling();
 
-        // An owner's own device: no ceiling binds it, so `grant` proceeds and
-        // the hint says exactly that command.
+        // An owner's own device: no ceiling binds it, so a grant is the way,
+        // made with owner proof.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
-        let argv = parse(&hint, "tunlion grant");
-        assert_eq!(argv, ["tunlion", "grant", "p5-b", "shell"]);
+        assert!(hint.contains("tunlion pending add grant"), "{hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,

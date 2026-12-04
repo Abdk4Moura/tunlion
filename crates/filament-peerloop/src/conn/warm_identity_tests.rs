@@ -205,20 +205,6 @@ impl HostServices for TestHost {
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
     }
-    fn device_capability_denied(&self, name: &str, capability: &str) -> bool {
-        capability == "transfer"
-            && self.denied_transfer.iter().any(|n| n.eq_ignore_ascii_case(name))
-    }
-    fn device_allows(&self, _name: &str, capability: &str) -> bool {
-        self.transfer_allowed && capability == "transfer"
-    }
-    fn device_ceiling(&self, name: &str) -> Vec<String> {
-        self.ceilings
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, caps)| caps.clone())
-            .unwrap_or_default()
-    }
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         self.principal_ceilings
             .iter()
@@ -533,21 +519,6 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut removed_conn, _far, _rx) = test_conn_with_host(removed_host).await;
     removed_conn.links.insert(pid.to_string(), lan_link(pid));
     assert!(removed_conn.link_peer_name(pid).is_none());
-
-    // A live record that DENIES transfer still routes (routing is not
-    // permission) but must not earn the daemon's baseline auto-consent or a
-    // ceiling from the record.
-    let denied_host = Arc::new(TestHost {
-        devices: vec![("boxb".to_string(), "s1".to_string())],
-        denied_transfer: vec!["boxb".to_string()],
-        transfer_allowed: true,
-        ceilings: vec![("boxb".to_string(), vec!["transfer".to_string()])],
-        ..Default::default()
-    });
-    let (mut denied_conn, _far, _rx) = test_conn_with_host(denied_host).await;
-    denied_conn.links.insert(pid.to_string(), lan_link(pid));
-    assert!(warm_link_for(&denied_conn, "boxb").is_some());
-    assert_eq!(denied_conn.authenticated_lan_peer(pid), None);
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link

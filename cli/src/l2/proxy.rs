@@ -834,7 +834,7 @@ async fn serve_mesh_connect(
     match open_stream_verified_reason(&mux, dport, left).await {
         WarmOpen::Opened(sid, first, pipe) => {
             proto.ok(&mut sock).await?;
-            serve_stream(mux, sid, sock, pipe, true, Some(first), None).await;
+            serve_stream(mux, sid, sock, pipe, true, Some(first), None, None).await;
         }
         WarmOpen::Refused(reason) => proto.fail(&mut sock, mesh_fail_for_refusal(&reason)).await?,
         // No answer at all on a link we held: a zombie to a peer that is gone
@@ -880,7 +880,7 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
             WarmOpen::Opened(sid, first, rx_pipe) => {
                 activity.reachable();
                 activity.answered();
-                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None).await;
+                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None, None).await;
                 // The acceptor's `l2-close{err}` landed in `close_err` before the
                 // pipe was dropped (on_close orders it that way deliberately), so
                 // by the time serve_stream returns the reason is already there if

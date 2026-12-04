@@ -6,7 +6,7 @@
 //! docs/ui/OUTPUT.md. They were chosen around the codes that already existed
 //! and that gates assert, so none of those changed meaning:
 //!
-//!   3  unknown device      `sync`, `devices --caps` (sync-gates.sh gate F)
+//!   3  unknown device      `sync` (sync-gates.sh gate F)
 //!   4  denied              `sync` (sync-gates.sh gates D1/D2/I)
 //!   5  still on a relay    `reach --until-direct` (its --help says so)
 //!  10  daemon conflict     `up` over a running daemon with other settings
@@ -455,7 +455,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "up" => UP_CODES,
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
-        "init" | "add" | "join" | "pair" | "depart" | "enroll" | "grant" | "revoke" | "promote" | "demote" => PAIRING_CODES,
+        "init" | "add" | "join" | "pair" | "depart" | "enroll" | "grant" | "revoke" => PAIRING_CODES,
         "setup" | "owner" | "pending" | "key" | "keys" => ACCESS_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
@@ -930,16 +930,6 @@ mod tests {
     /// classified where it is raised rather than from its text.
     #[test]
     fn usage_errors_from_the_blind_run_exit_2() {
-        let unknown_cap = crate::capability::canonical_capability("port")
-            .map_err(crate::dispatch::grant_usage)
-            .unwrap_err();
-        assert_eq!(classify(&unknown_cap), ExitKind::Usage);
-        assert_eq!(classify(&unknown_cap).code(), 2);
-        let route = crate::capability::parse_grant_spec("route", &[0u8; 32])
-            .map_err(crate::dispatch::grant_usage)
-            .err()
-            .expect("route without a prefix must not parse");
-        assert_eq!(classify(&route), ExitKind::Usage);
         let missing = crate::send_cmd::missing_input(
             "nope.txt",
             &std::io::Error::from(std::io::ErrorKind::NotFound),

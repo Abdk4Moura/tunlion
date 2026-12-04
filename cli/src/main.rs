@@ -120,7 +120,6 @@ mod pair_cmd;
 /// One spelling rule for device names, and the forgiving lookup.
 mod device_names;
 /// `tunlion promote` / `tunlion demote`: one ladder for what a device may do.
-mod ladder;
 mod preconnect;
 mod access_ui;
 mod temporary_session;
@@ -170,13 +169,9 @@ pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
 /// Device lookups and views.
 mod device_view;
-mod device_perms;
 pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
-/// The pure `mount-open` decision inputs (capability + share-root confinement).
-#[cfg(feature = "mount-server")]
-mod mount_gate;
 /// Mount planning/implementation and reset.
 mod mount_cmd;
 pub(crate) use mount_cmd::{reset_cmd, resolve_mount_plan};
@@ -184,16 +179,11 @@ pub(crate) use mount_cmd::{reset_cmd, resolve_mount_plan};
 pub(crate) use mount_cmd::mount_fuse_cmd;
 /// Fleet helpers and mesh housekeeping.
 mod fleet_support;
-mod fleet_trust_cmd;
-mod gate_diff;
-mod grant_end;
 /// Forget and revoke, in effect in the running daemon.
 mod revocation_live;
 /// Used invitations, kept on disk apart from any device record.
 mod invite_burn;
-pub(crate) use fleet_support::{apply_reconfigure, ensure_self_genesis_header, fleet_certificate_warning, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_completed_streams, sweep_lapsed};
-#[cfg(test)]
-pub(crate) use fleet_support::fleet_certificate_warning_for;
+pub(crate) use fleet_support::{apply_reconfigure, fleet_identity_pending, fleet_indexed_name, fleet_route_ok, fleet_shaped_link, fleet_share_root, sweep_completed_streams, sweep_lapsed};
 /// Identity creation, joining and the state behind them.
 mod identity_flow;
 pub(crate) use identity_flow::{init_experience, join_cmd, local_device_cert, open_enrollment};
@@ -204,7 +194,7 @@ mod status_cmd;
 pub(crate) use status_cmd::{detach_up, delegated_device_state, mesh_enrolment, requests_cmd, status_cmd, tour_cmd};
 /// Identity, principal and capability state helpers.
 mod identity_state;
-pub(crate) use identity_state::{capability_list_summary, cert_revoked_for, certify_local_device, effective_principal_deadline, mark_lapsed_now, merge_owner_cap_ops, mint_capability, owner_cap_header, owner_signed_cap_ops, persisted_principal_for_cert, principal_ceiling_for, require_known_device, revoke_recheck_interval, sanitize_device_name, set_device_cert_revoked, set_device_revoked};
+pub(crate) use identity_state::{capability_list_summary, cert_revoked_for, certify_local_device, effective_principal_deadline, mark_lapsed_now, mint_capability, persisted_principal_for_cert, principal_ceiling_for, require_known_device, revoke_recheck_interval, sanitize_device_name, set_device_cert_revoked, set_device_revoked};
 /// Session, daemon and mount runtime helpers.
 mod runtime_support;
 pub(crate) use runtime_support::{add_pending_request, is_light_command, next_ev, read_owner_only_file, recover_identity, resolve_for_kind, spawn_session_pumps, stop_managed_service};
@@ -215,17 +205,16 @@ pub(crate) use runtime_support::unmount_fuse;
 mod l2_policy;
 /// Owner-only files, pidfile and small parsers.
 mod file_io;
-pub(crate) use file_io::{parse_duration_secs, parse_invitation, parse_mint_ttl, pidfile, read_owner_only_fd, write_owner_only_fd, write_owner_only_file, write_pidfile};
+pub(crate) use file_io::{parse_invitation, parse_mint_ttl, pidfile, read_owner_only_fd, write_owner_only_fd, write_owner_only_file, write_pidfile};
 /// Shared limits, wire constants and small types.
 mod shared_defs;
-pub(crate) use shared_defs::{DEFAULT_SERVER, DeadlineClock, FLEET_LINK_NAME, FORCE_INTERACTIVE, MAX_ATTEMPTS, MAX_PENDING, MAX_VERIFY_FAILS, MountPlan, NO_INTERACTIVE, NO_RELAY, PRINCIPAL_STATE_LAPSED, PRINCIPAL_STATE_REVOKED, PartMeta, PeerAuthz, PendingRequest, REJOIN_WINDOW, REPO, REQUEST_TTL_SECS, RecvState, STALL_MAX_REPAIRS, SendOutcome, ServiceManager, ShellPolicy, TtyGuard, VERIFY_PROBE_SID};
+pub(crate) use shared_defs::{DEFAULT_SERVER, DeadlineClock, FLEET_LINK_NAME, FORCE_INTERACTIVE, MAX_ATTEMPTS, MAX_PENDING, MAX_VERIFY_FAILS, MountPlan, NO_INTERACTIVE, NO_RELAY, PRINCIPAL_STATE_LAPSED, PRINCIPAL_STATE_REVOKED, PartMeta, PendingRequest, REJOIN_WINDOW, REPO, REQUEST_TTL_SECS, RecvState, STALL_MAX_REPAIRS, SendOutcome, ServiceManager, TtyGuard, VERIFY_PROBE_SID};
 #[cfg(test)]
 pub(crate) use shared_defs::HEAD_BYTES;
 /// Shell authority helpers and daemon/service probes.
 mod shell_support;
-pub(crate) use shell_support::{any_shell_grant, daemon_alive, daemon_running, require_shell_owner_ack, service_manager_for_pid, shell_argv, shell_grant_names, shell_root_note};
+pub(crate) use shell_support::{daemon_alive, daemon_running, service_manager_for_pid, shell_argv, shell_root_note};
 /// The single shell gate shared by pty-open and exec-open.
-mod shell_gate;
 /// Precise shell-class refusal codes and the remedy each one implies.
 mod refusal;
 #[cfg(test)]
@@ -236,10 +225,8 @@ mod crypto_atoms;
 mod policy;
 pub(crate) use policy::{cancelled, interactive_allowed, quiet_exit_window, relay_banner, relay_forbidden};
 pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, link_nonce, sha256_hex};
-#[cfg(test)]
-pub(crate) use shell_support::shell_grant_names_at;
-#[cfg(test)]
-pub(crate) use shell_support::any_shell_grant_at;
+/// What a known device may do here, as the access engine answers it.
+mod device_access;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
 use install_service::install_system_service;
@@ -247,14 +234,6 @@ use install_service::install_system_service;
 mod devices_store;
 pub(crate) use devices_store::{
     devices_load, devices_path, devices_upsert_atomic, upsert_peer_record, with_devices_mut,
-};
-/// Device-capability store and evaluation helpers.
-mod device_caps;
-#[cfg(test)]
-use device_caps::{device_allows_at, device_caps_at, device_caps_at_time};
-use device_caps::{
-    device_allows, device_capability_denied, device_set_cap, devices_remove,
-    issue_signed_bounded_grant, mark_bounded_cap_source,
 };
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
@@ -294,7 +273,7 @@ mod conn;
 /// importing its functions. See `crates/filament-peerloop/src/host.rs`.
 mod host_impl;
 pub(crate) use conn::Conn;
-use conn::{AdoptSource, Presence, Rung, owner_pub_for_resources};
+use conn::{AdoptSource, Presence, Rung};
 /// These names' last non-test user was the `impl Conn` that moved into `conn.rs`;
 /// this file's own tests still exercise them, so import them for test builds only.
 #[cfg(test)]
@@ -1007,7 +986,7 @@ fn enrollment_refusal(prior: &Value) -> Option<String> {
     let revoked = prior["certRevoked"].as_bool() == Some(true)
         || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
     if revoked {
-        Some("this device was revoked; the owner must run 'tunlion promote <name>' to allow it back".to_string())
+        Some("this device was revoked; the owner must forget it ('tunlion devices forget <name>') before it can join again".to_string())
     } else {
         None
     }
@@ -1191,8 +1170,6 @@ pub(crate) use dlog;
 
 
 
-// `ShellPolicy` and its methods live in filament_peerloop::shell_gate now
-// (issue #465), re-exported through shared_defs.
 
 
 
@@ -1314,7 +1291,17 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
 /// Does what `r.peer` already holds here settle the ask? Reads the device
 /// store (any route a grant arrived by is in it).
 pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
-    filament_peerloop::consent::ask_covered(r, crate::device_caps::existing_cap_end(&r.peer, &r.capability, now), now)
+    filament_peerloop::consent::ask_covered(r, access_held_until(&r.peer, &r.capability, now), now)
+}
+
+/// What the device named `name` holds here for `capability` (the request
+/// queue's word) right now, as the access engine answers it: `None` when
+/// nothing allows it, `Some(None)` with no end, `Some(Some(t))` until `t`.
+pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
+    let subject = device_cert_for(name)?.device_pub;
+    let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
+    let me = crate::overlay::overlay_pubkey_bytes().ok()?;
+    filament_peerloop::access_gate::held_until_in_dir(&crate::settings::config_dir(), me, subject, verb, now)
 }
 
 // The withdrawn status, the bar vocabulary and the refusal sentence moved to
@@ -1429,7 +1416,7 @@ fn request_entry(value: &Value) -> Option<fleet_ui::requests::RequestEntry> {
         asked_at: value["timestamp"].as_u64().unwrap_or(0),
         // Part of the ask already held (a shorter grant): say until when.
         holds_until: value["peer"].as_str().and_then(|peer| {
-            match crate::device_caps::existing_cap_end(peer, capability, crate::capability::now_secs()) {
+            match access_held_until(peer, capability, crate::capability::now_secs()) {
                 Some(Some(t)) => Some(t),
                 _ => None,
             }
@@ -1823,11 +1810,6 @@ fn invite_path_for(named: Option<&str>, kind: &str) -> std::path::PathBuf {
 
 
 
-// The gate's per-peer preamble (`PeerAuthz`, its ordering of inputs and the
-// parts() tuple) moved to filament_peerloop::shell_gate with the gate that
-// consumes it (issue #465). Re-exported so recv_cmd and ssh_ca keep importing
-// `crate::peer_authz` and the struct unchanged.
-pub(crate) use filament_peerloop::shell_gate::peer_authz;
 
 /// Does this positional look like a pairing code rather than a device name?
 ///
@@ -2077,25 +2059,6 @@ fn send_outcome(completed: usize, declined: usize) -> SendOutcome {
 
 
 
-/// Record a received byte interval [pos, pos+len) in the disjoint sorted range
-/// list, merging overlapping/adjacent intervals. Returns (delta_new_bytes, total_unique).
-/// Delta is the number of previously-unseen bytes added by this chunk.
-/// Total is the authoritative received count for multi-stream OOO reassembly.
-/// Optimized: binary search + incremental total via removed_total tracking.
-/// Build the live shell policy from the persistent settings (global `shell` +
-/// per-peer `shell on` overrides). Mirrors `up_cmd`'s startup construction so a
-/// `set shell ...` reconfigure lands the daemon in the same state a restart would.
-fn shell_policy_from_settings() -> ShellPolicy {
-    if settings::get_bool("shell", None) {
-        return ShellPolicy::All;
-    }
-    let peers = settings::peers_with("shell", "on");
-    if peers.is_empty() {
-        ShellPolicy::Granted
-    } else {
-        ShellPolicy::Only(peers.into_iter().collect())
-    }
-}
 
 
 

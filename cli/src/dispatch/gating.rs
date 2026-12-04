@@ -23,8 +23,6 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Addr { .. }
             | Cmd::Devices { action: None, .. }
             | Cmd::Skill { .. }
-            | Cmd::Promote { .. }
-            | Cmd::Demote { .. }
             | Cmd::Dashboard { .. }
             | Cmd::Requests { action: None }
             | Cmd::Setup { .. }

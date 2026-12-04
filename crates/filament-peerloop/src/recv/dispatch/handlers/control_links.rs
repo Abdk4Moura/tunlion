@@ -69,28 +69,6 @@ impl RecvLoop<'_> {
         let _ = conn.on_promote_control(&pid, &v).await;
     }
 
-    /// `Some("fleet-policy")`.
-    pub(in crate::recv::dispatch) fn on_fleet_policy(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            reads: StoreReads {
-                ref store_lane,
-                ..
-            },
-            ..
-        } = *self;
-        if let Some(ops) = v["ops"].as_array().filter(|ops| !ops.is_empty()) {
-            let (store, ops, pid) = (ports.store.clone(), ops.clone(), pid.clone());
-            store_lane.write(move || StoreDone::PolicyMerged {
-                new_ops: store.merge_owner_cap_ops(&ops),
-                pid,
-            });
-        }
-    }
 
     /// `Some("reach-ping")`.
     pub(in crate::recv::dispatch) async fn on_reach_ping(

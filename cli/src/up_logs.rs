@@ -13,9 +13,9 @@
 //! promoted for this move -- a private crate-root item is already visible to a
 //! descendant module like this one.
 use crate::{
-    ServiceManager, ShellPolicy, daemon_alive, detach_up, direct, dlog, drop_dir,
-    install_system_service, platform, recv_cmd, require_shell_owner_ack,
-    service_manager_for_pid, settings, shell_grant_names, shell_root_note, sshkeys, subnet_forward,
+    ServiceManager, daemon_alive, detach_up, direct, dlog, drop_dir,
+    install_system_service, platform, recv_cmd,
+    service_manager_for_pid, settings, shell_root_note, sshkeys, subnet_forward,
     ui, write_pidfile,
 };
 use anyhow::{Result, bail};
@@ -48,8 +48,6 @@ pub(crate) struct DaemonOpts {
     pub(crate) name_as: Option<String>,
     pub(crate) dir: Option<PathBuf>,
     pub(crate) userspace: bool,
-    pub(crate) shell: bool,
-    pub(crate) shell_only: Option<String>,
     pub(crate) shell_program: Option<String>,
     pub(crate) shell_user: Option<String>,
     pub(crate) i_know: bool,
@@ -71,8 +69,6 @@ impl DaemonOpts {
             // this process, before the daemon is spawned.
             auth_key: _,
             auth_key_file: _,
-            shell,
-            shell_only,
             shell_program,
             shell_user,
             i_know,
@@ -88,8 +84,6 @@ impl DaemonOpts {
             name_as: cli.name_as.clone(),
             dir: dir.clone(),
             userspace: *userspace,
-            shell: *shell,
-            shell_only: shell_only.clone(),
             shell_program: shell_program.clone(),
             shell_user: shell_user.clone(),
             i_know: *i_know,
@@ -120,10 +114,6 @@ impl DaemonOpts {
         if self.userspace {
             a.push("--userspace".into());
         }
-        if self.shell {
-            a.push("--shell".into());
-        }
-        val(&mut a, "shell-only", &self.shell_only);
         val(&mut a, "shell-program", &self.shell_program);
         val(&mut a, "shell-user", &self.shell_user);
         if self.i_know {
@@ -156,16 +146,12 @@ pub(crate) const SHELL_OWNER_ACK_ENV: &str = "TUNLION_SHELL_OWNER_ACK";
 /// will run with. `None` means REMOVE the variable.
 ///
 /// Derived from the flags and not from the current environment: an
-/// owner-equivalent ACK is a choice made by THIS invocation, and a daemon must
-/// not inherit one from whatever terminal (or parent `up`) started it. `--i-know`
-/// alone is not enough either: without `--shell`/`--shell-only` the policy stays
-/// `Granted` (only devices explicitly granted shell are served), so it never
-/// claims owner-equivalence.
-pub(crate) fn shell_privilege_env(
-    shell_enabled: bool,
-    i_know: bool,
-) -> [(&'static str, Option<&'static str>); 2] {
-    if shell_enabled && i_know {
+/// owner-equivalent ACK is a choice made by THIS invocation (`--i-know`), and a
+/// daemon must not inherit one from whatever terminal (or parent `up`) started
+/// it. Who may open a shell at all is the access engine's decision; this only
+/// says what an allowed shell runs as.
+pub(crate) fn shell_privilege_env(i_know: bool) -> [(&'static str, Option<&'static str>); 2] {
+    if i_know {
         [
             (SHELL_PRIVILEGE_ENV, Some("owner-equivalent")),
             (SHELL_OWNER_ACK_ENV, Some("1")),
@@ -184,8 +170,8 @@ pub(crate) fn shell_privilege_env(
 /// `spawn_detached`, which inherits this environment) and the Windows logon
 /// autostart (an HKCU Run entry that re-runs the same argv) -- either inherit
 /// it or re-derive it from the forwarded `--i-know`.
-fn apply_shell_privilege_env(shell_enabled: bool, i_know: bool) {
-    for (key, value) in shell_privilege_env(shell_enabled, i_know) {
+fn apply_shell_privilege_env(i_know: bool) {
+    for (key, value) in shell_privilege_env(i_know) {
         // SAFETY: this runs at the top of `up`, before the daemon is spawned or
         // starts serving, and `up` writes no other environment variable. (The
         // tokio runtime's worker threads already exist, so a library calling
@@ -238,8 +224,6 @@ pub(crate) async fn up_cmd(
     caps: &crate::UiCapability,
     auth_key: Option<zeroize::Zeroizing<String>>,
     relay: bool,
-    shell: bool,
-    shell_only: Option<String>,
     shell_program: Option<String>,
     shell_user: Option<String>,
     i_know: bool,
@@ -274,7 +258,6 @@ pub(crate) async fn up_cmd(
     // The daemon flags given explicitly (#391's raw `DaemonOpts`, before
     // settings fold in): what `up` compares against a running daemon's report.
     let launch = LaunchAsk::from_daemon_opts(daemon, server);
-    let shell_enabled = shell || shell_only.is_some();
     let shell_config = settings::get_str("shell-program", None);
     let can_use_user =
         platform::Paths::shell_argv(None, shell_config.as_deref(), shell_user.as_deref()).1;
@@ -283,7 +266,7 @@ pub(crate) async fn up_cmd(
     // that inherits it, or the logon autostart re-running this argv) sees it at
     // PTY-spawn time. Unix reads neither variable, so its behavior is unchanged.
     if cfg!(windows) {
-        apply_shell_privilege_env(shell_enabled, i_know);
+        apply_shell_privilege_env(i_know);
         // The Windows plane replaces the owner-equivalent requirement with the
         // linked-medium-token default: plain `--shell` is standard, `--i-know`
         // is the explicit owner-equivalent choice, `--shell-user` is a refusal
@@ -296,9 +279,6 @@ pub(crate) async fn up_cmd(
         // stays per-session fail-closed in `win_pty::spawn`, and the banner below
         // says so: a LocalSystem service (no linked token) starts but serves no
         // shell, and `--i-know` is the explicit owner-equivalent escape.
-    } else {
-        // Unix keeps the owner-equivalent gate exactly as it was.
-        require_shell_owner_ack(shell_enabled, shell_user.as_deref(), can_use_user, i_know)?;
     }
     // Internal: re-invoked after elevation (macOS's administrator prompt). Do
     // the system-level install directly and return. This process was started
@@ -319,16 +299,6 @@ pub(crate) async fn up_cmd(
     if let Some(ref prog) = shell_program {
         settings::set("shell-program", prog, None).ok();
     }
-    let shell_policy = match &shell_only {
-        Some(csv) => ShellPolicy::Only(
-            csv.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        ),
-        None if shell => ShellPolicy::All,
-        None => ShellPolicy::Granted,
-    };
     // `--shell-user` on Windows was warned about here and then silently not
     // applied ("the PTY will run as the current user"). The startup gate above
     // refuses it instead, so there is no fallback to describe.
@@ -446,7 +416,7 @@ pub(crate) async fn up_cmd(
         // too: `--userspace`, `--no-relay`, `--name-as`, `--shell-program` and
         // the rest used to pass as "same settings" whenever the shell posture
         // matched, and were silently not applied.
-        let verdict = already_up_verdict(&shell_policy, &launch, running.as_ref());
+        let verdict = already_up_verdict(&launch, running.as_ref());
         // No settings back is not "different settings": a daemon whose loop is
         // wedged cannot answer at all, and calling that a conflict sent a
         // tester after flags instead of the stall. Ask once more whether it
@@ -482,11 +452,6 @@ pub(crate) async fn up_cmd(
             restart_flags.extend(daemon_argv.iter().skip(1).cloned());
             let restart = restart_command(&restart_flags);
             let detail = match (&verdict, running.as_ref()) {
-                (AlreadyUp::Differs, Some(st)) => format!(
-                    "it is serving shells to {}, and this `up` asked for {}. Your flags were NOT applied.",
-                    describe_running(st),
-                    describe_policy(&shell_policy)
-                ),
                 (AlreadyUp::LaunchDiffers(diffs), _) => format!(
                     "this `up` asked for {}. Your flags were NOT applied.",
                     diffs.join(", ")
@@ -589,40 +554,14 @@ pub(crate) async fn up_cmd(
         crate::recv_files::daemon_inbox_marker(),
         &format!("{}\n", inbox_abs.display()),
     );
-    let granted_names = shell_grant_names();
-    match &shell_policy {
-        // M-2: --shell intentionally grants ALL proof-verified paired devices
-        // (current AND any introduced later via pair-intro). This is a broad,
-        // deliberate over-grant; --shell-only is the scoped, safer alternative.
-        ShellPolicy::All => ui::say(&format!(
-            "  {} seamless shell ON, ANY paired device (now or paired later) can `tunlion shell --ssh` into this machine",
-            ui::paint(ui::Tone::Warn, "!"),
-        )),
-        ShellPolicy::Only(set) => {
-            let mut names: Vec<&String> = set.iter().collect();
-            names.sort();
-            let list = names
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            ui::say(&format!(
-                "  {} seamless shell ON for: {list}, they can `tunlion shell --ssh` into this machine",
-                ui::paint(ui::Tone::Warn, "!"),
-            ));
-        }
-        ShellPolicy::Granted if !granted_names.is_empty() => ui::say(&format!(
-            "  {} seamless shell ON for: {}, they can `tunlion shell --ssh` into this machine",
-            ui::paint(ui::Tone::Warn, "!"),
-            granted_names.join(", "),
-        )),
-        ShellPolicy::Granted => {}
-    }
     // Shell without a dropped account is owner-equivalent at any uid. A dropped
     // account is only safer if it cannot read TUNLION_CONFIG_DIR. Windows is
-    // the exception: plain `--shell` serves the linked medium token, so it is
-    // NOT owner-equivalent and must not be described as such.
-    if shell_policy.enables_l2() {
+    // the exception: without `--i-know` it serves the linked medium token, so
+    // it is NOT owner-equivalent and must not be described as such. Said only
+    // when this device's store holds a shell grant that can name it.
+    if crate::overlay::overlay_pubkey_bytes()
+        .is_ok_and(|me| filament_peerloop::access_gate::may_serve_shells(&crate::settings::config_dir(), me))
+    {
         let warning = if cfg!(windows) {
             if i_know {
                 format!(
@@ -671,33 +610,6 @@ pub(crate) async fn up_cmd(
             direct::warm_public_ip(&context, &server).await;
         });
     }
-    // Startup shell-key reconciliation. GATED on authoritative: in shadow the cap
-    // layer gates NOTHING, so only REPORT what would be removed (it becomes part of
-    // the pre-flip sample). Never delete a working key while the cap store is not
-    // yet the authority, else the first `grant` on any node wipes every device that
-    // has no cap grant yet.
-    {
-        let config_dir = crate::settings::config_dir();
-        let authoritative = crate::capability::cap_authoritative();
-        let revoked = crate::capability::devices_with_shell_revoked(&config_dir);
-        let ak_path = sshkeys::authorized_keys_path();
-        let ak_content = std::fs::read_to_string(&ak_path).unwrap_or_default();
-        // Emit per-device shadow logs for the WOULD-remove devices that
-        // actually have a block (avoid noise for devices without one).
-        for device in &revoked {
-            if sshkeys::has_block(&ak_content, device) && !authoritative {
-                ui::critical(&format!(
-                    "CAP-SHADOW RECONCILE (startup): WOULD remove shell key for '{device}' (cap store denies shell); NOT removing in shadow"
-                ));
-            }
-        }
-        let new_ak = crate::capability::reconcile_shell_keys(&revoked, &ak_content, authoritative);
-        if new_ak != ak_content {
-            if let Err(e) = crate::platform::SecretFile::write_str(&ak_path, &new_ak) {
-                eprintln!("shell-key reconcile (startup): failed to write authorized_keys: {e}");
-            }
-        }
-    }
     // From here this process IS the daemon. When its stderr is not a terminal
     // (daemon.log, the journal, a gate's redirect) every line carries an ISO
     // timestamp: a log with no times cannot be read against anything else.
@@ -720,7 +632,6 @@ pub(crate) async fn up_cmd(
         None,
         true,
         None,
-        shell_policy,
         shell_user,
         no_proxy_fallback,
         transport_context,
@@ -779,8 +690,6 @@ pub(crate) fn not_responding_detail(verdict: &AlreadyUp) -> String {
 pub(crate) enum AlreadyUp {
     /// It already serves what was asked: nothing to apply.
     Same,
-    /// It reported a different shell posture.
-    Differs,
     /// It reported launch settings other than the flags given; each entry
     /// names one flag and what the daemon is actually running with.
     LaunchDiffers(Vec<String>),
@@ -929,35 +838,17 @@ async fn running_daemon_status(pid: u32) -> Option<serde_json::Value> {
     }
 }
 
-/// Compare the asked-for posture with what the running daemon reports via
-/// `cap-status`: the shell posture (`shell_policy` label + `shell_auto`
-/// names), then every other flag that was given against its `launch` object.
-/// A daemon that reports no `launch` (an older build) cannot confirm those
-/// flags, so giving any of them counts as a change.
-pub(crate) fn already_up_verdict(
-    asked: &ShellPolicy,
-    launch: &LaunchAsk,
-    running: Option<&serde_json::Value>,
-) -> AlreadyUp {
-    let Some(st) = running else {
-        return if asked.enables_l2() || launch.any() {
-            AlreadyUp::Unknown
-        } else {
-            AlreadyUp::Same
-        };
-    };
-    let label = st["shell_policy"].as_str().unwrap_or("");
-    let mut auto: Vec<String> = st["shell_auto"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    auto.sort();
-    if label != asked.label() || (label == "only" && auto != asked.auto_names()) {
-        return AlreadyUp::Differs;
-    }
+/// Compare the daemon flags that were given against what the running daemon
+/// reports via `cap-status`'s `launch` object. A daemon that reports no
+/// `launch` (an older build) cannot confirm those flags, so giving any of them
+/// counts as a change.
+pub(crate) fn already_up_verdict(launch: &LaunchAsk, running: Option<&serde_json::Value>) -> AlreadyUp {
     if !launch.any() {
         return AlreadyUp::Same;
     }
+    let Some(st) = running else {
+        return AlreadyUp::Unknown;
+    };
     if !st["launch"].is_object() {
         return AlreadyUp::Unknown;
     }
@@ -966,28 +857,6 @@ pub(crate) fn already_up_verdict(
         AlreadyUp::Same
     } else {
         AlreadyUp::LaunchDiffers(diffs)
-    }
-}
-
-fn describe_policy(p: &ShellPolicy) -> String {
-    match p {
-        ShellPolicy::All => "every paired device (--shell)".to_string(),
-        ShellPolicy::Only(_) => format!("only {} (--shell-only)", p.auto_names().join(", ")),
-        ShellPolicy::Granted => "only devices you granted shell (no --shell)".to_string(),
-    }
-}
-
-fn describe_running(st: &serde_json::Value) -> String {
-    match st["shell_policy"].as_str().unwrap_or("") {
-        "all" => "every paired device (--shell)".to_string(),
-        "only" => format!(
-            "only {} (--shell-only)",
-            st["shell_auto"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
-                .unwrap_or_default()
-        ),
-        _ => "only devices you granted shell (no --shell)".to_string(),
     }
 }
 
@@ -1020,25 +889,6 @@ mod already_up_tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn a_different_posture_is_reported_not_followed() {
-        let none = LaunchAsk::default();
-        let running = json!({"shell_policy": "granted", "shell_auto": []});
-        assert_eq!(
-            already_up_verdict(&ShellPolicy::All, &none, Some(&running)),
-            AlreadyUp::Differs
-        );
-        assert_eq!(
-            already_up_verdict(&ShellPolicy::Granted, &none, Some(&running)),
-            AlreadyUp::Same
-        );
-        let only = json!({"shell_policy": "only", "shell_auto": ["b", "a"]});
-        let asked = ShellPolicy::Only(["a".to_string(), "b".to_string()].into_iter().collect());
-        assert_eq!(already_up_verdict(&asked, &none, Some(&only)), AlreadyUp::Same);
-        let other = ShellPolicy::Only(["a".to_string()].into_iter().collect());
-        assert_eq!(already_up_verdict(&other, &none, Some(&only)), AlreadyUp::Differs);
-    }
-
     /// A daemon that does not answer is reported as not responding, never as
     /// a settings conflict; the flags line appears only when flags were given.
     #[test]
@@ -1055,18 +905,14 @@ mod already_up_tests {
     fn unconfirmable_flags_are_never_silently_dropped() {
         // A daemon that reports its shell posture but no `launch` object (an
         // older build) cannot confirm a flag that was given.
-        let running = json!({"shell_policy": "granted", "shell_auto": []});
+        let running = json!({});
         let npf = LaunchAsk { no_proxy_fallback: true, ..LaunchAsk::default() };
-        assert_eq!(
-            already_up_verdict(&ShellPolicy::Granted, &npf, Some(&running)),
-            AlreadyUp::Unknown
-        );
+        assert_eq!(already_up_verdict(&npf, Some(&running)), AlreadyUp::Unknown);
         let none = LaunchAsk::default();
-        assert_eq!(already_up_verdict(&ShellPolicy::All, &none, None), AlreadyUp::Unknown);
-        assert_eq!(already_up_verdict(&ShellPolicy::Granted, &none, None), AlreadyUp::Same);
-        // No answer at all, with a non-shell flag given: still unconfirmable.
+        assert_eq!(already_up_verdict(&none, None), AlreadyUp::Same);
+        // No answer at all, with a flag given: unconfirmable.
         let us = LaunchAsk { userspace: true, ..LaunchAsk::default() };
-        assert_eq!(already_up_verdict(&ShellPolicy::Granted, &us, None), AlreadyUp::Unknown);
+        assert_eq!(already_up_verdict(&us, None), AlreadyUp::Unknown);
     }
 
     /// The posture gap: `--userspace`, `--no-relay`, `--name-as`,
@@ -1087,7 +933,7 @@ mod already_up_tests {
             "shell_user": null,
             "no_proxy_fallback": false,
         });
-        let running = json!({"shell_policy": "granted", "shell_auto": [], "launch": report});
+        let running = json!({"launch": report});
         let d = LaunchAsk::default;
         let cases: Vec<(LaunchAsk, &str)> = vec![
             (LaunchAsk { userspace: true, ..d() }, "--userspace"),
@@ -1101,7 +947,7 @@ mod already_up_tests {
             (LaunchAsk { dir: Some("/elsewhere".into()), ..d() }, "--dir"),
         ];
         for (ask, flag) in cases {
-            match already_up_verdict(&ShellPolicy::Granted, &ask, Some(&running)) {
+            match already_up_verdict(&ask, Some(&running)) {
                 AlreadyUp::LaunchDiffers(diffs) => {
                     assert!(diffs.iter().any(|x| x.starts_with(flag)), "{flag}: {diffs:?}")
                 }
@@ -1109,7 +955,7 @@ mod already_up_tests {
             }
         }
         // The same flags, already in effect on the daemon: nothing to apply.
-        let on = json!({"shell_policy": "granted", "shell_auto": [], "launch": {
+        let on = json!({"launch": {
             "server": "https://sig.example", "dir": "/srv/drop", "relay": true,
             "no_relay": true, "name": "laptop", "userspace": true,
             "shell_program": "zsh", "shell_user": "guest", "no_proxy_fallback": true,
@@ -1125,10 +971,10 @@ mod already_up_tests {
             shell_user: Some("guest".into()),
             no_proxy_fallback: true,
         };
-        assert_eq!(already_up_verdict(&ShellPolicy::Granted, &all, Some(&on)), AlreadyUp::Same);
+        assert_eq!(already_up_verdict(&all, Some(&on)), AlreadyUp::Same);
         // Nothing asked: a plain second `up` is still "the same" (#192).
         assert_eq!(
-            already_up_verdict(&ShellPolicy::Granted, &d(), Some(&running)),
+            already_up_verdict(&d(), Some(&running)),
             AlreadyUp::Same
         );
     }
@@ -1146,9 +992,9 @@ mod already_up_tests {
             no_proxy_fallback: true,
             ..LaunchAsk::default()
         };
-        let running = json!({"shell_policy": "granted", "shell_auto": [], "launch": rep});
+        let running = json!({"launch": rep});
         assert_eq!(
-            already_up_verdict(&ShellPolicy::Granted, &ask, Some(&running)),
+            already_up_verdict(&ask, Some(&running)),
             AlreadyUp::Same
         );
     }
@@ -1157,7 +1003,7 @@ mod already_up_tests {
     #[test]
     fn the_restart_command_parses() {
         use clap::Parser;
-        let flags: Vec<String> = ["--detach", "--shell-only", "laptop,phone", "--i-know"]
+        let flags: Vec<String> = ["--detach", "--shell-program", "bash", "--i-know"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -1168,7 +1014,7 @@ mod already_up_tests {
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {half}");
         }
         assert!(up.contains("--detach"), "{up}");
-        let shell: Vec<String> = ["--detach", "--shell", "--i-know"].iter().map(|s| s.to_string()).collect();
+        let shell: Vec<String> = ["--detach", "--i-know"].iter().map(|s| s.to_string()).collect();
         let cmd = restart_command(&shell);
         let up = cmd.split_once(" && ").unwrap().1;
         let argv: Vec<&str> = up.split_whitespace().collect();
@@ -1176,51 +1022,30 @@ mod already_up_tests {
     }
 
     /// The Windows privilege plane is chosen by the flags, never by the
-    /// environment the daemon happens to inherit: `--i-know` WITH `--shell` is
-    /// owner-equivalence; everything else is standard and clears a stale ACK.
-    /// `--i-know` alone leaves the policy at `Granted` -- only explicitly
-    /// granted devices get a shell, and it gets the standard plane.
+    /// environment the daemon happens to inherit: `--i-know` is
+    /// owner-equivalence; without it the plane is standard and a stale ACK is
+    /// cleared.
     #[test]
-    fn the_shell_privilege_plane_follows_i_know_and_only_with_shell() {
+    fn the_shell_privilege_plane_follows_i_know() {
         assert_eq!(
-            shell_privilege_env(true, true),
+            shell_privilege_env(true),
             [
                 (SHELL_PRIVILEGE_ENV, Some("owner-equivalent")),
                 (SHELL_OWNER_ACK_ENV, Some("1"))
             ]
         );
-        for (shell_enabled, i_know) in [(true, false), (false, true), (false, false)] {
-            assert_eq!(
-                shell_privilege_env(shell_enabled, i_know),
-                [
-                    (SHELL_PRIVILEGE_ENV, Some("standard")),
-                    (SHELL_OWNER_ACK_ENV, None)
-                ],
-                "shell={shell_enabled} i_know={i_know} must not claim owner-equivalence"
-            );
-        }
+        assert_eq!(
+            shell_privilege_env(false),
+            [(SHELL_PRIVILEGE_ENV, Some("standard")), (SHELL_OWNER_ACK_ENV, None)]
+        );
         // The names and values are the ones `win_pty` reads.
         assert_eq!(SHELL_PRIVILEGE_ENV, "TUNLION_SHELL_PRIVILEGE");
         assert_eq!(SHELL_OWNER_ACK_ENV, "TUNLION_SHELL_OWNER_ACK");
-
-        // `--i-know` is not a shell switch. On its own it must leave the shell
-        // disabled, so `up` derives shell_enabled = false above and can never
-        // hand out the owner-equivalent plane (or a shell) from it alone.
+        // `up` has no flag that hands out a shell: who gets one is the access
+        // engine's decision.
         use clap::Parser;
-        let cli = crate::Cli::try_parse_from(["tunlion", "up", "--i-know"])
-            .expect("up --i-know parses");
-        let Some(crate::Cmd::Up { shell, shell_only, i_know, .. }) = cli.cmd else {
-            panic!("`up --i-know` did not parse as `up`");
-        };
-        assert!(!shell && shell_only.is_none(), "--i-know must not enable shell");
-        assert!(i_know);
-        assert_eq!(
-            shell_privilege_env(shell || shell_only.is_some(), i_know),
-            [
-                (SHELL_PRIVILEGE_ENV, Some("standard")),
-                (SHELL_OWNER_ACK_ENV, None)
-            ]
-        );
+        assert!(crate::Cli::try_parse_from(["tunlion", "up", "--shell"]).is_err());
+        assert!(crate::Cli::try_parse_from(["tunlion", "up", "--shell-only", "a"]).is_err());
     }
 
     /// `--shell-user` on Windows is not implemented, so it must refuse rather
@@ -1520,8 +1345,8 @@ mod tests {
         assert_eq!(a.shell_user.as_deref(), Some("guest"));
         let relay = LaunchAsk::from_daemon_opts(&opts_of(&["--relay", "up"]), crate::DEFAULT_SERVER);
         assert!(relay.relay);
-        let plain = LaunchAsk::from_daemon_opts(&opts_of(&["up", "--shell", "--i-know"]), crate::DEFAULT_SERVER);
-        assert_eq!(plain, LaunchAsk::default(), "the shell posture is compared separately");
+        let plain = LaunchAsk::from_daemon_opts(&opts_of(&["up", "--i-know"]), crate::DEFAULT_SERVER);
+        assert_eq!(plain, LaunchAsk::default(), "the privilege plane is not a compared launch flag");
     }
 
     /// Every `up` flag survives the trip into the daemon argv and back: parse
@@ -1540,9 +1365,6 @@ mod tests {
             "--dir",
             "/srv/My Inbox",
             "--userspace",
-            "--shell",
-            "--shell-only",
-            "a,b",
             "--shell-program",
             "bash -l",
             "--shell-user=-odd",
@@ -1561,8 +1383,6 @@ mod tests {
                 name_as: Some("box one".into()),
                 dir: Some(PathBuf::from("/srv/My Inbox")),
                 userspace: true,
-                shell: true,
-                shell_only: Some("a,b".into()),
                 shell_program: Some("bash -l".into()),
                 shell_user: Some("-odd".into()),
                 i_know: true,
@@ -1606,8 +1426,6 @@ mod tests {
             name_as: Some("n".into()),
             dir: Some(PathBuf::from("/d")),
             userspace: true,
-            shell: true,
-            shell_only: Some("a".into()),
             shell_program: Some("sh".into()),
             shell_user: Some("u".into()),
             i_know: true,
@@ -1632,7 +1450,7 @@ mod tests {
             );
             seen += 1;
         }
-        assert!(seen >= 12, "expected the globals to be visible on `up` after build(); saw {seen}");
+        assert!(seen >= 10, "expected the globals to be visible on `up` after build(); saw {seen}");
     }
 
     #[test]

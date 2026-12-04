@@ -37,7 +37,7 @@
 #
 # NOTE ON `grant`. A certified device's shell authority comes from the ceiling
 # on its fleet certificate, and `tunlion grant <delegated-device> shell` is
-# refused on purpose (#226, covered by cap-verbs-gates.sh gate A): a grant
+# refused on purpose (#226): a grant
 # cannot widen a signed ceiling. So the positive control here is the ceiling,
 # which IS the product path for a fleet device, and `grant` is deliberately
 # never called.

@@ -83,49 +83,33 @@ pub(crate) fn remedy_with(
             ),
             None,
         ),
-        Code::ShellOff => {
-            let cmd = format!("tunlion grant {me_w} shell");
-            (
-                format!("'{peer}' is not serving shells. On '{peer}', grant this device:"),
-                Some(cmd),
-            )
-        }
-        Code::TunnelOff => {
-            let cmd = format!("tunlion grant {me_w} shell");
-            (
-                format!(
-                    "'{peer}' is not accepting tunnels. On '{peer}', grant this device (forwarding rides the shell grant):"
-                ),
-                Some(cmd),
-            )
-        }
-        Code::NotGranted => {
-            let cmd = format!("tunlion grant {me_w} shell");
-            (
-                format!(
-                    "'{peer}' serves shells, but this device has no shell grant there. On '{peer}', run:"
-                ),
-                Some(cmd),
-            )
-        }
-        Code::Revoked => {
-            let cmd = format!("tunlion grant {me_w} shell");
-            (
-                format!(
-                    "shell for this device was revoked on '{peer}'. Only its owner can restore it, on '{peer}':"
-                ),
-                Some(cmd),
-            )
-        }
-        Code::CertRevoked => {
-            let cmd = format!("tunlion promote {me_w}");
-            (
-                format!(
-                    "'{peer}' revoked this device's certificate. Its owner can restore it, on '{peer}':"
-                ),
-                Some(cmd),
-            )
-        }
+        // A grant is a signed object now: on that device, or with owner
+        // proof (`tunlion pending add grant`); the command that names it for
+        // one device lands with the grant verbs.
+        Code::ShellOff | Code::NotGranted => (
+            format!(
+                "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof (tunlion pending add grant)."
+            ),
+            None,
+        ),
+        Code::TunnelOff => (
+            format!(
+                "this device holds no grant to open that port on '{peer}'. Its owner can grant one with owner proof (tunlion pending add grant)."
+            ),
+            None,
+        ),
+        Code::Revoked => (
+            format!(
+                "shell for this device was revoked on '{peer}', or switched off there. Only its owner can restore it."
+            ),
+            None,
+        ),
+        Code::CertRevoked => (
+            format!(
+                "'{peer}' froze or revoked this device. Only its owner can lift a freeze, with owner proof."
+            ),
+            None,
+        ),
         // Not one command: a grant cannot widen a ceiling, and a joined device
         // refuses a second invitation while it holds the first, so
         // `add --for <me> --allow shell` alone dead-ended on this device. The
@@ -298,18 +282,23 @@ mod tests {
 
     #[test]
     fn a_missing_grant_is_not_reported_as_serving_off() {
-        let r = Refusal::from_shell_gate(false, false, false, None, Some("p1-b".into()));
+        let r = Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::NoGrant),
+            "shell",
+            Some("p1-b".into()),
+        );
         assert_eq!(r.code, Code::NotGranted);
         assert!(!r.reason.contains("serving is off"), "{}", r.reason);
         assert!(r.reason.contains("not granted"), "{}", r.reason);
         let msg = explain("exec", "p1-a", &r.reason, Some(r.code), r.as_name.as_deref());
-        assert!(msg.contains("tunlion grant p1-b shell"), "{msg}");
+        assert!(msg.contains("tunlion pending add grant"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
     }
 
     /// #881: what the person reads for each cause. A lapse says it ended
     /// and when, with how to ask again; a revoked grant says the grant was
-    /// revoked; only a revoked certificate says so and names `promote`.
+    /// revoked; only a freeze or revoked certificate says so and names
+    /// `unfreeze`.
     #[test]
     fn a_lapse_reads_as_an_end_and_only_a_cert_revoke_as_a_revoked_certificate() {
         let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
@@ -317,7 +306,7 @@ mod tests {
         let lapse = explain("exec", "macs-macbook-pro", &reason, Some(Code::NotGranted), Some("dovm"));
         assert!(lapse.starts_with("'macs-macbook-pro' refused exec: your shell access on 'macs-macbook-pro' ended at "), "{lapse}");
         assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion exec macs-macbook-pro --request -- <command>"), "{lapse}");
-        assert!(!lapse.contains("certificate") && !lapse.contains("promote"), "{lapse}");
+        assert!(!lapse.contains("froze"), "{lapse}");
         assert_eq!(
             ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
@@ -325,32 +314,18 @@ mod tests {
         // The live close for a withdrawn grant: a revoke of the grant.
         let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dovm"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
-        assert!(!withdrawn.contains("certificate"), "{withdrawn}");
-        // A revoked certificate, and only that, says so.
+        assert!(!withdrawn.contains("froze"), "{withdrawn}");
+        // A freeze or revoked certificate, and only that, says so.
         let cert = explain("exec", "mac", "device revoked", None, Some("dovm"));
-        assert!(cert.contains("revoked this device's certificate") && cert.contains("tunlion promote dovm"), "{cert}");
+        assert!(cert.contains("froze or revoked this device") && cert.contains("owner proof"), "{cert}");
         // Never granted: the plain missing grant.
         let never = explain("exec", "mac", "shell not granted to 'dovm' here", None, None);
-        assert!(!never.contains("ended at") && !never.contains("certificate"), "{never}");
+        assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
         assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: tunlion exec mac --request -- <command>");
     }
 
-    #[test]
-    fn gate_inputs_classify_precisely() {
-        assert_eq!(Refusal::from_shell_gate(false, true, false, None, None).code, Code::CertRevoked);
-        assert_eq!(
-            Refusal::from_shell_gate(false, false, false, Some("device revoked"), None).code,
-            Code::CertRevoked
-        );
-        assert_eq!(
-            Refusal::from_shell_gate(false, false, false, Some(crate::capability::CEILING_REASON), None).code,
-            Code::Ceiling
-        );
-        assert_eq!(Refusal::from_shell_gate(false, false, true, None, None).code, Code::Revoked);
-        assert_eq!(Refusal::from_shell_gate(false, false, false, None, None).code, Code::NotGranted);
-    }
 
     /// E3: "refused exec: shell serving is off there; run `tunlion up --shell`
     /// on that device" followed by "grant this device: tunlion grant alpha
@@ -369,7 +344,7 @@ mod tests {
             let msg = explain("exec", "beta", reason, Some(code), Some("alpha"));
             assert!(!msg.contains("up --shell"), "{msg}");
             assert_eq!(msg.matches("tunlion ").count(), 1, "{msg}");
-            assert!(msg.contains("tunlion grant alpha shell"), "{msg}");
+            assert!(msg.contains("tunlion pending add grant"), "{msg}");
         }
         // What older peers send is still the same cause.
         for legacy in [
@@ -378,7 +353,7 @@ mod tests {
         ] {
             assert!(code_from_reason(legacy).is_some(), "{legacy}");
             let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(msg.contains("tunlion grant alpha shell"), "{msg}");
+            assert!(msg.contains("tunlion pending add grant"), "{msg}");
             assert!(!msg.contains("up --shell"), "{msg}");
         }
     }
@@ -428,13 +403,7 @@ mod tests {
     fn an_expiry_names_the_time_and_reinvites_with_the_same_caps() {
         use clap::Parser;
         let at = 1_760_384_363; // 2025-10-13 19:39:23 UTC
-        let r = Refusal::from_shell_gate(
-            false,
-            false,
-            false,
-            Some(&crate::capability::expired_reason(at)),
-            Some("guest-b".into()),
-        );
+        let r = Refusal::final_cause(Some(&crate::capability::expired_reason(at)), Some("guest-b".into())).unwrap();
         assert_eq!(r.code, Code::Expired);
         assert!(r.reason.starts_with("access expired at 2025-10-13 19:39:23 UTC"), "{}", r.reason);
         assert!(!r.reason.contains("ceiling"), "{}", r.reason);

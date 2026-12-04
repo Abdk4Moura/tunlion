@@ -8,7 +8,6 @@
 //! Moved as ELEVEN separate blocks scattered from L992 to L3929; nothing between
 //! them is part of this module. NO CFG ANYWHERE: neither these bodies nor any
 //! dependency they use anyhow::{ Result };
-use crate::ShellPolicy;
 use crate::config_get;
 use crate::conn::Conn;
 use crate::default_drop_dir;
@@ -22,7 +21,6 @@ use crate::platform;
 use crate::recv_files::{IncomingFile, RecvReport, finalize_incoming};
 use crate::session;
 use crate::settings;
-use crate::shell_policy_from_settings;
 use crate::ui;
 use anyhow::{Result};
 use filament_peerloop::removal::{self, RemovalMode};
@@ -31,28 +29,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-pub(crate) fn fleet_certificate_warning(name: &str) -> Option<String> {
-    let cert = device_cert_for(name)?;
-    let owner = load_owner_key()?;
-    fleet_certificate_warning_for(name, &cert, owner.public_key_bytes(), identity::now_secs())
-}
 
-pub(crate) fn fleet_certificate_warning_for(
-    name: &str,
-    cert: &identity::DeviceCert,
-    owner_pub: [u8; 32],
-    now: u64,
-) -> Option<String> {
-    if cert.user_pub != owner_pub || cert.expires <= now {
-        return None;
-    }
-    Some(format!(
-        "{} {} still has fleet access via its certificate.\n  Cut it off: tunlion demote {} --to cut",
-        ui::paint(ui::Tone::Warn, ui::glyph_warn()),
-        name,
-        name,
-    ))
-}
 
 /// What `devices forget` must do with a record so that what it prints is true.
 ///
@@ -174,25 +151,6 @@ pub(crate) fn readmit_line(name: &str, forgotten_at: u64) -> String {
     )
 }
 
-/// What `promote <name>` reports from cut off. Pure. `record`: a record by that
-/// name exists; `revoked`: it was revoked and is now restored; `lifted`: key
-/// blocks a forget had left under that name, now lifted.
-pub(crate) fn restore_report(name: &str, record: bool, revoked: bool, lifted: &[(String, u64, String)]) -> String {
-    match (record, revoked, lifted.is_empty()) {
-        (true, true, _) => format!("restored '{name}'; it is recognized again under its prior record"),
-        (true, false, true) => format!("'{name}' is not revoked; there was nothing to restore"),
-        (true, false, false) => format!(
-            "'{name}' is not revoked; lifted the block an earlier forget left on its old key"
-        ),
-        (false, _, false) => format!(
-            "lifted the block on '{name}' (forgotten on {}). It has no record here any more, so it cannot connect yet: \
-             re-add it with  tunlion add {}  (and `tunlion join <code>` on it)",
-            revoked_on(lifted[0].1),
-            crate::refusal::word(name)
-        ),
-        (false, _, true) => format!("no device named '{name}', and no forgotten device by that name"),
-    }
-}
 
 #[cfg(test)]
 mod key_revocation_lift_tests {
@@ -235,10 +193,6 @@ mod key_revocation_lift_tests {
         assert!(lift_key_revocations_at(&path, None, Some("nobody")).unwrap().is_empty());
 
         assert!(readmit_line("u2-a", 0).contains("this pairing re-admits it"));
-        let one = vec![("u2-b".to_string(), 100u64, "02".repeat(32))];
-        assert!(restore_report("u2-b", false, false, &one).contains("tunlion add u2-b"));
-        assert!(restore_report("x", true, true, &[]).starts_with("restored"));
-        assert!(restore_report("x", true, false, &[]).contains("nothing to restore"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -272,10 +226,9 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
         RemovalMode::Forget,
         now,
     );
-    let owner_key = load_owner_key();
-    // The ordering (key block FIRST, then grants, then the host's SSH hook,
+    // The ordering (key block FIRST, then the host's SSH hook,
     // then the record LAST) is the shared service's, not this caller's.
-    store.apply_removal(&plan, owner_key.as_ref(), |name| {
+    store.apply_removal(&plan, |name| {
         // The shell key that a grant installed for `shell --ssh`, by name,
         // while the name still means this device. Only touched when its block
         // is there.
@@ -286,9 +239,6 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
         }
         Ok(())
     })?;
-    // The service writes caps.json through the same file but not the CLI's
-    // process-local read cache.
-    crate::capability::invalidate_cap_cache();
     // Local discovery's remembered addresses and presence key are part of the
     // device's access too: keeping them would let a forgotten peer still be
     // dialled and recognized on the LAN. Presence-key rotation is a separate
@@ -451,9 +401,7 @@ pub(crate) fn fleet_share_root() -> PathBuf {
 pub(crate) async fn apply_reconfigure(
     key: &str,
     dir: &mut PathBuf,
-    shell_policy: &mut ShellPolicy,
     shell_user: &mut Option<String>,
-    l2_enabled: bool,
     sess: &mut session::Session,
     sio: &filament_signal::Client,
     my_uid: &str,
@@ -474,19 +422,6 @@ pub(crate) async fn apply_reconfigure(
         // auto-extract is re-read on every received file (finalize_incoming), so
         // it is already live; nothing to mutate here.
         "auto-extract" => true,
-        // fleet.owner_grants is read from config at every gate decision
-        // (DeviceStore::fleet_grant_applies), so the next session sees it.
-        // A session already open is not re-judged (no per-session withdrawal
-        // exists); narrowing refuses new ones at once.
-        "fleet.owner_grants" => true,
-        "shell" => {
-            *shell_policy = shell_policy_from_settings();
-            // The per-request accept check consults `shell_policy` live, so a
-            // narrow/disable applies instantly. But going from no-shell to shell
-            // needs the L2 acceptor that was wired at startup: live only if it was
-            // already armed (`l2_enabled`).
-            l2_enabled || !shell_policy.enables_l2()
-        }
         "name" => {
             // Re-announce presence with the fresh name. Same uid + room, so peers
             // update the label without minting a new presence identity (no ghost).
@@ -506,65 +441,6 @@ pub(crate) async fn apply_reconfigure(
     }
 }
 
-/// Idempotently seed the owner's `self` genesis capability header AND the
-/// per-owner ratchet.
-///
-/// Under authoritative enforcement `cap_authorize` returns `Unprovisioned`
-/// until the `self` header exists, and `evaluate()` then denies "ratchet
-/// uninitialized" until the per-owner monotonic ratchet exists — so BOTH are
-/// required for the capability layer to authorize anything on `self` (owner or
-/// delegated principal under its ceiling). Both are tautological: the owner
-/// asserts ownership of its OWN self-certifying resource and its own ratchet
-/// floor; they widen nothing. Mirrors the genesis block `Cmd::Grant` was the
-/// sole (accidental) seeder of. Each half is seeded independently so a store
-/// missing only one is healed. Returns true when the store changed. Persisted
-/// with `save_cap_store` (a plain write, no reconcile): seeding grants no ssh
-/// access and must not trigger the authorized_keys reconciler.
-pub(crate) fn ensure_self_genesis_header(
-    config_dir: &std::path::Path,
-    user_key: &crate::identity::UserKey,
-) -> bool {
-    let mut store = crate::capability::load_cap_store(config_dir);
-    let pk = user_key.public_key_bytes();
-    let owner_hex = hex::encode(pk);
-    let has_header = store.iter().any(|e| {
-        e.get("type").and_then(|v| v.as_str()) == Some("cap_header")
-            && e["resource"].as_str() == Some("self")
-    });
-    let has_ratchet = store.iter().any(|e| {
-        e.get("type").and_then(|v| v.as_str()) == Some("cap_ratchet")
-            && e["owner_pub"].as_str() == Some(owner_hex.as_str())
-    });
-    if has_header && has_ratchet {
-        return false;
-    }
-    let now = crate::capability::now_secs();
-    if !has_header {
-        let nonce = crate::capability::self_resource_nonce();
-        let resource = crate::capability::self_resource_id(&pk);
-        let mut hdr = crate::capability::CapHeader {
-            resource,
-            epoch: 0,
-            owner_pub: pk,
-            nonce,
-            floors: vec![],
-            issued_at: now,
-            prev_owner_pub: None,
-            prev_header_hash: None,
-            sig: [0u8; 64],
-        };
-        hdr.sig = crate::capability::sign_cap_header(&hdr, &user_key.keypair());
-        let mut hdr_json = hdr.to_json();
-        // Stored under the caller-facing resource id "self" (what cap_authorize
-        // looks up); the signature commits to the self-certifying derived id.
-        hdr_json["resource"] = serde_json::json!("self");
-        store.push(hdr_json);
-    }
-    if !has_ratchet && crate::capability::update_ratchet(&mut store, &pk, now).is_err() {
-        return false;
-    }
-    crate::capability::save_cap_store(config_dir, &store).is_ok()
-}
 
 /// G-k completion sweep: file-end delivery is best-effort. A stream can
 /// receive every expected byte yet have its file-end LOST when the sender's
