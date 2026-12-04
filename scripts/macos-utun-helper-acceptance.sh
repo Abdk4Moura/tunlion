@@ -227,6 +227,9 @@ for i in $(seq 2 19); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT ref
 sleep 1
 check sec-session-cleanup "the test connection's utun and route went with it" bash -c "! netstat -rn -f inet | grep -q '^10\\.99'"
 
+# The overlay is still up: tell the peer every arm that needs it is done.
+curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
+
 # ---- teardown ---------------------------------------------------------------------
 kill $S1 2>/dev/null
 stop
@@ -243,8 +246,6 @@ j=$(wait_l3 userspace); ok=$?
 [ $ok = 0 ] && rec uninstall-fallback PASS "after uninstall the daemon falls back to userspace" || rec uninstall-fallback FAIL "$j"
 stop
 
-curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 \
-  || curl -fsS --max-time 10 "http://$PEER_V4:8766/done" >/dev/null 2>&1 || true
 cp "$CFG"/daemon.log "$EV/" 2>/dev/null; sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
 log "results: $(grep -c ' PASS ' "$EV/results.txt") pass, $fails fail"
 [ $fails = 0 ]
