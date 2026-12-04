@@ -155,8 +155,9 @@ runs:
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
           # the enrollment UX change: no trace lines at default verbosity).
           [cli/tests/state-ux-gates.sh]=7
-          # 6: U N A M R S (fix/rc-polish, the RC lab verification).
-          [cli/tests/rc-polish-gates.sh]=6
+          # 7: U N A M R S (fix/rc-polish, the RC lab verification) + O (an
+          # enrolled device's record holds the issued certificate and its end).
+          [cli/tests/rc-polish-gates.sh]=7
           # 7: C1 C2 C3 C4 C5 H J (fix/concurrent-code-sends, the RC lab pass).
           [cli/tests/concurrent-code-gates.sh]=7
           # 5: P1 sender delivery, P2 inbox bytes, P3 summary, P4 code not
