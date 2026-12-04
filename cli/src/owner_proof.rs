@@ -1272,8 +1272,6 @@ pub(crate) fn bundles_to_resend(deliveries: &[BundleDelivery], since_last_send: 
     deliveries.iter().enumerate().filter(|(_, d)| !d.acked).map(|(i, _)| i).collect()
 }
 
-/// Whether a joiner that activated may stop: only after its linger, so a
-/// resent bundle (its acknowledgement lost) is still answered. Pure.
 /// When a joiner that activated at `activated_at` may leave, given a copy
 /// acknowledged at `now`: a quiet spell after the last copy, but never later
 /// than the owner's whole resend window plus one spell, however long copies
@@ -1282,6 +1280,8 @@ pub(crate) fn joiner_linger_until(activated_at: Instant, now: Instant) -> Instan
     (now + JOIN_ACK_LINGER).min(activated_at + BUNDLE_DELIVERY_DEADLINE + JOIN_ACK_LINGER)
 }
 
+/// Whether a joiner that activated may stop: only after its linger, so a
+/// resent bundle (its acknowledgement lost) is still answered. Pure.
 pub(crate) fn joiner_may_leave(activated: bool, linger_until: Option<Instant>, now: Instant) -> bool {
     activated && linger_until.is_some_and(|t| now >= t)
 }

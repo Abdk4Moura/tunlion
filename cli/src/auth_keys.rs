@@ -312,6 +312,7 @@ pub(crate) fn self_ephemeral() -> bool {
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
 pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_MEMBERSHIP_ENDED: &str = "this device holds this key's mesh but is no longer a member of it (removed, cut, or its membership ended), so the key was not used and nothing was joined; to join again, run `tunlion reset` here first";
 pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
 
 /// Whether some auth material is a `tlk_` token rather than an invitation.
@@ -329,10 +330,26 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         // Already in the key's own mesh: the key is simply not needed (a
         // service that keeps it in its environment restarts cleanly).
         // Any other mesh: the key would have mattered and was not used.
-        let same_mesh = PersistentAccessStore::open(&config_dir)
-            .is_ok_and(|ps| filament_peerloop::authkey_access::store_holds_key(ps.store(), &token));
+        let ps = PersistentAccessStore::open(&config_dir).ok();
+        let self_key = crate::overlay::overlay_pubkey_bytes().ok();
+        let same_mesh = ps
+            .as_ref()
+            .is_some_and(|ps| filament_peerloop::authkey_access::store_holds_key(ps.store(), &token));
         if !same_mesh {
             return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
+        }
+        let member = match (ps.as_ref(), self_key.as_ref()) {
+            (Some(ps), Some(k)) => filament_peerloop::authkey_access::already_member_of_key_mesh(
+                ps.store(),
+                k,
+                ps.local_state(),
+                &token,
+                now_utc_secs(),
+            ),
+            _ => false,
+        };
+        if !member {
+            return Err(err(ExitKind::Usage, KEY_NOT_USED_MEMBERSHIP_ENDED));
         }
         if !json_output {
             ui::say("  already a member of this key's mesh; the auth key is not needed");
