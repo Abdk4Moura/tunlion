@@ -56,14 +56,15 @@ struct State {
 /// The OS registration, as far as this daemon knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reg {
-    /// What the OS holds: `Some(Some(mesh))` registered, `Some(None)`
-    /// withdrawn, `None` not yet applied.
-    pub applied: Option<Option<String>>,
+    /// What the OS holds: `Some(domains)` (empty: withdrawn), `None` not
+    /// yet applied. The first domain is the label, whose `b.<label>` is the
+    /// search domain.
+    pub applied: Option<Vec<String>>,
     /// The last failure (unix seconds, attempts), for the retry backoff.
     pub failed: Option<(u64, u32)>,
     /// What the failed attempts tried to apply: a different `want` (a
     /// rename during a failure streak) is tried at once.
-    pub failed_want: Option<Option<String>>,
+    pub failed_want: Option<Vec<String>>,
     /// The last line said about it, so each state is reported once.
     pub said: Option<String>,
 }
@@ -73,14 +74,14 @@ pub(crate) fn backoff(attempts: u32) -> u64 {
     (30u64 << attempts.min(5)).min(600)
 }
 
-/// What the OS should hold: the mesh name, unless this host already resolves
-/// a domain it would capture (then nothing). Pure.
-pub(crate) fn desired(mesh: Option<&str>, taken: Option<&str>) -> Option<String> {
-    mesh.filter(|_| taken.is_none()).map(str::to_string)
+/// What the OS should hold: each of our domains (the label, then the alias)
+/// except one this host already resolves, which it would capture. Pure.
+pub(crate) fn desired(apexes: &[String], host_domains: &[String]) -> Vec<String> {
+    apexes.iter().filter(|a| dns::domain_taken(a, host_domains).is_none()).cloned().collect()
 }
 
 /// Whether to apply `want` now. Pure.
-pub(crate) fn due(reg: &Reg, want: &Option<String>, now: u64) -> bool {
+pub(crate) fn due(reg: &Reg, want: &Vec<String>, now: u64) -> bool {
     match reg.failed {
         Some((at, n)) => reg.failed_want.as_ref() != Some(want) || now >= at.saturating_add(backoff(n)),
         None => reg.applied.as_ref() != Some(want),
@@ -92,8 +93,8 @@ pub(crate) fn due(reg: &Reg, want: &Option<String>, now: u64) -> bool {
 /// Windows' suffix): the link is new with every daemon. Where they outlive
 /// the daemon (the macOS key, the Windows NRPT rule), a withdraw always runs,
 /// so a start cleans up after a crash. Pure.
-pub(crate) fn needs_call(reg: &Reg, want: &Option<String>, link_scoped: bool) -> bool {
-    want.is_some() || !link_scoped || matches!(reg.applied, Some(Some(_)))
+pub(crate) fn needs_call(reg: &Reg, want: &[String], link_scoped: bool) -> bool {
+    !want.is_empty() || !link_scoped || reg.applied.as_ref().is_some_and(|a| !a.is_empty())
 }
 
 /// The OS registration lives only on our own link.
@@ -120,13 +121,11 @@ pub(crate) fn merge_known(
     out
 }
 
-/// The host's domains without our own `b.<mesh>`, which a crashed daemon may
+/// The host's domains without our own `b.<apex>`, which a crashed daemon may
 /// have left on the search list: it must never count as the host's. Pure.
-pub(crate) fn without_ours(mut domains: Vec<String>, mesh: Option<&str>) -> Vec<String> {
-    if let Some(m) = mesh {
-        let ours = dns::bare_domain(m);
-        domains.retain(|d| dns::canonical(d.trim_start_matches('~')) != ours);
-    }
+pub(crate) fn without_ours(mut domains: Vec<String>, apexes: &[String]) -> Vec<String> {
+    let ours: Vec<String> = apexes.iter().map(|a| dns::bare_domain(a)).collect();
+    domains.retain(|d| !ours.contains(&dns::canonical(d.trim_start_matches('~'))));
     domains
 }
 
@@ -254,7 +253,10 @@ impl NameService {
     fn rebuild(&self) {
         let now = now_secs();
         let access = (self.access)();
-        let raw_mesh = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
+        // The label is the mesh's own (from its root); the alias, if any, is
+        // the owner-signed mesh name.
+        let label = access.store.as_deref().and_then(crate::access_store::mesh_label_of);
+        let alias = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
         // Members per the local store only: offline, nothing else is asked.
         let members: BTreeSet<[u8; 32]> = access
             .store
@@ -285,8 +287,15 @@ impl NameService {
                 .cloned()
                 .collect()
         };
+        // The host's own search domains, never ours.
+        let own: Vec<&str> = label.iter().chain(alias.iter()).map(String::as_str).collect();
+        let host_search: Vec<String> = search
+            .iter()
+            .filter(|d| !own.iter().any(|m| *d == m || d.ends_with(&format!(".{m}"))))
+            .cloned()
+            .collect();
         let fresh: Vec<(String, Upstream)> =
-            stale.into_iter().map(|l| (l.clone(), check_elsewhere(&l, &servers, &search, raw_mesh.as_deref()))).collect();
+            stale.into_iter().map(|l| (l.clone(), check_elsewhere(&l, &servers, &host_search, None))).collect();
         let shadowed: BTreeSet<String> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
@@ -311,12 +320,12 @@ impl NameService {
                 .cloned()
                 .collect()
         };
-        let zone = Zone::new(raw_mesh.as_deref(), entries, &shadowed);
+        let zone = Zone::new(label.as_deref(), entries, &shadowed).with_alias(alias.as_deref());
         for (name, why) in zone.unserved() {
             self.log.debug(&format!("  names: '{name}' not served: {why}"));
         }
-        // Only the validated name the zone holds ever reaches the OS.
-        let mesh = zone.mesh().map(str::to_string);
+        // Only the validated names the zone holds ever reach the OS.
+        let apexes: Vec<String> = zone.apexes().into_iter().map(str::to_string).collect();
         if let Ok(mut z) = self.zone.write() {
             *z = zone;
         }
@@ -324,28 +333,34 @@ impl NameService {
         // Checked on every rebuild (every 30 s, and on every refresh), so a
         // move to a network that uses the mesh name, or away from it, takes
         // effect without a restart.
-        let domains = without_ours(host_domains(dev, &search), mesh.as_deref());
-        let taken = mesh.as_deref().and_then(|m| dns::domain_taken(m, &domains).map(str::to_string));
-        let want = desired(mesh.as_deref(), taken.as_deref());
+        let domains = without_ours(host_domains(dev, &search), &apexes);
+        let want = desired(&apexes, &domains);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !due(&st.reg, &want, now) {
             return;
         }
-        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, want.as_deref()) } else { Ok(()) };
+        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(()) };
         let line = match result {
             Ok(()) => {
                 st.reg.applied = Some(want.clone());
                 st.reg.failed = None;
                 st.reg.failed_want = None;
-                match (&mesh, &taken) {
-                    (Some(m), Some(d)) => format!("  device names are not registered: this host already resolves {d}, which the mesh name {m} would capture"),
-                    (Some(m), None) => format!("  device names: `<device>` and `<device>.{m}` resolve on this host"),
-                    (None, _) => "  device names: no mesh name set (`tunlion set mesh-name <name>`)".to_string(),
+                let skipped: Vec<&String> = apexes.iter().filter(|a| !want.contains(a)).collect();
+                let forms: Vec<String> = want.iter().map(|d| format!("`<device>.{d}`")).collect();
+                match (want.is_empty(), skipped.is_empty()) {
+                    (true, true) => "  device names: no mesh yet (`tunlion setup`)".to_string(),
+                    (_, false) => format!(
+                        "  device names: {} not registered, this host already resolves names under {}{}",
+                        skipped.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                        if skipped.len() == 1 { "it" } else { "them" },
+                        if want.is_empty() { String::new() } else { format!("; `<device>` and {} resolve", forms.join(", ")) }
+                    ),
+                    (false, true) => format!("  device names: `<device>` and {} resolve on this host", forms.join(", ")),
                 }
             }
             Err(e) => {
-                if want.is_some() {
-                    let _ = register(dev, None);
+                if !want.is_empty() {
+                    let _ = register(dev, &[]);
                 }
                 st.reg.applied = None;
                 let n = match st.reg.failed_want.as_ref() == Some(&want) {
@@ -358,7 +373,7 @@ impl NameService {
             }
         };
         if st.reg.said.as_deref() != Some(line.as_str()) {
-            if mesh.is_none() { self.log.debug(&line) } else { self.log.say(&line) }
+            if apexes.is_empty() { self.log.debug(&line) } else { self.log.say(&line) }
             st.reg.said = Some(line);
         }
     }
@@ -373,8 +388,8 @@ impl Drop for NameService {
     fn drop(&mut self) {
         #[cfg(any(target_os = "macos", windows))]
         if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
-            if matches!(st.reg.applied, Some(Some(_))) {
-                let _ = register(dev, None);
+            if st.reg.applied.as_ref().is_some_and(|a| !a.is_empty()) {
+                let _ = register(dev, &[]);
             }
         }
     }
@@ -747,7 +762,7 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
 /// `b.<mesh>` as a search domain (which is what resolves a bare `dovm`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
-fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
+fn register(dev: &str, domains: &[String]) -> Result<(), String> {
     // systemd-resolved accepts link changes from root, or through polkit:
     // CAP_NET_ADMIN is not enough. `tunlion up --install` installs a polkit
     // rule granting the service's user these four actions on `tunlion0` only
@@ -759,12 +774,17 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
     // a failure part way reverts the link. Without resolved nothing is
     // registered: rewriting resolv.conf would fight its owner (NetworkManager,
     // dhclient) and put every lookup through this responder.
-    let plan: Vec<Vec<String>> = match mesh {
-        Some(m) => vec![
-            vec!["default-route".into(), dev.into(), "false".into()],
-            vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
-            vec!["domain".into(), dev.into(), format!("~{m}"), dns::bare_domain(m)],
-        ],
+    let plan: Vec<Vec<String>> = match domains.first() {
+        Some(first) => {
+            let mut domain = vec!["domain".to_string(), dev.to_string()];
+            domain.extend(domains.iter().map(|d| format!("~{d}")));
+            domain.push(dns::bare_domain(first));
+            vec![
+                vec!["default-route".into(), dev.into(), "false".into()],
+                vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
+                domain,
+            ]
+        }
         None => vec![vec!["revert".into(), dev.into()]],
     };
     let root = unsafe { libc::geteuid() } == 0;
@@ -784,7 +804,7 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
             Err(e) => Some(e),
         };
         if let Some(e) = failed {
-            if mesh.is_some() {
+            if !domains.is_empty() {
                 let _ = super::command("resolvectl").args(["revert", dev]).output();
             }
             return Err(e);
@@ -830,9 +850,11 @@ polkit.addRule(function(action, subject) {{
 
 /// macOS: one volatile dynamic-store key naming the responder for the mesh
 /// domain (also a search domain), through the network helper when not root.
+/// The helper takes one domain, so macOS registers the label; the alias
+/// resolves there through tunlion's own commands.
 #[cfg(target_os = "macos")]
-fn register(_dev: &str, mesh: Option<&str>) -> Result<(), String> {
-    super::tun::set_mesh_dns(mesh).map_err(|e| format!("{e:#}"))
+fn register(_dev: &str, domains: &[String]) -> Result<(), String> {
+    super::tun::set_mesh_dns(domains.first().map(String::as_str)).map_err(|e| format!("{e:#}"))
 }
 
 /// Windows: an NRPT rule sends `<mesh>` and everything under it to the
@@ -841,9 +863,9 @@ fn register(_dev: &str, mesh: Option<&str>) -> Result<(), String> {
 /// (the tunlion service). The rule outlives the daemon, so a start removes a
 /// crashed run's rule, and stop and `tunlion uninstall` remove it.
 #[cfg(windows)]
-fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
+fn register(dev: &str, domains: &[String]) -> Result<(), String> {
     let out = super::command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, mesh)])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
         .map_err(|e| format!("powershell: {e}"))?;
     if out.status.success() {
@@ -861,7 +883,7 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
 /// go with the link, and the macOS helper is removed on its own.
 pub fn withdraw_os_names() -> Result<(), String> {
     #[cfg(windows)]
-    return register(crate::mesh::IFNAME, None);
+    return register(crate::mesh::IFNAME, &[]);
     #[cfg(not(windows))]
     Ok(())
 }
@@ -869,22 +891,28 @@ pub fn withdraw_os_names() -> Result<(), String> {
 /// The NRPT rule's comment: ours are found by it and nothing else is touched.
 pub const NRPT_COMMENT: &str = "tunlion";
 
-/// The PowerShell that applies `mesh` (or withdraws ours, `None`). Every
-/// value in it is a validated label or a constant. Pure.
-pub fn nrpt_script(dev: &str, mesh: Option<&str>) -> String {
+/// The PowerShell that applies `domains` (or withdraws ours, empty): one
+/// NRPT rule per domain, and `b.<first>` as the adapter's suffix. Every value
+/// in it is a validated label or a constant. Pure.
+pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
     let remove = format!(
         "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
     );
     let suffix = |s: &str| {
         format!("Set-DnsClient -InterfaceAlias '{dev}' -ConnectionSpecificSuffix '{s}' -RegisterThisConnectionsAddress $false")
     };
-    match mesh.filter(|m| dns::mesh_name_problem(m).is_none() && dns::label_ok(dev)) {
-        Some(m) => format!(
-            "$ErrorActionPreference = 'Stop'; {remove}; \
-             Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{NRPT_COMMENT}' | Out-Null; \
-             {}; Clear-DnsClientCache",
-            dns::RESPONDER_V6,
-            suffix(&dns::bare_domain(m))
+    let valid = !domains.is_empty() && dns::label_ok(dev) && domains.iter().all(|m| dns::mesh_name_problem(m).is_none());
+    match domains.first().filter(|_| valid) {
+        Some(first) => format!(
+            "$ErrorActionPreference = 'Stop'; {remove}; {}{}; Clear-DnsClientCache",
+            domains
+                .iter()
+                .map(|m| format!(
+                    "Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{NRPT_COMMENT}' | Out-Null; ",
+                    dns::RESPONDER_V6
+                ))
+                .collect::<String>(),
+            suffix(&dns::bare_domain(first))
         ),
         None => format!(
             "$ErrorActionPreference = 'Stop'; {remove}; \
@@ -895,7 +923,7 @@ pub fn nrpt_script(dev: &str, mesh: Option<&str>) -> String {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn register(_dev: &str, _mesh: Option<&str>) -> Result<(), String> {
+fn register(_dev: &str, _domains: &[String]) -> Result<(), String> {
     Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
 }
 
@@ -905,17 +933,19 @@ mod tests {
 
     #[test]
     fn registration_follows_the_host_and_retries_with_backoff() {
-        // Taken by a host domain: nothing is wanted; free again: the mesh.
-        assert_eq!(desired(Some("lab"), Some("office.lab")), None);
-        assert_eq!(desired(Some("lab"), None), Some("lab".into()));
-        assert_eq!(desired(None, None), None);
-        let want = Some("lab".to_string());
+        // Taken by a host domain: that one is not wanted; free: all of ours.
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(desired(&v(&["lab"]), &v(&["office.lab"])), v(&[]));
+        assert_eq!(desired(&v(&["aerukz4jvp", "lab"]), &v(&["office.lab"])), v(&["aerukz4jvp"]));
+        assert_eq!(desired(&v(&["aerukz4jvp", "lab"]), &[]), v(&["aerukz4jvp", "lab"]));
+        assert_eq!(desired(&[], &[]), v(&[]));
+        let want = v(&["lab"]);
         let mut reg = Reg::default();
         assert!(due(&reg, &want, 0), "never applied");
         reg.applied = Some(want.clone());
         assert!(!due(&reg, &want, 0), "applied and unchanged");
         // The host starts using the mesh name: withdrawn on the next rebuild.
-        assert!(due(&reg, &None, 0));
+        assert!(due(&reg, &vec![], 0));
         // A failure is retried after the backoff, not every rebuild.
         reg.failed = Some((100, 1));
         reg.failed_want = Some(want.clone());
@@ -1001,10 +1031,10 @@ mod tests {
         }
         let dues = v["due"].as_array().unwrap();
         assert!(dues.len() > 100);
-        let opt = |x: &serde_json::Value| x.as_str().map(str::to_string);
+        let opt = |x: &serde_json::Value| x.as_str().map(str::to_string).into_iter().collect::<Vec<String>>();
         for c in dues {
             let reg = Reg {
-                applied: c["applied"].as_str().map(|a| Some(a.to_string())),
+                applied: c["applied"].as_str().map(|a| vec![a.to_string()]),
                 failed: c["failed"].as_array().map(|f| (f[0].as_u64().unwrap(), f[1].as_u64().unwrap() as u32)),
                 failed_want: c["failed"].is_array().then(|| opt(&c["failed_want"])),
                 said: None,
@@ -1103,21 +1133,23 @@ mod tests {
     #[test]
     fn a_withdraw_runs_only_when_something_can_be_there() {
         let mut reg = Reg::default();
-        assert!(!needs_call(&reg, &None, true));
-        assert!(needs_call(&reg, &None, false));
-        assert!(needs_call(&reg, &Some("lab".into()), true));
-        reg.applied = Some(Some("lab".into()));
-        assert!(needs_call(&reg, &None, true));
+        assert!(!needs_call(&reg, &[], true));
+        assert!(needs_call(&reg, &[], false));
+        assert!(needs_call(&reg, &["lab".into()], true));
+        reg.applied = Some(vec![]);
+        assert!(!needs_call(&reg, &[], true));
+        reg.applied = Some(vec!["lab".into()]);
+        assert!(needs_call(&reg, &[], true));
     }
 
     /// A new mesh name during a failure streak is tried at once, not after
     /// the old name's backoff.
     #[test]
     fn a_new_name_skips_the_old_names_backoff() {
-        let reg = Reg { failed: Some((100, 4)), failed_want: Some(Some("lab".into())), ..Reg::default() };
-        assert!(!due(&reg, &Some("lab".into()), 101));
-        assert!(due(&reg, &Some("den".into()), 101));
-        assert!(due(&reg, &None, 101));
+        let reg = Reg { failed: Some((100, 4)), failed_want: Some(vec!["lab".into()]), ..Reg::default() };
+        assert!(!due(&reg, &vec!["lab".into()], 101));
+        assert!(due(&reg, &vec!["den".into()], 101));
+        assert!(due(&reg, &vec![], 101));
     }
 
     /// The polkit rule names one user, one link and the four actions
@@ -1142,16 +1174,17 @@ mod tests {
     /// adapter; withdrawing removes only rules carrying our comment.
     #[test]
     fn the_nrpt_script_names_only_ours() {
-        let s = nrpt_script("tunlion0", Some("lion"));
+        let s = nrpt_script("tunlion0", &["aerukz4jvp".into(), "lion".into()]);
+        assert!(s.contains("-Namespace '.aerukz4jvp' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
         assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
-        assert!(s.contains("-InterfaceAlias 'tunlion0' -ConnectionSpecificSuffix 'b.lion'"), "{s}");
+        assert!(s.contains("-InterfaceAlias 'tunlion0' -ConnectionSpecificSuffix 'b.aerukz4jvp'"), "{s}");
         assert!(s.contains("$_.Comment -eq 'tunlion'"), "{s}");
-        let off = nrpt_script("tunlion0", None);
+        let off = nrpt_script("tunlion0", &[]);
         assert!(off.contains("Remove-DnsClientNrptRule") && !off.contains("Add-DnsClientNrptRule"), "{off}");
         assert!(off.contains("-ConnectionSpecificSuffix ''"), "{off}");
         // An invalid name withdraws instead of reaching the script.
         for bad in ["x'; Remove-Item C:\\ -Recurse; '", "local", "a.b"] {
-            assert!(!nrpt_script("tunlion0", Some(bad)).contains("Add-DnsClientNrptRule"), "{bad}");
+            assert!(!nrpt_script("tunlion0", &["lion".into(), bad.into()]).contains("Add-DnsClientNrptRule"), "{bad}");
         }
     }
 
@@ -1168,12 +1201,12 @@ mod tests {
     #[test]
     fn our_own_stale_search_domain_never_counts() {
         let doms = vec!["b.lab".to_string(), "corp.example".to_string()];
-        let mine = without_ours(doms.clone(), Some("lab"));
+        let mine = without_ours(doms.clone(), &["lab".to_string()]);
         assert_eq!(mine, vec!["corp.example".to_string()]);
         assert_eq!(dns::domain_taken("lab", &mine), None);
         assert_eq!(dns::domain_taken("lab", &doms), Some("b.lab"), "control: unfiltered, it would");
         // A real host domain under the mesh name still counts.
-        let real = without_ours(vec!["office.lab".into()], Some("lab"));
+        let real = without_ours(vec!["office.lab".into()], &["lab".to_string()]);
         assert_eq!(dns::domain_taken("lab", &real), Some("office.lab"));
     }
 }

@@ -572,7 +572,6 @@ pub(crate) async fn async_main() -> Result<()> {
             add_passkey,
             passkey_label,
             join_codes,
-            mesh_name,
         } => {
             crate::owner_proof::setup_cmd(
                 posture,
@@ -584,7 +583,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 add_passkey,
                 passkey_label,
                 join_codes,
-                mesh_name,
                 ui_caps.json || cli.json,
                 cli.yes,
             )
@@ -811,9 +809,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
             }
             let Some(name) = value else {
-                match crate::l3::mesh_name() {
-                    Some(m) => crate::outln!("{m}"),
-                    None => ui::say("no mesh name yet: `tunlion set mesh-name <name>` (devices answer as <device>.<name>)"),
+                match (crate::l3::mesh_alias(), crate::l3::mesh_names().first()) {
+                    (Some(m), _) => crate::outln!("{m}"),
+                    (None, Some(label)) => ui::say(&format!(
+                        "no alias: devices answer as <device>.{label}; add a friendlier name with `tunlion set mesh-name <name>`"
+                    )),
+                    (None, None) => ui::say("no mesh yet: run `tunlion setup`"),
                 }
                 return Ok(());
             };

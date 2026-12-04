@@ -9,20 +9,42 @@
 
 pub use filament_peerloop::l3::*;
 
-/// This mesh's name for its devices (`<device>.<mesh name>`): the newest
-/// owner-signed one in this device's access store, if any.
-pub(crate) fn mesh_name() -> Option<String> {
+/// This mesh's names for its devices (`<device>.<name>`): the mesh label,
+/// from the mesh root and the same on every member, then the owner's
+/// optional alias (`set mesh-name`). Empty before setup or a join.
+pub(crate) fn mesh_names() -> Vec<String> {
     use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
     let dir = crate::platform::Paths::config_dir();
     if !PersistentAccessStore::exists(&dir) {
-        return None;
+        return Vec::new();
     }
+    let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
+    let label = filament_peerloop::l3::mesh_label_of(ps.store());
+    let alias = current_mesh_name(ps.store(), crate::identity::now_secs()).filter(|a| Some(a) != label.as_ref());
+    label.into_iter().chain(alias).collect()
+}
+
+/// The name devices are shown under: the alias when the owner set one, else
+/// the mesh label.
+pub(crate) fn mesh_name() -> Option<String> {
+    mesh_names().pop()
+}
+
+/// The owner's alias alone (`set mesh-name`), if set.
+pub(crate) fn mesh_alias() -> Option<String> {
+    use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
+    let dir = crate::platform::Paths::config_dir();
+    PersistentAccessStore::exists(&dir).then_some(())?;
     current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store(), crate::identity::now_secs())
 }
 
-/// `host` without this mesh's suffix (`dovm.home` -> `dovm`). Pure.
-pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, mesh: Option<&str>) -> &'a str {
-    mesh.and_then(|m| host.strip_suffix(m)?.strip_suffix('.')).filter(|l| !l.is_empty()).unwrap_or(host)
+/// `host` without one of this mesh's suffixes (`dovm.lion` -> `dovm`). Pure.
+pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, meshes: &[String]) -> &'a str {
+    meshes
+        .iter()
+        .find_map(|m| host.strip_suffix(m.as_str())?.strip_suffix('.'))
+        .filter(|l| !l.is_empty())
+        .unwrap_or(host)
 }
 
 /// How native tools spell a device here: `<name>.<mesh name>`, or the bare
