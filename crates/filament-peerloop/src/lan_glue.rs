@@ -190,16 +190,18 @@ pub struct DialTarget {
 
 /// Who a local discovery round may dial, and with which secret (#932). Every
 /// paired device by its pair secret; and, while this device holds the fleet
-/// secret, every sibling whose addresses we hold, by that secret. A sibling's
-/// addresses were learned only from a link its fleet-hello proved
-/// ([`hello_identity`]), so `remembered` names devices that proved a current
-/// certificate of our owner at least once; a record revoked since is left
-/// out, and the fleet-hello on the new link decides again either way. A
-/// name with a pair secret is never also a fleet target. `only` narrows the
-/// round to one device (a beacon). Pure.
+/// secret, every sibling we still hold a record for (`siblings`, see
+/// [`sibling_record_names`]) AND whose addresses we hold (`remembered`, only
+/// ever learned from a link its fleet-hello proved, [`hello_identity`]). A
+/// sibling whose record was removed (cut) or revoked is not dialed: its
+/// remembered addresses outlive the record, and dialing it would only end in
+/// a refused fleet-hello every round. The fleet-hello on a new link decides
+/// again either way. A name with a pair secret is never also a fleet target.
+/// `only` narrows the round to one device (a beacon). Pure.
 pub fn dial_targets(
     devices: &[(String, String)],
     remembered: &[String],
+    siblings: &[String],
     fleet_rv: Option<&str>,
     record_revoked: &dyn Fn(&str) -> bool,
     only: Option<&str>,
@@ -213,7 +215,8 @@ pub fn dial_targets(
     if let Some(rv) = fleet_rv {
         for name in remembered {
             let paired = devices.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-            if !paired && wanted(name) && !record_revoked(name) {
+            let held = siblings.iter().any(|n| n.eq_ignore_ascii_case(name));
+            if held && !paired && wanted(name) && !record_revoked(name) {
                 out.push((name.clone(), rv.to_string(), true));
             }
         }
@@ -234,6 +237,22 @@ pub async fn hello_if_proven(conn: &Conn, pid: &str) {
     if let Some(t) = conn.transport_of(pid) {
         let _ = t.send_control(&svc.hello_json()).await;
     }
+}
+
+/// The names of the sibling records in a `devices.json` document: a record
+/// that carries an owner certificate for the device and no pair secret (the
+/// index entry a verified fleet-hello writes). Pure.
+pub fn sibling_record_names(devices: &serde_json::Value) -> Vec<String> {
+    devices
+        .as_array()
+        .map(|records| {
+            records
+                .iter()
+                .filter(|r| !r["deviceCert"].is_null() && r["secret"].as_str().is_none_or(str::is_empty))
+                .filter_map(|r| r["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The proven name a link may exchange local-discovery hellos under (spec
@@ -349,26 +368,43 @@ mod tests {
     #[test]
     fn siblings_are_dialed_by_the_fleet_secret() {
         let devices = vec![("owner".to_string(), "pair-s".to_string())];
-        let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string()];
+        let remembered = vec!["owner".to_string(), "sib".to_string(), "gone".to_string(), "cut".to_string()];
+        // "cut" was removed from the store: its addresses outlive its record.
+        let siblings = vec!["sib".to_string(), "gone".to_string()];
         let revoked = |n: &str| n == "gone";
         assert_eq!(
-            dial_targets(&devices, &remembered, Some("rv"), &revoked, None),
+            dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, None),
             vec![
                 ("owner".to_string(), "pair-s".to_string(), false),
                 ("sib".to_string(), "rv".to_string(), true),
             ]
         );
         assert_eq!(
-            dial_targets(&devices, &remembered, None, &revoked, None),
+            dial_targets(&devices, &remembered, &siblings, None, &revoked, None),
             vec![("owner".to_string(), "pair-s".to_string(), false)],
             "no fleet secret: no sibling target"
         );
         assert_eq!(
-            dial_targets(&devices, &remembered, Some("rv"), &revoked, Some("SIB")),
+            dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("SIB")),
             vec![("sib".to_string(), "rv".to_string(), true)],
             "a beacon narrows the round to the sibling it came from"
         );
-        assert!(dial_targets(&devices, &remembered, Some("rv"), &revoked, Some("gone")).is_empty());
+        assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("gone")).is_empty());
+        assert!(dial_targets(&devices, &remembered, &siblings, Some("rv"), &revoked, Some("cut")).is_empty());
+    }
+
+    /// A sibling record is one with an owner certificate and no pair secret.
+    #[test]
+    fn sibling_records_are_certified_and_secretless() {
+        let doc = serde_json::json!([
+            {"name": "owner", "secret": "aa", "deviceCert": {"devicePub": "01"}},
+            {"name": "sib", "deviceCert": {"devicePub": "02"}},
+            {"name": "sib2", "secret": "", "deviceCert": {"devicePub": "03"}},
+            {"name": "plain", "secret": "bb"},
+            {"name": "nocert"}
+        ]);
+        assert_eq!(sibling_record_names(&doc), vec!["sib".to_string(), "sib2".to_string()]);
+        assert!(sibling_record_names(&serde_json::json!({})).is_empty());
     }
 
     /// tunlion's own overlay is an interface like any other: the address of

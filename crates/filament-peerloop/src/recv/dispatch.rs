@@ -2035,9 +2035,15 @@ fn lan_dial_plan(
                 .map(|(n, _)| n.clone())
                 .collect();
             let remembered: Vec<String> = lan_store.load().into_keys().collect();
+            let siblings = std::fs::read_to_string(store.devices_path())
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .map(|doc| crate::lan_glue::sibling_record_names(&doc))
+                .unwrap_or_default();
             let targets = crate::lan_glue::dial_targets(
                 &devices,
                 &remembered,
+                &siblings,
                 fleet_rv.as_deref(),
                 &|n: &str| host.device_record_revoked(n),
                 only,
