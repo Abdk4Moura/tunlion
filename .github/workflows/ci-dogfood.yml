@@ -127,16 +127,16 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$WORKER_MINUTES" != 0 ]; then
-            export TUNLION_AUTHKEY="$WORKER_INVITE"
+            export TUNLION_AUTH_KEY="$WORKER_INVITE"
             # The lease plus the teardown after it: the owner ends this box's
             # access then, whatever the invitation allows.
             export TUNLION_LEASE="$(( WORKER_MINUTES + 30 ))m"
           else
-            export TUNLION_AUTHKEY="$LEGACY_INVITE"
+            export TUNLION_AUTH_KEY="$LEGACY_INVITE"
             export TUNLION_LEASE=45m
           fi
           unset WORKER_INVITE LEGACY_INVITE
-          if [ -z "${TUNLION_AUTHKEY:-}" ]; then
+          if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
             echo "::error::the mode's invitation secret is not set"
             exit 2
           fi
