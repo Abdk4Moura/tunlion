@@ -128,6 +128,20 @@ impl RecvLoop<'_> {
                 fleet_trace_append(fleet_trace.as_deref(), &line);
             }
         }
+        // A LAN link only the fleet secret opened gets its deadline to verify
+        // its fleet-hello, then it is closed: holding the shared secret (as a
+        // former member does) must not keep links open with no certificate.
+        let now = Instant::now();
+        let overdue: Vec<String> = conn
+            .links
+            .iter()
+            .filter(|(_, l)| crate::lan_glue::lan_fleet_overdue(l, now))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in overdue {
+            log.debug(&format!("lan: closing {p}: its fleet-hello did not verify in time"));
+            conn.drop_link(&p);
+        }
         fleet_deferred_offers.retain(|(p, _, _)| conn.links.contains_key(p));
 
         // C23: questions from links that died (supersede/peer-left) are

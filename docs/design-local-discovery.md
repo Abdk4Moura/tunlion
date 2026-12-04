@@ -314,5 +314,25 @@ Phase 2 is split: 8a is a plain pair only and issues no certificate; 8b is the o
 (daemon HTTP signaling endpoint, LNA flow, served page for Safari/iOS, the
 core as wasm for cached addresses); Windows interface enumeration with the
 Public-profile check (until then Windows dials remembered addresses only and
-never sends a beacon or probe); fleet siblings over LAN (the hello waits for
-the certificate); BLE, then Wi-Fi Aware/Direct.
+never sends a beacon or probe); BLE, then Wi-Fi Aware/Direct.
+
+Fleet siblings over LAN (#932, done): the listener also holds the fleet
+secret as a key, and a round dials every sibling whose addresses it holds by
+that secret. A link the fleet secret opened is born untrusted with no
+capability and is admitted only by its fleet-hello, as one met through the
+server is; the hello is exchanged only after that verifies
+(`lan_glue::hello_identity`), so a sibling's addresses come only from a link
+that proved a current certificate of the same owner. The model's REACH,
+ADMIT and HELLO cover the sibling case (`relation=sibling`, and a stranger
+holding the fleet secret with a revoked certificate, inbound links, and
+B's standing: current, revoked or removed).
+
+Limits and guards. A revocation reaches a sibling over the LAN only if
+something carries the owner's roster or revocation to it: if the owner cuts a
+device while a sibling is off the server and away from the owner, that
+sibling keeps admitting the cut device over the LAN until it next hears from
+the owner. A link only the fleet secret opened must verify its fleet-hello
+within 30 s or it is closed, and at most 4 such unverified links are held
+per address. Two siblings that dial each other at once keep the link the
+lower device key dialed, on both ends. The remembered-address file is
+written under one lock per process with a unique temporary name per write.

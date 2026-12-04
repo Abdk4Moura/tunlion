@@ -511,9 +511,16 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     assert_eq!(revoked_conn.authenticated_lan_peer(pid), None);
     assert!(revoked_conn.link_peer_name(pid).is_none());
     assert!(
-        crate::lan_glue::keys(&*revoked_host).is_empty(),
+        crate::lan_glue::keys(&*revoked_host, None).is_empty(),
         "a revoked record's retained secret was offered as a LAN MAC key"
     );
+    // #932: the fleet secret is a listener key of its own, under the name no
+    // petname can be, so a sibling's LAN dial authenticates and its link is
+    // then admitted by certificate.
+    let with_fleet = crate::lan_glue::keys(&*revoked_host, Some("rv".to_string()));
+    assert_eq!(with_fleet.len(), 1, "only the fleet key: the revoked record still yields none");
+    assert!(with_fleet[0].fleet && with_fleet[0].secret == "rv");
+    assert_eq!(with_fleet[0].name, crate::limits::FLEET_LINK_NAME);
 
     // A REMOVED record (forgotten) has no live row, so it must also keep the
     // empty ceiling and never answer the pong registry.
@@ -8698,4 +8705,72 @@ fn a_webrtc_pair_gives_the_peer_address_unless_relayed() {
     assert_eq!(ice_far_ip(&pair("relay", "srflx", "203.0.113.7")), None, "our side relays");
     assert_eq!(ice_far_ip(&pair("host", "relay", "198.51.100.9")), None, "their side relays");
     assert_eq!(ice_far_ip(&pair("host", "host", "abcd.local")), None, "an mDNS name is no address");
+}
+
+/// #932 review: `hello_identity` is the one gate for sending our local
+/// discovery hello and for learning a peer's. A pair-proven link passes; a
+/// fleet link passes only once its fleet-hello verified (`admit_fleet`); a
+/// link that only completed the fleet-secret MAC does not, even with a name
+/// on it.
+#[test]
+fn hello_identity_needs_a_pair_secret_or_a_verified_fleet_hello() {
+    use crate::lan_glue::hello_identity;
+    let paired = direct_link("sid-p", "laptop", "laptop", FakeQuic::flowing());
+    assert_eq!(hello_identity(&paired), Some("laptop"));
+
+    // Born the way adopt_direct leaves a fleet LAN link: untrusted,
+    // delegated with no ceiling, nothing proven. Named, to show the name is
+    // not what decides.
+    let mut mac_only = direct_link("lan-1", "sib", "sib", FakeQuic::flowing());
+    mac_only.trusted = false;
+    mac_only.expected_secret = None;
+    mac_only.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
+    assert_eq!(hello_identity(&mac_only), None, "a fleet MAC alone proves membership only");
+
+    let mut verified = mac_only;
+    verified.admit_fleet([1; 32], [2; 32], u64::MAX);
+    assert_eq!(hello_identity(&verified), Some("sib"));
+
+    // Verified, but its record never resolved to a name: nothing to file
+    // addresses under, so no hello either way.
+    let mut nameless = direct_link("lan-2", "x", "x", FakeQuic::flowing());
+    nameless.trusted = false;
+    nameless.verified_name = None;
+    nameless.admit_fleet([1; 32], [3; 32], u64::MAX);
+    assert_eq!(hello_identity(&nameless), None);
+}
+
+/// #932 review: a LAN link only the fleet secret opened is closed if its
+/// fleet-hello has not verified by the deadline, and only such a link: a
+/// verified one (even with no record name yet), a pair-device LAN link and a
+/// server-met link are not.
+#[test]
+fn an_unverified_lan_fleet_link_has_a_deadline() {
+    use crate::lan_glue::{is_unverified_lan_fleet, lan_fleet_overdue, LAN_FLEET_VERIFY_DEADLINE};
+    let mut l = direct_link("lan-9", "sib", "sib", FakeQuic::flowing());
+    l.trusted = false;
+    l.verified_name = None;
+    l.direct_route = filament_transport::lan::ROUTE_LAN;
+    l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
+    l.established_at = Some(Instant::now());
+    assert!(is_unverified_lan_fleet(&l));
+    let later = Instant::now() + LAN_FLEET_VERIFY_DEADLINE;
+    assert!(!lan_fleet_overdue(&l, Instant::now()), "within the deadline");
+    assert!(lan_fleet_overdue(&l, later), "past the deadline it is closed");
+
+    let mut verified = direct_link("lan-a", "sib", "sib", FakeQuic::flowing());
+    verified.trusted = false;
+    verified.verified_name = None;
+    verified.direct_route = filament_transport::lan::ROUTE_LAN;
+    verified.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
+    verified.admit_fleet([1; 32], [2; 32], u64::MAX);
+    assert!(!lan_fleet_overdue(&verified, later), "a verified sibling stays");
+
+    let mut paired_lan = direct_link("lan-b", "box", "box", FakeQuic::flowing());
+    paired_lan.direct_route = filament_transport::lan::ROUTE_LAN;
+    paired_lan.lan_binding = Some(crate::conn::LanBinding { name: "box".into(), device: Some(("box".into(), "s".into())) });
+    assert!(!lan_fleet_overdue(&paired_lan, later));
+
+    let server_met = direct_link("sid-x", "box", "box", FakeQuic::flowing());
+    assert!(!lan_fleet_overdue(&server_met, later));
 }
