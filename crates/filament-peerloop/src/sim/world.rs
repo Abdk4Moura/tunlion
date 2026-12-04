@@ -1069,6 +1069,7 @@ impl NodeState {
                 verb: GrantVerb::Use(Verb::Files),
                 target: Target::All,
                 until: None,
+                intro: None,
             }))?;
             ps.record_heard(SIM_ROSTER_NOW)?;
             ps.mark_setup_complete_and_activate(&me)?;
