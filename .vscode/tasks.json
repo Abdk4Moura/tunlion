@@ -1,0 +1,73 @@
+{
+  // Inner-loop tasks. --profile fuzz is the fast iteration profile (see the
+  // comment on [profile.fuzz] in Cargo.toml): optimized dependencies built
+  // once, incremental workspace crates, no LTO. Not release evidence.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build: tunlion CLI (fuzz profile)",
+      "type": "shell",
+      "command": "cargo build --profile fuzz -p tunlion",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "test: crate (fuzz profile)",
+      "type": "shell",
+      "command": "cargo test --profile fuzz -p ${input:crate}",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "test: frontend unit tests",
+      "type": "shell",
+      "command": "for f in $(find src test -name '*.test.mjs' | sort); do echo \"== $f\"; node \"$f\" || exit 1; done",
+      "options": { "cwd": "${workspaceFolder}/frontend" },
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "frontend: dev server",
+      "type": "shell",
+      "command": "npm run dev",
+      "options": { "cwd": "${workspaceFolder}/frontend" },
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "proofs: access model",
+      "type": "shell",
+      "command": "python3 proofs/access_model.py",
+      "group": "test",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "crate",
+      "type": "pickString",
+      "description": "Workspace package to test",
+      "options": [
+        "tunlion",
+        "tunlion-access",
+        "tunlion-core",
+        "tunlion-lan",
+        "tunlion-objects",
+        "tunlion-owner-proof",
+        "filament-cap",
+        "tunlion-fleet",
+        "filament-id",
+        "tunlion-overlay",
+        "filament-pair",
+        "tunlion-peerloop",
+        "tunlion-proto",
+        "tunlion-signal",
+        "tunlion-transfer",
+        "tunlion-transport",
+        "authkeys-managed",
+        "secret-write"
+      ],
+      "default": "tunlion-access"
+    }
+  ]
+}

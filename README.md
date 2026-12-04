@@ -6,6 +6,8 @@
 
 **Live:** [tunlion.autumated.com](https://tunlion.autumated.com)
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Abdk4Moura/tunlion?quickstart=1)
+
 ## 15-second demo
 
 On your machine:
@@ -133,6 +135,8 @@ cd backend && pip install -r requirements.txt && python app.py
 # Frontend (:5173)
 cd frontend && npm install && npm run dev
 ```
+
+To work on the code, open the repo in GitHub Codespaces (badge above) or in a VS Code dev container: the Rust toolchain, mold, Node 22 and Python come preinstalled and the CLI's dependencies are prebuilt. See [docs/DEVCONTAINER.md](docs/DEVCONTAINER.md).
 
 ## License
 
