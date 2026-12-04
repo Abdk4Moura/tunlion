@@ -921,6 +921,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Denied: a device's self-certificate is never an owner's, so it cannot
+    /// carry an invitation (enrolment needs the inviting owner's certificate).
+    #[test]
+    fn a_self_certificate_cannot_carry_an_invitation() {
+        let (joiner_pub, invitation, mut ack, _owner_cert, _owner_pub, root) = join_fixture("selfcert");
+        let key = crate::recv::store::OverlayKey::new(root.join("other.ed25519"));
+        let own = DeviceCert::self_certify(&key.keypair().unwrap(), now_secs(), 3600).unwrap();
+        ack["owner_cert"] = own.to_json();
+        let store = DeviceStore::open(&root);
+        assert!(persist_join_ack(&store, &joiner_pub, &invitation, &ack).is_err());
+        assert!(!store.local_device_cert_path().exists());
+        assert!(store.devices_records().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn invitation_refusal_reasons_are_the_wire_reasons() {
         assert_eq!(InvitationRefusal::AlreadyUsed.wire_reason(), "already used");

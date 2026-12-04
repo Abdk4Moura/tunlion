@@ -224,6 +224,21 @@ impl DeviceCert {
         Ok(cert)
     }
 
+    /// A self-certificate: the device key `keypair` certifies itself
+    /// (`user_pub == device_pub`). It names a key and nothing more: it proves
+    /// possession only on a link-bound proof, and is never an owner's.
+    pub fn self_certify(keypair: &Ed25519KeyPair, issued: u64, ttl_secs: u64) -> Result<Self> {
+        let key: [u8; 32] = keypair.public_key().as_ref().try_into().map_err(|_| anyhow!("bad key"))?;
+        let mut cert = DeviceCert { device_pub: key, user_pub: key, expires: issued.saturating_add(ttl_secs), issued, sig: [0u8; 64] };
+        cert.sig.copy_from_slice(keypair.sign(&cert.canonical_for_signing()).as_ref());
+        Ok(cert)
+    }
+
+    /// Whether this is a self-certificate (no owner signed it).
+    pub fn is_self_cert(&self) -> bool {
+        self.user_pub == self.device_pub
+    }
+
     fn canonical_for_signing(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(CERT_SIGN_DOMAIN.len() + 32 + 32 + 8 + 8);
         v.extend_from_slice(CERT_SIGN_DOMAIN);

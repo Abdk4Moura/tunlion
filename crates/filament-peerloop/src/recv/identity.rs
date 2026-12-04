@@ -315,14 +315,16 @@ impl IdentityService {
             }
         }
         let Some(local_cert) = self.local_device_cert() else {
-            let msg =
-                "identity challenge NOT answered: this device holds no certificate for its own key";
             if self.store.has_identity() {
-                self.log.say(msg);
-            } else {
-                self.log.debug(msg);
+                self.log.say(
+                    "identity challenge NOT answered: this device holds no certificate for its own key",
+                );
+                Self::say_identity_unavailable(t, nonce_hex).await;
+                return;
             }
-            Self::say_identity_unavailable(t, nonce_hex).await;
+            // No owner: prove the device key as a browser does, with a
+            // self-certificate on a proof bound to this link.
+            self.answer_with_self_cert(t, nonce_hex, &nonce_arr, &recv_dpub_arr).await;
             return;
         };
         match self.overlay.public_key_bytes() {
@@ -354,6 +356,40 @@ impl IdentityService {
         } else {
             self.log
                 .debug("identity challenge NOT answered: possession signing failed");
+        }
+    }
+
+    /// Answer a challenge with this device's self-certificate, bound to the
+    /// link's DTLS fingerprints (`0x03`), as a browser does. Without the
+    /// fingerprints there is no such proof: identity-unavailable.
+    async fn answer_with_self_cert(
+        &self,
+        t: &Arc<dyn Transport>,
+        nonce_hex: &str,
+        nonce: &[u8; 32],
+        receiver: &[u8; 32],
+    ) {
+        let (Some((ours, theirs)), Ok(kp)) = (t.fingerprints().await, self.overlay.keypair()) else {
+            self.log.debug("identity challenge NOT answered: no link-bound proof is possible here");
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let Ok(cert) = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS) else {
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let msg = link_possession_message(nonce, &ours, &theirs, &cert, receiver);
+        let Ok(sig) = self.overlay.sign(&msg) else {
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let mut payload = expose_answer(nonce, &cert, &sig);
+        payload["binding_type"] = json!(0x03);
+        match t.send_control(&payload).await {
+            Ok(()) => self.log.debug("identity challenge answered with this device's self-certificate"),
+            Err(e) => self.log.say(&format!(
+                "l2: identity-expose could NOT be sent ({e}); the challenger will see no proof"
+            )),
         }
     }
 
@@ -561,6 +597,9 @@ impl IdentityService {
 /// the CLI always did. Free-standing so a caller that only needs the cert (the
 /// CLI's one-shot commands) does not construct an IdentityService and thereby
 /// reset its drop-once state.
+/// How long a self-certificate made for one proof lives.
+pub const SELF_CERT_TTL_SECS: u64 = 24 * 3600;
+
 pub fn local_device_cert(
     store: &DeviceStore,
     overlay: &OverlayKey,
@@ -678,6 +717,11 @@ pub fn check_expose(
         }
         Some(_) => return Err("unknown binding type"),
     };
+    // A self-certificate (a browser's, or a device with no owner) names a key
+    // and nothing else: it counts only as a proof bound to this link.
+    if cert.is_self_cert() && v.get("binding_type").and_then(|b| b.as_u64()) != Some(0x03) {
+        return Err("a self-certificate proves its key only on a link-bound proof");
+    }
     if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_err() {
         return Err("possession signature does not verify");
     }
@@ -913,6 +957,38 @@ mod tests {
         nonces.insert(PID.to_string(), ([9u8; 32], Instant::now(), receiver));
         assert!(verify_expose(&conn, PID, &v, &nonces, Some(receiver), Some((&daemon, &browser))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device with no owner proves its key as a browser does: a
+    /// self-certificate, on a proof bound to the link. A nonce-only proof with
+    /// it is refused, and it never chains to an owner.
+    #[test]
+    fn a_device_without_an_owner_proves_its_key_only_on_the_link() {
+        let root = std::env::temp_dir().join(format!("fil-id-self-{}-{}", std::process::id(), line!()));
+        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let kp = key.keypair().unwrap();
+        let cert = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS).unwrap();
+        assert!(cert.is_self_cert() && cert.verify(now_secs()).is_ok());
+        assert_eq!(cert.device_pub, key.public_key_bytes().unwrap());
+        let (nonce, receiver) = ([7u8; 32], [8u8; 32]);
+        let (a, b) = ("AA:BB", "CC:DD");
+        let frame = |binding: u64, msg: Vec<u8>| {
+            let mut v = expose_answer(&nonce, &cert, &key.sign(&msg).unwrap());
+            v["binding_type"] = json!(binding);
+            v
+        };
+        let linked = frame(3, link_possession_message(&nonce, a, b, &cert, &receiver));
+        let proven = check_expose(&linked, &nonce, Some(receiver), Some((b, a))).expect("link-bound");
+        assert_eq!(proven.device_pub, cert.device_pub);
+        let bare = frame(2, possession_message(&nonce, &cert, &receiver));
+        assert_eq!(
+            check_expose(&bare, &nonce, Some(receiver), Some((a, b))).unwrap_err(),
+            "a self-certificate proves its key only on a link-bound proof"
+        );
+        // Denied: it is no owner's certificate.
+        let owner = UserKey::from_seed(&[3u8; 32]).unwrap();
+        assert!(cert.verify_chain(&owner.public_key_bytes(), now_secs()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
