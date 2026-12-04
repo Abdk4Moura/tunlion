@@ -11,7 +11,7 @@
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
 import { log } from './log.js'
-import { ChannelKex, openSealed } from '../net/app/channelKex.js'
+import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
@@ -718,7 +718,14 @@ export class PeerLink {
   // and `this.channel` stays unset until then: every sender and every "is the
   // link up" check reads `this.channel`, so none of them sees the channel early.
   _setChannel(channel) {
-    rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite, 'replacing', !!this._raw)
+    rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite)
+    // One channel per connection, keyed once (the CLI's admit_channel): a
+    // second one is refused and the connection closes, so a link that proved
+    // itself on one exchange never moves to another without a new proof.
+    if (this._raw) {
+      try { channel.close() } catch {}
+      return this._refuseLink('the other device opened a second data channel on a connection that already has one')
+    }
     this._raw = channel
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = this.chunkSize
@@ -729,7 +736,10 @@ export class PeerLink {
     channel.onmessage = (e) => {
       if (this._keys && channel === this.channel) return this._onSealed(e.data)
       if (this._kex) return this._kex.onMessage(e.data)
-      ;(this._early ||= []).push(e.data) // arrived while the wasm module loads
+      // Arrived while the wasm module loads: the exchange's first message,
+      // and nothing more than a few can be honest.
+      if ((this._early ||= []).length >= 4) return this._refuseLink('the other device sent data before the link key exchange')
+      this._early.push(e.data)
     }
     // One persistent drain handler feeds ALL concurrent senders, never
     // clobbered by a per-transfer assignment (#4).
@@ -741,6 +751,13 @@ export class PeerLink {
   }
 
   _startKex(channel) {
+    // The deadline runs from the channel opening, not from the module loading:
+    // a module that never loads must not leave the link waiting forever.
+    clearTimeout(this._kexDeadline)
+    this._kexDeadline = setTimeout(
+      () => this._refuseLink(`the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`),
+      KEX_DEADLINE_MS,
+    )
     this.loadKex().then(
       (api) => {
         if (this._closed || channel !== this._raw) {
@@ -774,6 +791,8 @@ export class PeerLink {
 
   _onKeyed(channel, keys) {
     if (this._closed || channel !== this._raw) return
+    if (this._keys) return this._refuseLink('the other device opened a second data channel on a connection that already has one')
+    clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
     rlog.debug('link keyed', this.id.slice(-6))
@@ -1414,6 +1433,7 @@ export class PeerLink {
     this.onRoute = () => {}
     this.onTransfer = () => {}
     this._kex?.cancel()
+    clearTimeout(this._kexDeadline)
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

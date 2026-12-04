@@ -806,3 +806,30 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
     assert_eq!(raw_writes.len(), 5, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
     assert!(raw_writes.iter().skip(1).all(|l| l.contains("|m| write_raw(")), "{raw_writes:#?}");
 }
+
+/// One data channel per connection, keyed once. A second channel, or keying a
+/// connection that already has a binding, is refused, so a proved link can
+/// never move to a channel keyed by someone else.
+#[test]
+fn a_second_channel_or_a_rekey_is_refused() {
+    let mut st = LinkKex::default();
+    assert!(admit_channel(&mut st).is_ok(), "the first channel is the link");
+    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)));
+    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)), "and every one after it");
+    let mut keyed = LinkKex { binding: Some([1; 32]), ..LinkKex::default() };
+    assert!(matches!(admit_channel(&mut keyed), Err(KexFailure::SecondChannel)), "a bound connection is never re-keyed");
+    let state = std::sync::Mutex::new(LinkKex::default());
+    refuse_link("p", &KexFailure::SecondChannel, &state, &std::sync::Weak::new());
+    assert!(state.lock().unwrap().refusal.as_deref().unwrap().contains("second data channel"));
+}
+
+/// The admission runs before anything else on every channel the connection
+/// gets, the one it opens and the ones the other end opens.
+#[test]
+fn every_channel_goes_through_admission() {
+    let src = include_str!("../net.rs");
+    let wire = &src[src.find("async fn wire_channel(").expect("wire_channel")..];
+    let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
+    assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
+    assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
+}

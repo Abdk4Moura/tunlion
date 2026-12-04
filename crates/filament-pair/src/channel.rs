@@ -25,6 +25,14 @@
 //! carries the binding after each DTLS fingerprint. A key exchange that was
 //! not the one both ends ran therefore fails those proofs.
 //!
+//! Counters must rise but may skip: a write abandoned after sealing leaves a
+//! gap. So this layer alone does not detect a deleted message; the ordered,
+//! reliable channel under it (SCTP inside DTLS) does. It protects what is
+//! read, not whether every message arrived.
+//!
+//! One channel per connection, keyed once: the transports refuse a second
+//! channel and never re-key a connection that has a binding.
+//!
 //! Reserved for derived keys (not derived here yet): further secrets come from
 //! the same HKDF (salt = binding, ikm = ss_mlkem) with their own info labels,
 //! never from the two direction keys. `tunlion-channel-kex-v1 wireguard-psk`

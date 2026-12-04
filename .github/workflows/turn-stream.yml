@@ -9,8 +9,8 @@
 # and that the bridge costs no time to deliver.
 #
 # The path filter is the bridge, the peer-connection code that installs it, the
-# gate, and this file: a browser-only change never starts it (no `changes`
-# gate needed, see scripts/check_ci_paths.py policy (a)).
+# gate, this file, and the browser's link code (the browser cells load this
+# tree's web app), so a change to either end of the link starts it.
 name: TURN stream gates
 
 on:
@@ -25,6 +25,12 @@ on:
       - 'cli/tests/turn-stream-gates.sh'
       - 'cli/tests/turn-stream-browser.cjs'
       - '.github/workflows/turn-stream.yml'
+      # The browser cells load this tree's web app: its link code too.
+      - 'frontend/src/lib/webrtc.js'
+      - 'frontend/src/net/**'
+      - 'frontend/src/pake/**'
+      - 'frontend/package.json'
+      - 'frontend/package-lock.json'
   # On main the deployed web app is tested too (the `deployed` variant), so
   # drift between the deployed app and the released CLI shows after merge.
   push:
@@ -39,6 +45,12 @@ on:
       - 'cli/tests/turn-stream-gates.sh'
       - 'cli/tests/turn-stream-browser.cjs'
       - '.github/workflows/turn-stream.yml'
+      # The browser cells load this tree's web app: its link code too.
+      - 'frontend/src/lib/webrtc.js'
+      - 'frontend/src/net/**'
+      - 'frontend/src/pake/**'
+      - 'frontend/package.json'
+      - 'frontend/package-lock.json'
   workflow_dispatch: {}
 
 concurrency:
@@ -144,9 +156,6 @@ jobs:
           cache-dependency-path: |
             cli/tests/package-lock.json
             frontend/package-lock.json
-      # The browser cells load this tree's web app (production API), so a
-      # change to the browser's link code is tested against the CLI it ships
-      # with, not against the deployed app.
       - name: Install Playwright and Chromium
         working-directory: cli/tests
         run: |

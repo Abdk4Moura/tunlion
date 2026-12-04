@@ -69,6 +69,17 @@ Mutants (each must be caught):
                              the proofs do not cover the exchange   -> P4
   key-not-bound-to-channel   neither the key schedule nor the link identity
                              covers the DTLS fingerprints           -> P5
+  rekey-on-second-channel    an end that already verified its peer accepts a
+                             second channel and keys it (with whoever opened
+                             it), keeping the link verified         -> P4
+
+The second channel: the active-DL attacker may open another channel to an end
+at any time (`offer2`, its own encapsulation key). The design admits one
+channel per connection (net.rs `admit_channel`, webrtc.js `_setChannel`), so
+the end refuses; the mutant re-keys onto it.
+
+Heavy: at budget 3 the active scenarios are about 3.6M states and 2.5 GB.
+Run it on a lease or in CI (proof.yml), never on a small shared box.
 
 STATE <-> CODE MAPPING
   offer / answer / sealed     channel.rs `Offerer`, `answer`, `Sealer`, `Opener`
@@ -85,7 +96,13 @@ from collections import deque
 
 ENDS = ("O", "A")  # O created the channel and offers
 OTHER = {"O": "A", "A": "O"}
-MUTANTS = ("data-before-key", "classical-fallback-silent", "unauthenticated-KEM", "key-not-bound-to-channel")
+MUTANTS = (
+    "data-before-key",
+    "classical-fallback-silent",
+    "unauthenticated-KEM",
+    "key-not-bound-to-channel",
+    "rekey-on-second-channel",
+)
 # How many messages an active attacker may make up. Three is the fewest the
 # man in the middle of P4 needs (its own offer to one end, its own ciphertext
 # to the other, one re-sealed proof); TUNLION_MODEL_INJECTIONS raises it.
@@ -225,6 +242,13 @@ def end_steps(e, ends, frm, to, mut, adv):
             return out + [(setf(st, REF, refused), None, "refuse")]
         return out + [(st2, sends, "kex")]
     # keyed
+    if m[0] == "offer2":
+        if mut != "rekey-on-second-channel":
+            return out + [(setf(st, REF, "second channel"), None, "refuse")]
+        ct = ("ct", m[1], e)
+        b = binding(mut, m[1], ct, fps[1], fps[0])
+        st2 = setf(setf(st, KEY, ("k", ss_of(ct), b)), SDA, False)
+        return out + [(st2, [("answer2", ct)], "kex")]
     if m[0] != "sealed" or m[1] != st[KEY]:
         return out + [(setf(st, REF, "unsealed"), None, "refuse")]
     payload = m[2]
@@ -255,7 +279,7 @@ def learn(know, msg):
         know.add(p)
     if msg[0] == "offer":
         know.add(("seen-ek", msg[1]))
-    if msg[0] == "answer":
+    if msg[0] in ("answer", "answer2"):
         know.add(("seen-ct", msg[1]))
         if msg[1][2] == "M" or msg[1][1] == ("ek", "M"):
             know.add(ss_of(msg[1]))
@@ -280,6 +304,8 @@ def adv_steps(adv, frm, to, know, inj, mut):
                 moves.append((f2, dict(to), k2, inj))  # drop it
     if adv.startswith("active") and inj > 0:
         made = [("offer", ("ek", "M")), ("plain", ("data", "M"))]
+        if adv == "active-DL":
+            made.append(("offer2", ("ek", "M")))
         for t in know:
             if t[0] == "seen-ek":
                 made.append(("answer", ("ct", t[1], "M")))
@@ -427,6 +453,7 @@ def main():
         "classical-fallback-silent": "P2",
         "unauthenticated-KEM": "P4",
         "key-not-bound-to-channel": "P5",
+        "rekey-on-second-channel": "P4",
     }
     for m in MUTANTS:
         bad = run(m)

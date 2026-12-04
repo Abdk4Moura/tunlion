@@ -2709,6 +2709,21 @@ impl From<mpsc::UnboundedSender<Ev>> for EvSink {
 struct LinkKex {
     binding: Option<[u8; 32]>,
     refusal: Option<String>,
+    /// Data channels seen on this connection. Both ends open exactly one.
+    channels: u32,
+}
+
+/// Admit a data channel onto a connection, or refuse it. A connection carries
+/// ONE channel, keyed once: a second channel, or keying a connection that
+/// already has a binding, is refused (the connection then closes), so a link
+/// that proved itself on one exchange can never move to another without a
+/// new proof. Pure.
+fn admit_channel(state: &mut LinkKex) -> Result<(), KexFailure> {
+    state.channels = state.channels.saturating_add(1);
+    if state.channels > 1 || state.binding.is_some() {
+        return Err(KexFailure::SecondChannel);
+    }
+    Ok(())
 }
 
 /// How long the link key exchange may take once the channel is open. It is
@@ -2726,6 +2741,8 @@ enum KexFailure {
     TimedOut,
     /// The channel or the connection ended first.
     Closed,
+    /// A second data channel on a connection that already has one.
+    SecondChannel,
 }
 
 impl std::fmt::Display for KexFailure {
@@ -2738,6 +2755,9 @@ impl std::fmt::Display for KexFailure {
                 KEX_DEADLINE.as_secs()
             ),
             KexFailure::Closed => f.write_str("the channel closed during the link key exchange"),
+            KexFailure::SecondChannel => {
+                f.write_str("the other device opened a second data channel on a connection that already has one")
+            }
         }
     }
 }
@@ -2784,7 +2804,9 @@ async fn key_channel(
 /// End a link the key exchange refused, visibly: the person sees why, the
 /// connection records it (`Peer::refusal`, for `doctor`), and the connection
 /// closes, so its owner sees it end instead of waiting on a channel that will
-/// never be ready. A channel that closed under us is not a refusal.
+/// never be ready. A channel that closed under us is not a refusal (nothing
+/// is said or recorded), but its connection still closes: it can never be
+/// keyed now, and left open it would wait with no deadline.
 fn refuse_link(
     peer_id: &str,
     why: &KexFailure,
@@ -2793,11 +2815,10 @@ fn refuse_link(
 ) {
     let line = why.to_string();
     crate::hooks::trace(&format!("tunlion: CHANNEL-KX-REFUSED ({peer_id}: {line})"));
-    if matches!(why, KexFailure::Closed) {
-        return;
+    if !matches!(why, KexFailure::Closed) {
+        crate::hooks::say(&format!("tunlion: a link was refused: {line}"));
+        state.lock().expect("kex state").refusal = Some(line);
     }
-    crate::hooks::say(&format!("tunlion: a link was refused: {line}"));
-    state.lock().expect("kex state").refusal = Some(line);
     if let Some(pc) = pc.upgrade() {
         tokio::spawn(async move {
             let _ = pc.close().await;
@@ -2816,6 +2837,12 @@ async fn wire_channel(
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
 ) {
+    let admitted = admit_channel(&mut kex_state.lock().expect("kex state"));
+    if let Err(why) = admitted {
+        refuse_link(&peer_id, &why, &kex_state, &pc);
+        let _ = dc.close().await;
+        return;
+    }
     // With detach_data_channels(), on_open still fires but webrtc-rs's
     // managed (65535-byte-buffer) read loop never starts, we detach and run
     // our own with a buffer matching the max-message-size we advertise (C1).
@@ -2879,7 +2906,16 @@ async fn open_keyed(
                         "tunlion: CHANNEL-KEYED ({peer_id}: binding {})",
                         binding[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
                     ));
-                    kex_state.lock().expect("kex state").binding = Some(binding);
+                    {
+                        // Never re-key: a binding is set once per connection.
+                        let mut st = kex_state.lock().expect("kex state");
+                        if st.binding.is_some() {
+                            drop(st);
+                            refuse_link(&peer_id, &KexFailure::SecondChannel, &kex_state, &pc);
+                            return;
+                        }
+                        st.binding = Some(binding);
+                    }
                     keys.split()
                 }
                 Err(why) => {
