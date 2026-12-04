@@ -326,6 +326,24 @@ mod proves_key_tests {
     }
 
     #[test]
+    fn only_a_link_that_proved_the_recorded_key_carries_what_is_meant_for_it() {
+        let d: serde_json::Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let browser = Records { cert: cert.clone(), proves_key: true };
+        let host: Arc<dyn HostServices> = Arc::new(Records { cert: cert.clone(), proves_key: true });
+        let mut l = link(host, Some(cert.device_pub), None);
+        l.identity_binding = BindingStrength::Proven;
+        assert!(crate::conn::link_proves_recorded_key(&browser, &l, NAME), "proved, the recorded key");
+        l.identity_binding = BindingStrength::Inferred;
+        assert!(!crate::conn::link_proves_recorded_key(&browser, &l, NAME), "the pair secret alone");
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_device_pub = Some([7; 32]);
+        assert!(!crate::conn::link_proves_recorded_key(&browser, &l, NAME), "another key");
+        let native = Records { cert, proves_key: false };
+        assert!(crate::conn::link_proves_recorded_key(&native, &l, NAME), "a native record is not gated");
+    }
+
+    #[test]
     fn a_key_that_proves_itself_is_never_inferred_from_its_record() {
         let native = resolved(false);
         assert!(native.identity_device_pub.is_some(), "a native record's key is inferred, as before");

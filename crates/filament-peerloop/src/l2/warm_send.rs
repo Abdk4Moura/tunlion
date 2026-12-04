@@ -315,6 +315,14 @@ mod imp {
             req.reject("no warm path: no live link to that peer").await;
             return;
         };
+        // A device whose key proves itself (a browser) is sent to only on a
+        // link that proved that key: the daemon's link may hold only the pair
+        // secret. The CLI's own link then challenges for the key itself.
+        if !crate::conn::link_proves_recorded_key(conn.host.as_ref(), link, &peer) {
+            req.reject("no warm path: the held link has not proved that device's key")
+                .await;
+            return;
+        }
         // Direct QUIC first: a relayed or data-channel link is the slow path
         // this exists to avoid, and the CLI's own build may do better. Once a
         // send's warm link died, though, the daemon's repaired link (often a

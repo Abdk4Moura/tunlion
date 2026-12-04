@@ -1074,6 +1074,17 @@ impl Conn {
     }
 }
 
+/// Whether `link` may carry what is meant for the device recorded as `name`:
+/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// in which case only a link that proved exactly that key by possession.
+pub fn link_proves_recorded_key(host: &dyn HostServices, link: &Link, name: &str) -> bool {
+    if !host.device_proves_key(name) {
+        return true;
+    }
+    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    link.identity_binding == BindingStrength::Proven && link.identity_device_pub == Some(key)
+}
+
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
 /// `devices_load` returned it and `record_revoked` answering from the same
 /// read. Touches no store file, so a daemon loop that planned the snapshot

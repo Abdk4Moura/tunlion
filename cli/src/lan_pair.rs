@@ -454,6 +454,17 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
                 // the missing required metadata honestly.
                 return Err(anyhow!("stored the pairing but could not stage its provisional identity: {e}; the durable record was kept, no success is claimed"));
             }
+            // The introduction, in the access store, as a pairing over the
+            // server records it: a `Pair` for the peer's key and the default
+            // grant (files) made under it, ending together (24 h).
+            let until = crate::pair_cmd::introduce_paired(&cert.device_pub, &crate::pair_cmd::default_device_ceiling(), false, None)
+                .context("record the pairing in the access store")?;
+            ui::say(&format!(
+                "  {} {final_name} may {} on this device until {}",
+                ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+                crate::pair_cmd::plain_caps(&crate::pair_cmd::default_device_ceiling()),
+                filament_peerloop::consent::clock_text(until, filament_peerloop::access_store::now_utc_secs())
+            ));
             ui::say(&format!(
                 "  {} {} paired and saved on this device",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),
