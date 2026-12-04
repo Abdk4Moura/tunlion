@@ -136,11 +136,13 @@ impl<'a> Engine<'a> {
         };
         e.rank2();
         e.cuts();
+        // only rank 2 (a passkey or the phrase) signs a Mesh object, so an
+        // owner-device key that outlives a temporary mesh cannot revive it
         e.mesh_until = e
             .objs
             .iter()
             .filter_map(|o| match o {
-                Object::Mesh { until, signer } if e.cred_ok(signer) => Some(*until),
+                Object::Mesh { until, signer } if e.cred_ok(signer) && e.rank(signer) == 2 => Some(*until),
                 _ => None,
             })
             .max()
@@ -567,14 +569,40 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// When our link to mesh `m` ends: its live owner-proof `Link`, capped at
+    /// our own mesh (a link is owner proof, so it ends with the mesh).
+    fn link_until(&self, m: &str) -> Time {
+        self.objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |l| l.min(self.mesh_until))
+    }
+
+    /// The live linked meshes that `s` is a member of.
+    fn live_links<'b>(&'b self, s: &'b str) -> impl Iterator<Item = &'b Id> + 'b {
+        self.link_member(s).filter(move |m| self.link_until(m) > self.now)
+    }
+
+    /// When the linked mesh `t` and `s` share ends (0: they share none).
+    fn shared_link_until(&self, t: &str, s: &str) -> Time {
+        self.live_links(s)
+            .filter(|m| {
+                self.objs.iter().any(|o| matches!(o, Object::LinkEnrol { device, mesh } if device == t && mesh == *m))
+            })
+            .map(|m| self.link_until(m))
+            .max()
+            .unwrap_or(0)
+    }
+
     fn shares_mesh(&self, t: &str, s: &str) -> Option<Inside> {
         if self.in_mesh(t) && self.in_mesh(s) {
             return Some(Inside::Own);
         }
-        let linked = self.link_member(s).any(|m| {
-            self.objs.iter().any(|o| matches!(o, Object::LinkEnrol { device, mesh } if device == t && mesh == m))
-        });
-        linked.then_some(Inside::Linked)
+        (self.shared_link_until(t, s) > self.now).then_some(Inside::Linked)
     }
 
     fn intro_until(&self, t: &str, s: &str) -> Time {
@@ -590,13 +618,7 @@ impl<'a> Engine<'a> {
             }
         }
         for m in self.link_member(s) {
-            let links = self.objs.iter().filter_map(|o| match o {
-                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
-                _ => None,
-            });
-            if let Some(l) = links.max() {
-                best = best.max(l.min(self.mesh_until));
-            }
+            best = best.max(self.link_until(m));
         }
         best
     }
@@ -609,7 +631,7 @@ impl<'a> Engine<'a> {
             Grantee::Group(g) => self.groups(s).contains(g),
             Grantee::All => self.everyone(s),
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.everyone(s),
-            Grantee::Mesh(m) => self.link_member(s).any(|x| x == m),
+            Grantee::Mesh(m) => self.live_links(s).any(|x| x == m),
         }
     }
 
@@ -667,7 +689,7 @@ impl<'a> Engine<'a> {
     fn grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
         let base = match self.shares_mesh(t, s) {
             Some(Inside::Own) => self.member_until(s),
-            Some(Inside::Linked) => FOREVER,
+            Some(Inside::Linked) => self.shared_link_until(t, s),
             None => self.intro_until(t, s),
         };
         let mut end = g.until.min(base);
@@ -781,14 +803,20 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
-    /// The service `t` publishes on `port`, as the filter asks about it: the
-    /// live service on that port (the least id if several), else the bare port.
-    pub fn service_on(&self, t: &str, port: u16) -> Service {
-        self.services(t)
+    /// What the filter asks for a packet to `port`: every live service on
+    /// that port (any of them may allow), else the bare port.
+    pub fn service_on(&self, t: &str, port: u16) -> Vec<Service> {
+        let svcs: Vec<Service> = self
+            .services(t)
             .into_iter()
-            .find(|(_, _, p)| *p == port)
+            .filter(|(_, _, p)| *p == port)
             .map(|(id, _, _)| Service::Named(id))
-            .unwrap_or(Service::Port(port))
+            .collect();
+        if svcs.is_empty() {
+            vec![Service::Port(port)]
+        } else {
+            svcs
+        }
     }
 
     /// May `s` do `ask` on `t`?
@@ -849,8 +877,23 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The filter's question for a new packet to one of `t`'s own addresses.
+    /// The filter's question for a new packet to one of `t`'s own addresses:
+    /// allowed when any live service on that port allows (each grant still
+    /// decides only for its own service); else the first refusal.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
-        self.decide(t, s, &Ask::Connect(self.service_on(t, port)))
+        let mut first = None;
+        for svc in self.service_on(t, port) {
+            let d = self.decide(t, s, &Ask::Connect(svc));
+            if d.0 {
+                return d;
+            }
+            first.get_or_insert(d);
+        }
+        first.expect("service_on is never empty")
+    }
+
+    /// The time this engine decides at.
+    pub fn now(&self) -> Time {
+        self.now
     }
 }

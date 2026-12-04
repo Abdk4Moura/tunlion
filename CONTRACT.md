@@ -1700,9 +1700,12 @@ device's local settings or switches.
 - A1 **Two layers.** A device grants access to itself from itself (device
   layer), including pairing people by a short or long code. Any device mints
   a long code with its device key: it offers grants on that device only, asks
-  for grants on the guest, carries a lifetime and an expiry (at most 7 days),
-  and works once; each side signs only about itself, the guest only what it
-  accepted.
+  for grants on the guest, carries the minter's device-key fingerprint (which
+  the guest checks against its PAKE), a lifetime and an expiry (at most 7
+  days), lives in the minter's memory only, and works once (marked used before
+  anything is signed); each side signs only about itself, the guest only what
+  it accepted, and a service the guest opens is published under the code's
+  own service ID.
   Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
 - A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
@@ -1725,14 +1728,16 @@ device's local settings or switches.
   itself, or with owner proof for a device of that mesh (unless the device
   takes only local decisions). A connect grant names a service by ID and counts
   while the latest publish of that service by its device is live; names
-  decide nothing.
+  decide nothing. The inbound filter allows a packet to a port when any live
+  service on that port allows it (else it asks for the bare port).
   A `Revoke` names a grant's hash and is signed by its signer, the target, or
   owner proof.
 - A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
   rests on; owner-proof objects end with the mesh (enrolments, key joins,
-  grants, links, group and service tags); a device's own pairs and grants do
-  not end with the mesh, and freezes, removals, revokes and remote nevers
-  stand.
+  grants, links, group and service tags); only rank 2 signs a `Mesh`; a
+  device's own pairs and grants do not end with the mesh, and freezes,
+  removals, revokes and remote nevers stand. A linked mesh's members are
+  inside only while a live `Link` and our mesh both are.
 - A6 **No automatic chaining.** An outsider reaches a device only through a
   pair that device signed (direct or `introduced_by`), or a mesh link made with
   owner proof.

@@ -518,7 +518,7 @@ fn convert_object(
                 name: name.clone(),
                 port: *port,
                 until: to_time(*until),
-                at: *at as i64,
+                at: (*at).min(i64::MAX as u64) as i64,
                 signer,
             })
         }

@@ -2,15 +2,26 @@
 //! 8). Mirrors `mint` and `redeem` in `proofs/access_model.py`.
 //!
 //! Any device mints a long code with its own device key; no owner proof. The
-//! minter keeps the code (its PAKE secret never enters the store). The code
-//! carries what the guest is shown before it accepts: the minter, what the
-//! guest may do on the minter, what the minter asks to do on the guest, the
-//! lifetime, and when the code stops working. It is used once.
+//! code carries what the guest is shown before it accepts: the minter and its
+//! device-key fingerprint, what the guest may do on the minter, what the
+//! minter asks to do on the guest, the lifetime, and when the code stops
+//! working.
 //!
-//! Redeeming it (the PAKE) makes, on each side, a pair for the other and that
-//! side's grants on itself, until the end, signed with that side's device key.
-//! Nothing here is about a third device, and nothing is signed with owner
-//! proof, so a code pairs the guest with the minter only.
+//! - The guest checks the key its PAKE transcript ended with against the
+//!   code's minter key, so whoever learns the code cannot play the minter.
+//! - The minter keeps its codes in memory only (the PAKE secret never enters
+//!   the store or the disk; a restart ends them) in a [`CodeState`] table. A
+//!   redemption marks the code before anything is signed, so a second or
+//!   concurrent attempt finds it used, and the minter shows who redeemed it.
+//! - The code is a bearer secret: whoever completes the PAKE first redeems it.
+//!   It does not name the guest's key.
+//!
+//! Redeeming it makes, on each side, a pair for the other and that side's
+//! grants on itself, until the end, signed with that side's device key. A
+//! service the guest opens for the code is published under the code's own ID
+//! (`<code id>/<service>`), so the code never ends, renames, revives or opens
+//! another share of that service. Nothing here is about a third device, and
+//! nothing is signed with owner proof.
 
 use crate::engine::Engine;
 use crate::objects::*;
@@ -48,6 +59,8 @@ impl Life {
 pub struct Code {
     pub id: Id,
     pub minter: Id,
+    /// The minter's device-key fingerprint, checked against the PAKE transcript.
+    pub minter_key: Id,
     /// What the guest may do on the minter: (item, device). The device is
     /// always the minter; it is carried so a code that names another device
     /// is refused, not silently narrowed.
@@ -56,6 +69,15 @@ pub struct Code {
     pub ask: Vec<Item>,
     pub life: Life,
     pub expires: Time,
+}
+
+/// The minter's state for one code. Held in memory only; a code the minter
+/// does not hold (after a restart) is refused like a used one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeState {
+    Fresh,
+    /// Redeemed by the device with this key fingerprint.
+    Redeemed(Id),
 }
 
 /// Why minting or redeeming is refused. The names are the model's.
@@ -71,7 +93,9 @@ pub enum Refusal {
     Scope,
     /// The offer names a service the minter does not publish.
     Unpublished,
-    /// The code was used.
+    /// The guest's PAKE ended with a key that is not the code's minter key.
+    Impostor,
+    /// The code was used, or the minter does not hold it.
     Used,
     /// The code expired.
     Expired,
@@ -89,6 +113,7 @@ impl Refusal {
             Refusal::Life => "LIFE",
             Refusal::Scope => "SCOPE",
             Refusal::Unpublished => "UNPUBLISHED",
+            Refusal::Impostor => "IMPOSTOR",
             Refusal::Used => "USED",
             Refusal::Expired => "EXPIRED",
             Refusal::SelfRedeem => "SELF",
@@ -97,9 +122,11 @@ impl Refusal {
     }
 }
 
-/// Mint `draft` on its minter at `now`, judged by the minter's own engine
-/// `e`: the code as drafted, or why it is refused.
-pub fn mint(e: &Engine, draft: Code, now: Time) -> Result<Code, Refusal> {
+/// Mint `draft` on its minter, judged by the minter's own engine `e` at its
+/// time: the code as drafted, or why it is refused. The caller holds the
+/// result as [`CodeState::Fresh`].
+pub fn mint(e: &Engine, draft: Code) -> Result<Code, Refusal> {
+    let now = e.now();
     let minter = &draft.minter;
     if !e.device_ok(minter) {
         return Err(Refusal::Frozen);
@@ -107,9 +134,7 @@ pub fn mint(e: &Engine, draft: Code, now: Time) -> Result<Code, Refusal> {
     if draft.expires <= now || draft.expires - now > LONG_CODE_MAX {
         return Err(Refusal::Expires);
     }
-    if matches!(draft.life, Life::Until(t) if t <= now)
-        || matches!(draft.life, Life::For(d) if d <= 0)
-    {
+    if matches!(draft.life, Life::Until(t) if t <= now) || matches!(draft.life, Life::For(d) if d <= 0) {
         return Err(Refusal::Life);
     }
     for (item, dev) in &draft.offer {
@@ -125,19 +150,41 @@ pub fn mint(e: &Engine, draft: Code, now: Time) -> Result<Code, Refusal> {
     Ok(draft)
 }
 
-/// What each side signs when `guest` redeems `code` at `at`, having accepted
-/// `accepted` of the ask it was shown. `port_of` gives the guest's port for a
-/// service it is asked to open; the guest publishes it for the connection's
-/// lifetime.
+/// The ID a code's service is published under on the guest.
+pub fn code_service(code_id: &str, svc: &str) -> Id {
+    format!("{code_id}/{svc}")
+}
+
+/// What one redemption gives: what the minter signs and what the guest signs.
+pub type Signed = (Vec<Object>, Vec<Object>);
+
+/// One attempt to redeem a code, as the guest's side sees it.
+#[derive(Clone, Debug)]
+pub struct Redemption<'a> {
+    pub at: Time,
+    pub guest: &'a str,
+    /// The guest's device-key fingerprint, which the minter shows.
+    pub guest_key: &'a str,
+    /// The key the guest's PAKE transcript ended with.
+    pub peer_key: &'a str,
+    /// What the guest accepted of the ask it was shown.
+    pub accepted: &'a [Item],
+}
+
+/// Redeem `code`. `state` is the minter's entry for it (`None`: not held); on
+/// success it is marked redeemed before anything is signed. `port_of` gives
+/// the guest's port for a service it is asked to open.
 pub fn redeem(
+    state: &mut Option<CodeState>,
     code: &Code,
-    used: bool,
-    at: Time,
-    guest: &str,
-    accepted: &[Item],
+    r: &Redemption,
     port_of: &dyn Fn(&str) -> u16,
-) -> Result<(Vec<Object>, Vec<Object>), Refusal> {
-    if used {
+) -> Result<Signed, Refusal> {
+    let (at, guest, accepted) = (r.at, r.guest, r.accepted);
+    if r.peer_key != code.minter_key {
+        return Err(Refusal::Impostor);
+    }
+    if *state != Some(CodeState::Fresh) {
         return Err(Refusal::Used);
     }
     if at >= code.expires {
@@ -153,6 +200,7 @@ pub fn redeem(
     if until <= at {
         return Err(Refusal::Life);
     }
+    *state = Some(CodeState::Redeemed(r.guest_key.to_string()));
     let m = &code.minter;
     let pair = |target: &str, subject: &str| Object::Pair {
         target: target.into(),
@@ -161,38 +209,37 @@ pub fn redeem(
         introduced_by: None,
         signer: Signer::device(target),
     };
-    let grant = |subject: &str, item: &Item, on: &str| {
-        let (verb, target) = match item {
-            Item::Use(v) => (GrantVerb::Use(*v), Target::Device(on.into())),
-            Item::Connect(svc) => (GrantVerb::Connect, Target::Service(on.into(), svc.clone())),
-        };
-        Object::Grant(Grant {
-            from: Grantee::Device(subject.into()),
-            verb,
-            target,
-            until,
-            signer: Signer::device(on),
-        })
+    let grant = |subject: &str, verb: GrantVerb, target: Target, on: &str| {
+        Object::Grant(Grant { from: Grantee::Device(subject.into()), verb, target, until, signer: Signer::device(on) })
     };
     let mut mine = vec![pair(m, guest)];
-    mine.extend(code.offer.iter().map(|(item, _)| grant(guest, item, m)));
+    for (item, _) in &code.offer {
+        mine.push(match item {
+            Item::Use(v) => grant(guest, GrantVerb::Use(*v), Target::Device(m.clone()), m),
+            Item::Connect(svc) => grant(guest, GrantVerb::Connect, Target::Service(m.clone(), svc.clone()), m),
+        });
+    }
     let mut theirs = vec![pair(guest, m)];
     let mut acc: Vec<&Item> = accepted.iter().collect();
     acc.sort();
     acc.dedup();
     for item in acc {
-        if let Item::Connect(svc) = item {
-            theirs.push(Object::Publish {
-                device: guest.into(),
-                service: svc.clone(),
-                name: svc.clone(),
-                port: port_of(svc),
-                until,
-                at,
-                signer: Signer::device(guest),
-            });
+        match item {
+            Item::Use(v) => theirs.push(grant(m, GrantVerb::Use(*v), Target::Device(guest.into()), guest)),
+            Item::Connect(svc) => {
+                let sid = code_service(&code.id, svc);
+                theirs.push(Object::Publish {
+                    device: guest.into(),
+                    service: sid.clone(),
+                    name: svc.clone(),
+                    port: port_of(svc),
+                    until,
+                    at,
+                    signer: Signer::device(guest),
+                });
+                theirs.push(grant(m, GrantVerb::Connect, Target::Service(guest.into(), sid), guest));
+            }
         }
-        theirs.push(grant(m, item, guest));
     }
     Ok((mine, theirs))
 }
