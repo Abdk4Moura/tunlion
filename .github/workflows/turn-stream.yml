@@ -83,27 +83,31 @@ jobs:
           sha256sum "$RUNNER_TEMP"/bins/main "$RUNNER_TEMP"/bins/pr998
           cat "$RUNNER_TEMP"/bins/*.sha
 
-      - name: Browser cells x10, main and #998 interleaved
+      # Round 2: force the prober's first ICE restart to land mid-transfer
+      # (upgradefirstms=1500, a 40 MiB payload), five rounds per binary.
+      - name: Browser cells with a restart mid-transfer, main and #998
         env:
           TSG_BROWSER_TRACE: "1"
+          TSG_PAYLOAD_MIB: "40"
+          TSG_ROOM_QUERY: "?upgradefirstms=1500"
         run: |
           set +e
           T="$RUNNER_TEMP/turn-stream-evidence"; mkdir -p "$T"
-          for i in $(seq 1 10); do
+          for i in $(seq 1 5); do
             for b in main pr998; do
               E="$T/$b-$i"
-              TUNLION_BIN="$RUNNER_TEMP/bins/$b" TURN_GATE_CELLS="C2 C4" TURN_GATE_EVIDENCE="$E" \
-                timeout 900 bash cli/tests/turn-stream-gates.sh > "$E.log" 2>&1
-              rc=$?
+              TUNLION_BIN="$RUNNER_TEMP/bins/$b" TURN_GATE_CELLS="C1 C2 C4" TURN_GATE_EVIDENCE="$E" \
+                timeout 1200 bash cli/tests/turn-stream-gates.sh > "$E.log" 2>&1
               for c in C2 C4; do
                 if grep -q "PASS: $c: browser received byte for byte" "$E.log"; then r=pass; else r=FAIL; fi
-                echo "TALLY $b round=$i cell=$c $r" | tee -a "$T/tally.txt"
+                closed=$(grep -c "channel closed while flushing" "$E/$c-send.err" 2>/dev/null)
+                probe=$(grep -c "upgrade probe: restartIce" "$E/$c-browser.log" 2>/dev/null)
+                echo "TALLY $b round=$i cell=$c $r closed_in_flush=$closed browser_restarts=$probe" | tee -a "$T/tally.txt"
               done
-              echo "  ($b round $i gate rc=$rc)"
             done
           done
           echo "== totals"; for b in main pr998; do for c in C2 C4; do
-            echo "$b $c fail=$(grep -c "TALLY $b .* cell=$c FAIL" "$T/tally.txt")/10"; done; done | tee -a "$T/tally.txt"
+            echo "$b $c fail=$(grep -c "TALLY $b .* cell=$c FAIL" "$T/tally.txt")/5"; done; done | tee -a "$T/tally.txt"
 
       - name: Upload evidence
         if: always()
