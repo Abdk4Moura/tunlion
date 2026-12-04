@@ -4332,7 +4332,9 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "futures-util",
+ "libcrux-ml-kem",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-platform-verifier",
  "serde_json",
@@ -4342,6 +4344,7 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "webpki-roots 1.0.9",
+ "zeroize",
 ]
 
 [[package]]

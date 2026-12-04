@@ -1005,7 +1005,7 @@ async fn recv_run(
                                     "    host firewall/nftables are NOT enforced here; only mesh membership + the expose allowlist gate access",
                                 ));
                                 log.say(
-                                    "    native tools reach <peer>.mesh via `tunlion forward <peer>:<port> --socks` (no kernel route in userspace)",
+                                    "    native tools reach a device by name through `tunlion forward <device>:<port> --socks` (no kernel route in userspace)",
                                 );
                                 // Auto-start SOCKS5 proxy when kernel TUN is unavailable.
                                 // Opt-out via --no-proxy-fallback or `tunlion set auto-proxy off`.
@@ -1052,30 +1052,20 @@ async fn recv_run(
                                     addr,
                                     v4
                                 ));
-                                // Show the .mesh name that resolves to this machine.
-                                let my_name = host.hostname();
-                                log.say(&format!(
-                                    "    this machine resolves as {}{}",
-                                    sanitize_host(&my_name),
-                                    ".mesh"
-                                ));
                             }
-                            // Add this machine's own address to MagicDNS so
-                            // `<name>.mesh` resolves locally (not just peers).
-                            // Uses the tunlion device name (from `tunlion set name`
-                            // or hostname if unset), sanitized for DNS.
+                            // This machine answers to its own name too: the
+                            // tunlion device name (`tunlion set name`, else the
+                            // hostname), sanitized for DNS.
                             if let Some((v6, v4_addr)) = m.identity_addrs() {
-                                let my_name = ports
-                                    .env
-                                    .config_name
-                                    .clone()
-                                    .unwrap_or_else(|| host.hostname());
+                                let my_name = sanitize_host(
+                                    &ports.env.config_name.clone().unwrap_or_else(|| host.hostname()),
+                                );
+                                log.say(&format!(
+                                    "    this machine answers as {my_name} (and {my_name}.<mesh name> once `tunlion set mesh-name` is set)"
+                                ));
                                 let v4 = Some(v4_addr);
-                                m.names_insert("__self__", &sanitize_host(&my_name), v6, v4)
-                                    .await;
-                                if !m.is_userspace() {
-                                    m.refresh_hosts().await;
-                                }
+                                m.names_insert("__self__", &my_name, v6, v4).await;
+                                m.refresh_names().await;
                                 // Configure sshd to listen on overlay addresses if enabled.
                                 if host.settings_get_bool("sshd-overlay") {
                                     let v6_str = v6.to_string();

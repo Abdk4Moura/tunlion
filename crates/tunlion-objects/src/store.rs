@@ -230,6 +230,6 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
             vec![Ref::AuthKey(*key_id)]
         }
         Object::Batch { items } => items.iter().flat_map(|i| refs(&i.object, signer)).collect(),
-        Object::Mesh { .. } | Object::Link { .. } => vec![],
+        Object::Mesh { .. } | Object::MeshName { .. } | Object::Link { .. } => vec![],
     }
 }

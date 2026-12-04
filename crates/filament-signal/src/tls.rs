@@ -25,10 +25,11 @@
 //! silent fallback: someone set it on purpose. Verification itself (chain,
 //! hostname, validity) is never relaxed on any platform.
 //!
-//! The crypto provider is ring, chosen explicitly. This never reads or installs
-//! the process-global rustls provider: an embedder may have installed a
-//! different one for its own reasons, and a library replacing it would be a
-//! side effect nobody asked for.
+//! The crypto provider is ring with the hybrid X25519MLKEM768 group offered
+//! first ([`crate::hybrid_kx::server_provider`]), chosen explicitly. This never
+//! reads or installs the process-global rustls provider: an embedder may have
+//! installed a different one for its own reasons, and a library replacing it
+//! would be a side effect nobody asked for.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,13 +60,15 @@ pub fn untrusted_line_for(s: &str) -> &'static str {
     }
 }
 
-/// The rustls client config for tunlion's servers: ring, the default protocol
-/// versions, SNI on, no ALPN (callers that speak HTTP add their own).
+/// The rustls client config for tunlion's servers: ring plus the hybrid group
+/// (preferred, not required: a TLS-inspecting proxy may not speak it), the
+/// default protocol versions, SNI on, no ALPN (callers that speak HTTP add
+/// their own).
 ///
 /// Returns the trust-store error when no trust can be established (for
 /// example `SSL_CERT_FILE` names an empty or unreadable file).
 pub fn client_config() -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::hybrid_kx::server_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     // `dangerous` selects the custom-verifier API, not relaxed verification:

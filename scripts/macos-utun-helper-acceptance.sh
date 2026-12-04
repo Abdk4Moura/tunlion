@@ -20,6 +20,14 @@
 #               existing route elsewhere are refused, that route cannot be
 #               deleted; private and overlay routes are the control; the
 #               default route is untouched
+#   names       the owner-signed mesh name reaches the system resolver
+#               through the helper (`dns set`): `scutil --dns` has a resolver
+#               for it at the responder, and ping by bare name and by
+#               <name>.<mesh> reaches this Mac and the Linux peer; the helper
+#               refuses `dns` before `open`, a public domain, a special-use
+#               name, a domain another resolver handles and one the host
+#               searches; the mesh domain is the LAST search domain; the key
+#               goes when the connection does
 #   teardown    `down` removes the utun and its routes; `uninstall --yes`
 #               removes the helper and its log; the next daemon falls back
 #
@@ -167,10 +175,38 @@ rc=$(probe 8082); [ "$rc" != 0 ] && rec inbound-denied-again PASS "refused again
 T status --json > "$EV/status-after-controls.json" 2>&1
 kill $S2 2>/dev/null
 
+# ---- names: the mesh domain, routed to the responder by the helper ---------------
+MESH="cimesh$(printf '%05d' $((RANDOM % 100000)))"
+T setup --phrase-out "$WORK/phrase.txt" --posture files --yes >>"$EV/mac.log" 2>&1 || rec names-setup FAIL "setup"
+T set mesh-name "$MESH" >>"$EV/mac.log" 2>&1 || rec names-set FAIL "set mesh-name $MESH"
+env HOME="$H" TUNLION_CONFIG_DIR="$CFG" TUNLION_COLOR=never "$BIN" pending confirm --phrase-file - --yes \
+  <"$WORK/phrase.txt" >>"$EV/mac.log" 2>&1 || rec names-sign FAIL "pending confirm"
+rm -f "$WORK/phrase.txt"
+for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; sleep 2; done
+scutil --dns > "$EV/scutil-dns.txt"
+check names-registered "scutil --dns has a resolver for $MESH at the responder" \
+  bash -c "awk '/^resolver/{d=0;n=0} /domain +: $MESH\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
+check names-search "b.$MESH is a search domain (bare names) and $MESH is not" \
+  bash -c "grep -Eq 'search domain.*: b\.$MESH\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: $MESH\$' '$EV/scutil-dns.txt'"
+# ...and the last one: the host's own search domains are tried first.
+check names-search-last "b.$MESH comes after every other search domain" \
+  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$MESH\")}' '$EV/scutil-dns.txt'"
+# This Mac's own names: resolved by the system to its own overlay address (a
+# Mac does not answer a ping to its own utun address, so it is not pinged).
+for n in "$MAC_NAME.$MESH" "$MAC_NAME"; do
+  check "names-self-$n" "the system resolves $n to this Mac's overlay address" \
+    bash -c "dscacheutil -q host -a name '$n' | tee -a '$EV/names-self.txt' | grep -q 'ipv6_address: $MY_V6'"
+done
+# The Linux peer: resolved AND reached, by its bare and its full name.
+for n in "$PEER_NAME.$MESH" "$PEER_NAME"; do
+  check "names-ping-$n" "ping6 $n resolves to the peer's overlay address and answers" \
+    bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
+done
+
 # ---- security: the helper's socket check and request validation -----------------
 cat > "$WORK/hclient.py" <<'PY'
 # hclient.py LINE...: connect to the helper, send each line, print each reply.
-import array, socket, sys
+import array, socket, subprocess, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     s.connect(sys.argv[1])
@@ -178,6 +214,16 @@ except OSError as e:
     print(f"connect-error {e.errno}"); sys.exit(0)
 f = s.makefile("rb")
 for line in sys.argv[2:]:
+    if line.startswith("!dns "):
+        # A local check, never sent: is this domain in the system resolver
+        # configuration right now?
+        out = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout
+        dom = line.split()[1]
+        # Either key counts: the mesh domain, or b.<mesh> as a match or
+        # search domain (the one that reaches every user's search list).
+        doms = {dom, "b." + dom}
+        print("present" if any(l.split(":")[-1].strip() in doms for l in out.splitlines() if "domain" in l) else "absent")
+        continue
     try:
         s.sendall(line.encode() + b"\n")
     except OSError:
@@ -217,6 +263,7 @@ kill $S1 2>/dev/null
 stop
 check teardown-utun "down removes $UTUN" bash -c "! ifconfig -l | tr ' ' '\\n' | grep -qx '$UTUN'"
 check teardown-routes "down removes the overlay routes" bash -c "! netstat -rn | grep -q 'fdf1:1af7:c30d::/48'"
+check teardown-dns "down removes the mesh domain and b.$MESH from the resolver" bash -c "! scutil --dns | grep -Eq 'domain.*: (b\.)?$MESH\$'"
 
 # ---- security: route policy, on the session the daemon gave back -------------------
 # An idle connection that never opens is closed (10 s), and frees the slot.
@@ -259,6 +306,39 @@ sudo route -n delete -net 10.20.0.0/16 -interface lo0 >>"$EV/mac.log" 2>&1
 # The test connection closed: its utun and route are gone with it.
 sleep 1
 check sec-session-cleanup "the test connection's utun and route went with it" bash -c "! netstat -rn -f inet | grep -q '^10\\.99'"
+
+# ---- security: the dns request, on a session of its own --------------------------
+# A domain another resolver (a VPN) already handles: set by this harness as root.
+OTHER="corp$MESH"; FREE="ok$MESH"; OKEY=State:/Network/Service/tunlion-ci-other-vpn/DNS
+printf 'd.init\nd.add ServerAddresses * 10.255.255.1\nd.add SupplementalMatchDomains * %s\nset %s\nquit\n' "$OTHER" "$OKEY" | sudo scutil
+replies=()
+while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" \
+  "dns set $FREE" "$OPEN" "dns set dev" "dns set local" "dns set Upper" "dns set $OTHER" \
+  "dns set $FREE" "!dns $FREE" "dns clear" "!dns $FREE" "dns set $FREE")
+sleep 1
+after=$(scutil --dns | grep -Ec "domain.*: (b\.)?$FREE\$")
+printf 'remove %s\nquit\n' "$OKEY" | sudo scutil
+# A search domain this host already uses (a LAN `lan`), added as root: taken.
+SRCH="srch$MESH"; SKEY=State:/Network/Service/tunlion-ci-search/DNS
+# A supplemental resolver's match domain is on the search list (as a LAN or
+# VPN search domain is): the case `search domain[n]` parsing must catch.
+printf 'd.init\nd.add ServerAddresses * 10.255.255.2\nd.add SupplementalMatchDomains * %s\nset %s\nquit\n' "$SRCH" "$SKEY" | sudo scutil
+scutil --dns > "$EV/scutil-dns-search.txt"
+sreply=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" "dns set $SRCH" | tail -1)
+printf 'remove %s\nquit\n' "$SKEY" | sudo scutil
+echo "dns host-search-domain: $sreply" >> "$EV/security.txt"
+grep -Eq "search domain.*: $SRCH\$" "$EV/scutil-dns-search.txt" && [[ "$sreply" == *"already resolves $SRCH"* ]] \
+  && rec sec-dns-host-search PASS "a domain the host searches is refused: $sreply" || rec sec-dns-host-search FAIL "$sreply (listed: $(grep -c "$SRCH" "$EV/scutil-dns-search.txt"))"
+dnames=(before-open open public special-use not-canonical other-resolver set present clear absent set-again)
+for i in "${!dnames[@]}"; do echo "dns ${dnames[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
+[ "${replies[0]}" = "err open first" ] && rec sec-dns-before-open PASS "dns before open refused" || rec sec-dns-before-open FAIL "${replies[0]}"
+[[ "${replies[2]}" == *"public domain"* ]] && rec sec-dns-public PASS "a public domain refused: ${replies[2]}" || rec sec-dns-public FAIL "${replies[2]}"
+[[ "${replies[3]}" == *"special-use"* ]] && rec sec-dns-special PASS "a special-use name refused: ${replies[3]}" || rec sec-dns-special FAIL "${replies[3]}"
+[[ "${replies[4]}" == err* ]] && rec sec-dns-canonical PASS "a non-canonical label refused: ${replies[4]}" || rec sec-dns-canonical FAIL "${replies[4]}"
+[[ "${replies[5]}" == *"already resolves $OTHER"* ]] && rec sec-dns-other-resolver PASS "a domain another resolver handles refused: ${replies[5]}" || rec sec-dns-other-resolver FAIL "${replies[5]}"
+[ "${replies[6]}" = ok ] && [ "${replies[7]}" = present ] && rec sec-dns-control PASS "a fresh private label is accepted and appears in scutil --dns (control)" || rec sec-dns-control FAIL "${replies[6]} / ${replies[7]}"
+[ "${replies[8]}" = ok ] && [ "${replies[9]}" = absent ] && rec sec-dns-clear PASS "dns clear removes it" || rec sec-dns-clear FAIL "${replies[8]} / ${replies[9]}"
+[ "${replies[10]}" = ok ] && [ "$after" = 0 ] && rec sec-dns-session-cleanup PASS "the key went with the connection that set it" || rec sec-dns-session-cleanup FAIL "${replies[10]} / still listed: $after"
 
 # ---- uninstall ----------------------------------------------------------------------
 sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null

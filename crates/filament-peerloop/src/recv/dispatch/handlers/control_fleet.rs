@@ -696,13 +696,13 @@ impl RecvLoop<'_> {
                             // The overlay route was installed at announce
                             // time under the device's key name. A PROVED
                             // petname replaces it; a claimed name does not
-                            // (it stays a key name, in MagicDNS and the gate).
+                            // (it stays a key name, in the served names and the gate).
                             #[cfg(feature = "mesh")]
                             if let (Some(l3), Some(name)) =
                                 (l3.as_ref(), crate::mesh::fleet_overlay_name(proven_name.as_deref()))
                             {
                                 if l3.rename_peer(&pid, &name).await {
-                                    l3.refresh_hosts().await;
+                                    l3.refresh_names().await;
                                 }
                             }
                             log.say(&format!("fleet device '{shown}' joined the mesh"));
@@ -1038,7 +1038,7 @@ impl RecvLoop<'_> {
                                     .link(&pid)
                                     .map(|l| l.shown())
                                     .unwrap_or_default();
-                                // The overlay (MagicDNS, `.mesh` dial) name is
+                                // The overlay name (served to native tools and dial) is
                                 // proved, or key-derived: never the name a
                                 // presence chose for itself.
                                 let l3_name = crate::mesh::l3_peer_name(
@@ -1141,7 +1141,7 @@ impl RecvLoop<'_> {
                                 .await;
                                 record_verified_announce_if(l3_verified, &pid, &ann, &cb, true);
                                 log.say_folded(&format!(
-                                    "  {} L3 peer {l3_name}.mesh ({ip} / {v4})",
+                                    "  {} L3 peer {l3_name} ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())
                                 ));
                                 // Only under a name the link proved.

@@ -536,6 +536,17 @@
       ]
     },
     {
+      "path": "cli/tests/gates-shards.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/tests/gates-shards.sh check",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/gates.sh",
       "disposition": "required",
       "entrypoint": "bash cli/tests/gates.sh",

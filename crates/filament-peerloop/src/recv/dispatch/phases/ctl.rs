@@ -328,7 +328,7 @@ impl RecvLoop<'_> {
                         ports.daemon.request_reload();
                     }
                 } else if matches!(&req.kind, ReqKind::Dial { .. }) {
-                    // Overlay dial (proxy `.mesh` fallback): resolve the peer
+                    // Overlay dial (proxy device fallback): resolve the peer
                     // to its VERIFIED overlay address ourselves, dial it over
                     // L3, and bridge the ctl socket to it. Spawned so the
                     // long-lived splice never blocks the event loop.

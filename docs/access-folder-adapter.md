@@ -124,7 +124,7 @@ Important current client limitations:
 - An acknowledgement is a protocol endpoint, not a local folder mount path.
   FUSE/WinFsp readiness must come from actual platform activation; absent setup
   should offer only a genuinely implemented Download action or explicit
-  unavailable status. Labels and `.mesh` names are not mounts or DNS readiness.
+  unavailable status. Labels and device names are not mounts or DNS readiness.
 
 ## Required adapter validation
 

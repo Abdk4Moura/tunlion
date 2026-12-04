@@ -4023,7 +4023,7 @@ fn bare_existing_path_is_send() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t),),
+        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4132,7 +4132,7 @@ fn replay_arguments_quote_spaces_and_single_quotes() {
 fn code_shaped_existing_path_stays_send() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4143,15 +4143,15 @@ fn code_shaped_existing_path_stays_send() {
 fn bare_code_width_decides_pair_vs_recv() {
     let known: std::collections::HashSet<String> = std::collections::HashSet::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t), None),
         BareTarget::Add
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
 }
@@ -4161,7 +4161,7 @@ fn bare_code_width_decides_pair_vs_recv() {
 fn bare_known_device_is_shell() {
     let known: std::collections::HashSet<String> = ["dovm"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("dovm", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("dovm", &|_| false, &|t| known.contains(t), None),
         BareTarget::Shell
     );
 }
@@ -4172,7 +4172,7 @@ fn device_colon_port_is_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t), None),
         BareTarget::Forward {
             lport: "5432".into(),
             peer: "laptop".into(),
@@ -4199,25 +4199,28 @@ fn forward_rewrite_argv_shape() {
 fn device_colon_notaport_is_not_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
-    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t));
+    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t), None);
     assert!(
         !matches!(t, BareTarget::Forward { .. }),
         "laptop:notaport must not classify as forward, got {t:?}"
     );
 }
 
-/// `device.mesh:port` routes to reach.
+/// `<device>.<mesh name>[:port]` routes to reach; the retired fixed `.mesh`
+/// suffix means nothing.
 #[test]
-fn device_mesh_port_is_reach() {
+fn device_under_the_mesh_name_is_reach() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("gpu.mesh:8080", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh:8080".into())
+        classify_bare_token("gpu.home:8080", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home:8080".into())
     );
     assert_eq!(
-        classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh".into())
+        classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home".into())
     );
+    assert_eq!(classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t), Some("home")), BareTarget::Unknown);
+    assert_eq!(classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), None), BareTarget::Unknown);
 }
 
 /// A bare token that is BOTH a file and a known device is ambiguous. The
@@ -4227,7 +4230,7 @@ fn file_and_device_is_ambiguous() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("laptop", &|_| true, &|t| known.contains(t), None),
         BareTarget::AmbiguousFileDevice
     );
 }
@@ -4238,7 +4241,7 @@ fn unknown_token_is_unknown() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t), None),
         BareTarget::Unknown
     );
 }
@@ -4640,7 +4643,7 @@ fn the_default_device_name_is_the_short_hostname() {
     assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
     assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
     assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
-    // Characters a `.mesh` label cannot carry become single dashes, never
+    // Characters a DNS label cannot carry become single dashes, never
     // leading or trailing ones.
     assert_eq!(l("my_box  two"), "my-box-two");
     assert_eq!(l("-edge-"), "edge");
@@ -6385,4 +6388,100 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
             "no More entry ({owner}, {joined}, {count})"
         );
     }
+}
+
+/// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
+/// `negotiated_group`) puts an `expect` on the key exchange group inside
+/// `handshake_data()`. On an ESTABLISHED connection the group is always
+/// there; on a server mid-handshake (after a HelloRetryRequest) it is not, so
+/// a `Connecting::handshake_data` call would let a hostile client panic the
+/// endpoint task. Feature unification applies it to every quinn connection
+/// in the binary, so every call site is pinned here: a new one fails this
+/// test until someone checks it runs on an established `quinn::Connection`
+/// only. It lives in the CLI's tests so no library crate's tests read files
+/// outside that crate.
+#[test]
+fn handshake_data_is_read_only_on_established_connections() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let needle = [".handshake", "_data("].concat();
+    let mut sites = Vec::new();
+    let mut stack = vec![root.join("crates"), root.join("cli/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("cli/src/tests.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(&needle) && !line.trim_start().starts_with("//") {
+                        // `/` on every platform, so the list below matches on Windows.
+                        let rel: Vec<String> = p
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect();
+                        sites.push(format!("{}:{}", rel.join("/"), i + 1));
+                    }
+                }
+            }
+        }
+    }
+    sites.sort();
+    let files: Vec<&str> = sites.iter().map(|s| s.rsplit_once(':').unwrap().0).collect();
+    assert_eq!(
+        files,
+        ["crates/filament-transport/src/direct/handshake.rs", "crates/filament-transport/src/lan.rs"],
+        "every handshake_data() call must be on an established quinn::Connection: {sites:?}"
+    );
+}
+
+/// ML-KEM is always libcrux's `portable` instantiation: its formal
+/// verification covers that code on every target, while the crate's default
+/// entry points (`mlkem768::encapsulate` and friends) pick NEON on aarch64 at
+/// run time. A build-time setting cannot pin this (`cargo install` ignores the
+/// repository's cargo config), so the calls themselves are pinned here.
+#[test]
+fn ml_kem_calls_are_the_portable_instantiation() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let entry = ["generate_key_pair", "encapsulate", "decapsulate", "validate_public_key", "validate_private_key"];
+    let prefix = ["mlkem", "768::"].concat();
+    let mut bad = Vec::new();
+    let mut portable = 0;
+    let mut stack = vec![root.join("crates"), root.join("cli/src"), root.join("pake/src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry_path in entries.flatten().map(|e| e.path()) {
+            if entry_path.is_dir() {
+                if entry_path.file_name().is_some_and(|n| n != "target") {
+                    stack.push(entry_path);
+                }
+                continue;
+            }
+            if !entry_path.extension().is_some_and(|e| e == "rs") || entry_path.ends_with("cli/src/tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&entry_path).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for f in entry {
+                    if line.contains(&format!("{prefix}{f}(")) {
+                        bad.push(format!("{}:{}", entry_path.display(), i + 1));
+                    }
+                    if line.contains(&format!("{prefix}portable::{f}(")) {
+                        portable += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ML-KEM must be called through mlkem768::portable: {bad:?}");
+    assert!(portable >= 4, "the check found the portable calls it pins ({portable})");
 }

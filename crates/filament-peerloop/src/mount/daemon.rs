@@ -217,7 +217,8 @@ pub async fn handle_mount(
             return;
         }
     };
-    let peer_name = peer.strip_suffix(".mesh").unwrap_or(&peer);
+    // A device name is one DNS label: `<device>.<mesh>` names `<device>`.
+    let peer_name = peer.split('.').next().unwrap_or(&peer);
 
     // Build the sshfs command args directly.
     let mut args: Vec<String> = Vec::new();
@@ -244,7 +245,7 @@ pub async fn handle_mount(
 
     // L3 preferred, L2 fallback.
     let dest = if let Some(d) = &info.direct_dest {
-        d.clone() // L3 direct: user@peer.mesh, no ProxyCommand
+        d.clone() // L3 direct: user@<device>.<mesh>, no ProxyCommand
     } else {
         // L2 fallback: user@tunlion-peer with ProxyCommand
         let exe = host.current_exe();

@@ -342,9 +342,10 @@ pub use candidates::{
     OVERLAY_PREFIXES,
 };
 pub(crate) use handshake::{
-    auth_tag, authenticate, keying_material, pair_client_config, pairing_keying_material, server_config_lan,
+    auth_tag, authenticate, handshake_error, keying_material, pair_client_config, pairing_keying_material,
+    server_config_lan,
 };
-pub use handshake::{bind_endpoint, bind_endpoint_with_context, client_config, server_config};
+pub use handshake::{bind_endpoint, bind_endpoint_with_context, client_config, kx_refusal, negotiated_group, server_config};
 
 /// The endpoint a direct race binds: a real quinn endpoint, or under `sim`
 /// a simulated port.
@@ -412,7 +413,7 @@ pub async fn serve_tun_listen(bind: SocketAddr, secret: &[u8; 32]) -> Result<qui
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        let conn = incoming.await?;
+                        let conn = incoming.await.map_err(|e| handshake_error(e, "serve-tun accept handshake"))?;
                         authenticate(&conn, &secret, false).await?;
                         Ok::<_, anyhow::Error>(conn)
                     })
@@ -435,7 +436,7 @@ pub async fn serve_tun_connect(peer: SocketAddr, secret: &[u8; 32]) -> Result<qu
     let mut last = anyhow!("serve-tun connect: no attempt made");
     for _ in 0..8 {
         let attempt = async {
-            let conn = ep.connect(peer, "filament-direct")?.await?;
+            let conn = ep.connect(peer, "filament-direct")?.await.map_err(|e| handshake_error(e, "serve-tun dial handshake"))?;
             authenticate(&conn, secret, true).await?;
             Ok::<_, anyhow::Error>(conn)
         };
@@ -1558,7 +1559,7 @@ pub async fn dial_workers(
                 let peer = SocketAddr::new(peer_ip, port);
                 let connecting =
                     ep.connect(peer, "filament-direct").context("worker connect")?;
-                let conn = connecting.await.context("worker dial handshake")?;
+                let conn = connecting.await.map_err(|e| handshake_error(e, "worker dial handshake"))?;
                 let (s, r) = authenticate(&conn, &tkey, true).await?;
                 // Pass the endpoint to make_transport so its lifetime is
                 // bound to the DirectTransport (no detached keepalive task).
@@ -1617,7 +1618,7 @@ pub async fn accept_workers(
             Box::pin(async move {
                 match ep.accept().await {
                     Some(incoming) => {
-                        let conn = incoming.await.context("worker accept handshake")?;
+                        let conn = incoming.await.map_err(|e| handshake_error(e, "worker accept handshake"))?;
                         let (s, r) = authenticate(&conn, &tkey, false).await?;
                         // Pass the endpoint to make_transport so its lifetime
                         // is bound to the DirectTransport.
@@ -2024,7 +2025,7 @@ pub async fn race_connect_answered(
         let preferred_answered = preferred_answered.clone();
         futs.push(Box::pin(async move {
             let incoming = ep.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
-            let conn = incoming.await.context("accept handshake")?;
+            let conn = incoming.await.map_err(|e| handshake_error(e, "accept handshake"))?;
             answered.store(true, Ordering::Relaxed);
             if preferred_connection(false, answerer) {
                 preferred_answered.store(true, Ordering::Relaxed);
@@ -2053,7 +2054,7 @@ pub async fn race_connect_answered(
             let connecting = ep
                 .connect(addr, "filament-direct")
                 .context("connect")?;
-            let conn = connecting.await.context("dial handshake")?;
+            let conn = connecting.await.map_err(|e| handshake_error(e, "dial handshake"))?;
             answered.store(true, Ordering::Relaxed);
             if preferred_connection(true, answerer) {
                 preferred_answered.store(true, Ordering::Relaxed);

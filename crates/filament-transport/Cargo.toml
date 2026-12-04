@@ -75,7 +75,10 @@ rustls = { version = "0.23.45", default-features = false, features = ["ring", "s
 # features, so it does not pull in aws-lc-rs next to ring.
 tokio-rustls = { version = "0.26.4", default-features = false }
 sha2 = "0.11.0"
-quinn-proto = "0.11"
+# `__rustls-post-quantum-test` only adds `negotiated_key_exchange_group` to the
+# handshake data (handshake.rs `negotiated_group`, shown by `tunlion doctor`);
+# it changes no behaviour. If a quinn update drops it, the build fails there.
+quinn-proto = { version = "0.11", features = ["__rustls-post-quantum-test"] }
 socket2 = { version = "0.5", features = ["all"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset", "system-proxy"] }
 tunlion-lan = { path = "../tunlion-lan", version = "0.1.0" }
