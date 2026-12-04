@@ -58,39 +58,75 @@ jobs:
   changes:
     uses: ./.github/workflows/changes.yml
 
-  # PARALLEL SHARDS, ONE VERDICT. This used to be one job that ran everything in
+  # ONE QUEUE WAIT, PARALLEL GATES, ONE VERDICT. This used to run everything in
   # series: a debug test-hooks build (~2.7 min), the release test-hooks build
   # inside gates.sh (~6-7 min, single-threaded fat LTO), gate 0's cargo test
   # (~2 min), gates 1-T4 (~6.3 min), then identity-expose, send-warm,
-  # fleet-send-serverless and direct-flap (~6.7 min): ~25 minutes, the floor for
-  # every PR's wait. The work is now spread over jobs that run at the same time:
+  # fleet-send-serverless and direct-flap (~6.7 min): ~25 minutes, the floor
+  # for every PR's wait. Now:
   #
-  #   build        the release test-hooks binary, ONCE; every core shard runs
-  #                that same file (its sha256 is checked on arrival)
-  #   core (x4)    gates.sh shards, cli/tests/gates-shards.txt
+  #   this job     builds the release test-hooks binary once (or restores it
+  #                from the cache when the sources are unchanged), runs the
+  #                four core shards of gates.sh (cli/tests/gates-shards.txt) AT
+  #                THE SAME TIME on this runner, then applies the unchanged
+  #                gates-ratchet.sh to every shard's log joined in suite order
   #   unit         gate 0 (cargo test), then identity-expose, send-warm and
-  #                fleet-send-serverless on the debug test-hooks binary, which
-  #                is the order the single job ran them in
-  #   direct-flap  direct-flap gates on the debug test-hooks binary
-  #   ratchet      "deterministic core ratchet": the same gates-ratchet.sh,
-  #                applied to every shard's log concatenated in suite order, so
-  #                it still judges the full set; fails if any job above failed
+  #                fleet-send-serverless, the order the serial job ran them
+  #   direct-flap  direct-flap gates
   #
-  # Each job is its own runner, so shards share no ports, HOME or backend.
-  # Nothing is dropped: gates-shards.sh check fails the verdict unless the
-  # shards name every gate in gates.sh exactly once, in order.
-  build:
+  # unit and direct-flap need nothing from this job and start with it, so the
+  # workflow waits for a runner once rather than once per stage (the account's
+  # runners are often saturated). This job waits for both at the end and fails
+  # unless both passed, so its verdict still covers every gate it used to.
+  #
+  # Isolation of concurrent shards: each has its own backend port (GATES_PORT),
+  # HOME, work dir and config dirs; the fixed-port fixtures (8078 relay backend,
+  # coturn 3478, 8079) belong to gates that only core-1 runs; and the gates that
+  # bind this host's fixed LAN ports (up/add/join) hold GATES_LAN_LOCK, so as in
+  # a serial run no two of them overlap (see gates.sh, THE LAN LOCK).
+  ratchet:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    name: core ratchet build
+    name: deterministic core ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    outputs:
-      sha256: ${{ steps.bin.outputs.sha256 }}
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Same pinned set as capability-ci.yml. gates.sh autostarts this backend
+      # when TUNLION_TEST_AUTOSTART=1 and a usable interpreter exists; without
+      # one it silently skipped and every gate reported "no backend", which is
+      # why the interpreter is resolved rather than hardcoded (#284).
+      - name: Backend deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+
+      # The binary is a pure function of the Rust sources, the lockfile, the
+      # toolchain and this workflow (which holds the build command), so a
+      # cache keyed on exactly those is never stale. It hits on a re-run and on
+      # a main push whose tree a PR already built. A hit's --version names the
+      # commit that built it; no gate reads that.
+      - name: Gate binary cache key
+        id: key
+        shell: bash
+        run: echo "rustc=$(rustc -Vv | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore the gate binary
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate-bin
+          key: gates-core-bin-${{ runner.os }}-${{ steps.key.outputs.rustc }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'cli/**', 'crates/**', '.github/workflows/gates-core.yml') }}
+
       - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.cache.outputs.cache-hit != 'true'
       - name: Fall back to uncached builds if the cache backend is down
+        if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           # The Actions cache backend can refuse service ("Egress is over the
@@ -107,63 +143,24 @@ jobs:
       # being refused, which takes several gates down with it (kill-resume, code
       # transfer, corruption guard, dir/stdin, deferred-drop).
       - name: Build the release gate binary
+        if: steps.cache.outputs.cache-hit != 'true'
         working-directory: cli
-        run: cargo build --release --features test-hooks -q
-      - name: Stage it
-        id: bin
+        run: |
+          cargo build --release --features test-hooks -q
+          mkdir -p ../.gate-bin && cp ../target/release/tunlion ../.gate-bin/tunlion
+      # Saved straight away, not at job end, so a re-run of a red job reuses it.
+      - name: Save the gate binary
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .gate-bin
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: The gate binary
         shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/gate-bin"
-          cp target/release/tunlion "$RUNNER_TEMP/gate-bin/tunlion"
-          sha=$(sha256sum "$RUNNER_TEMP/gate-bin/tunlion" | cut -d' ' -f1)
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "release test-hooks binary: $sha"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gates-core-bin
-          path: ${{ runner.temp }}/gate-bin/tunlion
-          if-no-files-found: error
-          retention-days: 3
-
-  core:
-    needs: [changes, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    name: core gates (${{ matrix.shard }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core-1, core-2, core-3, core-4]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      # Same pinned set as capability-ci.yml. gates.sh autostarts this backend
-      # on 8077 when TUNLION_TEST_AUTOSTART=1 and a usable interpreter exists;
-      # without one it silently skipped and every gate reported "no backend",
-      # which is why the interpreter is resolved rather than hardcoded (#284).
-      - name: Backend deps
-        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: gates-core-bin
-          path: ${{ runner.temp }}/gate-bin
-      - name: The binary the build job made
-        shell: bash
-        env:
-          WANT_SHA: ${{ needs.build.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          chmod +x "$RUNNER_TEMP/gate-bin/tunlion"
-          got=$(sha256sum "$RUNNER_TEMP/gate-bin/tunlion" | cut -d' ' -f1)
-          echo "built $WANT_SHA, running $got"
-          [ -n "$WANT_SHA" ] && [ "$got" = "$WANT_SHA" ] || { echo "::error::the downloaded gate binary is not the one the build job made"; exit 1; }
+          ls -l .gate-bin/tunlion
+          sha256sum .gate-bin/tunlion
+          .gate-bin/tunlion --version
 
       # Loop budget (crates/filament-peerloop/src/recv/loop_budget.rs): every
       # test-hooks daemon this job starts judges each event-loop iteration's
@@ -178,25 +175,41 @@ jobs:
           echo "TUNLION_TEST_LOOP_BUDGET_PANIC=1" >> "$GITHUB_ENV"
           echo "TUNLION_TEST_LOOP_BUDGET_RECORD=$RUNNER_TEMP/loop-budget.record" >> "$GITHUB_ENV"
 
-      # `|| true`: the suite is expected to exit nonzero while known-red gates
-      # remain. The ratchet job, not the suite's exit code, is what gates this.
-      # Runs WITH --with-relay, the configuration the expected-green list was
-      # measured under (gate 10 is in core-1).
-      - name: Run the shard
-        working-directory: cli
+      - name: The shards cover every gate
+        run: bash cli/tests/gates-shards.sh check
+
+      # The suite's exit code is not the verdict (it is nonzero while known-red
+      # gates remain); the ratchet below is. Runs WITH --with-relay, the
+      # configuration the expected-green list was measured under.
+      - name: Run the core shards at the same time
+        shell: bash
         env:
           SKIP_BROWSER: "1"
           TUNLION_TEST_AUTOSTART: "1"
           RUST_BACKTRACE: "1"
-          # Release, for the reason the build job gives. TUNLION_GATE_BIN is
-          # that build, so gates.sh runs it instead of building its own.
           TUNLION_GATE_RELEASE: "1"
-          SHARD: ${{ matrix.shard }}
         run: |
-          export GATES_ONLY="$(bash tests/gates-shards.sh ids "$SHARD")"
-          export TUNLION_GATE_BIN="$RUNNER_TEMP/gate-bin/tunlion"
-          echo "shard $SHARD: gates $GATES_ONLY"
-          bash tests/gates.sh --with-relay 2>&1 | tee "$RUNNER_TEMP/gates-$SHARD.log" || true
+          set -uo pipefail
+          export TUNLION_GATE_BIN="$GITHUB_WORKSPACE/.gate-bin/tunlion"
+          export GATES_LAN_LOCK="$RUNNER_TEMP/gates-lan.lock"
+          shards=$(bash cli/tests/gates-shards.sh names | grep -vx unit)
+          port=8077; pids=(); names=()
+          for s in $shards; do
+            d="$RUNNER_TEMP/shard-$s"; mkdir -p "$d/home"
+            ids="$(bash cli/tests/gates-shards.sh ids "$s")"
+            echo "shard $s: port $port, gates $ids"
+            ( cd cli && HOME="$d/home" GATES_PORT=$port GATES_ONLY="$ids" \
+                exec bash tests/gates.sh --with-relay ) >"$RUNNER_TEMP/gates-$s.log" 2>&1 &
+            pids+=($!); names+=("$s"); port=$((port + 100))
+          done
+          t0=$(date +%s)
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}"; rc=$?
+            echo "shard ${names[$i]}: exit $rc after $(( $(date +%s) - t0 ))s"
+          done
+          for s in $shards; do
+            echo "::group::shard $s"; cat "$RUNNER_TEMP/gates-$s.log"; echo "::endgroup::"
+          done
 
       - name: Loop budget verdict
         if: ${{ !cancelled() }}
@@ -210,12 +223,72 @@ jobs:
           fi
           echo "no daemon loop iteration over budget"
 
-      - name: Keep the shard log for the ratchet
+      # unit and direct-flap started with this job; by now they have usually
+      # finished. Waiting here keeps one verdict for every gate.
+      - name: Wait for the unit and direct-flap jobs
+        id: side
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          want=("core gates (unit + pairing)" "core gates (direct-flap)")
+          polls=0
+          while :; do
+            polls=$((polls + 1))
+            js=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" 2>/dev/null) || { sleep 15; continue; }
+            pending=0; bad=""
+            for n in "${want[@]}"; do
+              st=$(jq -r --arg n "$n" '[.jobs[] | select(.name == $n)][0] | "\(.status) \(.conclusion)"' <<<"$js")
+              case "$st" in
+                "completed success") ;;
+                "null null")
+                  # A renamed job would otherwise be waited for until the
+                  # 90-minute ceiling.
+                  [ $polls -lt 40 ] || { echo "::error::no job named '$n' in this run"; exit 1; }
+                  pending=1 ;;
+                completed*) bad="$bad [$n: ${st#completed }]" ;;
+                *) pending=1 ;;
+              esac
+            done
+            [ $pending -eq 0 ] && break
+            sleep 15
+          done
+          if [ -n "$bad" ]; then echo "::error::not every gate job passed:$bad"; exit 1; fi
+          echo "unit + pairing and direct-flap passed"
+
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gates-log-unit
+          path: ${{ runner.temp }}/unit-log
+
+      # One log, in suite order, as if the suite had run in one process. A
+      # shard with no log is not skipped quietly: its gates get no PASS line,
+      # and the ratchet reports each of them as NO VERDICT.
+      - name: Combine the shard logs
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          : > /tmp/gates.log
+          for s in $(bash cli/tests/gates-shards.sh names); do
+            f="$RUNNER_TEMP/gates-$s.log"
+            [ "$s" = unit ] && f="$RUNNER_TEMP/unit-log/gates-unit.log"
+            if [ -f "$f" ]; then cat "$f" >> /tmp/gates.log; else echo "::error::shard $s produced no log"; fi
+          done
+          wc -l /tmp/gates.log
+
+      - name: Ratchet
+        if: ${{ !cancelled() }}
+        run: bash cli/tests/gates-ratchet.sh /tmp/gates.log
+
+      - name: Preserve the run log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gates-log-${{ matrix.shard }}
-          path: ${{ runner.temp }}/gates-${{ matrix.shard }}.log
+          name: gates-core-log
+          path: /tmp/gates.log
           if-no-files-found: warn
 
   unit:
@@ -395,63 +468,3 @@ jobs:
             exit 1
           fi
           echo "no daemon loop iteration over budget"
-
-  # The verdict, under the check name it has always had.
-  ratchet:
-    needs: [changes, build, core, unit, direct-flap]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    name: deterministic core ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: The shards cover every gate
-        run: bash cli/tests/gates-shards.sh check
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: gates-log-*
-          path: ${{ runner.temp }}/shard-logs
-          merge-multiple: true
-
-      # One log, in suite order, as if the suite had run in one job. A shard
-      # with no log is not skipped quietly: its gates get no PASS line, and the
-      # ratchet below reports each of them as NO VERDICT.
-      - name: Combine the shard logs
-        shell: bash
-        run: |
-          : > /tmp/gates.log
-          for s in $(bash cli/tests/gates-shards.sh names); do
-            f="$RUNNER_TEMP/shard-logs/gates-$s.log"
-            if [ -f "$f" ]; then
-              cat "$f" >> /tmp/gates.log
-            else
-              echo "::error::shard $s produced no log"
-            fi
-          done
-          wc -l /tmp/gates.log
-
-      - name: Ratchet
-        run: bash cli/tests/gates-ratchet.sh /tmp/gates.log
-
-      # Every job above must have succeeded: the shards' and side jobs' own
-      # verdicts (the loop budget, the send-warm/fleet/direct-flap/identity
-      # counts) live there.
-      - name: Every job passed
-        if: ${{ !cancelled() }}
-        shell: bash
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          echo "$RESULTS" | jq -r 'to_entries[] | "  \(.key): \(.value.result)"'
-          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(" ")')
-          [ -z "$bad" ] || { echo "::error::not every job passed: $bad"; exit 1; }
-
-      - name: Preserve the run log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gates-core-log
-          path: /tmp/gates.log
-          if-no-files-found: warn

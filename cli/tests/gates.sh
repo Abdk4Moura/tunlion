@@ -57,7 +57,11 @@ else
   GATE_TARGET_DIR="${CARGO_TARGET_DIR:-$(_target_dir)}"
   BIN="$GATE_TARGET_DIR/$GATE_PROFILE_DIR/tunlion"
 fi
-SERVER="${TUNLION_TEST_SERVER:-http://127.0.0.1:8077}"
+# GATES_PORT: the fixture backend's port (default 8077). Shards that run at the
+# same time on one host each take their own, so no shard's backend (or its
+# kill-whatever-holds-the-port startup below) touches another's.
+GATES_PORT="${GATES_PORT:-8077}"
+SERVER="${TUNLION_TEST_SERVER:-http://127.0.0.1:$GATES_PORT}"
 WORK="${TUNLION_TEST_WORK:-$(mktemp -d /tmp/filament-gates.XXXXXX)}"
 WITH_RELAY=0
 [ "${1:-}" = "--with-relay" ] && WITH_RELAY=1
@@ -85,6 +89,26 @@ if [ -n "$GATES_ONLY" ]; then
     if want "$_g" && ! want 14; then echo "GATES_ONLY: gate $_g needs gate 14 in the same shard" >&2; exit 2; fi
   done
 fi
+
+# THE LAN LOCK. A daemon (`up`) and a pairing host (`add`) bind this host's
+# fixed LAN ports: the QUIC listener 47821 (falling back to its last port, then
+# any) and discovery 47820 (shared with SO_REUSEPORT, so a unicast datagram
+# lands on just one of the sockets bound there); a `join` listens on 47820 too.
+# Run one suite at a time and at most one gate holds them, which is what every
+# gate below was measured under. Shards running at the same time on one host
+# set GATES_LAN_LOCK to one shared file, and the gates that bind those ports
+# (7, 14 to 14c, 17, 17b, 19, 21) hold it for their whole block, so they still
+# never overlap. Unset, both calls do nothing. The wait happens before a gate's
+# own clocks start, so no gate's time bound includes it.
+if [ -n "${GATES_LAN_LOCK:-}" ]; then exec 9>>"$GATES_LAN_LOCK"; fi
+lan_lock() {
+  [ -n "${GATES_LAN_LOCK:-}" ] || return 0
+  flock -n 9 && return 0
+  local t0; t0=$(date +%s)
+  flock 9
+  echo "(waited $(( $(date +%s) - t0 ))s for another shard's LAN gate to finish)"
+}
+lan_unlock() { [ -n "${GATES_LAN_LOCK:-}" ] || return 0; flock -u 9; }
 
 # Hermetic: never let the operator's real config/devices leak into gates
 # (a configured display name broke --to selection in gate 7 once).
@@ -200,12 +224,12 @@ _pick_python() {
 PYV0="$(_pick_python)"
 OWN_BACKEND=""
 if [ -z "${TUNLION_TEST_SERVER:-}" ] && [ -x "$PYV0" ]; then
-  for pid in $(ss -tlnp 2>/dev/null | grep ":8077 " | grep -oP 'pid=\K[0-9]+' | sort -u); do kill "$pid" 2>/dev/null; done
+  for pid in $(ss -tlnp 2>/dev/null | grep ":$GATES_PORT " | grep -oP 'pid=\K[0-9]+' | sort -u); do kill "$pid" 2>/dev/null; done
   sleep 1
   # FIL_PING_TIMEOUT high: a CPU-starved headless browser stays connected
   # instead of dropping → reconnecting → triggering the stale-answer glare.
   backend_start "$CLI_DIR/../backend" "$PYV0" "$WORK/fixture-backend.log" \
-    PORT=8077 FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
+    PORT=$GATES_PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
     FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
   OWN_BACKEND=$BACKEND_PID
   for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
@@ -533,6 +557,7 @@ fi
 fi  # want 6
 
 if want 7; then
+lan_lock
 # ---------------------------------------------------------------- gate 7 ----
 say "7: --to peer selection (C13)"
 # PREMISE CHANGED, PROPERTY KEPT. This gate used to run two room receivers
@@ -564,6 +589,7 @@ sleep 2; kill_tree $RA $RB
 if [ $G7 -eq 0 ] && [ "$(hashof "$DB/small.bin" 2>/dev/null)" = "$H_SMALL" ] && [ ! -e "$DA/small.bin" ]; then
   ok "--to bob delivered to bob only"
 else bad "--to selection"; tail -n 3 "$WORK/g7-add.log" "$WORK/g7-join.log" "$WORK/g7-send.log" "$WORK/g7-bob.log"; fi
+lan_unlock
 fi  # want 7
 
 if want 8; then
@@ -891,6 +917,7 @@ fi
 fi  # want 13
 
 if want 14; then
+lan_lock
 # --------------------------------------------------------------- gate 14 ----
 say "14: daemon — pair, introduce-grade trust, room-less up receives (C19/C20/C12)"
 DA="$WORK/g14a"; DB="$WORK/g14b"; DD="$WORK/g14drop"; mkdir -p "$DA" "$DB" "$DD"
@@ -909,9 +936,11 @@ if [ $G14 -eq 0 ] && [ "$(hashof "$DD/big.bin")" = "$H_BIG" ] \
    && ! grep -q "listening in room" "$WORK/g14-up.log"; then
   ok "daemon: verified identity, room-less, received + hash match"
 else bad "daemon"; tail -n 3 "$WORK/g14-up.log" "$WORK/g14-s2.log"; fi
+want 14b || lan_unlock
 fi  # want 14
 
 if want 14b; then
+lan_lock
 # --------------------------------------------------------------- gate 14b ---
 say "14b: a daemon receiver SIGKILLed mid-transfer and restarted 4s later: the sender picks it up and finishes"
 # The blind run: the sender ignored the replacement daemon and failed with exit 8
@@ -952,9 +981,11 @@ elif [ $RCS -eq 0 ] && [ "$(hashof "$DD2/big.bin" 2>/dev/null)" = "$H_BIG" ] \
 else
   bad "daemon-restart"; tail -n 5 "$WORK/g14b-send.log" "$WORK/g14b-up2.log"
 fi
+want 14c || lan_unlock
 fi  # want 14b
 
 if want 14c; then
+lan_lock
 # --------------------------------------------------------------- gate 14c ---
 say "14c: one peer's failed adoption never ends the daemon: logged, still serving, the next transfer lands"
 # The blind run: a real two-machine `up` EXITED 9 s after a restart with
@@ -996,6 +1027,7 @@ elif [ "$ALIVE" = "yes" ] && [ "$ALIVE2" = "yes" ] \
 else
   bad "daemon-survives-peer-failure"; tail -n 8 "$WORK/g14c-up.log" "$WORK/g14c-s2.log"
 fi
+lan_unlock
 fi  # want 14c
 
 if want 15; then
@@ -1052,6 +1084,7 @@ fi
 fi  # want 16
 
 if want 17; then
+lan_lock
 say "17: pair ceremony — no file, both stores hold the SAME secret (C29)"
 # --word on every `add` below (and in 17b and 19): from a script, `add` with no
 # words refuses, because a code minted for a person to read out has nobody to
@@ -1071,9 +1104,11 @@ CHB=$(TUNLION_CONFIG_DIR="$DB17" "$BIN" devices --json 2>/dev/null | grep -oE '"
 if [ $G17 -eq 0 ] && [ -n "$CHA" ] && [ "$CHA" = "$CHB" ]; then
   ok "pair ceremony: both exited clean; channel ids match (one mutual secret)"
 else bad "pair-ceremony"; tail -n 3 "$WORK/g17-a.log" "$WORK/g17-b.log"; fi
+lan_unlock
 fi  # want 17
 
 if want 17b; then
+lan_lock
 say "17b: pair ceremony fails FAST when it can't complete (no 10-min orphan)"
 # The D3/D5 divergence the monitor kept catching: a claimer whose creator
 # vanishes (or never connects) used to sit in the room for the full 600s TTL.
@@ -1093,6 +1128,7 @@ if [ $RC -ne 0 ] && [ $((T1 - T0)) -lt 30 ] \
    && grep -q "before setup finished" "$WORK/g17c-b.log"; then
   ok "ceremony bailed in $((T1 - T0))s with a clear message (was: 600s orphan)"
 else bad "pair fail-fast"; echo "  rc=$RC walltime=$((T1-T0))s"; tail -n 3 "$WORK/g17c-b.log"; fi
+lan_unlock
 fi  # want 17b
 
 if want 18; then
@@ -1239,6 +1275,7 @@ unset TUNLION_DIRECT
 fi  # want 18b
 
 if want 19; then
+lan_lock
 # --------------------------------------------------------------- gate 19 ----
 say "19: gate L — lossy session emits still converge (C30; loss=0.5 seed=16)"
 # Seed 16's drop pattern is 'DD....': BOTH processes lose their first two
@@ -1265,6 +1302,7 @@ kill $U19 2>/dev/null; wait $U19 2>/dev/null
 if [ $G19 -eq 0 ] && [ "$(hashof "$D19/small.bin")" = "$H_SMALL" ] && [ $((T1 - T0)) -lt 60 ]; then
   ok "lossy rendezvous converged in $((T1 - T0))s (both sides dropped join+subscribe)"
 else bad "gate-L convergence"; tail -n 4 "$WORK/g19-up.log" "$WORK/g19-send.log"; fi
+lan_unlock
 fi  # want 19
 
 # ============================================================================
@@ -1353,6 +1391,7 @@ fi
 fi  # want 20
 
 if want 21; then
+lan_lock
 say "21: up waits for the network instead of exiting; up --detach reports a dead daemon"
 # Item 7: a daemon whose server is unreachable (127.0.0.1:9, nothing listens)
 # must stay up, say it is waiting, and keep retrying; it used to exit at once.
@@ -1392,6 +1431,7 @@ else
   echo "  alive=$A21 waiting-lines=$W21 pidlines=$PIDLINES pid=$PIDVAL/$P21 detach-dead=$R21D detach-wait=$R21W"
   tail -n 5 "$WORK/g21-up.log" "$WORK/g21-detach.log" "$WORK/g21-detach-wait.log"
 fi
+lan_unlock
 fi  # want 21
 
 if want 22; then

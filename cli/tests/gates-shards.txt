@@ -1,4 +1,4 @@
-# How gates-core.yml splits cli/tests/gates.sh into parallel jobs.
+# How gates-core.yml splits cli/tests/gates.sh into shards that run at the same time.
 #
 # One shard per line, "<name>: <gate ids>", ids as gates.sh's `if want <id>`
 # blocks name them. Each shard is a contiguous run of the suite in its own
