@@ -22,6 +22,8 @@ To run the signaling backend locally (for full end-to-end browser or CLI pairing
 cd backend && pip install -r requirements.txt && python app.py
 ```
 
+For a full Docker Compose self-hosted deployment with TLS and TURN, see [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
+
 ## Running only the tests for what you changed
 
 You do not need to run the full CI suite locally. Run the tests for the part you touched:

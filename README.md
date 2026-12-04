@@ -112,7 +112,7 @@ browser ── REST /api/* ─────────► Flask ── serves Re
 CLI ─────► direct QUIC ─────────► other CLI (files + shell + ports + L3 overlay)
 ```
 
-The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [deploy/README.md](deploy/README.md).
+The signaling relay only introduces peers; all traffic is end-to-end encrypted (DTLS in the browser, QUIC between terminals). Self-host everything with `docker compose` using [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md) (and [deploy/README.md](deploy/README.md)).
 
 ## Layout
 
