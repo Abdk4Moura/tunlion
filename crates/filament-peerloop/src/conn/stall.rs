@@ -1234,7 +1234,7 @@ impl Conn {
                 lan_binding: None,
                 presence: Presence::Ready,
                 direct: true,
-                direct_route: route,
+                direct_route: route.to_string(),
                 established_at: Some(Instant::now()),
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),

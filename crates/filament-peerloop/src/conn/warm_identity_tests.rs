@@ -139,7 +139,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         verified_name: Some(petname.to_string()),
         presence: Presence::Ready,
         direct: true,
-        direct_route: "direct-quic",
+        direct_route: "direct-quic".into(),
         established_at: Some(Instant::now()),
         peer_daemon: false,
         identity_device_pub: None,
@@ -158,7 +158,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
 fn relay_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -> Link {
     let mut l = direct_link(pid, petname, display, t);
     l.direct = false;
-    l.direct_route = "relay";
+    l.direct_route = "relay".into();
     l
 }
 
@@ -442,7 +442,7 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
         link.trusted = false;
         link.verified_name = None;
         link.expected_secret = None;
-        link.direct_route = filament_transport::lan::ROUTE_LAN;
+        link.direct_route = filament_transport::lan::ROUTE_LAN.into();
         link.lan_binding = Some(LanBinding {
             name: "boxb".to_string(),
             device: Some(("boxb".to_string(), "s1".to_string())),
@@ -8639,7 +8639,7 @@ async fn direct_paths_are_the_far_ends_of_live_direct_paired_links() {
     conn.links.insert("p-vps".into(), direct_link("p-vps", "vps", "vps", at("203.0.113.7:51320", true)));
     conn.links.insert("p-relay".into(), relay_link("p-relay", "laptop", "laptop", at("198.51.100.9:3478", true)));
     let mut lan = direct_link("p-lan", "desk", "desk", at("192.168.1.4:47821", true));
-    lan.direct_route = filament_transport::lan::ROUTE_LAN;
+    lan.direct_route = filament_transport::lan::ROUTE_LAN.into();
     conn.links.insert("p-lan".into(), lan);
     let mut fleet = direct_link("p-fleet", "sibling", "sibling", at("198.51.100.20:4000", true));
     fleet.trusted = false;

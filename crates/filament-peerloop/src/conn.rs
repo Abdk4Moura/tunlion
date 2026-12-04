@@ -438,7 +438,7 @@ pub struct Link {
     pub direct: bool,
     /// Route label for a direct link (no WebRTC `route()` to query): `direct-quic`
     /// for rung-1, `holepunched` for rung-2. Ignored for WebRTC links.
-    pub direct_route: &'static str,
+    pub direct_route: String,
     /// Parallel QUIC transports for multi-stream file transfer
     /// (`TUNLION_DIRECT_STREAMS` > 1). Empty when striping is disabled
     /// or when the link uses a non-QUIC transport.

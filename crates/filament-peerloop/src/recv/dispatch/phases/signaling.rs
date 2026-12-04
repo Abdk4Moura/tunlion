@@ -172,7 +172,7 @@ impl RecvLoop<'_> {
                     );
                     *last_reconnect_try = now;
                     health.note_down(&why);
-                    host.report_signaling(health.snapshot_json());
+                    host.report_signaling(&health);
                     // Visible (not just debug): a node dropping off signaling was
                     // previously silent until it bit someone. Collapsed, so a
                     // link that keeps dropping cannot fill the disk with it.
@@ -267,7 +267,7 @@ impl RecvLoop<'_> {
                         *signaling_up_since = Some(Instant::now());
                         *probed_silence = None;
                         health.note_redialed();
-                        host.report_signaling(health.snapshot_json());
+                        host.report_signaling(&health);
                         // Visible: pairs with the "reconnecting..." line so the
                         // recovery is observable end to end. Collapsed with it.
                         if let Some(line) = signaling_log.admit(

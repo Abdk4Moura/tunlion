@@ -143,7 +143,11 @@ impl LogCollapse {
 }
 
 /// What the daemon knows about its signaling link right now.
-#[derive(Default)]
+///
+/// Observers keep the record itself and render it when asked (#945). A
+/// rendering taken at report time freezes every age in it: a report goes out
+/// only when the state changes, so `for_secs` read 0 for the whole outage.
+#[derive(Default, Clone)]
 pub struct Health {
     /// False until the daemon's serving loop starts tracking.
     tracked: bool,
@@ -203,7 +207,11 @@ pub fn state_word(tracked: bool, connected: bool, redials_in_window: usize) -> &
 impl Health {
     /// The `signaling` object of the daemon's `cap-status` reply.
     pub fn snapshot_json(&self) -> Value {
-        let now = Instant::now();
+        self.snapshot_at(Instant::now())
+    }
+
+    /// [`Self::snapshot_json`] as read at `now`.
+    pub fn snapshot_at(&self, now: Instant) -> Value {
         let recent = self
             .redials
             .iter()

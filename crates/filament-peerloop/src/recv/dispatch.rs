@@ -1437,7 +1437,7 @@ async fn recv_run(
     let mut health = signaling_health::Health::default();
     if signaling_self_heal {
         health.note_serving();
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // A daemon that started without the server is down from the first tick:
     // the ladder re-dials it in the background.
@@ -1448,7 +1448,7 @@ async fn recv_run(
         last_reconnect_try = now;
         reconnect_wait = Duration::from_secs(1);
         health.note_down("unreachable at start");
-        host.report_signaling(health.snapshot_json());
+        host.report_signaling(&health);
     }
     // The re-dial runs in its own task so a server that drops packets (a
     // connect that takes its whole timeout) never stalls this loop: links,
