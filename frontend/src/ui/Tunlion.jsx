@@ -1091,6 +1091,7 @@ export default function Tunlion(props) {
         <a className="tl-focus" href="/about" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>About</a>
         <a className="tl-focus" href="/faq" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>FAQ</a>
         <a className="tl-focus" href="/demos" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>Demos</a>
+        <a className="tl-focus" href="https://status.tunlion.autumated.com" target="_blank" rel="noreferrer" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>Status</a>
         <a className="tl-focus" href="https://github.com/Abdk4Moura/tunlion" target="_blank" rel="noreferrer" style={{ color: T.sub, textDecoration: 'underline', borderRadius: 4 }}>GitHub (MIT)</a>
       </div>
     </section>
