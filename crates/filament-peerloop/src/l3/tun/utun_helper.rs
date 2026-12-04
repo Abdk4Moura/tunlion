@@ -388,9 +388,10 @@ pub const SEARCH_ORDER: u32 = 2_000_000;
 pub fn dns_script(label: Option<DnsLabel>) -> String {
     match label {
         Some(l) => format!(
-            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY}\nquit\n",
+            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {}\nd.add SupplementalMatchDomainsNoSearch # 1\nd.add SearchDomains * {}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY}\nquit\n",
             crate::l3::dns::RESPONDER_V6,
-            l.as_str()
+            l.as_str(),
+            crate::l3::dns::bare_domain(l.as_str())
         ),
         None => format!("remove {DNS_KEY}\nquit\n"),
     }
@@ -871,7 +872,7 @@ ff00::/8                                ::1                                     
         let Ok(Request::Dns(l)) = parse("dns set lab") else { panic!() };
         assert_eq!(
             dns_script(l),
-            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SearchOrder # 2000000\nset {DNS_KEY}\nquit\n")
+            format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SupplementalMatchDomainsNoSearch # 1\nd.add SearchDomains * b.lab\nd.add SearchOrder # 2000000\nset {DNS_KEY}\nquit\n")
         );
         assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nquit\n"));
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";

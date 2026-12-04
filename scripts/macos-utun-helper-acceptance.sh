@@ -186,10 +186,11 @@ for _ in $(seq 1 45); do scutil --dns | grep -Eq "domain +: $MESH\$" && break; s
 scutil --dns > "$EV/scutil-dns.txt"
 check names-registered "scutil --dns has a resolver for $MESH at the responder" \
   bash -c "awk '/^resolver/{d=0;n=0} /domain +: $MESH\$/{d=1} /nameserver.*fdf1:1af7:c30d::53/{n=1} d&&n{f=1} END{exit !f}' '$EV/scutil-dns.txt'"
-check names-search "$MESH is a search domain (bare names)" grep -Eq "search domain.*: $MESH\$" "$EV/scutil-dns.txt"
+check names-search "b.$MESH is a search domain (bare names) and $MESH is not" \
+  bash -c "grep -Eq 'search domain.*: b\.$MESH\$' '$EV/scutil-dns.txt' && ! grep -Eq 'search domain.*: $MESH\$' '$EV/scutil-dns.txt'"
 # ...and the last one: the host's own search domains are tried first.
-check names-search-last "$MESH comes after every other search domain" \
-  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"$MESH\")}' '$EV/scutil-dns.txt'"
+check names-search-last "b.$MESH comes after every other search domain" \
+  bash -c "awk '/^resolver #1/{r=1;next} /^resolver/{r=0} r&&/search domain/{last=\$NF} END{exit !(last==\"b.$MESH\")}' '$EV/scutil-dns.txt'"
 for n in "$MAC_NAME.$MESH" "$MAC_NAME" "$PEER_NAME.$MESH" "$PEER_NAME"; do
   check "names-ping-$n" "ping6 $n resolves to an overlay address and answers" \
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from fdf1:1af7:c30d:'"

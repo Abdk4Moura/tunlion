@@ -23,8 +23,11 @@ use super::dns::{self, Entry, Upstream, Zone};
 use super::gate::HostAccess;
 use crate::host::LogSink;
 
-/// How long a settled answer about a name is trusted before it is re-checked.
+/// How long a settled "absent elsewhere" is trusted before it is re-checked.
 const CHECKED_FOR: u64 = 600;
+/// How soon a name that resolved elsewhere is checked again, so a device
+/// takes its bare name back soon after the host's own one goes away.
+const RESOLVED_RECHECK: u64 = 60;
 /// How soon an unsettled check is retried.
 const RETRY_AFTER: u64 = 30;
 /// Periodic rebuild: picks up a new mesh name and retries unsettled checks.
@@ -145,7 +148,8 @@ impl NameService {
                 .filter(|l| !hosts.contains(*l))
                 .filter(|l| match st.checked.get(*l) {
                     Some((Upstream::Unknown, at)) => now.saturating_sub(*at) >= RETRY_AFTER,
-                    Some((_, at)) => now.saturating_sub(*at) >= CHECKED_FOR,
+                    Some((Upstream::Resolves, at)) => now.saturating_sub(*at) >= RESOLVED_RECHECK,
+                    Some((Upstream::Absent, at)) => now.saturating_sub(*at) >= CHECKED_FOR,
                     None => true,
                 })
                 .cloned()
@@ -436,10 +440,16 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
     }
 }
 
-/// Point the OS at the responder for the mesh domain, with the mesh name as a
-/// search domain (which is what resolves a bare `dovm`). `None` withdraws it.
+/// Point the OS at the responder for the mesh domain (routing only) and add
+/// `b.<mesh>` as a search domain (which is what resolves a bare `dovm`).
+/// `None` withdraws it.
 #[cfg(target_os = "linux")]
 fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
+    // systemd-resolved accepts link changes only from root or through polkit;
+    // CAP_NET_ADMIN is not enough. A non-root daemon registers nothing.
+    if mesh.is_some() && unsafe { libc::geteuid() } != 0 {
+        return Err("on Linux this needs the daemon to run as root (the system service); names still work through the proxy and `tunlion ssh`".into());
+    }
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
     // false` goes FIRST, so the link is never a default DNS route in between;
@@ -450,7 +460,7 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
         Some(m) => vec![
             vec!["default-route".into(), dev.into(), "false".into()],
             vec!["dns".into(), dev.into(), dns::RESPONDER_V6.to_string()],
-            vec!["domain".into(), dev.into(), m.into()],
+            vec!["domain".into(), dev.into(), format!("~{m}"), dns::bare_domain(m)],
         ],
         None => vec![vec!["revert".into(), dev.into()]],
     };

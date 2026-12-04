@@ -6,8 +6,9 @@
 //! prefix the kernel already routes to the TUN. A query to it is read by the
 //! TUN loop like any other outbound packet and answered by writing the reply
 //! back into the TUN: no socket, no port-53 privilege, nothing listening on the
-//! host. The OS sends it only the mesh domain (split DNS) and adds the mesh
-//! name as a search domain, which is what makes a bare `ping dovm` work.
+//! host. The OS sends it only the mesh domain (split DNS, `<mesh>` as a
+//! routing-only domain) and searches `b.<mesh>` ([`BARE_LABEL`]), which is
+//! what makes a bare `ping dovm` work: it arrives as `dovm.b.<mesh>`.
 //!
 //! WHAT IT ANSWERS, and nothing else:
 //!   - A / AAAA for a device name, bare or under the mesh name;
@@ -17,8 +18,10 @@
 //!
 //! NAMES NEVER WIN BY ORDER. A name two devices answer to resolves to nothing
 //! (NXDOMAIN). A BARE name the host already resolves elsewhere (the hosts
-//! file, the upstream DNS) is never served bare; `<name>.<mesh>` is ours and
-//! still is. Loopback names are never served in any form.
+//! file, its own DNS) is never served bare, directly or as `<name>.b.<mesh>`:
+//! then only the host's answer is positive, so the host wins whatever order
+//! the OS asks in. `<name>.<mesh>` is ours and is always served. Loopback
+//! names are never served in any form.
 //! Where names come from is the caller's rule: only proofs and petnames.
 //!
 //! The codec is hand-written and PURE (bytes in, bytes out), because it parses
@@ -99,10 +102,24 @@ pub fn mesh_name_problem(name: &str) -> Option<String> {
     None
 }
 
+/// The sub-label bare names travel under: the OS's search domain is
+/// `b.<mesh>`, so a bare `printer` reaches the responder as
+/// `printer.b.<mesh>`, while `<mesh>` itself is routing-only. The shadow check
+/// applies under `b.<mesh>`: when `printer` resolves elsewhere on the host,
+/// this answers NXDOMAIN and only the host's answer is positive, so the host
+/// wins whatever order the OS asks its resolvers in. No device may be named
+/// `b`.
+pub const BARE_LABEL: &str = "b";
+
+/// The search domain for bare names under mesh `mesh`.
+pub fn bare_domain(mesh: &str) -> String {
+    format!("{BARE_LABEL}.{mesh}")
+}
+
 /// Can `name` be served at all (before any host check)?
 pub fn servable(name: &str) -> bool {
     let n = canonical(name);
-    label_ok(&n) && !n.bytes().all(|c| c.is_ascii_digit()) && !HOST_NAMES.contains(&n.as_str())
+    label_ok(&n) && !n.bytes().all(|c| c.is_ascii_digit()) && !HOST_NAMES.contains(&n.as_str()) && n != BARE_LABEL
 }
 
 /// The names a hosts file gives. Pure.
@@ -228,21 +245,28 @@ impl Zone {
         self.mesh.as_deref()
     }
 
-    /// The device label a query names: a bare label, or `<label>.<mesh>`.
-    fn device_label<'q>(&self, q: &'q str) -> Option<&'q str> {
-        match q.split_once('.') {
-            None => Some(q),
-            Some((label, rest)) if Some(rest) == self.mesh.as_deref() => Some(label),
+    /// The device label a query names, and whether it came bare: a bare
+    /// label, `<label>.b.<mesh>` (a bare name the OS expanded with its search
+    /// domain), or `<label>.<mesh>` (the full name).
+    fn device_label<'q>(&self, q: &'q str) -> Option<(&'q str, bool)> {
+        let Some((label, rest)) = q.split_once('.') else { return Some((q, true)) };
+        let mesh = self.mesh.as_deref()?;
+        if rest == mesh {
+            return Some((label, false));
+        }
+        match rest.split_once('.') {
+            Some((b, m)) if b == BARE_LABEL && m == mesh => Some((label, true)),
             _ => None,
         }
     }
 
-    /// Resolve `name` as typed: `dovm`, `dovm.<mesh>`, any case, trailing dot.
+    /// Resolve `name` as typed: `dovm`, `dovm.<mesh>`, `dovm.b.<mesh>`, any
+    /// case, trailing dot.
     pub fn lookup(&self, name: &str) -> Lookup<'_> {
         let q = canonical(name);
-        let Some(label) = self.device_label(&q) else { return Lookup::NotOurs };
+        let Some((label, bare)) = self.device_label(&q) else { return Lookup::NotOurs };
         // Only a bare name can shadow a real host: `<label>.<mesh>` is ours.
-        if label == q && self.shadowed.contains(label) {
+        if bare && self.shadowed.contains(label) {
             return Lookup::Shadowed;
         }
         let mut hits = self.entries.iter().filter(|e| e.name == label);
@@ -387,6 +411,11 @@ pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answe
     }
     let qname = labels.iter().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).collect::<Vec<_>>().join(".");
     let apex = zone.mesh();
+    let bare_apex = apex.map(bare_domain);
+    if Some(qname.as_str()) == bare_apex.as_deref() {
+        // `b.<mesh>` exists (it holds the bare names) and has no records.
+        return Answer::negative(NOERROR, apex);
+    }
     if Some(qname.as_str()) == apex {
         return if matches!(qtype, TYPE_SOA | TYPE_ANY) {
             Answer::found(vec![Rdata::Soa(qname)])
@@ -711,7 +740,8 @@ pub fn resolv_conf(text: &str) -> (Vec<std::net::IpAddr>, Vec<String>) {
 pub fn shadow_queries(label: &str, search: &[String], mesh: Option<&str>) -> Vec<String> {
     let mut out = vec![canonical(label)];
     for d in search {
-        if Some(d.as_str()) != mesh {
+        let ours = mesh.is_some_and(|m| d == m || d.ends_with(&format!(".{m}")));
+        if !ours {
             out.push(format!("{}.{d}", canonical(label)));
         }
     }
@@ -748,6 +778,24 @@ mod tests {
         assert_eq!(ask(&z, "dovm.home", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
         assert_eq!(ask(&z, "dovm", TYPE_A).answers, vec![Rdata::A(Ipv4Addr::new(198, 18, 0, 1))]);
         assert_eq!(ask(&z, "pop-os.home", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
+    }
+
+    /// A bare name the OS expanded with `b.<mesh>` is checked for shadowing;
+    /// the full name never is, and no device can be named `b`.
+    #[test]
+    fn bare_names_arrive_under_the_bare_subzone() {
+        let z = zone(Some("home"), &[("printer", 1), ("dovm", 2), ("b", 3)], &["printer"]);
+        assert_eq!(z.resolve("dovm.b.home").map(|e| e.v6), Some(v6(2)));
+        assert_eq!(z.lookup("printer.b.home"), Lookup::Shadowed);
+        assert_eq!(z.resolve("printer.home").map(|e| e.v6), Some(v6(1)));
+        let r = ask(&z, "printer.b.home", TYPE_A);
+        assert_eq!((r.rcode, r.answers.len()), (NXDOMAIN, 0), "the host's printer wins: we never answer it");
+        assert_eq!(ask(&z, "dovm.b.home", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
+        assert_eq!(ask(&z, "b.home", TYPE_A).rcode, NOERROR);
+        assert_eq!(z.lookup("b.home"), Lookup::Unknown, "no device is named b");
+        assert_eq!(z.lookup("x.b.other"), Lookup::NotOurs);
+        assert_eq!(z.lookup("x.c.home"), Lookup::NotOurs);
+        assert_eq!(shadow_queries("printer", &["lan".into(), "home".into(), "b.home".into()], Some("home")), vec!["printer", "printer.lan"]);
     }
 
     #[test]

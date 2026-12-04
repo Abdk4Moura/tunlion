@@ -383,9 +383,12 @@ Connect with Ana's laptop
   - **Device names.** A device answers to its bare name (`ssh dovm`) and to
     `<device>.<mesh name>`. The mesh name is an owner-signed, local-only
     choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
-    answers these names from a DNS stub, and the OS sends it only the mesh
-    domain (split DNS) with the mesh name added as a search domain, which is
-    what resolves a bare name. Nothing is written to `/etc/hosts`.
+    answers these names from a DNS stub. The OS sends it only the mesh domain
+    (split DNS, routing only) and searches `b.<mesh name>`: a bare `printer`
+    reaches the stub as `printer.b.<mesh name>`. No device may be named `b`.
+    Nothing is written to `/etc/hosts`. On Linux this needs systemd-resolved
+    and a daemon running as root (the system service); otherwise nothing is
+    registered and names work through the proxy and `tunlion ssh`.
   - **Where names come from:** proofs, the owner's petnames, or the device's
     key (an unproved member is named by 20 hex characters of its key). Never a
     name a peer chose for itself.
@@ -394,16 +397,25 @@ Connect with Ana's laptop
     (above: `jellyfin.home-nas`).
   - **The mesh name** is one DNS label that is neither a public top-level
     domain (`com`, `dev`, ...) nor a special-use name (`local`, `localhost`,
-    `arpa`, `onion`, `test`, `invalid`, `example`, `home`); it is refused
-    when set otherwise.
+    `arpa`, `onion`, `test`, `invalid`, `example`, `home`, `alt`,
+    `internal`), nor a domain this host already resolves (a search or
+    routing domain of its own, or the last label of one, such as a LAN's
+    `lan`). It is refused when set otherwise, and every device skips a
+    stored name that breaks these rules or is dated more than ten minutes
+    ahead.
   - **Shadowing.** `<device>.<mesh name>` is ours to answer and is always
-    served (unless two devices share the name). A **bare** device name is
-    served only while it resolves nowhere else on the host: not `localhost`
-    or another loopback name, not in the hosts file, and no upstream DNS
-    answer (A or AAAA) for the name or for the name under one of the host's
-    own search domains (the mesh name excluded). The last settled upstream
-    answer is reused while offline; a bare name never yet checked is not
-    served until it can be, and its qualified form still resolves.
+    served (unless two devices share the name). A **bare** device name
+    (asked bare, or as `<name>.b.<mesh name>`) is served only while it
+    resolves nowhere else on the host: not `localhost` or another loopback
+    name, not in the hosts file, and no answer from the host's own resolver
+    for the name or for the name under one of the host's own search domains.
+    Then only the host's answer is positive, so the host's name wins without
+    depending on the order the OS asks its resolvers in (systemd-resolved
+    does not order them). The last settled answer is kept across restarts
+    and reused while offline; a bare name never yet checked is not served
+    until it can be, and its full form still resolves. A name that resolved
+    elsewhere is checked again within a minute. These checks send device
+    names to the host's DNS servers.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
