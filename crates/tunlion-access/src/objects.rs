@@ -213,6 +213,10 @@ pub struct Local {
     pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
+    /// When this device left its mesh (`tunlion down` on a device that joined
+    /// with an ephemeral auth key). Its own engine ends its key membership
+    /// then, without waiting for a member's signed record of the departure.
+    pub left: Option<Time>,
 }
 
 /// Which ports are listening on a device.

@@ -143,6 +143,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         established_at: Some(Instant::now()),
         peer_daemon: false,
         identity_device_pub: None,
+        announced_device_pub: None,
         identity_user_pub: None,
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,

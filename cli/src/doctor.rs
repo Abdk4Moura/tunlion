@@ -979,7 +979,7 @@ fn preflight_json(
         Ok(how) => json!({ "configured": true, "detail": how }),
         Err(e) => json!({ "configured": false, "detail": e }),
     };
-    let identity = crate::status_cmd::identity_fields();
+    let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
     let mut v = json!({
         // Healthy means the tunlion server answered (the exit code agrees).
         "ok": sig.is_ok(),

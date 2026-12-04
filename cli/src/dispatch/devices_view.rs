@@ -168,7 +168,119 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
             })
         })
         .collect();
+    let mut arr = arr;
+    arr.extend(key_member_rows(&records, warm.as_ref()));
     arr
+}
+
+/// The rows for devices that are members of this mesh through an auth key and
+/// have no record here (a record's row already lists its device). Named by
+/// petname else key name, never by a name the device chose.
+fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
+    let here = crate::warm_device_names(warm);
+    let silent = silent_names(warm);
+    crate::device_names::key_members_here()
+        .iter()
+        .filter(|m| {
+            let hex = hex::encode(m.device);
+            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+        })
+        .map(|m| {
+            let name = crate::device_names::key_member_name(&m.device, records);
+            let online = key_member_online(&name, warm.is_some(), &here, &silent);
+            key_member_row(m, &name, online, crate::warm_device_route(warm, &name))
+        })
+        .collect()
+}
+
+/// The human `devices` block for members through an auth key, or `None`
+/// when there are none.
+pub(crate) fn key_members_block(warm: Option<&Value>) -> Option<String> {
+    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let rows = key_member_rows(&records, warm);
+    (!rows.is_empty()).then(|| key_members_text(&rows))
+}
+
+/// The text of that block, from the `--json` rows. Pure.
+pub(crate) fn key_members_text(rows: &[Value]) -> String {
+    let mut out = vec!["  KEY-JOINED  /  members through an auth key".to_string()];
+    for r in rows {
+        let status = r["status"].as_str().unwrap_or("");
+        let groups: Vec<&str> = r["membership"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.push(format!(
+            "     {}  {}  groups: {}  key {}{}",
+            r["name"].as_str().unwrap_or(""),
+            status,
+            groups.join(","),
+            r["membership"]["keyId"].as_str().unwrap_or(""),
+            if r["ephemeral"].as_bool() == Some(true) { "  ephemeral" } else { "" },
+        ));
+    }
+    out.join("\n")
+}
+
+/// Online for a key member: its daemon link answered (true); the daemon
+/// answered and holds no answering link to it (false); no daemon (null). Pure.
+pub(crate) fn key_member_online(
+    name: &str,
+    daemon_answered: bool,
+    here: &std::collections::HashSet<String>,
+    silent: &std::collections::HashSet<String>,
+) -> Option<bool> {
+    if here.contains(name) {
+        Some(true)
+    } else if daemon_answered || silent.contains(name) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// One `devices --json` row for a member through an auth key. What it may do
+/// is the engine's call per request, so no caps are claimed here. Pure.
+pub(crate) fn key_member_row(
+    m: &filament_peerloop::authkey_access::KeyMember,
+    name: &str,
+    online: Option<bool>,
+    route: Option<String>,
+) -> Value {
+    let addr = filament_overlay::addr_from_pubkey(&m.device).to_string();
+    json!({
+        "name": name,
+        "tier": "KEY",
+        "key": hex::encode(m.device),
+        "keyName": filament_peerloop::petname::key_name(&m.device),
+        "membership": {
+            "by": "key",
+            "keyId": m.key_id,
+            "groups": m.groups,
+            // null: no end of its own (the key and recorders do not end).
+            "until": (m.until != tunlion_access::FOREVER).then_some(m.until),
+            "ephemeral": m.ephemeral,
+        },
+        "ephemeral": m.ephemeral,
+        "channel": Value::Null,
+        "caps": [],
+        "state": "active",
+        "lastSeen": Value::Null,
+        "address": addr,
+        "mesh": format!("{name}.mesh"),
+        "online": online,
+        "route": route,
+        "status": match online {
+            Some(true) => json!("online"),
+            Some(false) => json!("offline"),
+            None => Value::Null,
+        },
+    })
 }
 
 /// The row's tier in the words the dashboard's perms use. `MESH` is one of
@@ -202,6 +314,31 @@ pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str
 #[cfg(test)]
 mod split_by_ping_tests {
     use super::*;
+
+    /// A key member's row: named as given (petname or key name), its key and
+    /// membership, and nothing it may do claimed.
+    #[test]
+    fn a_key_member_row_names_its_key_and_membership() {
+        let m = filament_peerloop::authkey_access::KeyMember {
+            device: [0xab; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: vec!["ci".into()],
+            until: 1_900_000_000,
+            ephemeral: true,
+        };
+        let r = key_member_row(&m, "abababababababababab", Some(true), None);
+        assert_eq!(r["name"], json!("abababababababababab"));
+        assert_eq!(r["key"], json!(hex::encode([0xab; 32])));
+        assert_eq!(r["membership"]["by"], json!("key"));
+        assert_eq!(r["membership"]["groups"], json!(["ci"]));
+        assert_eq!(r["caps"], json!([]));
+        assert_eq!(r["status"], json!("online"));
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(key_member_online("k", true, &set(&["k"]), &set(&[])), Some(true));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&[])), Some(false));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&["k"])), Some(false));
+        assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
+    }
 
     fn warm(names: &[&str]) -> Value {
         json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })

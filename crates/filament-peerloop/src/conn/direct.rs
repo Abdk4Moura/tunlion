@@ -1901,12 +1901,17 @@ impl Conn {
     /// to stripe over. The caller emits the ready event, as for any link.
     /// Refuses (false) a transport with no source identity, or a `pid` that is
     /// already filed: a warm link never replaces anything.
+    ///
+    /// `secret` is the device's pair (or brokered) secret, what a send that
+    /// loses this link dials again with. `None` for a device known only by
+    /// its key (a key-joined device): this process then holds no way to dial
+    /// it, and the link carries no secret anything could rebuild on.
     pub fn adopt_warm_link(
         &mut self,
         pid: &str,
         t: Arc<dyn Transport>,
         name: &str,
-        secret: &str,
+        secret: Option<&str>,
         route: String,
     ) -> bool {
         let Some(source) = t.source_id() else {
@@ -1933,7 +1938,7 @@ impl Conn {
                 attempts: 0,
                 trusted: true,
                 verified_name: Some(name.to_string()),
-                expected_secret: Some((name.to_string(), secret.to_string())),
+                expected_secret: secret.map(|s| (name.to_string(), s.to_string())),
                 lan_binding: None,
                 presence: Presence::Ready,
                 direct: true,
@@ -1942,6 +1947,7 @@ impl Conn {
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
+                announced_device_pub: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
@@ -2257,6 +2263,7 @@ impl Conn {
                 // as already resolved, so a stale one would outlive the route
                 // that proved it.
                 existing.identity_device_pub = None;
+                existing.announced_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
                 existing.identity_state = IdentityState::Pending;
@@ -2276,6 +2283,7 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
                 existing.identity_device_pub = None;
+                existing.announced_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
                 existing.identity_state = IdentityState::Pending;
@@ -2353,6 +2361,7 @@ impl Conn {
                     // Same pid, same far-end process: what it said it is stays true.
                     peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
                     identity_device_pub: None,
+                    announced_device_pub: None,
                     identity_user_pub: None,
                     identity_binding: BindingStrength::None,
                     identity_state: IdentityState::Pending,

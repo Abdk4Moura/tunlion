@@ -93,7 +93,7 @@ pub mod mount;
 pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
-mod petname;
+pub mod petname;
 pub mod present;
 pub mod process;
 pub mod recv;

@@ -91,6 +91,10 @@ pub struct LinkObs<'a> {
     /// on a link of its own. Only the daemon answers the requests a warm
     /// reuse carries (a file offer, an exec, a pty, an open, a reach ping).
     pub peer_daemon: bool,
+    /// The device key this link authenticated (`access_gate::peer_device_key`:
+    /// a proven identity, or a verified overlay announce on this link). A
+    /// request addressed by key name is placed only by this, never by a name.
+    pub device_key: Option<[u8; 32]>,
 }
 
 /// Where a request goes.
@@ -114,7 +118,8 @@ pub enum Placement {
 pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
     let reaches_peer = (l.identity_known
         && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer));
+        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k));
     reaches_peer
         && l.has_transport
         && l.alive
@@ -152,6 +157,11 @@ pub fn serves_requests(l: &LinkObs<'_>, peer: &str) -> bool {
 /// Ties are broken by the lexicographically smallest pid, not by iteration
 /// order, so the same link set always yields the same placement.
 pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
+    // A key name that reaches links of more than one device names no device:
+    // refuse to guess (never a placement on either).
+    if key_name_ambiguous(peer, links) {
+        return Placement::Establish;
+    }
     let decision = links
         .iter()
         .filter(|l| serves_requests(l, peer))
@@ -196,6 +206,19 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     }
 
     decision
+}
+
+/// Does the key name `peer` match the authenticated keys of more than one
+/// device among `links`? Pure.
+pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
+    let mut keys = links
+        .iter()
+        .filter_map(|l| l.device_key)
+        .filter(|k| crate::petname::key_name_matches(peer, k));
+    match keys.next() {
+        Some(first) => keys.any(|k| k != first),
+        None => false,
+    }
 }
 
 /// A link's lifetime for placement. Unknown ranks as youngest (0 ms), so it
@@ -605,7 +628,62 @@ mod tests {
             idle_ms: 0,
             age_ms: Some(0),
             peer_daemon: true,
+            device_key: None,
         }
+    }
+
+    /// A key-joined runner's link: no name proved, no pair trust, only the
+    /// key its overlay announce proved.
+    fn keyed<'a>(pid: &'a str, key: [u8; 32]) -> LinkObs<'a> {
+        LinkObs { verified_name: None, identity_known: false, device_key: Some(key), ..obs(pid, None) }
+    }
+
+    #[test]
+    fn a_request_by_key_name_rides_the_link_that_authenticated_that_key() {
+        let mut a = [0u8; 32];
+        a[0] = 0xab;
+        let full = hex::encode(a);
+        let kn = crate::petname::key_name(&a);
+        let link = keyed("runner", a);
+        for name in [kn.as_str(), full.as_str(), &full[..32], &kn.to_ascii_uppercase()] {
+            assert_eq!(
+                place(Work::Interactive, name, &[link.clone()]),
+                Placement::Reuse { pid: "runner".into() },
+                "{name}"
+            );
+        }
+        // Too short to be a key name, or not a prefix of the key: no placement.
+        for name in [&kn[..16], "ab00000000000000000f", "runner", "ci-worker-1"] {
+            assert_eq!(place(Work::Interactive, name, &[link.clone()]), Placement::Establish, "{name}");
+        }
+        // A link with no authenticated key is never reached by a key name,
+        // whatever name it proved.
+        let named = obs("named", Some(&kn));
+        let unkeyed = LinkObs { device_key: None, ..keyed("x", a) };
+        assert_eq!(place(Work::Interactive, &full, &[unkeyed]), Placement::Establish);
+        // A proved petname equal to a key name still reaches its own link
+        // (exact-name rule, unchanged).
+        assert_eq!(place(Work::Interactive, &kn, &[named]), Placement::Reuse { pid: "named".into() });
+    }
+
+    #[test]
+    fn a_key_name_that_reaches_two_devices_places_nothing() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a[31] = 1;
+        b[31] = 2;
+        let kn = crate::petname::key_name(&a);
+        assert_eq!(kn, crate::petname::key_name(&b));
+        let links = [keyed("a", a), keyed("b", b)];
+        assert_eq!(place(Work::Interactive, &kn, &links), Placement::Establish);
+        // The full key picks exactly one.
+        assert_eq!(
+            place(Work::Interactive, &hex::encode(b), &links),
+            Placement::Reuse { pid: "b".into() }
+        );
+        // Two links to ONE device are not ambiguous.
+        let links = [keyed("a1", a), keyed("a2", a)];
+        assert!(matches!(place(Work::Interactive, &kn, &links), Placement::Reuse { .. }));
     }
 
     #[test]

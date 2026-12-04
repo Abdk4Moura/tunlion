@@ -27,6 +27,7 @@ use crate::request_entries;
 use crate::ui;
 use crate::up_log;
 use anyhow::{Result, anyhow};
+use filament_peerloop::authkey_access::SelfMembership;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -104,13 +105,47 @@ pub(crate) fn tour_cmd() -> Result<()> {
 /// shows) or null with none yet, and `role` is "owner" (holds the signing
 /// key), "joined-device" (`id --json`'s spelling) or null. `identity` used to be
 /// a fingerprint on one device and the string "joined" on another.
-pub(crate) fn identity_fields() -> (Value, Value) {
+pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> (Value, Value) {
     match identity::UserKey::load(&crate::platform::PlatformKeyStore) {
         Ok(Some(key)) => (json!(key.fingerprint()), json!("owner")),
         _ => match local_device_cert() {
             Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
-            None => (Value::Null, Value::Null),
+            // Joined with an auth key: no owner key, no certificate. The
+            // device belongs to a mesh, not to an owner fingerprint it holds.
+            None => match membership {
+                Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+                _ => (Value::Null, Value::Null),
+            },
         },
+    }
+}
+
+/// `status --json`'s `device`: this device's key and key name. Pure.
+pub(crate) fn device_json(key: Option<&[u8; 32]>) -> Value {
+    match key {
+        Some(k) => json!({ "key": hex::encode(k), "keyName": filament_peerloop::petname::key_name(k) }),
+        None => Value::Null,
+    }
+}
+
+/// `status --json`'s `membership`. Pure.
+pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
+    let end = |t: i64| (t != tunlion_access::FOREVER).then_some(t);
+    match m {
+        None => Value::Null,
+        Some((SelfMembership::Owner { until }, mesh)) => json!({
+            "by": "owner",
+            "mesh": mesh,
+            "until": end(*until),
+        }),
+        Some((SelfMembership::Key(k), mesh)) => json!({
+            "by": "key",
+            "mesh": mesh,
+            "keyId": k.key_id,
+            "groups": k.groups,
+            "until": end(k.until),
+            "ephemeral": k.ephemeral,
+        }),
     }
 }
 
@@ -165,9 +200,10 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // JSON and the exit code are three renderings of ONE answer. `--json` used
     // to say `"ok": true` with exit 0 for a daemon that was down or frozen,
     // while the same question without `--json` exited 11 or 6.
+    let membership = crate::auth_keys::self_membership();
     let code = status_identity_code(
         status_exit_code(pid_alive.is_some(), responding),
-        crate::identity_flow::has_identity(),
+        crate::identity_flow::has_identity() || membership.is_some(),
     );
     // ...and a reader that closes the pipe early (`status | head -1`) must not
     // turn that answer into 0: the closed-pipe exit is this code (ui.rs).
@@ -198,7 +234,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             .collect();
         // Structured transfer records from both directions, newest last.
         let recent = crate::transfer_history::recent(RECENT);
-        let (identity, role) = identity_fields();
+        let (identity, role) = identity_fields(membership.as_ref());
         // One line, like every other `--json` answer (ui::json_out): a script
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
@@ -248,6 +284,15 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // never mints.
                 "identity": identity,
                 "role": role,
+                // This device's key (`key`, 64 hex) and the name others
+                // address it by when no petname is given (`keyName`), or
+                // null when the key cannot be read.
+                "device": device_json(crate::overlay::overlay_pubkey_bytes().ok().as_ref()),
+                // Its membership in its access mesh: `by` "owner" (enrolled
+                // with owner proof) or "key" (an auth key, with the key, its
+                // groups, its end and whether it is ephemeral), and the
+                // mesh's ID; null when it is not a member now.
+                "membership": membership_json(membership.as_ref()),
                 // The SOCKS proxy the daemon auto-starts without a TUN: its
                 // address and how to use it (the token's PATH, never the
                 // token), or null when none is running.
@@ -263,7 +308,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             code => std::process::exit(code),
         };
     }
-    if !crate::identity_flow::has_identity() {
+    if !crate::identity_flow::has_identity() && membership.is_none() {
         ui::say(&format!(
             "  {} {}",
             ui::paint(ui::Tone::Dim, "·"),
@@ -495,6 +540,33 @@ mod status_exit_tests {
         let e = super::status_error(9, Some(1));
         assert_eq!(e["code"], serde_json::json!("no_identity"));
         assert_eq!(e["exit"], serde_json::json!(9));
+    }
+
+    /// A device that joined with an auth key is a member: status says by
+    /// what, in which mesh, with which key and groups; its own key is named.
+    #[test]
+    fn a_key_joined_device_reports_its_membership_and_key() {
+        use filament_peerloop::authkey_access::{KeyMember, SelfMembership};
+        let k = KeyMember {
+            device: [7; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: vec!["ci".into()],
+            until: tunlion_access::FOREVER,
+            ephemeral: true,
+        };
+        let m = (SelfMembership::Key(k), "ed746647ec436dda".to_string());
+        let v = super::membership_json(Some(&m));
+        assert_eq!(v["by"], serde_json::json!("key"));
+        assert_eq!(v["mesh"], serde_json::json!("ed746647ec436dda"));
+        assert_eq!(v["groups"], serde_json::json!(["ci"]));
+        assert_eq!(v["until"], serde_json::Value::Null, "no end of its own");
+        assert_eq!(v["ephemeral"], serde_json::json!(true));
+        let o = (SelfMembership::Owner { until: 5 }, "aa".to_string());
+        assert_eq!(super::membership_json(Some(&o))["by"], serde_json::json!("owner"));
+        assert_eq!(super::membership_json(None), serde_json::Value::Null);
+        let d = super::device_json(Some(&[7; 32]));
+        assert_eq!(d["keyName"], serde_json::json!("07070707070707070707"));
+        assert_eq!(super::device_json(None), serde_json::Value::Null);
     }
 
     #[test]

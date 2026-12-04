@@ -710,6 +710,7 @@ fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
     ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
     ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
     ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
+    ls.departed_at = obj.get("left").and_then(Json::as_u64);
     if let Some(arr) = obj.get("never").and_then(Json::as_array) {
         for x in arr {
             ls.never.insert(x.as_str().unwrap().to_string());
@@ -788,6 +789,7 @@ fn access_vectors_replay_through_bridge_store() {
                     explicit_only: ls.explicit_only,
                     admin_shell_open: ls.admin_shell_open,
                     local_only: ls.local_only,
+                    left: ls.departed_at.map(|t| t as i64),
                 }
             });
         }
@@ -837,11 +839,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 252, "expected all 252 vector rows replayed, got {replayed}");
+    assert_eq!(replayed, 258, "expected all 258 vector rows replayed, got {replayed}");
     assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 47, "expected 47 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

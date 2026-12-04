@@ -221,11 +221,14 @@ pub fn decide_in_at(
 /// Authenticated means the identity resolved, and either the key was proven
 /// by possession on this link, or it was inferred from the local record for
 /// the name the link's pair proof verified (`verified_name`) on a trusted
-/// link. A user id is never a device key and never stands in for one: it is
-/// not even an input here.
+/// link. Without such an identity, the key a verified overlay announce proved
+/// on this link (`Link::announced_device_pub`, signed over this link's channel
+/// binding) is the key: that is how a device met on an access channel, never
+/// paired here (a key-joined runner), is known. A user id is never a device
+/// key and never stands in for one: it is not even an input here.
 pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
     use filament_cap::capability::BindingStrength;
-    authenticated_key(
+    let identity = authenticated_key(
         link.identity_state == filament_cap::capability::IdentityState::Resolved,
         bound(
             link.identity_binding == BindingStrength::Proven,
@@ -234,7 +237,25 @@ pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
             link.trusted,
         ),
         link.identity_device_pub,
-    )
+    );
+    identity_or_announced(identity, link.identity_device_pub, link.announced_device_pub)
+}
+
+/// The rule behind the announce fallback in [`peer_device_key`]: the
+/// authenticated identity when there is one; else the announced key, but only
+/// when the link carries no other device key at all (an unresolved identity
+/// that names a different key is a conflict, and a conflict is no key). Pure.
+pub fn identity_or_announced(
+    identity: Option<DeviceKey>,
+    claimed: Option<DeviceKey>,
+    announced: Option<DeviceKey>,
+) -> Option<DeviceKey> {
+    match (identity, claimed, announced) {
+        (Some(k), _, _) => Some(k),
+        (None, None, a) => a,
+        (None, Some(c), Some(a)) if c == a => Some(a),
+        _ => None,
+    }
 }
 
 /// The binding rule behind [`peer_device_key`]: proven by possession, or
@@ -577,6 +598,19 @@ mod tests {
     };
     use tunlion_owner_proof::phrase::RecoveryPhrase;
     use tunlion_owner_proof::OwnerVerifier;
+
+    /// A link met on an access channel (no pair, no certificate) is known by
+    /// the key its overlay announce proved; an identity, when there is one,
+    /// wins, and a link whose unresolved identity names another key has none.
+    #[test]
+    fn an_announced_key_stands_in_only_for_a_missing_identity() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(identity_or_announced(None, None, Some(a)), Some(a));
+        assert_eq!(identity_or_announced(Some(b), Some(b), Some(a)), Some(b));
+        assert_eq!(identity_or_announced(None, Some(b), Some(a)), None);
+        assert_eq!(identity_or_announced(None, Some(a), Some(a)), Some(a));
+        assert_eq!(identity_or_announced(None, None, None), None);
+    }
 
     struct Mesh {
         phrase: RecoveryPhrase,
