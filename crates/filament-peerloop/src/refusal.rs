@@ -434,7 +434,9 @@ impl Refusal {
             // The canonical words stay first: initiators match on them. The
             // "not granted" and "revoked" sentences name the shell; any other
             // verb says its own refusal.
-            Code::Expired => format!("{}: {}", r.reason, v.text(what)),
+            // The engine knows only that what it rested on ended (a pairing,
+            // an invitation or an enrolment); it says that, not "invitation".
+            Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked => v.text(what),
             _ => r.reason,

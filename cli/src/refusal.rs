@@ -120,7 +120,7 @@ pub(crate) fn remedy_with(
         // the acceptor's record, and are left at their defaults without it.
         Code::Expired => (
             format!(
-                "the invitation that admitted this device has ended, so '{peer}' refuses everything from it. Only its owner can admit it again:\n    {}",
+                "the invitation or pairing that admitted this device has ended, so '{peer}' refuses everything from it. Only its owner can admit it again:\n    {}",
                 reinvite_steps(peer, &me_w, reinvite).join("\n    ")
             ),
             None,

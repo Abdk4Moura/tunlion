@@ -262,7 +262,7 @@ async function trySend(page, name, ms = 30000) {
 }
 
 // The daemon's decision lines for files from `who` since log offset `from`.
-const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /transfer-gate:|refused|ended|no grant|frozen/i.test(l)).slice(-12);
+const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /transfer-gate:|refused|ended|no grant|frozen|revoked|closed the link|request/i.test(l)).slice(-12);
 
 (async () => {
   const be = spawn(PY, ['app.py'], { cwd: BACKEND, env: { ...process.env, PORT: String(PORT), FIL_ASYNC_MODE: 'threading', FIL_CLAIM_LIMIT: '1000000', FIL_SECRET: 'bdk', FIL_PING_TIMEOUT: '120', FIL_PING_INTERVAL: '25' }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -356,6 +356,22 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
     filesB && !s.ran && /no.grant|not granted/i.test(s.text + ' ' + linesB.join(' ') + (s.ask ? ' not granted' : '')),
     `files ${filesB}; shell ran ${s.ran}; ask panel ${s.ask}; terminal "${s.text}"; daemon ${JSON.stringify(linesB)}`);
 
+  // ---- A9: the remedy the refusal offers works: ask, the owner approves ------
+  await closeShell(pageB, daemonName);
+  await row(pageB, daemonName).getByRole('button', { name: `open a shell on ${daemonName}` }).click();
+  await pageB.getByTestId('ask-panel').waitFor({ timeout: 15000 });
+  await pageB.getByTestId('ask-h').click();
+  const waiting = pageB.getByTestId('ask-waiting');
+  await waiting.waitFor({ timeout: 15000 });
+  const reqId = await waitFor(async () => (/request (\d+)/.exec(await waiting.innerText().catch(() => '')) || [])[1], 15000, 300);
+  const approve = reqId ? cli(['requests', 'approve', reqId, '--for', '1h']) : { code: -1, out: 'no request id shown' };
+  await sleep(2000);
+  await closeShell(pageB, daemonName);
+  const afterAsk = await tryShell(pageB, daemonName);
+  record('A9 the refusal\'s remedy works: ask, approve, shell opens',
+    afterAsk.ran && approve.code === 0,
+    `request ${reqId}; approve ${approve.code} ${approve.out.trim().split('\n').slice(-2).join(' ')}; then ${JSON.stringify(afterAsk)}`);
+
   // ---- D2: an expired grant ---------------------------------------------------
   const ctxC = await newContext(browser, { width: 1200, height: 900 }, 'Cy browser');
   const logsC = [];
@@ -391,6 +407,17 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   record('D3a cleared IndexedDB: the old pair secret alone opens nothing',
     key3 && key3.pub !== key1.pub && !stale.ran && !staleSend,
     `new key ${key3?.pub !== key1.pub}; shell ${stale.ran}; files ${staleSend}; daemon ${JSON.stringify(gateLines(offA))}`);
+  // D3c: a page with the pair secret but not the key gets nothing sent to it.
+  const leak = path.join(W, 'for-ana-only.txt');
+  fs.writeFileSync(leak, 'for the key, not the secret');
+  const dl3 = page.waitForEvent('download', { timeout: 20000 }).catch(() => null);
+  const leakSend = cli(['send', leak, '--to', browserA, '--server', BASE, '--timeout', '20']);
+  const got3 = await dl3;
+  const offers = await page.getByRole('button', { name: /^(Save|Accept)$/ }).count();
+  record('D3c the pair secret without the key receives nothing from a send',
+    leakSend.code !== 0 && !got3 && offers === 0 && /did not prove|device key/i.test(leakSend.out),
+    `send exit ${leakSend.code}: ${leakSend.out.trim().split('\n').slice(-2).join(' ')}; download ${!!got3}; offers shown ${offers}`);
+
   // Then the rest of the site data goes too (what "clear site data" does):
   // the browser pairs again from nothing.
   await page.evaluate(() => { try { localStorage.removeItem('filament-known-devices') } catch {} });

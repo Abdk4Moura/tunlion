@@ -325,6 +325,8 @@ pub(crate) fn introduce_paired(subject: &[u8; 32], allowed: &[String], browser: 
 /// device key before the pairing fails.
 const BROWSER_KEY_WAIT: Duration = Duration::from_secs(15);
 const BROWSER_CHALLENGE_RESEND: Duration = Duration::from_secs(1);
+/// The browser partner answered that it holds no device key.
+const BROWSER_NO_KEY: &str = "it holds no device key";
 /// A proof that cannot be checked yet (this link's fingerprints are not known).
 const BROWSER_PROOF_NOT_YET: &str = "a link-bound proof on a link whose fingerprints are not known";
 
@@ -361,6 +363,11 @@ impl BrowserKeyChallenge {
             "receiver_device_pub": hex::encode(own),
             "binding_type": 0x03,
         }))
+    }
+
+    /// Whether `nonce` (hex) is this pairing's challenge.
+    pub(crate) fn nonce_is(&self, nonce: Option<&str>) -> bool {
+        self.nonce.is_some_and(|n| nonce == Some(hex::encode(n).as_str()))
     }
 
     pub(crate) fn expired(&self, now: Instant) -> bool {
@@ -1037,6 +1044,15 @@ async fn pair_with_purpose(
     temporary_spec: Option<filament_peerloop::access::AccessSpec>,
     nearby: bool,
 ) -> Result<()> {
+    // What a pairing allows is what it grants: a value that names no grant is
+    // refused before a code is shown, never dropped after saying it was given.
+    for cap in &posture {
+        if filament_peerloop::access_gate::verb_of_request(cap).is_none() {
+            crate::bail_usage!(
+                "unknown --allow value '{cap}': a pairing can allow transfer (files), mount (folders) or shell"
+            );
+        }
+    }
     if code.is_none() && word.is_none() && !interactive_allowed() {
         let (message, exit_code) = fleet_ui::pair_ui::err_pair_interactive();
         eprintln!("{message}");
@@ -1581,6 +1597,9 @@ async fn pair_with_purpose(
                 let browser_partner = pake_peer.as_deref().is_some_and(|p| browser_peers.contains(p));
                 if browser_partner && peer_identity_cert.is_none() {
                     if let Some(why) = browser_key.refused.take() {
+                        if why == BROWSER_NO_KEY {
+                            bail!("this browser cannot hold a device key (it needs Ed25519 in WebCrypto: Chrome or Edge 137+, Firefox 129+, Safari 17+, and site storage allowed), so it was not paired. Use a current browser and pair again.");
+                        }
                         bail!("the browser's device key did not verify ({why}), so it was not paired. Reload the page and pair again.");
                     }
                     if browser_key.expired(Instant::now()) {
@@ -2518,6 +2537,18 @@ async fn pair_with_purpose(
                 // challenge we sent it: only from the ceremony's partner,
                 // which marked itself a browser, and only on the link whose
                 // DTLS fingerprints the PAKE confirmation bound.
+                // The browser partner says it cannot hold a device key (no
+                // Ed25519 in its WebCrypto, or no IndexedDB): pairing it
+                // would pair nothing, so the pairing fails and says why.
+                if data["type"].as_str() == Some("identity-unavailable")
+                    && pake_peer.as_deref() == Some(from.as_str())
+                    && browser_peers.contains(&from)
+                    && peer_identity_cert.is_none()
+                    && browser_key.nonce_is(data["nonce"].as_str())
+                {
+                    browser_key.refused = Some(BROWSER_NO_KEY.to_string());
+                    continue;
+                }
                 if data["type"].as_str() == Some("identity-expose")
                     && data["binding_type"].as_u64() == Some(0x03)
                 {

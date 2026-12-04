@@ -458,15 +458,33 @@ may carry direct candidates, but it never supplies that secret.
   cert hash, its key, receiver key)`, where `link_binding =
   SHA-256("filament-identity-link-binding-v1\0" || u32be len(lo) || lo ||
   u32be len(hi) || hi || nonce)` over both DTLS fingerprints of the link
-  (uppercased, sorted). A proof verifies on no other link and for no other
-  challenge. Vectors: `proofs/browser_key_vectors.json`.
+  (uppercased, sorted, as the SDP gives them, algorithm prefix included). A
+  proof verifies on no other link and for no other challenge. Vectors:
+  `proofs/browser_key_vectors.json`. The DEVICE end anchors the binding: it
+  takes exactly one fingerprint per description and checks the peer's DTLS
+  certificate against it, so the fingerprint it binds is the certificate of
+  whoever ran DTLS with it. The browser binds nothing when a description
+  carries more than one distinct fingerprint (it answers
+  `identity-unavailable`).
+- **Sending to a browser.** A send to a record marked `provesKey` challenges
+  the link the same way and offers only on a link that proved the recorded
+  key; a link that holds the pair secret but not the key receives nothing.
+- **Linkability, accepted.** The browser proves the same key to every device
+  that challenges it, so those devices can tell its visits apart from other
+  browsers'. They already can by the pair secret; the key adds no new reach.
 - **Pairing.** After the PAKE confirmation (which binds the same two
   fingerprints), `add`/`pair` challenges its browser partner over signaling and
   does not complete until the key is proven (15 s), else it fails and stores
   nothing. It then records the browser's certificate with `provesKey: true`
   and signs a `Pair` for the key and, made under it, a grant for each verb of
-  `--allow` (default files), all ending together: `--expires`, else 24 h. A
-  native outsider pair is recorded the same way (default 24 h).
+  `--allow` (default files; any other value is refused before a code is
+  shown), all ending together: `--expires`, else 24 h. Pairing the same key
+  again revokes what earlier pairings of it granted, so the new pairing
+  starts with only its own grants. A native outsider pair is recorded the
+  same way (default 24 h). An owner-proof grant names no pair, so `pending
+  add grant --from device:K` is refused unless K is a member of the mesh (or
+  its enrolment is queued in the same batch); an approved request is made
+  under the asker's live pair, and refused when it has none.
 - **Never inferred.** A record marked `provesKey` is never resolved from its
   stored certificate after a pair proof: the pair secret is readable by the
   page and the key is not, so only a link that proved the key has it.

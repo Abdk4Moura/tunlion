@@ -441,7 +441,8 @@ pub fn live_pair_of(
 /// `verb` until `until`, and record it. Device layer (design section 3, rule
 /// 2): a device grants only on its own side. A grant to a device this one
 /// paired is made under that pair (the live one that ends last) and ends no
-/// later than it.
+/// later than it; one to a device neither paired here nor a member of the mesh
+/// is refused (it would allow nothing).
 pub fn grant_here_in(
     ps: &mut PersistentAccessStore,
     self_key: DeviceKey,
@@ -458,6 +459,10 @@ pub fn grant_here_in(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+    } else if !access_store::member_keys(ps.store(), Some(&self_key), ps.local_state(), now).contains(&subject) {
+        // Neither paired with this device (live) nor a member of its mesh: a
+        // grant would rest on nothing and allow nothing. Say so instead.
+        return Err("that device is not paired with this one any more and is not a member of its mesh; pair it again first (`tunlion add`)".into());
     }
     let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
     ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
@@ -466,8 +471,9 @@ pub fn grant_here_in(
 /// Introduce `subject` to this device (a pairing by code): sign a `Pair`
 /// until `until` and, made under it, a grant on this device for each of
 /// `verbs`, ending with it. A new introduction starts with only these: a
-/// grant made under an earlier pair of the same key is not carried over, and
-/// the engine never counts it under this one. Returns the pair's hash and
+/// grant made under an earlier pair of the same key is not carried over (the
+/// engine never counts it under this one), and is revoked here even while that
+/// earlier pair is live. Returns the pair's hash and
 /// each grant's, so they can be named (a revoke names a grant's hash).
 pub fn introduce_in(
     ps: &mut PersistentAccessStore,
@@ -486,7 +492,34 @@ pub fn introduce_in(
         sign,
     )?;
     let hash = pair.hash();
+    // What an earlier pairing of the same key granted ends now: a new
+    // introduction starts with only what it grants, even while the earlier
+    // one is live (fail closed).
+    let me = tunlion_objects::PublicKey::ed25519(self_key);
+    let earlier: std::collections::BTreeSet<tunlion_objects::Hash> = ps
+        .store()
+        .of_kind(tunlion_objects::Kind::Pair)
+        .filter(|(h, s)| {
+            **h != hash
+                && s.signer == me
+                && matches!(&s.object, tunlion_objects::Object::Pair { subject: sub, .. } if *sub == subject)
+        })
+        .map(|(h, _)| *h)
+        .collect();
+    let superseded: Vec<tunlion_objects::Hash> = ps
+        .store()
+        .of_kind(tunlion_objects::Kind::Grant)
+        .filter(|(_, s)| {
+            s.signer == me
+                && matches!(&s.object, tunlion_objects::Object::Grant(g) if g.intro.is_some_and(|i| earlier.contains(&i)))
+        })
+        .map(|(h, _)| *h)
+        .collect();
     ps.insert_signed(&pair).map_err(|e| e.to_string())?;
+    for grant in superseded {
+        let revoke = sign_device(tunlion_objects::Object::Revoke { grant }, self_key, sign)?;
+        ps.insert_signed(&revoke).map_err(|e| e.to_string())?;
+    }
     let mut grants = Vec::with_capacity(verbs.len());
     for verb in verbs {
         let mut grant = here_grant(self_key, subject, *verb, Some(until));
@@ -1051,6 +1084,31 @@ mod introduction_tests {
         // A grant made under no pair is not made under the new one either.
         d.grant_under(browser, ObjVerb::Folders, None, None);
         assert!(!d.ask(&browser, Verb::Folders, later).allowed, "an outsider's grant under no introduction");
+    }
+
+    #[test]
+    fn pairing_a_live_key_again_keeps_only_the_new_grants() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[Verb::Files, Verb::Shell]);
+        assert!(d.ask(&browser, Verb::Shell, t).allowed);
+        // Paired again an hour early, for files only, while the first lives.
+        d.introduce(browser, t + 7200, &[Verb::Files]);
+        let shell = d.ask(&browser, Verb::Shell, t);
+        assert!(!shell.allowed, "the earlier pairing's shell outlived the new pairing: {shell:?}");
+        let files = d.ask(&browser, Verb::Files, t);
+        assert!(files.allowed && files.until == Some(t + 7200), "the new pairing's own grant: {files:?}");
+    }
+
+    #[test]
+    fn a_grant_to_an_outsider_with_no_live_pair_is_refused() {
+        let d = Device::new();
+        let (_, stranger) = keypair();
+        let t = now();
+        let err = grant_here_in(&mut d.store(), d.me, &d.sign(), stranger, Verb::Shell, None, t).unwrap_err();
+        assert!(err.contains("pair"), "{err}");
+        assert!(!d.ask(&stranger, Verb::Shell, t).allowed);
     }
 
     #[test]
