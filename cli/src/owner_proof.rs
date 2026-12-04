@@ -4489,7 +4489,8 @@ mod tests {
         // identity_expose_model: a frame that fails the receiver's check is
         // dropped unacknowledged (P5). The joiner's bundle arm records the
         // reason and continues; it does not return on open or activate.
-        let src = include_str!("owner_proof.rs");
+        // A Windows checkout has CRLF line endings.
+        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
         let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
         let start = code.find(concat!("let opened = (|| -> Result<(String, [u8; 12], ", "Vec<u8>)>")).unwrap();
         let end = start + code[start..].find("activated_bundle = Some((from.clone(), id));").unwrap();

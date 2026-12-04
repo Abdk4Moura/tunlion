@@ -108,7 +108,7 @@ mod tests {
                     if p.is_dir() {
                         stack.push(p);
                     } else if p.extension().is_some_and(|x| x == "rs") {
-                        let src = std::fs::read_to_string(&p).unwrap();
+                        let src = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
                         let code = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
                         scanned += 1;
                         for n in old {
@@ -124,12 +124,12 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
         // The key is taken out of the environment in `main_inner` before the
         // runtime is built, and nowhere later.
-        let main = include_str!("main.rs");
+        let main = include_str!("main.rs").replace("\r\n", "\n");
         let take = main.find("crate::authkey::take_from_env_before_threads();").expect("main takes the key");
         let rt = main.find("tokio::runtime::Builder::").unwrap();
         let entry = main.find("fn main_inner()").unwrap();
         assert!(entry < take && take < rt, "taken in main_inner before the runtime");
-        assert!(!include_str!("dispatch.rs").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
+        assert!(!include_str!("dispatch.rs").replace("\r\n", "\n").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
     }
 
     #[test]
