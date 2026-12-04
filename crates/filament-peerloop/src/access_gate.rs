@@ -484,6 +484,29 @@ pub fn grant_here_in(
     ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// [`introduce_in`] on the store in `config_dir`, signed with this device's
+/// key `key` (which must already exist: a missing key is never created here).
+/// For an invitation join, on both sides: the inviter introduces the joiner
+/// with the invitation's capabilities, the joiner introduces the inviter.
+pub fn introduce_as(
+    config_dir: &std::path::Path,
+    key: &crate::recv::store::OverlayKey,
+    subject: DeviceKey,
+    until: u64,
+    verbs: &[Verb],
+) -> Result<tunlion_objects::Hash, String> {
+    if !key.path().exists() {
+        return Err("this device has no device key yet".into());
+    }
+    let kp = key.keypair().map_err(|e| e.to_string())?;
+    let me: DeviceKey = ring::signature::KeyPair::public_key(&kp).as_ref().try_into().map_err(|_| "bad key".to_string())?;
+    let mut ps = PersistentAccessStore::open(config_dir).map_err(|e| e.to_string())?;
+    let sign = |m: &[u8]| -> Result<[u8; 64], String> {
+        kp.sign(m).as_ref().try_into().map_err(|_| "bad signature length".to_string())
+    };
+    introduce_in(&mut ps, me, &sign, subject, until, verbs).map(|(pair, _)| pair)
+}
+
 /// Introduce `subject` to this device (a pairing by code): sign a `Pair`
 /// until `until` and, made under it, a grant on this device for each of
 /// `verbs`, ending with it. A new introduction starts with only these: a
