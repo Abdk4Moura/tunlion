@@ -17,8 +17,8 @@
     {"who": "Parents (mesh)", "verb": "may connect to", "target": "jellyfin", "until": "until revoked"}
   ],
   "auth_keys": [
-    {"key_id": "3f9c2a7e5b1d0c84", "groups": ["ci"], "uses": null, "used": 3, "devices": ["ci-runner-1", "ci-runner-2", "ci-runner-3"], "expires": 1798812000, "ephemeral": true, "revoked": false, "expired": false, "open": true},
-    {"key_id": "a01b7d4e92c6f350", "groups": ["home"], "uses": 1, "used": 0, "devices": [], "expires": 1796306400, "ephemeral": false, "revoked": false, "expired": false, "open": true}
+    {"key_id": "3f9c2a7e5b1d0c84", "groups": ["ci"], "uses": null, "used": 3, "devices": ["ci-runner-1", "ci-runner-2", "ci-runner-3"], "expires": 1798812000, "ephemeral": true, "revoked": false, "revoked_at": null, "expired": false, "open": true, "signer_live": true, "created_by": "macs-macbook-pro", "created_on": "macs-macbook-pro"},
+    {"key_id": "a01b7d4e92c6f350", "groups": ["home"], "uses": 1, "used": 0, "devices": [], "expires": 1796306400, "ephemeral": false, "revoked": false, "revoked_at": null, "expired": false, "open": true, "signer_live": true, "created_by": "macs-macbook-pro", "created_on": "macs-macbook-pro"}
   ],
   "device_allows": {
     "pop-os": [

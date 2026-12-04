@@ -48,6 +48,7 @@ fn stepping_an_enum_select_writes_nothing_until_a_choice_or_save() {
 
     // A screen reader's increment and decrement.
     sel.invoke_accessible_increment_action();
+    assert!(writes.borrow().is_empty(), "one step wrote: {:?}", writes.borrow());
     assert_eq!(select(&ui).accessible_value().as_deref(), Some("always"), "the pick moved");
     select(&ui).invoke_accessible_increment_action();
     assert_eq!(select(&ui).accessible_value().as_deref(), Some("never"));

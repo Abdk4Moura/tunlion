@@ -487,10 +487,16 @@ pub fn preview(v: &Value, me: &str, now: u64) -> Preview {
             if k["ephemeral"].as_bool() == Some(true) {
                 sub.push("ephemeral".into());
             }
-            if k["revoked"].as_bool() == Some(true) {
+            // The CLI's own order of states (`tunlion keys`).
+            let flag = |f: &str| k[f].as_bool() == Some(true);
+            if k["signer_live"].as_bool() == Some(false) {
+                sub.push("signer cut".into());
+            } else if flag("revoked") {
                 sub.push("revoked".into());
-            } else if k["expired"].as_bool() == Some(true) {
+            } else if flag("expired") {
                 sub.push("expired".into());
+            } else if k["open"].as_bool() == Some(false) {
+                sub.push("used up".into());
             }
             let devices = k["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
             let devices = if devices.is_empty() { "no devices joined yet".to_string() } else { format!("joined: {}", devices.join(", ")) };
@@ -703,6 +709,11 @@ mod tests {
         assert!(p.auth_keys[0].0.chars().all(|c| c.is_ascii_hexdigit()), "a key id, not a token");
         assert_eq!(p.auth_keys[0].3, "joined: ci-runner-1, ci-runner-2, ci-runner-3");
         assert_eq!(p.auth_keys[1].3, "no devices joined yet");
+        let state = |k: serde_json::Value| preview(&json!({"auth_keys": [k]}), "me", 0).auth_keys[0].2.clone();
+        assert!(state(json!({"key_id": "00", "signer_live": false, "revoked": true})).ends_with("signer cut"));
+        assert!(state(json!({"key_id": "00", "signer_live": true, "revoked": true})).ends_with("revoked"));
+        assert!(state(json!({"key_id": "00", "signer_live": true, "open": false})).ends_with("used up"));
+        assert!(!state(json!({"key_id": "00", "signer_live": true, "open": true})).contains("used up"));
         assert!(!p.allows_of("pop-os").is_empty());
         assert_eq!(p.allows_of("unknown"), p.allows_of("*"));
         assert_eq!(p.groups_of("pop-os"), "servers, home");
