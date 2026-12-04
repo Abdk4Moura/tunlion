@@ -1367,7 +1367,9 @@ impl LanService {
             let fleet = key.fleet;
             if let Some(addr) = dial(ep, key, addrs, tx).await {
                 if !fleet {
-                    store.mark_ok(&name, addr);
+                    // A store write (lock, fsync, rename): never on a runtime
+                    // worker.
+                    let _ = tokio::task::spawn_blocking(move || store.mark_ok(&name, addr)).await;
                 }
             }
         });
@@ -1423,8 +1425,9 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    /// #932: a device that could not have the default port binds the one it
-    /// had last before any random one, and remembers what it bound.
+    /// #932: concurrent writers of the remembered-address file (the store
+    /// lane, the upkeep task, dial tasks) each keep their update, and leave no
+    /// temporary file behind.
     #[test]
     fn concurrent_store_updates_are_all_kept() {
         use super::LanStore;
@@ -1450,6 +1453,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #932: a device that could not have the default port binds the one it
+    /// had last before any random one, and remembers what it bound.
     #[test]
     fn a_restart_binds_the_last_listener_port_again() {
         use super::{listen_ports, LanStore};

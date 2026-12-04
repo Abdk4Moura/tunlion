@@ -277,8 +277,8 @@ async fn transfer_open_part_refuses_beneath_symlink() {
 
 /// Transfer resume: safe_resume_part must refuse a FIFO at the .part path.
 #[cfg(unix)]
-#[tokio::test]
-async fn transfer_resume_refuses_fifo() {
+#[test]
+fn transfer_resume_refuses_fifo() {
     let uid = format!(
         "{}-{}",
         std::process::id(),
@@ -301,17 +301,20 @@ async fn transfer_resume_refuses_fifo() {
         );
     }
 
-    // Must refuse — FIFO is not a regular file.
-    // Use timeout because opening a FIFO for write blocks until a reader opens it.
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        safe_resume_part(&part_path),
-    )
-    .await;
-    match result {
-        Ok(Ok(_)) => panic!("must refuse to resume through a FIFO"),
-        Ok(Err(_)) => {} // Expected: error because FIFO is not a regular file
-        Err(_) => panic!("safe_resume_part hung on a FIFO — O_NONBLOCK may be needed"),
+    // Must refuse: a FIFO is not a regular file. The open runs on a thread
+    // of its own with its own runtime, so a regression that blocks in
+    // open(2) fails this test at the deadline instead of hanging it (a
+    // runtime waits for its blocked blocking-pool thread when it is dropped).
+    let (done, result) = std::sync::mpsc::channel();
+    let path = part_path.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _ = done.send(rt.block_on(safe_resume_part(&path)).is_ok());
+    });
+    match result.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(true) => panic!("must refuse to resume through a FIFO"),
+        Ok(false) => {} // refused: not a regular file
+        Err(_) => panic!("safe_resume_part blocked on a FIFO for 5 s: O_NONBLOCK missing"),
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

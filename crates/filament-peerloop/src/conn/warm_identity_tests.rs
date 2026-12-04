@@ -8774,3 +8774,33 @@ fn an_unverified_lan_fleet_link_has_a_deadline() {
     let server_met = direct_link("sid-x", "box", "box", FakeQuic::flowing());
     assert!(!lan_fleet_overdue(&server_met, later));
 }
+
+/// #965 review: the duplicate-link tie-break counts only LAN links on which
+/// the sibling's key is PROVEN. A second link that merely carries the key,
+/// unproven, is neither kept nor dropped by it.
+#[tokio::test]
+async fn lan_duplicates_count_only_proven_links() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let sib = [9u8; 32];
+    let lan = |pid: &str| {
+        let mut l = direct_link(pid, "sib", "sib", FakeQuic::flowing());
+        l.trusted = false;
+        l.direct_route = filament_transport::lan::ROUTE_LAN.into();
+        l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
+        l
+    };
+    let mut proven = lan("lan-p");
+    proven.admit_fleet([1; 32], sib, u64::MAX);
+    let mut unproven = lan("lan-u");
+    unproven.identity_device_pub = Some(sib);
+    conn.links.insert("lan-p".into(), proven);
+    conn.links.insert("lan-u".into(), unproven);
+    conn.lan_dialed.insert("lan-u".into());
+    // Our key is lower, so the tie-break would keep a link WE dialed: only
+    // the unproven one is ours. It must not be kept, and the proven one must
+    // not be dropped in its favour.
+    assert!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib).is_empty());
+    // Once both are proven, the rule applies.
+    conn.links.get_mut("lan-u").unwrap().admit_fleet([1; 32], sib, u64::MAX);
+    assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib), vec!["lan-p".to_string()]);
+}

@@ -333,6 +333,6 @@ device while a sibling is off the server and away from the owner, that
 sibling keeps admitting the cut device over the LAN until it next hears from
 the owner. A link only the fleet secret opened must verify its fleet-hello
 within 30 s or it is closed, and at most 4 such unverified links are held
-per address. Two siblings that dial each other at once keep the link the
+per address (an exact address, not a prefix: a LAN shares one IPv6 /64), 16 in all, and at 16 the oldest unverified link is closed to make room. Two siblings that dial each other at once keep the link the
 lower device key dialed, on both ends. The remembered-address file is
 written under one lock per process with a unique temporary name per write.
