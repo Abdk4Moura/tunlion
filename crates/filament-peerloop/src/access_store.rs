@@ -3655,16 +3655,16 @@ mod tests {
         let now = 1_000_000;
         let name = |n: &str, at: u64| sign_phrase(&phrase, Object::MeshName { name: n.into(), at });
         assert_eq!(current_mesh_name(ps.store(), now), None);
-        ps.insert_signed(&name("home", now - 10)).unwrap();
-        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("home"));
+        ps.insert_signed(&name("homelab", now - 10)).unwrap();
+        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"));
         // Newer but unusable: each is skipped, the valid one stays current.
-        for (i, bad) in ["~.", "a\"b", "com.example", "-lab", "local", "Home", "lab.", ""].iter().enumerate() {
+        for (i, bad) in ["~.", "a\"b", "com.example", "-lab", "local", "home", "Homelab", "lab.", ""].iter().enumerate() {
             ps.insert_signed(&name(bad, now + i as u64)).unwrap();
-            assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("home"), "{bad:?} took over");
+            assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"), "{bad:?} took over");
         }
         // Dated far ahead (it would outrank every later name for good): skipped.
         ps.insert_signed(&name("pinned", u64::MAX)).unwrap();
-        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("home"));
+        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"));
         // Within the clock skew, a newer valid name wins.
         ps.insert_signed(&name("lab", now + MESH_NAME_SKEW)).unwrap();
         assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("lab"));
