@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn bare_and_mesh_names_resolve_to_the_one_device() {
         let z = zone(Some("homelab"), &[("dovm", 1), ("pop-os", 2)], &[]);
-        for q in ["dovm", "DOVM", "dovm.homelab", "dovm.homelab.", "Dovm.Home"] {
+        for q in ["dovm", "DOVM", "dovm.homelab", "dovm.homelab.", "Dovm.HomeLab"] {
             assert_eq!(z.resolve(q).map(|e| e.v6), Some(v6(1)), "{q}");
         }
         assert_eq!(ask(&z, "dovm.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
