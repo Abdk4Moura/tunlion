@@ -433,7 +433,8 @@ class Engine:
     def pair_until(self, p, t, s):
         """How long the pair `p` introduces s to t: a held pair, signed by t,
         of s. 0 for anything else, so a grant made under it rests on nothing."""
-        if p is None or p not in self.set or p[1:3] != (t, s) or p[-1] != t or not self.device_ok(t):
+        by_t = p is not None and (p[-1] == t or (MUTANT == "chain-allowed" and p[-1] in OWN))
+        if p is None or p not in self.set or p[1:3] != (t, s) or not by_t or not self.device_ok(t):
             return 0
         return FOREVER if MUTANT == "no-cascade" else p[3]
 
@@ -547,7 +548,8 @@ class Engine:
         signed by the device it names as target (on the wire the target IS the
         signer); one naming anything else is not a grant this device holds."""
         p = intro_of(g)
-        return p is None or (p in self.set and p[0] == "pair" and p[-1] == p[1])
+        return p is None or (p in self.set and p[0] == "pair" and (
+            p[-1] == p[1] or (MUTANT == "chain-allowed" and p[-1] in OWN)))
 
     def matching(self, t, s, verb, arg):
         if verb == "connect":
@@ -752,7 +754,7 @@ def random_action(rng, objs, now, thief, passkeys):
         if verb == "route":
             verb = "route:" + rng.choice(("192.168.1.0/24", "0.0.0.0/0", "100.64.0.0/10"))
         sg = rng.choice((t, t, rng.choice(OWN), rng.choice(creds)))
-        pairs = [o for o in objs if o[0] == "pair" and frm == ("dev", o[2]) and o[1] == t and o[-1] == t]
+        pairs = [o for o in objs if o[0] == "pair" and frm == ("dev", o[2]) and o[1] == t]
         if pairs:
             return ("obj", ("grant", frm, verb, tgt, until, pairs[-1], sg))
         return ("obj", ("grant", frm, verb, tgt, until, sg))
@@ -1055,6 +1057,10 @@ def intro_cases(objs):
                                 ("pair", "pop", "bob", 9, None, "pop"), "pop")], "ana"),
         ("forged-pair", objs + [p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
                                      ("pair", "pop", "ana", 9, None, "dovm"), "pop")], "ana"),
+        # another of my devices introduced ana; pop did not: no chaining
+        ("chained", objs + [("pair", "pop", "ana", 9, None, "dovm"),
+                            ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
+                             ("pair", "pop", "ana", 9, None, "dovm"), "pop")], "ana"),
         ("named", objs + [p1, old, p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p2, "pop")], "ana"),
         # a new key (site data cleared) is a new device: nothing names it
         ("new-key", objs + [p1, old, ("pair", "pop", "eve", 9, None, "pop")], "eve"),
@@ -1678,7 +1684,7 @@ def _filter_check(mutant=None, collect=None):
 # --- mutants and main ------------------------------------------------------------------------
 
 ENGINE_MUTANTS = [
-    ("chain-allowed", "NOCHAIN", "another of my devices' introduction lets an outsider reach this one"),
+    ("chain-allowed", "NOCHAIN|INTRO", "another of my devices' introduction lets an outsider reach this one"),
     ("no-cascade", "CASCADE|KEYJOIN", "an introduction or enrolment outlives its end"),
     ("grant-any-intro", "INTRO", "a grant counts under any introduction of its subject, so pairing again revives it"),
     ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),

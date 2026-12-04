@@ -157,11 +157,12 @@ fn objects_built_here_match_the_reference_bytes() {
     let request =
         sign(Object::Request { grant: jellyfin(now + 4 * 86_400), at: now, note: Some("for movie night".into()) }, 20);
     assert_eq!(request.encode(), by_name("request"));
-    let answer = Object::Answer { request: request.hash(), scope: Some(jellyfin(now + 2 * 86_400)) };
-    assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
-
     let pair = sign(Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) }, 11);
     assert_eq!(pair.encode(), by_name("pair-introduced"));
+    // The answer's scope is the grant it makes, under ana's pair.
+    let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
+    let answer = Object::Answer { request: request.hash(), scope: Some(scope) };
+    assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
     let under = Object::Grant(Grant {
         intro: Some(pair.hash()),
         from: Grantee::Device(ana),

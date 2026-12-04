@@ -142,8 +142,8 @@ pub struct Grant {
     pub until: Option<Time>,
     /// The hash of the `Pair` this grant was made under. It belongs to that
     /// introduction: it ends with it, and a later pair never revives it.
-    /// Only a `Grant` object carries it; a request's proposal and an
-    /// answer's scope never do.
+    /// A `Grant` object and an answer's scope (the grant it makes) carry it;
+    /// a request's proposal never does.
     pub intro: Option<Hash>,
 }
 
@@ -362,7 +362,7 @@ impl Object {
                 m.put("grant", terms_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
             }
             Object::Answer { request, scope } => {
-                m.put("request", bytes(request)).opt("scope", scope.as_ref().map(terms_value))
+                m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value))
             }
             Object::History { seq, at, subject, verb, outcome, prev } => m
                 .put("seq", uint(*seq))
@@ -450,7 +450,10 @@ impl Object {
                 at: get_uint(f.req("at")?)?,
                 note: f.opt("note", get_text)?,
             },
-            Kind::Answer => Object::Answer { request: arr(f.req("request")?)?, scope: f.opt("scope", grant)? },
+            Kind::Answer => Object::Answer {
+                request: arr(f.req("request")?)?,
+                scope: f.opt("scope", |v| grant_with(v, true))?,
+            },
             Kind::History => Object::History {
                 seq: get_uint(f.req("seq")?)?,
                 at: get_uint(f.req("at")?)?,
@@ -502,7 +505,7 @@ fn cred_value(c: &Credential) -> Value {
     Value::Map(m.0)
 }
 
-/// A request's proposal or an answer's scope: the terms, never an `intro`.
+/// A request's proposal: the terms, never an `intro`.
 fn terms_value(g: &Grant) -> Value {
     grant_value(&Grant { intro: None, ..g.clone() })
 }
@@ -632,7 +635,7 @@ fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
     Ok(gs)
 }
 
-/// A request's proposal or an answer's scope: terms only, never an `intro`.
+/// A request's proposal: terms only, never an `intro`.
 fn grant(v: &Value) -> Result<Grant, Refusal> {
     grant_with(v, false)
 }
