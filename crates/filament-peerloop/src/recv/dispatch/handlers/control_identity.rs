@@ -68,7 +68,7 @@ impl RecvLoop<'_> {
                 // deadline). Dropping the hold without releasing it left the
                 // link with no ChannelReady at all, so nothing that runs on
                 // it (the fleet hello, the overlay announce) ever started.
-                if let Some(held_t) = settle_proven_hold(&st.pending_proven, &pid) {
+                if let Some(held_t) = settle_proven_hold(&st.pending_proven, &st.ready_withheld, &pid) {
                     let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), held_t));
                 }
             }
