@@ -202,8 +202,7 @@ fn render_asks(ui: &AppWindow, s: &State) {
         ending
             .iter()
             .map(|e| {
-                let caps = if e.caps.is_empty() { e.cap.clone().into_iter().collect() } else { e.caps.clone() };
-                let what = caps.iter().map(|c| common::answer::cap_word(c)).collect::<Vec<_>>().join(", ");
+                let what = e.caps.iter().map(|c| common::answer::cap_word(c)).collect::<Vec<_>>().join(", ");
                 Fact { label: e.name.clone().into(), value: format!("{what} {}", wm::until_word(e.ends)).trim().to_string().into() }
             })
             .collect(),

@@ -8,10 +8,6 @@
 //! - `set --json`: every setting, its value and where it comes from, how to
 //!   edit it, and each device's own values.
 //!
-//! An older CLI (the sidecar can lag the daemon, #899) may leave out a field
-//! a newer one gives: then the row says less, never something false. A
-//! setting without `kind` is edited as text, which the CLI validates.
-//!
 //! The access model's screens (owner keys, pending changes, auth keys, who
 //! can do what, a device's own rules) have no CLI yet. [`Preview`] reads them
 //! from sample JSON in the shape those commands are expected to print, and
@@ -45,7 +41,7 @@ pub struct Device {
 /// `devices --json` (`{"data":{"devices":[...]}}`, or a bare
 /// `{"devices":[...]}`).
 pub fn devices(v: &Value) -> Vec<Device> {
-    let list = v.pointer("/data/devices").or_else(|| v.get("devices")).and_then(Value::as_array);
+    let list = v.pointer("/data/devices").and_then(Value::as_array);
     list.into_iter()
         .flatten()
         .filter_map(|d| {
@@ -295,21 +291,16 @@ pub fn settings(v: &Value) -> Vec<Setting> {
         .filter(|r| r["scope"].as_str() == Some("global"))
         .map(|r| {
             let choices: Vec<String> = r["choices"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
-            let kind = match r["kind"].as_str() {
-                Some(k) if k != "enum" || !choices.is_empty() => k.to_string(),
-                // An older CLI says no kind: text, which the CLI validates.
-                _ => "text".into(),
-            };
             Setting {
                 key: s(r, "key"),
                 value: s(r, "value"),
                 origin: s(r, "origin"),
                 default: s(r, "default"),
                 help: s(r, "help"),
-                kind,
+                kind: s(r, "kind"),
                 choices,
                 per_device: r["per_device"].as_bool().unwrap_or(false),
-                group: r["group"].as_str().unwrap_or("Settings").to_string(),
+                group: s(r, "group"),
                 strength: s(r, "strength"),
                 overrides: vec![],
             }
@@ -318,9 +309,6 @@ pub fn settings(v: &Value) -> Vec<Setting> {
     for r in rows {
         let Some(dev) = r["scope"].as_str().and_then(|s| s.strip_prefix("peer:")) else { continue };
         if let Some(set) = out.iter_mut().find(|x| x.key == r["key"].as_str().unwrap_or_default()) {
-            // A key with a per-device value takes `--peer`, whatever an
-            // older CLI says.
-            set.per_device = true;
             set.overrides.push((dev.to_string(), s(r, "value")));
         }
     }
@@ -573,8 +561,7 @@ mod tests {
         assert_eq!(tag(&d[3]), "expired");
         assert_eq!(caps_words(&d[0]), "shell, files");
         assert_eq!(caps_words(&d[3]), "nothing here");
-        // A bare `{"devices": [...]}` reads the same.
-        assert_eq!(devices(&json!({"devices": [{"name": "x"}]}))[0].name, "x");
+        assert_eq!(devices(&json!({"devices": [{"name": "x"}]})), vec![], "the envelope (`data.devices`) only");
         assert_eq!(devices(&json!({"ok": false})), vec![]);
     }
 
@@ -651,25 +638,6 @@ mod tests {
         assert_eq!(origin_kind(&s[2].origin), 2);
         let g = groups(&s);
         assert_eq!(g.iter().map(|(t, a, r)| (t.as_str(), *a, r.len())).collect::<Vec<_>>(), [("This device", false, 1), ("Connections", true, 2), ("Shell", false, 1)]);
-    }
-
-    /// An older CLI's `set --json` has no kind, choices or group: every key
-    /// is still listed and editable, as text, in one group.
-    #[test]
-    fn an_older_cli_still_lists_every_key_as_text() {
-        let old = json!([
-            {"key": "relay", "value": "auto", "scope": "global", "origin": "default", "default": "auto", "daemon": true, "help": "h"},
-            {"key": "relay", "value": "never", "scope": "peer:nas", "origin": "peer:nas", "default": "auto"}
-        ]);
-        let s = settings(&old);
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].kind, "text");
-        assert_eq!(s[0].group, "Settings");
-        assert!(s[0].per_device, "it has a device's own value, so --peer applies");
-        assert_eq!(groups(&s)[0].1, false);
-        // An enum with no values is edited as text, never as an empty select.
-        let odd = json!([{"key": "k", "value": "", "scope": "global", "kind": "enum", "choices": []}]);
-        assert_eq!(settings(&odd)[0].kind, "text");
     }
 
     #[test]

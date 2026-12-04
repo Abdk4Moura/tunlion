@@ -1469,7 +1469,7 @@ pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'sta
         .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
     match link["route"].as_str()? {
         "lan" => Some("lan"),
-        "relay" | "relayed" => Some("relay"),
+        "relay" => Some("relay"),
         "holepunched" => Some("direct"),
         r if r.starts_with("direct") => Some("direct"),
         _ => None,
