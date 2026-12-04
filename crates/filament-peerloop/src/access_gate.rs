@@ -439,10 +439,11 @@ pub fn live_pair_of(
 
 /// Sign, with this device's key, a grant on this device to `subject` for
 /// `verb` until `until`, and record it. Device layer (design section 3, rule
-/// 2): a device grants only on its own side. A grant to a device this one
-/// paired is made under that pair (the live one that ends last) and ends no
-/// later than it; one to a device neither paired here nor a member of the mesh
-/// is refused (it would allow nothing).
+/// 2): a device grants only on its own side. A grant to a member of the mesh
+/// rests on its enrolment. One to any other device this one paired is made
+/// under that pair (the live one that ends last) and ends no later than it;
+/// one to a device neither paired here nor a member is refused (it would
+/// allow nothing).
 pub fn grant_here_in(
     ps: &mut PersistentAccessStore,
     self_key: DeviceKey,
@@ -453,16 +454,20 @@ pub fn grant_here_in(
     now: u64,
 ) -> Result<(), String> {
     let mut grant = here_grant(self_key, subject, verb, until);
-    if let Some((pair, pair_until)) = live_pair_of(ps.store(), self_key, subject, now) {
+    // A member of the mesh is reached through its enrolment: its grant rests
+    // on that, whatever pairing it also has. Anyone else, through this
+    // device's live pairing of it, and no longer than that pairing.
+    if !access_store::member_keys(ps.store(), Some(&self_key), ps.local_state(), now).contains(&subject) {
+        let Some((pair, pair_until)) = live_pair_of(ps.store(), self_key, subject, now) else {
+            // Neither a member nor paired here (live): a grant would rest on
+            // nothing and allow nothing. Say so instead.
+            return Err("that device is not paired with this one any more and is not a member of its mesh; pair it again first (`tunlion add`)".into());
+        };
         grant.intro = Some(pair);
         grant.until = match (until, pair_until) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-    } else if !access_store::member_keys(ps.store(), Some(&self_key), ps.local_state(), now).contains(&subject) {
-        // Neither paired with this device (live) nor a member of its mesh: a
-        // grant would rest on nothing and allow nothing. Say so instead.
-        return Err("that device is not paired with this one any more and is not a member of its mesh; pair it again first (`tunlion add`)".into());
     }
     let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
     ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
