@@ -269,11 +269,7 @@ pub(crate) fn ensure_user_key_inner() -> Result<(identity::UserKey, bool)> {
 fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
     use crossterm::{execute, terminal};
     let mut err = std::io::stderr();
-    execute!(
-        err,
-        terminal::EnterAlternateScreen,
-        terminal::Clear(terminal::ClearType::All)
-    )?;
+    crate::codeentry::enter_alt_screen()?;
     let result = (|| -> Result<()> {
         eprintln!(
             "{}",
@@ -326,7 +322,7 @@ fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
         }
         Ok(())
     })();
-    let _ = execute!(err, terminal::LeaveAlternateScreen);
+    crate::codeentry::leave_alt_screen();
     result
 }
 

@@ -1220,7 +1220,10 @@ fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
     match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
         codeentry::LineAnswer::Line(line) => Ok(line.trim().to_string()),
         codeentry::LineAnswer::Cancelled => Err(policy::cancelled()),
-        codeentry::LineAnswer::Interrupted => exit_codes::interrupted_exit(exit_codes::INTERRUPTED),
+        codeentry::LineAnswer::Interrupted => {
+            codeentry::leave_alt_screen();
+            exit_codes::interrupted_exit(exit_codes::INTERRUPTED)
+        }
     }
 }
 

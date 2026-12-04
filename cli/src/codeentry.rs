@@ -956,6 +956,28 @@ pub fn run_accept(prompt: &str) -> std::io::Result<Outcome> {
 // echoes it as `^[` and leaves Ctrl-C as the only way out; in raw mode Esc
 // cancels, Ctrl-C interrupts, and both restore the terminal first.
 
+/// Set while a screen holding material that must not stay visible (the
+/// recovery words, an invitation's QR) is on the alternate screen, so an
+/// interrupt at a prompt there leaves it before exiting.
+static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enter the alternate screen, cleared.
+pub(crate) fn enter_alt_screen() -> std::io::Result<()> {
+    ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    crossterm::execute!(
+        std::io::stderr(),
+        crossterm::terminal::EnterAlternateScreen,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+    )
+}
+
+/// Leave the alternate screen, if this process entered it.
+pub(crate) fn leave_alt_screen() {
+    if ALT_SCREEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = crossterm::execute!(std::io::stderr(), crossterm::terminal::LeaveAlternateScreen);
+    }
+}
+
 /// What one key does to a line being typed. Pure, so the key table is tested
 /// without a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,7 +1011,8 @@ pub(crate) fn line_key(buf: &mut String, key: &crossterm::event::KeyEvent) -> Li
             buf.pop();
             LineKey::Edit
         }
-        KeyCode::Char(c) if !ctrl => {
+        // AltGr arrives as Ctrl+Alt on Windows: still a character.
+        KeyCode::Char(c) if !ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
             line_insert(buf, c);
             LineKey::Edit
         }
@@ -1158,6 +1181,10 @@ mod tests {
         // Arrows and other keys change nothing.
         assert_eq!(line_key(&mut buf, &key(KeyCode::Up, M::NONE)), LineKey::Edit);
         assert_eq!(buf, "");
+        // AltGr (Ctrl+Alt on Windows) types a character; plain Ctrl does not.
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('\\'), M::CONTROL | M::ALT)), LineKey::Edit);
+        assert_eq!(line_key(&mut buf, &key(KeyCode::Char('x'), M::CONTROL)), LineKey::Edit);
+        assert_eq!(buf, "\\");
     }
 
     #[test]

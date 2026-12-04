@@ -1487,4 +1487,14 @@ fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
     t.settle(300, 3);
     t.send("\u{3}");
     assert_eq!(rc_after(&t, at, 8), Some(130), "Ctrl-C at a line prompt did not exit 130; screen:\n{}", tail(&t.text()));
+    // Read as a key, not a signal from a cooked terminal: the tty driver
+    // never echoed it.
+    assert!(!t.text()[at..].contains("^C"), "Ctrl-C reached a cooked terminal; screen:\n{}", tail(&t.text()));
+
+    // Both exits gave the terminal back cooked, with echo on.
+    let at = t.text().len();
+    t.send("stty -a | tr ' ' '\\n' | grep -E '^-?(icanon|echo)$' | tr '\\n' ' '; echo STTY_$((40+2))_DONE\r");
+    assert!(t.wait_for_from(at, "STTY_42_DONE", 10), "stty never answered; screen:\n{}", tail(&t.text()));
+    let screen = t.text()[at..].to_string();
+    assert!(screen.contains("icanon echo") && !screen.contains("-icanon") && !screen.contains("-echo "), "terminal not restored: {screen}");
 }
