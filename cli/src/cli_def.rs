@@ -46,6 +46,15 @@ COMMANDS
     devices                list your known devices
     owner                  inspect or manage owner credentials (passkeys, phrase)
     pending                review and confirm queued owner changes
+    grant <from> <verb>    allow it on this device (--on elsewhere, with owner proof)
+    grants                 list grants by the name revoke takes
+    revoke <grant>         end a grant
+    never <device> <verb>  a switch that wins over every grant
+    enrol <device-key>     enrol a device into your mesh (owner proof)
+    freeze <device>        a lost device: its sessions close everywhere (owner proof)
+    unfreeze <device>      undo a freeze you did not make
+    remove <device>        remove it for good, keeping what you choose of what it added
+    history [device]       who used a device, checked against its hash chain
     key create             an auth key; a device joins with `up --auth-key <token>`
     keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
@@ -184,7 +193,7 @@ pub(crate) struct Cli {
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
     /// devices, skill, dashboard, requests, setup, owner, pending, key, keys, grant, grants, revoke,
-    /// never, freeze, unfreeze, remove, history and update. Any other command refuses
+    /// never, enrol, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -195,7 +204,7 @@ pub(crate) struct Cli {
     /// authority, init, setup, owner remove, owner repair and pending. Required for these from a non-TTY; a TTY
     /// prompts instead. On join it means no questions at all: join now and
     /// leave the background service off, as a script would. On grant, revoke,
-    /// never, freeze, unfreeze and remove with owner proof, skipping the prompt
+    /// never, enrol, freeze, unfreeze and remove with owner proof, skipping the prompt
     /// queues the change for `pending confirm`: it is never signed without a
     /// person.
     #[arg(short = 'y', long = "yes", global = true)]
@@ -934,6 +943,17 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
+    /// Enrol a device into your mesh (owner proof), by its full key as
+    /// `tunlion join` prints it there.
+    Enrol {
+        /// The device's key (64 hex characters)
+        device: String,
+        /// When the enrolment ends: never (default), a duration or a date
+        #[arg(long, value_name = "WHEN")]
+        until: Option<String>,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
     /// Undo a freeze you did not make (owner proof, not from the frozen
     /// device). A freeze made with a passkey or the phrase is final.
     Unfreeze {
@@ -1609,7 +1629,7 @@ mod tests {
                 "grant" => vec!["grant", "laptop", "shell"],
                 "revoke" => vec!["revoke", "abcdef12"],
                 "never" => vec!["never", "pop-os", "shell"],
-                "freeze" | "unfreeze" | "remove" => vec![name, "laptop"],
+                "freeze" | "unfreeze" | "remove" | "enrol" => vec![name, "laptop"],
                 other => vec![other],
             }
         }

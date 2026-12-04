@@ -60,7 +60,7 @@ fn known_key_hex(name: &str) -> String {
 /// both keys filled in, so it can be copied and run on the owner's device.
 pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        "tunlion grant {} shell --on {}",
         own_key_hex(),
         known_key_hex(peer)
     )
@@ -70,7 +70,7 @@ pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
 /// shell on THIS device.
 pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        "tunlion grant {} shell --on {}",
         known_key_hex(subject),
         own_key_hex()
     )
@@ -80,7 +80,7 @@ pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
 /// `peer` (the service name is the one `peer` publishes).
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb connect --target service:{}:<service>",
+        "tunlion grant {} connect --on {}/<service>",
         own_key_hex(),
         known_key_hex(peer)
     )
@@ -126,8 +126,7 @@ pub(crate) fn remedy_with(
             None,
         ),
         // A grant is a signed object now: on that device, or with owner
-        // proof (`tunlion pending add grant`); the command that names it for
-        // one device lands with the grant verbs.
+        // proof (`tunlion grant <device> shell --on <there>`).
         Code::ShellOff | Code::NotGranted => (
             format!(
                 "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."
@@ -336,7 +335,7 @@ mod tests {
         assert!(!r.reason.contains("serving is off"), "{}", r.reason);
         assert!(r.reason.contains("not granted"), "{}", r.reason);
         let msg = explain("exec", "p1-a", &r.reason, Some(r.code), r.as_name.as_deref());
-        assert!(msg.contains("tunlion pending add grant"), "{msg}");
+        assert!(msg.contains("tunlion grant "), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
     }
 
@@ -389,7 +388,7 @@ mod tests {
             let msg = explain("exec", "beta", reason, Some(code), Some("alpha"));
             assert!(!msg.contains("up --shell"), "{msg}");
             assert_eq!(msg.matches("tunlion ").count(), 1, "{msg}");
-            assert!(msg.contains("tunlion pending add grant"), "{msg}");
+            assert!(msg.contains("tunlion grant "), "{msg}");
         }
         // What older peers send is still the same cause.
         for legacy in [
@@ -398,7 +397,7 @@ mod tests {
         ] {
             assert!(code_from_reason(legacy).is_some(), "{legacy}");
             let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(msg.contains("tunlion pending add grant"), "{msg}");
+            assert!(msg.contains("tunlion grant "), "{msg}");
             assert!(!msg.contains("up --shell"), "{msg}");
         }
     }

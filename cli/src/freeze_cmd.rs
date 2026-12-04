@@ -151,6 +151,52 @@ fn revoke_note(keys: &[String]) -> String {
     if keys.is_empty() { String::new() } else { format!(", auth keys revoked: {}", keys.join(", ")) }
 }
 
+/// `tunlion enrol <device-key> [--until <when>]`: enrol a device into the
+/// mesh with owner proof. The device is named by its full key, as `tunlion
+/// join` prints it on that device, so the screen compares exactly what is
+/// signed.
+pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let dev = filament_peerloop::access_store::parse_device_id(device.trim()).ok_or_else(|| {
+        err(ExitKind::Usage, "name the device by its full key (64 hex characters), as `tunlion join` prints it there")
+    })?;
+    let until = crate::grant_cmd::grant_until(until.as_deref(), now_utc_secs())?;
+    let object = Object::Enrol { device: dev, until };
+    let id = device_id(&dev);
+    match owner_sign::mode_here(json_out, yes, &auth)? {
+        Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
+        Mode::Queue => {
+            let (added, count, review) = owner_sign::queue(&[object], me)?;
+            if json_out {
+                ui::json_out(&json!({
+                    "ok": true, "action": "enrol", "device": id, "queued": true,
+                    "added": added, "pending": count, "needs_review": review,
+                }));
+            } else {
+                ui::say(&format!("{} enrol {id}", ui::paint(ui::Tone::Ok, "ok")));
+                ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
+            }
+            Ok(())
+        }
+        Mode::Sign => {
+            ui::say(&format!("Enrol this device into your mesh?\n  {id}"));
+            ui::say("  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.");
+            if !confirm_yes_no("  Enrol it? [y/N]: ", false)? {
+                return Err(err(ExitKind::Usage, "cancelled"));
+            }
+            let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth).await?;
+            if json_out {
+                ui::json_out(&json!({ "ok": true, "action": "enrol", "device": id, "hash": hash_id(&signed.hash()) }));
+            } else {
+                ui::say(&format!("{} {} is enrolled", ui::paint(ui::Tone::Ok, "ok"), &id[..12]));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// `tunlion unfreeze <device>`.
 pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();

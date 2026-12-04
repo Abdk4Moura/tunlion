@@ -755,7 +755,7 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         if (ASKABLE[refusal.code] && !askOnRefusal(refusal)) return
         const grant = { 'shell-off': 1, 'not-granted': 1, 'tunnel-off': 1, revoked: 1 }[refusal.code]
         term.write(`\r\n\x1b[31mshell refused: ${String(refusal.err).replace(/ \[request [0-9]+: [a-z]+\]$/, '')}\x1b[0m\r\n`)
-        if (grant) term.write(`\x1b[90mthe owner of ${where} can grant this device shell there with owner proof:\x1b[0m\r\n  tunlion pending add grant\r\n`)
+        if (grant) term.write(`\x1b[90mthe owner of ${where} can grant this device shell there:\x1b[0m\r\n  tunlion grant <this device's key> shell\r\n`)
       }
       l.onPtyReady = () => {
         if (linkRef.current !== l) return

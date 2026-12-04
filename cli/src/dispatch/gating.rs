@@ -35,6 +35,7 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Revoke { .. }
             | Cmd::Never { .. }
             | Cmd::Freeze { .. }
+            | Cmd::Enrol { .. }
             | Cmd::Unfreeze { .. }
             | Cmd::Remove { .. }
             | Cmd::History { .. }

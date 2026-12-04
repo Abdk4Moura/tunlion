@@ -7,10 +7,10 @@
 #                                            (the link and its identity, not authority)
 #   access_root  DIR                         an access store on DIR (phrase in DIR.phrase.txt,
 #                                            outside the config dir, as setup requires)
-#   access_allow DIR SUBJECT_DIR VERB...     enrol SUBJECT and grant it VERBs on DIR
+#   access_allow DIR SUBJECT_DIR VERB...     enrol SUBJECT (owner proof) and grant it VERBs on DIR (DIR signs)
 #                                            (ACCESS_UNTIL=<unix secs> ends the enrolment and grants)
 #   access_freeze DIR SUBJECT_DIR            freeze SUBJECT with owner proof
-#   access_never DIR VERB                    switch VERB off on DIR with owner proof
+#   access_never DIR VERB                    switch VERB off on DIR (its own never switch)
 #   access_key   DIR                         the device key of DIR (hex)
 #
 # Every call talks to $BIN with --server "$SERVER"; HOME stays the gate's.
@@ -60,6 +60,8 @@ access_root() {
 }
 
 access_confirm() {
+  # Nothing queued (every change was this device's own to sign): nothing to confirm.
+  env TUNLION_CONFIG_DIR="$1" "$BIN" pending --json 2>/dev/null | grep -q '"count": *0' && return 0
   env TUNLION_CONFIG_DIR="$1" "$BIN" pending confirm --phrase-file - --yes --json <"$(access_phrase "$1")" >"$1/confirm.json" 2>&1 \
     || { echo "access fixture: confirm failed"; cat "$1/confirm.json"; return 1; }
 }
@@ -70,13 +72,13 @@ access_allow() {
   access_root "$d" || return 1
   me=$(access_key "$d"); subj=$(access_key "$s")
   if ! grep -qx "$subj" "$d/enrolled.txt" 2>/dev/null; then
-    env TUNLION_CONFIG_DIR="$d" "$BIN" pending add enrol "$subj" ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json >/dev/null 2>&1 \
+    env TUNLION_CONFIG_DIR="$d" "$BIN" enrol "$subj" ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json >/dev/null 2>&1 \
       || { echo "access fixture: enrol failed"; return 1; }
     echo "$subj" >>"$d/enrolled.txt"
   fi
   for v in "$@"; do
     case "$v" in transfer) v=files ;; mount) v=folders ;; esac
-    env TUNLION_CONFIG_DIR="$d" "$BIN" pending add grant --from "device:$subj" --verb "$v" --target "device:$me" \
+    env TUNLION_CONFIG_DIR="$d" "$BIN" grant "$subj" "$v" --on "$me" \
       ${ACCESS_UNTIL:+--until "$ACCESS_UNTIL"} --json \
       >/dev/null 2>&1 || { echo "access fixture: grant $v failed"; return 1; }
   done
@@ -84,12 +86,12 @@ access_allow() {
 }
 
 access_freeze() {
-  env TUNLION_CONFIG_DIR="$1" "$BIN" pending add freeze "$(access_key "$2")" --json >/dev/null 2>&1 || return 1
+  env TUNLION_CONFIG_DIR="$1" "$BIN" freeze "$(access_key "$2")" --json >/dev/null 2>&1 || return 1
   access_confirm "$1"
 }
 
 access_never() {
-  env TUNLION_CONFIG_DIR="$1" "$BIN" pending add never "$(access_key "$1")" "$2" --json >/dev/null 2>&1 || return 1
+  env TUNLION_CONFIG_DIR="$1" "$BIN" never "$(access_key "$1")" "$2" --json >/dev/null 2>&1 || return 1
   access_confirm "$1"
 }
 

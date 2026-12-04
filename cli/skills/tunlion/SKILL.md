@@ -37,7 +37,7 @@ the exit codes that command can return.
 | 1 | `error` | other error | report the message; do not retry |
 | 2 | `usage`, `corrupt_state` | bad flags, local file problem, corrupt state file | fix the command; for `corrupt_state` report the named file, do not delete it |
 | 3 | `unknown_device` | no paired device by that name | run `tunlion devices --json`, pick an exact name or ask the user |
-| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant from the device's owner (owner proof, `tunlion pending add grant`) |
+| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant on that device (`tunlion grant <this device> <verb>` there, or with owner proof `--on` it) |
 | 5 | `still_relayed` | `reach --until-direct` timed out on a relay | the link works; report that it is relayed |
 | 6 | `unreachable` | peer offline or did not answer in time | retry once after `tunlion reach <device> --json`; if still 6, tell the user the device looks offline |
 | 7 | `network` | cannot reach the tunlion server | check this machine's internet; stop |
@@ -258,8 +258,8 @@ try to pair silently.
 Grants are signed objects. With owner proof:
 
 ```bash
-tunlion pending add grant --from device:<hex> --verb shell --target device:<hex> --json
-tunlion pending confirm --phrase-file - --yes --json   # the phrase on stdin
+tunlion grant <device-key> shell --on <device-key> --json   # queued for owner proof
+tunlion pending confirm   # a person confirms; never sign for them
 ```
 
 Withdrawing an invitation stops future claims, not devices already enrolled.
