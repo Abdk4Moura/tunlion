@@ -83,7 +83,6 @@ use crate::resolve_for_kind;
 use crate::resolve_mount_plan;
 use crate::send_cmd::send_cmd;
 use crate::settings;
-use crate::sshkeys;
 use crate::status_cmd;
 use crate::token_is_pairing_code;
 use crate::tour_cmd;
@@ -540,26 +539,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 no_background,
             )
             .await;
-            // Mint the SSH CA key idempotently. Warn-only: init must not
-            // fail for an SSH-CA nicety, and signing fails closed later
-            // with a clear error until ssh-keygen succeeds.
-            if out.is_ok() {
-                if let Err(e) = crate::ssh_ca::ensure_ca_key(&crate::settings::config_dir()).await
-                {
-                    // The CA is an optional nicety. A non-interactive init (a
-                    // script, a CI box, a phone) must not print a cosmetic
-                    // "ssh-keygen program not found" warning after succeeding;
-                    // keep it as a debug line and let `shell --ssh` fail closed
-                    // with the real reason if anyone asks for a certificate.
-                    if ui_caps.interactive {
-                        crate::ui::say(&format!(
-                            "ssh CA not provisioned ({e}); `shell --ssh` signing will refuse until ssh-keygen succeeds (re-run init)"
-                        ));
-                    } else {
-                        crate::ui::debug(&format!("ssh CA not provisioned ({e})"));
-                    }
-                }
-            }
             out
         }
         Cmd::Setup {
@@ -1187,13 +1166,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 (Some(list), false) => Some(format!("{list},{}", peer_shell.join(","))),
                 (None, false) => Some(peer_shell.join(",")),
             };
-            // Arm SSH-CA sshd trust when serving shell (best-effort, loud):
-            // the daemon needs the CA lines + principals entry before cert
-            // logins can land. Never fails the command (no new root rule).
-            #[cfg(feature = "ssh-server")]
-            if shell || shell_only.as_ref().is_some_and(|s| !s.is_empty()) {
-                crate::sshd::arm_ssh_ca_for_serving().await;
-            }
             let daemon = up_daemon.unwrap_or_default();
             // The environment no longer holds the key: main_inner took it
             // before the runtime started (authkey::take_from_env_before_threads).
@@ -2559,38 +2531,8 @@ pub(crate) async fn grant_cmd(
             })?;
         crate::capability::apply_cap_op(&mut store, &hdr, &op, crate::capability::now_secs())
             .context("the grant was refused by the capability store, so it did NOT take. Nothing was written")?;
-        // save_and_list_revoked: persist THEN reconcile (reconciliation
-        // is a property of the write). GATED on authoritative: in shadow
-        // only REPORT what would be removed.
-        let revoked = crate::capability::save_and_list_revoked(&store, &config_dir)
+        crate::capability::save_and_list_revoked(&store, &config_dir)
             .context("save cap store")?;
-        {
-            let authoritative = crate::capability::cap_authoritative();
-            let ak_path = sshkeys::authorized_keys_path();
-            let ak_content = std::fs::read_to_string(&ak_path).unwrap_or_default();
-            // Emit per-device shadow logs for actual-block devices.
-            for device in &revoked {
-                if sshkeys::has_block(&ak_content, device) && !authoritative {
-                    ui::critical(&format!(
-                        "CAP-SHADOW RECONCILE: WOULD remove shell key for '{device}' (cap store denies shell); NOT removing in shadow"
-                    ));
-                }
-            }
-            let new_ak = crate::capability::reconcile_shell_keys(
-                &revoked,
-                &ak_content,
-                authoritative,
-            );
-            if new_ak != ak_content {
-                if let Err(e) = crate::platform::SecretFile::write_str(&ak_path, &new_ak) {
-                    eprintln!("shell-key reconcile: failed to write authorized_keys: {e}");
-                }
-            }
-        }
-    }
-    #[cfg(feature = "ssh-server")]
-    if capability == "shell" {
-        crate::sshd::arm_ssh_ca_for_serving().await;
     }
     if user {
         let names: Vec<String> = device_cert_for(&device)
@@ -2609,7 +2551,7 @@ pub(crate) async fn grant_cmd(
     crate::outln!(
         "granted '{capability}' to '{device}'. {}",
         if capability == "shell" {
-            "OWNER-EQUIVALENT: they can act as you through `tunlion shell`, `tunlion exec` and `tunlion shell --ssh` (for ssh, their key is installed on first connect)."
+            "OWNER-EQUIVALENT: they can act as you through `tunlion shell` and `tunlion exec`."
         } else {
             ""
         }
@@ -2668,11 +2610,8 @@ pub(crate) async fn revoke_cmd(
     // the AUTHORITATIVE capability gate actually denies. The legacy
     // device_set_cap(false) only clears devices.json; it leaves the cap
     // store granting, so under TUNLION_CAP_AUTHORITATIVE the gate keeps
-    // ALLOWing and a re-connect re-installs the shell key (revocation was
-    // a no-op at the gate). apply_cap_op removes the matching grant, so
-    // evaluate() then denies and devices_with_shell_revoked lists this
-    // device; save_and_list_revoked + reconcile_shell_keys then strips
-    // its managed authorized_keys block under authoritative.
+    // ALLOWing (revocation was a no-op at the gate). apply_cap_op removes
+    // the matching grant, so evaluate() then denies.
     if let Ok(Some(user_key)) =
         crate::identity::UserKey::load(&crate::platform::PlatformKeyStore)
     {
@@ -2733,33 +2672,7 @@ pub(crate) async fn revoke_cmd(
                 .try_for_each(|op| crate::capability::apply_cap_op(&mut store, &hdr, op, now));
             match applied {
                 Ok(()) => {
-                    let revoked =
-                        crate::capability::save_and_list_revoked(&store, &config_dir)
-                            .unwrap_or_default();
-                    let authoritative = crate::capability::cap_authoritative();
-                    let ak_path = sshkeys::authorized_keys_path();
-                    let ak_content = std::fs::read_to_string(&ak_path).unwrap_or_default();
-                    for d in &revoked {
-                        if sshkeys::has_block(&ak_content, d) && authoritative {
-                            eprintln!(
-                                "shell-key reconcile (revoke): removing managed key for '{d}' (cap store denies shell)"
-                            );
-                        }
-                    }
-                    let new_ak = crate::capability::reconcile_shell_keys(
-                        &revoked,
-                        &ak_content,
-                        authoritative,
-                    );
-                    if new_ak != ak_content {
-                        if let Err(e) =
-                            crate::platform::SecretFile::write_str(&ak_path, &new_ak)
-                        {
-                            eprintln!(
-                                "shell-key reconcile (revoke): failed to write authorized_keys: {e}"
-                            );
-                        }
-                    }
+                    let _ = crate::capability::save_and_list_revoked(&store, &config_dir);
                 }
                 Err(e) => {
                     eprintln!(
@@ -2769,18 +2682,10 @@ pub(crate) async fn revoke_cmd(
             }
         }
     }
-    if capability == "shell" {
-        sshkeys::remove_authorized_key(&device)?;
-        crate::outln!(
-            "{}",
-            crate::revocation_live::capability_revoke_line(&device, &capability, true)
-        );
-    } else {
-        crate::outln!(
-            "{}",
-            crate::revocation_live::capability_revoke_line(&device, &capability, false)
-        );
-    }
+    crate::outln!(
+        "{}",
+        crate::revocation_live::capability_revoke_line(&device, &capability)
+    );
     if capability == "shell" && crate::daemon_alive().is_some() {
         ui::say(&ui::paint(
             ui::Tone::Dim,

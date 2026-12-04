@@ -66,7 +66,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'cli/tests/*revoke-gates.sh'
-      - 'cli/tests/ssh-ca-gates.sh'
       - 'cli/tests/pty-resume-gates.sh'
       - 'cli/tests/term-restore-gates.sh'
       - 'cli/tests/shell-exit-gates.sh'
@@ -197,7 +196,6 @@ jobs:
           # gates while leaving them indistinguishable from unwired ones. Wiring
           # that a machine cannot see is the thing #249 exists to catch.
           declare -A EXPECT=(
-            [cli/tests/ssh-ca-gates.sh]=8
             # 28: W1-W6 (real two-process warm reuse, explicit cold fallback,
             # -q silence, frozen-peer silence bound, no replay when the daemon
             # dies, and the PTY wait-line timing/erase) joined the 22 that
@@ -304,7 +302,6 @@ jobs:
           case "${{ matrix.shard }}" in
             core-a)
               SHARD_GATES=(
-                cli/tests/ssh-ca-gates.sh
                 cli/tests/exec-gates.sh
                 cli/tests/sync-gates.sh
                 cli/tests/fleet-cert-gates.sh

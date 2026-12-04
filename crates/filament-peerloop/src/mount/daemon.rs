@@ -208,8 +208,8 @@ pub async fn handle_mount(
         return;
     }
 
-    // Bootstrap peer connection info (sshfs authenticates with the managed
-    // key: cert mode is `shell --ssh` only).
+    // Bootstrap peer connection info: pinned host keys and the login. sshfs
+    // authenticates with the user's own ssh keys; tunlion installs none.
     let info = match host.prepare_mount_transport(server, &peer, relay, port).await {
         Ok(info) => info,
         Err(e) => {
@@ -224,11 +224,11 @@ pub async fn handle_mount(
     let mut args: Vec<String> = Vec::new();
 
     // Common SSH options.
+    // BatchMode: the daemon has no terminal, so a key the device does not
+    // accept must fail, not wait on a password prompt nobody can answer.
     args.extend_from_slice(&[
         "-o".into(),
-        format!("IdentityFile={}", info.key_path.display()),
-        "-o".into(),
-        "IdentitiesOnly=yes".into(),
+        "BatchMode=yes".into(),
         "-o".into(),
         format!("UserKnownHostsFile={}", info.known_hosts_path.display()),
         "-o".into(),

@@ -3475,7 +3475,7 @@ fn internal_subcommand_invocations_name_real_verbs() {
     let crate_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/filament-peerloop/src");
     let mut sources = product_sources();
-    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs", "ssh_ca.rs"] {
+    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs"] {
         let path = crate_src.join(rel);
         if let Ok(text) = std::fs::read_to_string(&path) {
             sources.push((format!("peerloop/{rel}"), text));
@@ -6254,7 +6254,7 @@ fn a_same_size_rewrite_is_seen_by_both_caches() {
 // `grant --for`, driven through the command against real stores on disk.
 // The peer is certified by ANOTHER owner key, so `mount` is an ordinary
 // granted capability here (not a scoped default of my own devices), and no
-// test below touches `shell` (which would arm the ssh CA).
+// test below touches `shell`.
 
 /// An owner key in the config dir, and `laptop` certified by someone else.
 fn grant_end_fixture(tag: &str, record: serde_json::Value) -> (std::path::PathBuf, identity::UserKey, identity::DeviceCert) {
@@ -6338,8 +6338,7 @@ fn grant_for_moves_one_end_and_keeps_the_others() {
         json!({"caps": ["transfer", "mount", "shell"], "capExpires": {"shell": now + 1000}, "deniedCaps": []}),
     );
     // Two signed entries for the device: mount for 90 days, and shell bounded
-    // (the approve writer appends its own entry). Only mount is ended,
-    // so nothing arms the ssh CA.
+    // (the approve writer appends its own entry). Only mount is ended.
     assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", now + 90 * 86400).unwrap());
     assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", now + 1000).unwrap());
     run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();

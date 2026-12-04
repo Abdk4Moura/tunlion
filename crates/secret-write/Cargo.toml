@@ -1,8 +1,8 @@
 # secret-write — the safe restricted-file writer, carved out of the CLI's
 # platform module. Atomic write (temp + fsync + rename) with owner-only
 # permissions: chmod 0600 on unix, an icacls per-user DACL on Windows. No app
-# coupling: pure std + Command, so the other trust crates (authkeys-managed,
-# filament-id) and the CLI all share one byte-identical secret writer.
+# coupling: pure std + Command, so the other trust crates (filament-id) and the
+# CLI all share one byte-identical secret writer.
 [package]
 name = "secret-write"
 version = "0.1.4"

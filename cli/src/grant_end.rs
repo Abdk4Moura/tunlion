@@ -231,10 +231,6 @@ pub(crate) async fn grant_end_cmd(device: &str, spec: &str, end: End) -> Result<
     let record_end = record["capExpires"][cap.as_str()].as_u64();
     let earlier = change(record_end, end) == Change::Earlier;
     write_end(&mut FileStores { config_dir }, device, &cap, end, earlier, signed_store.as_deref())?;
-    #[cfg(feature = "ssh-server")]
-    if cap == "shell" {
-        crate::sshd::arm_ssh_ca_for_serving().await;
-    }
     crate::outln!("'{device}' can use '{cap}' on this device {}.", when(end));
     if end.at().is_some() {
         crate::ui::say(&crate::ui::paint(

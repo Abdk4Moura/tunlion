@@ -52,8 +52,6 @@ pub async fn backup_cmd(
     let peer_name = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let mut ssh_cmd = crate::platform::command("ssh");
     ssh_cmd
-        .arg("-o").arg(format!("IdentityFile={}", info.key_path.display()))
-        .arg("-o").arg("IdentitiesOnly=yes")
         .arg("-o").arg(format!("UserKnownHostsFile={}", info.known_hosts_path.display()))
         .arg("-o").arg("GlobalKnownHostsFile=/dev/null")
         .arg("-o").arg("StrictHostKeyChecking=accept-new")
@@ -107,7 +105,7 @@ pub async fn backup_cmd(
             if code == 255 && info.took_fast_path {
                 // Retry with fresh bootstrap.
                 crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
-                let retry = crate::l2::rebootstrap_peer(server, peer, relay, false).await?;
+                let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");
                 if dry_run { cmd.arg("--dry-run"); }
@@ -117,8 +115,6 @@ pub async fn backup_cmd(
                 }
                 let mut ssh_cmd = crate::platform::command("ssh");
                 ssh_cmd
-                    .arg("-o").arg(format!("IdentityFile={}", retry.key_path.display()))
-                    .arg("-o").arg("IdentitiesOnly=yes")
                     .arg("-o").arg(format!("UserKnownHostsFile={}", retry.known_hosts_path.display()))
                     .arg("-o").arg("GlobalKnownHostsFile=/dev/null")
                     .arg("-o").arg("StrictHostKeyChecking=accept-new")
@@ -144,7 +140,13 @@ pub async fn backup_cmd(
                 }
                 cmd.arg(source).arg(format!("{dest_token}:{dest}"));
                 let s = cmd.status()?;
+                if s.code() == Some(255) {
+                    crate::ui::say(&crate::l2::own_key_refusal(peer));
+                }
                 std::process::exit(s.code().unwrap_or(1));
+            }
+            if code == 255 {
+                crate::ui::say(&crate::l2::own_key_refusal(peer));
             }
             bail!("rsync exited with code {code}");
         }

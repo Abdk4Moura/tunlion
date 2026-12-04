@@ -273,19 +273,10 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
         now,
     );
     let owner_key = load_owner_key();
-    // The ordering (key block FIRST, then grants, then the host's SSH hook,
-    // then the record LAST) is the shared service's, not this caller's.
-    store.apply_removal(&plan, owner_key.as_ref(), |name| {
-        // The shell key that a grant installed for `shell --ssh`, by name,
-        // while the name still means this device. Only touched when its block
-        // is there.
-        let authorized_keys =
-            std::fs::read_to_string(crate::sshkeys::authorized_keys_path()).unwrap_or_default();
-        if crate::sshkeys::has_block(&authorized_keys, name) {
-            crate::sshkeys::remove_authorized_key(name)?;
-        }
-        Ok(())
-    })?;
+    // The ordering (key block FIRST, then grants, then the record LAST) is the
+    // shared service's, not this caller's. No ssh hook: tunlion installs no ssh
+    // keys, so there is nothing in authorized_keys to take back.
+    store.apply_removal(&plan, owner_key.as_ref(), |_| Ok(()))?;
     // The service writes caps.json through the same file but not the CLI's
     // process-local read cache.
     crate::capability::invalidate_cap_cache();
@@ -518,8 +509,7 @@ pub(crate) async fn apply_reconfigure(
 /// floor; they widen nothing. Mirrors the genesis block `Cmd::Grant` was the
 /// sole (accidental) seeder of. Each half is seeded independently so a store
 /// missing only one is healed. Returns true when the store changed. Persisted
-/// with `save_cap_store` (a plain write, no reconcile): seeding grants no ssh
-/// access and must not trigger the authorized_keys reconciler.
+/// with `save_cap_store` (a plain write): seeding grants no ssh access.
 pub(crate) fn ensure_self_genesis_header(
     config_dir: &std::path::Path,
     user_key: &crate::identity::UserKey,

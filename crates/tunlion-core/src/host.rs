@@ -1060,9 +1060,6 @@ impl RecvDaemon for CoreDaemon {
     ) -> anyhow::Result<()> {
         anyhow::bail!("subnet forwarding is not served by this core profile")
     }
-    fn configure_sshd_overlay(&mut self, _v6: &str, _v4: &str) -> anyhow::Result<()> {
-        anyhow::bail!("sshd overlay is not served by this core profile")
-    }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()
     }

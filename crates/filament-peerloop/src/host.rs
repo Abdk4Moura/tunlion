@@ -234,15 +234,15 @@ pub enum StorageFailure {
     Permission,
 }
 
-/// How to reach a peer with sshfs, as the host resolved it: managed key paths,
-/// the bootstrap result and the optional L3 destination. The mount handler owns
+/// How to reach a peer with sshfs, as the host resolved it: the pinned host
+/// keys, the bootstrap result and the optional L3 destination. sshfs
+/// authenticates with the user's own ssh keys; tunlion installs none. The mount handler owns
 /// the argv; this is only the machine's answer about where the peer is.
 #[derive(Clone, Debug)]
 pub struct MountTransport {
     pub login: String,
     pub host: String,
     pub rport: u16,
-    pub key_path: PathBuf,
     pub known_hosts_path: PathBuf,
     /// `login@<device>.<mesh>` when an L3 path is proven reachable; `None` falls back
     /// to the L2 ProxyCommand.
@@ -473,15 +473,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn ssh_host_pubkeys(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Install the tunlion-managed block for `device` in this user's
-    /// authorized_keys.
-    ///
-    /// HOST-BOUND: it writes `$HOME/.ssh`. A host that does not implement it
-    /// REFUSES, and the receiving loop sends the peer an install-failed refusal
-    /// instead of an ack.
-    fn install_authorized_key(&self, _device: &str, _pubkey: &str) -> Result<(), String> {
-        Err("this host does not manage ssh authorized_keys".to_string())
-    }
     /// Restore the auto-restore mounts this host recorded.
     ///
     /// HOST-BOUND: each mount is a FUSE/WinFsp device the host creates. A host
@@ -505,7 +496,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn remove_mount(&self, _local: &str) -> Result<(), String> {
         Err("this host does not support mounts".to_string())
     }
-    /// Resolve everything sshfs needs to reach `peer` (managed key, pinned host
+    /// Resolve everything sshfs needs to reach `peer` (pinned host
     /// key, bootstrap/cache, optional L3 destination).
     ///
     /// HOST-BOUND: this establishes/uses a peer link and reads the key store.
@@ -1130,9 +1121,6 @@ mod tests {
         // Not permissive: every feature hook that could claim success refuses
         // with a reason a caller can print, and the yes/no questions answer no.
         assert!(host.ssh_host_pubkeys().is_empty());
-        assert!(host
-            .install_authorized_key("dev", "ssh-ed25519 AAAA")
-            .is_err());
         assert!(!host.is_mount_point("/tmp/m"));
         assert!(host.remove_mount("/tmp/m").is_err());
         let restored = host.restore_mounts("srv", false).await;

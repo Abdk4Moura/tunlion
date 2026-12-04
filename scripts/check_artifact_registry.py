@@ -56,7 +56,6 @@ UNWIRED_REQUIRED = {
     "cli/tests/live-pairing-gate.sh",
     "cli/tests/live-wire-check.sh",
     "cli/tests/natprobe-test.sh",
-    "cli/tests/ssh-gates.sh",
     "cli/tests/transport-gates.sh",
     "deploy/monitor/test-memory-pressure-monitor.py",
 }

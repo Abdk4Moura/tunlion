@@ -307,8 +307,6 @@ pub async fn mount_cmd(
     // Build the sshfs command.
     let build_sshfs = |info: &crate::l2::PeerSshInfo, use_l3: bool| -> std::process::Command {
         let mut cmd = crate::platform::command("sshfs");
-        cmd.arg("-o").arg(format!("IdentityFile={}", info.key_path.display()));
-        cmd.arg("-o").arg("IdentitiesOnly=yes");
         cmd.arg("-o").arg(format!("UserKnownHostsFile={}", info.known_hosts_path.display()));
         cmd.arg("-o").arg("GlobalKnownHostsFile=/dev/null");
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
@@ -362,7 +360,7 @@ pub async fn mount_cmd(
                 let code = s.code().unwrap_or(1);
                 if code == 255 && info.took_fast_path {
                     crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
-                    let retry = crate::l2::rebootstrap_peer(server, peer, relay, false).await?;
+                    let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                     let mut cmd = build_sshfs(&retry, true);
                     cmd.arg(&local_path);
                     if read_only { cmd.arg("-o").arg("ro"); }
@@ -370,7 +368,13 @@ pub async fn mount_cmd(
                         for opt in opts.split(',') { cmd.arg("-o").arg(opt.trim()); }
                     }
                     let s = cmd.status()?;
+                    if s.code() == Some(255) {
+                        crate::ui::say(&crate::l2::own_key_refusal(peer));
+                    }
                     std::process::exit(s.code().unwrap_or(1));
+                }
+                if code == 255 {
+                    crate::ui::say(&crate::l2::own_key_refusal(peer));
                 }
                 bail!("sshfs exited with code {code}");
             }

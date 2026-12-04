@@ -14,7 +14,7 @@ import sys
 # Top-level keys of the preflight document and of an error envelope.
 KEYS = {
     "identity", "role", "kind", "server", "signaling", "ice", "interfaces",
-    "sshd_ca", "history", "daemon", "lan", "ok", "verb", "error",
+    "history", "daemon", "lan", "ok", "verb", "error",
 }
 KINDS = {"tunlion-doctor-preflight", "tunlion-doctor-probe", "tunlion-doctor-repeat"}
 CODES = {
