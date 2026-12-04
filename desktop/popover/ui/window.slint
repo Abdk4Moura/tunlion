@@ -1040,7 +1040,7 @@ export component AppWindow inherits Window {
                 padding-top: Space.s4;
                 padding-bottom: Space.s4;
                 spacing: Space.s2;
-                opacity: root.banner != 0 ? 0.45 : 1;
+                opacity: root.banner != 0 ? 0.6 : 1;
                 // Find: filters the list now; the palette comes later.
                 Rectangle {
                     height: 30px;
@@ -1250,7 +1250,8 @@ export component AppWindow inherits Window {
                             padding: Space.s24;
                             spacing: 0px;
                             alignment: start;
-                            opacity: root.banner != 0 ? 0.45 : 1;
+                            // Dimmed, still readable: 0.6 keeps text above 4.5:1 in both themes.
+                            opacity: root.banner != 0 ? 0.6 : 1;
 
                             // Requests.
                             if root.sel == "requests": VerticalLayout {
