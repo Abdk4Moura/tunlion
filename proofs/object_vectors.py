@@ -478,8 +478,8 @@ def samples():
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
     add("answer-allow", "answer", {"request": rq, "scope": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                                            "target": ["service", POP_PUB, "jellyfin"],
-                                                           "until": NOW + 2 * DAY}, "at": NOW + 600}, (POP, POP_PUB))
-    add("answer-decline", "answer", {"request": rq, "at": NOW + 600}, (PK1, PK1_PUB))
+                                                           "until": NOW + 2 * DAY}, "at": NOW + 60}, (POP, POP_PUB))
+    add("answer-decline", "answer", {"request": rq, "at": NOW + 60}, (PK1, PK1_PUB))
     prev = ZERO
     for i, (subj, verb, outcome) in enumerate([(MAC_PUB, "shell", "allowed"), (ANA_PUB, "files", "allowed"),
                                                 (X1_PUB, "shell", "refused")]):
