@@ -33,7 +33,7 @@ def args(state_dir, **kw):
     a = argparse.Namespace(state_dir=state_dir, size=3, max_leases=5, max_leases_per_day=20, max_inflight=2,
                            lease_minutes=330, replace_margin_min=35, drain_margin_min=8, stagger_min=40,
                            breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dovm",
-                           exclude="^$", json=False, prewarm=1)
+                           exclude="^$", json=False, prewarm=1, ci_group="ci")
     for k, v in kw.items():
         setattr(a, k, v)
     return a
@@ -431,6 +431,92 @@ class PoolModeTests(unittest.TestCase):
         self.p.lease_tick()
         self.assertEqual(len(self.provisioned), 1)
         self.assertEqual(self.p.s["mode"], "normal")
+
+
+def identity_zip(device_id):
+    import io
+    import zipfile
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr("device-id", device_id + "\n")
+    return b.getvalue()
+
+
+R1 = "68b3e6026428b5fa" + "c" * 48
+R2 = "b64b7d62fcf2d862" + "d" * 48
+
+
+class PoolFindWorkerTests(unittest.TestCase):
+    """A lease is the device its own run names by key, redeemed into the CI
+    group: never a device picked by name."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.p = pool.Pool(args(self.tmp))
+        self.arts = {"7": [{"name": "lease-identity-L1", "id": 11}]}
+        self.blobs = {11: identity_zip(R1[:16])}
+        self.keys = {"keys": [
+            {"key_id": "k1", "groups": ["ci"], "revoked": False, "expired": False, "expires": time.time() + 999,
+             "devices": [R1, R2]},
+            {"key_id": "k2", "groups": ["ci2"], "revoked": False, "expired": False, "expires": time.time() + 999,
+             "devices": ["ee" * 32]},
+        ]}
+        self.execs = []
+
+        def fake_run(argv, timeout=30, input=None, env=None):
+            if argv[:3] == ["tunlion", "keys", "--json"]:
+                return 0, json.dumps(self.keys), ""
+            if argv[:2] == ["tunlion", "exec"]:
+                self.execs.append(argv[2])
+                return 0, "", ""
+            if argv[:2] == ["tunlion", "devices"]:
+                raise AssertionError("names must not be consulted")
+            return 1, "", "unexpected"
+        self.orig = (pool.run, pool.gh_api, pool.gh_bytes)
+        pool.run = fake_run
+        pool.gh_api = lambda path, **kw: {"artifacts": self.arts.get(path.split("/")[2], [])}
+        pool.gh_bytes = lambda path, timeout=60: self.blobs.get(int(path.split("/")[2]))
+        self.addCleanup(lambda: setattr(pool, "run", self.orig[0]) or setattr(pool, "gh_api", self.orig[1])
+                        or setattr(pool, "gh_bytes", self.orig[2]))
+
+    def test_takes_the_device_its_run_names_by_key(self):
+        self.assertEqual(self.p.find_worker("L1", "7"), R1)
+        self.assertEqual(self.execs, [R1])
+
+    def test_no_artifact_yet_means_not_serving_and_nothing_is_probed(self):
+        self.assertIsNone(self.p.find_worker("L2", "8"))
+        self.assertEqual(self.execs, [])
+
+    def test_another_lease_s_artifact_name_is_not_taken(self):
+        self.arts["7"] = [{"name": "lease-identity-L9", "id": 11}]
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+
+    def test_a_device_redeemed_under_another_group_s_key_is_refused(self):
+        self.blobs[11] = identity_zip("ee" * 8)
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+        self.assertEqual(self.execs, [])
+
+    def test_a_revoked_or_expired_key_does_not_vouch(self):
+        self.keys["keys"][0]["revoked"] = True
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+        self.keys["keys"][0]["revoked"] = False
+        self.keys["keys"][0]["expires"] = time.time() - 1
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+
+    def test_an_ambiguous_prefix_picks_nothing(self):
+        self.keys["keys"][0]["devices"].append(R1[:16] + "f" * 48)
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+
+    def test_a_worker_already_in_use_is_not_taken_again(self):
+        self.p.s["leases"]["other"] = lease(1, worker=R1)
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+
+    def test_a_malformed_claim_is_refused(self):
+        self.blobs[11] = identity_zip("not-hex")
+        self.assertIsNone(self.p.find_worker("L1", "7"))
+        self.blobs[11] = b"not a zip"
+        self.assertIsNone(self.p.find_worker("L1", "7"))
 
 
 if __name__ == "__main__":
