@@ -27,6 +27,16 @@ impl RecvLoop<'_> {
             .and_then(|l| crate::lan_glue::hello_identity(l).map(|n| (n.to_string(), !l.trusted)));
         match (conn.lan.clone(), who) {
             (Some(svc), Some((name, sibling))) => {
+                // Answer a sibling once per link: our own hello may have
+                // reached it before it had proven us, and been dropped.
+                if sibling && conn.lan_hello_answered.insert(pid.clone()) {
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let hello = svc.hello_json();
+                        tokio::spawn(async move {
+                            let _ = t.send_control(&hello).await;
+                        });
+                    }
+                }
                 let (host, v, pid) = (host.clone(), v.clone(), pid.clone());
                 store_lane.write(move || {
                     let paired = sibling
