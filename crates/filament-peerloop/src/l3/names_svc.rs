@@ -321,12 +321,20 @@ fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
     search.to_vec()
 }
 
-/// Does `label` resolve anywhere else on this host: as an absolute name, or
-/// under one of the host's own search domains (the mesh name excluded)? Asked
-/// through the system resolver, so each form goes where the host's own
-/// lookups for it go (split DNS, the hosts file, LLMNR).
+/// Does `label` resolve anywhere else on this host: as a single-label name
+/// in the upstream DNS, or under one of the host's own search domains (the
+/// mesh excluded)? The search forms are asked through the system resolver, so
+/// each goes where the host's own lookups for it go (split DNS, the hosts
+/// file). The single-label form is asked of the upstream servers directly:
+/// systemd-resolved answers every single-label lookup with a temporary
+/// failure, which would never settle. The hosts file is checked separately.
 fn check_elsewhere(label: &str, search: &[String], mesh: Option<&str>) -> Upstream {
-    let verdicts: Vec<Upstream> = dns::shadow_queries(label, search, mesh).iter().map(|n| system_lookup(&format!("{n}."))).collect();
+    let (servers, _) = read_resolv_conf();
+    let mut forms = dns::shadow_queries(label, search, mesh).into_iter();
+    let root = forms.next().unwrap_or_default();
+    let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &servers)).collect();
+    let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
+    verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
     dns::fold_verdicts(&verdicts)
 }
 
