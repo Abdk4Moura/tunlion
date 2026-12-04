@@ -865,14 +865,14 @@ simpler.
   - **Label.** Derived from the mesh root (the genesis credential's
     fingerprint), in base32. It changes only with a new identity (a new
     genesis, section 16); adding or removing credentials does not change it.
-  - **Length and collisions.** At least 10 characters (50 bits), at most the
-    whole fingerprint. The first mesh to publish a prefix keeps it; a later
+  - **Length and collisions.** 10 characters (50 bits), owner-decided,
+    lengthened only on a collision, up to the whole fingerprint. The first mesh to publish a prefix keeps it; a later
     collider gets the next length. The label users see is the one the service
     confirmed, never one computed locally from a fingerprint. Residual: the
     fingerprint is public (join codes, mesh IDs), so squatting a chosen
     10-character prefix costs about 2^50 key generations, roughly 13 GPU-days.
-    The squatter gains the short label (confusion), never access. Whether to
-    start at 16 characters (80 bits) is with the owner.
+    The squatter gains the short label (confusion or denial of service), never
+    access. The owner accepts this residual.
   - **Who may publish.** A request signed by any live owner credential,
     carrying the chain from the genesis (Genesis plus the CredAdd and CredRm
     objects that make that credential live). The service verifies the chain

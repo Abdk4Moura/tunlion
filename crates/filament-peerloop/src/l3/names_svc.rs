@@ -308,10 +308,30 @@ fn save_checked(path: &std::path::Path, checked: &BTreeMap<String, (Upstream, u6
         .collect();
     if let Ok(text) = serde_json::to_string(&v) {
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
+        if write_owner_only(&tmp, text.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+/// Write a state file only its owner can read or write, whatever the umask:
+/// the device names it holds are this mesh's business.
+fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(bytes)
 }
 
 /// Names the hosts file gives.
@@ -590,6 +610,25 @@ mod tests {
 
     /// After a crash, our own `b.<mesh>` may still be on the search list: it
     /// never makes the mesh name look taken.
+    /// The verdict cache is owner-only even under a permissive umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_verdict_cache_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("names-cache-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("names-checked.json");
+        let old = unsafe { libc::umask(0) };
+        let mut c = BTreeMap::new();
+        c.insert("dovm".to_string(), (Upstream::Absent, 1));
+        save_checked(&path, &c);
+        unsafe { libc::umask(old) };
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(load_checked(&path).get("dovm"), Some(&(Upstream::Absent, 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn our_own_stale_search_domain_never_counts() {
         let doms = vec!["b.lab".to_string(), "corp.example".to_string()];

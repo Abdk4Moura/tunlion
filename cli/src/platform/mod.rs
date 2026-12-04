@@ -5,6 +5,8 @@ pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;
 mod control;
+mod hosts_grant;
+pub(crate) use hosts_grant::remove_old_hosts_grant;
 mod install_source;
 mod locks;
 mod process;

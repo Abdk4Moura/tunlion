@@ -25,39 +25,6 @@ use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
 
-/// The `setfacl` entry earlier versions added for the daemon user on
-/// /etc/hosts, if it is still there: removed (one sudo prompt at a terminal),
-/// or the command to remove it.
-#[cfg(target_os = "linux")]
-fn remove_old_hosts_grant() {
-    let Ok(user) = std::env::var("USER") else { return };
-    if user == "root" {
-        return;
-    }
-    let Ok(out) = crate::platform::command("getfacl").args(["-cp", "/etc/hosts"]).output() else { return };
-    if !old_hosts_grant(&String::from_utf8_lossy(&out.stdout), &user) {
-        return;
-    }
-    let cmd = format!("sudo setfacl -x u:{user} /etc/hosts");
-    use std::io::IsTerminal as _;
-    let removed = std::io::stdin().is_terminal()
-        && crate::platform::command("sudo")
-            .args(["setfacl", "-x", &format!("u:{user}"), "/etc/hosts"])
-            .status()
-            .is_ok_and(|s| s.success());
-    if removed {
-        println!("removed the old /etc/hosts write grant for {user} (device names no longer use the hosts file)");
-    } else {
-        println!("note: device names no longer use /etc/hosts; remove the old write grant:\n    {cmd}");
-    }
-}
-
-/// Does `getfacl -cp` output hold a named-user entry for `user`? Pure.
-#[cfg(target_os = "linux")]
-pub(crate) fn old_hosts_grant(getfacl: &str, user: &str) -> bool {
-    getfacl.lines().any(|l| l.trim().starts_with(&format!("user:{user}:")))
-}
-
 pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     // Who owns this file decides what `update` may do, and it is decided
     // before any network call: a package-manager install is never written
@@ -310,8 +277,9 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     }
     // Earlier versions granted this user write on /etc/hosts for device
     // names, which no longer live there: take that grant back.
-    #[cfg(target_os = "linux")]
-    remove_old_hosts_grant();
+    if let Some(line) = crate::platform::remove_old_hosts_grant() {
+        ui::say(&line);
+    }
     // Reload a running daemon onto the new binary with no manual restart. A
     // supervised daemon (systemd) takes the graceful SIGTERM path - which cleanly
     // closes the QUIC links so peers re-establish and L3 recovers - and its
@@ -554,15 +522,6 @@ fn managed_install(found: &Detection, action: UpdateAction, check_only: bool, be
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_old_hosts_grant_is_recognised() {
-        let acl = "user::rw-\nuser:kabir:rw-\ngroup::r--\nmask::rw-\nother::r--\n";
-        assert!(super::old_hosts_grant(acl, "kabir"));
-        assert!(!super::old_hosts_grant(acl, "kab"));
-        assert!(!super::old_hosts_grant("user::rw-\ngroup::r--\n", "kabir"));
-    }
-
     use super::*;
 
     fn daemon(supervisor: Supervisor, flags: Option<&[&str]>) -> OldDaemon {
