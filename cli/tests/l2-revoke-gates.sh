@@ -169,7 +169,7 @@ if [ "$expose_rc" != 0 ] || ! tail -3 "$WORK/counter2.out" | grep -q "TICK-"; th
   bad "gateD: the shared port never streamed to charlie (expose rc $expose_rc), the rest proves nothing"
   tail -3 "$WORK/expose.out" "$WORK/fwd2.log"
 else
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --off >"$WORK/unexpose.out" 2>&1
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --off --yes >"$WORK/unexpose.out" 2>&1
   unexpose_rc=$?
   sleep "$GRACE"
   withdrawn_after=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)

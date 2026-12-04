@@ -223,8 +223,8 @@ fi
 # Gate E (warm `tunlion ssh` under 5 s with a synthetic L3-down peer) is
 # retired: `tunlion ssh` is now `shell --ssh`, its fixture skipped the L3 branch
 # it meant to exercise (TUNLION_NO_L3_SSH), and it wrote the runner's real
-# /etc/hosts, which bare names no longer go through. Warm shell bootstrap time
-# is send-warm-gates' and the l2 suites'.
+# /etc/hosts, which bare names no longer go through. No gate times a warm
+# `shell --ssh` bootstrap any more.
 
 # ========================================================================= sum =
 echo
