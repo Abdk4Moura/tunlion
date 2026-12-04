@@ -162,11 +162,11 @@ c_forward() {
   x $L <<<'(tunlion forward server:2222 --lport 12222 > fwd.log 2>&1 &) ; sleep 6
 exec 3<>/dev/tcp/127.0.0.1/12222 && timeout 8 head -c 20 <&3' | keep 'SSH-2.0'
 }
-c_expose_mesh() {  # server publishes a port; third reaches server.mesh through the local proxy
+c_expose_mesh() {  # server publishes a port; third reaches server by name through the local proxy
   x $S <<<'tunlion expose 2222' || return 1
   sleep 3
   x $L <<<'tok=$(cat ~/.config/tunlion/proxy.token 2>/dev/null); test -n "$tok" || { echo "no proxy token"; exit 1; }
-curl -s -m 10 --socks5-hostname "u:$tok@127.0.0.1:1080" telnet://server.mesh:2222 </dev/null | head -c 20' | keep 'SSH-2.0'
+curl -s -m 10 --socks5-hostname "u:$tok@127.0.0.1:1080" telnet://server:2222 </dev/null | head -c 20' | keep 'SSH-2.0'
 }
 c_member_reach() { # two members of laptop's devices reach each other
   local r; r=$(x $T <<<'tunlion reach server 2>&1'); echo "$r"
@@ -344,7 +344,7 @@ cell C08 cli-cli "exec refused before grant (exit 4)"       c_exec_denied
 cell C09 cli-cli "exec argv, --shell, exit status, cwd/env" c_exec
 cell C10 cli-cli "shell (pty)"                              c_shell_pty
 cell C11 cli-cli "forward a port"                           c_forward
-cell C12 cli-cli "expose, reach <dev>.mesh via proxy"       c_expose_mesh
+cell C12 cli-cli "expose, reach <dev> via proxy"            c_expose_mesh
 cell C13 cli-cli "member to member reach and send"          c_member_reach
 cell C14 cli-cli "overlay address"                          c_overlay_addr
 cell C15 cli-cli "mount"                                    c_mount

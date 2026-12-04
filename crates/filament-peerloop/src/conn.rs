@@ -1288,6 +1288,11 @@ impl Conn {
         self.access_cache = cache;
     }
 
+    /// The receive loop's access-store cache (cheap to clone: shared state).
+    pub fn access_cache(&self) -> &crate::access_store::SharedAccessStore {
+        &self.access_cache
+    }
+
     pub fn is_peer_cut(&self, device_pub: &[u8; 32]) -> bool {
         self.access_cache.is_peer_cut(device_pub)
     }

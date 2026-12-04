@@ -517,6 +517,7 @@ async fn session_survives_detach_and_reattaches_with_replay() {
         None,
         false,
         None,
+        None,
     )
     .await
     .expect("spawn");
@@ -602,6 +603,7 @@ async fn natural_session_exit_runs_the_installed_end_cleanup_once() {
         None,
         false,
         None,
+        None,
     )
     .await
     .expect("spawn");
@@ -655,6 +657,7 @@ async fn reattach_with_resume_from_replays_only_what_was_missed() {
         guard,
         None,
         false,
+        None,
         None,
     )
     .await
@@ -727,6 +730,7 @@ async fn reattach_preserves_terminal_mode_bytes_without_injecting_resets() {
             "xterm-256color",
             argv,
             PtyGuard::try_acquire().expect("slot"), None, false, None,
+            None,
         ).await.expect("spawn");
         tokio::time::timeout(Duration::from_secs(5), async {
             while ta.bytes_for(sid_a).len() < before.len() {
@@ -988,4 +992,252 @@ async fn warm_reuse_client_first_link_passes_on_open_ack() {
     mux.on_frame(sid, Bytes::new()).await;
     drop(client);
     s.await.expect("serve task panicked");
+}
+
+/// Spawn a real `cat` session under `id` for the eviction tests.
+async fn cat_session(sessions: &Arc<PtySessions>, id: &str, sid: u32) -> PtySessionHandle {
+    cat_session_for(sessions, id, sid, None).await
+}
+
+/// [`cat_session`] for a peer with a device key.
+async fn cat_session_for(
+    sessions: &Arc<PtySessions>,
+    id: &str,
+    sid: u32,
+    idev: Option<[u8; 32]>,
+) -> PtySessionHandle {
+    let guard = PtyGuard::try_acquire().expect("slot");
+    spawn_pty_session(
+        sessions.clone(),
+        id.to_string(),
+        CapTransport::new(),
+        sid,
+        80,
+        24,
+        "xterm-256color",
+        vec!["/bin/cat".to_string()],
+        guard,
+        idev,
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn")
+}
+
+#[test]
+fn eviction_counts_are_the_per_peer_cap_and_one_slot() {
+    use super::pty_session::{Eviction, MAX_DETACHED_PER_PEER, evictions_due};
+    assert_eq!(evictions_due(0, Eviction::PerPeerCap), 0);
+    assert_eq!(evictions_due(MAX_DETACHED_PER_PEER, Eviction::PerPeerCap), 0);
+    assert_eq!(evictions_due(MAX_DETACHED_PER_PEER + 3, Eviction::PerPeerCap), 3);
+    assert_eq!(evictions_due(0, Eviction::ForSlot), 0);
+    assert_eq!(evictions_due(5, Eviction::ForSlot), 1);
+}
+
+/// #927: shells whose terminals went away without a goodbye are bounded per
+/// peer. Beyond `MAX_DETACHED_PER_PEER` the OLDEST detached ones end (and free
+/// their global slot before the call returns); attached sessions and another
+/// peer's detached sessions are never touched (the negative controls).
+#[tokio::test]
+async fn detached_sessions_are_bounded_per_peer_oldest_first() {
+    use super::pty_session::{Eviction, MAX_DETACHED_PER_PEER};
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let extra = 2;
+    let mut mine = Vec::new();
+    for n in 0..MAX_DETACHED_PER_PEER + extra {
+        let id = format!("phone\u{1}gone-{n}");
+        let h = cat_session(&sessions, &id, L2_SID_BASE | (40 + n as u32)).await;
+        h.detach();
+        // Distinct, ordered detach times.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        mine.push((id, h));
+    }
+    // Controls: one ATTACHED session of the same peer, and a detached session
+    // of ANOTHER peer, older than all of them would be if order were global.
+    let attached = cat_session(&sessions, "phone\u{1}live", L2_SID_BASE | 60).await;
+    let other = cat_session(&sessions, "laptop\u{1}gone", L2_SID_BASE | 61).await;
+    other.detach();
+    let before = LIVE_PTYS.load(Ordering::SeqCst);
+
+    let ended = sessions
+        .evict_detached("phone\u{1}new", Eviction::PerPeerCap)
+        .await;
+    assert_eq!(ended, extra, "only the excess over the per-peer cap ends");
+    assert_eq!(
+        LIVE_PTYS.load(Ordering::SeqCst),
+        before - extra,
+        "their global slots are free when the call returns"
+    );
+    for (n, (id, h)) in mine.iter().enumerate() {
+        let gone = sessions.get_live(id).await.is_none();
+        assert_eq!(gone, n < extra, "{id}: the OLDEST detached sessions end first");
+        assert_eq!(h.is_dead(), n < extra, "{id}");
+    }
+    assert!(sessions.get_live("phone\u{1}live").await.is_some(), "an attached shell is never evicted");
+    assert!(!attached.is_dead());
+    assert!(sessions.get_live("laptop\u{1}gone").await.is_some(), "another peer's shell is never evicted");
+
+    // A full cap takes exactly one more, the oldest remaining.
+    assert_eq!(sessions.evict_detached("phone\u{1}new", Eviction::ForSlot).await, 1);
+    assert!(sessions.get_live(&mine[extra].0).await.is_none());
+    assert!(sessions.get_live(&mine[extra + 1].0).await.is_some());
+    // The other peer cannot be made to give anything up by this peer.
+    assert_eq!(sessions.evict_detached("phone\u{1}new", Eviction::ForSlot).await, 1);
+    assert!(sessions.get_live("laptop\u{1}gone").await.is_some());
+
+    for (_, h) in &mine {
+        h.end();
+    }
+    attached.end();
+    other.end();
+    for h in mine.iter().map(|(_, h)| h).chain([&attached, &other]) {
+        assert!(h.wait_ended(Duration::from_secs(3)).await);
+    }
+}
+
+/// A reattached session is no longer detached, so it is never evicted.
+#[tokio::test]
+async fn a_reattached_session_leaves_the_eviction_pool() {
+    use super::pty_session::Eviction;
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let h = cat_session(&sessions, "phone\u{1}back", L2_SID_BASE | 70).await;
+    h.detach();
+    assert!(h.detached_since().is_some());
+    h.attach(CapTransport::new(), L2_SID_BASE | 71, None);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(h.detached_since().is_none(), "an attach clears the mark");
+    assert_eq!(sessions.evict_detached("phone\u{1}other", Eviction::ForSlot).await, 0);
+    assert!(!h.is_dead());
+    h.end();
+    assert!(h.wait_ended(Duration::from_secs(3)).await);
+}
+
+/// #927 review S2: an ending session must not delete a NEWER session that
+/// reused its key. The race: an explicit close forgets the id, the client
+/// reopens the same (named) session at once, and only then does the old
+/// session's task finish and clean up after itself.
+#[tokio::test]
+async fn an_ending_session_never_removes_the_session_that_reused_its_key() {
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let old = cat_session(&sessions, "phone\u{1}named", L2_SID_BASE | 80).await;
+    // pty-close: end it and forget the id at once (what `forget` does).
+    old.end();
+    sessions.remove("phone\u{1}named").await;
+    // The same named session reopens before the old task has finished.
+    let new = cat_session(&sessions, "phone\u{1}named", L2_SID_BASE | 81).await;
+    assert!(old.wait_ended(Duration::from_secs(3)).await, "the old session ended");
+    let live = sessions
+        .get_live("phone\u{1}named")
+        .await
+        .expect("the new session is still in the store after the old one cleaned up");
+    assert!(!live.is_dead());
+    assert!(!new.is_dead());
+    // Control: the new session's own end still removes it.
+    new.end();
+    assert!(new.wait_ended(Duration::from_secs(3)).await);
+    assert!(sessions.get_live("phone\u{1}named").await.is_none());
+}
+
+/// #927 review S1: cutting a device (frozen or removed in the access store)
+/// ends ALL of its sessions at once, attached or detached. Control: another
+/// device's detached session survives.
+#[tokio::test]
+async fn cutting_a_device_ends_all_its_sessions_and_no_others() {
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let sessions = PtySessions::new();
+    let cut = [9u8; 32];
+    let other = [8u8; 32];
+    let attached = cat_session_for(&sessions, "bravo\u{1}a", L2_SID_BASE | 90, Some(cut)).await;
+    let detached = cat_session_for(&sessions, "bravo\u{1}d", L2_SID_BASE | 91, Some(cut)).await;
+    detached.detach();
+    let survivor = cat_session_for(&sessions, "charlie\u{1}d", L2_SID_BASE | 92, Some(other)).await;
+    survivor.detach();
+
+    assert_eq!(sessions.end_device(&cut).await, 2);
+    assert!(attached.wait_ended(Duration::from_secs(3)).await, "the attached session ended");
+    assert!(detached.wait_ended(Duration::from_secs(3)).await, "the detached session ended");
+    assert!(sessions.get_live("bravo\u{1}a").await.is_none());
+    assert!(sessions.get_live("bravo\u{1}d").await.is_none());
+    assert!(!survivor.is_dead(), "another device's detached session survives");
+    assert!(sessions.get_live("charlie\u{1}d").await.is_some());
+    survivor.end();
+    assert!(survivor.wait_ended(Duration::from_secs(3)).await);
+}
+
+/// #927 review S1: the session's own ticker reads the access store's cut set,
+/// so a cut that reaches the store but not the link teardown still ends the
+/// session within one recheck. Control: an uncut session keeps running.
+#[tokio::test]
+async fn the_session_ticker_ends_a_device_cut_in_the_access_store() {
+    let _slot_guard = PTY_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/bin/cat").exists() {
+        return;
+    }
+    let store = filament_peerloop::access_store::SharedAccessStore::new();
+    let cut = [7u8; 32];
+    store.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Active(
+        std::iter::once(cut).collect(),
+    ));
+    let sessions = PtySessions::new();
+    let spawn = |id: &'static str, sid: u32, dk: [u8; 32]| {
+        let sessions = sessions.clone();
+        let store = store.clone();
+        async move {
+            let guard = PtyGuard::try_acquire().expect("slot");
+            spawn_pty_session(
+                sessions,
+                id.to_string(),
+                CapTransport::new(),
+                sid,
+                80,
+                24,
+                "xterm-256color",
+                vec!["/bin/cat".to_string()],
+                guard,
+                Some(dk),
+                false,
+                None,
+                Some(store),
+            )
+            .await
+            .expect("spawn")
+        }
+    };
+    let gone = spawn("frozen\u{1}s", L2_SID_BASE | 95, cut).await;
+    gone.detach();
+    let kept = spawn("fine\u{1}s", L2_SID_BASE | 96, [6u8; 32]).await;
+    kept.detach();
+    // One recheck interval (5 s default) plus slack.
+    let bound = crate::revoke_recheck_interval() + Duration::from_secs(3);
+    assert!(gone.wait_ended(bound).await, "the cut device's detached shell ended within one tick");
+    assert!(!kept.is_dead(), "an uncut device's detached shell is untouched");
+    kept.end();
+    assert!(kept.wait_ended(Duration::from_secs(3)).await);
 }

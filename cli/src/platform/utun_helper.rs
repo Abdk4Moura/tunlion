@@ -145,7 +145,7 @@ fn install_command(exe: &Path, owner: u32) -> String {
 /// Exactly what installing does, for the prompt and for non-interactive runs.
 fn plan(exe: &Path, owner: u32) -> Vec<String> {
     vec![
-        "The network helper gives this Mac a kernel overlay (every app reaches .mesh addresses) \
+        "The network helper gives this Mac a kernel overlay (every app reaches devices by name) \
          while the daemon runs as you. Installing it runs, as root:"
             .into(),
         format!(

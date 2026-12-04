@@ -121,6 +121,11 @@ pub struct PtySpawnSpec {
     pub argv: Vec<String>,
     pub device_pub: Option<[u8; 32]>,
     pub admitted_via_ceiling: bool,
+    /// The receive loop's access-store cut set, re-read by the live session
+    /// on every recheck: a device frozen or removed there loses its shell,
+    /// attached or detached. `None` where no store applies (an agreement
+    /// session has its own lifetime).
+    pub access_cut: Option<crate::access_store::SharedAccessStore>,
 }
 
 #[async_trait]
@@ -156,6 +161,34 @@ pub trait PtyBackend: Send + Sync {
     fn shell_argv(&self, shell_user: &Option<String>) -> Vec<String>;
     /// The host's user-drop explanation is empty when the drop can run.
     fn user_drop_available(&self, shell_user: &Option<String>) -> bool;
+    /// Bound the DETACHED sessions of `session_id`'s device scope
+    /// ([`l2::pty_session_scope`]) before a fresh spawn for it, ending the
+    /// oldest detached ones first. [`Eviction::PerPeerCap`] ends them until
+    /// fewer than [`l2::MAX_DETACHED_PER_PEER`] remain; [`Eviction::ForSlot`]
+    /// ends the single oldest one because the process-wide cap is full.
+    /// Returns how many ended, and returns only once their PTY slots are free,
+    /// so a reservation right after it can succeed.
+    ///
+    /// REQUIRED, deliberately: a host that keeps no detached sessions answers
+    /// 0, but one that does must not silently skip the bound (#927: closed
+    /// terminals piled up until the peer was refused). It never ends an
+    /// attached session, nor any session of another scope.
+    async fn evict_detached(&self, session_id: &str, why: Eviction) -> usize;
+    /// End every session of `device`, attached or detached, and forget them:
+    /// its access was cut (frozen or removed in the access store) or ended.
+    /// Returns how many. REQUIRED for the same reason as `evict_detached`: a
+    /// cut must not leave the device's shells running until the idle reaper.
+    async fn end_device(&self, device: &[u8; 32]) -> usize;
+}
+
+/// Why [`PtyBackend::evict_detached`] is asked to end detached sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Eviction {
+    /// Keep this scope under [`l2::MAX_DETACHED_PER_PEER`] detached sessions.
+    PerPeerCap,
+    /// The process-wide PTY cap is full: give up this scope's oldest detached
+    /// session, if it has one.
+    ForSlot,
 }
 
 pub type PipeItem = l2::PipeItem;
@@ -194,6 +227,12 @@ impl PtyBackend for UnavailablePty {
     }
     fn user_drop_available(&self, _shell_user: &Option<String>) -> bool {
         false
+    }
+    async fn evict_detached(&self, _session_id: &str, _why: Eviction) -> usize {
+        0
+    }
+    async fn end_device(&self, _device: &[u8; 32]) -> usize {
+        0
     }
 }
 
@@ -252,15 +291,30 @@ pub async fn attach_pty(
     device_pub: Option<[u8; 32]>,
     admitted_via_ceiling: bool,
     terminal_scope: Option<crate::shell_gate::TerminalSessionScope>,
+    access_cut: Option<crate::access_store::SharedAccessStore>,
     backend: &dyn PtyBackend,
     before_spawn: impl FnOnce() -> Result<(), String>,
 ) -> Result<Arc<dyn PtySession>, PtyAttachError> {
+    // #927: detached sessions are bounded per peer BEFORE the reservation, so
+    // shells whose terminals went away without a goodbye cannot pile up until
+    // this peer (or every peer) is refused. Only this device scope's own
+    // detached sessions are candidates; an attached shell is never ended.
+    backend.evict_detached(&session_id, Eviction::PerPeerCap).await;
     // The cap is the host's: `reserve` returns the one slot it enforces, and
-    // the same figure is named in the refusal, so it cannot drift.
-    let Some(reservation) = backend.reserve() else {
+    // the same figure is named in the refusal, so it cannot drift. A full cap
+    // first takes back this peer's own oldest detached shell, if it has one,
+    // rather than refusing a terminal the user is looking at.
+    let reservation = match backend.reserve() {
+        Some(r) => Some(r),
+        None if backend.evict_detached(&session_id, Eviction::ForSlot).await > 0 => {
+            backend.reserve()
+        }
+        None => None,
+    };
+    let Some(reservation) = reservation else {
         let _ = transport
             .send_control(&json!({
-                "type": "l2-close", "sid": sid, "err": "too many streams",
+                "type": "l2-close", "sid": sid, "err": l2::pty_capacity_reason(),
             }))
             .await;
         return Err(PtyAttachError::Capacity);
@@ -303,6 +357,7 @@ pub async fn attach_pty(
         argv,
         device_pub,
         admitted_via_ceiling,
+        access_cut,
     };
     match backend.spawn(spec, reservation).await {
         Some(sess) => {
@@ -583,7 +638,9 @@ pub async fn open_pty(
         conn.log
             .say(&format!("l2: pty {what} refused: too many streams on this link"));
         let _ = t
-            .send_control(&json!({ "type": "l2-close", "sid": sid, "err": "too many streams" }))
+            .send_control(&json!({
+                "type": "l2-close", "sid": sid, "err": l2::pty_link_full_reason(),
+            }))
             .await;
         return;
     }
@@ -656,7 +713,8 @@ pub async fn open_pty(
     let terminal_scope = crate::shell_gate::TerminalSessionScope::capture(conn, &pid, shell_policy);
     let _sess = match attach_pty(
         &mux, t.clone(), sid, session_id.clone(), cols, rows, term, argv,
-        device_pub, admitted_via_ceiling, Some(terminal_scope), backend, || Ok(()),
+        device_pub, admitted_via_ceiling, Some(terminal_scope),
+        Some(conn.access_cache().clone()), backend, || Ok(()),
     )
     .await
     {
@@ -833,6 +891,48 @@ pub async fn pty_close(
         sid_map.retain(|sid, _| !matches.iter().any(|(matched, _)| matched == sid));
     }
     bindings.retain(|_, sid_map| !sid_map.is_empty());
+}
+
+/// #927: the initiator sent `l2-close` for a PTY stream on this link: that
+/// attachment is over (a cold client after the shell ended, a browser tab's
+/// close, the daemon's warm bridge whose local client went away). DETACH the
+/// session, so the detached-idle reaper and the per-peer bound apply to it,
+/// and drop the binding. Before this the session kept its binding to a sid
+/// nobody read: it was never "detached", so the idle reaper never fired and
+/// the shell lived on with its PTY slot until the 8 h lifetime cap.
+///
+/// Detach, not end: a bare stream close is not a hangup (`pty-close` is), and
+/// a client that comes back reattaches. Only the binding THIS exact session
+/// key still owns is acted on; a stale entry over a reused sid is only pruned.
+/// Must run BEFORE the mux drops the stream, while its owner is readable.
+pub async fn pty_stream_closed(
+    ports: &RecvPorts,
+    pid: &str,
+    sid: u32,
+    muxes: &HashMap<String, Arc<Mux>>,
+    bindings: &mut HashMap<String, HashMap<u32, String>>,
+) {
+    let Some(session_id) = bindings
+        .get(pid)
+        .and_then(|sid_map| sid_map.get(&sid))
+        .cloned()
+    else {
+        return;
+    };
+    let owns = match muxes.get(pid) {
+        Some(mux) => mux.stream_owner(sid).await.as_deref() == Some(session_id.as_str()),
+        None => false,
+    };
+    if let Some(sid_map) = bindings.get_mut(pid) {
+        sid_map.remove(&sid);
+    }
+    bindings.retain(|_, sid_map| !sid_map.is_empty());
+    if !owns {
+        return;
+    }
+    if let Some(sess) = ports.pty.get_live(&session_id).await {
+        sess.detach();
+    }
 }
 
 pub async fn detach_link_ptys(
@@ -1051,6 +1151,10 @@ mod tests {
         /// `(attachment sequence, bytes)` each input pump delivered. A pump from
         /// an older attachment must never appear after a takeover.
         inputs: Mutex<Vec<(u64, Vec<u8>)>>,
+        /// Every eviction the library asked of the host, in order.
+        evictions: Mutex<Vec<(String, super::Eviction)>>,
+        /// The host holds one detached session of the opener's scope.
+        detached_to_evict: AtomicBool,
     }
 
     struct FakeSession {
@@ -1187,6 +1291,23 @@ mod tests {
         }
         fn user_drop_available(&self, _shell_user: &Option<String>) -> bool {
             false
+        }
+        async fn evict_detached(&self, session_id: &str, why: super::Eviction) -> usize {
+            self.c
+                .evictions
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), why));
+            // A host holding one detached session of this scope gives it up
+            // for the slot, which frees the reservation.
+            if why == super::Eviction::ForSlot && self.c.detached_to_evict.swap(false, Ordering::SeqCst) {
+                self.c.reserve_ok.store(true, Ordering::SeqCst);
+                return 1;
+            }
+            0
+        }
+        async fn end_device(&self, _device: &[u8; 32]) -> usize {
+            0
         }
     }
 
@@ -1388,7 +1509,7 @@ mod tests {
         assert_eq!(h.c.reserves.load(Ordering::SeqCst), 1);
         assert_eq!(
             controls(&h),
-            vec![json!({"type": "l2-close", "sid": SID, "err": "too many streams"})]
+            vec![json!({"type": "l2-close", "sid": SID, "err": l2::pty_capacity_reason()})]
         );
         assert_eq!(
             h.muxes[PID].live_sids().await,
@@ -1401,6 +1522,43 @@ mod tests {
         );
         assert!(h.bindings.is_empty());
         assert_eq!(h.c.spawns.load(Ordering::SeqCst), 0);
+    }
+
+    /// #927: a fresh spawn first bounds this peer's DETACHED sessions, and a
+    /// full process-wide cap takes back this peer's own oldest detached shell
+    /// instead of refusing the terminal the user is opening.
+    #[tokio::test]
+    async fn a_full_cap_evicts_this_peers_detached_shell_instead_of_refusing() {
+        let mut h = harness(false).await;
+        h.c.detached_to_evict.store(true, Ordering::SeqCst);
+        open(&mut h, &open_frame("client-1", false)).await;
+
+        assert_eq!(
+            h.c.evictions.lock().unwrap().as_slice(),
+            &[
+                (SESSION.to_string(), super::Eviction::PerPeerCap),
+                (SESSION.to_string(), super::Eviction::ForSlot),
+            ],
+            "the per-peer bound runs first, the slot eviction only once the cap is full"
+        );
+        assert_eq!(h.c.reserves.load(Ordering::SeqCst), 2, "one retry after the eviction");
+        assert_eq!(h.c.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(controls(&h), vec![json!({"type": "pty-open-ack", "sid": SID})]);
+    }
+
+    /// Negative control for the test above: with a free slot nothing beyond the
+    /// per-peer bound is evicted.
+    #[tokio::test]
+    async fn a_free_slot_asks_only_for_the_per_peer_bound() {
+        let mut h = harness(true).await;
+        h.c.detached_to_evict.store(true, Ordering::SeqCst);
+        open(&mut h, &open_frame("client-1", false)).await;
+        assert_eq!(
+            h.c.evictions.lock().unwrap().as_slice(),
+            &[(SESSION.to_string(), super::Eviction::PerPeerCap)]
+        );
+        assert_eq!(h.c.reserves.load(Ordering::SeqCst), 1);
+        assert!(h.c.detached_to_evict.load(Ordering::SeqCst), "the detached shell survived");
     }
 
     #[tokio::test]
@@ -1513,6 +1671,47 @@ mod tests {
         .await;
         assert_eq!(h.c.ends.load(Ordering::SeqCst), 1);
         assert_eq!(h.c.forgets.load(Ordering::SeqCst), 1);
+    }
+
+    /// #927: the initiator closing its PTY stream (`l2-close`, no `pty-close`)
+    /// detaches the session, so the idle reaper and the per-peer bound apply.
+    /// It used to stay bound to the dead sid: never detached, never reaped.
+    #[tokio::test]
+    async fn an_initiator_stream_close_detaches_its_session() {
+        let mut h = harness(true).await;
+        open(&mut h, &open_frame("client-1", false)).await;
+        assert_eq!(h.c.detaches.load(Ordering::SeqCst), 0);
+
+        super::pty_stream_closed(&h.ports, PID, SID, &h.muxes, &mut h.bindings).await;
+        // What the dispatcher does next: the mux handles the close itself.
+        h.muxes[PID].on_close(SID, None).await;
+
+        assert_eq!(h.c.detaches.load(Ordering::SeqCst), 1, "the attachment is over");
+        assert_eq!(h.c.ends.load(Ordering::SeqCst), 0, "a stream close is not a hangup");
+        assert!(h.bindings.get(PID).map_or(true, |m| m.is_empty()));
+        assert_eq!(h.muxes[PID].live_streams().await, 0);
+        // Still live for a reattach on a later link.
+        assert!(h.live.lock().unwrap().contains_key(SESSION));
+    }
+
+    /// Negative controls: a close for a stream this PTY does not own (another
+    /// kind of stream, or a binding left stale over a reused sid) detaches
+    /// nothing.
+    #[tokio::test]
+    async fn a_close_for_a_stream_the_session_does_not_own_detaches_nothing() {
+        let mut h = harness(true).await;
+        open(&mut h, &open_frame("client-1", false)).await;
+        // An unrelated (forward/mount) stream on the same link.
+        let _keep = pre_register_sid(&mut h, SID + 1).await;
+        super::pty_stream_closed(&h.ports, PID, SID + 1, &h.muxes, &mut h.bindings).await;
+        assert_eq!(h.c.detaches.load(Ordering::SeqCst), 0);
+        assert_eq!(h.bindings[PID][&SID], SESSION, "the PTY binding is untouched");
+
+        // A stale binding: the sid now names a stream the session does not own.
+        h.bindings.get_mut(PID).unwrap().insert(SID + 1, SESSION.to_string());
+        super::pty_stream_closed(&h.ports, PID, SID + 1, &h.muxes, &mut h.bindings).await;
+        assert_eq!(h.c.detaches.load(Ordering::SeqCst), 0);
+        assert!(!h.bindings[PID].contains_key(&(SID + 1)), "the stale entry is pruned");
     }
 
     #[tokio::test]
@@ -1673,7 +1872,7 @@ mod tests {
 
         assert_eq!(
             controls(&h),
-            vec![json!({"type": "l2-close", "sid": SID, "err": "too many streams"})]
+            vec![json!({"type": "l2-close", "sid": SID, "err": l2::pty_link_full_reason()})]
         );
         assert_eq!(h.muxes[PID].live_sids().await.len(), before.len());
         for sid in &before {

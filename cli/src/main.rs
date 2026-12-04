@@ -115,6 +115,7 @@ mod identity_lifecycle;
 mod enrollment;
 /// `tunlion introduce` / `tunlion depart`.
 mod membership;
+mod mesh_name;
 /// `tunlion pair` and its pair-specific helpers.
 mod pair_cmd;
 /// One spelling rule for device names, and the forgiving lookup.
@@ -826,7 +827,7 @@ pub(crate) fn default_display_name() -> String {
 
 /// `Kabir-MacBook.local` -> `kabir-macbook`. The first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
-/// `<name>.mesh` label and reads the same on every peer. Falls back to
+/// DNS label (`<name>.<mesh name>`) and reads the same on every peer. Falls back to
 /// "device" when nothing usable is left.
 pub(crate) fn short_host_label(host: &str) -> String {
     let first = host.trim().split('.').next().unwrap_or("");
@@ -1883,7 +1884,7 @@ enum BareTarget {
     Receive,
     /// `device:port` -> forward local-port device remote-port.
     Forward { lport: String, peer: String, rport: String },
-    /// `device.mesh` or `device.mesh:port` -> reach.
+    /// `<device>.<mesh name>` or `<device>.<mesh name>:port` -> reach.
     Reach(String),
     /// A bare known device name -> shell.
     Shell,

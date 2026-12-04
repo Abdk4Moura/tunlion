@@ -53,7 +53,7 @@ multi-resource narrowing, revision, expiry and decline scenarios need their own
 real CLI tests, not just the shared engine fixtures.
 
 Until-ended is the default; claim expiry is separate. Background persistence,
-device networking, mount-ready paths and `.mesh` DNS are not offered as working
+device networking, mount-ready paths and device-name DNS are not offered as working
 features. Full transport-loss resume is currently explicitly unavailable; the
 adapter does not create a replacement claim or permanent contact. The current
 foreground implementation cleans up the host agreement on exit, including a

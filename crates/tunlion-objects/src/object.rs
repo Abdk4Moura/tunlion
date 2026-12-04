@@ -154,6 +154,9 @@ pub enum Object {
     /// The first credential, signed by itself; its fingerprint is the mesh ID.
     Genesis { cred: Credential },
     Mesh { window: Time, until: Option<Time> },
+    /// The mesh's name for its own devices (`<device>.<name>`). Local: never
+    /// published, never authority. The newest `at` holds.
+    MeshName { name: String, at: Time },
     CredAdd { cred: Credential },
     CredRm { key: PublicKey },
     Enrol { device: DeviceKey, until: Option<Time> },
@@ -223,6 +226,7 @@ macro_rules! kinds {
 kinds! {
     Genesis "genesis" Itself,
     Mesh "mesh" Owner,
+    MeshName "meshname" Owner,
     CredAdd "cred_add" Owner,
     CredRm "cred_rm" Owner,
     Enrol "enrol" Owner,
@@ -267,6 +271,7 @@ impl Object {
         match self {
             Object::Genesis { .. } => Kind::Genesis,
             Object::Mesh { .. } => Kind::Mesh,
+            Object::MeshName { .. } => Kind::MeshName,
             Object::CredAdd { .. } => Kind::CredAdd,
             Object::CredRm { .. } => Kind::CredRm,
             Object::Enrol { .. } => Kind::Enrol,
@@ -299,6 +304,7 @@ impl Object {
         match self {
             Object::Genesis { cred } | Object::CredAdd { cred } => m.put("cred", cred_value(cred)),
             Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
+            Object::MeshName { name, at } => m.put("name", text(name)).put("at", uint(*at)),
             Object::CredRm { key } => m.put("key", key.value()),
             Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
@@ -375,6 +381,7 @@ impl Object {
             Kind::Genesis => Object::Genesis { cred: credential(f.req("cred")?)? },
             Kind::CredAdd => Object::CredAdd { cred: credential(f.req("cred")?)? },
             Kind::Mesh => Object::Mesh { window: get_uint(f.req("window")?)?, until: f.opt("until", get_uint)? },
+            Kind::MeshName => Object::MeshName { name: get_text(f.req("name")?)?, at: get_uint(f.req("at")?)? },
             Kind::CredRm => Object::CredRm { key: PublicKey::from_value(f.req("key")?)? },
             Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },

@@ -571,7 +571,7 @@ pub(crate) enum Cmd {
         /// Force the ZERO-PRIVILEGE userspace overlay (an in-process smoltcp netstack
         /// instead of a kernel TUN): no CAP_NET_ADMIN, no /dev/net/tun, works in a
         /// container. Note: host firewall rules do not apply and native tools reach
-        /// <peer>.mesh only via `tunlion forward <peer>:<port> --socks`. Default is auto (kernel TUN
+        /// a device by name only via `tunlion forward <device>:<port> --socks`. Default is auto (kernel TUN
         /// when available, userspace otherwise).
         #[arg(long)]
         userspace: bool,
@@ -634,7 +634,7 @@ pub(crate) enum Cmd {
         #[arg(long, hide = true)]
         install_system: bool,
         /// When kernel TUN is unavailable, auto-start a SOCKS5 proxy on port
-        /// 1080 so native tools (curl, ssh) can reach <peer>.mesh. Opt out
+        /// 1080 so native tools (curl, ssh) can reach devices by name. Opt out
         /// with --no-proxy-fallback or `tunlion set auto-proxy off`.
         #[arg(long)]
         no_proxy_fallback: bool,
@@ -833,7 +833,7 @@ pub(crate) enum Cmd {
         rport: u16,
     },
     /// Publish a local port on this device's mesh address (peers reach it at
-    /// <this-device>.mesh:<port>), like a Tailscale-served port.
+    /// <this-device>:<port>), like a Tailscale-served port.
     ///
     /// The daemon binds the overlay address (a private ULA, reachable only over
     /// the mesh) and forwards each connection to a local target. Needs L3 up
@@ -1124,6 +1124,12 @@ pub(crate) enum Cmd {
     /// once by serving `up --shell` (use `up --shell-only a,b` to scope it).
     /// With `--ssh`: runs your real ssh over the data channel via ProxyCommand
     /// (reuses your keys, known_hosts, and ~/.ssh/config).
+    ///
+    /// Closing the terminal ends the remote shell. A dropped connection keeps
+    /// it for up to 10 minutes and the client reattaches. To keep a shell
+    /// past its terminal, name it: with TUNLION_SHELL_SESSION=<name> a closed
+    /// terminal only detaches the shell, which survives for up to 10 minutes
+    /// and is picked up by the next `tunlion shell` run with the same name.
     Shell {
         /// Known device (petname) to open a shell on
         peer: Option<String>,

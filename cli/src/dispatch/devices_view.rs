@@ -87,6 +87,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let now = identity::now_secs();
+    let mesh_name = crate::l3::mesh_name();
     // Every device the human list shows, not only the ones holding a pair
     // secret: a fleet sibling is indexed without one, and one known only from
     // the owner's roster has no record here at all. Listing `all` alone made a
@@ -114,7 +115,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                     "state": "active",
                     "lastSeen": Value::Null,
                     "address": "",
-                    "mesh": format!("{n}.mesh"),
+                    "mesh": crate::l3::device_host(n, mesh_name.as_deref()),
                     "online": Value::Null,
                     "route": Value::Null,
                     "status": Value::Null,
@@ -123,7 +124,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
             let (last_seen, v6, v4) =
                 devices_info(n).unwrap_or((0, None, None));
             let addr = v6.clone().or_else(|| v4.clone()).unwrap_or_default();
-            let mesh = format!("{n}.mesh");
+            let mesh = crate::l3::device_host(n, mesh_name.as_deref());
             // What the gate enforces now: state, effective
             // caps, cert expiry and the access deadline.
             let access = records

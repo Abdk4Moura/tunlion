@@ -289,7 +289,7 @@ rule: a device admitted by auto-mesh is admitted as a Delegated principal with a
 EMPTY ceiling.
 
 Concretely: the link forms, warm-hold keeps it, `tunlion ping` works, L3 routes
-to it and `<peer>.mesh` resolves. Transfer, shell and mount still require their
+to it and `<device>` and `<device>.<mesh name>` resolve. Transfer, shell and mount still require their
 own explicit grant, exactly as before.
 
 This is the reachability/authorization split the original mesh note drew, applied
@@ -574,7 +574,7 @@ exercised live, because from the CLI there is presently no way to drive an L2
 operation at a fleet peer and reach the gate.
 
 That matters for the next step, not this one. Whenever fleet peers become
-addressable (persisting them, or teaching the verbs to resolve `.mesh` names),
+addressable (persisting them, or teaching the verbs to resolve device names),
 the gate stops being belt-and-braces and becomes the operative barrier, and it
 must be re-tested at that point. A change that makes fleet peers addressable
 without re-running this test would be silently promoting an untested check into
