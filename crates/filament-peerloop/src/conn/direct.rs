@@ -2252,6 +2252,9 @@ impl Conn {
                 // Never inherit a worker key from another direct path.
                 existing.expected_secret = None;
             }
+            // The key this link carried before the adoption: a cut device is
+            // refused on it even though the new link has proved nothing yet.
+            let prior_key = existing.identity_device_pub;
             {
                 // Whatever this link proved before, an adoption starts its
                 // identity over: an identity proof is bound to the link it was
@@ -2303,7 +2306,9 @@ impl Conn {
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
-                .is_some_and(|dk| self.access_cache.is_peer_cut(&dk))
+                .into_iter()
+                .chain(prior_key)
+                .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
                 let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
                 let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
