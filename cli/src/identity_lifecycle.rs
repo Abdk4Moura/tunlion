@@ -63,8 +63,9 @@ pub(crate) async fn respond_to_identity_challenge(
     identity: &IdentityService,
     t: &Arc<dyn Transport>,
     v: &Value,
+    link_fps: Option<(String, String)>,
 ) {
-    identity.respond_to_identity_challenge(t, v).await
+    identity.respond_to_identity_challenge(t, v, link_fps).await
 }
 
 pub(crate) fn handle_identity_expose(

@@ -110,7 +110,13 @@ impl RecvLoop<'_> {
         // then times out while we look idle, which is exactly the
         // asymmetry that made an unprovable link invisible.
         match conn.transport_of(&pid) {
-            Some(t) => ports.identity.respond_to_identity_challenge(&t, &v).await,
+            Some(t) => {
+                let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                    Some(p) => p.fingerprints().await,
+                    None => None,
+                };
+                ports.identity.respond_to_identity_challenge(&t, &v, fps).await
+            }
             None => log.say(&format!(
                 "l2: identity challenge received for {pid} but that link has no transport; not answered"
             )),

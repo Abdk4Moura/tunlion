@@ -151,7 +151,12 @@ pub trait RecvIdentity: Send + Sync {
         pending_proven: &Arc<std::sync::Mutex<HashMap<String, (Arc<dyn Transport>, Instant)>>>,
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     );
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value);
+    async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    );
     /// Check an `identity-expose` against the challenge held for link `pid`:
     /// the certificate it proves, or None (the drop is logged). Writes
     /// nothing; the dispatch calls it on its event loop.
@@ -608,7 +613,7 @@ pub mod test_support {
         ) {
             fail()
         }
-        async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value) {
+        async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value, _: Option<(String, String)>) {
             fail()
         }
         fn verify_identity_expose(

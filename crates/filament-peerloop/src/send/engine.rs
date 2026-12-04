@@ -1068,7 +1068,11 @@ async fn drive_over(
                 }
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        ports.identity.respond_to_identity_challenge(&t, &v).await;
+                        let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                            Some(p) => p.fingerprints().await,
+                            None => None,
+                        };
+                        ports.identity.respond_to_identity_challenge(&t, &v, fps).await;
                     }
                 }
                 Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
