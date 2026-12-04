@@ -231,8 +231,8 @@ pub(crate) enum Cmd {
     /// Create your mesh access root, initial credentials, and sharing posture.
     ///
     /// Never stores the recovery phrase on disk. Without a terminal it asks
-    /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file
-    /// <path>`):
+    /// nothing and needs `--yes` and `--phrase-out <path>` (or `--phrase-file -`
+    /// with an existing phrase piped on stdin):
     ///   tunlion setup --posture files --phrase-out ./recovery-phrase.txt --yes
     Setup {
         /// Initial sharing posture between your devices: files, folders, or shell.
@@ -251,8 +251,14 @@ pub(crate) enum Cmd {
         /// outside the tunlion config directory.
         #[arg(long, value_name = "PATH", conflicts_with = "phrase_file")]
         phrase_out: Option<PathBuf>,
-        /// Use an existing 12-word recovery phrase from a file ('-' for stdin).
-        #[arg(long, value_name = "PATH", conflicts_with = "phrase_out")]
+        /// Use an existing 12-word recovery phrase piped on stdin: only `-` is
+        /// accepted, never a file path (the phrase is never stored).
+        #[arg(
+            long,
+            value_name = "-",
+            conflicts_with = "phrase_out",
+            value_parser = crate::owner_proof::phrase_source_stdin_only
+        )]
         phrase_file: Option<String>,
         /// Also add a P-256 passkey credential at setup (33-byte SEC1 compressed hex).
         #[arg(long, value_name = "HEX")]
@@ -1323,8 +1329,9 @@ pub(crate) enum DevicesAction {
 /// Shared owner-proof authentication flags for `owner` and `pending confirm`.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct OwnerAuthArgs {
-    /// Read the 12-word recovery phrase from a file ('-' for stdin).
-    #[arg(long, value_name = "PATH")]
+    /// Read the 12-word recovery phrase piped on stdin: only `-` is accepted,
+    /// never a file path (the phrase is never stored).
+    #[arg(long, value_name = "-", value_parser = crate::owner_proof::phrase_source_stdin_only)]
     pub(crate) phrase_file: Option<String>,
     /// Sign using this device's rank-1 owner-device key.
     #[arg(long, conflicts_with_all = ["phrase_file", "assertion_file"])]
@@ -1400,15 +1407,22 @@ pub(crate) enum OwnerAction {
         #[arg(long, default_value_t = 300)]
         expires_secs: u64,
     },
-    /// Wait for devices running `tunlion join <code>`, sign Enrol once, and deliver the mesh bundle.
+    /// Wait for devices running `tunlion join <code>`, enrol them, and deliver the mesh bundle.
+    ///
+    /// At a terminal it shows each device's name and full key and signs the
+    /// Enrol(s) once you confirm. Without the prompt (no terminal, --json or
+    /// --yes) it signs nothing: it needs --expect-key for every device, queues
+    /// the Enrol(s) for `tunlion pending confirm`, and delivers the bundle on a
+    /// later run once the enrolment is confirmed.
     AcceptJoin {
         #[command(flatten)]
         auth: OwnerAuthArgs,
         /// Wait until N devices verify (defaults to all currently active codes).
         #[arg(long, value_name = "N")]
         expect: Option<usize>,
-        /// Expected joining device key fingerprint (64-hex, repeatable).
-        /// Required when the interactive confirmation prompt cannot be shown, unless --yes is passed.
+        /// Expected joining device key fingerprint (64-hex, repeatable), as
+        /// `tunlion join` prints it. Required whenever the confirmation prompt
+        /// is not shown, including with --yes (which skips only the prompt).
         #[arg(long = "expect-key", value_name = "HEX")]
         expect_keys: Vec<String>,
         /// Seconds to listen before timing out (default: 300).
