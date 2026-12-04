@@ -215,7 +215,7 @@ SCHEMA = {
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
     "publish": [("service", "text", 1), ("port", "port", 1)],
-    # a grant made under a pair names it; a request's or answer's terms never do
+    # a grant made under a pair names it; a request's proposal never does
     "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
@@ -228,7 +228,8 @@ SCHEMA = {
     "left": [("device", "dev", 1), ("at", "uint", 1)],
     "batch": [("items", "items", 1)],
     "request": [("grant", "grantbody", 1), ("at", "uint", 1), ("note", "text", 0)],
-    "answer": [("request", "hash", 1), ("scope", "grantbody", 0)],
+    # an answer's scope is the grant it makes, so it names the pair it is made under
+    "answer": [("request", "hash", 1), ("scope", "grantmade", 0)],
     "history": [("seq", "uint", 1), ("at", "uint", 1), ("subject", "dev", 1), ("verb", "text", 1),
                 ("outcome", "text", 1), ("prev", "hash", 1)],
 }
@@ -302,6 +303,8 @@ def check_type(v, ty):
             ok = bits & host == 0
     elif ty == "grantbody":
         check_fields(v, GRANT_FIELDS)
+    elif ty == "grantmade":
+        check_fields(v, GRANT_FIELDS + [("intro", "hash", 0)])
     elif ty == "items":
         if not isinstance(v, list) or not v:
             raise Refused("malformed")
@@ -483,7 +486,7 @@ def samples():
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
     add("answer-allow", "answer", {"request": rq, "scope": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                                            "target": ["service", POP_PUB, "jellyfin"],
-                                                           "until": NOW + 2 * DAY}}, (POP, POP_PUB))
+                                                           "until": NOW + 2 * DAY, "intro": pr}}, (POP, POP_PUB))
     add("answer-decline", "answer", {"request": rq}, (PK1, PK1_PUB))
     prev = ZERO
     for i, (subj, verb, outcome) in enumerate([(MAC_PUB, "shell", "allowed"), (ANA_PUB, "files", "allowed"),
