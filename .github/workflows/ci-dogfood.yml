@@ -17,10 +17,6 @@ on:
       runner_name:
         description: "Name this box joins as"
         required: true
-      host_name:
-        description: "Owner device to send the bundle back to"
-        required: true
-        default: "dovm"
       payload_timeout_s:
         description: "How long to wait for the payload to arrive"
         required: false
@@ -88,18 +84,40 @@ jobs:
           #
           # `up` has no --json (docs/ci-ux.md), so start it and then read
           # `status --json`, which is the machine-readable "is it up".
-          "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive
+          mkdir -p "$RUNNER_TEMP/lease-identity"
+          "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive 2>&1 | tee "$RUNNER_TEMP/up.out"
+          # Who this box is, for the caller: the device ID `up` printed when it
+          # redeemed the key. The caller takes the one device redeemed into
+          # `ci` with this ID, never a device by its (self-chosen) name.
+          id=$(sed -n 's/.*joining with auth key [0-9a-f]* as \([0-9a-f]\{16,64\}\).*/\1/p' "$RUNNER_TEMP/up.out" | head -n1)
+          if [ -z "$id" ]; then
+            echo "::error::up did not report the device it joined as"
+            exit 7
+          fi
+          printf '%s\n' "$id" > "$RUNNER_TEMP/lease-identity/device-id"
           for i in $(seq 1 30); do
             if "$TUNLION_BIN" status --json >/dev/null 2>&1; then break; fi
             sleep 1
           done
           "$TUNLION_BIN" status --json
 
+      - name: Name this box to its caller
+        uses: actions/upload-artifact@v4
+        with:
+          name: lease-identity-${{ inputs.runner_name }}
+          path: ${{ runner.temp }}/lease-identity/device-id
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Wait for the job payload
         env:
           DEADLINE: ${{ inputs.payload_timeout_s }}
         run: |
           set -euo pipefail
+          if ! [[ "$DEADLINE" =~ ^[0-9]+$ ]] || (( DEADLINE > 3600 )); then
+            echo "::error::payload_timeout_s must be 0-3600"
+            exit 2
+          fi
           mkdir -p "$WORK"
           end=$(( $(date +%s) + DEADLINE ))
           while [ "$(date +%s)" -lt "$end" ]; do
@@ -140,13 +158,20 @@ jobs:
           sha256sum bundle.tar
           echo "BUNDLE=$RUNNER_TEMP/job/bundle.tar" >> "$GITHUB_ENV"
 
-      - name: Send the bundle back over tunlion
-        env:
-          HOST_NAME: ${{ inputs.host_name }}
+      - name: Hold the bundle until the caller pulls it
         run: |
           set -euo pipefail
-          "$TUNLION_BIN" send "$BUNDLE" --to "$HOST_NAME" --timeout 600 --json
-          echo "bundle sent to $HOST_NAME"
+          # The caller pulls it over the shell grant it already holds
+          # (`tunlion exec <this box> -- cat`), so no grant lets a `ci` box
+          # put files on the caller. It marks the pull done with bundle.pulled.
+          printf '%s\n' "$BUNDLE" > "$WORK/bundle.ready"
+          end=$(( $(date +%s) + 600 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            [ -f "$WORK/bundle.pulled" ] && { echo "bundle pulled"; exit 0; }
+            sleep 2
+          done
+          echo "::error::nobody pulled the bundle within 600s"
+          exit 6
 
       - name: Keep it as a workflow artifact too (belt and braces)
         uses: actions/upload-artifact@v4
