@@ -229,6 +229,11 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
 fn uninstall() -> Result<()> {
     require_root()?;
     let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    // The helper removes its DNS keys on SIGTERM; remove them here as well
+    // (removing an absent key is not an error), so none outlives it.
+    if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {
+        ui::say(&format!("  could not remove the helper's DNS keys: {e:#}"));
+    }
     let stale = format!("{BINARY}.new");
     for p in [PLIST, BINARY, SOCKET, LOG, stale.as_str()] {
         match std::fs::remove_file(p) {

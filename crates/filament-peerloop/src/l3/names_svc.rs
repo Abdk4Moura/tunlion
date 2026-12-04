@@ -97,6 +97,20 @@ pub(crate) fn needs_call(reg: &Reg, want: &[String], link_scoped: bool) -> bool 
     !want.is_empty() || !link_scoped || reg.applied.as_ref().is_some_and(|a| !a.is_empty())
 }
 
+/// What a registration put in place: the domains, and a domain the OS side
+/// refused while the rest went in (the macOS helper, one bad local name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Applied {
+    pub domains: Vec<String>,
+    pub refused: Option<(String, String)>,
+}
+
+impl Applied {
+    fn all(domains: &[String]) -> Applied {
+        Applied { domains: domains.to_vec(), refused: None }
+    }
+}
+
 /// The OS registration lives only on our own link.
 const LINK_SCOPED: bool = cfg!(target_os = "linux");
 
@@ -339,10 +353,15 @@ impl NameService {
         if !due(&st.reg, &want, now) {
             return;
         }
-        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(()) };
+        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(Applied::all(&want)) };
         let line = match result {
-            Ok(()) => {
+            Ok(applied) => {
+                // `want` is recorded as applied even when part of it was
+                // refused, so the same pair is not retried for ever; a new
+                // `want` (another local name) is tried at once.
                 st.reg.applied = Some(want.clone());
+                let refused = applied.refused.clone();
+                let want = applied.domains;
                 st.reg.failed = None;
                 st.reg.failed_want = None;
                 let skipped: Vec<&String> = apexes.iter().filter(|a| !want.contains(a)).collect();
@@ -356,7 +375,7 @@ impl NameService {
                         if want.is_empty() { String::new() } else { format!("; `<device>` and {} resolve", forms.join(", ")) }
                     ),
                     (false, true) => format!("  device names: `<device>` and {} resolve on this host", forms.join(", ")),
-                }
+                } + &refused.map(|(d, why)| format!("; the local mesh name {d} was refused: {why}")).unwrap_or_default()
             }
             Err(e) => {
                 if !want.is_empty() {
@@ -762,7 +781,7 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
 /// `b.<mesh>` as a search domain (which is what resolves a bare `dovm`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
-fn register(dev: &str, domains: &[String]) -> Result<(), String> {
+fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     // systemd-resolved accepts link changes from root, or through polkit:
     // CAP_NET_ADMIN is not enough. `tunlion up --install` installs a polkit
     // rule granting the service's user these four actions on `tunlion0` only
@@ -810,7 +829,7 @@ fn register(dev: &str, domains: &[String]) -> Result<(), String> {
             return Err(e);
         }
     }
-    Ok(())
+    Ok(Applied::all(domains))
 }
 
 /// The polkit actions `register` needs, and nothing else.
@@ -848,14 +867,22 @@ polkit.addRule(function(action, subject) {{
     ))
 }
 
-/// macOS: one volatile dynamic-store key naming the responder for the mesh
-/// domain (also a search domain), through the network helper when not root.
-/// macOS: the label and the local mesh name, through the network helper when not root
-/// (it takes at most two domains, each checked).
+/// macOS: the label and the local mesh name in one volatile dynamic-store
+/// key (the label's `b.<label>` in a second, searched), through the network
+/// helper when not root, which checks each domain. When the pair is refused
+/// and the label alone is not, the label is registered and the local name's
+/// refusal is reported, so the pair is not retried for ever.
 #[cfg(target_os = "macos")]
-fn register(_dev: &str, domains: &[String]) -> Result<(), String> {
+fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     let d: Vec<&str> = domains.iter().map(String::as_str).collect();
-    super::tun::set_mesh_dns(&d).map_err(|e| format!("{e:#}"))
+    match super::tun::set_mesh_dns(&d) {
+        Ok(()) => Ok(Applied::all(domains)),
+        Err(e) if d.len() == 2 => match super::tun::set_mesh_dns(&d[..1]) {
+            Ok(()) => Ok(Applied { domains: domains[..1].to_vec(), refused: Some((domains[1].clone(), format!("{e:#}"))) }),
+            Err(_) => Err(format!("{e:#}")),
+        },
+        Err(e) => Err(format!("{e:#}")),
+    }
 }
 
 /// Windows: an NRPT rule sends `<mesh>` and everything under it to the
@@ -864,13 +891,13 @@ fn register(_dev: &str, domains: &[String]) -> Result<(), String> {
 /// (the tunlion service). The rule outlives the daemon, so a start removes a
 /// crashed run's rule, and stop and `tunlion uninstall` remove it.
 #[cfg(windows)]
-fn register(dev: &str, domains: &[String]) -> Result<(), String> {
+fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let out = super::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
         .map_err(|e| format!("powershell: {e}"))?;
     if out.status.success() {
-        return Ok(());
+        return Ok(Applied::all(domains));
     }
     let err = String::from_utf8_lossy(&out.stderr);
     let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
@@ -884,7 +911,7 @@ fn register(dev: &str, domains: &[String]) -> Result<(), String> {
 /// go with the link, and the macOS helper is removed on its own.
 pub fn withdraw_os_names() -> Result<(), String> {
     #[cfg(windows)]
-    return register(crate::mesh::IFNAME, &[]);
+    return register(crate::mesh::IFNAME, &[]).map(|_| ());
     #[cfg(not(windows))]
     Ok(())
 }
@@ -924,7 +951,7 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn register(_dev: &str, _domains: &[String]) -> Result<(), String> {
+fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
     Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
 }
 
@@ -1017,7 +1044,7 @@ mod tests {
     #[test]
     fn merge_and_due_match_the_model() {
         let v: serde_json::Value =
-            serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../proofs/names_vectors.json"))).unwrap();
+            serde_json::from_str(include_str!("../../../../proofs/names_vectors.json")).unwrap();
         let key = |k: &serde_json::Value| [k.as_str().unwrap()[1..].parse::<u8>().unwrap(); 32];
         let ent = |e: &serde_json::Value| entry(e[0].as_str().unwrap(), e[1].as_str().unwrap()[1..].parse().unwrap());
         let merges = v["merge_known"].as_array().unwrap();

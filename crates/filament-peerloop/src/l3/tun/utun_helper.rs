@@ -14,7 +14,7 @@
 //! open <overlay v6>/128 <mtu>   ->  ok <utunN>   (the descriptor rides this reply)
 //! addr <overlay v4>/32          ->  ok
 //! route add|del <prefix>        ->  ok
-//! dns set <mesh name>           ->  ok
+//! dns set <label> [<local name>] ->  ok
 //! dns clear                     ->  ok
 //! anything refused              ->  err <why>
 //! ```
@@ -51,7 +51,9 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
 /// Longest request line accepted; the longest valid one is well under this.
-const MAX_LINE: usize = 128;
+/// Longer than the longest valid request (`dns set` with two 63-byte labels,
+/// 135 bytes); a longer line gets an error reply, never the end of the session.
+const MAX_LINE: usize = 160;
 /// Shortest route prefix accepted, per family. Anything shorter is a default
 /// route or one of its halves (`0.0.0.0/1` + `128.0.0.0/1`), which would
 /// capture the traffic that carries the overlay.
@@ -540,6 +542,23 @@ mod shell {
         }
         // A key left by a helper that did not get to clean up (a crash).
         let _ = scutil(&dns_script(None));
+        // `launchctl bootout` (uninstall) sends SIGTERM: remove both keys
+        // then, from a thread of its own (no work in a signal handler).
+        // SIGTERM is blocked here, before any other thread exists, so every
+        // thread inherits the block and only `sigwait` takes it.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            std::thread::spawn(move || {
+                let mut sig = 0;
+                libc::sigwait(&set, &mut sig);
+                let _ = scutil(&dns_script(None));
+                let _ = std::fs::remove_file(SOCKET);
+                std::process::exit(0);
+            });
+        }
         let _ = std::fs::remove_file(SOCKET);
         let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
         let c = std::ffi::CString::new(SOCKET).expect("no NUL");
@@ -593,7 +612,7 @@ mod shell {
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
         let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
         while let Some(line) = read_line(&mut s) {
-            let reply = match handle(&mut st, &line) {
+            let reply = match line.and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
                     let _ = s.set_read_timeout(None);
                     send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd)
@@ -747,13 +766,19 @@ mod shell {
 
     /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
     /// on an error, or for a line longer than the protocol allows.
-    fn read_line(s: &mut UnixStream) -> Option<String> {
+    /// One request line: `None` when the connection ends, `Some(Err)` for a
+    /// line that is too long or not UTF-8 (read to its end and refused, so the
+    /// session and its overlay carry on).
+    fn read_line(s: &mut UnixStream) -> Option<Result<String, String>> {
         let mut line = Vec::new();
+        let mut too_long = false;
         let mut b = [0u8; 1];
         loop {
             match s.read(&mut b) {
-                Ok(1) if b[0] == b'\n' => return String::from_utf8(line).ok(),
+                Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+                Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
                 Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+                Ok(1) => too_long = true,
                 _ => return None,
             }
         }
@@ -816,7 +841,9 @@ mod shell {
         let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
         let s = guard.as_mut().ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
         s.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(s).ok_or_else(|| anyhow!("the network helper closed the connection"))?;
+        let reply = read_line(s)
+            .ok_or_else(|| anyhow!("the network helper closed the connection"))?
+            .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
         match reply.as_str() {
             "ok" => Ok(()),
             r => bail!("the network helper refused `{req}`: {}", r.trim_start_matches("err ")),

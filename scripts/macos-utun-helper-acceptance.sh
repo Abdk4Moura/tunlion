@@ -214,6 +214,9 @@ except OSError as e:
     print(f"connect-error {e.errno}"); sys.exit(0)
 f = s.makefile("rb")
 for line in sys.argv[2:]:
+    if line == "@hold":
+        # Keep the session (and what it set) open while the harness acts.
+        import time; sys.stdout.flush(); time.sleep(30); continue
     if line.startswith("!dns "):
         # A local check, never sent: is this domain in the system resolver
         # configuration right now?
@@ -346,21 +349,33 @@ for i in "${!dnames[@]}"; do echo "dns ${dnames[$i]}: ${replies[$i]:-<none>}" >>
 ALIAS="al$MESH"
 replies=()
 while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" \
-  "dns set $FREE dev" "dns set $FREE local" "dns set $FREE $ALIAS x$MESH" "dns set $FREE $FREE" \
-  "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS")
+  "dns set $FREE dev" "!dns $FREE" "dns set $FREE local" "!dns $FREE" "dns set $FREE $ALIAS x$MESH" "dns set $FREE $FREE" \
+  "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS" "dns set $(printf 'a%.0s' $(seq 150))" "!dns $FREE")
 sleep 1
 after2=$(scutil --dns | grep -Ec "domain.*: (b\.)?($FREE|$ALIAS)\$")
-anames=(open second-public second-special three same both label-present alias-present)
+anames=(open second-public after-public second-special after-special three same both label-present alias-present too-long still-present)
 for i in "${!anames[@]}"; do echo "dns2 ${anames[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
-[[ "${replies[1]}" == *"dev is a public domain"* ]] && [[ "${replies[2]}" == *"special-use"* ]] \
-  && rec sec-dns2-second-checked PASS "a bad second domain refuses the request: ${replies[1]}" || rec sec-dns2-second-checked FAIL "${replies[1]} / ${replies[2]}"
-[[ "${replies[3]}" == err* && "${replies[4]}" == err* ]] && rec sec-dns2-at-most-two PASS "three domains, or one twice, refused: ${replies[3]} / ${replies[4]}" || rec sec-dns2-at-most-two FAIL "${replies[3]} / ${replies[4]}"
-[ "${replies[5]}" = ok ] && [ "${replies[6]}" = present ] && [ "${replies[7]}" = present ] && rec sec-dns2-both PASS "the label and the alias both reach the responder" || rec sec-dns2-both FAIL "${replies[5]} / ${replies[6]} / ${replies[7]}"
+[[ "${replies[1]}" == *"dev is a public domain"* ]] && [ "${replies[2]}" = absent ] && [[ "${replies[3]}" == *"special-use"* ]] && [ "${replies[4]}" = absent ] \
+  && rec sec-dns2-second-checked PASS "a bad second domain refuses the request and registers nothing: ${replies[1]}" || rec sec-dns2-second-checked FAIL "${replies[1]} / ${replies[2]} / ${replies[3]} / ${replies[4]}"
+[[ "${replies[5]}" == err* && "${replies[6]}" == err* ]] && rec sec-dns2-at-most-two PASS "three domains, or one twice, refused: ${replies[5]} / ${replies[6]}" || rec sec-dns2-at-most-two FAIL "${replies[5]} / ${replies[6]}"
+[ "${replies[7]}" = ok ] && [ "${replies[8]}" = present ] && [ "${replies[9]}" = present ] && rec sec-dns2-both PASS "the label and the local mesh name both reach the responder" || rec sec-dns2-both FAIL "${replies[7]} / ${replies[8]} / ${replies[9]}"
+[[ "${replies[10]}" == *"longer than"* ]] && [ "${replies[11]}" = present ] && rec sec-dns2-long-line PASS "an over-long line gets an error and the session lives on" || rec sec-dns2-long-line FAIL "${replies[10]} / ${replies[11]}"
 [ "$after2" = 0 ] && rec sec-dns2-session-cleanup PASS "both domains went with the connection" || rec sec-dns2-session-cleanup FAIL "still listed: $after2"
 
 # ---- uninstall ----------------------------------------------------------------------
 sudo cp /var/log/$LABEL.log "$EV/helper.log" 2>/dev/null; sudo chmod a+r "$EV/helper.log" 2>/dev/null
+# Uninstall while a session holds both keys: they must not outlive the helper.
+# The keys persist after scutil exits (they are configd state): checked first.
+$HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS" "@hold" > "$EV/uninstall-hold.txt" 2>&1 &
+HOLD=$!
+for i in $(seq 20); do scutil --dns | grep -Eq "domain.*: $ALIAS\$" && break; sleep 0.5; done
+keys_before=$(printf 'list State:/Network/Service/autumated.tunlion.utun-helper.*\nquit\n' | scutil | grep -c DNS)
 T uninstall --yes > "$EV/uninstall.txt" 2>&1; rc=$?
+sleep 1
+keys_after=$(printf 'list State:/Network/Service/autumated.tunlion.utun-helper.*\nquit\n' | scutil | grep -c DNS)
+kill $HOLD 2>/dev/null
+echo "uninstall keys before=$keys_before after=$keys_after" >> "$EV/security.txt"
+[ "$keys_before" = 2 ] && [ "$keys_after" = 0 ] && rec uninstall-dns-keys PASS "both DNS keys existed (they outlive scutil) and are gone after uninstall" || rec uninstall-dns-keys FAIL "before=$keys_before after=$keys_after"
 cat "$EV/uninstall.txt" >> "$EV/mac.log"
 [ $rc = 0 ] && rec uninstall-exit PASS "uninstall --yes exit 0" || rec uninstall-exit FAIL "exit $rc"
 check uninstall-files "plist, binary, socket and log removed" bash -c "[ ! -e '$PLIST' ] && [ ! -e '$HBIN' ] && [ ! -e '$SOCK' ] && [ ! -e /var/log/$LABEL.log ]"
