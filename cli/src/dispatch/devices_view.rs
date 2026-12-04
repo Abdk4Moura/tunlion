@@ -171,8 +171,8 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     arr
 }
 
-/// The row's tier in the words `devices --caps` and the dashboard's perms
-/// use. `MESH` is one of your devices known only from your owner's roster.
+/// The row's tier in the words the dashboard's perms use. `MESH` is one of
+/// your devices known only from your owner's roster.
 /// `capEnds` for a `devices --json` row: each capability in `caps` that ends
 /// on its own, with the end the gates hold it to (the earliest end applies),
 /// e.g. `{"shell": 1796036400}`. A grant from an approved ask has one; it

@@ -199,40 +199,12 @@ pub enum PrincipalKind {
     Delegated {
         caps: Vec<String>,
     },
-    /// A same-owner fleet SIBLING: "your device", not owner-equivalent.
-    ///
-    /// Identity proven by its own owner-signed `DeviceCert`, bound to the live
-    /// link (a verified `fleet-hello`, or a meeting place a verified sibling
-    /// brokered). Never paired with this machine. What the kind implies is
-    /// exactly `fleet_grants::FLEET_SIBLING_DEFAULT` (file transfer into the
-    /// receiving directory); shell, exec, forward, mount and routes, including
-    /// the scoped defaults a paired same-owner device gets, each need an
-    /// explicit grant (the receiver's own, or an owner-signed grant about this
-    /// device). A local deny, revocation (local, or the owner's roster dropping
-    /// it) or certificate expiry ends everything at once. The mapping into the
-    /// gate is `fleet_grants::fleet_sibling_inputs`; its laws live there.
-    ///
-    /// Distinct from both neighbours on purpose:
-    ///   - not `Delegated`, whose auth-key CEILING is unconditional and purely
-    ///     restrictive and which means "ephemeral, drop on disconnect";
-    ///   - not `OwnerDevice`, so nothing reads it as the local primary.
-    ///
-    /// Replaces the filament-era `FleetDevice`, which carried every scoped
-    /// default a paired same-owner device has.
+    /// A same-owner fleet SIBLING: identity proven by its own owner-signed
+    /// `DeviceCert`, bound to the live link (a verified `fleet-hello`, or a
+    /// meeting place a verified sibling brokered), never paired with this
+    /// machine. The kind names how the link was admitted; what the device may
+    /// do is the access engine's decision.
     FleetSibling,
-}
-
-impl PrincipalKind {
-    /// Extract auth_key_caps for evaluate. Delegated always has caps; OwnerDevice has None.
-    pub fn auth_key_caps(&self) -> Option<&[String]> {
-        match self {
-            PrincipalKind::OwnerDevice => None,
-            // No auth-key ceiling: its bound is the kind itself, applied by
-            // `fleet_grants::fleet_sibling_inputs` before the shared gate.
-            PrincipalKind::FleetSibling => None,
-            PrincipalKind::Delegated { caps } => Some(caps),
-        }
-    }
 }
 
 #[cfg(test)]

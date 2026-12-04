@@ -252,9 +252,6 @@ impl HostServices for CliHost {
     fn ssh_host_pubkeys(&self) -> Vec<String> {
         crate::sshkeys::host_pubkeys()
     }
-    fn install_authorized_key(&self, device: &str, pubkey: &str) -> Result<(), String> {
-        crate::sshkeys::install_authorized_key(device, pubkey).map_err(|e| e.to_string())
-    }
     async fn restore_mounts(&self, server: &str, relay: bool) -> Result<(), String> {
         crate::mount::restore_mounts(server, relay)
             .await
@@ -273,7 +270,7 @@ impl HostServices for CliHost {
         relay: bool,
         port: u16,
     ) -> Result<filament_peerloop::host::MountTransport, String> {
-        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port, false)
+        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port, true)
             .await
             .map_err(|e| e.to_string())?;
         Ok(filament_peerloop::host::MountTransport {
@@ -357,11 +354,11 @@ impl HostServices for CliHost {
     fn request_bar(&self, peer: &str) -> Option<RequestBar> {
         crate::request_bar(peer)
     }
-    fn enqueue_request_if_requestable(&self, peer: &str, capability: &str) {
+    fn enqueue_request_if_requestable(&self, peer: &str, device: [u8; 32], capability: &str) {
         // The CLI keeps its unverified/empty-name filter, capability filter,
         // bar check, TTL, dedup, eviction, persistence and notify hook. The
         // library only names the moment a refused open becomes a request.
-        crate::enqueue_if_requestable(peer, capability);
+        crate::enqueue_if_requestable(peer, device, capability);
     }
     fn control_sock_path(&self) -> Option<std::path::PathBuf> {
         crate::platform::control_sock_path_if_served()

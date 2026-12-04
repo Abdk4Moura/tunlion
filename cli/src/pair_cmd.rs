@@ -816,8 +816,9 @@ pub(crate) fn shell_not_granted_hint(
     match grant_vs_ceiling(ceiling, "shell", false) {
         GrantVsCeiling::AlreadyCovered => None,
         GrantVsCeiling::Proceed => Some(format!(
-            "shell was not granted to {}; its owner can grant one later with owner proof (tunlion pending add grant)",
-            crate::refusal::word(name)
+            "shell was not granted to {}; its owner can grant one later with owner proof ({})",
+            crate::refusal::word(name),
+            crate::refusal::owner_grant_shell_here(name)
         )),
         GrantVsCeiling::OutsideCeiling => {
             let mut allow: Vec<String> = ceiling.unwrap_or(caps).to_vec();
@@ -2726,7 +2727,10 @@ mod promise_tests {
         // An owner's own device: no ceiling binds it, so a grant is the way,
         // made with owner proof.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
-        assert!(hint.contains("tunlion pending add grant"), "{hint}");
+        // Copyable: the subject's and this device's keys, or a named placeholder.
+        assert!(hint.contains("tunlion pending add grant --from device:"), "{hint}");
+        assert!(hint.contains(" --verb shell --target device:"), "{hint}");
+        assert!(!hint.contains("device:<key>"), "an unnamed placeholder cannot be copied: {hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,

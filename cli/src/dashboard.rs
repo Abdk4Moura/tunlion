@@ -457,11 +457,11 @@ fn clean_text_keep_all(s: &str) -> String {
     out
 }
 
-async fn state_json() -> api::State<Value, Value, Value, Value> {
+async fn state_json() -> api::State<Value, Value, Value> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
-    let perms = crate::device_access::perms_json(&all);
+    let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
     let pending = crate::ctl::try_list_pending().await;
     let requests: Vec<api::Ask> = pending
         .as_ref()
@@ -478,7 +478,6 @@ async fn state_json() -> api::State<Value, Value, Value, Value> {
         devices,
         history: daemon_log_tail(300),
         invitations: crate::armed::outstanding().iter().map(|o| o.to_json()).collect(),
-        ladder: Vec::new(),
         me: api::Me {
             identity: crate::identity_flow::has_identity(),
             name: crate::display_name(),

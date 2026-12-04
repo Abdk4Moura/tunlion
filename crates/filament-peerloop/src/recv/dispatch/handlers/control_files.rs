@@ -528,8 +528,17 @@ impl RecvLoop<'_> {
                 Tone::Dim,
                 &format!("  declined {name} from {sender_name} ({reason})",),
             ));
+            // Filed under the sender's AUTHENTICATED key, which is what an
+            // approval grants, and shown under the name this device knows it
+            // by. Never under the name the sender presents for itself.
             if daemon {
-                host.enqueue_request_if_requestable(&sender_name, "transfer");
+                if let Some(device) = conn.authenticated_device_key(&pid) {
+                    let known = lan_sender
+                        .clone()
+                        .or_else(|| conn.link(&pid).and_then(|l| l.verified_name.clone()))
+                        .unwrap_or_else(|| hex::encode(&device[..8]));
+                    host.enqueue_request_if_requestable(&known, device, "transfer");
+                }
             }
             note_refusal(
                 &report,

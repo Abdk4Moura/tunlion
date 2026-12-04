@@ -32,8 +32,6 @@
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
-#   reenrol-advice-gates.sh    the advice for widening a joined device's ceiling
-#                              is run exactly as printed, and it works
 #   daemon-stop-gates.sh       `down` on a suspended daemon returns only once
 #                              it is gone, the next `up` starts one instead of
 #                              "already running (starting)", a suspended lock
@@ -168,7 +166,6 @@ on:
       - 'cli/tests/lan-discovery-gates.sh'
       - 'cli/tests/doctor_shape.py'
       - 'cli/tests/hostile-env-gates.sh'
-      - 'cli/tests/reenrol-advice-gates.sh'
       - 'cli/tests/daemon-stop-gates.sh'
       - 'cli/tests/signaling-freeze-gates.sh'
       - 'cli/tests/config-scope-gates.sh'

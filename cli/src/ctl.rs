@@ -356,18 +356,18 @@ mod imp {
     }
 
     /// Run the ssh `shell-bootstrap` THROUGH a local daemon's warm link: the
-    /// daemon installs our `pubkey` on `peer` over its existing link (no cold
+    /// daemon asks `peer` for its host keys over its existing link (no cold
     /// establish) and relays the peer's verdict. Returns the ack JSON
     /// (`{"ok":true,"hostkeys":[...],"user":...}`) on success, or `None` (no
     /// daemon / no warm link / deny / timeout / protocol error) so the caller
     /// falls back to the cold `shell_bootstrap`. The reply is deferred on the
     /// daemon side (it awaits the peer), so we bound our own wait too.
-    pub async fn try_bootstrap(peer: &str, pubkey: &str, ssh_port: u16) -> Option<Value> {
+    pub async fn try_bootstrap(peer: &str, ssh_port: u16) -> Option<Value> {
         if reuse_disabled() {
             return None;
         }
         let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
-        let req = json!({ "op": "bootstrap", "peer": peer, "pubkey": pubkey, "ssh_port": ssh_port });
+        let req = json!({ "op": "bootstrap", "peer": peer, "ssh_port": ssh_port });
         let mut line = serde_json::to_vec(&req).ok()?;
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
@@ -985,9 +985,8 @@ mod imp {
                     }
                     Some("bootstrap") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
-                        let Some(pubkey) = v["pubkey"].as_str().filter(|s| !s.is_empty() && s.len() <= 4096).map(str::to_string) else { return };
                         let ssh_port = v["ssh_port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(22);
-                        ReqKind::Bootstrap { peer, pubkey, ssh_port }
+                        ReqKind::Bootstrap { peer, ssh_port }
                     }
                     Some("ping") => {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };

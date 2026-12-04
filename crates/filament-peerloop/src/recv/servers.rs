@@ -42,11 +42,14 @@ pub async fn open_forward(
             port,
             rx,
             mux,
+            ask,
         } => {
             let spawn_idev = conn.authenticated_device_key(&pid);
-            let recheck = crate::l2::forward::forward_ask(&host, port).map(|ask| crate::l2::StreamRecheck {
+            // The recheck asks again exactly what the admission allowed.
+            let recheck = Some(crate::l2::StreamRecheck {
                 cache: conn.access_cache().clone(),
                 ask,
+                what: "forward",
             });
             return Some(tokio::spawn(
                 mux.dial_and_serve(sid, host, port, rx, spawn_idev, recheck),
@@ -73,6 +76,7 @@ pub async fn open_forward(
                     p.sid,
                     v,
                     &p.reason,
+                    p.engine,
                 )
                 .await
                 {
@@ -152,6 +156,7 @@ pub async fn open_sync(
                     pin,
                     dry_run,
                     delete,
+                    recheck,
                     rx,
                     mux,
                     transport: t,
@@ -172,6 +177,7 @@ pub async fn open_sync(
                         dry_run,
                         stream: rx,
                         max_record_bytes: crate::sync::MAX_SYNC_RECORD_BYTES,
+                        recheck: Some(recheck),
                         #[cfg(test)]
                         finalization_gate: None,
                         #[cfg(test)]
@@ -200,16 +206,20 @@ pub async fn open_sync(
                     d.park.sid,
                     v,
                     &d.park.reason,
+                    d.park.engine,
                 )
                 .await
                 {
                     return None;
                 }
                 let name = conn.link(pid).and_then(|l| l.verified_name.clone());
-                host.enqueue_request_if_requestable(
-                    name.as_deref().unwrap_or("<unverified>"),
-                    "transfer",
-                );
+                if let Some(device) = conn.authenticated_device_key(pid) {
+                    host.enqueue_request_if_requestable(
+                        name.as_deref().unwrap_or("<unverified>"),
+                        device,
+                        "transfer",
+                    );
+                }
                 let err = d.err();
                 conn.log.say(&format!("sync: refused: {err}"));
                 let _ = d.transport.send_control(&d.close_frame()).await;

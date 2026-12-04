@@ -82,6 +82,9 @@ pub struct ShellDenial {
     pub device: Option<String>,
     /// The resolved device key, for the caller's expiry re-invite lookup.
     pub device_pub: Option<[u8; 32]>,
+    /// The engine's reason for the refusal, which decides whether a proof of
+    /// possession could change it (`park_on_deny`).
+    pub engine: Option<tunlion_access::Reason>,
     /// The exact wording the caller logs and passes to `park_on_deny`.
     /// pty and exec deliberately differ here (see the module docs).
     pub reason: String,
@@ -92,7 +95,7 @@ pub struct ShellDenial {
 
 /// A validated `pty-open` frame. No shell resolution, no argv, no spawn.
 pub struct PtyOpen {
-    /// Device-scoped stable session id (`<device>\u{1}<client id>`, or
+    /// Device-scoped stable session id (`<device key hex>\u{1}<client id>`, or
     /// `<pid>:<sid>` when the client omitted it).
     pub session: String,
     /// Validated/capped terminal name; terminfo fallback still happens at spawn.
@@ -147,8 +150,8 @@ pub async fn admit_pty_open(
         dropped_no_transport(conn.log.as_ref(), pid, "pty open");
         return ShellAdmission::Ignored;
     };
-    // #219: the acceptor is OFF (plain `up`, no --shell/--shell-only,
-    // no TUNLION_L2). Say so, so the initiator errors instead of waiting.
+    // #219: this process serves no shells (not the `up` daemon and no
+    // TUNLION_L2). Say so, so the initiator errors instead of waiting.
     if !cfg.serving {
         let sid = wire_sid(v).unwrap_or(0);
         let refusal = serving_off_refusal(conn, pid, Code::ShellOff, Some(v));
@@ -173,6 +176,7 @@ pub async fn admit_pty_open(
             transport: t,
             device,
             device_pub: gate.device_pub,
+            engine: Some(gate.verdict.reason),
             reason: refusal.reason.clone(),
             refusal,
         });
@@ -189,19 +193,22 @@ pub async fn admit_pty_open(
         return ShellAdmission::Ignored;
     }
     // #4: a stable, client-chosen session id binds reconnects to the same
-    // persistent PTY. DEVICE-SCOPED: prefixed with the verified device so a
-    // client id from device A can never address device B's session (no
-    // cross-device collision or hijack) - the random per-invocation client id
-    // then only needs to be unique per device. The client id must not contain
-    // the scope separator, or the scoped string would be ambiguous to the
-    // resolver at close. Absent/invalid (older client) -> a per-sid id that
-    // never reattaches (old behavior).
-    let session = match v["session"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\u{1}'))
-    {
-        Some(s) => format!("{}\u{1}{}", device.as_deref().unwrap_or(pid), s),
-        None => format!("{pid}:{sid:#x}"),
+    // persistent PTY. DEVICE-SCOPED by the AUTHENTICATED key (hex) the engine
+    // admitted, never by a petname or the link: a client id from device A can
+    // never address device B's session, and a second device a petname now
+    // names cannot inherit it. The random per-invocation client id then only
+    // needs to be unique per device. The client id must not contain the scope
+    // separator, or the scoped string would be ambiguous to the resolver at
+    // close. Absent/invalid client id, or no key -> a per-sid id that never
+    // reattaches.
+    let session = match (
+        v["session"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\u{1}')),
+        gate.device_pub,
+    ) {
+        (Some(s), Some(key)) => format!("{}\u{1}{}", hex::encode(key), s),
+        _ => format!("{pid}:{sid:#x}"),
     };
     let fields = parse_pty_open_fields(v);
     let plan = PtyOpen {
@@ -267,6 +274,7 @@ pub async fn admit_exec_open(
             transport: t,
             device: gate.device,
             device_pub: gate.device_pub,
+            engine: Some(gate.verdict.reason),
             reason: refusal.reason.clone(),
             refusal,
         });

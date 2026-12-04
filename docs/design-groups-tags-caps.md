@@ -1,5 +1,9 @@
 # Groups and tags as capability target kinds
 
+> SUPERSEDED: access decisions are the access engine's, over signed objects
+> ([docs/design-access.md](design-access.md)). The mechanism this file describes was deleted; it
+> is kept as history only.
+
 > Status: design (2026-07-27). Builds on `docs/design-identity-access-ux.md` (section 5,
 > "Groups are separate capability objects") and the existing `evaluate()` in
 > `cli/src/capability.rs`. This note extends the capability target-kinds from

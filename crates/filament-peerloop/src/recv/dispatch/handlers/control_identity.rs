@@ -13,6 +13,7 @@ impl RecvLoop<'_> {
             ref log,
             ref mut conn,
             ref mut st,
+            ref tx,
             run: RunArgs {
                 yes,
                 daemon,
@@ -62,7 +63,14 @@ impl RecvLoop<'_> {
                 .is_some_and(|l| l.identity_state != cap::IdentityState::Resolved);
             if ours {
                 identity_nonces.remove(&pid);
-                st.pending_proven.lock().unwrap().remove(&pid);
+                // The answer settles the challenge: release a ChannelReady
+                // held for it (a direct link holds it until Proven or the
+                // deadline). Dropping the hold without releasing it left the
+                // link with no ChannelReady at all, so nothing that runs on
+                // it (the fleet hello, the overlay announce) ever started.
+                if let Some(held_t) = settle_proven_hold(&st.pending_proven, &pid) {
+                    let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), held_t));
+                }
             }
             if anonymous {
                 if let Some(l) = conn.link_mut(&pid) {

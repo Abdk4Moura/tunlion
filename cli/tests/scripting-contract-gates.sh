@@ -30,7 +30,7 @@
 #   K3   a corrupt devices.json: `devices`, `devices --json` and `send --to`
 #        exit 2 naming the file, and nothing writes over it. It listed no
 #        devices with exit 0 and `send --to` said "no such device" (3).
-#   K5   an EMPTY devices.json or revoked-keys.json, or a corrupt caps.json:
+#   K5   an EMPTY devices.json or revoked-keys.json:
 #        exit 2 (corrupt_state) naming the file, which stays as it was. An
 #        empty devices.json listed "No devices yet." with exit 0 and an
 #        empty revoked-keys.json silently dropped every revocation.
@@ -46,6 +46,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8147
@@ -99,6 +101,9 @@ kill "$ADAEMON" 2>/dev/null; sleep 2
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
+# boxa sends to boxb's daemon on an owner grant of files in boxb's access store.
+access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 \
+  || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 DROP="$WORK/B-drop"; mkdir -p "$DROP"
 start_b() {
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$1" >>"$WORK/B-up.log" 2>&1 &
@@ -348,10 +353,9 @@ printf '{garbage\n' >"$DK3/devices.json"
 env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" devices >"$WORK/k3-dev.out" 2>"$WORK/k3-dev.err"; r1=$?
 env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" devices --json >"$WORK/k3-json.out" 2>"$WORK/k3-json.err"; r2=$?
 env TUNLION_CONFIG_DIR="$DK3" timeout 30 "$BIN" --server "$SERVER" send "$WORK/small.bin" --to boxb >"$WORK/k3-send.out" 2>&1; r3=$?
-env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" grant boxb shell -y >"$WORK/k3-grant.out" 2>&1; r4=$?
-echo "## devices rc=$r1 devices --json rc=$r2 send rc=$r3 grant rc=$r4"
+echo "## devices rc=$r1 devices --json rc=$r2 send rc=$r3"
 cat "$WORK/k3-dev.err" "$WORK/k3-json.out"
-if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" != 0 ] \
+if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] \
    && grep -q "devices.json" "$WORK/k3-dev.err" && grep -q "devices.json" "$WORK/k3-send.out" \
    && [ "$(cat "$DK3/devices.json")" = "{garbage" ] \
    && "$PYV" - "$WORK/k3-json.out" <<'PY'
@@ -365,11 +369,11 @@ PY
 then
   ok "K3: corrupt devices.json: devices, devices --json and send exit 2 naming it; nothing overwrote it"
 else
-  bad "K3: corrupt devices.json (devices=$r1 json=$r2 send=$r3 grant=$r4)"
-  cat "$WORK/k3-send.out" "$WORK/k3-grant.out"
+  bad "K3: corrupt devices.json (devices=$r1 json=$r2 send=$r3)"
+  cat "$WORK/k3-send.out"
 fi
 
-say "K5: an EMPTY devices.json / revoked-keys.json, or a corrupt caps.json, is refused by name and left alone"
+say "K5: an EMPTY devices.json / revoked-keys.json is refused by name and left alone"
 DK5="$WORK/cfg-K5"; cp -a "$DA" "$DK5"
 : >"$DK5/devices.json"
 env TUNLION_CONFIG_DIR="$DK5" timeout 20 "$BIN" devices >"$WORK/k5-dev.out" 2>"$WORK/k5-dev.err"; r1=$?
@@ -378,17 +382,13 @@ env TUNLION_CONFIG_DIR="$DK5" timeout 30 "$BIN" --server "$SERVER" send "$WORK/s
 DK5R="$WORK/cfg-K5R"; cp -a "$DA" "$DK5R"
 : >"$DK5R/revoked-keys.json"
 env TUNLION_CONFIG_DIR="$DK5R" timeout 20 "$BIN" devices >"$WORK/k5-rev.out" 2>"$WORK/k5-rev.err"; r4=$?
-DK5C="$WORK/cfg-K5C"; cp -a "$DA" "$DK5C"
-printf '[{' >"$DK5C/caps.json"
-env TUNLION_CONFIG_DIR="$DK5C" timeout 20 "$BIN" devices >"$WORK/k5-caps.out" 2>"$WORK/k5-caps.err"; r5=$?
-echo "## empty devices.json: devices=$r1 json=$r2 send=$r3; empty revoked-keys.json: devices=$r4; corrupt caps.json: devices=$r5"
-cat "$WORK/k5-dev.err" "$WORK/k5-json.out" "$WORK/k5-rev.err" "$WORK/k5-caps.err"
-if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" = 2 ] && [ "$r5" = 2 ] \
+echo "## empty devices.json: devices=$r1 json=$r2 send=$r3; empty revoked-keys.json: devices=$r4"
+cat "$WORK/k5-dev.err" "$WORK/k5-json.out" "$WORK/k5-rev.err"
+if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" = 2 ] \
    && grep -q "devices.json" "$WORK/k5-dev.err" && grep -q "devices.json" "$WORK/k5-send.out" \
-   && grep -q "revoked-keys.json" "$WORK/k5-rev.err" && grep -q "caps.json" "$WORK/k5-caps.err" \
+   && grep -q "revoked-keys.json" "$WORK/k5-rev.err" \
    && [ -e "$DK5/devices.json" ] && [ ! -s "$DK5/devices.json" ] \
    && [ -e "$DK5R/revoked-keys.json" ] && [ ! -s "$DK5R/revoked-keys.json" ] \
-   && [ "$(cat "$DK5C/caps.json")" = "[{" ] \
    && ! grep -qi "no devices yet" "$WORK/k5-dev.out" \
    && "$PYV" - "$WORK/k5-json.out" <<'PY'
 import json, sys
@@ -399,10 +399,10 @@ assert d["ok"] is False and d["error"]["code"] == "corrupt_state" and d["error"]
 assert "devices.json" in d["error"]["message"], d
 PY
 then
-  ok "K5: empty devices.json, empty revoked-keys.json and corrupt caps.json exit 2 (corrupt_state) naming the file; none was written over"
+  ok "K5: empty devices.json and empty revoked-keys.json exit 2 (corrupt_state) naming the file; none was written over"
 else
-  bad "K5: empty/truncated state file (devices=$r1 json=$r2 send=$r3 revoked=$r4 caps=$r5)"
-  cat "$WORK/k5-dev.out" "$WORK/k5-send.out" "$WORK/k5-rev.out" "$WORK/k5-caps.out"
+  bad "K5: empty/truncated state file (devices=$r1 json=$r2 send=$r3 revoked=$r4)"
+  cat "$WORK/k5-dev.out" "$WORK/k5-send.out" "$WORK/k5-rev.out"
 fi
 
 say "K4: send --json with a code prints the code on stdout before it ends"

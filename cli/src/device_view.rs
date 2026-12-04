@@ -278,8 +278,8 @@ pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
     }
 }
 
-/// THE device-expiry sentence. `devices` and `devices --caps` both print it,
-/// so one device never reads "cert expires in 90d" on one screen and "no
+/// THE device-expiry sentence. `devices` and the dashboard both print it, so
+/// one device never reads "cert expires in 90d" on one screen and "no
 /// expiry" on the other. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
     let Some(expires) = cert_expires else {
@@ -355,7 +355,8 @@ fn device_caps_summary(caps: &[String], tier: fleet_ui::devices::DeviceTier) -> 
 /// else the issuer key held in my own device certificate (the owner I joined
 /// under). A device whose cert chains to THIS key is fleet, not external; so
 /// a spoke stops filing its owner under "other people". Shared by `devices`
-/// and `devices --caps` so the two cannot disagree on who is fleet.
+/// and the dashboard's permission rows so the two cannot disagree on who is
+/// fleet.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
     load_owner_key()
         .map(|key| key.public_key_bytes())
@@ -403,7 +404,7 @@ pub(crate) fn tier_for(
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
-/// The capability view (`devices --caps`) keeps `tier_for`. Pure.
+/// The dashboard's permission rows keep `tier_for`. Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
     same_owner: Option<&[u8; 32]>,

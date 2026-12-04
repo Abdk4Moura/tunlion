@@ -112,6 +112,18 @@ impl RecvLoop<'_> {
         // no, and then blame it: "the sender is unreachable ... Nothing was
         // received", exit 6, for a receiver whose own disk was full. It waits
         // only for the sender to leave, or a few seconds for another offer.
+        // A sender cut at bind (frozen or removed here) is a refusal of
+        // everything it would have offered: recorded so the exit below ends
+        // the receive with it, instead of waiting for a sender that was told
+        // no and left.
+        // Its offers that were waiting on the link are gone with it.
+        for (pid, sender) in std::mem::take(&mut conn.cut_senders) {
+            st.recv_pending_offers.remove(&pid);
+            if !daemon {
+                let msg = cut_sender_refusal(&sender);
+                report.note_refused(&sender, 0, "device-revoked", &msg, crate::recv::report::RefusalClass::Denied);
+            }
+        }
         if !daemon
             && !keep_open
             && st.completed == 0

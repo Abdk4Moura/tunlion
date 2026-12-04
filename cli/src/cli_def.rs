@@ -593,13 +593,6 @@ pub(crate) enum Cmd {
         /// shell as the current account and calling it this user.
         #[arg(long, value_name = "USER")]
         shell_user: Option<String>,
-        /// Serve the shell as yourself, knowingly: any device let in can do
-        /// anything you can, including act as you with your tunlion keys.
-        /// On Windows this waives the linked-medium-token requirement, allowing
-        /// owner-equivalent (current-token) sessions; plain --shell stays on the
-        /// linked medium token.
-        #[arg(long)]
-        i_know: bool,
         /// Internal: re-invoked after elevation to do the system-level install.
         #[arg(long, hide = true)]
         install_system: bool,
@@ -816,7 +809,8 @@ pub(crate) enum Cmd {
         /// Local target: host:port, a bare port (127.0.0.1:PORT), or a bare host
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
-        /// Restrict to these paired devices (petnames, comma-separated). Default: any.
+        /// Share only with these devices (names or device keys, comma-separated);
+        /// a name with no known key is refused. Default: every member.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
         peer: Vec<String>,
         /// List exposed ports and exit.

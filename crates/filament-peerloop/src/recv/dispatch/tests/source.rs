@@ -71,6 +71,7 @@ const TESTS: &[(&str, &str)] = &[
     ("dispatch/tests/offer_consent_tests.rs", include_str!("offer_consent_tests.rs")),
     ("dispatch/tests/pake_expired_tests.rs", include_str!("pake_expired_tests.rs")),
     ("dispatch/tests/peer_step_tests.rs", include_str!("peer_step_tests.rs")),
+    ("dispatch/tests/proven_hold_tests.rs", include_str!("proven_hold_tests.rs")),
     ("dispatch/tests/quiet_exit_tests.rs", include_str!("quiet_exit_tests.rs")),
     ("dispatch/tests/receive_expected_sha256_tests.rs", include_str!("receive_expected_sha256_tests.rs")),
     ("dispatch/tests/receive_timeout_tests.rs", include_str!("receive_timeout_tests.rs")),

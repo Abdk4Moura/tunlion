@@ -153,6 +153,7 @@ pub(crate) fn recover_identity(
 
 pub(crate) fn add_pending_request(
     peer: &str,
+    device: [u8; 32],
     capability: &str,
     requests: &mut Vec<PendingRequest>,
 ) {
@@ -180,6 +181,7 @@ pub(crate) fn add_pending_request(
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: Some(hex::encode(device)),
     });
     // Fire notify hook if configured
     if let Ok(hook) = std::env::var("TUNLION_NOTIFY_HOOK") {

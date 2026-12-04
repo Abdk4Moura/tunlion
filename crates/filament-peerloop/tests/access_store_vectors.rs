@@ -440,13 +440,26 @@ fn parse_prefix(cidr: &str) -> Prefix {
     Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
 }
 
+thread_local! {
+    /// The row's own mesh: the model's "M" is the mesh the row's genesis
+    /// roots, whose id is the owner fingerprint (what `bridge_store` calls
+    /// `own_mesh`). Any other mesh name is a linked mesh.
+    static OWN_MESH: std::cell::Cell<Option<Hash>> = const { std::cell::Cell::new(None) };
+}
+
 fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
-        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        "mesh" => {
+            let name = a[1].as_str().unwrap();
+            match OWN_MESH.with(|m| m.get()) {
+                Some(own) if name == "M" => Grantee::Mesh(own),
+                _ => Grantee::Mesh(model_hash(name)),
+            }
+        }
         other => panic!("unexpected grantee {other}"),
     }
 }
@@ -736,6 +749,7 @@ fn access_vectors_replay_through_bridge_store() {
             .expect("row has genesis");
         let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
         let root = owner_fingerprint(&gen_pk);
+        OWN_MESH.with(|m| m.set(Some(root)));
 
         let raws: Vec<Vec<u8>> = objs
             .iter()
@@ -783,6 +797,10 @@ fn access_vectors_replay_through_bridge_store() {
             "connect" => match &q[3] {
                 Json::String(s) => Ask::Connect(Service::Named(s.clone())),
                 Json::Number(n) => Ask::Connect(Service::Port(n.as_u64().unwrap() as u16)),
+                // ["lo", port]: a port on the target's loopback.
+                Json::Array(a) if a.first().and_then(Json::as_str) == Some("lo") => {
+                    Ask::Connect(Service::Loopback(a[1].as_u64().unwrap() as u16))
+                }
                 other => panic!("unexpected connect arg {other}"),
             },
             "route" => Ask::Route(q[3].as_str().unwrap().parse().unwrap()),
@@ -819,11 +837,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 252, "expected all 252 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

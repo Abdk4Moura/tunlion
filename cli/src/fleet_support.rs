@@ -226,17 +226,12 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
         RemovalMode::Forget,
         now,
     );
-    // The ordering (key block FIRST, then the host's SSH hook,
-    // then the record LAST) is the shared service's, not this caller's.
-    store.apply_removal(&plan, |name| {
-        // The shell key that a grant installed for `shell --ssh`, by name,
-        // while the name still means this device. Only touched when its block
-        // is there.
-        let authorized_keys =
-            std::fs::read_to_string(crate::sshkeys::authorized_keys_path()).unwrap_or_default();
-        if crate::sshkeys::has_block(&authorized_keys, name) {
-            crate::sshkeys::remove_authorized_key(name)?;
-        }
+    // The ordering (key blocks FIRST, then the host's SSH hook, then the record
+    // LAST) is the shared service's, not this caller's. No build installs a
+    // per-device key any more; any block an older one wrote is a login no
+    // grant bounds, so every such block goes, not only this device's.
+    store.apply_removal(&plan, |_name| {
+        crate::sshkeys::remove_device_blocks()?;
         Ok(())
     })?;
     // Local discovery's remembered addresses and presence key are part of the

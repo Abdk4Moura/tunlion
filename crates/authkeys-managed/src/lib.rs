@@ -1,16 +1,16 @@
-// sshkeys, tunlion-managed ssh auth material for the seamless `tunlion ssh`
-// path (docs/design-seamless-ssh.md). NEVER touches the user's ~/.ssh.
+// sshkeys, tunlion-managed ssh auth material (docs/design-seamless-ssh.md).
+// NEVER touches the user's own ~/.ssh keys.
 //
 // Two roles:
-//   * INITIATOR keeps an ephemeral managed keypair + a private known_hosts under
-//     the tunlion config dir. `tunlion ssh` points ssh at exactly these via
-//     -o IdentityFile / -o UserKnownHostsFile / -o IdentitiesOnly=yes, so a user
-//     with ZERO ssh setup connects with no prompts and no key copying.
-//   * ACCEPTOR installs an initiator's managed pubkey into its OWN
-//     $HOME/.ssh/authorized_keys inside a CLEARLY-MARKED, removable
-//     `# BEGIN/END tunlion-managed <device>` block, ONLY over the authenticated
-//     channel AND ONLY when the `shell` cap is granted (enforced by the caller).
-//     It also reports its real host public keys so the initiator can pin them.
+//   * INITIATOR keeps a managed keypair + a private known_hosts under the
+//     tunlion config dir. sshfs and rsync point ssh at exactly these via
+//     -o IdentityFile / -o UserKnownHostsFile / -o IdentitiesOnly=yes; the key
+//     logs in only with a short-lived certificate the peer signs.
+//   * ACCEPTOR reports its real host public keys so the initiator can pin
+//     them, and keeps ONE tunlion line in its authorized_keys: the CA trust
+//     line. No per-device key is ever installed; login is by certificate, so
+//     nothing outlives the grant. `remove_device_blocks` deletes the
+//     per-device blocks that older builds wrote.
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -154,38 +154,9 @@ pub fn validate_pubkey(pubkey: &str) -> Result<String> {
     Ok(key.to_string())
 }
 
-/// Install (or replace) `pubkey` in a marked block for `device` in
-/// authorized_keys. Idempotent: a re-grant replaces that device's block rather
-/// than appending a duplicate. Creates ~/.ssh (0700) and the file (0600) if
-/// absent. SECURITY: the caller MUST have verified the trusted channel + `shell`
-/// cap before calling this. The pubkey is re-validated here (M-3), defense in
-/// depth, so a bad key is NEVER written even if a caller forgot to check.
-pub fn install_authorized_key(device: &str, pubkey: &str) -> Result<()> {
-    let pubkey = validate_pubkey(pubkey)?;
-    let pubkey = pubkey.as_str();
-    let path = authorized_keys_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("create ~/.ssh")?;
-        chmod(dir, 0o700);
-    }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut kept = strip_block(&existing, device);
-    if !kept.is_empty() && !kept.ends_with('\n') {
-        kept.push('\n');
-    }
-    kept.push_str(&format!("{BEGIN} {device}\n{pubkey}\n{END} {device}\n"));
-    SecretFile::write_str(&path, &kept)
-        .context("write authorized_keys")?;
-    Ok(())
-}
-
 /// Markers for tunlion's OWN CA-trust line. Deliberately a different prefix from
-/// the per-device blocks (`# BEGIN tunlion-managed <device>`): blocks are keyed
-/// by device NAME, and a device could be named anything, so sharing that scheme
-/// would let a device called e.g. "tunlion-ssh-ca" overwrite the trust line on a
-/// shell grant, or delete it when revoked. With its own markers no device block
-/// can ever equal it, and the shell-key reconciler, which strips only
-/// `tunlion-managed <device>` blocks, never touches it.
+/// the per-device blocks older builds wrote (`# BEGIN tunlion-managed <device>`),
+/// so removing those never touches the trust line.
 const CA_BEGIN: &str = "# BEGIN tunlion-ca-trust";
 const CA_END: &str = "# END tunlion-ca-trust";
 
@@ -278,47 +249,44 @@ fn strip_between(content: &str, begin: &str, end: &str) -> String {
     out
 }
 
-/// Remove `device`'s marked block from authorized_keys (the "removable" half of
-/// the audit story; used by `tunlion revoke`). No-op if absent.
-pub fn remove_authorized_key(device: &str) -> Result<()> {
-    let path = authorized_keys_path();
-    let Ok(existing) = std::fs::read_to_string(&path) else { return Ok(()) };
-    let kept = strip_block(&existing, device);
-    SecretFile::write_str(&path, &kept)
-        .context("write authorized_keys")?;
-    Ok(())
-}
-
-/// Return `content` with the `# BEGIN/END tunlion-managed <device>` block (and
-/// the lines between) removed. Lines outside any such block are preserved
-/// verbatim. Path-pure (testable), the file I/O wrappers call this.
-pub fn strip_block(content: &str, device: &str) -> String {
-    let begin = format!("{BEGIN} {device}");
-    let end = format!("{END} {device}");
+/// `content` with every `# BEGIN/END tunlion-managed <device>` block removed,
+/// and the device names whose blocks were there. Lines outside such blocks,
+/// the CA trust block included, are preserved verbatim. Path-pure.
+pub fn strip_device_blocks(content: &str) -> (String, Vec<String>) {
+    let begin = format!("{BEGIN} ");
     let mut out = String::new();
-    let mut skipping = false;
+    let mut names = Vec::new();
+    let mut skipping: Option<String> = None;
     for line in content.lines() {
-        if line.trim() == begin {
-            skipping = true;
+        let t = line.trim();
+        if let Some(name) = &skipping {
+            if t == format!("{END} {name}") {
+                skipping = None;
+            }
             continue;
         }
-        if skipping {
-            if line.trim() == end {
-                skipping = false;
-            }
+        if let Some(name) = t.strip_prefix(&begin) {
+            names.push(name.to_string());
+            skipping = Some(name.to_string());
             continue;
         }
         out.push_str(line);
         out.push('\n');
     }
-    out
+    (out, names)
 }
 
-/// True if a marked block for `device` is present (used by the gate to prove the
-/// block is installed / removed).
-#[allow(dead_code)] // exercised by the unit test + grep in the gate
-pub fn has_block(content: &str, device: &str) -> bool {
-    content.lines().any(|l| l.trim() == format!("{BEGIN} {device}"))
+/// Remove every per-device key block older builds installed in this user's
+/// authorized_keys. Each one is a login that no grant bounds, so all of them
+/// go. Returns the device names removed; a missing file removes nothing.
+pub fn remove_device_blocks() -> Result<Vec<String>> {
+    let path = authorized_keys_path();
+    let Ok(existing) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let (kept, names) = strip_device_blocks(&existing);
+    if !names.is_empty() {
+        SecretFile::write_str(&path, &kept).context("write authorized_keys")?;
+    }
+    Ok(names)
 }
 
 // --------------------------------------------------------- ACCEPTOR: host keys
@@ -495,12 +463,13 @@ mod ca_trust_tests {
     #[test]
     fn the_trust_block_cannot_collide_with_a_device_block() {
         // Its markers use a different prefix from every per-device block, so a
-        // device named anything at all can neither overwrite nor strip it.
+        // device named anything at all can never strip it.
         let content = format!("{CA_BEGIN}\nx\n{CA_END}\n{BEGIN} tunlion-ca-trust\ny\n{END} tunlion-ca-trust\n");
-        let after_device_strip = strip_block(&content, "tunlion-ca-trust");
-        assert!(after_device_strip.contains(CA_BEGIN), "device strip must not touch the CA block");
+        let (after_device_strip, names) = strip_device_blocks(&content);
+        assert_eq!(names, vec!["tunlion-ca-trust".to_string()]);
+        assert_eq!(after_device_strip, format!("{CA_BEGIN}\nx\n{CA_END}\n"));
         let after_ca_strip = strip_between(&content, CA_BEGIN, CA_END);
-        assert!(has_block(&after_ca_strip, "tunlion-ca-trust"), "CA strip must not touch a device block");
+        assert!(after_ca_strip.contains(&format!("{BEGIN} tunlion-ca-trust")), "CA strip must not touch a device block");
     }
 }
 
@@ -509,17 +478,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_block_removes_only_the_named_device() {
+    fn every_device_block_goes_and_nothing_else() {
         let c = "ssh-rsa AAAAother user@host\n\
                  # BEGIN tunlion-managed boxA\n\
                  ssh-ed25519 AAAAtunlion tunlion-managed\n\
                  # END tunlion-managed boxA\n\
-                 ssh-ed25519 AAAAkeep keep@host\n";
-        let out = strip_block(c, "boxA");
-        assert!(!out.contains("tunlion-managed"));
-        assert!(out.contains("AAAAother"));
-        assert!(out.contains("AAAAkeep"));
-        assert!(!has_block(&out, "boxA"));
+                 ssh-ed25519 AAAAkeep keep@host\n\
+                 # BEGIN tunlion-managed box b\n\
+                 ssh-ed25519 AAAAsecond\n\
+                 # END tunlion-managed box b\n";
+        let (out, names) = strip_device_blocks(c);
+        assert_eq!(names, vec!["boxA".to_string(), "box b".to_string()]);
+        assert_eq!(out, "ssh-rsa AAAAother user@host\nssh-ed25519 AAAAkeep keep@host\n");
+        assert_eq!(strip_device_blocks(&out), (out.clone(), Vec::new()), "nothing left to remove");
     }
 
     #[test]
@@ -541,25 +512,5 @@ mod tests {
         assert!(validate_pubkey("not-a-key blob").is_err(), "bad key type rejected");
         assert!(validate_pubkey("ssh-ed25519 not_base64!!").is_err(), "non-base64 blob rejected");
         assert!(validate_pubkey("").is_err(), "empty rejected");
-
-        // And the install path must refuse it too (defense in depth): the
-        // validation runs BEFORE any filesystem write, so install_authorized_key
-        // errors out on a multi-line key and never touches authorized_keys.
-        let r = install_authorized_key("boxA", inj);
-        assert!(r.is_err(), "install must reject the multi-line key before writing");
-    }
-
-    #[test]
-    fn install_then_strip_is_idempotent_in_memory() {
-        // Re-install must not duplicate: strip then add yields exactly one block.
-        let mut c = String::new();
-        c = strip_block(&c, "boxA");
-        c.push_str(&format!("{BEGIN} boxA\nKEY1\n{END} boxA\n"));
-        // simulate re-grant with a new key
-        let mut c2 = strip_block(&c, "boxA");
-        c2.push_str(&format!("{BEGIN} boxA\nKEY2\n{END} boxA\n"));
-        assert_eq!(c2.matches(BEGIN).count(), 1);
-        assert!(c2.contains("KEY2"));
-        assert!(!c2.contains("KEY1"));
     }
 }

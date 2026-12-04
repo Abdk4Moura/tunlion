@@ -1226,7 +1226,26 @@ async fn teardown_doomed_links(
                 Instant::now(),
             );
         }
-        conn.drop_link_after_refusal(pid, frame.clone());
+        // Every live stream on the link ends with the refusal first, so a
+        // mount, forward or sync on the other side is told why instead of
+        // finding its link gone.
+        if let (Some(mux), Some(reason)) = (l2_muxes.get(pid), frame["reason"].as_str()) {
+            for sid in mux.live_sids().await {
+                let close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                let _ = tokio::time::timeout(Duration::from_secs(2), mux.transport().send_control(&close)).await;
+                mux.drop_stream(sid).await;
+                if frame["type"].as_str() == Some("link-revoked") {
+                    log.say("l2: peer revoked, closing the live stream");
+                } else {
+                    log.say(&format!("l2: access ended, closing the live stream ({reason})"));
+                }
+            }
+        }
+        if conn.drop_link_after_refusal(pid, frame.clone())
+            && frame["type"].as_str() == Some("link-revoked")
+        {
+            conn.cut_senders.push((pid.clone(), label.clone()));
+        }
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
         #[cfg(not(feature = "pty-server"))]
@@ -1282,7 +1301,7 @@ async fn retire_cut_devices(
     }
     teardown_doomed_links(
         &doomed,
-        "frozen or removed in access store",
+        "frozen or removed in access store (device revoked)",
         conn,
         mesh_backoff,
         ports,

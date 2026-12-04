@@ -320,13 +320,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
         who: &str,
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
-        relation: crate::conn::PeerRelation,
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
-    /// Correct how a peer stands with us (its fleet admission settled after
-    /// its route was installed).
-    fn set_peer_relation(&self, _pid: &str, _relation: crate::conn::PeerRelation) {}
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

@@ -16,8 +16,9 @@
 #      print "joined your fleet" while every send was declined "device revoked").
 #   P  `add --for person --name <one of my devices>` is refused with the reason
 #      before any code is minted (it silently re-enrolled it as fleet).
-#   F2 `promote` of a FORGOTTEN device lifts the key block and says to
-#      re-add it; restore of a name nobody had exits 3.
+#   F2 restoring a FORGOTTEN device lifts the key block and says to re-add
+#      it; restore of a name nobody had exits 3. PENDING: the restore command
+#      (unfreeze naming a batch item) lands from the commands lane.
 #   Q  a default-verbosity `add <device>` + `join <code>` prints its steps and
 #      the outcome, and no internal trace lines (peer=, source paths, ICE urls).
 #   X  a `--for person` pairing between two identities prints no "filed as
@@ -27,6 +28,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8171
@@ -122,10 +125,11 @@ if pair "$OWN" "$DEV" f1a own d1; then
   BEFORE=$(revoked_named "$OWN" d1)
   if pair "$OWN" "$DEV" f1b own d1; then
     AFTER=$(revoked_named "$OWN" d1)
-    t "$OWN" devices --caps d1 >"$WORK/f1-caps.log" 2>&1
+    t "$OWN" devices >"$WORK/f1-caps.log" 2>&1
     if [ "$BEFORE" -ge 1 ] && [ "$AFTER" -eq 0 ] \
        && grep -q "was forgotten on" "$WORK/f1b-add.log" && grep -q "re-admits it" "$WORK/f1b-add.log" \
-       && ! grep -q "device revoked" "$WORK/f1-caps.log"; then
+       && grep -qw d1 "$WORK/f1-caps.log" \
+       && ! grep -w d1 "$WORK/f1-caps.log" | grep -qi "revoked"; then
       ok "F1: re-adding a forgotten device lifts its key block (blocks $BEFORE -> $AFTER) and says it re-admits it"
     else
       bad "F1 re-add after forget (blocks $BEFORE -> $AFTER)"
@@ -159,16 +163,8 @@ if [ $PR -eq 2 ] && grep -q "already one of your devices" "$WORK/p.log" \
 else bad "P person names own device (rc=$PR)"; tail -n 5 "$WORK/p.log"; fi
 
 # --------------------------------------------------------------------- F2 --
-say "F2: promote lifts a forget's key block"
-t "$OWN" devices forget d1 -y >"$WORK/f2-forget.log" 2>&1
-B2=$(revoked_named "$OWN" d1)
-t "$OWN" promote d1 >"$WORK/f2-restore.log" 2>&1; F2R=$?
-A2=$(revoked_named "$OWN" d1)
-t "$OWN" promote nobody-here >"$WORK/f2-none.log" 2>&1; F2N=$?
-if [ "$B2" -ge 1 ] && [ "$A2" -eq 0 ] && [ $F2R -eq 0 ] \
-   && grep -q "tunlion add d1" "$WORK/f2-restore.log" && [ $F2N -eq 3 ]; then
-  ok "F2: restore of a forgotten device lifted its block ($B2 -> $A2) and named the re-add; an unknown name exits 3"
-else bad "F2 restore after forget (blocks $B2 -> $A2, rc=$F2R, unknown rc=$F2N)"; cat "$WORK/f2-restore.log" "$WORK/f2-none.log"; fi
+say "F2: restoring a forgotten device lifts its key block"
+access_pending_arm "F2: restore of a forgotten device lifted its block and named the re-add; an unknown name exits 3"
 
 # ---------------------------------------------------------------------- X --
 say "X: a person pairing between two identities warns neither side"
@@ -180,5 +176,5 @@ if pair "$OWN" "$PER" x own --for person --name per; then
 else bad "X person pairing ($PAIR_RC)"; tail -n 5 "$WORK/x-add.log" "$WORK/x-join.log"; fi
 
 echo
-echo "state-ux gates: $PASS passed, $FAIL failed${FAILED:+ ($FAILED)}"
+echo "state-ux gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending${FAILED:+ ($FAILED)}"
 [ "$FAIL" -eq 0 ]

@@ -256,7 +256,7 @@ impl RecvLoop<'_> {
             let who = dev.as_deref().unwrap_or("<unverified>");
             log.say(&format!("l2: shell bootstrap refused: {who}: {}", refusal.reason));
             // Filed only when this bootstrap asks; otherwise the newest is reported.
-            crate::shell::off::attach_request(host.as_ref(), &mut refusal, Some(&v), "shell");
+            crate::shell::off::attach_request(host.as_ref(), &mut refusal, gate.device_pub, Some(&v), "shell");
             let mut f = json!({
                 "type": "shell-bootstrap-deny",
                 "reason": refusal.reason,
@@ -270,97 +270,29 @@ impl RecvLoop<'_> {
         let device = dev.unwrap_or_else(|| {
             gate.device_pub.map(|k| hex::encode(&k[..8])).unwrap_or_default()
         });
-        // CERT MODE: `shell --ssh` with the local CA authenticates with
-        // a short-lived certificate, so the requesting side asks for
-        // HOST KEYS ONLY and nothing is written to authorized_keys. The
-        // capability gate above is unchanged (a cert request is still a
-        // shell-class request); only the permanent key install is
-        // skipped. Absent flag = the historical install path, so older
-        // initiators keep working byte-for-byte.
-        let cert_only = v.get("cert").and_then(|c| c.as_bool()).unwrap_or(false);
-        let pubkey = v["pubkey"].as_str().unwrap_or_default().to_string();
-        // M-3 (authorized_keys injection): a single, well-formed key
-        // line ONLY. validate_pubkey rejects interior newlines / CR /
-        // control chars and multi-line payloads, so a trusted+shell
-        // peer can't inject extra authorized_keys lines. Enforced here
-        // AND again inside install_authorized_key (defense in depth).
-        if cert_only {
-            let hostkeys = host.ssh_host_pubkeys();
-            let login = host.serving_user().unwrap_or_else(|| "root".into());
-            let ssh_port = v["ssh_port"]
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .unwrap_or(22);
-            let sshd = sshd_listening(ssh_port).await;
-            log.say(&format!(
-                "l2: shell (cert) granted to '{device}', no key installed"
-            ));
-            let _ = t
-                .send_control(&json!({
-                    "type": "shell-bootstrap-ack",
-                    "hostkeys": hostkeys,
-                    "user": login,
-                    "sshd": sshd,
-                    "ssh_port": ssh_port,
-                    "cert": true
-                }))
-                .await;
-            return Ok(Step::NextPass);
-        }
-        let pubkey = match authkeys_managed::validate_pubkey(&pubkey) {
-            Ok(k) => k,
-            Err(e) => {
-                log.say(&format!(
-                    "l2: shell bootstrap refused: malformed pubkey from '{device}': {e}"
-                ));
-                let _ = t
-                    .send_control(&json!({
-                        "type": "shell-bootstrap-deny",
-                        "reason": "malformed pubkey"
-                    }))
-                    .await;
-                return Ok(Step::NextPass);
-            }
-        };
-        match host.install_authorized_key(&device, &pubkey) {
-            Ok(()) => {
-                let hostkeys = host.ssh_host_pubkeys();
-                let login = host.serving_user().unwrap_or_else(|| "root".into());
-                // Tell the initiator whether an sshd is actually
-                // listening on the port `tunlion shell --ssh` will dial here,
-                // so it can fail fast with a clear message instead of
-                // spawning ssh into a refused/black-holed connection.
-                let ssh_port = v["ssh_port"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .unwrap_or(22);
-                let sshd = sshd_listening(ssh_port).await;
-                log.say(&format!(
-                    "l2: shell granted to '{device}', installed managed key (tunlion-managed block)"
-                ));
-                let _ = t
-                    .send_control(&json!({
-                        "type": "shell-bootstrap-ack",
-                        "hostkeys": hostkeys,
-                        "user": login,
-                        "sshd": sshd,
-                        "ssh_port": ssh_port
-                    }))
-                    .await;
-            }
-            Err(e) => {
-                log.say(&format!(
-                    "l2: shell bootstrap install failed for '{device}': {e}"
-                ));
-                let _ = t
-                    .send_control(&json!({
-                        "type": "shell-bootstrap-deny",
-                        "reason": "install failed"
-                    }))
-                    .await;
-            }
-        }
-        Ok(Step::Proceed)
+        // The bootstrap hands out host keys and sshd status only. Login is by
+        // a short-lived certificate (`ssh-sign-request`, asked of the engine
+        // again and bounded by the grant's end); nothing is ever written to
+        // authorized_keys, so nothing outlives the grant.
+        let hostkeys = host.ssh_host_pubkeys();
+        let login = host.serving_user().unwrap_or_else(|| "root".into());
+        let ssh_port = v["ssh_port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(22);
+        let sshd = sshd_listening(ssh_port).await;
+        log.say(&format!("l2: shell (cert) granted to '{device}', no key installed"));
+        let _ = t
+            .send_control(&json!({
+                "type": "shell-bootstrap-ack",
+                "hostkeys": hostkeys,
+                "user": login,
+                "sshd": sshd,
+                "ssh_port": ssh_port,
+                "cert": true
+            }))
+            .await;
+        Ok(Step::NextPass)
     }
 
     /// `Some("shell-bootstrap")`.

@@ -52,15 +52,51 @@ pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
 }
 
 /// One row per known device with what the engine allows it here now, for the
-/// dashboard and `requests --json`: `{name, caps: [{action, source, effective}]}`.
-pub(crate) fn perms_json(all: &[(String, String)]) -> Vec<Value> {
-    all.iter()
-        .map(|(name, _)| {
-            let caps: Vec<Value> = effective_device_caps(name)
-                .into_iter()
-                .map(|action| json!({ "action": action, "source": "grant", "effective": true }))
+/// dashboard and `requests --json`:
+/// `{name, caps: [{action, source, effective, resource, valid_until}]}`, where
+/// `valid_until` is when the access ends (absent when it does not).
+///
+/// `names` are the names `devices --json` lists ([`row_names`]), which
+/// include devices known only from the owner's roster, so every row it shows
+/// an end for has a perms row with that end.
+pub(crate) fn perms_json(names: &[&str]) -> Vec<Value> {
+    let now = crate::capability::now_secs();
+    names
+        .iter()
+        .map(|name| {
+            let caps: Vec<Value> = WORDS
+                .iter()
+                .filter_map(|w| Some((w, crate::access_held_until(name, w, now)?)))
+                .map(|(action, until)| {
+                    let mut row = json!({ "action": action, "source": "grant", "effective": true, "resource": "self" });
+                    if let Some(t) = until {
+                        row["valid_until"] = json!(t);
+                    }
+                    row
+                })
                 .collect();
             json!({ "name": name, "caps": caps })
         })
         .collect()
+}
+
+/// The names a set of `devices --json` rows lists. Pure.
+pub(crate) fn row_names(rows: &[Value]) -> Vec<&str> {
+    rows.iter().filter_map(|d| d["name"].as_str()).collect()
+}
+
+#[cfg(test)]
+mod row_names_tests {
+    use super::row_names;
+    use serde_json::json;
+
+    /// The perms rows follow the rows `devices --json` shows, roster-only
+    /// devices included: `requests --json` named no end for a sibling known
+    /// only from the roster although `devices --json` showed one (access-length
+    /// A1).
+    #[test]
+    fn every_listed_row_gets_a_perms_name() {
+        let rows = vec![json!({"name": "bravo", "tier": "MESH"}), json!({"name": "pop"}), json!({"tier": "FLEET"})];
+        assert_eq!(row_names(&rows), vec!["bravo", "pop"]);
+    }
 }

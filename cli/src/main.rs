@@ -119,7 +119,6 @@ mod membership;
 mod pair_cmd;
 /// One spelling rule for device names, and the forgiving lookup.
 mod device_names;
-/// `tunlion promote` / `tunlion demote`: one ladder for what a device may do.
 mod preconnect;
 mod access_ui;
 mod temporary_session;
@@ -1367,7 +1366,9 @@ pub(crate) fn withdraw_requests_for(peer: &str) {
 /// Enqueue a consent request for a denied action from an identified peer.
 /// No-op if the peer is unidentified, the cap is not requestable, or a
 /// duplicate (same peer+cap) is already pending (dedup).
-fn enqueue_if_requestable(dev_petname: &str, cap: &str) {
+/// File a pending request from `device` (its authenticated key, which an
+/// approval grants) shown as `dev_petname`.
+fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     let name = dev_petname.trim();
     if name.is_empty() || name == "<unverified>" {
         return;
@@ -1384,9 +1385,11 @@ fn enqueue_if_requestable(dev_petname: &str, cap: &str) {
     }
     let mut requests = load_requests();
     expire_requests(&mut requests);
-    let dup = requests.iter().any(|r| r.peer == name && r.capability == cap && r.status == "pending");
+    let dup = requests
+        .iter()
+        .any(|r| r.device_key() == Some(device) && r.capability == cap && r.status == "pending");
     if !dup {
-        add_pending_request(name, cap, &mut requests);
+        add_pending_request(name, device, cap, &mut requests);
     }
 }
 

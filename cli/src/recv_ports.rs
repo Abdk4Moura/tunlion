@@ -10,7 +10,6 @@
 //! implementations are linked; the adapter has no separate server feature.
 
 use crate::l2;
-use crate::recv_cmd::park_on_deny;
 use crate::{enqueue_if_requestable, identity, refusal};
 use crate::{shell_argv, shell_root_note, spawn_session_pumps};
 use anyhow::{Context, Result};
@@ -884,39 +883,3 @@ impl RecvPrompt for CliPrompt {
     }
 }
 
-/// The CLI's ambient settle-then-evaluate entry. The library decision takes
-/// the four host answers as closures; this adapter supplies the process's own
-/// device store/capability answers, exactly as the pre-move call sites did.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn cli_park_on_deny(
-    parked: &mut Vec<ParkedOpen>,
-    conn: &Conn,
-    pid: &str,
-    kind: ParkKind,
-    t: &Arc<dyn Transport>,
-    sid: u32,
-    v: &Value,
-    gate_reason: &str,
-) -> bool {
-    let known = |p: &[u8; 32]| crate::device_view::devices_find_by_device_pub(p).is_some();
-    let revoked = |p: &[u8; 32]| crate::device_view::device_cert_revoked(p);
-    let delegated = |p: &[u8; 32]| {
-        crate::identity_state::delegated_access_for(p)
-            .is_some_and(|a| a.expired(identity::now_secs()))
-    };
-    filament_peerloop::recv::dispatch::park_on_deny(
-        &known,
-        &revoked,
-        &delegated,
-        crate::identity_state::gate_settle_ms(),
-        parked,
-        conn,
-        pid,
-        kind,
-        t,
-        sid,
-        v,
-        gate_reason,
-    )
-    .await
-}

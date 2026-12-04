@@ -132,7 +132,7 @@ runs:
         set -uo pipefail
         declare -A EXPECT=(
           [cli/tests/roster-gates.sh]=8
-          [cli/tests/shell-gates.sh]=12
+          [cli/tests/shell-gates.sh]=9
           [cli/tests/whoami-candidate-gates.sh]=8
           [cli/tests/warm-hold-idle-gates.sh]=9
           # 29: per topology learn, reach-lan, send-lan, denied; plus
@@ -144,19 +144,17 @@ runs:
           # sides, server-blocked reach and send, wrong code, and lan off.
           [cli/tests/lan-pairing-gates.sh]=8
           [cli/tests/hostile-env-gates.sh]=17
-          # 4: A2 (serving off still advises the re-enrolment) joined A/B/C.
-          [cli/tests/reenrol-advice-gates.sh]=4
           [cli/tests/daemon-stop-gates.sh]=4
           [cli/tests/signaling-freeze-gates.sh]=5
           [cli/tests/config-scope-gates.sh]=4
           [cli/tests/identity-relink-gates.sh]=3
           # 12: J6 (send --json progress events before the result line) joined.
           [cli/tests/scripting-contract-gates.sh]=12
-          [cli/tests/net-blockers-gates.sh]=14
+          [cli/tests/net-blockers-gates.sh]=19
           [cli/tests/daemon-path-gates.sh]=8
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
           # the enrollment UX change: no trace lines at default verbosity).
-          [cli/tests/state-ux-gates.sh]=8
+          [cli/tests/state-ux-gates.sh]=7
           # 6: U N A M R S (fix/rc-polish, the RC lab verification).
           [cli/tests/rc-polish-gates.sh]=6
           # 7: C1 C2 C3 C4 C5 H J (fix/concurrent-code-sends, the RC lab pass).
@@ -177,7 +175,7 @@ runs:
           # 12: H O S U A W I G C C2 J X (feat/dashboard; C2: the owner holds a
           # code claimer's certificate; J: dashboard --json, one line; U: another
           # local user is refused).
-          [cli/tests/dashboard-gates.sh]=12
+          [cli/tests/dashboard-gates.sh]=11
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
@@ -253,7 +251,6 @@ runs:
               cli/tests/fixture-cleanup-gates.sh
               cli/tests/roster-gates.sh
               cli/tests/shell-gates.sh
-              cli/tests/reenrol-advice-gates.sh
               cli/tests/config-scope-gates.sh
               cli/tests/identity-relink-gates.sh
               cli/tests/scripting-contract-gates.sh

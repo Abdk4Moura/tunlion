@@ -411,7 +411,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
     if let Some(cert) = outcome.cert.as_ref() {
         cert.verify(now).map_err(|e| anyhow!("the peer certificate does not verify: {e}"))?;
         if crate::fleet_support::device_key_revoked(&cert.device_pub, now) || crate::device_view::device_cert_revoked(&cert.device_pub) {
-            bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in: tunlion promote {requested}");
+            bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in, on your owner device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
         }
     }
     let records: Vec<Value> = match std::fs::read_to_string(crate::devices_path()) {
@@ -420,7 +420,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
         Err(e) => return Err(anyhow!("cannot read devices.json: {e}")),
     };
     if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
-        bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in: tunlion promote {requested}");
+        bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your owner device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
     if outcome.cert.is_none() {
         identity::check_fail_closed(&records, &requested, None)?;

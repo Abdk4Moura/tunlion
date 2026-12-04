@@ -64,12 +64,24 @@ pub async fn handle_mount_open(
         let who = verified.clone().unwrap_or_else(|| "<unverified>".into());
         let refusal = crate::refusal::Refusal::from_verdict(verdict, "mount", verified.clone());
         log.say(&format!("mount: refused for '{who}': {}", refusal.reason));
-        host.enqueue_request_if_requestable(&who, "mount");
+        if let Some(device) = conn.authenticated_device_key(pid) {
+            host.enqueue_request_if_requestable(&who, device, "mount");
+        }
         let _ = t.send_control(&refusal.close_frame(sid)).await;
         return None;
     }
     let Some(root_path) = confined_root else {
         let who = verified.clone().unwrap_or_else(|| "<unverified>".into());
+        // A path that names a place inside the share but does not exist is
+        // refused as missing, not as outside the share. Only a lexically
+        // inside path is looked up, so nothing outside the share is probed.
+        if let Some(missing) = missing_inside_share(share_root, &requested_root) {
+            log.say(&format!("mount: refused for '{who}': {} does not exist", missing.display()));
+            let _ = t
+                .send_control(&json!({ "type": "l2-close", "sid": sid, "err": "refused: no such directory in the share" }))
+                .await;
+            return None;
+        }
         log.say(&format!(
             "mount: refused for '{who}': {} is outside the share root {} (set `share` in the config to serve another directory)",
             requested_root.display(),
@@ -100,8 +112,14 @@ pub async fn handle_mount_open(
     let transport = t.clone();
     let spawn_sid = sid;
     let proto_version = caps.protocol_version;
-    // Keep the admitted identity for the existing per-request live-cut check.
-    let spawn_idev = conn.link(pid).and_then(|l| l.identity_device_pub);
+    // The authenticated key the engine admitted, for the live recheck: the
+    // session cut and the engine's answer to the same folders question.
+    let spawn_idev = conn.authenticated_device_key(pid);
+    let access = Some(l2::StreamRecheck {
+        cache: conn.access_cache().clone(),
+        ask: access_gate::use_ask(Verb::Folders),
+        what: "mount",
+    });
     Some(mount_proto::spawn_mount_server(mount_proto::MountServerConfig {
         root: root_path,
         transport,
@@ -110,7 +128,40 @@ pub async fn handle_mount_open(
         protocol_version: proto_version,
         read_only: false,
         device_pub: spawn_idev,
+        access,
         host,
         log,
     }))
+}
+
+/// `requested` resolved against `share_root` when it lies lexically inside
+/// the share (no `..`) and does not exist; `None` otherwise. Pure apart from
+/// the existence check of a path inside the share.
+fn missing_inside_share(share_root: &std::path::Path, requested: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    if requested.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let resolved = if requested.is_absolute() { requested.to_path_buf() } else { share_root.join(requested) };
+    let root = share_root.canonicalize().ok()?;
+    let inside = resolved.starts_with(&root) || resolved.starts_with(share_root);
+    (inside && !resolved.exists()).then_some(resolved)
+}
+
+#[cfg(test)]
+mod missing_inside_share_tests {
+    use super::missing_inside_share;
+
+    #[test]
+    fn only_a_missing_path_inside_the_share_reads_as_missing() {
+        let d = std::env::temp_dir().join(format!("tl-share-{}", std::process::id()));
+        let share = d.join("share");
+        std::fs::create_dir_all(share.join("here")).unwrap();
+        assert!(missing_inside_share(&share, &share.join("gone")).is_some());
+        assert!(missing_inside_share(&share, std::path::Path::new("gone")).is_some());
+        assert!(missing_inside_share(&share, &share.join("here")).is_none(), "exists");
+        assert!(missing_inside_share(&share, &d.join("elsewhere")).is_none(), "outside the share");
+        assert!(missing_inside_share(&share, std::path::Path::new("../elsewhere")).is_none(), "climbs out");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

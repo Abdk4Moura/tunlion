@@ -103,6 +103,7 @@ pub(super) struct FleetLinks {
     pub(super) fleet_unverified_said: HashSet<(String, u32)>,
     pub(super) fleet_pending: HashSet<String>,
     pub(super) fleet_arm_at: HashMap<String, Instant>,
+    pub(super) fleet_arm_owed: HashMap<String, OwedArm>,
     pub(super) fleet_verified: HashSet<String>,
     #[cfg(feature = "fleet")]
     pub(super) fleet_indexing: HashSet<[u8; 32]>,
@@ -324,6 +325,7 @@ impl RecvLoop<'_> {
         self.mount_health().await;
         self.lan_dial().await;
         self.warm_hold().await;
+        self.owed_fleet_arms().await;
         self.devices_scan();
         self.reap();
         self.direct_fallback().await?;

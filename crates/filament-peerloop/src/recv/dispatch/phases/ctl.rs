@@ -467,10 +467,11 @@ impl RecvLoop<'_> {
                             req.reject("grant expiry must be in the future").await;
                         } else {
                             // The approval is a grant on this device, signed by
-                            // this device, to the device key the request's name
-                            // resolves to.
+                            // this device, to the AUTHENTICATED key the request
+                            // recorded when it was filed. The name is only what
+                            // the owner was shown; it is never resolved again.
                             let now = filament_id::now_secs();
-                            let subject = host.device_cert_for(&peer).map(|c| c.device_pub);
+                            let subject = r.device_key();
                             let verb = crate::access_gate::verb_of_request(&cap);
                             let cache = conn.access_cache().clone();
                             match (subject, verb) {
@@ -496,7 +497,7 @@ impl RecvLoop<'_> {
                                         req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
                                     }
                                 }
-                                (None, _) => req.reject(&format!("grant failed: no device key is known for '{peer}'")).await,
+                                (None, _) => req.reject(&format!("grant failed: request {id} recorded no authenticated device key; '{peer}' must ask again")).await,
                                 (_, None) => req.reject(&format!("grant failed: '{cap}' is not something a device can be granted")).await,
                             }
                         }

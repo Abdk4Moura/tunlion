@@ -1126,7 +1126,6 @@ pub(crate) async fn async_main() -> Result<()> {
             auth_key_file,
             shell_program,
             shell_user,
-            i_know,
             install_system,
             no_proxy_fallback,
         } => {
@@ -1138,6 +1137,18 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             // Flags win; otherwise fall back to persistent settings.
             let shell_user = shell_user.or_else(|| settings::get_str("shell-user", None));
+            // No build installs a per-device ssh key: login is by a certificate
+            // the engine bounds. Any block an older build wrote is a login no
+            // grant bounds, so it goes before this daemon serves anything.
+            match crate::sshkeys::remove_device_blocks() {
+                Ok(gone) if !gone.is_empty() => crate::ui::say(&format!(
+                    "  removed {} ssh key block(s) that an older build wrote: {}",
+                    gone.len(),
+                    gone.join(", ")
+                )),
+                Ok(_) => {}
+                Err(e) => crate::ui::critical(&format!("  could not remove old ssh key blocks: {e}")),
+            }
             // Arm SSH-CA sshd trust (best-effort, loud) when this device's
             // store holds a shell grant on it: a device the engine allows a
             // shell needs the CA lines + principals entry before cert logins
@@ -1167,7 +1178,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 relay,
                 shell_program,
                 shell_user,
-                i_know,
                 no_proxy_fallback,
             )
             .await

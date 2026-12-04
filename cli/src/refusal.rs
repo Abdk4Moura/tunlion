@@ -44,6 +44,48 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 /// caller in this module keeps the same rule.
 pub(crate) use filament_peerloop::consent::word;
 
+/// This device's key, hex, or a placeholder when it has none yet.
+fn own_key_hex() -> String {
+    crate::overlay::overlay_pubkey_bytes().map(hex::encode).unwrap_or_else(|_| "<this-device-key>".to_string())
+}
+
+/// The key of the device this device knows as `name`, hex, or a placeholder.
+fn known_key_hex(name: &str) -> String {
+    crate::device_view::device_cert_for(name)
+        .map(|c| hex::encode(c.device_pub))
+        .unwrap_or_else(|| format!("<{}-key>", word(name)))
+}
+
+/// The owner-proof command that lets THIS device open a shell on `peer`, with
+/// both keys filled in, so it can be copied and run on the owner's device.
+pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
+    format!(
+        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        own_key_hex(),
+        known_key_hex(peer)
+    )
+}
+
+/// The owner-proof command that lets the device known here as `subject` open a
+/// shell on THIS device.
+pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
+    format!(
+        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        known_key_hex(subject),
+        own_key_hex()
+    )
+}
+
+/// The owner-proof command that lets THIS device connect to a service on
+/// `peer` (the service name is the one `peer` publishes).
+pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
+    format!(
+        "tunlion pending add grant --from device:{} --verb connect --target service:{}:<service>",
+        own_key_hex(),
+        known_key_hex(peer)
+    )
+}
+
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
 /// The command is always one the CLI accepts (see the parse test below).
 /// `me` is the name `peer` knows this device by (the acceptor's `as`), else
@@ -88,14 +130,14 @@ pub(crate) fn remedy_with(
         // one device lands with the grant verbs.
         Code::ShellOff | Code::NotGranted => (
             format!(
-                "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof (tunlion pending add grant)."
-            ),
+                "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."
+            , owner_grant_shell_on(peer)),
             None,
         ),
         Code::TunnelOff => (
             format!(
-                "this device holds no grant to open that port on '{peer}'. Its owner can grant one with owner proof (tunlion pending add grant)."
-            ),
+                "this device holds no grant to open that port on '{peer}'. Its owner can grant one with owner proof ({})."
+            , owner_grant_connect_on(peer)),
             None,
         ),
         Code::Revoked => (
@@ -126,7 +168,7 @@ pub(crate) fn remedy_with(
         ),
         Code::UserDropUnavailable => (
             format!(
-                "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user and accept the risk with --i-know."
+                "'{peer}' is set to run shells as a separate account (--shell-user), which needs it to run as root. On '{peer}', restart `tunlion up` as root, or drop --shell-user."
             ),
             None,
         ),
@@ -186,7 +228,10 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
     let w = owner.len().max(here.len());
     let pad = " ".repeat(w);
     let same = r
-        .map(|r| format!(" --allow {} --expires {}", r.ceiling.join(","), expires_text(r.lifetime)))
+        .map(|r| {
+            let allow = if r.ceiling.is_empty() { String::new() } else { format!(" --allow {}", r.ceiling.join(",")) };
+            format!("{allow} --expires {}", expires_text(r.lifetime))
+        })
         .unwrap_or_default();
     vec![
         format!("{owner:<w$}  tunlion devices forget {mw} -y"),
@@ -329,8 +374,8 @@ mod tests {
 
     /// E3: "refused exec: shell serving is off there; run `tunlion up --shell`
     /// on that device" followed by "grant this device: tunlion grant alpha
-    /// shell" was two contradictory fixes, and the first one refuses without
-    /// --i-know. Serving is off exactly when no device holds a grant, so the
+    /// shell" was two contradictory fixes. Serving is off exactly when no
+    /// device holds a grant, so the
     /// grant is the one fix, and the reason says why rather than prescribing
     /// a different command.
     #[test]

@@ -285,11 +285,12 @@ mod tests {
                 status: "pending".into(),
                 granted_at: None,
                 wants_secs: None,
-        wants_no_end: None,
+                wants_no_end: None,
+                device: Some(hex::encode([i as u8; 32])),
             })
             .collect();
         // add_pending_request evicts while pending count >= MAX_PENDING
-        add_pending_request("overflow", "shell", &mut reqs);
+        add_pending_request("overflow", [0xee; 32], "shell", &mut reqs);
         // The oldest (id=0, peer0) should be gone
         let has_peer0 = reqs.iter().any(|r| r.peer == "peer0");
         assert!(!has_peer0, "oldest pending must be evicted when queue full");

@@ -38,6 +38,12 @@ pub struct PendingRequest {
     /// that: the owner confirms it on a terminal or types `--for never`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants_no_end: Option<bool>,
+    /// The asker's authenticated device key (64 hex), recorded when the
+    /// request was filed. An approval grants THIS key; the name above is only
+    /// what the owner is shown, and is never resolved again. A request without
+    /// one cannot be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// How many asks may wait at once; the oldest is evicted past it (the CLI's
@@ -75,6 +81,12 @@ impl Ask {
 }
 
 impl PendingRequest {
+    /// The device key an approval grants, if the request recorded one.
+    pub fn device_key(&self) -> Option<[u8; 32]> {
+        let bytes = hex::decode(self.device.as_deref()?).ok()?;
+        bytes.try_into().ok()
+    }
+
     /// What this request asked for, if it named anything.
     pub fn ask(&self) -> Option<Ask> {
         if self.wants_no_end == Some(true) {
@@ -122,11 +134,13 @@ pub fn askable_capability(cap: &str) -> bool {
 pub fn file_ask(
     requests: &mut Vec<PendingRequest>,
     peer: &str,
+    device: &[u8; 32],
     cap: &str,
     wants: Option<Ask>,
     now: u64,
     max_pending: usize,
 ) -> u64 {
+    let device_hex = hex::encode(device);
     let set = |r: &mut PendingRequest| match wants {
         Some(Ask::For(s)) => {
             r.wants_secs = Some(s.clamp(1, MAX_ASK_SECS));
@@ -140,9 +154,10 @@ pub fn file_ask(
     };
     if let Some(r) = requests
         .iter_mut()
-        .find(|r| r.peer == peer && r.capability == cap && r.status == "pending")
+        .find(|r| r.device.as_deref() == Some(device_hex.as_str()) && r.capability == cap && r.status == "pending")
     {
         set(r);
+        r.peer = peer.to_string();
         return r.id;
     }
     while requests.iter().filter(|r| r.status == "pending").count() >= max_pending.max(1) {
@@ -163,6 +178,7 @@ pub fn file_ask(
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: Some(device_hex),
     };
     set(&mut r);
     requests.push(r);
@@ -211,7 +227,7 @@ pub fn request_bar_refusal(id: u64, peer: &str, bar: RequestBar) -> String {
     match bar {
         RequestBar::Revoked => format!(
             "request {id} is from '{peer}', which is revoked here; approving cannot let it in. \
-             To restore it, run:  tunlion promote {w}"
+             To restore it, forget its record and enrol it again:  tunlion devices forget {w} -y  then  tunlion add --for {w}"
         ),
         RequestBar::Expired(at) => format!(
             "request {id} is from '{peer}', whose access expired {}; approving cannot extend it. \
@@ -431,7 +447,9 @@ mod tests {
     fn a_barred_device_is_named_for_why_and_given_the_restoring_command() {
         let r = request_bar_refusal(2, "guest2", RequestBar::Revoked);
         assert!(
-            r.contains("revoked") && r.contains("tunlion promote guest2"),
+            r.contains("revoked")
+                && r.contains("tunlion devices forget guest2 -y")
+                && r.contains("tunlion add --for guest2"),
             "{r}"
         );
         let e = request_bar_refusal(2, "guest2", RequestBar::Expired(10));
@@ -491,7 +509,8 @@ mod tests {
     #[test]
     fn a_refusal_quotes_an_apostrophe_name_intact() {
         let r = request_bar_refusal(3, "Abdul's iPad", RequestBar::Revoked);
-        assert!(r.contains(&format!("tunlion promote {}", word("Abdul's iPad"))), "{r}");
+        assert!(r.contains(&format!("tunlion devices forget {} -y", word("Abdul's iPad"))), "{r}");
+        assert!(r.contains(&format!("tunlion add --for {}", word("Abdul's iPad"))), "{r}");
         assert!(!r.contains("Abduls"), "{r}");
     }
 
@@ -507,6 +526,7 @@ mod tests {
             granted_at: None,
             wants_secs: None,
             wants_no_end: None,
+            device: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         // Absent, not null: the stored bytes of an ask with no window are
@@ -545,30 +565,45 @@ mod tests {
     #[test]
     fn asking_twice_files_once_and_keeps_the_latest_window() {
         let mut reqs = Vec::new();
-        let a = file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(3600)), 10, 100);
-        let b = file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(86400)), 20, 100);
+        let a = file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(3600)), 10, 100);
+        let b = file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(86400)), 20, 100);
         assert_eq!(a, b);
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].ask(), Some(Ask::For(86400)));
-        file_ask(&mut reqs, "dovm", "shell", Some(Ask::NoEnd), 25, 100);
+        file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::NoEnd), 25, 100);
         assert_eq!(reqs[0].ask(), Some(Ask::NoEnd));
-        file_ask(&mut reqs, "dovm", "shell", Some(Ask::For(86400)), 26, 100);
+        file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(86400)), 26, 100);
         // A status poll (no window) leaves the window alone.
-        file_ask(&mut reqs, "dovm", "shell", None, 30, 100);
+        file_ask(&mut reqs, "dovm", &[9; 32], "shell", None, 30, 100);
         assert_eq!(reqs[0].wants_secs, Some(86400));
         // A decided request is not reused: a new ask is a new request.
         reqs[0].status = "denied".into();
-        let c = file_ask(&mut reqs, "dovm", "shell", None, 40, 100);
+        let c = file_ask(&mut reqs, "dovm", &[9; 32], "shell", None, 40, 100);
         assert_ne!(c, a);
         assert_eq!(latest_ask(&reqs, "dovm", "shell").unwrap(), AskState { id: c, status: "pending".into() });
         assert!(latest_ask(&reqs, "other", "shell").is_none());
+    }
+
+    /// A request belongs to the key that asked, not to the name it showed: a
+    /// second device under the same name files its own request, and an
+    /// approval reads the key the request recorded.
+    #[test]
+    fn a_request_is_keyed_by_the_asking_device() {
+        let mut reqs = Vec::new();
+        let a = file_ask(&mut reqs, "laptop", &[1; 32], "transfer", None, 10, 100);
+        let b = file_ask(&mut reqs, "laptop", &[2; 32], "transfer", None, 11, 100);
+        assert_ne!(a, b, "the same name from another key is another request");
+        assert_eq!(reqs[0].device_key(), Some([1; 32]));
+        assert_eq!(reqs[1].device_key(), Some([2; 32]));
+        let unkeyed = PendingRequest { device: None, ..reqs[0].clone() };
+        assert_eq!(unkeyed.device_key(), None, "a request with no recorded key grants nothing");
     }
 
     #[test]
     fn the_queue_stays_bounded() {
         let mut reqs = Vec::new();
         for i in 0..5 {
-            file_ask(&mut reqs, &format!("p{i}"), "shell", None, i, 3);
+            file_ask(&mut reqs, &format!("p{i}"), &[i as u8; 32], "shell", None, i, 3);
         }
         assert_eq!(reqs.iter().filter(|r| r.status == "pending").count(), 3);
         assert!(reqs.iter().any(|r| r.peer == "p4"));

@@ -126,22 +126,13 @@ pub fn policy_decline_msg(id: &str, reason: Option<&str>) -> Value {
 }
 
 /// May a parked open's re-drive overturn this deny once the peer proves its
-/// key? Only when the deny could be ABOUT the missing proof. Expiry, the
-/// enrolment ceiling, revocation (of the device or of a grant), an explicit
-/// owner deny and an unrecognized device are decisions no proof changes, so
-/// their verdict is final at once. Pure, so the rule is unit-testable.
-pub fn deny_is_proof_attributable(reason: &str) -> bool {
-    let r = reason.trim();
-    let final_prefixes = [
-        crate::refusal::EXPIRED_PREFIX,
-        crate::refusal::CEILING_REASON,
-        cap::REVOKED_REASON,
-        "device revoked",
-        "shell revoked for",
-        "explicitly denied",
-        crate::refusal::UNRECOGNIZED_REASON,
-    ];
-    !final_prefixes.iter().any(|p| r.starts_with(p))
+/// key? Only when the engine refused because it could name no device for the
+/// link (`Reason::NoChain`): a proof supplies a key, and nothing else. A
+/// missing grant, a freeze, the never switch, an ended grant or an outsider
+/// are decisions about a key the engine already has, and no proof changes
+/// them. A deny that is not the engine's (`None`) is final too. Pure.
+pub fn deny_is_proof_attributable(engine: Option<tunlion_access::Reason>) -> bool {
+    engine == Some(tunlion_access::Reason::NoChain)
 }
 
 /// Settle-then-evaluate, called with an ALREADY-DENIED verdict: decide
@@ -166,6 +157,7 @@ pub async fn park_on_deny(
     sid: u32,
     v: &Value,
     gate_reason: &str,
+    engine: Option<tunlion_access::Reason>,
 ) -> bool {
     let (binding_proven, device_pub, generation) = match conn.link(pid) {
         Some(l) => (
@@ -181,12 +173,18 @@ pub async fn park_on_deny(
     if binding_proven {
         return false;
     }
+    // The engine already decided about an authenticated key: a proof of
+    // possession of the same key cannot change that answer, so parking would
+    // only delay the refusal (and leave a forward claiming "ready").
+    if conn.authenticated_device_key(pid).is_some() {
+        return false;
+    }
     // A proof can only ever supply PROOF. A deny whose reason is something a
     // proof cannot change (the access expired, the ceiling excludes it, the
     // device was revoked or explicitly denied) is final: parking it handed the
     // verdict to the re-drive, and the re-drive overturned an expiry it had
     // no business touching (the exec ran ~2.5 min past the invitation end).
-    if !deny_is_proof_attributable(gate_reason) {
+    if !deny_is_proof_attributable(engine) {
         return false;
     }
     // No resolved key: there is nothing for a hold to bind to, so the LIVE

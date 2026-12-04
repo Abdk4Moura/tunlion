@@ -301,7 +301,15 @@ impl RecvLoop<'_> {
                     &mut *identity_nonces,
                 )
                 .await;
-            log.say(&format!(
+            // An identity port that registered no hold (it has no way to
+            // challenge) must not swallow the link's ChannelReady: the
+            // re-emit below only releases a hold that exists, so with none
+            // the link would never become ready. Emit it now.
+            if !proven_hold_registered(&st.pending_proven, &pid) {
+                let _ = tx.send(Ev::sourced_channel_ready(pid, t));
+                return Ok(Step::Proceed);
+            }
+            log.debug(&format!(
                 "  identity challenge sent to {pid}, holding until Proven or timeout"
             ));
             // DirectReady-specific release policy: HOLD ChannelReady (do not

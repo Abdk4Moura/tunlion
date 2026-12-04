@@ -89,6 +89,22 @@ pub(crate) async fn acquire_ssh_cert(
     relay: bool,
     eph: &EphemeralKey,
 ) -> Result<CertIdentity> {
+    let cert_path = eph.dir().join("key-cert.pub");
+    acquire_cert_for(server, peer, relay, eph.pubkey_text(), &cert_path).await?;
+    Ok(CertIdentity { key_path: eph.private_path(), cert_path })
+}
+
+/// Ask `peer` to sign `pubkey` and write the certificate to `cert_path`. The
+/// peer asks its access engine and bounds the certificate by the grant's end,
+/// so an ssh login lasts no longer than the shell grant it rests on. Nothing
+/// is installed on the peer.
+pub(crate) async fn acquire_cert_for(
+    server: &str,
+    peer: &str,
+    relay: bool,
+    pubkey: &str,
+    cert_path: &std::path::Path,
+) -> Result<()> {
     let ttl = resolve_cert_ttl_secs()?;
     let device_id = local_device_id();
     let inner = crate::l2::bring_up_to_known(server, peer, relay, "ssh-sign");
@@ -102,10 +118,9 @@ pub(crate) async fn acquire_ssh_cert(
     guard.forget();
     let mux = crate::l2::Mux::new(t.clone(), crate::host_impl::cli_host());
     let sid = mux.alloc_sid();
-    let cert = request_cert(&t, &mut rx, sid, &device_id, eph.pubkey_text(), ttl).await?;
-    let cert_path = eph.dir().join("key-cert.pub");
-    std::fs::write(&cert_path, format!("{cert}\n"))?;
-    Ok(CertIdentity { key_path: eph.private_path(), cert_path })
+    let cert = request_cert(&t, &mut rx, sid, &device_id, pubkey, ttl).await?;
+    std::fs::write(cert_path, format!("{cert}\n"))?;
+    Ok(())
 }
 
 /// Request a certificate over an established link: send the open, wait

@@ -872,6 +872,28 @@ async fn a_fleet_arm_is_blocked_only_by_a_held_pair_link() {
     assert!(!blocked(&conn, "sid-none", &held), "a peer with no link blocked the arm");
 }
 
+/// A held pair link blocks the fleet arm only while its transport is live
+/// (link_manager_model R1). One still building (no transport) or one whose
+/// transport died carries nothing, and blocking on it left a restarted
+/// sibling's re-dial offer buffered with nothing to answer it.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_pair_link_that_carries_nothing_does_not_block_the_fleet_arm() {
+    use crate::recv::dispatch::fleet_arm_blocked_by_pair_link as blocked;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let held = vec![("dev".to_string(), "s3cret".to_string())];
+    let mut building = direct_link("sid-b", "dev", "user@dev", FakeQuic::live());
+    building.transport = None;
+    conn.links.insert("sid-b".into(), building);
+    assert!(!blocked(&conn, "sid-b", &held), "a pair link still building blocked the fleet arm");
+    let dead = FakeQuic::live();
+    dead.alive.store(false, Ordering::Relaxed);
+    conn.links.insert("sid-d".into(), direct_link("sid-d", "dev", "user@dev", dead));
+    assert!(!blocked(&conn, "sid-d", &held), "a pair link with a dead transport blocked the fleet arm");
+    conn.links.insert("sid-l".into(), direct_link("sid-l", "dev", "user@dev", FakeQuic::live()));
+    assert!(blocked(&conn, "sid-l", &held), "a live held pair link no longer blocks the fleet arm");
+}
+
 /// One completed receive from a certificate-only sibling, with no other
 /// stream in flight, leaves that sender warm, and the next warm tick
 /// reports its live link as a FleetSibling without dialling. Before, the

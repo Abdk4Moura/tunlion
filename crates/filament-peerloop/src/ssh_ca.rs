@@ -581,6 +581,7 @@ pub async fn handle_ssh_sign(
             sid,
             v,
             &reason,
+            Some(gate.verdict.reason),
         )
         .await
         {

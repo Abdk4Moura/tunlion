@@ -440,6 +440,11 @@ async fn exec_once(
                     {
                         break Ok(v);
                     }
+                    // Cut there (frozen, removed) before the open was answered:
+                    // a refusal with the peer's reason, not a link that died.
+                    if v.get("type").and_then(|t| t.as_str()) == Some("link-revoked") {
+                        break Err(revoked_mid_session(peer, &v));
+                    }
                     if v.get("type").and_then(|t| t.as_str()) == Some("l2-close")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
                     {

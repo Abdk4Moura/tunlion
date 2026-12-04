@@ -465,15 +465,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn ssh_host_pubkeys(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Install the tunlion-managed block for `device` in this user's
-    /// authorized_keys.
-    ///
-    /// HOST-BOUND: it writes `$HOME/.ssh`. A host that does not implement it
-    /// REFUSES, and the receiving loop sends the peer an install-failed refusal
-    /// instead of an ack.
-    fn install_authorized_key(&self, _device: &str, _pubkey: &str) -> Result<(), String> {
-        Err("this host does not manage ssh authorized_keys".to_string())
-    }
     /// Restore the auto-restore mounts this host recorded.
     ///
     /// HOST-BOUND: each mount is a FUSE/WinFsp device the host creates. A host
@@ -632,7 +623,11 @@ pub trait HostServices: Send + Sync + 'static {
     /// eviction, persistence and any notify hook. This is the missing WRITE
     /// side of the queue the library already reads; it is deliberately one
     /// method, not a sector-hooks trait. An inert host records nothing.
-    fn enqueue_request_if_requestable(&self, _peer: &str, _capability: &str) {}
+    ///
+    /// `device` is the asker's AUTHENTICATED key: the request records it and
+    /// an approval grants exactly that key. `peer` is only what the owner is
+    /// shown. A caller with no authenticated key files nothing.
+    fn enqueue_request_if_requestable(&self, _peer: &str, _device: [u8; 32], _capability: &str) {}
     /// The local control socket's path, when this host serves one.
     ///
     /// HOST-BOUND: the path is derived from the host's config directory (and
@@ -931,9 +926,6 @@ mod tests {
         // Not permissive: every feature hook that could claim success refuses
         // with a reason a caller can print, and the yes/no questions answer no.
         assert!(host.ssh_host_pubkeys().is_empty());
-        assert!(host
-            .install_authorized_key("dev", "ssh-ed25519 AAAA")
-            .is_err());
         assert!(!host.is_mount_point("/tmp/m"));
         assert!(host.remove_mount("/tmp/m").is_err());
         let restored = host.restore_mounts("srv", false).await;

@@ -913,16 +913,15 @@ stream kinds are refused, never misinterpreted.
   whole group at once. The initiator's `l2-close` follows and ends whatever
   ignores it. Unknown signal names are ignored. Both frames are routed only
   through the sending peer's own streams, by sid.
-- SHELL GATE: an exec stream is allowed exactly where a shell is allowed.
-  The receiver enforces the same gate as `up --shell`, and `--shell-only
-a,b` scopes it to the listed peers/devices identically: a peer outside the
-  scope gets the open refused, the same verdict an out-of-scope shell
-  attempt receives. Exec adds no new trust -- it rides the shell grant.
+- SHELL GATE: an exec stream is allowed exactly where a shell is allowed:
+  the receiver asks the access engine `Use(Shell)` for the link's
+  authenticated device key, and a peer the engine refuses gets the open
+  refused, the same verdict a shell attempt receives. Exec adds no new trust
+  -- it rides the shell grant.
 - WARM EXEC (initiator side, Unix): a CLI process MAY ask a local `up` daemon
   to carry the exec over a link it already holds, via the control socket's
   `exec` op. The daemon sends the SAME `exec-open` over that link, so every
-  receiving-side rule above (serving switch, shell gate, ceiling, revocation,
-  identity) runs unchanged at request time. The daemon MUST use the existing
+  receiving-side rule above (shell gate, revocation, identity) runs unchanged at request time. The daemon MUST use the existing
   link and its existing per-peer mux: opening a second link defeats the point
   and is non-conformant. If no live, identity-proven link exists, the daemon
   answers `no warm path`; that is the ONLY answer that lets the client
@@ -974,8 +973,27 @@ access engine (`tunlion-access`) over the verified objects this device holds
 `filament_peerloop::access_gate`. The peer is named only by the device key its
 link authenticated; a user id is never a device key. No capability file, grant
 set, pair secret, launch flag or setting allows anything. A device with no
-access store refuses every daemon open. A terminal or a served stream asks the
-same question again on every recheck and ends when the answer turns to no.
+access store refuses every daemon open. A terminal, an exec, a forwarded
+stream, a mount and a sync each ask the same question again on every recheck
+(the shared revoke-recheck cadence) and end when the answer turns to no: a
+revoked grant, a grant whose end has passed, a freeze or the never switch ends
+them. Sending files asks `files`; mounting asks `folders`; a sync asks `files`,
+or `folders` when it may delete on the receiver.
+
+A link is not authority. A frozen or removed peer's fleet hello is refused
+from a cut snapshot refreshed on the overlay input cadence (seconds); a hello
+inside that window is admitted to the link only, and every open on it still
+asks the engine, which already counts the freeze.
+
+`shell --ssh` installs nothing on the peer. The bootstrap returns host keys
+only; every ssh login (`shell --ssh`, sshfs mounts, rsync backups) presents a
+short-lived certificate the peer signs after asking the engine, bounded by the
+grant's end. A per-device `tunlion-managed` block an older build wrote to
+authorized_keys is removed when `up` starts.
+
+An access request is filed under the asker's authenticated device key, and an
+approval grants exactly that key; the name the owner is shown is never
+resolved again.
 
 ## Bootstrap card (fc1)
 

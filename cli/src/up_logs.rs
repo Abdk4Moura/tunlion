@@ -50,7 +50,6 @@ pub(crate) struct DaemonOpts {
     pub(crate) userspace: bool,
     pub(crate) shell_program: Option<String>,
     pub(crate) shell_user: Option<String>,
-    pub(crate) i_know: bool,
     pub(crate) no_proxy_fallback: bool,
 }
 
@@ -71,7 +70,6 @@ impl DaemonOpts {
             auth_key_file: _,
             shell_program,
             shell_user,
-            i_know,
             no_proxy_fallback,
         }) = &cli.cmd
         else {
@@ -86,7 +84,6 @@ impl DaemonOpts {
             userspace: *userspace,
             shell_program: shell_program.clone(),
             shell_user: shell_user.clone(),
-            i_know: *i_know,
             no_proxy_fallback: *no_proxy_fallback,
         })
     }
@@ -116,9 +113,6 @@ impl DaemonOpts {
         }
         val(&mut a, "shell-program", &self.shell_program);
         val(&mut a, "shell-user", &self.shell_user);
-        if self.i_know {
-            a.push("--i-know".into());
-        }
         if self.no_proxy_fallback {
             a.push("--no-proxy-fallback".into());
         }
@@ -136,71 +130,16 @@ pub(crate) struct UpMode {
     pub(crate) install_system: bool,
 }
 
-/// The Windows shell plane's two startup variables. `win_pty::ShellPrivilege`
-/// reads `TUNLION_SHELL_PRIVILEGE` (`owner-equivalent`, anything else =
-/// standard) and `win_pty::spawn` reads `TUNLION_SHELL_OWNER_ACK` (`1`).
-pub(crate) const SHELL_PRIVILEGE_ENV: &str = "TUNLION_SHELL_PRIVILEGE";
-pub(crate) const SHELL_OWNER_ACK_ENV: &str = "TUNLION_SHELL_OWNER_ACK";
-
-/// What `up` must put in the daemon's environment, from the flags the daemon
-/// will run with. `None` means REMOVE the variable.
-///
-/// Derived from the flags and not from the current environment: an
-/// owner-equivalent ACK is a choice made by THIS invocation (`--i-know`), and a
-/// daemon must not inherit one from whatever terminal (or parent `up`) started
-/// it. Who may open a shell at all is the access engine's decision; this only
-/// says what an allowed shell runs as.
-pub(crate) fn shell_privilege_env(i_know: bool) -> [(&'static str, Option<&'static str>); 2] {
-    if i_know {
-        [
-            (SHELL_PRIVILEGE_ENV, Some("owner-equivalent")),
-            (SHELL_OWNER_ACK_ENV, Some("1")),
-        ]
-    } else {
-        [
-            (SHELL_PRIVILEGE_ENV, Some("standard")),
-            (SHELL_OWNER_ACK_ENV, None),
-        ]
-    }
-}
-
-/// Apply [`shell_privilege_env`] to this process before the daemon can spawn a
-/// shell. The daemon usually IS this process (`up` runs `recv_cmd` in-body).
-/// The two paths that start another one -- `--detach` (a child via
-/// `spawn_detached`, which inherits this environment) and the Windows logon
-/// autostart (an HKCU Run entry that re-runs the same argv) -- either inherit
-/// it or re-derive it from the forwarded `--i-know`.
-fn apply_shell_privilege_env(i_know: bool) {
-    for (key, value) in shell_privilege_env(i_know) {
-        // SAFETY: this runs at the top of `up`, before the daemon is spawned or
-        // starts serving, and `up` writes no other environment variable. (The
-        // tokio runtime's worker threads already exist, so a library calling
-        // `getenv` from another thread at this instant would still race; nothing
-        // on the `up` path does. `set_var` is unsafe for exactly that reason in
-        // edition 2024.)
-        unsafe {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
-
 /// The Windows half of the startup shell gate.
 ///
 /// `--shell-user` is NOT implemented on Windows (no S4U, no
 /// `CreateProcessWithLogonW`), and it used to only warn and then serve the
 /// shell as this process's account, which is the opposite of what was asked.
-/// It is a refusal now, with OR without `--shell`: a daemon without `--shell`
-/// still serves devices that were explicitly granted shell (`Granted` policy +
-/// a grant turns L2 on), and those sessions would silently run as this account
-/// while the flag named another one.
+/// It is a refusal now: a device the engine allows a shell would silently run
+/// as this account while the flag named another one.
 ///
-/// `--shell` without `--i-know` is the STANDARD plane, not an error: the PTY
-/// uses the linked medium token when the daemon is elevated, and
-/// `win_pty::spawn` refuses when there is no such token. `--i-know` is what
-/// selects owner-equivalence (see [`shell_privilege_env`]).
+/// A served shell uses the linked medium token when the daemon is elevated,
+/// and `win_pty::spawn` refuses when there is no such token.
 pub(crate) fn windows_shell_startup_gate(shell_user: Option<&str>) -> Result<()> {
     if let Some(user) = shell_user {
         bail!(
@@ -226,7 +165,6 @@ pub(crate) async fn up_cmd(
     relay: bool,
     shell_program: Option<String>,
     shell_user: Option<String>,
-    i_know: bool,
     no_proxy_fallback: bool,
 ) -> Result<()> {
     let UpMode {
@@ -261,24 +199,11 @@ pub(crate) async fn up_cmd(
     let shell_config = settings::get_str("shell-program", None);
     let can_use_user =
         platform::Paths::shell_argv(None, shell_config.as_deref(), shell_user.as_deref()).1;
-    // WINDOWS SHELL-PRIVILEGE PLANE. Set before the gate and before anything is
-    // installed or spawned, so the daemon (this process, the `--detach` child
-    // that inherits it, or the logon autostart re-running this argv) sees it at
-    // PTY-spawn time. Unix reads neither variable, so its behavior is unchanged.
+    // On Windows `--shell-user` is a refusal. The served shell's token is
+    // `win_pty`'s to choose (the linked medium token, never a privileged one),
+    // per session and fail closed.
     if cfg!(windows) {
-        apply_shell_privilege_env(i_know);
-        // The Windows plane replaces the owner-equivalent requirement with the
-        // linked-medium-token default: plain `--shell` is standard, `--i-know`
-        // is the explicit owner-equivalent choice, `--shell-user` is a refusal
-        // (even without `--shell`, because a granted device still gets a shell).
         windows_shell_startup_gate(shell_user.as_deref())?;
-        // Deliberately NO linked-token probe here. `win_pty` owns token
-        // introspection (OpenProcessToken/TokenLinkedToken/DuplicateTokenEx) and
-        // exposes only the pure `check_spawn_policy`; copying it into `up` would
-        // give two answers that can drift apart. The standard plane therefore
-        // stays per-session fail-closed in `win_pty::spawn`, and the banner below
-        // says so: a LocalSystem service (no linked token) starts but serves no
-        // shell, and `--i-know` is the explicit owner-equivalent escape.
     }
     // Internal: re-invoked after elevation (macOS's administrator prompt). Do
     // the system-level install directly and return. This process was started
@@ -556,21 +481,14 @@ pub(crate) async fn up_cmd(
     );
     // Shell without a dropped account is owner-equivalent at any uid. A dropped
     // account is only safer if it cannot read TUNLION_CONFIG_DIR. Windows is
-    // the exception: without `--i-know` it serves the linked medium token, so
-    // it is NOT owner-equivalent and must not be described as such. Said only
+    // the exception: it serves the linked medium token, so it is NOT
+    // owner-equivalent and must not be described as such. Said only
     // when this device's store holds a shell grant that can name it.
     if crate::overlay::overlay_pubkey_bytes()
         .is_ok_and(|me| filament_peerloop::access_gate::may_serve_shells(&crate::settings::config_dir(), me))
     {
         let warning = if cfg!(windows) {
-            if i_know {
-                format!(
-                    "  {} OWNER-EQUIVALENT shell ON (--i-know): the linked-token requirement is waived, so a peer with shell can get this account's own authority (Administrator, or SYSTEM in a service), including this process's tokens and tunlion keys",
-                    ui::paint(ui::Tone::Warn, "!"),
-                )
-            } else {
-                "  note: Windows shell PTYs use the linked medium token when this daemon is elevated (the current token when it is not); they never inherit the Administrator token. A LocalSystem service has no linked token, so its shell sessions are refused -- there is no S4U fallback. --i-know would serve an owner-equivalent shell instead.".to_string()
-            }
+            "  note: Windows shell PTYs use the linked medium token when this daemon is elevated (the current token when it is not); they never inherit the Administrator token. A LocalSystem service has no linked token, so its shell sessions are refused.".to_string()
         } else {
             match shell_user.as_deref() {
                 Some(user) if can_use_user => {
@@ -1003,7 +921,7 @@ mod already_up_tests {
     #[test]
     fn the_restart_command_parses() {
         use clap::Parser;
-        let flags: Vec<String> = ["--detach", "--shell-program", "bash", "--i-know"]
+        let flags: Vec<String> = ["--detach", "--shell-program", "bash", "--no-relay"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -1014,45 +932,13 @@ mod already_up_tests {
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {half}");
         }
         assert!(up.contains("--detach"), "{up}");
-        let shell: Vec<String> = ["--detach", "--i-know"].iter().map(|s| s.to_string()).collect();
+        let shell: Vec<String> = ["--detach", "--userspace"].iter().map(|s| s.to_string()).collect();
         let cmd = restart_command(&shell);
         let up = cmd.split_once(" && ").unwrap().1;
         let argv: Vec<&str> = up.split_whitespace().collect();
         assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {up}");
     }
 
-    /// The Windows privilege plane is chosen by the flags, never by the
-    /// environment the daemon happens to inherit: `--i-know` is
-    /// owner-equivalence; without it the plane is standard and a stale ACK is
-    /// cleared.
-    #[test]
-    fn the_shell_privilege_plane_follows_i_know() {
-        assert_eq!(
-            shell_privilege_env(true),
-            [
-                (SHELL_PRIVILEGE_ENV, Some("owner-equivalent")),
-                (SHELL_OWNER_ACK_ENV, Some("1"))
-            ]
-        );
-        assert_eq!(
-            shell_privilege_env(false),
-            [(SHELL_PRIVILEGE_ENV, Some("standard")), (SHELL_OWNER_ACK_ENV, None)]
-        );
-        // The names and values are the ones `win_pty` reads.
-        assert_eq!(SHELL_PRIVILEGE_ENV, "TUNLION_SHELL_PRIVILEGE");
-        assert_eq!(SHELL_OWNER_ACK_ENV, "TUNLION_SHELL_OWNER_ACK");
-        // `up` has no flag that hands out a shell: who gets one is the access
-        // engine's decision.
-        use clap::Parser;
-        assert!(crate::Cli::try_parse_from(["tunlion", "up", "--shell"]).is_err());
-        assert!(crate::Cli::try_parse_from(["tunlion", "up", "--shell-only", "a"]).is_err());
-    }
-
-    /// `--shell-user` on Windows is not implemented, so it must refuse rather
-    /// than warn and silently serve the shell as the current account. That holds
-    /// WITHOUT `--shell` too: a `Granted` daemon still serves devices that were
-    /// explicitly granted shell, and those sessions would run as the wrong
-    /// account. Plain `--shell` stays allowed (standard token plane).
     #[test]
     fn windows_shell_user_is_refused_instead_of_silently_ignored() {
         let err = windows_shell_startup_gate(Some("alice"))
@@ -1062,6 +948,18 @@ mod already_up_tests {
         assert!(err.contains("not implemented"), "{err}");
         assert!(!err.contains("CreateProcessAsUser needs"), "no S4U claim: {err}");
         assert!(windows_shell_startup_gate(None).is_ok());
+    }
+
+    /// `up` has no flag that hands out a shell or chooses a privileged shell:
+    /// who gets one is the access engine's decision, and on Windows the shell
+    /// is always the standard plane.
+    #[test]
+    fn up_has_no_shell_authority_flags() {
+        use clap::Parser;
+        for flag in ["--shell", "--i-know"] {
+            assert!(crate::Cli::try_parse_from(["tunlion", "up", flag]).is_err(), "{flag}");
+        }
+        assert!(crate::Cli::try_parse_from(["tunlion", "up", "--shell-only", "a"]).is_err());
     }
 }
 
@@ -1345,8 +1243,8 @@ mod tests {
         assert_eq!(a.shell_user.as_deref(), Some("guest"));
         let relay = LaunchAsk::from_daemon_opts(&opts_of(&["--relay", "up"]), crate::DEFAULT_SERVER);
         assert!(relay.relay);
-        let plain = LaunchAsk::from_daemon_opts(&opts_of(&["up", "--i-know"]), crate::DEFAULT_SERVER);
-        assert_eq!(plain, LaunchAsk::default(), "the privilege plane is not a compared launch flag");
+        let plain = LaunchAsk::from_daemon_opts(&opts_of(&["up"]), crate::DEFAULT_SERVER);
+        assert_eq!(plain, LaunchAsk::default());
     }
 
     /// Every `up` flag survives the trip into the daemon argv and back: parse
@@ -1368,7 +1266,6 @@ mod tests {
             "--shell-program",
             "bash -l",
             "--shell-user=-odd",
-            "--i-know",
             "--no-proxy-fallback",
         ];
         let full = opts_of(everything);
@@ -1385,13 +1282,12 @@ mod tests {
                 userspace: true,
                 shell_program: Some("bash -l".into()),
                 shell_user: Some("-odd".into()),
-                i_know: true,
                 no_proxy_fallback: true,
             }
         );
         let cases: Vec<DaemonOpts> = vec![
             full,
-            opts_of(&["up", "--detach", "--no-relay", "--i-know"]),
+            opts_of(&["up", "--detach", "--no-relay"]),
             opts_of(&["up", "--install", "--system"]),
             opts_of(&["up"]),
         ];
@@ -1428,7 +1324,6 @@ mod tests {
             userspace: true,
             shell_program: Some("sh".into()),
             shell_user: Some("u".into()),
-            i_know: true,
             no_proxy_fallback: true,
         }
         .daemon_argv();
@@ -1450,7 +1345,9 @@ mod tests {
             );
             seen += 1;
         }
-        assert!(seen >= 10, "expected the globals to be visible on `up` after build(); saw {seen}");
+        // The nine forwarded daemon flags above (globals included once build()
+        // makes them visible on `up`).
+        assert!(seen >= 9, "expected the globals to be visible on `up` after build(); saw {seen}");
     }
 
     #[test]

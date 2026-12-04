@@ -62,15 +62,6 @@ fn cert(u: &UserKey, device: [u8; 32]) -> DeviceCert {
     DeviceCert::certify(u, device, identity::now_secs(), identity::CERT_TTL_SECS).unwrap()
 }
 
-
-
-// ---------------------------------------------------------------------------
-// Legacy device store: grant, revoke, deny
-// ---------------------------------------------------------------------------
-
-
-
-
 // ---------------------------------------------------------------------------
 // Devices store guards
 // ---------------------------------------------------------------------------
@@ -114,7 +105,6 @@ fn unreadable_devices_store_is_not_overwritten() {
     })
 }
 
-
 /// A new device whose name collides (case-insensitively) with existing ones
 /// lands on a fresh suffixed name and never on an existing record.
 #[test]
@@ -129,30 +119,3 @@ fn colliding_new_device_gets_a_fresh_name() {
     assert_eq!(arr[0]["secret"], "s1");
     assert_eq!(arr[1]["secret"], "s2");
 }
-
-// ---------------------------------------------------------------------------
-// Cap store: the header consulted is the requested resource's
-// ---------------------------------------------------------------------------
-
-
-
-
-// ---------------------------------------------------------------------------
-// Cap store read cache
-// ---------------------------------------------------------------------------
-
-
-
-
-// ---------------------------------------------------------------------------
-// Signed bounded grants
-// ---------------------------------------------------------------------------
-
-
-// ---------------------------------------------------------------------------
-// Live capability cut (`tunlion revoke <device> shell` on a live L2 stream)
-// ---------------------------------------------------------------------------
-
-
-
-

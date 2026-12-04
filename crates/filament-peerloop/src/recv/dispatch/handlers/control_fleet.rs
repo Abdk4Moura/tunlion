@@ -377,10 +377,30 @@ impl RecvLoop<'_> {
                         conn.drop_link(&pid);
                         sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                     }
+                    // Frozen or removed in the access store: refused BEFORE any
+                    // admission, so nothing records or announces the device.
+                    Ok(ok) if super::control_links::check_peer_cut(access_cache, &ok.device_pub) => {
+                        fleet_unlisted_hellos.remove(&pid);
+                        let refusal = crate::refusal::Refusal::new(
+                            crate::refusal::Code::CertRevoked,
+                            None,
+                        );
+                        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+                        refusal.annotate(&mut f);
+                        conn.drop_link_after_refusal(&pid, f);
+                        fleet_pending.remove(&pid);
+                        fleet_verified.remove(&pid);
+                        fleet_standing.forget(&pid);
+                        fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
+                        sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
+                        log.say(&format!(
+                            "refused fleet-hello from {pid}: frozen or removed in access store (device revoked)"
+                        ));
+                    }
                     Ok(ok) => {
                         fleet_unlisted_hellos.remove(&pid);
-                        // verified_name is the CAP-STORE KEY, so it is
-                        // resolved from the PROVEN certificate key, never
+                        // verified_name is resolved from the PROVEN
+                        // certificate key, never
                         // from the name the peer sent. A peer that could
                         // name itself could name itself after a device
                         // that holds grants.
@@ -388,15 +408,9 @@ impl RecvLoop<'_> {
                             ports.identity.device_name_for_pub(&ok.device_pub);
                         // The verdict, stamped with the binding epoch it
                         // was earned on, and the link's sibling standing.
-                        // The ceiling comes from the RECORD, which is
-                        // what `tunlion grant` edits. Hardcoding it
-                        // empty made auto-mesh peers ungrantable: the
-                        // grant landed in devices.json and the live
-                        // link kept refusing, so `grant` silently did
-                        // nothing for exactly the devices this feature
-                        // adds. A sibling we hold no record for still
-                        // gets nothing, which is the intended
-                        // reachability-without-capability default.
+                        // Admission carries no capability: what the
+                        // sibling may do here is the access engine's
+                        // decision, keyed by the proven device key.
                         let fresh = admit_verified_fleet_hello(
                             &mut *conn,
                             &mut *fleet_standing,
@@ -517,14 +531,9 @@ impl RecvLoop<'_> {
                         // Re-announce our overlay address: an announce
                         // that arrived while this link was unverified
                         // was DROPPED (below), so without this the
-                        // route would never form. A route installed
-                        // before this admission learns that the peer is
-                        // a fleet device now.
+                        // route would never form.
                         #[cfg(feature = "mesh")]
                         if let Some(l3) = l3.as_ref() {
-                            if let Some(l) = conn.link(&pid) {
-                                l3.set_peer_relation(&pid, l.l3_relation());
-                            }
                             if let Some(t) = conn.transport_of(&pid) {
                                 if let Some(sign_cb) = signing_binding(
                                     &t,
@@ -731,23 +740,6 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
-                        if super::control_links::check_peer_cut(access_cache, &ok.device_pub) {
-                            let refusal = crate::refusal::Refusal::new(
-                                crate::refusal::Code::CertRevoked,
-                                None,
-                            );
-                            let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-                            refusal.annotate(&mut f);
-                            conn.drop_link_after_refusal(&pid, f);
-                            fleet_pending.remove(&pid);
-                            fleet_verified.remove(&pid);
-                            fleet_standing.forget(&pid);
-                            fleet_deferred_offers.retain(|(p, _, _)| p != &pid);
-                            log.say(&format!(
-                                "refused fleet-hello from {pid}: frozen or removed in access store"
-                            ));
-                            return;
-                        }
                         super::control_links::queue_gossip_hello_with(
                             host,
                             store_lane,
@@ -1106,16 +1098,11 @@ impl RecvLoop<'_> {
                                     l3.set_peer_subnets(&pid, &t, &[]).await;
                                     return Ok(Step::NextPass);
                                 }
-                                let relation = conn
-                                    .link(&pid)
-                                    .map(|l| l.l3_relation())
-                                    .unwrap_or(crate::conn::PeerRelation::Paired);
                                 l3.add_peer(
                                     &pid,
                                     &l3_name,
                                     ip.into(),
                                     Some(v4.into()),
-                                    relation,
                                     Some(ann.pubkey),
                                     t.clone(),
                                 )
@@ -1177,53 +1164,10 @@ impl RecvLoop<'_> {
                                     // from this device must contain
                                     // each prefix.
                                     let idev = conn.authenticated_device_key(&pid);
-                                    // A DELEGATED principal's authority
-                                    // is its enrollment ceiling, which
-                                    // the owner signed inside the
-                                    // invitation and enrollment
-                                    // verified. That is the same source
-                                    // transfer and mount are authorized
-                                    // from, so route reads it too.
-                                    //
-                                    // Why it is needed at all: no grant
-                                    // can bind to a fleet member (a
-                                    // CapOp targets the owner user key
-                                    // that every member presents, so it
-                                    // cannot name one device), which is
-                                    // why `grant` refuses outright. With
-                                    // only the cap-store path, a router
-                                    // that is a fleet member could never
-                                    // be authorized by any route at all.
-                                    //
-                                    // Read the ceiling from the PERSISTED
-                                    // record, not from the link's
-                                    // principal. Which admission path ran
-                                    // decides what the link says: a peer
-                                    // that reconnects through fleet-hello
-                                    // is admitted by admit_fleet as
-                                    // FleetSibling, which carries no caps
-                                    // at all, while only a fresh
-                                    // enrollment produces Delegated{caps}.
-                                    // Matching on Delegated therefore
-                                    // worked exactly once per join and
-                                    // silently stopped after the first
-                                    // reconnect. The stored ceiling is the
-                                    // same source `devices` renders and
-                                    // `grant` consults, so all three agree
-                                    // by construction.
-                                    //
-                                    // SCOPED, not a bare yes. The ceiling
-                                    // entries are `route:<cidr>`, taken
-                                    // from the signed invitation, so this
-                                    // asks whether the advertised prefix
-                                    // is INSIDE one the owner allowed. A
-                                    // bare `route` used to authorise every
-                                    // prefix a member cared to advertise,
-                                    // 0.0.0.0/0 included, which is an exit
-                                    // node the owner never agreed to.
-                                    let ceiling = host
-                                        .principal_ceiling_for(&who)
-                                        .unwrap_or_default();
+                                    // Only the access engine decides:
+                                    // a route grant on the advertiser,
+                                    // from this device, containing the
+                                    // prefix.
                                     let granted = |cidr: &str| {
                                         crate::access_gate::route_via(host.as_ref(), conn.access_cache(), idev, cidr)
                                     };
@@ -1234,7 +1178,6 @@ impl RecvLoop<'_> {
                                         &advertised,
                                         RoutePolicy {
                                             accept_routes: accept,
-                                            ceiling: &ceiling,
                                             granted: &granted,
                                         },
                                     );

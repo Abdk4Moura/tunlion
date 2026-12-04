@@ -989,13 +989,30 @@ async fn dc_to_socket<W: AsyncWrite + Unpin>(
 pub struct StreamRecheck {
     pub cache: crate::access_store::SharedAccessStore,
     pub ask: tunlion_access::Ask,
+    /// The stream's kind in a refusal (`forward`, `mount`, `sync`).
+    pub what: &'static str,
 }
 
 impl StreamRecheck {
     /// The close reason when the engine no longer allows this stream.
     pub fn withdrawn(&self, host: &dyn HostServices, idev: Option<[u8; 32]>) -> Option<String> {
         let v = crate::access_gate::decide_for(host, &self.cache, idev, &self.ask);
-        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, "forward", None).reason)
+        (!v.allowed).then(|| crate::refusal::Refusal::from_verdict(v, self.what, None).reason)
+    }
+}
+
+/// Aborts the tasks it holds when dropped, including during an unwind. A pump
+/// task owned only by a `JoinHandle` is DETACHED when the handle drops, so a
+/// panic in the loop that rechecks a stream would leave its pumps carrying
+/// bytes with no recheck at all. Holding them here ends them instead. Aborting
+/// a task that already finished is a no-op.
+pub(crate) struct AbortOnDrop(pub(crate) Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
     }
 }
 
@@ -1028,6 +1045,9 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // here so no peer bytes are lost.
     let mut writer = tokio::spawn(dc_to_socket(rx, wr, first));
     let reader_task = tokio::spawn(socket_to_dc(mux.transport.clone(), sid, rd));
+    // Every exit below has already finished or aborted both pumps; this guard
+    // covers the exit that has not: an unwind out of the recheck.
+    let _pumps = AbortOnDrop(vec![writer.abort_handle(), reader_task.abort_handle()]);
     mux.set_read_pump(sid, reader_task.abort_handle()).await;
     let mut reader = Some(reader_task);
 
@@ -1417,6 +1437,21 @@ impl ExecCtl {
 mod tests {
     use super::*;
     use crate::host::NoHost;
+
+    /// A panic in the loop that holds the pumps ends them; it does not leave
+    /// them running detached (SF5).
+    #[tokio::test]
+    async fn an_unwind_aborts_the_pumps_it_holds() {
+        let pump = tokio::spawn(std::future::pending::<()>());
+        let held = pump.abort_handle();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pumps = AbortOnDrop(vec![held]);
+            panic!("recheck panicked");
+        }));
+        assert!(unwound.is_err());
+        let joined = pump.await.expect_err("the pump must not outlive the unwind");
+        assert!(joined.is_cancelled(), "{joined:?}");
+    }
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 

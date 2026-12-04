@@ -343,7 +343,7 @@ fn supervisor_of(pid: u32) -> Supervisor {
 }
 
 /// The flags a daemon was started with, from its full argv (`tunlion up
-/// --shell-user=dgmfa --i-know` gives `--shell-user=dgmfa --i-know`). None
+/// --shell-user=dgmfa` gives `--shell-user=dgmfa`). None
 /// when the argv is not an `up` (its first word after the program is not
 /// `up`). `--detach` is dropped: the restart adds it.
 pub(crate) fn up_flags_from_argv(argv: &[String]) -> Option<Vec<String>> {
@@ -548,13 +548,13 @@ mod tests {
 
     #[test]
     fn an_unsupervised_daemon_gets_down_then_up_with_its_own_flags() {
-        let d = daemon(Supervisor::None, Some(&["--shell-user=dgmfa", "--i-know"]));
+        let d = daemon(Supervisor::None, Some(&["--shell-user=dgmfa"]));
         let a = restart_advice(Some(&d), false, "0.9.2").expect("a running daemon gets advice");
         assert!(a.contains("pid 4242"), "{a}");
         assert!(a.contains("previous binary"), "{a}");
         assert!(a.contains("0.9.2"), "{a}");
         assert!(a.contains("\n    tunlion down --yes\n"), "{a}");
-        assert!(a.ends_with("\n    tunlion up --detach --shell-user=dgmfa --i-know"), "{a}");
+        assert!(a.ends_with("\n    tunlion up --detach --shell-user=dgmfa"), "{a}");
         assert!(!a.contains("systemctl"), "an unsupervised daemon has no unit: {a}");
         assert_lines_parse(&a);
     }
@@ -602,8 +602,8 @@ mod tests {
     fn up_flags_come_from_the_daemon_argv() {
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            up_flags_from_argv(&argv(&["/root/.local/bin/tunlion", "up", "--shell-user=dgmfa", "--i-know"])),
-            Some(argv(&["--shell-user=dgmfa", "--i-know"]))
+            up_flags_from_argv(&argv(&["/root/.local/bin/tunlion", "up", "--shell-user=dgmfa"])),
+            Some(argv(&["--shell-user=dgmfa"]))
         );
         assert_eq!(
             up_flags_from_argv(&argv(&["tunlion", "up", "--detach", "--userspace"])),

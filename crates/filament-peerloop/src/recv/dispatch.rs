@@ -113,7 +113,8 @@ use tasks::*;
 
 pub use binding::proof_for;
 pub use fleet_link::{
-    admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link,
+    admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
+    OwedArm, OwedStep,
     fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, LinkedFleetOffer,
 };
 pub(crate) use gates::{consented_identity_peer, file_offer_gate};
@@ -128,7 +129,7 @@ pub use park::{
     deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, policy_decline_msg, settle_timeout_reason,
     sweep_arm, ParkKind, ParkedOpen,
 };
-pub use state::{CompletionInFlight, DeferredControl, RecvState};
+pub use state::{proven_hold_registered, settle_proven_hold, CompletionInFlight, DeferredControl, ProvenHolds, RecvState};
 pub(crate) use tasks::SyncTask;
 pub use tasks::{report_sync_join, RecvCleanup};
 
@@ -1254,6 +1255,8 @@ async fn recv_run(
     // roster push and the sibling's repeated transport-offer) cannot start an
     // unbounded number of direct attempts and fill the retirement drain.
     let fleet_arm_at: std::collections::HashMap<String, Instant> = Default::default();
+    // Arms the cooldown refused while nothing was pending (owed_arm_step).
+    let fleet_arm_owed: std::collections::HashMap<String, OwedArm> = Default::default();
     let fleet_verified: std::collections::HashSet<String> = Default::default();
     // Peer-triggered store writes run off the loop, in order (StoreLane).
     let store_lane = StoreLane::start(tx.clone());
@@ -1638,6 +1641,7 @@ async fn recv_run(
             fleet_unverified_said,
             fleet_pending,
             fleet_arm_at,
+            fleet_arm_owed,
             fleet_verified,
             #[cfg(feature = "fleet")]
             fleet_indexing,
@@ -2047,6 +2051,10 @@ fn control_type(ev: &Ev) -> Option<String> {
 #[cfg(test)]
 #[path = "dispatch/tests/caps_reannounce_tests.rs"]
 mod caps_reannounce_tests;
+
+#[cfg(test)]
+#[path = "dispatch/tests/proven_hold_tests.rs"]
+mod proven_hold_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/pake_expired_tests.rs"]

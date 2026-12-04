@@ -157,6 +157,14 @@ pub struct CoreHost {
     overlay: OverlayKey,
 }
 
+/// This device's key at `path`, only when the file exists: asking for the
+/// key never creates the identity. The one reader for the host's access
+/// decisions (`device_pubkey_bytes`, `device_sign_bytes`) and the device view
+/// (`devices::engine_grants`), so the two never disagree.
+pub(crate) fn existing_device_key(path: &Path) -> Option<OverlayKey> {
+    path.is_file().then(|| OverlayKey::new(path))
+}
+
 impl CoreHost {
     pub fn new(
         root: PathBuf,
@@ -328,6 +336,17 @@ impl HostServices for CoreHost {
 
 
 
+
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        existing_device_key(self.overlay.path())?.public_key_bytes().ok()
+    }
+
+    fn device_sign_bytes(&self, msg: &[u8]) -> Result<[u8; 64], String> {
+        existing_device_key(self.overlay.path())
+            .ok_or_else(|| "no device key".to_string())?
+            .sign(msg)
+            .map_err(|e| e.to_string())
+    }
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         device_pub
@@ -988,6 +1007,28 @@ mod tests {
         )
     }
 
+
+    /// The host answers the access engine with the same key the device view
+    /// reads, and asking never creates one.
+    #[test]
+    fn the_core_host_signs_and_names_itself_with_the_device_key() {
+        let h = host();
+        let path = h.config_dir().join("overlay.ed25519");
+        assert_eq!(h.device_pubkey_bytes(), None);
+        assert!(h.device_sign_bytes(b"m").is_err());
+        assert!(!path.exists(), "asking for the key must not create it");
+        let key = OverlayKey::new(&path).public_key_bytes().unwrap();
+        assert_eq!(h.device_pubkey_bytes(), Some(key));
+        let sig = h.device_sign_bytes(b"msg").unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(b"msg", &sig)
+            .expect("a signature by the device key");
+        assert_eq!(
+            existing_device_key(&path).and_then(|k| k.public_key_bytes().ok()),
+            Some(key),
+            "the device view reads the same key"
+        );
+    }
 
     #[test]
     fn relay_setting_maps_only_always_to_relay_only() {

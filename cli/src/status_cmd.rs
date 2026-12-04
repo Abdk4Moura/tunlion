@@ -89,7 +89,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
         act("tunlion shell <device>", "open an authorized terminal");
     }
     act("tunlion receive", "receive once");
-    act("tunlion up", "serve: receive, mount (shell with --shell)");
+    act("tunlion up", "serve: receive, mount, shell (each as its grants allow)");
     act("tunlion up --install", "the same, always-on");
     ui::say(&ui::paint_when(
         color,

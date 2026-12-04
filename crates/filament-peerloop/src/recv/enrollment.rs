@@ -4,7 +4,7 @@
 //! used to forward to `cli/src/renewal_lifecycle.rs`. The host facts are
 //! explicit:
 //!
-//! * [`DeviceStore`] — devices/revocations/armed/used-invitations/cap store,
+//! * [`DeviceStore`] — devices/revocations/armed/used-invitations,
 //!   all rooted at the caller's config directory;
 //! * [`OverlayKey`] — the explicit-path verification key;
 //! * [`EnrollmentState`] — an **owned** nonce/burn/rate-limit runtime, so two
@@ -684,7 +684,8 @@ pub fn enrollment_refusal(prior: &Value) -> Option<String> {
     let revoked = prior["certRevoked"].as_bool() == Some(true)
         || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
     revoked.then(|| {
-        "this device was revoked; the owner must run 'tunlion promote <name>' to allow it back"
+        "this device was revoked; to allow it back the owner must forget its record \
+         ('tunlion devices forget <name>') and enrol it again ('tunlion add --for <name>')"
             .to_string()
     })
 }
@@ -724,11 +725,11 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_record_is_refused_in_the_old_words() {
+    fn a_revoked_record_is_refused_with_the_restoring_steps() {
         let record = json!({"certRevoked": true});
-        assert!(enrollment_refusal(&record)
-            .unwrap()
-            .contains("tunlion promote"));
+        let refusal = enrollment_refusal(&record).unwrap();
+        assert!(refusal.contains("tunlion devices forget <name>"), "{refusal}");
+        assert!(refusal.contains("tunlion add --for <name>"), "{refusal}");
         let lapsed = json!({"principalState": PRINCIPAL_STATE_LAPSED});
         assert!(enrollment_refusal(&lapsed).is_none());
     }

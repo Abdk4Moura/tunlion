@@ -84,6 +84,13 @@ pub fn owner_grant_ended_reason(action: &str, at: u64) -> String {
 
 
 
+/// The daemon's log line for a refusal or close that names an ended grant
+/// ("bravo shell ended at 16:05 UTC"), when `reason` is one. Pure.
+pub fn ended_log_for(name: &str, reason: &str, now: u64) -> Option<String> {
+    let (action, at) = grant_ended_from_reason(reason)?;
+    Some(crate::consent::ended_log_line(name, &action, at, now))
+}
+
 /// The capability and end an [`owner_grant_ended_reason`] names, when it
 /// parses. Pure.
 pub fn grant_ended_from_reason(reason: &str) -> Option<(String, u64)> {
@@ -213,16 +220,17 @@ pub fn reinvite_from_reason(reason: &str) -> Option<Reinvite> {
 
 /// The re-invite from a refusal frame, when the acceptor sent one. Pure.
 pub fn reinvite_from_frame(v: &Value) -> Option<Reinvite> {
-    let ceiling: Vec<String> = v["ceiling"]
-        .as_array()?
-        .iter()
-        .filter_map(|c| c.as_str())
-        // Peer-supplied and printed as a command: capability words only.
-        .filter(|c| cap_word_ok(c))
-        .map(str::to_string)
-        .collect();
+    let raw = v["ceiling"].as_array()?;
+    // Peer-supplied and printed as a command: capability words only, and a
+    // frame carrying anything else is not trusted at all.
+    let ceiling: Vec<String> = raw.iter().filter_map(|c| c.as_str()).map(str::to_string).collect();
+    if ceiling.len() != raw.len() || ceiling.iter().any(|c| !cap_word_ok(c)) {
+        return None;
+    }
+    // An invitation carries no authority now, so an empty ceiling still
+    // re-invites with its lifetime.
     let lifetime = v["lifetime"].as_u64()?;
-    (!ceiling.is_empty()).then_some(Reinvite { ceiling, lifetime })
+    Some(Reinvite { ceiling, lifetime })
 }
 
 impl Code {
@@ -412,13 +420,15 @@ impl Refusal {
     /// The refusal for an engine verdict on `what` (shell, folders, files,
     /// a forward). Pure.
     pub fn from_verdict(v: crate::access_gate::Verdict, what: &str, as_name: Option<String>) -> Refusal {
-        use tunlion_access::Reason;
-        let code = match v.reason {
-            Reason::Freeze => Code::CertRevoked,
-            Reason::Cascade => Code::Expired,
-            Reason::Never | Reason::OwnerShell => Code::Revoked,
-            _ => Code::NotGranted,
-        };
+        // A refusal for want of a grant whose grant reached its own end says
+        // so, with when: it is not a revoke, and the remedy is asking again
+        // (#881). The engine names the end (`Engine::ended_at`).
+        if let (false, tunlion_access::Reason::NoGrant, Some(at)) = (v.allowed, v.reason, v.ended) {
+            let mut r = Refusal::new(Code::NotGranted, as_name);
+            r.reason = owner_grant_ended_reason(what, at);
+            return r;
+        }
+        let code = code_for_engine_reason(v.reason);
         let mut r = Refusal::new(code, as_name);
         r.reason = match code {
             // The canonical words stay first: initiators match on them. The
@@ -455,10 +465,45 @@ impl Refusal {
     }
 }
 
+/// The refusal code for an engine refusal reason. Pure.
+pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
+    use tunlion_access::Reason;
+    match reason {
+        Reason::Freeze => Code::CertRevoked,
+        Reason::Cascade => Code::Expired,
+        Reason::Never | Reason::OwnerShell => Code::Revoked,
+        _ => Code::NotGranted,
+    }
+}
+
+/// Every engine refusal reason, for reading one back from its sentence.
+const ENGINE_REFUSALS: [tunlion_access::Reason; 9] = [
+    tunlion_access::Reason::NoGrant,
+    tunlion_access::Reason::Freeze,
+    tunlion_access::Reason::Never,
+    tunlion_access::Reason::Cascade,
+    tunlion_access::Reason::NoChain,
+    tunlion_access::Reason::FailClosed,
+    tunlion_access::Reason::Outsider,
+    tunlion_access::Reason::Expose,
+    tunlion_access::Reason::OwnerShell,
+];
+
 /// Recover the code from a reason string alone (older peers, and paths whose
 /// plumbing carries only the string).
 pub fn code_from_reason(reason: &str) -> Option<Code> {
     let r = reason.trim();
+    // An engine refusal ("<what> refused: <why>"), on any verb: the sentence
+    // names its reason, so the initiator reads a policy refusal, never a
+    // transport one ("nothing is listening").
+    for why in ENGINE_REFUSALS {
+        let text = crate::access_gate::Verdict::refused(why).text("x");
+        if let Some(tail) = text.strip_prefix("x refused: ") {
+            if r.contains(" refused: ") && r.ends_with(tail) {
+                return Some(code_for_engine_reason(why));
+            }
+        }
+    }
     // By prefix: older peers send the same cause with a different tail (the
     // retired "run `tunlion up --shell`" advice), and it is the same cause.
     if r.starts_with(SHELL_OFF_PREFIX) {
@@ -682,5 +727,53 @@ mod owner_grant_ended_tests {
         assert_eq!(none.code, Code::NotGranted);
         assert!(none.reason.starts_with("shell not granted to 'dovm' here"), "{}", none.reason);
         assert_eq!(code_from_reason(&none.reason), Some(Code::NotGranted));
+    }
+}
+
+#[cfg(test)]
+mod engine_reason_tests {
+    use super::*;
+
+    /// Every engine refusal on any verb is read back as a policy refusal with
+    /// the code its verdict carries, so a forward the engine refuses is never
+    /// reported as "nothing is listening".
+    #[test]
+    fn an_engine_refusal_reads_back_as_its_code() {
+        for why in ENGINE_REFUSALS {
+            for what in ["forward", "files", "folders", "shell"] {
+                let v = crate::access_gate::Verdict::refused(why);
+                let r = Refusal::from_verdict(v, what, None);
+                assert_eq!(code_from_reason(&r.reason), Some(code_for_engine_reason(why)), "{}", r.reason);
+            }
+        }
+        // A transport refusal is not one of them.
+        assert_eq!(code_from_reason("connection refused"), None);
+    }
+}
+
+#[cfg(test)]
+mod ended_verdict_tests {
+    use super::*;
+    use tunlion_access::Reason;
+
+    /// A refusal for want of a grant whose grant ended reads as an end, with
+    /// its time, on every verb; any other refusal never does.
+    #[test]
+    fn an_ended_grant_reads_as_an_end_and_nothing_else_does() {
+        let at = 1_796_032_800;
+        for what in ["shell", "files", "folders", "forward"] {
+            let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::NoGrant) };
+            let r = Refusal::from_verdict(v, what, Some("bravo".into()));
+            assert_eq!(grant_ended_from_reason(&r.reason), Some((what.to_string(), at)), "{}", r.reason);
+            assert_eq!(code_from_reason(&r.reason), Some(Code::NotGranted));
+            assert_eq!(ended_log_for("bravo", &r.reason, at + 5).as_deref().map(|l| l.starts_with(&format!("bravo {what} ended at "))), Some(true));
+        }
+        for why in [Reason::NoGrant, Reason::Freeze, Reason::Never, Reason::Cascade] {
+            let r = Refusal::from_verdict(crate::access_gate::Verdict::refused(why), "shell", None);
+            assert_eq!(grant_ended_from_reason(&r.reason), None, "{}", r.reason);
+        }
+        // A non-NoGrant refusal ignores a stray end.
+        let v = crate::access_gate::Verdict { ended: Some(at), ..crate::access_gate::Verdict::refused(Reason::Freeze) };
+        assert_eq!(grant_ended_from_reason(&Refusal::from_verdict(v, "shell", None).reason), None);
     }
 }

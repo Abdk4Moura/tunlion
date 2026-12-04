@@ -204,6 +204,10 @@ struct SimHost {
     fleet: Option<Arc<SimFleet>>,
     store: Arc<SimStore>,
     log: Arc<dyn LogSink>,
+    /// This node's config directory, holding its access store (a fleet
+    /// world only): every decision a daemon makes asks the access engine
+    /// over that store, as production does after `setup`.
+    access_dir: Option<std::path::PathBuf>,
 }
 
 /// The roster clock. Production mints against the wall clock; the sim fixes
@@ -292,6 +296,20 @@ impl HostServices for SimHost {
     }
 
     #[cfg(feature = "mesh")]
+    fn config_dir(&self) -> std::path::PathBuf {
+        self.access_dir.clone().unwrap_or_default()
+    }
+
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        self.fleet_member.as_ref().map(|m| m.device_pub())
+    }
+
+    /// The access engine decides at a trusted time. The sim fixes it, so a
+    /// run replays; it lies inside every sim certificate's validity.
+    fn now_secs(&self) -> u64 {
+        SIM_ROSTER_NOW
+    }
+
     fn overlay_pubkey(&self) -> std::result::Result<[u8; 32], String> {
         self.fleet_member
             .as_ref()
@@ -993,6 +1011,8 @@ struct NodeState {
     identity_proofs: bool,
     /// `SimConfig::inbox_tag`.
     inbox_tag: String,
+    /// Per node, the config directory holding its access store.
+    access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
 }
 
 impl NodeState {
@@ -1003,6 +1023,60 @@ impl NodeState {
             .entry(node.to_string())
             .or_insert_with(|| Arc::new(SimStore::new(net.disk(node))))
             .clone()
+    }
+
+    /// A fleet world's access store for `node`, as `tl setup --posture
+    /// files` leaves it: the owner's genesis and mesh, every member enrolled
+    /// with owner proof, and files granted to every member. Built once per
+    /// node and run, in a directory of its own.
+    fn access_dir(&self, node: &str) -> Option<std::path::PathBuf> {
+        let fleet = self.fleet.as_ref()?;
+        let me = fleet.member(node)?.device_pub();
+        let mut dirs = self.access_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = dirs.get(node) {
+            return Some(d.clone());
+        }
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-sim-access-{}-{}-{node}",
+            std::process::id(),
+            RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let built = (|| -> anyhow::Result<()> {
+            use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, Signed, Target, Verb};
+            std::fs::create_dir_all(&dir)?;
+            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+            let sk = phrase.signing_key();
+            let mut ps = crate::access_store::PersistentAccessStore::open(&dir)?;
+            ps.set_root(owner_fingerprint(&sk.public_key()))?;
+            let mut owner = |o: Object| -> anyhow::Result<()> {
+                ps.insert_signed(&Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec()))?;
+                Ok(())
+            };
+            owner(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
+            })?;
+            owner(Object::Mesh { window: 24 * 3600, until: None })?;
+            for name in fleet.member_names() {
+                if let Some(m) = fleet.member(name) {
+                    owner(Object::Enrol { device: m.device_pub(), until: None })?;
+                }
+            }
+            owner(Object::Grant(Grant {
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Files),
+                target: Target::All,
+                until: None,
+            }))?;
+            ps.record_heard(SIM_ROSTER_NOW)?;
+            ps.mark_setup_complete_and_activate(&me)?;
+            Ok(())
+        })();
+        if built.is_err() {
+            return None;
+        }
+        dirs.insert(node.to_string(), dir.clone());
+        Some(dir)
     }
 
     fn fleet_member(&self, node: &str) -> Option<(Arc<SimFleet>, Arc<SimFleetMember>)> {
@@ -1022,6 +1096,7 @@ fn spawn_daemon(
     net.register_node_identity(&spec.name, &spec.uid);
     let store = state.store(net, &spec.name);
     let fleet = state.fleet_member(&spec.name);
+    let access_dir = state.access_dir(&spec.name);
     let ctl_slot = Arc::new(Mutex::new(None));
     let tctx = net.node_context(&spec.name);
     let log: Arc<dyn LogSink> = Arc::new(CapturingLog {
@@ -1038,6 +1113,7 @@ fn spawn_daemon(
         fleet: fleet.as_ref().map(|(f, _)| f.clone()),
         store: store.clone(),
         log: log.clone(),
+        access_dir,
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1404,6 +1480,7 @@ impl SimWorld {
                 identity_proofs: config.identity_proofs,
                 inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
+                access_dirs: Default::default(),
                 fleet: if config.fleet {
                     let names: Vec<String> = config.nodes.iter().map(|n| n.name.clone()).collect();
                     Some(
@@ -1743,6 +1820,11 @@ impl SimWorld {
                         record_sometimes("slow_disk_write_on_loop");
                     }
                 }
+            }
+            // The access stores live on the real disk: this run's own
+            // directories, gone with it.
+            for dir in node_state.access_dirs.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                let _ = std::fs::remove_dir_all(dir);
             }
             let budget_violations: Vec<String> = events
                 .iter()

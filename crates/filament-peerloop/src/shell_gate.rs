@@ -120,6 +120,8 @@ pub(crate) mod link_fixture {
         fn fleet_rv_present(&self) -> bool { false }
         fn config_dir(&self) -> PathBuf { self.dir.clone() }
         fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
+        // A decision needs trusted time; the inert default (0) refuses.
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
     }
 
     /// The link as a peer presents it: `device` is the key its identity
@@ -143,7 +145,7 @@ pub(crate) mod link_fixture {
             verified_name: Some(NAME.to_string()),
             presence: Presence::Ready,
             direct: true,
-            direct_route: "direct-quic",
+            direct_route: "direct-quic".into(),
             established_at: None,
             peer_daemon: false,
             identity_device_pub: device,

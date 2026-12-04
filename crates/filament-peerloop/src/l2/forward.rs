@@ -22,7 +22,7 @@ use crate::conn::{Conn, dropped_no_transport};
 use crate::l2::{self, Mux, MuxMap, OpenVerdict, PipeItem};
 use crate::access_gate::{self, Verdict};
 use crate::refusal::{Refusal, TUNNEL_OFF_REASON};
-use tunlion_access::{Ask, Reason};
+use tunlion_access::{Ask, Reason, Service};
 use filament_transport::net::Transport;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -51,6 +51,8 @@ pub enum ForwardAdmission {
         port: u16,
         rx: mpsc::Receiver<PipeItem>,
         mux: Arc<Mux>,
+        /// The ask the engine allowed: the stream's recheck asks it again.
+        ask: Ask,
     },
     /// Refused by the shell gate. The caller may hold it for identity proof via
     /// its existing `park_on_deny`; if it does not, it builds the close with
@@ -84,6 +86,8 @@ pub struct ForwardDenial {
 pub struct ForwardPark {
     pub sid: u32,
     pub reason: String,
+    /// The engine's reason, for `park_on_deny`.
+    pub engine: Option<Reason>,
 }
 
 impl ForwardDenial {
@@ -93,16 +97,27 @@ impl ForwardDenial {
     }
 }
 
-/// What a forward to `target_host:port` asks the engine. A loopback target is
-/// a connect to that port here; any other address is a route through this
-/// device; a name that is not an address asks for nothing that can be granted.
+/// What a forward to `target_host:port` asks the engine. A target on this
+/// host (loopback, the unspecified address, or any address in `own`, each
+/// after a v4-mapped address is read as IPv4) is a connect to that port here;
+/// any other address is a route through this device; a name that is not an
+/// address asks for nothing that can be granted. Nothing is ever routed to
+/// this host's own addresses (design rule 6), so those never become a Route.
 /// Pure.
-pub fn forward_ask(target_host: &str, port: u16) -> Option<Ask> {
+pub fn forward_ask(target_host: &str, port: u16, own: &access_gate::OwnAddrs) -> Option<Ask> {
+    // Rule 6 excludes localhost: a dial to this host's loopback (or to the
+    // unspecified address, which lands there) reaches listeners bound only to
+    // localhost, so it is never a LAN-rule question. Only a service this
+    // device published on that port, by grant.
     if target_host == "localhost" {
-        return Some(access_gate::connect_ask(port));
+        return Some(Ask::Connect(Service::Loopback(port)));
     }
-    let ip: std::net::IpAddr = target_host.parse().ok()?;
-    if ip.is_loopback() {
+    let ip = target_host.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    // A port our overlay address relays to localhost (`expose`) is the same
+    // question.
+    if ip.is_loopback() || ip.is_unspecified() || (own.owns(ip) && own.relays(ip, port)) {
+        Some(Ask::Connect(Service::Loopback(port)))
+    } else if own.owns(ip) {
         Some(access_gate::connect_ask(port))
     } else {
         Some(Ask::Route(ip))
@@ -165,15 +180,18 @@ pub async fn admit_forward_open(
         None => (0, false),
     };
 
+    let target_host = v["host"].as_str().unwrap_or("127.0.0.1");
+    let ask = forward_ask(target_host, reach_port, &access_gate::OwnAddrs::live());
+    let mut engine_reason: Option<Reason> = None;
     let denial = if v["type"].as_str() != Some("l2-open") {
         None
     } else {
-        let target_host = v["host"].as_str().unwrap_or("127.0.0.1");
-        let verdict = match forward_ask(target_host, reach_port) {
-            Some(ask) => access_gate::decide_link(conn, pid, &ask),
+        let verdict = match &ask {
+            Some(ask) => access_gate::decide_link(conn, pid, ask),
             None => Verdict::refused(Reason::NoGrant),
         };
         let as_name = conn.link(pid).and_then(|l| l.verified_name.clone());
+        engine_reason = Some(verdict.reason);
         let mut refusal = Refusal::from_verdict(verdict, "forward", as_name);
         if !port_ok {
             refusal.reason = "port out of range".to_string();
@@ -193,6 +211,7 @@ pub async fn admit_forward_open(
         let park = (port_ok && l2::is_l2_sid(sid)).then(|| ForwardPark {
             sid,
             reason: reason.clone(),
+            engine: engine_reason,
         });
         return ForwardAdmission::Denied(ForwardDenial {
             sid,
@@ -232,12 +251,18 @@ pub async fn admit_forward_open(
             host,
             port,
             rx,
-        } => ForwardAdmission::Accepted {
-            sid,
-            host,
-            port,
-            rx,
-            mux,
+        } => match ask {
+            Some(ask) => ForwardAdmission::Accepted {
+                sid,
+                host,
+                port,
+                rx,
+                mux,
+                ask,
+            },
+            // The mux accepts only an l2-open, and an l2-open with no ask was
+            // denied above; nothing reaches here without one.
+            None => ForwardAdmission::Ignored,
         },
         OpenVerdict::Deny { sid, err } => ForwardAdmission::Refused(ForwardRefusal {
             sid,
@@ -252,13 +277,41 @@ pub async fn admit_forward_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use access_gate::OwnAddrs;
+
+    fn own() -> OwnAddrs {
+        OwnAddrs {
+            addrs: vec!["192.168.1.9".parse().unwrap(), "fe80::9".parse().unwrap(), "198.18.0.2".parse().unwrap()],
+            subnets: vec!["192.168.1.0/24".parse().unwrap()],
+            known: true,
+            relayed: vec![8080],
+        }
+    }
 
     #[test]
-    fn a_loopback_forward_is_a_connect_and_anything_else_a_route() {
-        assert_eq!(forward_ask("127.0.0.1", 22), Some(access_gate::connect_ask(22)));
-        assert_eq!(forward_ask("::1", 22), Some(access_gate::connect_ask(22)));
-        assert_eq!(forward_ask("localhost", 8096), Some(access_gate::connect_ask(8096)));
-        assert_eq!(forward_ask("192.168.1.10", 22), Some(Ask::Route("192.168.1.10".parse().unwrap())));
-        assert_eq!(forward_ask("nas.lan", 22), None, "a name is never granted by itself");
+    fn a_target_on_this_host_is_a_connect_and_anything_else_a_route() {
+        let own = own();
+        // Localhost (loopback, the unspecified address that lands there, and
+        // their v4-mapped forms): never a LAN-rule question (rule 6).
+        for host in ["127.0.0.1", "127.8.9.10", "::1", "localhost", "0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0"] {
+            assert_eq!(forward_ask(host, 22, &own), Some(Ask::Connect(Service::Loopback(22))), "{host}");
+        }
+        // This host's other own addresses: the port on the interface.
+        for host in ["192.168.1.9", "::ffff:192.168.1.9", "fe80::9"] {
+            assert_eq!(forward_ask(host, 22, &own), Some(access_gate::connect_ask(22)), "{host}");
+        }
+        // A port our overlay address relays to localhost (`expose`) is a
+        // localhost port; the same port on another own address, or another
+        // port on the overlay address, is not.
+        assert_eq!(forward_ask("198.18.0.2", 8080, &own), Some(Ask::Connect(Service::Loopback(8080))));
+        assert_eq!(forward_ask("198.18.0.2", 22, &own), Some(access_gate::connect_ask(22)));
+        assert_eq!(forward_ask("192.168.1.9", 8080, &own), Some(access_gate::connect_ask(8080)));
+        assert_eq!(forward_ask("192.168.1.10", 22, &own), Some(Ask::Route("192.168.1.10".parse().unwrap())));
+        assert_eq!(
+            forward_ask("::ffff:192.168.1.10", 22, &own),
+            Some(Ask::Route("192.168.1.10".parse().unwrap())),
+            "a v4-mapped address is asked as IPv4"
+        );
+        assert_eq!(forward_ask("nas.lan", 22, &own), None, "a name is never granted by itself");
     }
 }

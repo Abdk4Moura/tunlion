@@ -730,6 +730,63 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// Fire the arms the cooldown refused while nothing was pending, once it
+    /// ends (`owed_arm_step`, proofs/link_manager_model.py R3): the attempt
+    /// replays the offer buffered for it. Reads nothing from the store.
+    pub(in crate::recv::dispatch) async fn owed_fleet_arms(&mut self) {
+        let RecvLoop {
+            ref log,
+            ref mut conn,
+            ref mut loop_budget,
+            fleet: FleetLinks {
+                ref mut fleet_arm_at,
+                ref mut fleet_arm_owed,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        loop_budget.enter("owed-arms");
+        if fleet_arm_owed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        // In pid order: the map's own order is not stable, and the arms it
+        // starts must replay the same way every run.
+        let mut owed: Vec<(String, OwedArm)> =
+            fleet_arm_owed.iter().map(|(p, a)| (p.clone(), a.clone())).collect();
+        owed.sort_by(|a, b| a.0.cmp(&b.0));
+        for (pid, arm) in owed {
+            let link_live = conn
+                .links
+                .get(&pid)
+                .and_then(|l| l.transport.as_ref())
+                .is_some_and(|t| !t.is_dead());
+            match owed_arm_step(
+                fleet_arm_at.get(&pid).copied(),
+                now,
+                FLEET_ARM_COOLDOWN,
+                conn.direct_pending.contains_key(&pid),
+                conn.direct.buffered_offers.contains_key(&pid),
+                link_live,
+            ) {
+                OwedStep::Wait => {}
+                OwedStep::Drop => {
+                    fleet_arm_owed.remove(&pid);
+                }
+                OwedStep::Fire => {
+                    fleet_arm_owed.remove(&pid);
+                    fleet_arm_at.insert(pid.clone(), now);
+                    log.debug(&format!("fleet: owed arm for {pid} fired after the cooldown"));
+                    match arm {
+                        OwedArm::Pair { name, secret } => conn.start_direct(&pid, &name, &secret).await,
+                        OwedArm::Fleet { rv } => conn.start_direct_fleet(&pid, &rv).await,
+                    }
+                }
+            }
+        }
+    }
+
     /// Queue the devices scan's store read (budget phase `devices-scan`).
     pub(in crate::recv::dispatch) fn devices_scan(&mut self) {
         let RecvLoop {

@@ -398,7 +398,7 @@ impl Session {
                             let result = if folder {
                                 engine.serve_folder(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             } else {
-                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::identity::now_secs()).await
+                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             };
                             if let Err(error) = result {
                                 let _ = mux.transport().send_control(&json!({"type":"l2-close","sid":sid,"err":error.to_string()})).await;

@@ -255,6 +255,8 @@ pub struct SyncAccepted {
     pub pin: RootPin,
     pub dry_run: bool,
     pub delete: bool,
+    /// The live recheck for the serving task.
+    pub recheck: SyncRecheck,
     pub rx: mpsc::Receiver<PipeItem>,
     /// The caller's shared mux the stream was registered on.
     pub mux: Arc<Mux>,
@@ -281,6 +283,8 @@ pub struct SyncDenial {
 pub struct SyncPark {
     pub sid: u32,
     pub reason: String,
+    /// The engine's reason, for `park_on_deny`.
+    pub engine: Option<tunlion_access::Reason>,
 }
 
 impl SyncDenial {
@@ -298,6 +302,44 @@ impl SyncDenial {
     /// The exact wire error for this denial.
     pub fn err(&self) -> String {
         format!("not authorized: {}", self.reason)
+    }
+}
+
+/// The engine verb a sync open asks. Writing files into the drop directory is
+/// "send files" (design: Grant may send files, open folders); a sync that may
+/// also delete what is there acts on the folder, so it asks "open folders".
+/// Pure.
+pub fn sync_verb(delete: bool) -> tunlion_access::Verb {
+    if delete {
+        tunlion_access::Verb::Folders
+    } else {
+        tunlion_access::Verb::Files
+    }
+}
+
+/// What a served sync asks again while it lives, at the shared recheck
+/// cadence: the session cut (revocation, a forgotten device, an ended
+/// invitation) and the engine's answer to the ask the sync was admitted on.
+/// A revoke, a passed end or the never switch ends a running sync.
+pub struct SyncRecheck {
+    pub host: Arc<dyn crate::host::HostServices>,
+    /// The authenticated key the engine admitted.
+    pub device_pub: Option<[u8; 32]>,
+    pub access: l2::StreamRecheck,
+    pub tick: crate::liveness::RevokeRecheck,
+}
+
+impl SyncRecheck {
+    /// The reason the sync ends now, or `None` while it may go on (including
+    /// while the recheck interval runs).
+    pub fn ended(&mut self) -> Option<String> {
+        if !self.tick.due() {
+            return None;
+        }
+        if let Some(cut) = self.host.live_session_cut(self.device_pub.as_ref()) {
+            return Some(cut.reason);
+        }
+        self.access.withdrawn(self.host.as_ref(), self.device_pub)
     }
 }
 
@@ -425,20 +467,21 @@ pub async fn admit_sync_open(
         .unwrap_or_else(|| "<unverified>".into());
 
     // Writing files here is the engine's "files" verb, the same question a
-    // `file-offer` asks.
-    let verdict = crate::access_gate::decide_link(
-        conn,
-        pid,
-        &crate::access_gate::use_ask(tunlion_access::Verb::Files),
-    );
+    // `file-offer` asks; a sync that may delete asks "folders" (`sync_verb`).
+    let delete = v["delete"].as_bool() == Some(true);
+    let ask = crate::access_gate::use_ask(sync_verb(delete));
+    let what = if delete { "folders" } else { "files" };
+    let verdict = crate::access_gate::decide_link(conn, pid, &ask);
+    let engine = verdict.reason;
     let denied_reason = (!verdict.allowed)
-        .then(|| crate::refusal::Refusal::from_verdict(verdict, "files", None).reason);
+        .then(|| crate::refusal::Refusal::from_verdict(verdict, what, None).reason);
     if let Some(reason) = denied_reason {
         return SyncAdmission::Denied(SyncDenial {
             sid,
             park: SyncPark {
                 sid,
                 reason: reason.clone(),
+                engine: Some(engine),
             },
             reason,
             transport: t,
@@ -459,10 +502,14 @@ pub async fn admit_sync_open(
         return SyncAdmission::Refused(SyncRefusal::new(sid, "sid in use".into(), t));
     };
 
-    // `delete` is read only after a stream exists, as before. `dest` is the
-    // resolved absolute destination, so the sender can say where its files
-    // went (additive; older senders ignore it).
-    let delete = v["delete"].as_bool() == Some(true);
+    // `dest` is the resolved absolute destination, so the sender can say
+    // where its files went.
+    let recheck = SyncRecheck {
+        host: conn.host.clone(),
+        device_pub: conn.authenticated_device_key(pid),
+        access: l2::StreamRecheck { cache: conn.access_cache().clone(), ask, what },
+        tick: crate::liveness::RevokeRecheck::new(conn.host.revoke_recheck_interval()),
+    };
     let _ = t
         .send_control(&json!({
             "type": "sync-open-ack",
@@ -478,6 +525,7 @@ pub async fn admit_sync_open(
         pin,
         dry_run,
         delete,
+        recheck,
         rx,
         mux,
         transport: t,
@@ -589,6 +637,10 @@ pub mod serving {
         pub stream: mpsc::Receiver<Option<Bytes>>,
         /// Maximum individual length-prefixed record, including the manifest.
         pub max_record_bytes: usize,
+        /// Asked before every top-level record: a sync whose access ended
+        /// stops there and closes with the reason. `None` only in tests
+        /// that exercise the protocol alone.
+        pub recheck: Option<super::SyncRecheck>,
         #[cfg(test)]
         pub(crate) finalization_gate: Option<(Arc<Notify>, Arc<Notify>)>,
         #[cfg(test)]
@@ -874,6 +926,9 @@ pub mod serving {
 
         loop {
             let record = next_json(&mut cfg.stream, &mut recs, max_record_bytes, cancel).await?;
+            if let Some(reason) = cfg.recheck.as_mut().and_then(|r| r.ended()) {
+                bail!("{reason}");
+            }
             match record["type"].as_str() {
                 Some("done") => return Ok(()),
                 Some("file") if !cfg.dry_run => {
@@ -1286,6 +1341,17 @@ pub mod serving {
             finalization_gate: Option<(Arc<Notify>, Arc<Notify>)>,
             staging_gate: Option<(Arc<Notify>, Arc<Notify>)>,
         ) -> (SyncServeTask, Arc<Mux>, Arc<CaptureTransport>) {
+            setup_full(root, pin, wire, finalization_gate, staging_gate, None).await
+        }
+
+        async fn setup_full(
+            root: &Path,
+            pin: RootPin,
+            wire: Vec<u8>,
+            finalization_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+            staging_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+            recheck: Option<super::super::SyncRecheck>,
+        ) -> (SyncServeTask, Arc<Mux>, Arc<CaptureTransport>) {
             let host: Arc<dyn HostServices> = Arc::new(NoHost);
             let transport = Arc::new(CaptureTransport::default());
             let mux = Mux::new(transport.clone(), host);
@@ -1303,12 +1369,129 @@ pub mod serving {
                 dry_run: false,
                 stream,
                 max_record_bytes: super::super::MAX_SYNC_RECORD_BYTES,
+                recheck,
                 #[cfg(test)]
                 finalization_gate,
                 #[cfg(test)]
                 staging_gate,
             });
             (task, mux, transport)
+        }
+
+        const ME: [u8; 32] = [1; 32];
+        const PEER: [u8; 32] = [2; 32];
+
+        /// A sync from PEER into a root, whose files grant (and the verb the
+        /// sync asks) is set up first and then changed by `withdraw` before the
+        /// serving task reads its first file record. Returns the join result
+        /// and whether the file landed.
+        async fn sync_after(
+            until: Option<u64>,
+            withdraw: impl FnOnce(&crate::access_gate::test_store::TestMesh, tunlion_objects::Hash, &crate::mount_proto::tests::EngineHost),
+        ) -> (Result<(), String>, bool, Vec<Value>) {
+            let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
+            let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+                from: tunlion_objects::Grantee::Device(PEER),
+                verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Files),
+                target: tunlion_objects::Target::Device(ME),
+                until,
+            }));
+            let host = Arc::new(crate::mount_proto::tests::EngineHost {
+                dir: mesh.dir.clone(),
+                me: ME,
+                now: AtomicU64::new(crate::access_store::now_utc_secs()),
+            });
+            withdraw(&mesh, grant, &host);
+            let recheck = super::super::SyncRecheck {
+                host: host.clone(),
+                device_pub: Some(PEER),
+                access: crate::l2::StreamRecheck {
+                    cache: crate::access_store::SharedAccessStore::new(),
+                    ask: crate::access_gate::use_ask(super::super::sync_verb(false)),
+                    what: "files",
+                },
+                tick: crate::liveness::RevokeRecheck::new(std::time::Duration::ZERO),
+            };
+            let root = TempRoot::new();
+            let bytes = b"sync lands this file";
+            let digest = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let mut wire = Vec::new();
+            record(&json!({"type":"manifest", "files":[{
+                "p":"file.txt", "size":bytes.len(), "mtime":1, "full":digest, "chunks":[digest.clone()]
+            }]}), &mut wire);
+            record(&json!({"type":"file", "p":"file.txt", "size":bytes.len(), "full":digest}), &mut wire);
+            record(&json!({"type":"chunk", "idx":0}), &mut wire);
+            record_bytes(bytes, &mut wire);
+            record(&json!({"type":"file-end"}), &mut wire);
+            record(&json!({"type":"done"}), &mut wire);
+            let pin = RootPin::open(&root.0).expect("pin the test receive root");
+            let (task, _mux, transport) = setup_full(&root.0, pin, wire, None, None, Some(recheck)).await;
+            let result = task.join().await.unwrap();
+            let landed = root.0.join("file.txt").exists();
+            let controls = transport.controls.lock().unwrap().clone();
+            (result, landed, controls)
+        }
+
+        #[tokio::test]
+        async fn a_sync_whose_grant_holds_lands() {
+            let (result, landed, controls) = sync_after(None, |_, _, _| {}).await;
+            assert_eq!(result, Ok(()));
+            assert!(landed);
+            assert!(controls.is_empty(), "{controls:?}");
+        }
+
+        /// The ended sync wrote nothing and closed with the engine's reason.
+        fn assert_ended(result: Result<(), String>, landed: bool, controls: Vec<Value>) {
+            let why = result.expect_err("the sync must end");
+            assert!(why.contains("files refused"), "{why}");
+            assert_closed(why, landed, controls);
+        }
+
+        /// The sync closed with `why`, wrote nothing, and sent exactly that close.
+        fn assert_closed(why: String, landed: bool, controls: Vec<Value>) {
+            assert!(!landed, "nothing lands after the access ended");
+            assert_eq!(controls, vec![json!({"type":"l2-close", "sid":SID, "err":why})]);
+        }
+
+        #[tokio::test]
+        async fn a_revoke_ends_a_running_sync() {
+            let (result, landed, controls) = sync_after(None, |mesh, grant, _| {
+                mesh.owner(tunlion_objects::Object::Revoke { grant });
+            })
+            .await;
+            assert_ended(result, landed, controls);
+        }
+
+        #[tokio::test]
+        async fn a_grant_that_ends_ends_a_running_sync() {
+            let end = crate::access_store::now_utc_secs() + 600;
+            let (result, landed, controls) = sync_after(Some(end), |_, _, host| {
+                host.now.store(end + 1, Ordering::SeqCst);
+            })
+            .await;
+            // The grant reached its own end: the close says it ended, and when.
+            let why = result.clone().expect_err("the sync must end");
+            assert_eq!(
+                crate::refusal::grant_ended_from_reason(&why),
+                Some(("files".to_string(), end)),
+                "{why}"
+            );
+            assert_closed(why, landed, controls);
+        }
+
+        #[tokio::test]
+        async fn the_never_switch_ends_a_running_sync() {
+            let (result, landed, controls) = sync_after(None, |mesh, _, _| {
+                mesh.owner(tunlion_objects::Object::Never { device: ME, verb: tunlion_objects::Verb::Files });
+            })
+            .await;
+            assert_ended(result, landed, controls);
+        }
+
+        #[test]
+        fn a_sync_that_may_delete_asks_for_folders() {
+            assert_eq!(super::super::sync_verb(false), tunlion_access::Verb::Files);
+            assert_eq!(super::super::sync_verb(true), tunlion_access::Verb::Folders);
         }
 
         #[tokio::test]
@@ -2121,6 +2304,8 @@ mod tests {
     enum Verdict {
         /// A grant for files.
         Allow,
+        /// A grant for folders (what a sync that may delete asks).
+        AllowFolders,
         /// No grant at all.
         NoGrant,
     }
@@ -2138,8 +2323,14 @@ mod tests {
     impl TestHost {
         fn new(_authoritative: bool, verdict: Verdict) -> Arc<Self> {
             let mesh = crate::access_gate::test_store::TestMesh::new([0x51; 32], &[DEVICE]);
-            if matches!(verdict, Verdict::Allow) {
-                mesh.grant(DEVICE, tunlion_objects::Verb::Files);
+            match verdict {
+                Verdict::Allow => {
+                    mesh.grant(DEVICE, tunlion_objects::Verb::Files);
+                }
+                Verdict::AllowFolders => {
+                    mesh.grant(DEVICE, tunlion_objects::Verb::Folders);
+                }
+                Verdict::NoGrant => {}
             }
             Arc::new(Self { mesh, consent: Mutex::new(Vec::new()), decisions: AtomicU64::new(0) })
         }
@@ -2156,6 +2347,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostServices for TestHost {
+        fn now_secs(&self) -> u64 {
+            crate::access_store::now_utc_secs()
+        }
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
@@ -2190,7 +2384,7 @@ mod tests {
             self.decisions.fetch_add(1, Ordering::Relaxed);
             Some(self.mesh.me)
         }
-        fn enqueue_request_if_requestable(&self, peer: &str, capability: &str) {
+        fn enqueue_request_if_requestable(&self, peer: &str, _device: [u8; 32], capability: &str) {
             self.consent
                 .lock()
                 .unwrap()
@@ -2628,11 +2822,29 @@ mod tests {
         mux.drop_stream(SID).await;
     }
 
+    /// A sync that may delete acts on the folder: a files grant alone does
+    /// not admit it, and the refusal names the folders verb.
+    #[tokio::test]
+    async fn a_sync_that_may_delete_needs_more_than_a_files_grant() {
+        let share = Share::new();
+        let t = Arc::new(CaptureTransport::default());
+        let host = TestHost::new(false, Verdict::Allow);
+        let (mut conn, _far) = connection(host, t.clone(), true, true, None).await;
+        let mut muxes = MuxMap::new();
+        let frame = json!({ "type": "sync-open", "sid": SID, "root": ".", "delete": true });
+        let out = admit_sync_open(&mut conn, PID, &frame, &mut muxes, &share.0).await;
+        let SyncAdmission::Denied(d) = out else {
+            panic!("a files grant must not admit a deleting sync");
+        };
+        assert!(d.reason.contains("folders refused"), "{}", d.reason);
+        assert!(controls(&t).is_empty(), "the caller sends the refusal");
+    }
+
     #[tokio::test]
     async fn dry_run_bounds_the_root_without_creating_it() {
         let share = Share::new();
         let t = Arc::new(CaptureTransport::default());
-        let host = TestHost::new(false, Verdict::Allow);
+        let host = TestHost::new(false, Verdict::AllowFolders);
         let (mut conn, _far) = connection(host, t.clone(), true, true, None).await;
         let mut muxes = MuxMap::new();
         let frame = json!({

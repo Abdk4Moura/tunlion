@@ -29,13 +29,12 @@
 //!   explicit [`RootKeyStore`].
 //!
 //! The persistence formats are unchanged: `devices.json` is still a JSON array
-//! of records with the same field names, the capability store is still
-//! `caps.json`, the local certificate is still `identity/device-cert.json`, the
+//! of records with the same field names, the local certificate is still `identity/device-cert.json`, the
 //! provisional records are still `provisional_<name>.json`, and writes still go
 //! through the shared owner-only atomic writer (`secret-write`).
 //!
 //! Deliberately NOT here: certificate verification policy itself (that stays in
-//! `filament-id`), capability evaluation (that stays in `filament-cap`), and the
+//! `filament-id`), access decisions (the access engine's), and the
 //! protocol lifecycle handlers (proof/expose/renew/enrol), which need the
 //! overlay signing key and the process-local enrollment/nonce/burn state. Those
 //! remain on the `RecvIdentity` adapter and are the exact remaining obstacle to

@@ -641,7 +641,6 @@ pub(crate) async fn init_experience(
             None,
             None,
             false,
-            false,
         )
         .await
         .context("install always-on receive service")?;

@@ -668,8 +668,7 @@ fn upsert_refuses_cert_reanchor_under_existing_name() {
 fn a_delegated_principal_that_is_not_alive_loses_its_whole_ceiling() {
     use crate::capability::PrincipalKind;
     // The bug (#272): the resolver's early return left the link at its
-    // constructed default, PrincipalKind::OwnerDevice, whose auth_key_caps()
-    // is None, so the ceiling check was skipped and an EXPIRED guest was
+    // constructed default, PrincipalKind::OwnerDevice, which carried no ceiling,
     // authorized for more than the same guest with a live certificate.
     let live = PrincipalKind::Delegated {
         caps: vec!["transfer".to_string()],
@@ -682,18 +681,6 @@ fn a_delegated_principal_that_is_not_alive_loses_its_whole_ceiling() {
         ),
         other => panic!("must stay delegated, never widen to {other:?}"),
     }
-    // An empty ceiling is what the gate consumes to deny: Some(&[]) matches
-    // no action, where None (an owner device) skips the check entirely.
-    assert_eq!(
-        dead.auth_key_caps(),
-        Some(&[][..]),
-        "the gate must see an empty ceiling, not None"
-    );
-    assert_eq!(
-        live.auth_key_caps(),
-        Some(&["transfer".to_string()][..]),
-        "a live delegated principal keeps its ceiling"
-    );
     // Alive is a pass-through, and an owner device is never touched here.
     assert_eq!(principal_after_liveness(live.clone(), true), live);
     assert_eq!(
@@ -1940,7 +1927,6 @@ fn fresh_join_bounds_win_over_revived_record() {
     );
 }
 
-<<<<<<< HEAD
 #[test]
 fn revoked_record_is_not_revivable_by_enrollment() {
     let mk_record = |state: Option<&str>, revoked: bool| -> Value {
@@ -3426,29 +3412,8 @@ fn revoked_device_survives_cert_renewal() {
         device_cert_revoked(&cert_b.device_pub),
         "a cert renewal must NOT clear a durable revoke"
     );
-    // The gate still refuses the renewed device on reconnect, and a
-    // standing explicit grant does NOT override the revocation.
-    let decision = crate::capability::cap_gate_effective(
-        true,
-        &crate::capability::CapOutcome::Authorized,
-        crate::capability::CAP_TRANSFER,
-        "self",
-        Some(&cert_b.device_pub),
-        Some(&cert_b.user_pub),
-        crate::capability::BindingStrength::Proven,
-        Some(cert_b.expires),
-        Some(&["transfer".to_string()]),
-        Some(&cert_b.user_pub),
-        true,
-        true, // has_explicit_grant: revocation must still win
-        true, // cert_revoked
-        false,
-        false,
-    );
-    assert!(
-        matches!(decision, crate::capability::GateDecision::Deny { .. }),
-        "a revoked device must stay refused after a cert renewal, even with a grant"
-    );
+    // Who may do what after the renewal is the access engine's decision;
+    // the durable marker above is what this test pins.
 }
 
 #[test]
@@ -3578,13 +3543,13 @@ fn effective_deadline_names_the_binding_clock() {
 #[test]
 fn consent_add_pending_enqueues() {
     let mut reqs = Vec::new();
-    add_pending_request("alice", "shell", &mut reqs);
+    add_pending_request("alice", [1; 32], "shell", &mut reqs);
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].peer, "alice");
     assert_eq!(reqs[0].capability, "shell");
     assert_eq!(reqs[0].status, "pending");
     // id auto-increments
-    add_pending_request("bob", "mount", &mut reqs);
+    add_pending_request("bob", [2; 32], "mount", &mut reqs);
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1].id, reqs[0].id + 1);
 }
@@ -3598,7 +3563,7 @@ fn consent_enqueue_skips_unidentified() {
     // enqueue_if_requestable skips "" and "<unverified>" at the caller level;
     // test that add_pending_request would still enqueue them (guard lives
     // in enqueue_if_requestable, not add_pending_request).
-    add_pending_request("<unverified>", "shell", &mut reqs);
+    add_pending_request("<unverified>", [3; 32], "shell", &mut reqs);
     assert_eq!(reqs.len(), 1); // add_pending_request itself doesn't filter
                                // The guard is in enqueue_if_requestable, tested next.
 }
@@ -3616,6 +3581,7 @@ fn consent_enqueue_dedup_same_peer_cap_pending() {
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: None,
     }];
     let dup = reqs
         .iter()
@@ -3643,6 +3609,7 @@ fn consent_expiry_is_terminal() {
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: None,
     }];
     expire_requests(&mut reqs);
     assert_eq!(
@@ -3701,56 +3668,10 @@ fn delegated_ceiling_survives_record_roundtrip() {
         crate::capability::PrincipalKind::Delegated { caps: ceiling },
     );
     assert_eq!(expires, Some(u64::MAX));
-    assert!(!principal
-        .auth_key_caps()
-        .unwrap()
-        .contains(&"shell".to_string()));
-    let decision = crate::capability::cap_gate_effective(
-        true,
-        &crate::capability::CapOutcome::Authorized,
-        crate::capability::CAP_SHELL,
-        "self",
-        Some(&cert.device_pub),
-        Some(&cert.user_pub),
-        crate::capability::BindingStrength::Proven,
-        expires,
-        principal.auth_key_caps(),
-        Some(&cert.user_pub),
-        false,
-        true,
-        false,
-        false,
-        false,
-    );
-    assert!(matches!(
-        decision,
-        crate::capability::GateDecision::Deny { .. }
-    ));
+    // What the device may do here is the access engine's decision, not the
+    // ceiling's; the record round trip is what this test pins.
 }
 
-#[test]
-fn legacy_bounded_cap_is_denied_after_expiry() {
-    let path =
-        std::env::temp_dir().join(format!("filament-bounded-cap-{}.json", std::process::id()));
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&serde_json::json!([{
-            "name": "peer", "caps": ["transfer", "shell"],
-            "capExpires": {"shell": 10}
-        }]))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(device_caps_at_time(&path, "peer", 9)
-        .unwrap()
-        .contains(&"shell".to_string()));
-    assert!(!device_caps_at_time(&path, "peer", 10)
-        .unwrap()
-        .contains(&"shell".to_string()));
-    let _ = std::fs::remove_file(path);
-}
-=======
->>>>>>> 4c961d631 (access: every daemon decision asks the access engine; retire the capability store, fleet grant sets and pair-secret authority)
 
 // ------------------------------------------------- bare-arg router tests --
 
@@ -5181,7 +5102,9 @@ fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
 
     let r = request_bar_refusal(2, "guest2", RequestBar::Revoked);
     assert!(
-        r.contains("revoked") && r.contains("tunlion promote guest2"),
+        r.contains("revoked")
+            && r.contains("tunlion devices forget guest2 -y")
+            && r.contains("tunlion add --for guest2"),
         "{r}"
     );
     let e = request_bar_refusal(2, "guest2", RequestBar::Expired(10));

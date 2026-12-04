@@ -619,9 +619,12 @@ pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
     let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
     let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
     refusal.annotate(&mut f);
-    conn.drop_link_after_refusal(pid, f);
+    let shown = conn.link(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
+    if conn.drop_link_after_refusal(pid, f) {
+        conn.cut_senders.push((pid.to_string(), shown));
+    }
     log.say(&format!(
-        "closed the link to '{pid}': frozen or removed in access store"
+        "closed the link to '{pid}': frozen or removed in access store (device revoked)"
     ));
 }
 

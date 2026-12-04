@@ -244,6 +244,8 @@ pub struct ExecSessionAuthz {
     pub terminal_scope: Option<crate::shell_gate::TerminalSessionScope>,
     pub dev_name: Option<String>,
     pub idev: Option<[u8; 32]>,
+    /// When the grant that allowed this command ends (UTC seconds), if it does.
+    pub ends: Option<u64>,
 }
 
 /// Why a live command closes: the cut's own reason (revoked certificate,
@@ -274,6 +276,12 @@ mod live_close_reason_tests {
     }
 }
 
+
+/// `ends` when it falls within [`crate::consent::WARN_BEFORE_END_SECS`] of
+/// `now`; else None (no end, or later). Pure.
+fn ends_soon(now: u64, ends: Option<u64>) -> Option<u64> {
+    ends.filter(|t| *t > now && *t - now <= crate::consent::WARN_BEFORE_END_SECS)
+}
 
 /// Serve one accepted exec open: spawn argv[] directly (NO shell, NO login
 /// shell -- that path does not exist here), pump stdout and stderr to their
@@ -408,6 +416,11 @@ pub async fn serve_exec(
         }
     };
     let mut ack = json!({ "type": "exec-open-ack", "sid": sid, "out": sid, "err": err_sid });
+    // A grant that ends within the warning window says when, so the requester
+    // hears it before it lands (#881). Additive: an older initiator ignores it.
+    if let Some(end) = ends_soon(host.now_secs(), authz.ends) {
+        ack["ends"] = json!(end);
+    }
     let _ = t.send_control(&ack).await;
     let stdout = match child.take_stdout() {
         Some(s) => s,
@@ -466,6 +479,9 @@ pub async fn serve_exec(
     let out_task = tokio::spawn(pump_output(stdout, t_out, sid, out_gate));
     let t_err = t.clone();
     let err_task = tokio::spawn(pump_output(stderr, t_err, err_sid, err_gate));
+    // Every exit below awaits or aborts both pumps; this guard covers an unwind
+    // out of the recheck, which would otherwise leave them detached.
+    let _pumps = crate::l2::mux::AbortOnDrop(vec![out_task.abort_handle(), err_task.abort_handle()]);
     // Revoke re-check (pty precedent): a dedicated ticker at the shared
     // interval re-asks the gate while the child runs. A peer revoked
     // mid-session -- certificate OR shell grant -- loses the live exec.
@@ -720,6 +736,11 @@ pub async fn serve_exec(
                         log.critical("exec: peer access expired, closing live session");
                     } else if reason.starts_with("access ended at") {
                         log.critical("exec: the owner's grant for this peer ended, closing live session");
+                        if let Some(line) = authz.dev_name.as_deref().and_then(|n| {
+                            crate::refusal::ended_log_for(n, &reason, host.now_secs())
+                        }) {
+                            log.say(&line);
+                        }
                     } else if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
                         log.critical("exec: peer forgotten, closing live session");
                     } else {
@@ -923,17 +944,23 @@ pub async fn handle_exec_open(
                 d.sid,
                 v,
                 &reason,
+                d.engine,
             )
             .await
             {
                 return false;
             }
             conn.log.say(&format!("l2: exec refused: {reason}"));
+            if let Some(line) = d.device.as_deref().and_then(|n| {
+                crate::refusal::ended_log_for(n, &reason, conn.host.now_secs())
+            }) {
+                conn.log.say(&line);
+            }
             // An access request is filed only when this open ASKS (the asker
             // chose to); a plain refusal reports the newest one, if any. Keyed
             // by the verified petname, never the raw pid.
             let mut d = d;
-            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, d.device_pub, Some(v), "shell");
             let refusal = match d.refusal.code {
                 Code::Expired => {
                     let mut r = d.refusal;
@@ -990,6 +1017,7 @@ pub async fn handle_exec_open(
         terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
         dev_name,
         idev,
+        ends: crate::shell_gate::shell_gate(conn, pid).verdict.until,
     };
     let host = conn.host.clone();
     let log = conn.log.clone();
@@ -1324,6 +1352,7 @@ mod tests {
                     dev_name: Some("phone".into()),
                     idev: None,
                     terminal_scope: None,
+                    ends: None,
                 },
                 shell_user.map(str::to_string),
                 process,
@@ -2154,6 +2183,7 @@ process.stdout.write('ok\n');
                     dev_name: Some("phone".into()),
                     idev: None,
                     terminal_scope: None,
+                    ends: None,
                 },
                 None,
                 process,

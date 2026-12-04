@@ -142,7 +142,9 @@ pub fn reinvite_from_record(record: &Value) -> Option<crate::refusal::Reinvite> 
         .as_u64()
         .or_else(|| record["addedAt"].as_u64())
         .unwrap_or(end);
-    (!ceiling.is_empty()).then(|| crate::refusal::Reinvite {
+    // An invitation no longer carries authority, so an empty ceiling still
+    // re-invites with the same lifetime.
+    Some(crate::refusal::Reinvite {
         ceiling,
         lifetime: end.saturating_sub(start).max(1),
     })

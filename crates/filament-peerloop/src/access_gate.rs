@@ -1,5 +1,5 @@
-//! Every daemon access decision: shell, exec, folders (mount, sync), files and
-//! forwards. One question to the engine (`tunlion_access::Engine`) over the
+//! Every daemon access decision: shell, exec, folders (mount, and a sync that
+//! may delete), files (file offers, a sync that only writes) and forwards. One question to the engine (`tunlion_access::Engine`) over the
 //! verified objects this device holds (docs/design-access.md sections 3, 17
 //! and 18). Nothing else allows: no capability file, no grant set, no pair
 //! secret, no launch flag and no user id.
@@ -9,8 +9,9 @@
 //! nobody, and nobody is granted anything.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
-use tunlion_access::{Ask, Engine, Ports, Reason, Service, Verb};
+use tunlion_access::{Ask, Engine, Interfaces, Ports, Prefix, Reason, Service, Verb};
 use tunlion_objects::{DeviceKey, Store};
 
 use crate::access_store::{self, LocalState, PersistentAccessStore, SharedAccessStore};
@@ -22,14 +23,18 @@ use crate::host::HostServices;
 pub struct Verdict {
     pub allowed: bool,
     pub reason: Reason,
-    /// When an allow by grant ends (UTC seconds); `None` for a refusal, an
-    /// allow with no end, and an allow that rests on no grant.
+    /// When an allow by grant or by exception ends (UTC seconds); `None` for
+    /// a refusal, an allow with no end, and an allow that rests on neither.
     pub until: Option<u64>,
+    /// For a refusal for want of a grant: when the grant that allowed it
+    /// ended (UTC seconds), so the refusal says it ended rather than that
+    /// there never was any. `None` otherwise.
+    pub ended: Option<u64>,
 }
 
 impl Verdict {
     pub fn refused(reason: Reason) -> Self {
-        Verdict { allowed: false, reason, until: None }
+        Verdict { allowed: false, reason, until: None, ended: None }
     }
 
     /// The refusal as one plain sentence for the initiator. Pure.
@@ -60,10 +65,96 @@ pub fn connect_ask(port: u16) -> Ask {
     Ask::Connect(Service::Port(port))
 }
 
-/// Decide from a verified store snapshot. Pure: no I/O, no clock read.
-///
-/// This device's own ports are reported as `Any`: whether something listens
-/// is the host network stack's answer when the stream opens.
+/// This host's own addresses: nothing is ever routed to them (design rule 6),
+/// so a Route ask needs them as an input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnAddrs {
+    /// Every address on an interface of this host.
+    pub addrs: Vec<IpAddr>,
+    /// The IPv4 subnets they sit on (their broadcasts are never routed).
+    pub subnets: Vec<Prefix>,
+    /// False when this host's addresses could not be enumerated: a Route ask
+    /// is then refused, since it could name one of them.
+    pub known: bool,
+    /// The ports this host's overlay address relays to a local target
+    /// ([`relayed_ports`]).
+    pub relayed: Vec<u16>,
+}
+
+/// The ports this daemon's overlay address relays to a local target (the
+/// `expose` listeners), and a counter that moves whenever they change.
+static RELAYED: std::sync::RwLock<Vec<u16>> = std::sync::RwLock::new(Vec::new());
+static RELAYED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record the ports the overlay address relays to a local target. A relay
+/// hands its connection to localhost, so a connection to such a port is
+/// asked as a localhost port (rule 6), never by the LAN rule. The caller sets
+/// a port BEFORE its listener binds and clears it only AFTER the listener is
+/// gone, so no connection is ever asked the LAN question for it.
+pub fn set_relayed_ports(mut ports: Vec<u16>) {
+    ports.sort_unstable();
+    ports.dedup();
+    let mut cur = RELAYED.write().unwrap_or_else(|p| p.into_inner());
+    if *cur != ports {
+        *cur = ports;
+        RELAYED_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The ports [`set_relayed_ports`] last recorded.
+pub fn relayed_ports() -> Vec<u16> {
+    RELAYED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Moves whenever [`set_relayed_ports`] changes the set.
+pub fn relayed_generation() -> u64 {
+    RELAYED_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+impl OwnAddrs {
+    /// The live enumeration. Unknown where the platform cannot enumerate.
+    pub fn live() -> OwnAddrs {
+        let ifaces = filament_transport::lan::interfaces();
+        let mut own = OwnAddrs { known: cfg!(unix), relayed: relayed_ports(), ..OwnAddrs::default() };
+        for a in ifaces.iter().flat_map(|i| i.addrs.iter()) {
+            own.addrs.push(a.ip);
+            if a.ip.is_ipv4() {
+                if let Some(n) = Prefix::new(a.ip, a.prefix) {
+                    own.subnets.push(n);
+                }
+            }
+        }
+        own
+    }
+
+    /// Is `ip` (already canonical) one of this host's addresses?
+    pub fn owns(&self, ip: IpAddr) -> bool {
+        self.addrs.iter().any(|a| a.to_canonical() == ip)
+    }
+
+    /// Does a dial to `ip:port` (canonical, one of ours) reach localhost? It
+    /// does for a port our overlay address relays there (`expose`).
+    pub fn relays(&self, ip: IpAddr, port: u16) -> bool {
+        self.relayed.contains(&port) && overlay_prefixes().iter().any(|p| p.contains(ip))
+    }
+}
+
+/// tunlion's overlay ranges, which are never routed.
+fn overlay_prefixes() -> Vec<Prefix> {
+    filament_transport::direct::OVERLAY_PREFIXES.iter().filter_map(|c| c.parse().ok()).collect()
+}
+
+/// The time the engine decides at, or `None` when neither a trusted clock nor
+/// a trusted floor from the store is available. With no time, nothing
+/// time-bound can be judged (every end would look in the future), so every
+/// adapter refuses: [`decide_in`] and the L3 gate's view use this one rule.
+pub fn engine_now(clock_now: u64, store: &Store, self_key: Option<&DeviceKey>, local: &LocalState) -> Option<u64> {
+    let now = access_store::effective_now(clock_now, store, self_key, local);
+    (now != 0).then_some(now)
+}
+
+/// Decide from a verified store snapshot, knowing no address of this host:
+/// a Route ask is refused. Pure: no I/O, no clock read.
 pub fn decide_in(
     store: &Store,
     local: &LocalState,
@@ -72,44 +163,84 @@ pub fn decide_in(
     ask: &Ask,
     clock_now: u64,
 ) -> Verdict {
-    let now = access_store::effective_now(clock_now, store, Some(self_key), local);
+    decide_in_at(store, local, self_key, peer, ask, clock_now, &OwnAddrs::default())
+}
+
+/// Decide from a verified store snapshot. Pure: no I/O, no clock read.
+///
+/// This device's own ports are reported as `Any`: whether something listens
+/// is the host network stack's answer when the stream opens. `own` is this
+/// host's addresses, which a Route ask never reaches.
+pub fn decide_in_at(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    ask: &Ask,
+    clock_now: u64,
+    own: &OwnAddrs,
+) -> Verdict {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
+        return Verdict::refused(Reason::FailClosed);
+    };
+    if matches!(ask, Ask::Route(_)) && !own.known {
+        return Verdict::refused(Reason::NoGrant);
+    }
     let me = access_store::device_id(self_key);
     let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
+    let interfaces =
+        BTreeMap::from([(me.clone(), Interfaces { addrs: own.addrs.clone(), subnets: own.subnets.clone() })]);
     let b = access_store::bridge_store(
         store,
         Some(self_key),
         local,
         listening,
-        BTreeMap::new(),
-        Vec::new(),
+        interfaces,
+        overlay_prefixes(),
         now,
     );
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let them = access_store::device_id(peer);
     let (allowed, reason) = engine.decide(&me, &them, ask);
-    let until = if allowed && reason == Reason::Grant {
-        engine
-            .grant_until(&me, &them, ask)
-            .filter(|t| *t != tunlion_access::FOREVER)
-            .map(|t| t.max(0) as u64)
-    } else {
-        None
-    };
-    Verdict { allowed, reason, until }
+    // Only an allow can end, and only a refusal for want of a grant can have
+    // ended: neither query runs for the other answer.
+    let until = allowed
+        .then(|| engine.grant_until(&me, &them, ask))
+        .flatten()
+        .filter(|t| *t != tunlion_access::FOREVER)
+        .map(|t| t.max(0) as u64);
+    let ended = (!allowed && reason == Reason::NoGrant)
+        .then(|| engine.ended_at(&me, &them, ask))
+        .flatten()
+        .map(|t| t.max(0) as u64);
+    Verdict { allowed, reason, until, ended }
 }
 
 /// The device key this link authenticated, or `None`.
 ///
-/// Authenticated means the identity resolved and was either proven by
-/// possession on this link or bound to the record the link's pair proof
-/// named. A user id is never a device key and never stands in for one: it is
+/// Authenticated means the identity resolved, and either the key was proven
+/// by possession on this link, or it was inferred from the local record for
+/// the name the link's pair proof verified (`verified_name`) on a trusted
+/// link. A user id is never a device key and never stands in for one: it is
 /// not even an input here.
 pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
+    use filament_cap::capability::BindingStrength;
     authenticated_key(
         link.identity_state == filament_cap::capability::IdentityState::Resolved,
-        link.identity_binding == filament_cap::capability::BindingStrength::Proven || link.trusted,
+        bound(
+            link.identity_binding == BindingStrength::Proven,
+            link.identity_binding == BindingStrength::Inferred,
+            link.verified_name.is_some(),
+            link.trusted,
+        ),
         link.identity_device_pub,
     )
+}
+
+/// The binding rule behind [`peer_device_key`]: proven by possession, or
+/// inferred from a pair-proof-verified name on a trusted link. Pure.
+pub fn bound(proven: bool, inferred: bool, verified_name: bool, trusted: bool) -> bool {
+    proven || (inferred && verified_name && trusted)
 }
 
 /// The pure rule behind [`peer_device_key`].
@@ -130,7 +261,7 @@ pub fn route_via_in(
 ) -> bool {
     let Ok(norm) = filament_cap::capability::normalize_cidr(cidr) else { return false };
     let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
-    let now = access_store::effective_now(clock_now, store, Some(self_key), local);
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
@@ -150,8 +281,8 @@ pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option
         .unwrap_or(false)
 }
 
-/// Ask the store this device holds. No store, no device key, or a store that
-/// cannot be read: refused.
+/// Ask the store this device holds. No store, no device key, a store that
+/// cannot be read, or no trusted time: refused.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
@@ -168,8 +299,10 @@ pub fn decide_for(
         return Verdict::refused(Reason::NoChain);
     }
     let now = host.now_secs();
+    // Only a Route ask needs this host's addresses; enumerate them live.
+    let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
     cache
-        .with_store(&dir, |ps| Ok(decide_in(ps.store(), ps.local_state(), &self_key, &peer, ask, now)))
+        .with_store(&dir, |ps| Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own)))
         .unwrap_or(Verdict::refused(Reason::NoChain))
 }
 
@@ -259,16 +392,23 @@ pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bo
         return false;
     }
     let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
-    let any = ps.store().iter().any(|(_, s)| match &s.object {
-        tunlion_objects::Object::Grant(g) => {
-            g.verb == tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell)
-                && match &g.target {
-                    tunlion_objects::Target::Device(d) => *d == self_key,
-                    _ => true,
-                }
+    // An owner grant arrives inside a confirmed batch; look in those too.
+    fn shell_grant_here(o: &tunlion_objects::Object, self_key: &DeviceKey) -> bool {
+        match o {
+            tunlion_objects::Object::Grant(g) => {
+                g.verb == tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell)
+                    && match &g.target {
+                        tunlion_objects::Target::Device(d) => d == self_key,
+                        _ => true,
+                    }
+            }
+            tunlion_objects::Object::Batch { items } => {
+                items.iter().any(|i| shell_grant_here(&i.object, self_key))
+            }
+            _ => false,
         }
-        _ => false,
-    });
+    }
+    let any = ps.store().iter().any(|(_, s)| shell_grant_here(&s.object, &self_key));
     any
 }
 
@@ -495,7 +635,7 @@ mod tests {
     fn a_held_grant_allows_only_its_verb() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
-        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None });
         assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
         assert!(!m.ask(&use_ask(Verb::Files)).allowed);
     }
@@ -509,6 +649,9 @@ mod tests {
         // Inside the mesh a forward reaches a listening port (LAN rule)
         // unless this device is explicit-only, which owner devices default to.
         assert!(m.ask(&connect_ask(22)).allowed);
+        // ...but never a port on localhost (rule 6): that needs a published
+        // service and a grant.
+        assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
     }
 
     #[test]
@@ -593,11 +736,143 @@ mod tests {
     }
 
     #[test]
+    fn with_no_trusted_time_nothing_is_allowed() {
+        // No RTC (clock 0) and nothing in the store to floor it: a bounded
+        // grant would look live forever, so the decision fails closed.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        m.owner(Object::Grant(Grant {
+            from: Grantee::Device(peer),
+            verb: GrantVerb::Use(ObjVerb::Shell),
+            target: Target::Device(me),
+            until: Some(now() + 3600),
+        }));
+        let local = LocalState::default();
+        assert_eq!(engine_now(0, &m.store, Some(&me), &local), None);
+        assert_eq!(
+            decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), 0),
+            Verdict::refused(Reason::FailClosed)
+        );
+        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0));
+        // The same ask with a trusted clock is allowed.
+        assert!(decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), now()).allowed);
+    }
+
+    #[test]
+    fn an_exception_reports_its_end() {
+        // A passkey exception allows through a never switch, for an hour; a
+        // time-bound credential must not outlive it.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        let end = now() + 3600;
+        m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: end });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None });
+    }
+
+    #[test]
+    fn a_forward_to_this_host_is_never_a_route() {
+        // A route grant for everything, v4 and v6, and this host explicit-only:
+        // a forward to the unspecified address, a v4-mapped loopback or this
+        // host's own LAN address is a connect here (refused: nothing is
+        // exposed), never a route.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
+            m.owner(Object::Grant(Grant {
+                from: Grantee::Device(peer),
+                verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
+                target: Target::Device(me),
+                until: None,
+            }));
+        }
+        let own = OwnAddrs {
+            addrs: vec!["192.168.1.9".parse().unwrap()],
+            subnets: vec!["192.168.1.0/24".parse().unwrap()],
+            known: true,
+            relayed: Vec::new(),
+        };
+        let local = LocalState { last_heard: now(), explicit_only: Some(true), ..LocalState::default() };
+        let decide = |host: &str| {
+            let ask = crate::l2::forward::forward_ask(host, 22, &own).unwrap();
+            (ask.clone(), decide_in_at(&m.store, &local, &me, &peer, &ask, now(), &own))
+        };
+        for host in ["0.0.0.0", "::", "::ffff:127.0.0.1", "127.0.0.1"] {
+            let (ask, v) = decide(host);
+            assert_eq!(ask, Ask::Connect(Service::Loopback(22)), "{host}");
+            assert_eq!(v, Verdict::refused(Reason::Expose), "{host}");
+        }
+        let (ask, v) = decide("192.168.1.9");
+        assert_eq!(ask, connect_ask(22));
+        assert_eq!(v, Verdict::refused(Reason::Expose));
+        // The grant itself works for what it names.
+        let (ask, v) = decide("8.8.8.8");
+        assert_eq!(ask, Ask::Route("8.8.8.8".parse().unwrap()));
+        assert!(v.allowed && v.reason == Reason::Grant);
+        // Asked as a Route directly, this host's addresses, the unspecified
+        // addresses, the overlay and subnet broadcasts are still never routed.
+        for a in ["0.0.0.0", "::", "192.168.1.9", "192.168.1.255", "198.18.0.5"] {
+            let v = decide_in_at(&m.store, &local, &me, &peer, &Ask::Route(a.parse().unwrap()), now(), &own);
+            assert!(!v.allowed, "{a}");
+        }
+        // With this host's addresses unknown, a Route ask is refused.
+        let v = decide_in(&m.store, &local, &me, &peer, &Ask::Route("8.8.8.8".parse().unwrap()), now());
+        assert!(!v.allowed);
+    }
+
+    #[test]
+    fn a_key_is_bound_by_possession_or_a_verified_name_on_a_trusted_link() {
+        // (proven, inferred, verified_name, trusted)
+        assert!(bound(true, false, false, false), "possession proves it");
+        assert!(bound(false, true, true, true), "the verified name's record on a trusted link");
+        assert!(!bound(false, true, false, true), "trusted alone does not bind an inferred key");
+        assert!(!bound(false, true, true, false), "an untrusted link does not bind it");
+        assert!(!bound(false, false, true, true), "no binding at all");
+    }
+
+    #[test]
     fn no_store_refuses() {
         // A host with no access store (NoHost has no config dir) refuses a
         // well-formed key.
         let host = crate::host::NoHost;
         let cache = SharedAccessStore::new();
         assert!(!decide_for(&host, &cache, Some([1; 32]), &use_ask(Verb::Files)).allowed);
+    }
+}
+
+#[cfg(test)]
+mod may_serve_shells_tests {
+    use super::test_store::TestMesh;
+    use super::may_serve_shells;
+    use tunlion_objects::{BatchItem, Grant, GrantVerb, Grantee, Object, Target, Verb};
+
+    const ME: [u8; 32] = [0x31; 32];
+    const PEER: [u8; 32] = [0x32; 32];
+
+    fn shell_grant() -> Object {
+        Object::Grant(Grant {
+            from: Grantee::Device(PEER),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(ME),
+            until: None,
+        })
+    }
+
+    /// `pending confirm` records owner grants inside a batch; a shell grant
+    /// there arms the ssh CA at `up` like a standalone one.
+    #[test]
+    fn a_shell_grant_inside_a_confirmed_batch_counts() {
+        let mesh = TestMesh::new(ME, &[PEER]);
+        assert!(!may_serve_shells(&mesh.dir, ME), "no shell grant yet");
+        mesh.owner(Object::Batch { items: vec![BatchItem { queued_by: ME, object: shell_grant() }] });
+        assert!(may_serve_shells(&mesh.dir, ME));
+        assert!(!may_serve_shells(&mesh.dir, PEER), "a grant on ME names no other device");
+    }
+
+    #[test]
+    fn a_standalone_shell_grant_counts() {
+        let mesh = TestMesh::new(ME, &[PEER]);
+        mesh.owner(shell_grant());
+        assert!(may_serve_shells(&mesh.dir, ME));
     }
 }

@@ -1178,11 +1178,9 @@ pub fn problem(headline: &str, detail: &str, steps: &[String]) {
 /// that SUCCEEDED but did not accomplish what the operator was reaching for.
 ///
 /// Separate from `problem` because a red `✗` after a command that worked reads
-/// as failure and teaches people to distrust the output. The case this exists
-/// for is #244: `revoke <device> shell` genuinely revokes the grant, and the
-/// device keeps its shell anyway because `up --shell` never consults a grant.
-/// Reporting only the success is how an operator runs the security verb and
-/// loses nothing without being told.
+/// as failure and teaches people to distrust the output: a security verb that
+/// worked but left the thing it was aimed at in place must say so, or the
+/// operator loses nothing without being told (#244).
 pub fn caution(headline: &str, detail: Option<&str>, steps: &[String]) {
     critical(&format!("{} {}", paint(Tone::Warn, glyph_warn()), paint(Tone::Bold, headline)));
     if let Some(d) = detail.filter(|d| !d.is_empty()) {

@@ -81,9 +81,8 @@ pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
 ///
 /// M-1 (owner-equivalence gate): when `--shell-user <name>` is set, drop the PTY
 /// to that account via `runuser -l <user>`. Without it, the PTY runs as the
-/// up-process user and is owner-equivalent at any uid. Startup requires the
-/// explicit `--i-know` acknowledgement in `require_shell_owner_ack`; root also
-/// makes the shell machine-wide. See docs/security/web-shell-review.md.
+/// up-process user and is owner-equivalent at any uid; root also makes the
+/// shell machine-wide. See docs/security/web-shell-review.md.
 pub(crate) fn shell_argv(
     shell_program: Option<&str>,
     shell_user: Option<&str>,

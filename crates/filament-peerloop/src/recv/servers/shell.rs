@@ -445,6 +445,7 @@ pub async fn open_pty(
                 d.sid,
                 v,
                 &d.reason,
+                d.engine,
             )
             .await
             {
@@ -455,7 +456,7 @@ pub async fn open_pty(
                 .say(&format!("l2: pty refused: {who}: {}", d.reason));
             // Filed only when this open asks; otherwise the newest is reported.
             let mut d = d;
-            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, d.device_pub, Some(v), "shell");
             let refusal = ports
                 .identity
                 .reinvite_refusal(d.refusal, d.device_pub.as_ref());
@@ -735,7 +736,7 @@ pub async fn pty_resize(
 
 /// Does this link's stored session key name the client's raw id?
 ///
-/// Admission stores `<verified device|pid>\u{1}<client id>`; the browser sends
+/// Admission stores `<device key hex>\u{1}<client id>`; the browser sends
 /// only its raw client id. Both the raw form (a programmatic caller that holds
 /// the scoped key) and the suffix after the one acceptor-inserted separator
 /// match.
@@ -855,9 +856,12 @@ mod tests {
     const PID_B: &str = "pty-peer-b";
     const SID: u32 = L2_SID_BASE + 9;
     const DEVICE: [u8; 32] = [5; 32];
+    /// Another device: the `phone-b` links authenticate as it.
+    const DEVICE_B: [u8; 32] = [6; 32];
     /// The stable, device-scoped id the admission plan derives for `client-1`
     /// from the verified device name.
-    const SESSION: &str = "phone\u{1}client-1";
+    /// Sessions are scoped by the authenticated key (hex), never by a name.
+    const SESSION: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-1";
 
     #[tokio::test]
     async fn reattach_wins_over_resume_and_resume_without_a_session_closes() {
@@ -907,14 +911,19 @@ mod tests {
 
     impl AllowHost {
         fn new() -> Self {
-            let mesh = crate::access_gate::test_store::TestMesh::new([0x52; 32], &[DEVICE]);
+            let mesh = crate::access_gate::test_store::TestMesh::new([0x52; 32], &[DEVICE, DEVICE_B]);
             mesh.grant(DEVICE, tunlion_objects::Verb::Shell);
+            mesh.grant(DEVICE_B, tunlion_objects::Verb::Shell);
             AllowHost { mesh }
         }
     }
 
     #[async_trait::async_trait]
     impl HostServices for AllowHost {
+        // A decision needs trusted time; the inert default (0) refuses.
+        fn now_secs(&self) -> u64 {
+            crate::access_store::now_utc_secs()
+        }
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
@@ -977,7 +986,7 @@ mod tests {
             direct_route: "direct-quic".into(),
             established_at: None,
             peer_daemon: false,
-            identity_device_pub: Some(DEVICE),
+            identity_device_pub: Some(if verified_name == "phone-b" { DEVICE_B } else { DEVICE }),
             identity_user_pub: Some([3; 32]),
             identity_binding: BindingStrength::Proven,
             identity_state: cap::IdentityState::Resolved,
@@ -1674,7 +1683,7 @@ mod tests {
 
         // A DIFFERENT exact session key naming the live sid is refused, and
         // neither the first shell nor its stream is closed.
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
         open(&mut h, &open_frame("client-2", false)).await;
 
@@ -1820,7 +1829,7 @@ mod tests {
         let mut h = harness(true).await;
         open(&mut h, &open_frame("client-1", false)).await;
         h.muxes[PID].drop_pty(SID).await; // natural-exit window: binding remains
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
 
         open(&mut h, &open_frame("client-2", false)).await;
@@ -1855,7 +1864,7 @@ mod tests {
             .entry(PID.into())
             .or_default()
             .insert(SID, SESSION.into());
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
 
         open(&mut h, &open_frame("client-2", false)).await;
@@ -1902,7 +1911,7 @@ mod tests {
         open(&mut h, &open_frame("client-1", false)).await;
 
         add_link(&mut h, PID_B, "phone-b");
-        const SESSION_B: &str = "phone-b\u{1}client-1";
+        const SESSION_B: &str = "0606060606060606060606060606060606060606060606060606060606060606\u{1}client-1";
         insert_live(&h, SESSION_B);
         // Same raw client id AND same wire sid, but on another device's link:
         // the scoped keys differ, so neither map entry may be superseded.

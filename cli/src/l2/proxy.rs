@@ -1011,6 +1011,24 @@ pub(super) async fn manage_cold_link(
             if tx.is_closed() {
                 return;
             }
+            // The peer cut this device (frozen, removed): final, like exec.
+            // A forward stops with the refusal; nothing reconnects to a peer
+            // that will refuse every link.
+            if let Some(v) = mux.link_revoked() {
+                let reason = v["reason"].as_str().unwrap_or("device revoked").to_string();
+                let _ = tx.send(None);
+                match &fwd {
+                    #[cfg(feature = "forward-server")]
+                    Some((a, _)) => {
+                        a.handle().denied_by_policy(&reason);
+                        return;
+                    }
+                    _ => {
+                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}"));
+                        return;
+                    }
+                }
+            }
             if !mux.transport().is_alive() {
                 match &fwd {
                     #[cfg(feature = "forward-server")]

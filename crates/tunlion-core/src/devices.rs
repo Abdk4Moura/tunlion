@@ -592,11 +592,10 @@ fn engine_grants(dir: &std::path::Path) -> impl Fn(&[u8; 32], &str) -> bool {
         .flatten();
     // Read the key only when there is a store to ask: inspection must never
     // create this device's identity.
-    let self_key = opened.as_ref().and_then(|_| {
-        filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519"))
-            .public_key_bytes()
-            .ok()
-    });
+    let self_key = opened
+        .as_ref()
+        .and_then(|_| crate::host::existing_device_key(&dir.join("overlay.ed25519")))
+        .and_then(|k| k.public_key_bytes().ok());
     move |subject: &[u8; 32], capability: &str| {
         let (Some(ps), Some(me), Some(verb)) =
             (opened.as_ref(), self_key.as_ref(), filament_peerloop::access_gate::verb_of_request(capability))
