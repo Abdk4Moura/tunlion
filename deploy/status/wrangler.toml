@@ -1,0 +1,27 @@
+# Public status page for tunlion's hosted services.
+# Deploy: see README.md in this directory.
+name = "tunlion-status"
+main = "src/index.js"
+compatibility_date = "2026-05-23"
+workers_dev = true
+
+# The custom domain. Wrangler creates the DNS record for it on deploy.
+routes = [
+  { pattern = "status.tunlion.autumated.com", custom_domain = true },
+]
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[kv_namespaces]]
+binding = "STATUS"
+id = "2de7b069a4b54dd38191eb08c567be8d"
+
+[vars]
+API_HEALTH_URL = "https://api.filament.autumated.com/health"
+RELAY_HOST = "turn.filament.autumated.com"
+RELAY_PORT = "443"
+PROBE_TIMEOUT_MS = "8000"
+
+[observability]
+enabled = true
