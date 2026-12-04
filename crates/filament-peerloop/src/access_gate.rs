@@ -340,6 +340,7 @@ fn object_verb(verb: Verb) -> tunlion_objects::Verb {
 /// The grant on `self_key` to `subject` for `verb`, as this device writes it.
 fn here_grant(self_key: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<u64>) -> tunlion_objects::Grant {
     tunlion_objects::Grant {
+        intro: None,
         from: tunlion_objects::Grantee::Device(subject),
         verb: tunlion_objects::GrantVerb::Use(object_verb(verb)),
         target: tunlion_objects::Target::Device(self_key),
@@ -412,9 +413,35 @@ pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bo
     any
 }
 
+/// The introduction a grant to `subject` is made under: this device's own
+/// live pair of `subject` that ends last (its hash and end, `None` for
+/// "until revoked"). `None` when this device holds no live pair of it (a
+/// member of the mesh, reached through enrolment). Pure over the store.
+pub fn live_pair_of(
+    store: &tunlion_objects::Store,
+    self_key: DeviceKey,
+    subject: DeviceKey,
+    now: u64,
+) -> Option<(tunlion_objects::Hash, Option<u64>)> {
+    let me = tunlion_objects::PublicKey::ed25519(self_key);
+    store
+        .of_kind(tunlion_objects::Kind::Pair)
+        .filter_map(|(h, s)| match &s.object {
+            tunlion_objects::Object::Pair { subject: sub, until, .. }
+                if s.signer == me && *sub == subject && until.map_or(true, |u| u > now) =>
+            {
+                Some((*h, *until))
+            }
+            _ => None,
+        })
+        .max_by_key(|(h, until)| (until.unwrap_or(u64::MAX), *h))
+}
+
 /// Sign, with this device's key, a grant on this device to `subject` for
 /// `verb` until `until`, and record it. Device layer (design section 3, rule
-/// 2): a device grants only on its own side.
+/// 2): a device grants only on its own side. A grant to a device this one
+/// paired is made under that pair (the live one that ends last) and ends no
+/// later than it.
 pub fn grant_here_in(
     ps: &mut PersistentAccessStore,
     self_key: DeviceKey,
@@ -422,13 +449,50 @@ pub fn grant_here_in(
     subject: DeviceKey,
     verb: Verb,
     until: Option<u64>,
+    now: u64,
 ) -> Result<(), String> {
-    let signed = sign_device(
-        tunlion_objects::Object::Grant(here_grant(self_key, subject, verb, until)),
+    let mut grant = here_grant(self_key, subject, verb, until);
+    if let Some((pair, pair_until)) = live_pair_of(ps.store(), self_key, subject, now) {
+        grant.intro = Some(pair);
+        grant.until = match (until, pair_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
+    ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Introduce `subject` to this device (a pairing by code): sign a `Pair`
+/// until `until` and, made under it, a grant on this device for each of
+/// `verbs`, ending with it. A new introduction starts with only these: a
+/// grant made under an earlier pair of the same key is not carried over, and
+/// the engine never counts it under this one. Returns the pair's hash.
+pub fn introduce_in(
+    ps: &mut PersistentAccessStore,
+    self_key: DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Result<[u8; 64], String>,
+    subject: DeviceKey,
+    until: u64,
+    verbs: &[Verb],
+) -> Result<tunlion_objects::Hash, String> {
+    if subject == self_key {
+        return Err("a device does not pair itself".into());
+    }
+    let pair = sign_device(
+        tunlion_objects::Object::Pair { subject, until: Some(until), introduced_by: None },
         self_key,
         sign,
     )?;
-    ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
+    let hash = pair.hash();
+    ps.insert_signed(&pair).map_err(|e| e.to_string())?;
+    for verb in verbs {
+        let mut grant = here_grant(self_key, subject, *verb, Some(until));
+        grant.intro = Some(hash);
+        let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
+        ps.insert_signed(&signed).map_err(|e| e.to_string())?;
+    }
+    Ok(hash)
 }
 
 /// Revoke every grant this device signed on itself to `subject` for `verb`.
@@ -479,8 +543,9 @@ pub fn grant_here(
         return Err("this device holds no access store (run `tunlion setup`, or join a mesh)".into());
     }
     let sign = |m: &[u8]| host.device_sign_bytes(m);
+    let now = host.now_secs();
     cache
-        .with_store(&dir, |ps| grant_here_in(ps, self_key, &sign, subject, verb, until).map_err(anyhow::Error::msg))
+        .with_store(&dir, |ps| grant_here_in(ps, self_key, &sign, subject, verb, until, now).map_err(anyhow::Error::msg))
         .map_err(|e| e.to_string())
 }
 
@@ -557,6 +622,7 @@ pub(crate) mod test_store {
         /// An owner-signed grant on this device to `subject` for `verb`.
         pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
             self.owner(Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(subject),
                 verb: GrantVerb::Use(verb),
                 target: Target::Device(self.me),
@@ -615,6 +681,7 @@ mod tests {
         }
         fn grant(&mut self, verb: GrantVerb) {
             self.owner(Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(self.peer),
                 verb,
                 target: Target::Device(self.me),
@@ -672,6 +739,7 @@ mod tests {
         let end = now() + 3600;
         let (peer, me) = (m.peer, m.me);
         m.owner(Object::Grant(Grant {
+            intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
             target: Target::Device(me),
@@ -690,6 +758,7 @@ mod tests {
         // `me` installs routes `peer` advertises.
         assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
         m.owner(Object::Grant(Grant {
+            intro: None,
             from: Grantee::Device(me),
             verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()),
             target: Target::Device(peer),
@@ -742,6 +811,7 @@ mod tests {
         let mut m = Mesh::new();
         let (peer, me) = (m.peer, m.me);
         m.owner(Object::Grant(Grant {
+            intro: None,
             from: Grantee::Device(peer),
             verb: GrantVerb::Use(ObjVerb::Shell),
             target: Target::Device(me),
@@ -780,6 +850,7 @@ mod tests {
         let (peer, me) = (m.peer, m.me);
         for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
             m.owner(Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(peer),
                 verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
                 target: Target::Device(me),
@@ -851,6 +922,7 @@ mod may_serve_shells_tests {
 
     fn shell_grant() -> Object {
         Object::Grant(Grant {
+            intro: None,
             from: Grantee::Device(PEER),
             verb: GrantVerb::Use(Verb::Shell),
             target: Target::Device(ME),
@@ -874,5 +946,135 @@ mod may_serve_shells_tests {
         let mesh = TestMesh::new(ME, &[PEER]);
         mesh.owner(shell_grant());
         assert!(may_serve_shells(&mesh.dir, ME));
+    }
+}
+
+/// A device paired by code (a browser, or any outsider): the `Pair` and the
+/// grants made under it decide, and a grant belongs to the introduction it
+/// was made under.
+#[cfg(test)]
+mod introduction_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tunlion_objects::{Grant, GrantVerb, Grantee, Object, Target, Verb as ObjVerb};
+
+    struct Device {
+        dir: std::path::PathBuf,
+        kp: Ed25519KeyPair,
+        me: DeviceKey,
+    }
+
+    fn keypair() -> (Ed25519KeyPair, DeviceKey) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pk)
+    }
+
+    impl Device {
+        /// A device in no mesh, with no access store yet.
+        fn new() -> Device {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("tunlion-intro-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (kp, me) = keypair();
+            Device { dir, kp, me }
+        }
+        fn sign(&self) -> impl Fn(&[u8]) -> Result<[u8; 64], String> + '_ {
+            |m: &[u8]| Ok(self.kp.sign(m).as_ref().try_into().unwrap())
+        }
+        fn store(&self) -> PersistentAccessStore {
+            PersistentAccessStore::open(&self.dir).unwrap()
+        }
+        fn introduce(&self, subject: DeviceKey, until: u64, verbs: &[Verb]) -> tunlion_objects::Hash {
+            introduce_in(&mut self.store(), self.me, &self.sign(), subject, until, verbs).unwrap()
+        }
+        /// A grant this device signs by hand (an older build, or a bug), made
+        /// under `intro` with its own `until`.
+        fn grant_under(&self, subject: DeviceKey, verb: ObjVerb, intro: Option<tunlion_objects::Hash>, until: Option<u64>) {
+            let g = Object::Grant(Grant {
+                from: Grantee::Device(subject),
+                verb: GrantVerb::Use(verb),
+                target: Target::Device(self.me),
+                until,
+                intro,
+            });
+            let signed = sign_device(g, self.me, &self.sign()).unwrap();
+            self.store().insert_signed(&signed).unwrap();
+        }
+        fn ask(&self, subject: &DeviceKey, verb: Verb, at: u64) -> Verdict {
+            let ps = self.store();
+            decide_in(ps.store(), ps.local_state(), &self.me, subject, &use_ask(verb), at)
+        }
+    }
+
+    fn now() -> u64 {
+        access_store::now_utc_secs()
+    }
+
+    #[test]
+    fn a_pairing_by_code_allows_what_it_granted_until_the_pair_ends() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[Verb::Files, Verb::Shell]);
+        let shell = d.ask(&browser, Verb::Shell, t);
+        assert!(shell.allowed, "{shell:?}");
+        assert_eq!(shell.until, Some(t + 3600), "the grant ends with its pair");
+        assert!(d.ask(&browser, Verb::Files, t).allowed);
+        assert_eq!(d.ask(&browser, Verb::Folders, t).reason, Reason::NoGrant, "only what was granted");
+        let after = d.ask(&browser, Verb::Shell, t + 3601);
+        assert!(!after.allowed, "the pair ended: {after:?}");
+    }
+
+    #[test]
+    fn a_new_introduction_starts_with_nothing_and_revives_no_older_grant() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        let first = d.introduce(browser, t + 3600, &[Verb::Files]);
+        // A shell grant made under the first pair that outlives it.
+        d.grant_under(browser, ObjVerb::Shell, Some(first), None);
+        assert!(d.ask(&browser, Verb::Shell, t).allowed);
+        // The same key paired again, for files only, after the first pair ended.
+        let later = t + 4000;
+        d.introduce(browser, later + 3600, &[Verb::Files]);
+        assert!(d.ask(&browser, Verb::Files, later).allowed, "the new pair's own grant");
+        let shell = d.ask(&browser, Verb::Shell, later);
+        assert!(!shell.allowed, "the old shell grant came back with the new pair: {shell:?}");
+        // A grant made under no pair is not made under the new one either.
+        d.grant_under(browser, ObjVerb::Folders, None, None);
+        assert!(!d.ask(&browser, Verb::Folders, later).allowed, "an outsider's grant under no introduction");
+    }
+
+    #[test]
+    fn a_new_key_starts_with_nothing() {
+        // Site data cleared: the browser makes a new key and pairs again.
+        let d = Device::new();
+        let (_, old) = keypair();
+        let (_, new) = keypair();
+        let t = now();
+        d.introduce(old, t + 3600, &[Verb::Files, Verb::Shell]);
+        assert_eq!(d.ask(&new, Verb::Shell, t).reason, Reason::NoChain, "never introduced");
+        d.introduce(new, t + 3600, &[]);
+        assert_eq!(d.ask(&new, Verb::Shell, t).reason, Reason::NoGrant, "a pair with no grant grants nothing");
+        assert!(d.ask(&old, Verb::Shell, t).allowed, "the old key's own pair is its own");
+    }
+
+    #[test]
+    fn a_grant_to_a_paired_device_is_made_under_its_pair() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[]);
+        grant_here_in(&mut d.store(), d.me, &d.sign(), browser, Verb::Folders, None, t).unwrap();
+        let v = d.ask(&browser, Verb::Folders, t);
+        assert!(v.allowed, "{v:?}");
+        assert_eq!(v.until, Some(t + 3600), "an approval never outlives the pair it was made under");
+        assert!(!d.ask(&browser, Verb::Folders, t + 3601).allowed);
+        assert!(introduce_in(&mut d.store(), d.me, &d.sign(), d.me, t + 1, &[Verb::Shell]).is_err(), "no self pair");
     }
 }

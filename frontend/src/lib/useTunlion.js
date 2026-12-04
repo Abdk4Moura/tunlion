@@ -18,6 +18,7 @@ import { devicesLoad, devicesStore, devicesStoreV2, devicesForget, devicesRename
 import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
+import { answerChallenge, deviceKey } from './deviceKey.js'
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
 import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
@@ -937,6 +938,18 @@ export function useTunlion() {
           }
           return
         }
+        // The pairing partner asks this browser to prove its device key on
+        // the link the PAKE confirmation bound (both DTLS fingerprints), so
+        // the Pair and grants it records name this key. Only the partner of
+        // this ceremony is answered.
+        if (data?.type === 'identity-nonce-challenge') {
+          const partner = pakePeerRef.current === from || pakeDoneRef.current?.peerId === from
+          const fps = linksRef.current.get(from)?.fingerprints() || null
+          if (partner && fps) {
+            answerChallenge(data, fps).then((reply) => sigRef.current?.signal(from, reply))
+          }
+          return
+        }
         let link = linksRef.current.get(from)
         if (!link) {
           // Only an incoming offer may create a new link; ignore stray answers/
@@ -1095,6 +1108,10 @@ export function useTunlion() {
   // One-time pairing (#11): claim a spoken code. On success the server emits
   // pair-matched to BOTH parties and the code is burned forever.
   const rejoinRef = useRef(null)
+
+  // Make (or load) this browser's device key up front, so a pairing's or a
+  // link's challenge is answered without waiting for key generation.
+  useEffect(() => { deviceKey().catch((e) => log.debug('no device key:', e?.message || e)) }, [])
 
   // L1-a: finalize a completed PakePairing, store the device under K-derived
   // secret with its agreed caps, or surface the refusal. Idempotent.

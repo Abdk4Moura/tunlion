@@ -429,16 +429,18 @@ mod tests {
             let bytes = Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
             self.store.insert(&bytes, &OwnerVerifier::tunlion()).unwrap();
         }
-        fn here(&mut self, obj: OObject) {
-            let bytes =
-                Signed::sign(obj, PublicKey::ed25519(self.me), |m| self.me_kp.sign(m).as_ref().to_vec()).encode();
-            self.store.insert(&bytes, &OwnerVerifier::tunlion()).unwrap();
+        fn here(&mut self, obj: OObject) -> [u8; 32] {
+            let signed = Signed::sign(obj, PublicKey::ed25519(self.me), |m| self.me_kp.sign(m).as_ref().to_vec());
+            self.store.insert(&signed.encode(), &OwnerVerifier::tunlion()).unwrap();
+            signed.hash()
         }
         fn publish(&mut self, port: u16) {
             self.here(OObject::Publish { service: "web".into(), port });
         }
-        fn connect(&mut self, to: OGrantee) {
+        /// A connect grant made under the pair `intro`.
+        fn connect(&mut self, to: OGrantee, intro: [u8; 32]) {
             self.here(OObject::Grant(OGrant {
+                intro: Some(intro),
                 from: to,
                 verb: OVerb::Connect,
                 target: OTarget::Service(self.me, "web".into()),
@@ -448,6 +450,7 @@ mod tests {
         fn route(&mut self, cidr: &str, len: u8) {
             let prefix = ObjPrefix::new(cidr.parse().unwrap(), len).unwrap();
             self.here(OObject::Grant(OGrant {
+                intro: None,
                 from: OGrantee::All,
                 verb: OVerb::Route(prefix),
                 target: OTarget::Device(self.me),
@@ -478,9 +481,9 @@ mod tests {
     fn a_paired_peer_reaches_only_published_and_granted_ports() {
         let mut m = Mesh::new();
         let (_, out) = gen_kp();
-        m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
         m.publish(8080);
-        m.connect(OGrantee::Device(out));
+        m.connect(OGrantee::Device(out), pair);
         let g = m.gate(None, out);
         assert!(g.inbound("pid1", &syn(8080)));
         assert!(!g.inbound("pid1", &syn(22)));
@@ -504,11 +507,11 @@ mod tests {
         let mut m = Mesh::new();
         let (_, out) = gen_kp();
         let (_, other) = gen_kp();
-        m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        let pair = m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
         m.publish(8080);
-        m.connect(OGrantee::Device(other));
+        m.connect(OGrantee::Device(other), pair);
         assert!(!m.gate(None, out).inbound("pid1", &syn(8080)));
-        m.connect(OGrantee::Device(out));
+        m.connect(OGrantee::Device(out), pair);
         assert!(m.gate(None, out).inbound("pid1", &syn(8080)));
     }
 
@@ -633,6 +636,7 @@ mod tests {
                     &me_kp,
                     me_dev,
                     Object::Grant(Grant {
+                        intro: None,
                         from: Grantee::Group("ci".into()),
                         verb: GrantVerb::Connect,
                         target: Target::Service(me_dev, "jellyfin".into()),
@@ -642,15 +646,15 @@ mod tests {
                 &v,
             )
             .unwrap();
-        store
-            .insert(&sign_d(&me_kp, me_dev, Object::Pair { subject: out_dev, until: None, introduced_by: None }), &v)
-            .unwrap();
+        let out_pair = sign_d(&me_kp, me_dev, Object::Pair { subject: out_dev, until: None, introduced_by: None });
+        store.insert(&out_pair, &v).unwrap();
         store
             .insert(
                 &sign_d(
                     &me_kp,
                     me_dev,
                     Object::Grant(Grant {
+                        intro: Some(Signed::decode(&out_pair).unwrap().hash()),
                         from: Grantee::Device(out_dev),
                         verb: GrantVerb::Connect,
                         target: Target::Service(me_dev, "jellyfin".into()),
@@ -668,6 +672,7 @@ mod tests {
                     &me_kp,
                     me_dev,
                     Object::Grant(Grant {
+                        intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Route(ObjPrefix::new("10.66.0.0".parse().unwrap(), 24).unwrap()),
                         target: Target::Device(me_dev),

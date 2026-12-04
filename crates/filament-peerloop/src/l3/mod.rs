@@ -2427,13 +2427,16 @@ mod peerlink_tests {
         let owner = |obj: Object| Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
         let here = |obj: Object| Signed::sign(obj, PublicKey::ed25519(me), |m| b_kp.sign(m).as_ref().to_vec()).encode();
         let cred = Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None };
+        let pair = here(Object::Pair { subject: a, until: None, introduced_by: None });
+        let pair_hash = Signed::decode(&pair).unwrap().hash();
         for o in [
             owner(Object::Genesis { cred }),
             owner(Object::Mesh { window: 3600, until: None }),
             owner(Object::Enrol { device: me, until: None }),
-            here(Object::Pair { subject: a, until: None, introduced_by: None }),
+            pair,
             here(Object::Publish { service: "web".into(), port }),
             here(Object::Grant(Grant {
+                intro: Some(pair_hash),
                 from: Grantee::Device(a),
                 verb: GrantVerb::Connect,
                 target: Target::Service(me, "web".into()),

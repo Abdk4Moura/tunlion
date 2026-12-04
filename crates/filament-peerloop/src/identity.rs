@@ -57,6 +57,16 @@ pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::Stor
         Some(f) => f.ceiling.clone(),
         None => host.principal_ceiling_for(&name),
     };
+    // A device whose key proves itself on every link (a browser) is never
+    // inferred from its record: holding the pair secret is not holding the
+    // key. Its identity resolves only when it proves the key on this link.
+    let proves_key = match facts {
+        Some(f) => f.proves_key,
+        None => host.device_proves_key(&name),
+    };
+    if proves_key {
+        return;
+    }
     let stored = match facts {
         Some(f) => f.cert.clone(),
         None => host.device_cert_for(&name),
@@ -263,5 +273,65 @@ fn pin_delegated_denied(link: &mut Link, ceiling: Option<Vec<String>>) {
     if let Some(caps) = ceiling {
         link.principal_kind =
             principal_after_liveness(PrincipalKind::Delegated { caps }, false);
+    }
+}
+
+/// A browser's record holds its key, but the link proves it: the pair secret
+/// (which the page can read) never stands in for the key (which it cannot).
+#[cfg(test)]
+mod proves_key_tests {
+    use super::*;
+    use crate::shell_gate::link_fixture::{link, NAME};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const BROWSER_KEY: &str = include_str!("../../../proofs/browser_key_vectors.json");
+
+    struct Records {
+        cert: filament_id::DeviceCert,
+        proves_key: bool,
+    }
+
+    impl HostServices for Records {
+        fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
+        fn devices_load(&self) -> Vec<(String, String)> { vec![(NAME.into(), "00".repeat(32))] }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
+        fn roster_snapshot_json(&self) -> Option<String> { None }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> PathBuf { PathBuf::new() }
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
+        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
+            (name == NAME).then(|| self.cert.clone())
+        }
+        fn device_proves_key(&self, name: &str) -> bool {
+            name == NAME && self.proves_key
+        }
+    }
+
+    fn resolved(proves_key: bool) -> Link {
+        let d: serde_json::Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let host: Arc<dyn HostServices> = Arc::new(Records { cert, proves_key });
+        let mut l = link(host, None, None);
+        l.trusted = true; // the pair proof verified `NAME`
+        l.identity_binding = BindingStrength::Inferred;
+        l.identity_state = IdentityState::Pending;
+        resolve_peer_identity(&mut l);
+        l
+    }
+
+    #[test]
+    fn a_key_that_proves_itself_is_never_inferred_from_its_record() {
+        let native = resolved(false);
+        assert!(native.identity_device_pub.is_some(), "a native record's key is inferred, as before");
+        assert!(crate::access_gate::peer_device_key(&native).is_some());
+        let browser = resolved(true);
+        assert_eq!(browser.identity_device_pub, None, "the pair secret alone names no key");
+        assert_eq!(crate::access_gate::peer_device_key(&browser), None, "no key: the engine refuses");
     }
 }

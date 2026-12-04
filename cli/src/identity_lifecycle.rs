@@ -74,7 +74,7 @@ pub(crate) fn handle_identity_expose(
     v: &Value,
     identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
 ) -> bool {
-    identity.handle_identity_expose(conn, pid, v, identity_nonces)
+    identity.handle_identity_expose(conn, pid, v, identity_nonces, None)
 }
 
 pub(crate) fn hold_expired(deadline: Instant, now: Instant) -> bool {

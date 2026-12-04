@@ -611,6 +611,7 @@ fn parse_use_verb(s: &str) -> Result<Verb> {
 pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
     match action {
         PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
+            intro: None,
             from: parse_grantee(from)?,
             verb: parse_grant_verb(verb)?,
             target: parse_target(target)?,
@@ -1698,6 +1699,7 @@ fn migrate_legacy_config_into_store(
                             owner_pk,
                             &sign_owner,
                             Object::Grant(Grant {
+                                intro: None,
                                 from: Grantee::Device(pk),
                                 verb: GrantVerb::Connect,
                                 target: Target::Service(self_dev, svc.clone()),
@@ -1716,6 +1718,7 @@ fn migrate_legacy_config_into_store(
                     owner_pk,
                     &sign_owner,
                     Object::Grant(Grant {
+                        intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Connect,
                         target: Target::Service(self_dev, svc),
@@ -1737,6 +1740,7 @@ fn migrate_legacy_config_into_store(
             owner_pk,
             &sign_owner,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Route(prefix),
                 target: Target::Device(self_dev),
@@ -1974,6 +1978,7 @@ pub(crate) async fn setup_cmd(
             &genesis_pk,
             sign_phrase_fn,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),
                 target: Target::All,

@@ -60,7 +60,9 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
 - **Lifetimes are first-class.** Every introduction, grant, mesh, service and
   key has one: a duration, an absolute date and time (stored absolutely, shown
   in local time), or "until revoked". When something ends, what rests on it
-  ends. A grant ends with the introduction or enrolment it rests on. Anything
+  ends. A grant ends with the introduction or enrolment it rests on. A grant
+  belongs to the introduction it was made under: a new introduction starts
+  with nothing and never revives an older grant. Anything
   signed with owner proof ends with the mesh. A mesh ending does not end a
   device's own pairs and grants (device layer).
 
@@ -608,8 +610,9 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - **Local data:** keys in the OS key store where free (Keychain, DPAPI, Secret
   Service), otherwise owner-only files. The phrase is never stored. History is
   metadata only. No telemetry. Disk encryption is the OS's job.
-- **Browser:** pairs, sends and receives files, opens a shell into devices that
-  allow it, approves requests, performs owner actions with a passkey, and opens
+- **Browser:** a device with a key (a non-extractable WebCrypto key, proven on
+  every link; CONTRACT.md "Browser device keys"). It pairs, sends and receives
+  files, opens a shell into devices that allow it, approves requests, performs owner actions with a passkey, and opens
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
@@ -665,7 +668,7 @@ verify path.
 | `KeyRevoke` | owner proof | key ID |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
-| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
+| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
 | `Revoke` | grant signer, target, or owner proof | grant hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` | passkey or phrase | device, subject, verb, until |

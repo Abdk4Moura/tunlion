@@ -260,11 +260,12 @@ pub(crate) struct EnrolOutcomeInputs {
 /// Pure. A peer that already holds another identity is the EXTERNAL notice's
 /// case (`external_notice_applies`), not this one.
 pub(crate) fn enrolment_outcome(i: EnrolOutcomeInputs) -> EnrolOutcome {
-    if i.owner_asked_own && !i.certified_here && !i.already_same_owner && !i.peer_presented_cert {
-        // A browser has no device key to offer, so "no offer" is its normal
-        // outcome, not a failed enrolment. Only the explicit browser marker
-        // earns this; a missing or malformed key offer from any other peer
-        // stays the failure below.
+    if i.owner_asked_own && !i.certified_here && !i.already_same_owner && (!i.peer_presented_cert || i.peer_is_browser) {
+        // A browser holds a device key but cannot join a fleet (design
+        // section 12), so it never offers one for enrolment: that is its
+        // normal outcome, not a failed enrolment. Only the explicit browser
+        // marker earns this; a missing or malformed key offer from any other
+        // peer stays the failure below.
         if i.peer_is_browser && !i.offer_seen && !i.offer_failed_proof && !i.joined_here {
             return EnrolOutcome::OwnerBrowserNotFleet;
         }
@@ -285,6 +286,89 @@ pub(crate) fn enrolment_outcome(i: EnrolOutcomeInputs) -> EnrolOutcome {
         }
     }
     EnrolOutcome::Fine
+}
+
+/// How long a pairing by code lasts when nothing else is chosen. A browser
+/// pair is short (design section 12: a browser holds no long-lived
+/// membership), and an outsider's pair ends by default (section 3, rule 4).
+pub(crate) const BROWSER_PAIR_LIFETIME: u64 = 24 * 3600;
+pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = 24 * 3600;
+
+/// Record a pairing by code in this device's access store: a `Pair` for
+/// `subject` and a grant for each capability in `allowed` that names one,
+/// made under it, for `ttl` seconds (`--expires`) or the default lifetime.
+/// Returns when they end (UTC seconds). Creates the store when
+/// this device has none: an introduction needs one, and holds no mesh.
+pub(crate) fn introduce_paired(subject: &[u8; 32], allowed: &[String], browser: bool, ttl: Option<u64>) -> Result<u64> {
+    let ident = crate::overlay::load_identity().context("this device's key")?;
+    let self_key = ident.public_key_bytes();
+    let now = filament_peerloop::access_store::now_utc_secs();
+    let until = now + ttl.unwrap_or(if browser { BROWSER_PAIR_LIFETIME } else { OUTSIDER_PAIR_LIFETIME });
+    let verbs: Vec<_> = allowed.iter().filter_map(|c| filament_peerloop::access_gate::verb_of_request(c)).collect();
+    let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&crate::settings::config_dir())?;
+    let sign = |m: &[u8]| -> std::result::Result<[u8; 64], String> { Ok(ident.sign(m)) };
+    filament_peerloop::access_gate::introduce_in(&mut ps, self_key, &sign, *subject, until, &verbs)
+        .map_err(|e| anyhow!(e))?;
+    Ok(until)
+}
+
+/// How long a browser partner has, after the PAKE confirmed, to prove its
+/// device key before the pairing fails.
+const BROWSER_KEY_WAIT: Duration = Duration::from_secs(15);
+const BROWSER_CHALLENGE_RESEND: Duration = Duration::from_secs(1);
+/// A proof that cannot be checked yet (this link's fingerprints are not known).
+const BROWSER_PROOF_NOT_YET: &str = "a link-bound proof on a link whose fingerprints are not known";
+
+/// The challenge a pairing sends its browser partner, so the browser proves
+/// the device key the pairing's `Pair` and grants will name. One nonce per
+/// pairing, re-sent until answered or the wait ends.
+#[derive(Default)]
+pub(crate) struct BrowserKeyChallenge {
+    nonce: Option<[u8; 32]>,
+    own: Option<[u8; 32]>,
+    started: Option<Instant>,
+    resend_at: Option<Instant>,
+    pub refused: Option<String>,
+}
+
+impl BrowserKeyChallenge {
+    /// The challenge to send now, if one is due (the first, or a re-send).
+    pub(crate) fn due(&mut self, now: Instant, own: &[u8; 32]) -> Option<Value> {
+        if self.resend_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        let nonce = *self.nonce.get_or_insert_with(|| {
+            use ring::rand::SecureRandom;
+            let mut n = [0u8; 32];
+            ring::rand::SystemRandom::new().fill(&mut n).expect("system randomness");
+            n
+        });
+        self.own = Some(*own);
+        self.started.get_or_insert(now);
+        self.resend_at = Some(now + BROWSER_CHALLENGE_RESEND);
+        Some(json!({
+            "type": "identity-nonce-challenge",
+            "nonce": hex::encode(nonce),
+            "receiver_device_pub": hex::encode(own),
+            "binding_type": 0x03,
+        }))
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        self.started.is_some_and(|t| now >= t + BROWSER_KEY_WAIT)
+    }
+
+    /// Check the browser's answer: link-bound (`0x03`) to `fps` (ours,
+    /// theirs), for the nonce we sent, signed by the key its certificate names.
+    pub(crate) fn check(&self, v: &Value, fps: Option<(&str, &str)>) -> std::result::Result<identity::DeviceCert, &'static str> {
+        let (Some(nonce), Some(own)) = (self.nonce.as_ref(), self.own) else {
+            return Err("no challenge was sent");
+        };
+        if v["binding_type"].as_u64() != Some(0x03) {
+            return Err("not a link-bound proof");
+        }
+        filament_peerloop::recv::identity::check_expose(v, nonce, Some(own), fps)
+    }
 }
 
 /// Whether this signal is the browser's explicit device-kind hint. The hint is
@@ -325,7 +409,7 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             // A browser pairing is a success. Say what it is and what it is
             // not, in one line, instead of the native "did NOT become" failure.
             ui::say(&format!(
-                "  {peer} is paired \u{b7} browsers pair for files and shell, but cannot join your fleet, so it is not one of your devices"
+                "  {peer} is paired \u{b7} a browser reaches this device through what this pairing granted it, but cannot join your fleet, so it is not one of your devices"
             ));
             None
         }
@@ -748,18 +832,14 @@ pub(crate) fn default_device_ceiling() -> Vec<String> {
 }
 
 /// `--expires` for the spoken-code path, parsed and bounded exactly like the
-/// invitation path (`add --out`). `enrols` is false for a pairing that issues
-/// no certificate (a person, or an ordinary pair): there is nothing for the
-/// value to bound, so it is refused rather than silently ignored.
-pub(crate) fn code_enrolment_ttl(expires: Option<&str>, enrols: bool) -> Result<Option<u64>> {
+/// invitation path (`add --out`). Every pairing by code records an
+/// introduction that ends (the `Pair` and the grants made under it), so the
+/// value always bounds something: that introduction, and for an enrolment
+/// also the certificate.
+pub(crate) fn code_pair_ttl(expires: Option<&str>) -> Result<Option<u64>> {
     let Some(raw) = expires else {
         return Ok(None);
     };
-    if !enrols {
-        bail!(
-            "--expires bounds an invitation or an enrolment certificate, and this pairing issues neither. Use `--out <file>` for a bounded invitation, or `--for device` to enrol one of your devices."
-        );
-    }
     let ttl = crate::file_io::parse_mint_ttl(raw)?;
     if ttl == 0 || ttl > 30 * 24 * 3600 {
         bail!("invitations must expire between 1 second and 30 days");
@@ -1276,6 +1356,9 @@ async fn pair_with_purpose(
     // and never against a certificate or a key offer.
     let mut browser_peers: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // A browser partner proves its device key on this link (`0x03`): the
+    // challenge we sent it, and why its proof was refused, if it was.
+    let mut browser_key = BrowserKeyChallenge::default();
     // OFFER SIDE: this device holds no certificate, so it offers its key (and
     // re-sends it until answered) and waits, bounded, for the answer.
     let certless_at_start = local_device_cert().is_none();
@@ -1481,10 +1564,30 @@ async fn pair_with_purpose(
                 // and that key is the thing an owner must certify: the
                 // certless device's key offer is sent (and re-sent) by the
                 // block at the top of the loop, outside this wait.
+                // A browser holds a device key and proves it on this link,
+                // bound to both DTLS fingerprints the PAKE confirmation
+                // covered. It is not paired until it has: access is decided by
+                // that key, so a browser without one would be paired to
+                // nothing.
+                let browser_partner = pake_peer.as_deref().is_some_and(|p| browser_peers.contains(p));
+                if browser_partner && peer_identity_cert.is_none() {
+                    if let Some(why) = browser_key.refused.take() {
+                        bail!("the browser's device key did not verify ({why}), so it was not paired. Reload the page and pair again.");
+                    }
+                    if browser_key.expired(Instant::now()) {
+                        bail!("the browser did not prove a device key, so it was not paired. Reload the page and pair again.");
+                    }
+                    if let (Some(to), Ok(own)) = (pake_peer.as_deref(), crate::overlay::overlay_pubkey_bytes()) {
+                        if let Some(challenge) = browser_key.due(Instant::now(), &own) {
+                            sio.emit("signal", json!({ "to": to, "data": challenge })).await.ok();
+                        }
+                    }
+                }
+                let browser_waiting = browser_partner && peer_identity_cert.is_none();
                 let legacy_window = !cer.peer_acks_expose()
                     && identity_exchange_window.map_or(false, |dl| std::time::Instant::now() < dl)
                     && peer_identity_cert.is_none();
-                if legacy_window || expose_x.waiting(cer.peer_acks_expose(), cer.peer_will_expose()) {
+                if browser_waiting || legacy_window || expose_x.waiting(cer.peer_acks_expose(), cer.peer_will_expose()) {
                     // Fall through to the event loop: the frames being waited
                     // for are read there.
                 } else {
@@ -1630,6 +1733,29 @@ async fn pair_with_purpose(
                                     store_provisional_identity(&n, pcert).context("store provisional")
                                 },
                             )?;
+                            // The introduction, in the access store: a `Pair`
+                            // for the peer's key and, made under it, the grants
+                            // this pairing gives it, all ending together. A
+                            // device this pairing enrolled reaches us through
+                            // its enrolment instead.
+                            let peer_is_browser = pake_peer.as_deref().is_some_and(|p| browser_peers.contains(p));
+                            if peer_is_browser {
+                                // Its pair secret is readable by the page; its key
+                                // is not. Every link proves the key.
+                                crate::devices_store::store()
+                                    .devices_mark_proves_key(&n)
+                                    .context("record the browser's key")?;
+                            }
+                            if issued_cert.is_none() && !joined_mesh {
+                                let allowed = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
+                                let until = introduce_paired(&pcert.device_pub, &allowed, peer_is_browser, enrol_ttl)
+                                    .context("record the pairing in the access store")?;
+                                ui::say(&step_line(&format!(
+                                    "{n} may {} on this device until {}",
+                                    plain_caps(&allowed),
+                                    filament_peerloop::consent::clock_text(until, filament_peerloop::access_store::now_utc_secs())
+                                )));
+                            }
                         }
                         // A pairing between two DIFFERENT identities files the peer
                         // as EXTERNAL (someone else's, time-boxed, deny-by-default).
@@ -2379,6 +2505,37 @@ async fn pair_with_purpose(
                         }
                     }
                 }
+                // A browser's device-key proof (`0x03`), answering the
+                // challenge we sent it: only from the ceremony's partner,
+                // which marked itself a browser, and only on the link whose
+                // DTLS fingerprints the PAKE confirmation bound.
+                if data["type"].as_str() == Some("identity-expose")
+                    && data["binding_type"].as_u64() == Some(0x03)
+                {
+                    let partner = pake_peer.as_deref() == Some(from.as_str()) && browser_peers.contains(&from);
+                    if partner && peer_identity_cert.is_none() && cer.k().is_some() {
+                        let fps = match conn.link(&from) {
+                            Some(l) => match &l.peer {
+                                Some(p) => p.fingerprints().await,
+                                None => None,
+                            },
+                            None => None,
+                        };
+                        match browser_key.check(&data, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                            Ok(cert) => {
+                                ui::debug(&format!("pair: the browser {from} proved its device key"));
+                                peer_identity_cert = Some(cert);
+                            }
+                            Err(why) => {
+                                ui::debug(&format!("pair: the browser {from}'s device key proof refused: {why}"));
+                                if why != BROWSER_PROOF_NOT_YET {
+                                    browser_key.refused = Some(why.to_string());
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if data["type"].as_str() == Some("identity-expose") {
                     // Every way this frame can fail to yield a certificate used to
                     // be a silent fall-through, so a pairing that completed without
@@ -2691,18 +2848,12 @@ mod promise_tests {
     // --expires reaches the enrolment, parsed and bounded like `add --out`.
     #[test]
     fn code_path_expires_is_parsed_and_bounded() {
-        assert_eq!(code_enrolment_ttl(None, true).unwrap(), None);
-        assert_eq!(code_enrolment_ttl(Some("2h"), true).unwrap(), Some(7200));
-        assert_eq!(
-            code_enrolment_ttl(Some("30d"), true).unwrap(),
-            Some(30 * 24 * 3600)
-        );
-        assert!(code_enrolment_ttl(Some("31d"), true).is_err());
-        assert!(code_enrolment_ttl(Some("0"), true).is_err());
-        assert!(code_enrolment_ttl(Some("soon"), true).is_err());
-        // A pairing that issues no certificate refuses the flag, not ignores it.
-        assert!(code_enrolment_ttl(Some("2h"), false).is_err());
-        assert_eq!(code_enrolment_ttl(None, false).unwrap(), None);
+        assert_eq!(code_pair_ttl(None).unwrap(), None);
+        assert_eq!(code_pair_ttl(Some("2h")).unwrap(), Some(7200));
+        assert_eq!(code_pair_ttl(Some("30d")).unwrap(), Some(30 * 24 * 3600));
+        assert!(code_pair_ttl(Some("31d")).is_err());
+        assert!(code_pair_ttl(Some("0")).is_err());
+        assert!(code_pair_ttl(Some("soon")).is_err());
     }
 
     // The printed remedy must be a command that parses AND one `grant` would
@@ -3375,5 +3526,87 @@ mod identity_expose_tests {
             expose_verdict_for_refusal("seal does not open under this ceremony's key"),
             Verdict::Refused("seal does not open under this ceremony's key".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod browser_key_tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    const VECTOR: &str = include_str!("../../proofs/browser_key_vectors.json");
+
+    /// The vector's browser key, and its self-certificate.
+    fn browser() -> (Ed25519KeyPair, identity::DeviceCert, Value) {
+        let d: Value = serde_json::from_str(VECTOR).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&hex::decode(d["pkcs8"].as_str().unwrap()).unwrap()).unwrap();
+        let cert = identity::DeviceCert::from_json(&d["cert"]).unwrap();
+        assert_eq!(kp.public_key().as_ref(), &cert.device_pub[..]);
+        (kp, cert, d)
+    }
+
+    /// The browser's answer to `challenge` on the link with fingerprints `fps`.
+    fn answer(kp: &Ed25519KeyPair, cert: &identity::DeviceCert, d: &Value, challenge: &Value, fps: (&str, &str)) -> Value {
+        let nonce: [u8; 32] = hex::decode(challenge["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let own: [u8; 32] = hex::decode(challenge["receiver_device_pub"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let msg = filament_peerloop::recv::identity::link_possession_message(&nonce, fps.0, fps.1, cert, &own);
+        json!({
+            "type": "identity-expose", "v": 2, "binding_type": 3,
+            "nonce": hex::encode(nonce), "cert": d["cert"].clone(),
+            "possession_sig": hex::encode(kp.sign(&msg).as_ref()),
+        })
+    }
+
+    #[test]
+    fn a_browser_partner_proves_its_key_on_this_link_for_this_challenge() {
+        let (kp, cert, d) = browser();
+        let own = [7u8; 32];
+        let (daemon_fp, browser_fp) = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
+        let mut ch = BrowserKeyChallenge::default();
+        let early = answer(&kp, &cert, &d, &json!({"nonce": hex::encode([1u8; 32]), "receiver_device_pub": hex::encode(own)}), (daemon_fp, browser_fp));
+        assert_eq!(ch.check(&early, Some((daemon_fp, browser_fp))).unwrap_err(), "no challenge was sent");
+
+        let t0 = Instant::now();
+        let challenge = ch.due(t0, &own).expect("the first challenge is due at once");
+        assert_eq!(challenge["binding_type"], json!(3));
+        assert!(ch.due(t0, &own).is_none(), "not re-sent before its interval");
+        let again = ch.due(t0 + BROWSER_CHALLENGE_RESEND, &own).expect("re-sent after its interval");
+        assert_eq!(again["nonce"], challenge["nonce"], "one nonce per pairing");
+
+        let proof = answer(&kp, &cert, &d, &challenge, (browser_fp, daemon_fp));
+        let got = ch.check(&proof, Some((daemon_fp, browser_fp))).expect("the proof for this link and challenge");
+        assert_eq!(got.device_pub, cert.device_pub);
+        // Another link (a relay that swapped the DTLS endpoint): refused.
+        let other = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+        assert!(ch.check(&proof, Some((other, browser_fp))).is_err());
+        assert_eq!(ch.check(&proof, None).unwrap_err(), BROWSER_PROOF_NOT_YET, "checked again once the fingerprints are known");
+        // A proof for another challenge: refused.
+        assert!(ch.check(&early, Some((daemon_fp, browser_fp))).is_err());
+        // The nonce-only form is not accepted from a browser partner.
+        let mut nonce_only = proof.clone();
+        nonce_only["binding_type"] = json!(2);
+        assert_eq!(ch.check(&nonce_only, Some((daemon_fp, browser_fp))).unwrap_err(), "not a link-bound proof");
+
+        assert!(!ch.expired(t0 + BROWSER_KEY_WAIT - Duration::from_millis(1)));
+        assert!(ch.expired(t0 + BROWSER_KEY_WAIT), "a browser that proves nothing is not paired");
+    }
+
+    #[test]
+    fn a_browser_with_its_key_is_still_not_a_fleet_device() {
+        let out = enrolment_outcome(EnrolOutcomeInputs {
+            owner_asked_own: true,
+            certified_here: false,
+            already_same_owner: false,
+            peer_presented_cert: true,
+            peer_is_browser: true,
+            offer_seen: false,
+            offer_failed_proof: false,
+            unconfirmed_grant: false,
+            offered_here: false,
+            joined_here: false,
+            declined: false,
+            grant_refused: None,
+        });
+        assert_eq!(out, EnrolOutcome::OwnerBrowserNotFleet);
     }
 }

@@ -141,7 +141,7 @@ impl RecvLoop<'_> {
             // #30: received possession-sig from peer after our challenge.
             // Verify, upgrade binding to Proven so capability gates pass.
             // Needed by the dispatch-only Core profile, not just mesh.
-            Some("identity-expose") => self.on_identity_expose(pid, v)?,
+            Some("identity-expose") => self.on_identity_expose(pid, v).await?,
             Some("worker-ports") => {
                 self.on_worker_ports(v);
                 Step::Proceed

@@ -275,6 +275,11 @@ pub trait HostServices: Send + Sync + 'static {
     fn device_cert_for(&self, _name: &str) -> Option<DeviceCert> {
         None
     }
+    /// Whether the device recorded as `name` proves its key on every link,
+    /// so its record's certificate is never inferred for a link (a browser).
+    fn device_proves_key(&self, _name: &str) -> bool {
+        false
+    }
     /// The persisted auth-key ceiling for `name`, when that record is a
     /// delegated (joined) device.
     fn principal_ceiling_for(&self, _name: &str) -> Option<Vec<String>> {

@@ -433,7 +433,9 @@ pub(crate) enum Cmd {
         /// transfer+mount for a device, transfer for a person.
         #[arg(long, value_delimiter = ',')]
         allow: Vec<String>,
-        /// Invitation and joined certificate lifetime, such as 1h or 30d.
+        /// How long the pairing lasts (and an invitation or a joined
+        /// certificate), such as 1h or 30d. A pairing by code ends after 24
+        /// hours by default.
         #[arg(long)]
         expires: Option<String>,
         /// How many machines may claim this bounded invitation: a count from 1

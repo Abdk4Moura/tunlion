@@ -322,6 +322,9 @@ impl HostServices for CliHost {
     fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
         crate::device_cert_for(name)
     }
+    fn device_proves_key(&self, name: &str) -> bool {
+        crate::devices_store::store().device_proves_key(name)
+    }
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         crate::principal_ceiling_for(name)
     }

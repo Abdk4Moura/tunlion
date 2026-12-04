@@ -1469,7 +1469,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 // `--expires` is the certificate lifetime here, parsed and
                 // bounded the same way as the invitation path above. Resolved
                 // before the ceremony so a bad value fails before a code shows.
-                let enrol_ttl = crate::pair_cmd::code_enrolment_ttl(expires.as_deref(), internal)?;
+                let enrol_ttl = crate::pair_cmd::code_pair_ttl(expires.as_deref())?;
                 let quick = ui_caps.interactive && who_given && via_defaulted;
                 if code.is_none() && word.is_none() && !crate::interactive_allowed() {
                     return Err(add_code_needs_people(named.as_deref()));
@@ -1490,16 +1490,15 @@ pub(crate) async fn async_main() -> Result<()> {
             } else {
                 // No answer given and none required: an ordinary pair, which
                 // confers no membership. This is the safe default and the
-                // pre-existing behaviour. It issues no certificate, so a
-                // `--expires` here would bound nothing: refused, not ignored.
-                crate::pair_cmd::code_enrolment_ttl(expires.as_deref(), false)?;
+                // pre-existing behaviour. `--expires` bounds the pairing.
+                let pair_ttl = crate::pair_cmd::code_pair_ttl(expires.as_deref())?;
                 // `pair_cmd` refuses a non-terminal with the message for a BARE
                 // `add`. If arguments were given, answer what was typed instead.
                 let args_given = via.is_some() || name.is_some() || !allow.is_empty() || expires.is_some();
                 if args_given && code.is_none() && word.is_none() && !crate::interactive_allowed() {
                     return Err(add_code_needs_people(name.as_deref()));
                 }
-                pair_cmd(&server, code, name, word, relay, false, allow, None, false, nearby).await
+                pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby).await
             }
         }
         Cmd::Join {
