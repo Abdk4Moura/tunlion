@@ -1461,3 +1461,30 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
     assert_eq!(row, ["auto-extract", "on", "global"], "screen:\n{}", tail(&t.text()));
     assert!(!t.text()[at..].contains("SETTINGS"), "a pipe opened the menu; screen:\n{}", tail(&t.text()));
 }
+
+/// Esc at a line prompt cancels it. The mount prompt ("Shared path on dovm
+/// [.]:") read a cooked line, so the terminal echoed Esc as `^[` and only
+/// Ctrl-C got out. Every line prompt shares one reader, so this one stands for
+/// all of them; Ctrl-C at the same prompt still exits 130.
+#[cfg(unix)]
+#[test]
+fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
+    let (mut t, exe) = fresh_term("esc-line");
+    let at = t.text().len();
+    t.send(&format!("\"{exe}\" mount dovm; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Shared path on dovm", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
+    t.settle(300, 3);
+    t.send("abc\u{1b}");
+    let rc = rc_after(&t, at, 8);
+    let screen = t.text()[at..].to_string();
+    assert_eq!(rc, Some(1), "Esc did not end the prompt; screen:\n{}", tail(&screen));
+    assert!(screen.contains("cancelled"), "Esc was not reported as a cancel; screen:\n{}", tail(&screen));
+    assert!(!screen.contains("^["), "Esc was echoed; screen:\n{}", tail(&screen));
+
+    let at = t.text().len();
+    t.send(&format!("\"{exe}\" mount dovm; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Shared path on dovm", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
+    t.settle(300, 3);
+    t.send("\u{3}");
+    assert_eq!(rc_after(&t, at, 8), Some(130), "Ctrl-C at a line prompt did not exit 130; screen:\n{}", tail(&t.text()));
+}

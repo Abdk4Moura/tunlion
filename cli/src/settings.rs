@@ -1272,11 +1272,12 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     // Destructive: confirm at a TTY, require --yes in a pipe (never hang).
     if !yes {
         if std::io::stdin().is_terminal() {
-            eprint!("reset ALL settings to defaults? this clears global + per-peer overrides [y/N] ");
-            std::io::stderr().flush().ok();
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).ok();
-            if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            // Esc declines like n.
+            let line = crate::prompt_line(
+                "reset ALL settings to defaults? this clears global + per-peer overrides [y/N] ",
+            )
+            .unwrap_or_default();
+            if !matches!(line.to_ascii_lowercase().as_str(), "y" | "yes") {
                 eprintln!("aborted");
                 return Ok(());
             }

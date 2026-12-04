@@ -8,7 +8,6 @@
 use anyhow::{Result, bail};
 use crate::codeentry::{Collapse, PickOpts, Picked};
 use crate::ui;
-use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use filament_peerloop::access::{AccessSpec, AgreementEngine, AgreementSnapshot, AgreementState, FolderAccess, FolderMode, Lifetime, ServiceAccess, ServiceProtocol};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -309,26 +308,12 @@ fn ask_line(prompt: &str, stop: &AtomicBool) -> Result<Option<String>> {
 }
 
 fn read_line(prompt: &str, stop: &AtomicBool, keep: bool) -> Result<Option<String>> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    crossterm::terminal::enable_raw_mode()?;
-    let _guard = TerminalGuard { keep };
-    let mut input = String::new();
-    loop {
-        if stop.load(Ordering::Acquire) { return Ok(None); }
-        eprint!("\r\x1b[2K  {prompt}{}", terminal_label(&input));
-        std::io::stderr().flush()?;
-        if !event::poll(std::time::Duration::from_millis(100))? { continue; }
-        let Event::Key(key) = event::read()? else { continue; };
-        if key.kind == KeyEventKind::Release { continue; }
-        match key.code {
-            KeyCode::Enter => return Ok(Some(input)),
-            KeyCode::Esc => return Ok(None),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
-            KeyCode::Backspace => { input.pop(); }
-            KeyCode::Char(c) if !c.is_control() && input.len() + c.len_utf8() <= 4096 => input.push(c),
-            _ => {}
-        }
-    }
+    use crate::codeentry::{LineAnswer, LineOpts};
+    let prompt = format!("  {prompt}");
+    Ok(match crate::codeentry::read_line(&prompt, LineOpts { erase: !keep, stop: Some(stop), ..LineOpts::default() })? {
+        LineAnswer::Line(line) if !stop.load(Ordering::Acquire) => Some(line),
+        _ => None,
+    })
 }
 
 fn edit_live(spec: &AccessSpec, stop: &AtomicBool) -> Result<Option<AccessSpec>> {
@@ -355,18 +340,6 @@ fn parse_service(input: &str) -> Result<SocketAddr> {
         bail!("choose a nonzero port on one specific address");
     }
     Ok(address)
-}
-
-struct TerminalGuard {
-    keep: bool,
-}
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let mut err = std::io::stderr();
-        let _ = if self.keep { writeln!(err, "\r") } else { write!(err, "\r\x1b[2K") };
-        let _ = err.flush();
-    }
 }
 
 pub(crate) fn terminal_label(label: &str) -> String {

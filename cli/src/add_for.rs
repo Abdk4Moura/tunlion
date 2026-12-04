@@ -157,13 +157,13 @@ pub(crate) async fn add_for_cmd(
     let mut reuse = reuse;
     if kind == "runner" && caps.interactive {
         if reuse.is_none() {
-            let answer = runner_prompt(
+            let answer = prompt_line(
                 "  How many boxes may use this invitation? [default: 1; Enter keeps it; number/forever; cancel]: ",
             )?;
             reuse = Some(parse_reuse_answer(&answer)?);
         }
         if expires.is_none() {
-            let answer = runner_prompt(&format!(
+            let answer = prompt_line(&format!(
                 "  How long may each stay? [default: {default_ttl}; Enter keeps it; e.g. 30m, 2h, 7d; cancel]: "
             ))?;
             expires = Some(parse_ttl_answer(&answer, default_ttl)?);
@@ -298,14 +298,12 @@ pub(crate) async fn add_for_cmd(
     // lie with a QR on it. The receiver is what claims; if none is running,
     // say so before printing and offer to start one.
     if caps.interactive && daemon_alive().is_none() {
-        use std::io::Write as _;
-        eprint!(
-            "  the always-on receiver is not running.\n  Start it now so this invitation can be claimed? [y/N] "
-        );
-        let _ = std::io::stderr().flush();
-        let mut ans = String::new();
-        std::io::stdin().read_line(&mut ans).ok();
-        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        // Esc declines like n.
+        let ans = prompt_line(
+            "  the always-on receiver is not running.\n  Start it now so this invitation can be claimed? [y/N] ",
+        )
+        .unwrap_or_default();
+        if matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
             let exe = std::env::current_exe()?;
             let _ = crate::platform::command(&exe)
                 .arg("up")
@@ -664,22 +662,6 @@ pub(crate) fn runner_allow(choice: Option<usize>) -> Result<Vec<String>> {
         Some(0) => Ok(Vec::new()),
         Some(_) => Ok(vec!["transfer".to_string(), "shell".to_string()]),
     }
-}
-
-/// One line of input for a runner question. Unlike the shared `prompt_line`,
-/// end-of-input is a CANCEL, not an empty answer: a closed stdin is not a
-/// person pressing Enter, and treating it as the default would mint an
-/// invitation after the operator walked away. Ctrl-C already ends the process
-/// before the mint; this closes the other silent path.
-fn runner_prompt(prompt: &str) -> Result<String> {
-    use std::io::Write as _;
-    eprint!("{prompt}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        return Err(cancelled());
-    }
-    Ok(line.trim().to_string())
 }
 
 /// The count answer at the runner prompt. Enter keeps the old default, one

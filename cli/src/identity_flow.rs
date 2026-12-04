@@ -621,9 +621,11 @@ pub(crate) async fn init_experience(
         // `init --yes` from a pipe to "install a service", which is how the
         // capability harness (two piped `init --yes` at setup) started hanging
         // on macOS and Windows.
+        // Esc declines: it never installs a service.
         caps.yes
-            || !prompt_line("  Stay available in the background? [Y/n]: ")?
-                .eq_ignore_ascii_case("n")
+            || prompt_line("  Stay available in the background? [Y/n]: ")
+                .map(|answer| !answer.eq_ignore_ascii_case("n"))
+                .unwrap_or(false)
     } else {
         false
     };

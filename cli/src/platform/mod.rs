@@ -4,8 +4,6 @@ pub mod win_pty;
 pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;
-mod secret_input;
-pub(crate) use secret_input::read_secret_line;
 mod control;
 mod install_source;
 mod locks;
