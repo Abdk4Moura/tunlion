@@ -361,16 +361,24 @@ pub(crate) async fn add_for_cmd(
             other => {
                 let key_id = hex::encode(inv.enroll_pub);
                 let taken = take_back(&key_id, &crate::armed::outstanding(), &|o| crate::armed::withdraw(o));
-                if let Err(e) = &taken {
-                    ui::say(&format!("  {e}"));
+                match &taken {
+                    TakeBack::Failed(e) => ui::say(&format!("  {e}")),
+                    TakeBack::Withdrawn => ui::say("  the invitation was withdrawn: it can never be claimed again."),
+                    TakeBack::NotOutstanding => ui::say("  the invitation was already used up or has expired; nothing to withdraw."),
                 }
-                if matches!(other, Ok(codeentry::LineAnswer::Interrupted)) {
+                let interrupted = matches!(other, Ok(codeentry::LineAnswer::Interrupted));
+                // Whoever already joined under it keeps the access they got,
+                // and this is the screen that says so. A used-up invitation
+                // is the ordinary end of this screen: it reports below.
+                if taken == TakeBack::Withdrawn || (interrupted && taken == TakeBack::NotOutstanding) {
+                    report_invitation_uptake(ttl_abs);
+                }
+                if interrupted {
                     crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED);
                 }
-                return match taken {
-                    Ok(()) => Err(anyhow::anyhow!("cancelled; the invitation was withdrawn and can never be claimed")),
-                    Err(_) => Err(cancelled()),
-                };
+                if taken != TakeBack::NotOutstanding {
+                    return Err(cancelled());
+                }
             }
         }
         // #275: this surface used to say nothing at all once the QR came down.
@@ -467,19 +475,33 @@ pub(crate) fn joined_with(expires: u64) -> Vec<String> {
         .collect()
 }
 
-/// Withdraw the just-minted invitation `key_id` after a cancel. The error is
-/// what to tell the owner when it could not be withdrawn: the exact command
-/// that does it.
+/// What taking back a just-minted invitation did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TakeBack {
+    Withdrawn,
+    /// Not outstanding any more: used up or expired. Nothing to withdraw.
+    NotOutstanding,
+    /// It could not be withdrawn: what to tell the owner, with the exact
+    /// command that does it.
+    Failed(String),
+}
+
+/// Withdraw the just-minted invitation `key_id` after a cancel.
 pub(crate) fn take_back(
     key_id: &str,
-    all: &[crate::armed::Outstanding],
+    outstanding: &[crate::armed::Outstanding],
     withdraw: &dyn Fn(&crate::armed::Outstanding) -> Result<()>,
-) -> std::result::Result<(), String> {
-    let command = format!("tunlion add --withdraw {}", &key_id[..key_id.len().min(12)]);
-    let Some(o) = all.iter().find(|o| o.key_id == key_id) else {
-        return Err(format!("the invitation could not be found to withdraw it; it may still be claimable. Run:  {command}"));
+) -> TakeBack {
+    let Some(o) = outstanding.iter().find(|o| o.key_id == key_id) else {
+        return TakeBack::NotOutstanding;
     };
-    withdraw(o).map_err(|e| format!("the invitation is NOT withdrawn ({e}); it can still be claimed. Run:  {command}"))
+    match withdraw(o) {
+        Ok(()) => TakeBack::Withdrawn,
+        Err(e) => TakeBack::Failed(format!(
+            "the invitation is NOT withdrawn ({e}); it can still be claimed. Run:  tunlion add --withdraw {}",
+            &key_id[..key_id.len().min(12)]
+        )),
+    }
 }
 
 /// What `add --withdraw` says after a withdrawal. Pure.
@@ -1068,7 +1090,7 @@ mod withdraw_tests {
     /// cannot, the owner is told the exact command, and it is an error.
     #[test]
     fn a_cancel_after_the_mint_withdraws_that_invitation() {
-        use super::take_back;
+        use super::{take_back, TakeBack};
         let other = crate::armed::Outstanding { key_id: "cd".repeat(32), ..ci() };
         let all = vec![other, ci()];
         let hit = std::cell::RefCell::new(Vec::new());
@@ -1076,15 +1098,17 @@ mod withdraw_tests {
             hit.borrow_mut().push(o.key_id.clone());
             Ok(())
         };
-        assert_eq!(take_back(&"ab".repeat(32), &all, &ok), Ok(()));
+        assert_eq!(take_back(&"ab".repeat(32), &all, &ok), TakeBack::Withdrawn);
         assert_eq!(*hit.borrow(), vec!["ab".repeat(32)], "only the minted one is withdrawn");
 
         let failed = |_: &crate::armed::Outstanding| -> anyhow::Result<()> { anyhow::bail!("disk full") };
-        let e = take_back(&"ab".repeat(32), &all, &failed).unwrap_err();
+        let TakeBack::Failed(e) = take_back(&"ab".repeat(32), &all, &failed) else { panic!("a failed withdrawal is reported") };
         assert!(e.contains("NOT withdrawn") && e.contains("tunlion add --withdraw abababababab"), "{e}");
 
-        let e = take_back(&"ef".repeat(32), &all, &ok).unwrap_err();
-        assert!(e.contains("tunlion add --withdraw efefefefefef"), "{e}");
+        // Already used up or expired: nothing to withdraw, and no command
+        // that would find nothing.
+        assert_eq!(take_back(&"ef".repeat(32), &all, &ok), TakeBack::NotOutstanding);
+        assert_eq!(hit.borrow().len(), 1);
     }
 
     /// The withdrawal says what it did, that it holds for the running

@@ -963,12 +963,9 @@ static ALT_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Enter the alternate screen, cleared.
 pub(crate) fn enter_alt_screen() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stderr(), crossterm::terminal::EnterAlternateScreen)?;
     ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
-    crossterm::execute!(
-        std::io::stderr(),
-        crossterm::terminal::EnterAlternateScreen,
-        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
-    )
+    crossterm::execute!(std::io::stderr(), crossterm::terminal::Clear(crossterm::terminal::ClearType::All))
 }
 
 /// Leave the alternate screen, if this process entered it.
