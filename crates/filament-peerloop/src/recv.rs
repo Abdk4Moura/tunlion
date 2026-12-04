@@ -973,7 +973,7 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
 /// `.part` path, opened for writing WITHOUT it, blocks in open(2) until a
 /// reader appears, so the fstat after it never runs and the receive's worker
 /// thread is held for good. Only the Linux path had it; macOS hung there.
-#[cfg(unix)]
+#[cfg(all(unix, any(not(target_os = "linux"), not(feature = "mount-server"))))]
 async fn open_regular_nonblocking(
     path: &std::path::Path,
     mut opts: tokio::fs::OpenOptions,
