@@ -307,8 +307,17 @@ pub(crate) fn introduce_paired(subject: &[u8; 32], allowed: &[String], browser: 
     let verbs: Vec<_> = allowed.iter().filter_map(|c| filament_peerloop::access_gate::verb_of_request(c)).collect();
     let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&crate::settings::config_dir())?;
     let sign = |m: &[u8]| -> std::result::Result<[u8; 64], String> { Ok(ident.sign(m)) };
-    filament_peerloop::access_gate::introduce_in(&mut ps, self_key, &sign, *subject, until, &verbs)
+    let (pair, grants) = filament_peerloop::access_gate::introduce_in(&mut ps, self_key, &sign, *subject, until, &verbs)
         .map_err(|e| anyhow!(e))?;
+    ui::debug(&format!(
+        "pair: recorded pair {} and grants {}",
+        filament_peerloop::access_store::hash_id(&pair),
+        grants
+            .iter()
+            .map(|(v, h)| format!("{}={}", format!("{v:?}").to_lowercase(), filament_peerloop::access_store::hash_id(h)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
     Ok(until)
 }
 
