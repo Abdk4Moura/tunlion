@@ -804,7 +804,7 @@ pub(crate) async fn async_main() -> Result<()> {
             hard,
             soft,
         } if key.as_deref() == Some("mesh-name") => {
-            if peer.is_some() || dry_run || reset || unset || hard || soft {
+            if !peer.is_empty() || dry_run || reset || unset || hard || soft {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
             }
             let Some(name) = value else {
