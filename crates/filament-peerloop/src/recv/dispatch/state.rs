@@ -34,6 +34,13 @@ pub fn settle_proven_hold(holds: &ProvenHolds, withheld: &WithheldReady, pid: &s
     }
 }
 
+/// The device a link proved is cut: its proven hold ends with nothing
+/// released, now or at the deadline (the link is being retired).
+pub fn drop_cut_hold(holds: &ProvenHolds, withheld: &WithheldReady, pid: &str) {
+    holds.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+    withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+}
+
 /// The proven-challenge deadline passed: release a ChannelReady a DirectReady
 /// withheld (and drop its hold). False when nothing is withheld any more: the
 /// answer or the proof released it already.

@@ -90,6 +90,28 @@ fn the_deadline_releases_a_withheld_channel_ready_once() {
     assert!(!release_withheld_at_deadline(&h, &w, "pid-d"), "released twice");
 }
 
+/// A device proven but cut: its withheld ChannelReady is never released, not
+/// even at the deadline (it was, 3 s later, for the retired link), and the
+/// store-done cut branch ends the hold this way.
+#[test]
+fn a_cut_device_s_withheld_channel_ready_is_never_released() {
+    let h = holds();
+    let w: WithheldReady = Default::default();
+    let t: Arc<dyn filament_transport::net::Transport> = Arc::new(HeldTransport);
+    h.lock().unwrap().insert("pid-c".into(), (t, Instant::now()));
+    w.lock().unwrap().insert("pid-c".into());
+    super::drop_cut_hold(&h, &w, "pid-c");
+    assert!(!proven_hold_registered(&h, "pid-c"));
+    assert!(!release_withheld_at_deadline(&h, &w, "pid-c"), "released at the deadline for a cut device");
+    let store_done = include_str!("../phases/store_done.rs");
+    let cut = store_done.find("if access_cache.is_peer_cut(&cert.device_pub) {").expect("the cut branch");
+    let ends = &store_done[cut..cut + 400];
+    assert!(
+        ends.contains("drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid)"),
+        "store_done.rs: the cut branch leaves the withheld ChannelReady for the deadline"
+    );
+}
+
 /// The two handlers that end a proven hold go through these rules: the
 /// DirectReady emits when no hold was registered, and an identity-unavailable
 /// answer emits what it releases. Before, the first held unconditionally and
