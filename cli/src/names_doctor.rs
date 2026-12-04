@@ -2,7 +2,7 @@
 //! `<device>.<mesh>` resolve system-wide here, and if not, why and what to do.
 //! tunlion never edits resolv.conf or the hosts file, so where the system
 //! resolver cannot be told about the mesh, names work only through tunlion's
-//! own commands (`tunlion ssh`, the proxy).
+//! own commands (`tunlion shell`, the proxy).
 
 use crate::ui::Tone;
 
@@ -47,7 +47,7 @@ pub(crate) struct Facts {
 
 /// The row: tone, word, detail, and what to do. Pure.
 pub(crate) fn row(linux: bool, f: &Facts) -> (Tone, &'static str, String, Option<String>) {
-    const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion ssh`, the proxy)";
+    const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion shell`, the proxy)";
     // Before setup there is nothing to register anywhere: say when names start.
     if f.mesh.is_none() {
         return (Tone::Warn, "NOT YET", BEFORE_SETUP.into(), None);
@@ -85,24 +85,8 @@ pub(crate) fn facts() -> Facts {
     // Every local name: the label, then the local mesh name.
     let names = crate::l3::mesh_names();
     let mesh = (!names.is_empty()).then(|| names.join(", <device>."));
-    #[cfg(target_os = "linux")]
-    {
-        let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
-        let stub = std::fs::read_to_string("/etc/resolv.conf")
-            .map(|t| t.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["nameserver", "127.0.0.53"]))
-            .unwrap_or(false);
-        let nss = std::fs::read_to_string("/etc/nsswitch.conf")
-            .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
-            .unwrap_or(false);
-        let root_daemon = crate::daemon_alive()
-            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
-            .map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(2) == Some("0")))
-            .unwrap_or(false);
-        let rule = std::path::Path::new(crate::install_service::POLKIT_RULE_PATH).exists();
-        Facts { mesh, resolved, resolved_in_path: stub || nss, may_register: root_daemon || rule }
-    }
-    #[cfg(not(target_os = "linux"))]
-    Facts { mesh, ..Facts::default() }
+    let (resolved, resolved_in_path, may_register) = crate::platform::names_grant::resolver_facts();
+    Facts { mesh, resolved, resolved_in_path, may_register }
 }
 
 #[cfg(test)]
@@ -134,7 +118,7 @@ mod tests {
     fn without_resolved_doctor_says_why_and_how() {
         let (tone, word, detail, hint) = row(true, &Facts { resolved: false, ..ok() });
         assert_eq!((tone, word), (Tone::Warn, "TOOLS ONLY"));
-        assert!(detail.contains("are never edited") && detail.contains("tunlion ssh"), "{detail}");
+        assert!(detail.contains("are never edited") && detail.contains("tunlion shell"), "{detail}");
         assert!(hint.unwrap().contains("systemctl enable --now systemd-resolved"));
         // Control: the same host with resolved is system-wide.
         assert_eq!(row(true, &ok()).1, "system-wide");

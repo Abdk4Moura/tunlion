@@ -1252,8 +1252,7 @@ pub(crate) async fn async_main() -> Result<()> {
             crate::platform::ServiceHost::detect().uninstall();
             crate::platform::network_helper_remove(&ui_caps)?;
             // Device names: what outlives the daemon goes with the autostart.
-            #[cfg(target_os = "linux")]
-            crate::install_service::remove_polkit_rule();
+            crate::platform::names_grant::remove();
             if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
                 crate::ui::say(&format!("  device names are still registered with the system: {e}"));
             }

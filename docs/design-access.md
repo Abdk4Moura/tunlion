@@ -409,7 +409,7 @@ Connect with Ana's laptop
       set-dns-servers, set-domains, revert) on the link `tunlion0` and no
       other. `tunlion uninstall` removes the rule.
     - **Linux without systemd-resolved** registers nothing. Names work through
-      tunlion's own commands (the proxy, `tunlion ssh`), and `tunlion doctor`
+      tunlion's own commands (the proxy, `tunlion shell`), and `tunlion doctor`
       says why and how to get them system-wide.
     - **macOS** uses one volatile dynamic-store key, through the network
       helper when not root. The helper takes at most two domains (the label

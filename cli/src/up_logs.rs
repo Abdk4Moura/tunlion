@@ -362,11 +362,7 @@ pub(crate) async fn up_cmd(
         // Linux: device names need a polkit grant for this user on tunlion0
         // (systemd-resolved refuses CAP_NET_ADMIN alone). Offered first, so
         // the service's first start can register.
-        #[cfg(target_os = "linux")]
-        crate::install_service::install_names_grant(
-            &crate::platform::current_username().unwrap_or_else(|| "root".into()),
-            unsafe { libc::geteuid() } == 0,
-        );
+        crate::platform::names_grant::install(&crate::platform::current_username().unwrap_or_else(|| "root".into()));
         // An Err here names the step that failed and the command to finish by
         // hand; nothing below claims success unless this returned Ok.
         host.install_user(&exe, &daemon_argv)?;

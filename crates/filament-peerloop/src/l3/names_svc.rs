@@ -812,7 +812,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
         let out = super::command("resolvectl")
             .args(args)
             .output()
-            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion ssh` and the proxy, and `tunlion doctor` says how to get them system-wide"));
+            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"));
         let failed = match out {
             Ok(o) if o.status.success() => None,
             Ok(o) if !root => Some(format!(
@@ -902,7 +902,7 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let err = String::from_utf8_lossy(&out.stderr);
     let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
     Err(format!(
-        "the DNS client settings need administrator rights (the system service, `tunlion up --install`): {first}; names work through `tunlion ssh` and the proxy meanwhile"
+        "the DNS client settings need administrator rights (the system service, `tunlion up --install --system`): {first}; names work through `tunlion shell` and the proxy meanwhile"
     ))
 }
 
@@ -958,7 +958,7 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn register(_dev: &str, _domains: &[String]) -> Result<Applied, String> {
-    Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
+    Err("not supported on this system yet; use `tunlion shell` or the proxy".into())
 }
 
 #[cfg(test)]

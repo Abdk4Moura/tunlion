@@ -8,6 +8,7 @@ mod control;
 mod hosts_grant;
 pub(crate) use hosts_grant::remove_old_hosts_grant;
 mod install_source;
+pub(crate) mod names_grant;
 mod locks;
 mod process;
 mod service;
