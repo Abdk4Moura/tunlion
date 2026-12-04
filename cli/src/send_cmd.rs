@@ -110,6 +110,22 @@ async fn offer_pair_keep(conn: &Conn, pid: &str, secret: &str) -> bool {
     handed
 }
 
+/// A sending `--remember` the receiver accepted, with its proven device key:
+/// record the introduction (a `Pair` for that key; this side grants nothing
+/// by default, the receiving side grants files). Once. A failure is said; the
+/// end of the send then undoes the record (fail closed).
+fn remember_introduce(accepted: bool, key: Option<[u8; 32]>, name: Option<&str>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (true, Some(key), Some(name)) = (accepted, key, name) else { return };
+    if crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed) {
+        return;
+    }
+    match crate::pair_cmd::introduce_paired(&key, &[], false, None) {
+        Ok(_) => crate::shared_defs::REMEMBER_INTRODUCED.store(true, Relaxed),
+        Err(e) => ui::debug(&format!("send: could not record the introduction of '{name}': {e:#}")),
+    }
+}
+
 /// The error for a stall ladder that ran out on the active link: once a
 /// channel was up, the receiver is unreachable after the time the link has
 /// been down (`send_liveness::ladder_exhausted_message`).
@@ -918,6 +934,11 @@ pub(crate) async fn send_cmd(
     // direct path between the offer and the receiver's read.
     let mut remember_offer: Option<(String, String)> = None;
     let mut remember_acked = false;
+    // The receiver proves its device key for the remember (our challenge, sent
+    // with the offer): the nonce, then the key, then the introduction.
+    let mut remember_nonce: Option<(String, [u8; 32])> = None;
+    let mut remember_key: Option<[u8; 32]> = None;
+    let mut remember_accepted = false;
     let mut remember_retry_at: Option<Instant> = None;
     let mut remember_retries = 0u8;
     // The transfer is allowed to offer once auth is settled: immediately for
@@ -2753,6 +2774,23 @@ pub(crate) async fn send_cmd(
                 // A browser's answer to the key challenge above: proven, the
                 // link comes up again and is offered to; anything else ends
                 // the send with nothing sent.
+                // The receiver's proof for the remember: its device key, to
+                // record the introduction under once it accepted.
+                Some("identity-expose") if remember_nonce.as_ref().is_some_and(|(p, _)| *p == pid) => {
+                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                        Some(p) => p.fingerprints().await,
+                        None => None,
+                    };
+                    let (_, nonce) = remember_nonce.clone().expect("checked");
+                    let own = crate::overlay::overlay_pubkey_bytes().ok();
+                    match filament_peerloop::recv::identity::check_expose(&v, &nonce, own, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                        Ok(cert) => {
+                            remember_key = Some(cert.device_pub);
+                            remember_introduce(remember_accepted, remember_key, remembered_as.as_deref());
+                        }
+                        Err(why) => ui::debug(&format!("send: the receiver's key proof for the remember refused: {why}")),
+                    }
+                }
                 Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
                     let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
                         Some(p) => p.fingerprints().await,
@@ -2941,6 +2979,8 @@ pub(crate) async fn send_cmd(
                                 &n,
                             ));
                         } else {
+                            remember_accepted = true;
+                            remember_introduce(remember_accepted, remember_key, remembered_as.as_deref());
                             ui::say(&conn.roster(
                                 &pid,
                                 ui::glyph_ok(),
@@ -3034,6 +3074,20 @@ pub(crate) async fn send_cmd(
                             let sec = crate::fresh_secret();
                             let handed = offer_pair_keep(&conn, &pid, &sec).await;
                             if handed {
+                                // Ask the receiver to prove its device key: the
+                                // remember records an introduction of that key.
+                                if let (Some(t), Ok(own)) = (conn.transport_of(&pid), crate::overlay::overlay_pubkey_bytes()) {
+                                    let mut nonce = [0u8; 32];
+                                    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).ok();
+                                    let _ = t
+                                        .send_control(&json!({
+                                            "type": "identity-nonce-challenge",
+                                            "nonce": hex::encode(nonce),
+                                            "receiver_device_pub": hex::encode(own),
+                                        }))
+                                        .await;
+                                    remember_nonce = Some((pid.clone(), nonce));
+                                }
                                 // A NEW record, suffixed when <name> is taken: a
                                 // remember never re-keys an existing device (C1).
                                 let stored = crate::devices_store(name, &sec)?;
