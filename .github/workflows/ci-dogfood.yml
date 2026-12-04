@@ -52,11 +52,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WORKER_MODE: ${{ inputs.worker_minutes }}
+          # Repository variable. When set, leases use that publish-edge run's
+          # binary instead of the newest one (held across an enrolment change).
+          EDGE_PIN_RUN: ${{ vars.TUNLION_EDGE_PIN_RUN }}
         run: |
           set -euo pipefail
           echo "WORK=$RUNNER_TEMP/tunlion-work" >> "$GITHUB_ENV"
           api="repos/${GITHUB_REPOSITORY}/actions"
-          run=$(gh api "$api/workflows/publish-edge.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          if [ -n "${EDGE_PIN_RUN:-}" ]; then
+            run="$EDGE_PIN_RUN"
+            echo "::notice::publish-edge pinned to run $run by TUNLION_EDGE_PIN_RUN"
+          else
+            run=$(gh api "$api/workflows/publish-edge.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          fi
           if [ -z "${run:-}" ] || [ "$run" = "null" ]; then
             echo "::error::no successful publish-edge run on main: dispatch one, or push a cli/crates change"
             exit 6
