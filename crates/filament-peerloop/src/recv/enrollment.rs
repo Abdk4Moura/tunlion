@@ -414,6 +414,19 @@ impl EnrollmentService {
                         return;
                     }
                 }
+                // The introduction, in the access store, as a pairing records
+                // it: a `Pair` for the joiner's key and, under it, a grant for
+                // each capability the invitation carries that names one,
+                // ending with the access it gives. Without it the engine
+                // counts nothing for the joiner (fail closed: no join).
+                let verbs: Vec<tunlion_access::Verb> =
+                    ak.caps.iter().filter_map(|c| crate::access_gate::verb_of_request(c)).collect();
+                if let Err(error) = crate::access_gate::introduce_as(self.store.root(), &self.overlay, device_pub, access_end, &verbs) {
+                    self.log.debug(&format!("enroll response: could not record the introduction: {error}"));
+                    let _ = self.store.devices_remove(&stored_name);
+                    self.deny(&t, "enrollment denied").await;
+                    return;
+                }
                 if persistent
                     && self.store.invitee_kind(&hex::encode(enroll_pub)).as_deref()
                         == Some("person")
@@ -630,6 +643,17 @@ pub fn persist_join_ack(
             &ceiling,
             IntroScope::Device.to_byte(),
         )?;
+        // The introduction, in the access store, as a pairing records it: a
+        // `Pair` for the inviter's device key and, under it, the default grant
+        // (files), ending with the invitation's access. Signed with this
+        // device's key, which must be the one the certificate names.
+        let key = crate::recv::store::OverlayKey::new(store.root().join("overlay.ed25519"));
+        if key.path().exists() && key.public_key_bytes().ok() == Some(*overlay_pub) {
+            crate::access_gate::introduce_as(store.root(), &key, owner_cert.device_pub, expires, &[tunlion_access::Verb::Files])
+                .map_err(|e| anyhow::anyhow!("could not record the introduction in the access store: {e}"))?;
+        } else {
+            bail!("this device's key is not the one the join certificate names; nothing was recorded for the introduction");
+        }
         // Fleet rendezvous is optional (an older owner, or a non-persistent
         // join). Its absence is not a failed join; a malformed value is ignored
         // exactly as before.
@@ -747,7 +771,15 @@ mod tests {
         path
     }
 
-    fn join_fixture(label: &str) -> ([u8; 32], Invitation, Value, Value, [u8; 32]) {
+    /// A joiner's config dir holding its device key, and that key.
+    fn joiner_root(label: &str) -> (std::path::PathBuf, [u8; 32]) {
+        let root = temp_root(label);
+        let key = crate::recv::store::OverlayKey::new(root.join("overlay.ed25519"));
+        let public = key.public_key_bytes().unwrap();
+        (root, public)
+    }
+
+    fn join_fixture(label: &str) -> ([u8; 32], Invitation, Value, Value, [u8; 32], std::path::PathBuf) {
         use ring::rand::{SecureRandom, SystemRandom};
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let owner_root = temp_root(&format!("{label}-owner"));
@@ -766,8 +798,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let mut joiner_pub = [0u8; 32];
-        SystemRandom::new().fill(&mut joiner_pub).unwrap();
+        let (joiner_dir, joiner_pub) = joiner_root(&format!("{label}-joiner"));
         let mut owner_device_pub = [0u8; 32];
         SystemRandom::new().fill(&mut owner_device_pub).unwrap();
         let local_cert = DeviceCert::certify(&owner, joiner_pub, now, 3600).unwrap();
@@ -783,13 +814,12 @@ mod tests {
             "owner_cert": owner_cert.to_json(),
             "cap_ops": [],
         });
-        (joiner_pub, invitation, ack, owner_cert.to_json(), owner.public_key_bytes())
+        (joiner_pub, invitation, ack, owner_cert.to_json(), owner.public_key_bytes(), joiner_dir)
     }
 
     #[test]
     fn a_join_ack_stores_the_signed_ceiling_and_writes_the_cert_last() {
-        let (joiner_pub, invitation, ack, _owner_cert, _owner_pub) = join_fixture("good");
-        let root = temp_root("good-joiner");
+        let (joiner_pub, invitation, ack, owner_cert, _owner_pub, root) = join_fixture("good");
         let store = DeviceStore::open(&root);
         let name = persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
         assert_eq!(name, "beta");
@@ -803,6 +833,16 @@ mod tests {
             json!(invitation.scoped_caps()),
             "the stored ceiling is the signed one, not a transfer-only literal"
         );
+        // The join records the introduction the engine counts: the inviter's
+        // device may send files here until the invitation's access ends; it
+        // was granted nothing else.
+        let inviter = DeviceCert::from_json(&owner_cert).unwrap().device_pub;
+        let ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
+        let ask = |v| crate::access_gate::decide_in(ps.store(), ps.local_state(), &joiner_pub, &inviter, &crate::access_gate::use_ask(v), now_secs());
+        let files = ask(tunlion_access::Verb::Files);
+        assert!(files.allowed, "{files:?}");
+        assert_eq!(files.until, Some(invitation.expires));
+        assert!(!ask(tunlion_access::Verb::Shell).allowed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -825,7 +865,7 @@ mod tests {
             vec!["10.2.0.0/16".into()],
         )
         .unwrap();
-        let joiner_pub = [5u8; 32];
+        let (root, joiner_pub) = joiner_root("route-joiner");
         let local_cert = DeviceCert::certify(&owner, joiner_pub, now, 3600).unwrap();
         let owner_cert = DeviceCert::certify(&owner, [6u8; 32], now, 3600).unwrap();
         let ack = json!({
@@ -838,7 +878,6 @@ mod tests {
             "device_cert": local_cert.to_json(),
             "owner_cert": owner_cert.to_json(),
         });
-        let root = temp_root("route-joiner");
         let store = DeviceStore::open(&root);
         persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
         assert_eq!(
@@ -850,9 +889,8 @@ mod tests {
 
     #[test]
     fn a_changed_signed_bound_is_refused_before_the_local_certificate() {
-        let (joiner_pub, invitation, mut ack, _owner_cert, _owner_pub) = join_fixture("bound");
+        let (joiner_pub, invitation, mut ack, _owner_cert, _owner_pub, root) = join_fixture("bound");
         ack["ceiling"] = json!(["transfer"]);
-        let root = temp_root("bound-joiner");
         let store = DeviceStore::open(&root);
         let error = persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap_err();
         assert!(error.to_string().contains("changed a signed principal bound"), "{error:#}");
@@ -863,7 +901,7 @@ mod tests {
 
     #[test]
     fn a_foreign_owner_certificate_cannot_carry_this_invitation() {
-        let (joiner_pub, invitation, mut ack, _owner_cert, _owner_pub) = join_fixture("foreign");
+        let (joiner_pub, invitation, mut ack, _owner_cert, _owner_pub, root) = join_fixture("foreign");
         use ring::rand::{SecureRandom, SystemRandom};
         use ring::signature::Ed25519KeyPair;
         let mut seed = [0u8; 32];
@@ -877,7 +915,6 @@ mod tests {
         let mut cert_json = ack["owner_cert"].clone();
         cert_json["userPub"] = json!(hex::encode(mallory_pub));
         ack["owner_cert"] = cert_json;
-        let root = temp_root("foreign-joiner");
         let store = DeviceStore::open(&root);
         assert!(persist_join_ack(&store, &joiner_pub, &invitation, &ack).is_err());
         assert!(!store.local_device_cert_path().exists());
