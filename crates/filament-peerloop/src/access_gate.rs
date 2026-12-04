@@ -467,7 +467,8 @@ pub fn grant_here_in(
 /// until `until` and, made under it, a grant on this device for each of
 /// `verbs`, ending with it. A new introduction starts with only these: a
 /// grant made under an earlier pair of the same key is not carried over, and
-/// the engine never counts it under this one. Returns the pair's hash.
+/// the engine never counts it under this one. Returns the pair's hash and
+/// each grant's, so they can be named (a revoke names a grant's hash).
 pub fn introduce_in(
     ps: &mut PersistentAccessStore,
     self_key: DeviceKey,
@@ -475,7 +476,7 @@ pub fn introduce_in(
     subject: DeviceKey,
     until: u64,
     verbs: &[Verb],
-) -> Result<tunlion_objects::Hash, String> {
+) -> Result<(tunlion_objects::Hash, Vec<(Verb, tunlion_objects::Hash)>), String> {
     if subject == self_key {
         return Err("a device does not pair itself".into());
     }
@@ -486,13 +487,15 @@ pub fn introduce_in(
     )?;
     let hash = pair.hash();
     ps.insert_signed(&pair).map_err(|e| e.to_string())?;
+    let mut grants = Vec::with_capacity(verbs.len());
     for verb in verbs {
         let mut grant = here_grant(self_key, subject, *verb, Some(until));
         grant.intro = Some(hash);
         let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
         ps.insert_signed(&signed).map_err(|e| e.to_string())?;
+        grants.push((*verb, signed.hash()));
     }
-    Ok(hash)
+    Ok((hash, grants))
 }
 
 /// Revoke every grant this device signed on itself to `subject` for `verb`.
@@ -990,7 +993,7 @@ mod introduction_tests {
             PersistentAccessStore::open(&self.dir).unwrap()
         }
         fn introduce(&self, subject: DeviceKey, until: u64, verbs: &[Verb]) -> tunlion_objects::Hash {
-            introduce_in(&mut self.store(), self.me, &self.sign(), subject, until, verbs).unwrap()
+            introduce_in(&mut self.store(), self.me, &self.sign(), subject, until, verbs).unwrap().0
         }
         /// A grant this device signs by hand (an older build, or a bug), made
         /// under `intro` with its own `until`.

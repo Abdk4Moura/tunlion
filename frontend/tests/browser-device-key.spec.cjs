@@ -26,8 +26,10 @@
 //       pairing's --expires with an ended reason
 //   D3  cleared IndexedDB: the old pair secret alone opens nothing (no key);
 //       pairing again starts with only the new grants (files yes, shell no)
-//   D4  a revoked key (frozen with owner proof): files allowed before
-//       (control), refused with "freeze" after
+//   D4  a revoked grant (Revoke with owner proof, naming the files grant
+//       the pairing made): files allowed before (control), refused after
+//   D5  a frozen device (Freeze with owner proof): files allowed before
+//       (control), files and shell refused after
 //
 //   TUNLION_BIN=... node frontend/tests/browser-device-key.spec.cjs
 //   BDK_OUT=<dir> keeps screenshots, logs and results.json there.
@@ -78,7 +80,14 @@ function finish(code) {
   for (const p of procs) { try { p.kill('SIGKILL'); } catch {} }
   process.exit(code);
 }
-function fail(m) { record('fatal', false, m); finish(1); }
+const allLogs = [];
+let lastPage = null;
+async function fail(m) {
+  record('fatal', false, m);
+  try { fs.writeFileSync(path.join(OUT, 'tab-console.log'), allLogs.join('\n')); } catch {}
+  try { if (lastPage) { await lastPage.screenshot({ path: path.join(OUT, 'fatal.png') }); fs.writeFileSync(path.join(OUT, 'fatal-page.txt'), await lastPage.evaluate(() => document.body.innerText)); } } catch {}
+  finish(1);
+}
 function cli(args, extra = {}, input) {
   const r = spawnSync(BIN, args, { env: { ...CLI_ENV, ...extra }, encoding: 'utf8', timeout: 60000, input });
   return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
@@ -110,11 +119,13 @@ async function waitFor(fn, ms, step = 300) {
 
 // `tunlion add` in a pty; resolves with {code, done} where done() waits for its exit.
 let addN = 0;
-async function startAdd(args) {
+async function startAdd(args, extraEnv = {}) {
   const n = ++addN;
   const log = path.join(W, `add-${n}.log`);
   const codeFile = path.join(W, `code-${n}`);
-  const p = spawn(PY, [path.join(__dirname, 'ptydrive.py'), log, codeFile, '--', BIN, 'add', '--server', BASE, ...args], { env: CLI_ENV, stdio: 'ignore' });
+  // Chosen words, as a person types them: the code screen then shows the code.
+  const words = `violet-harbor-${['ghi', 'jkl', 'ghk', 'hij', 'kjl', 'lkg', 'gjk'][n % 7]}`;
+  const p = spawn(PY, [path.join(__dirname, 'ptydrive.py'), log, codeFile, '--', BIN, 'add', '--server', BASE, '--word', words, ...args], { env: { ...CLI_ENV, ...extraEnv }, stdio: 'ignore' });
   procs.push(p);
   let exit = null;
   p.on('exit', (c) => { exit = c; });
@@ -139,8 +150,9 @@ async function newContext(browser, viewport, name) {
 
 async function openPage(ctx, url, logs) {
   const page = await ctx.newPage();
-  page.on('console', (m) => logs.push(`${Date.now()} ${m.type()} ${m.text()}`));
-  page.on('pageerror', (e) => logs.push(`${Date.now()} pageerror ${e}`));
+  lastPage = page;
+  page.on('console', (m) => { const l = `${Date.now()} ${m.type()} ${m.text()}`; logs.push(l); allLogs.push(l); });
+  page.on('pageerror', (e) => { const l = `${Date.now()} pageerror ${e}`; logs.push(l); allLogs.push(l); });
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   return page;
 }
@@ -196,21 +208,33 @@ async function waitOnline(page, name, ms = 60000) {
 // daemon's host, and report whether the file appeared (the shell really ran)
 // and what the terminal showed.
 let shellN = 0;
+async function closeShell(page, name) {
+  for (const label of [`close the shell on ${name}`, `end the shell on ${name}`]) {
+    const b = page.getByRole('button', { name: label });
+    if (await b.count()) { await b.first().click({ timeout: 5000 }).catch(() => {}); await sleep(500); }
+    if (!(await page.locator('[data-testid="terminal-overlay"], [data-testid="term-host"]').count())) return;
+  }
+}
 async function tryShell(page, name, ms = 20000) {
   const n = ++shellN;
   const marker = path.join(PROOF, `shell-${n}`);
-  await row(page, name).getByRole('button', { name: `open a shell on ${name}` }).click();
+  await closeShell(page, name);
+  await row(page, name).getByRole('button', { name: `open a shell on ${name}` }).click({ timeout: 15000 });
   const host = page.locator('[data-testid="term-host"]').first();
   await host.waitFor({ timeout: 15000 });
-  await sleep(1500);
+  const rows = page.locator('.xterm-rows').first();
+  // Type only once the shell has printed its prompt (or the open was refused).
+  await waitFor(async () => /[$#] *$|refused|ask/im.test(await rows.innerText().catch(() => '')) || (await page.getByTestId('ask-panel').count()) > 0, 10000, 300);
   await host.click();
-  await page.keyboard.type(`echo bdk-$((6*7)) > ${marker}\n`, { delay: 5 });
+  await page.keyboard.press('Control+C');
+  await sleep(300);
+  await page.keyboard.type(`echo bdk-$((6*7)) > ${marker}`, { delay: 40 });
+  await page.keyboard.press('Enter');
   const ran = await waitFor(() => readOr(marker).trim() === 'bdk-42', ms, 300);
-  const text = await page.locator('.xterm-rows').first().innerText().catch(() => '');
+  const text = await rows.innerText().catch(() => '');
   const ask = await page.getByTestId('ask-panel').count();
   await page.keyboard.press('Escape').catch(() => {});
-  const close = page.getByRole('button', { name: `close the shell on ${name}` });
-  if (await close.count()) await close.first().click().catch(() => {});
+  await closeShell(page, name);
   return { ran: !!ran, text: text.replace(/\s+/g, ' ').slice(-300), ask: ask > 0 };
 }
 
@@ -276,8 +300,14 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   record('A3 file browser -> daemon lands', await trySend(page, daemonName), `drop ${DROP}`);
   const outFile = path.join(W, 'to-browser.txt');
   fs.writeFileSync(outFile, 'hello browser ' + Date.now());
-  const dl = page.waitForEvent('download', { timeout: 30000 }).catch(() => null);
   const sent = cli(['send', outFile, '--to', browserA, '--server', BASE, '--timeout', '20']);
+  // A received file waits in the transfers list; the person saves it.
+  const save = page.getByRole('button', { name: 'Save' }).first();
+  const accept = page.getByRole('button', { name: 'Accept' }).first();
+  await waitFor(async () => (await save.count()) > 0 || (await accept.count()) > 0, 30000, 300);
+  if (!(await save.count()) && (await accept.count())) { await accept.click(); await waitFor(async () => (await save.count()) > 0, 30000, 300); }
+  const dl = page.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+  if (await save.count()) await save.click();
   const d = await dl;
   const got = d ? readOr(await d.path()) : '';
   record('A4 file daemon -> browser arrives', sent.code === 0 && got === readOr(outFile), `send exit ${sent.code}; browser got ${got ? got.length + ' bytes' : 'nothing'}${sent.code ? '; ' + sent.out.slice(-300) : ''}`);
@@ -302,7 +332,7 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
   // ---- D1 + A8: deep link on a phone, files only ------------------------------
   const ctxB = await newContext(browser, { width: 390, height: 844 }, 'Ben phone');
   const logsB = [];
-  const add2 = await startAdd([]);
+  const add2 = await startAdd([], { TUNLION_LOG: 'debug' });
   const pageB = await openPage(ctxB, `${BASE}/c/${add2.code}`, logsB);
   await pairInPage(pageB, add2.code, { viaLink: true });
   const add2Exit = await add2.done();
@@ -363,23 +393,31 @@ const gateLines = (from) => upLog().slice(from).split('\n').filter((l) => /trans
     files4 && !shell4.ran,
     `files ${files4}; shell ${shell4.ran}; terminal "${shell4.text}"; daemon ${JSON.stringify(gateLines(offA2))}`);
 
-  // ---- D4: a revoked key (frozen with owner proof) -----------------------------
-  // Control first: ctxB's files land. Then the owner freezes its key.
-  const offD = upLog().length;
-  const ctl = await trySend(pageB, daemonName);
+  // ---- D4 + D5: a revoked grant and a frozen device, with owner proof ----------
+  // The daemon gets an owner (setup). Controls first: both browsers' files land.
   const setup = cli(['setup', '--posture', 'files', '--phrase-out', path.join(W, 'phrase.txt'), '--yes', '--json']);
-  const ctl2 = await trySend(pageB, daemonName);
-  const fz = cli(['pending', 'add', 'freeze', keyB.pub, '--json']);
-  const cf = cli(['pending', 'confirm', '--phrase-file', '-', '--yes', '--json'], {}, readOr(path.join(W, 'phrase.txt')));
+  const phrase = readOr(path.join(W, 'phrase.txt'));
+  const ctlB = await trySend(pageB, daemonName);
+  const ctlA = await trySend(page, repaired || daemonName);
+  const filesGrantB = (/pair: recorded pair [0-9a-f]+ and grants .*?files=([0-9a-f]{64})/.exec(add2.log()) || [])[1];
+  const rv = filesGrantB ? cli(['pending', 'add', 'revoke', filesGrantB, '--json']) : { code: -1, out: 'no grant hash in the add log' };
+  const rc1 = cli(['pending', 'confirm', '--phrase-file', '-', '--yes', '--json'], {}, phrase);
   await sleep(3000);
-  await pageB.reload({ waitUntil: 'domcontentloaded' });
-  await sleep(8000);
-  const offD2 = upLog().length;
-  const frozen = await trySend(pageB, daemonName, 15000);
-  record('D4 revoked (frozen) key: files before (control), refused after',
-    ctl && ctl2 && !frozen && setup.code === 0 && fz.code === 0 && cf.code === 0,
-    `before ${ctl}/${ctl2} (setup ${setup.code}); freeze ${fz.code}/${cf.code}; after ${frozen}; daemon ${JSON.stringify(gateLines(offD2))} ${setup.code ? setup.out.slice(-300) : ''}`);
-  void offD;
+  const offR = upLog().length;
+  const revoked = await trySend(pageB, daemonName, 15000);
+  record('D4 revoked grant: files before (control), refused after',
+    setup.code === 0 && ctlB && !revoked && rv.code === 0 && rc1.code === 0,
+    `setup ${setup.code}; before ${ctlB}; revoke ${rv.code}/${rc1.code} (${filesGrantB || 'no hash'}); after ${revoked}; daemon ${JSON.stringify(gateLines(offR))}${setup.code ? ' ' + setup.out.slice(-300) : ''}${rv.code ? ' ' + rv.out.slice(-300) : ''}`);
+  const fz = cli(['pending', 'add', 'freeze', key3.pub, '--json']);
+  const cf = cli(['pending', 'confirm', '--phrase-file', '-', '--yes', '--json'], {}, phrase);
+  await sleep(3000);
+  const offF = upLog().length;
+  const frozen = await trySend(page, repaired || daemonName, 15000);
+  const shellF = await tryShell(page, repaired || daemonName, 8000);
+  record('D5 frozen device: files before (control), refused after',
+    ctlA && !frozen && !shellF.ran && fz.code === 0 && cf.code === 0,
+    `before ${ctlA}; freeze ${fz.code}/${cf.code}; files after ${frozen}; shell after ${shellF.ran}; daemon ${JSON.stringify(gateLines(offF))}`);
+  await page.screenshot({ path: path.join(OUT, 'd5-frozen.png') });
 
   await browser.close();
   const failed = results.filter((r) => !r.pass);
