@@ -1909,6 +1909,97 @@ mod tests {
         }
     }
 
+    /// A host that decides from a real access store on disk (`TestMesh`),
+    /// with a short revocation tick and no certificate cut.
+    struct StoreHost {
+        dir: std::path::PathBuf,
+        me: [u8; 32],
+    }
+
+    #[async_trait]
+    impl HostServices for StoreHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> {
+            NoHost.settings_get_str(key)
+        }
+        fn devices_load(&self) -> Vec<(String, String)> {
+            NoHost.devices_load()
+        }
+        fn is_self_uid(&self, my_uid: &str, peer_uid: Option<&str>) -> bool {
+            NoHost.is_self_uid(my_uid, peer_uid)
+        }
+        fn rejoin_unwarned(&self) -> Duration {
+            NoHost.rejoin_unwarned()
+        }
+        fn relay_banner(&self) -> String {
+            NoHost.relay_banner()
+        }
+        fn relay_forbidden(&self) -> bool {
+            NoHost.relay_forbidden()
+        }
+        fn channel_of(&self, secret: &str) -> String {
+            NoHost.channel_of(secret)
+        }
+        fn roster_snapshot_json(&self) -> Option<String> {
+            NoHost.roster_snapshot_json()
+        }
+        fn fleet_rv_present(&self) -> bool {
+            false
+        }
+        fn config_dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+            Some(self.me)
+        }
+        fn now_secs(&self) -> u64 {
+            crate::access_store::now_utc_secs()
+        }
+        fn revoke_recheck_interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+        fn live_session_cut(&self, _idev: Option<&[u8; 32]>) -> Option<crate::host::LiveCut> {
+            None
+        }
+    }
+
+    /// A live L2 stream (a forward, an ssh tunnel) is re-asked on every
+    /// revocation tick: it runs while its grant holds and ends, with the
+    /// engine's refusal, once the grant is revoked. Before, nothing pinned this:
+    /// a `serve_stream` that stopped passing `recheck` on compiled and passed.
+    #[tokio::test]
+    async fn a_live_stream_ends_when_its_grant_is_revoked() {
+        const ME: [u8; 32] = [0x61; 32];
+        const PEER: [u8; 32] = [0x62; 32];
+        let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
+        let grant = mesh.grant(PEER, tunlion_objects::Verb::Shell);
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(StoreHost { dir: mesh.dir.clone(), me: ME }));
+        let sid = L2_SID_BASE | 31;
+        let rx = mux.register(sid).await.unwrap();
+        let (_client, socket) = tokio::io::duplex(64);
+        let recheck = Some(StreamRecheck {
+            cache: crate::access_store::SharedAccessStore::new(),
+            ask: crate::access_gate::use_ask(tunlion_access::Verb::Shell),
+            what: "shell",
+        });
+        let serve = tokio::spawn(serve_stream(mux.clone(), sid, socket, rx, true, None, Some(PEER), recheck));
+        // Many ticks with the grant in place: the stream keeps running.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!serve.is_finished(), "a stream whose grant holds ended");
+        mesh.owner(tunlion_objects::Object::Revoke { grant });
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("a stream whose grant was revoked kept running")
+            .unwrap();
+        let controls = t.controls.lock().unwrap();
+        assert!(
+            controls.iter().any(|v| v["type"] == "l2-close"
+                && v["sid"] == sid
+                && v["err"].as_str().is_some_and(|e| !e.is_empty())),
+            "the close carries the refusal: {controls:?}"
+        );
+    }
+
     #[tokio::test]
     async fn simultaneous_muxes_recheck_live_sessions_with_their_own_hosts() {
         let ta = MockTransport::new();
