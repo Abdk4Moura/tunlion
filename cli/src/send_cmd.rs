@@ -1069,6 +1069,12 @@ pub(crate) async fn send_cmd(
     let identity = crate::identity_lifecycle::service_with_log(Arc::new(
         crate::host_impl::CliLog,
     ));
+    // A known device whose key proves itself (a browser) is sent to only on a
+    // link that proved that key: the pair secret that finds it is readable by
+    // its page, the key is not.
+    let mut key_gate = known_target.as_ref().and_then(|(n, _)| {
+        filament_peerloop::send::engine::KeyGate::for_record(crate::host_impl::cli_host().as_ref(), n)
+    });
 
     loop {
         conn.pump_builds();
@@ -2528,6 +2534,15 @@ pub(crate) async fn send_cmd(
                             ));
                         }
                     }
+                    if let Some(gate) = key_gate.as_mut() {
+                        if !gate.proven_on(&pid) {
+                            if let Some(challenge) = gate.challenge(&pid) {
+                                let _ = t.send_control(&challenge).await;
+                            }
+                            ui::debug(&format!("send: waiting for {pid} to prove the device key it was paired with"));
+                            continue;
+                        }
+                    }
                     // Everything unfinished is offered again below, so it will be
                     // streamed again from the receiver's offset: its delivery-ack
                     // wait starts over, instead of inheriting a window that ran
@@ -2728,6 +2743,31 @@ pub(crate) async fn send_cmd(
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
                         respond_to_identity_challenge(&identity, &t, &v).await;
+                    }
+                }
+                // A browser's answer to the key challenge above: proven, the
+                // link comes up again and is offered to; anything else ends
+                // the send with nothing sent.
+                Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
+                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                        Some(p) => p.fingerprints().await,
+                        None => None,
+                    };
+                    let gate = key_gate.as_mut().expect("checked");
+                    match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                        filament_peerloop::send::engine::KeyAnswer::Proven => {
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
+                            }
+                        }
+                        filament_peerloop::send::engine::KeyAnswer::Refused(why) => {
+                            ui::clear_sticky();
+                            return Err(crate::exit_codes::err(
+                                crate::exit_codes::ExitKind::Denied,
+                                format!("nothing was sent: {peer_label} did not prove the device key it was paired with ({why}). Pair it again"),
+                            ));
+                        }
+                        filament_peerloop::send::engine::KeyAnswer::Ignored => {}
                     }
                 }
                 // Enroller receives the daemon's nonce challenge — build
