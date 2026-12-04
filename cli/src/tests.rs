@@ -6416,7 +6416,14 @@ fn handshake_data_is_read_only_on_established_connections() {
                 let text = std::fs::read_to_string(&p).unwrap();
                 for (i, line) in text.lines().enumerate() {
                     if line.contains(&needle) && !line.trim_start().starts_with("//") {
-                        sites.push(format!("{}:{}", p.strip_prefix(&root).unwrap().display(), i + 1));
+                        // `/` on every platform, so the list below matches on Windows.
+                        let rel: Vec<String> = p
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect();
+                        sites.push(format!("{}:{}", rel.join("/"), i + 1));
                     }
                 }
             }
