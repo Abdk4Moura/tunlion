@@ -42,6 +42,9 @@ component FocusRing inherits Rectangle {
 // The mark: an arch with the accent door.
 export component Mark inherits Rectangle {
     in property <length> size: 20px;
+    // Waiting: the door pulses (the only animation), unless Motion.still.
+    in property <bool> pulse: false;
+    property <bool> moving: pulse && !Motion.still;
     width: size;
     height: size;
     accessible-role: none;
@@ -61,7 +64,77 @@ export component Mark inherits Rectangle {
         width: root.size * 18 / 80;
         height: root.size * 38 / 80;
         background: Theme.acc;
+        opacity: root.moving ? 0.25 + 0.75 * abs(sin(animation-tick() / 1600ms * 360deg)) : 1;
     }
+}
+
+// The end of something, in the accent: "until 18:00" (tabular figures).
+export component Chip inherits Rectangle {
+    in property <string> text;
+    height: 17px;
+    width: t.preferred-width + 2 * Space.s4 + 2px;
+    border-radius: Radius.badge;
+    border-width: 1px;
+    border-color: Theme.acc;
+    accessible-role: AccessibleRole.text;
+    accessible-label: text;
+    t := Text {
+        text: root.text;
+        font-size: TypeSize.label;
+        font-weight: 600;
+        color: Theme.acc;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A stroked icon on a 16 x 16 grid: SVG path commands, drawn as a vector
+// (never a font glyph), in the colour given.
+export component Icon inherits Rectangle {
+    in property <string> commands;
+    in property <length> size: 14px;
+    in property <color> tone: Theme.ink;
+    // Filled shapes (the overflow dots) rather than strokes.
+    in property <bool> filled;
+    width: size;
+    height: size;
+    accessible-role: none;
+    Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.commands;
+        stroke: root.filled ? transparent : root.tone;
+        stroke-width: 1.5px;
+        fill: root.filled ? root.tone : transparent;
+    }
+}
+
+// The icons, as path commands.
+export global Icons {
+    out property <string> shell: "M 3 4.5 L 6.5 8 L 3 11.5 M 8.5 12 L 13 12";
+    out property <string> send: "M 8 13 L 8 3 M 4 7 L 8 3 L 12 7";
+    out property <string> folder: "M 2 4 L 6 4 L 7.5 5.5 L 14 5.5 L 14 12.5 L 2 12.5 Z";
+    out property <string> search: "M 7 11.5 A 4.5 4.5 0 1 0 7 2.5 A 4.5 4.5 0 0 0 7 11.5 Z M 10.3 10.3 L 14 14";
+    out property <string> chev-right: "M 6 4 L 10 8 L 6 12";
+    out property <string> chev-down: "M 4 6 L 8 10 L 12 6";
+    out property <string> person: "M 8 7.5 A 2.5 2.5 0 1 0 8 2.5 A 2.5 2.5 0 0 0 8 7.5 Z M 3 13.5 C 3.8 11.1 5.8 10 8 10 C 10.2 10 12.2 11.1 13 13.5";
+    out property <string> warn: "M 8 2.5 L 14 13 L 2 13 Z M 8 6.8 L 8 9.8 M 8 11.3 L 8 11.5";
+    out property <string> copy: "M 5.5 5.5 L 12.5 5.5 L 12.5 12.5 L 5.5 12.5 Z M 3.5 10.5 L 3.5 3.5 L 10.5 3.5";
+    out property <string> touch: "M 4 10 L 4 7.5 A 4 4 0 0 1 12 7.5 L 12 9 M 6 12 L 6 7.5 A 2 2 0 0 1 10 7.5 L 10 12 M 8 7.5 L 8 12.5";
+    out property <string> add: "M 6.5 7.5 A 2.3 2.3 0 1 0 6.5 2.9 A 2.3 2.3 0 0 0 6.5 7.5 Z M 2 13.5 C 2.6 11.3 4.4 10.2 6.5 10.2 C 8.6 10.2 10.4 11.3 11 13.5 M 12.5 5 L 12.5 9 M 10.5 7 L 14.5 7";
+    out property <string> code: "M 2.5 5.5 L 13.5 5.5 L 13.5 10.5 L 2.5 10.5 Z M 5 8 L 5.1 8 M 8 8 L 8.1 8 M 11 8 L 11.1 8";
+    out property <string> play: "M 5 3.5 L 12 8 L 5 12.5 Z";
+    // Filled: draw it with Icon's `filled`.
+    out property <string> dots: "M 2.2 8 A 1.3 1.3 0 1 0 4.8 8 A 1.3 1.3 0 1 0 2.2 8 Z M 6.7 8 A 1.3 1.3 0 1 0 9.3 8 A 1.3 1.3 0 1 0 6.7 8 Z M 11.2 8 A 1.3 1.3 0 1 0 13.8 8 A 1.3 1.3 0 1 0 11.2 8 Z";
+}
+
+// Motion: the one animation (the waiting pulse) stops while the window is
+// not focused, and with reduced motion (the OS's, or a headless render).
+export global Motion {
+    in property <bool> still: false;
 }
 
 export component Button inherits Rectangle {
@@ -71,11 +144,17 @@ export component Button inherits Rectangle {
     in property <string> spoken;
     in property <ButtonKind> kind: ButtonKind.secondary;
     in property <bool> enabled: true;
+    // A leading icon (Icons), or none.
+    in property <string> icon;
+    // The dialog's default button: the only kind Return presses. Space
+    // presses any focused button; Return never presses one that grants or
+    // destroys (Accept, End access), which is never a default.
+    in property <bool> is-default: false;
     callback clicked;
     property <bool> primary: kind == ButtonKind.primary;
     property <bool> quiet: kind == ButtonKind.quiet;
     height: Control.height;
-    min-width: label.preferred-width + (quiet ? 0px : 2 * Space.s12);
+    min-width: label.preferred-width + (icon != "" ? 14px + Space.s4 + 2px : 0px) + (quiet ? 0px : 2 * Space.s12);
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     border-radius: Radius.control;
@@ -91,14 +170,28 @@ export component Button inherits Rectangle {
             clicked();
         }
     }
-    label := Text {
-        text: root.text;
-        font-size: root.quiet ? TypeSize.small : TypeSize.body;
-        font-weight: root.primary ? 600 : 500;
-        color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
+    HorizontalLayout {
+        padding-left: root.quiet ? 0px : Space.s12;
+        padding-right: root.quiet ? 0px : Space.s12;
+        spacing: Space.s4 + 2px;
+        alignment: center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: root.icon;
+                filled: root.icon == Icons.dots;
+                tone: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+            }
+        }
+        label := Text {
+            text: root.text;
+            font-size: root.quiet ? TypeSize.small : TypeSize.body;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -114,7 +207,7 @@ export component Button inherits Rectangle {
         focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
-            if (e.text == " " || e.text == "\n") {
+            if (e.text == " " || (e.text == "\n" && root.is-default)) {
                 root.clicked();
                 return accept;
             }
@@ -528,6 +621,8 @@ export component NavItem inherits Rectangle {
     in property <bool> selected;
     // A count waits on the person (asks), so it is in the accent.
     in property <int> count: 0;
+    // Its key ("⌘,"), quiet, on the right.
+    in property <string> hint;
     callback clicked;
     height: Control.item-height;
     border-radius: Radius.control;
@@ -557,6 +652,12 @@ export component NavItem inherits Rectangle {
             font-size: TypeSize.small;
             font-weight: 600;
             color: Theme.acc;
+            vertical-alignment: center;
+            accessible-role: none;
+        }        if root.hint != "": Text {
+            text: root.hint;
+            font-size: TypeSize.label;
+            color: Theme.sub;
             vertical-alignment: center;
             accessible-role: none;
         }

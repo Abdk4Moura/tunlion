@@ -2019,7 +2019,7 @@ mod tests {
                 assert_eq!(r["group"], crate::set_menu::group_of(s.key), "{}", s.key);
             }
             let by = |k: &str| global.iter().find(|r| r["key"] == k).unwrap();
-            assert_eq!(by("shell")["kind"], "bool");
+            assert_eq!(by("auto-extract")["kind"], "bool");
             assert_eq!(by("relay")["choices"], json!(["auto", "always", "never"]));
             assert_eq!(by("verbosity")["kind"], "enum", "the menu's fixed words");
             assert_eq!(by("drop-dir")["kind"], "path");

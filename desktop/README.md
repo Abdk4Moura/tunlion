@@ -171,50 +171,60 @@ notifications do.
 
 ### The window (native)
 
-`tunlion-popover --window` is the app's own window, drawn natively with
-Slint. It is built to replace the webview for the dashboard: a sidebar and
-one raised panel, a list and its detail. Nothing opens it from the tray yet;
-"Open tunlion" still opens the dashboard as before, until the window has
-the dashboard's other views (codes and invitations, sharing, history).
+`tunlion-popover --window` is the app's window, drawn natively with Slint.
+Where it can run it takes the place of the web dashboard (the owner's
+decision, 2026-12-04): "Open tunlion", notification clicks and the
+popover's Details open it, on the screen they name. The browser stays for
+headless machines and for the screens the window does not have, which open
+there (codes, Rename, Lost or stolen, Fleet's Manage). The design is
+desktop-window-design.md with the owner's settled answers.
 
-- **One binary.** It is a mode of `tunlion-popover`, not a new program, so
-  the app ships one copy of Slint (the binary is mostly Slint), one entry
-  in every package and one signature, and `check-deps.py` keeps Slint in
-  that one crate.
+- **One binary.** A mode of `tunlion-popover`, so the app ships one copy of
+  Slint, one entry in every package and one signature.
 - **Data.** Only the CLI's `--json`, through the binary the tray chose
-  (#899): `set name`, `devices`, `requests`, `status` and `set`. Devices,
-  asks and recent activity are read again every 5 s. No daemon API, no
-  secret, no HTTP.
-- **Screens.**
-  - **Devices:** yours, then people and other devices, each online or
-    offline with its route (LAN, direct, relay) and what it may do here.
-  - **A device:** its facts and what it may do on this device, with when
-    that ends.
-  - **This device:** for each verb, who may (files, folders, shell, and
-    any route someone holds), and what happened lately.
-  - **Requests:** the popover's ask card (length, Decline, then Accept).
-    An answer reads the asks again and acts only on the same ask still
-    waiting (`common::answer::plan`, as the tray does for the popover).
-  - **Settings:** every key of `tunlion set`, with its value and where
-    it comes from (default, config, env), in the terminal menu's groups.
-    Connections and network are a press away. Each key opens an editor
-    for its kind: a switch, a select, or a field. "Use the default"
-    unsets it, and a key that takes `--peer` lists and edits each
-    device's own value. Changes run `set KEY [--peer D] -- VALUE` and
-    `set KEY --unset`; the line under the panel is what the CLI said,
-    including whether the running daemon applied it.
-- **Preview screens.** The access model's screens (docs/design-access.md)
-  are drawn and marked Preview: Who can do what, Pending changes, Owner
-  keys, Auth keys, a device's own rules, and the switch that turns a verb
-  off on this device. They read sample JSON
-  (`popover/fixtures/access-preview.json`, in the shape the coming
-  commands are expected to print) and their buttons do nothing. Each one
-  goes live when its command lands.
-- **Renders:** `tunlion-popover --window --png out.png --theme dark
-  --screen settings --open relay` draws a screen from
-  `popover/fixtures/window.json` with no display.
+  (#899): `set name`, `devices`, `devices NAME` (#964's view, where the CLI
+  has it), `requests` (with #964's signed requests), `status`, `set`,
+  `owner list`, `pending list`, `keys`, `reach`. No daemon API, no second
+  reader of tunlion's files, no signing of its own.
+- **Device-first.** The sidebar is the device list: Requests and Activity,
+  then this device pinned first, your devices, people, then Fleet (only on
+  a device that holds a live owner key) and Settings. Alphabetical; rows
+  never reorder on a poll. Status is words beside a dot ("online · via
+  relay", "offline · seen 3d ago"), never a button.
+- **A device's page** leads with its verbs: Open a shell (the system
+  terminal running `tl shell NAME`; the window never hosts a shell; the
+  browser's web shell when no terminal starts), Send files, Open folders
+  (`tl mount`, then the folder in Finder or Explorer). Then the plain lines
+  ("pop-os can use this Mac for: files, folders"; the other direction only
+  where `devices NAME --json` says it), a reachability sentence with Check
+  now (`reach --json`), recent activity, and Details folded away. A `⋯`
+  menu copies the CLI command for each verb.
+- **Requests** use the popover's ask card: a sentence ("pop-os asks to
+  open folders"), Decline, then Accept, whose button names the length.
+  Picking a length writes nothing; Return never presses Accept. "No end"
+  is two steps in place (the window only). An ask for another device names
+  the owner proof (Touch ID), which the window cannot give yet, so it says
+  so. Ending soon names only what ends, with Let it end and Extend.
+- **Settings** are seven curated rows (name, where received files go,
+  accept files without asking, unpack archives, start at login, open in the
+  browser or this window, connection), then Advanced: every key of
+  `tunlion set`, in the generic editor. "Accept files without asking"
+  (`auto-accept`) arrives with send-as-request; until then its row says so.
+- **Weight.** Pages are built only when shown. Polling is every 5 s while
+  focused, every 30 s when not, and stops while minimized; the one
+  animation (the waiting pulse) stops when unfocused. A read thread that
+  dies is reported and polling goes on.
+- **First run and first close** (Q6): the tray opens the popover once,
+  under its icon, with where tunlion lives; the window opens instead where
+  there is no tray. The first time the window closes, one note says tunlion
+  keeps running in the menu bar.
+- **Renders:** `tunlion-popover --window --png out.png --theme dark --state
+  A/relay` draws one of the design mockup's states from
+  `popover/fixtures/window.json`; `--window --states` lists them. States
+  whose command has not landed (send-as-request, Touch ID, codes made in
+  the window) need `--preview`, and their files say so.
 
-### Open the dashboard in my browser
+### Open tunlion in the browser
 
 With this setting on, "Open tunlion" (and every screen link) opens the
 127.0.0.1 page in the default browser instead of a webview:
@@ -242,8 +252,8 @@ With this setting on, "Open tunlion" (and every screen link) opens the
   pages. The popover is native (see above).
 - **When the child ends:** the app cannot see the tab close, so the child
   ends on the next open, on Quit, or after 30 minutes.
-- **Default:** ON on Linux, Windows and macOS. The window is one checkbox
-  away.
+- **Default:** OFF: the native window is the default where it runs. The
+  browser is one setting away (Settings, "Open tunlion in").
   - Browser mode adds the tray plus the dashboard child.
   - The same dashboard in a system webview window costs a lot more (see
     "Weight").
@@ -259,7 +269,7 @@ The menu is native, polled every 5 s while the app runs:
 - Devices and Ending soon submenus;
 - Send a file… and Make a code to share…, which open small windows;
 - Open tunlion, Start at login (on from the first launch, one opt-out),
-  Open the dashboard in my browser, Check for updates (not on .deb or
+  Open tunlion in the browser, Check for updates (not on .deb or
   .rpm), and Add tunlion to the command line;
 - Quit.
 
@@ -440,7 +450,7 @@ cd desktop
 cargo run -p tunlion-popover -- --ask 3 --at 900,40              # a live popover on this machine's asks
 cargo run -p tunlion-popover -- --png out.png --theme dark       # a headless render of fixture asks
 cargo run -p tunlion-popover -- --window                         # the app window, on this machine's tunlion
-cargo run -p tunlion-popover -- --window --png out.png --screen requests   # a headless render
+cargo run -p tunlion-popover -- --window --png out.png --state B/notif   # a headless render
 python3 scripts/popover_bench.py --direct target/release/tunlion-popover --idle-tray target/release/tunlion-tray --label dev
 ```
 

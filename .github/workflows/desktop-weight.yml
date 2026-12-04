@@ -71,23 +71,36 @@ jobs:
           $bin --png ../popover-renders/applied-dark.png --theme dark --status ok
           $bin --png ../popover-renders/gone-light.png --theme light --status gone --focus 6
           python3 scripts/check-renders.py ../popover-renders
-      # The native window, every screen, light and dark, from its fixture.
+      # The native window in every state of the design's mockup
+      # (window-mock/index.html), light and dark, from its fixture; the
+      # popover beside it in the B states. A state whose command has not
+      # landed renders with --preview and its file name says so.
       - name: Window renders, light and dark
         working-directory: desktop
         run: |
           set -euo pipefail
           mkdir -p ../window-renders
           bin=target/debug/tunlion-popover
-          for s in devices device this requests settings rules pending owner-keys auth-keys; do
+          $bin --window --states | while read -r st kind; do
+            name="${st//\//-}"
+            flag=""
+            if [ "$kind" = preview ]; then flag=--preview; name="$name-preview"; fi
+            case "$st" in C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode) name="sheet-$name" ;; esac
             for t in light dark; do
-              $bin --window --png "../window-renders/$s-$t.png" --theme "$t" --screen "$s"
+              TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
+              case "$st" in B/*)
+                pflag=""
+                case "$st" in B/files|B/touch) pflag=--preview ;; esac
+                TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
+              esac
             done
           done
-          $bin --window --png ../window-renders/setting-relay-light.png --theme light --screen settings --open relay
-          $bin --window --png ../window-renders/setting-relay-dark.png --theme dark --screen settings --open relay
-          $bin --window --png ../window-renders/setting-avoid-light.png --theme light --screen settings --open avoid
-          $bin --window --png ../window-renders/setting-avoid-dark.png --theme dark --screen settings --open avoid
+          for t in light dark; do
+            $bin --png "../popover-renders/pop-first-$t.png" --theme "$t" --state B/first
+            $bin --png "../popover-renders/pop-expect-preview-$t.png" --theme "$t" --state B/expect --preview
+          done
           python3 scripts/check-renders.py --window ../window-renders
+          python3 scripts/check-renders.py ../popover-renders
       - uses: actions/upload-artifact@v4
         if: always()
         with:

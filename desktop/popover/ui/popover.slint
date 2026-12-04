@@ -3,11 +3,11 @@
 // clicked one marked, a length select, Decline then Accept, Details, the
 // confirmation line, and a footer that opens the app's windows. Its tokens
 // and components are desktop/ui-slint's (`@tunlion`).
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motion, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
 
 // Rust reaches the theme (headless renders force light or dark) through
 // this file.
-export { Theme, Choice, AskRow }
+export { Theme, Choice, AskRow, Motion }
 
 export component Popover inherits Window {
     in property <string> me: "this device";
@@ -35,6 +35,12 @@ export component Popover inherits Window {
     in property <bool> demoted: false;
     // The scroll position that brings the clicked ask into view.
     in property <length> focus-y: 0px;
+    // The first run after install (the owner's Q6): where tunlion lives.
+    in-out property <bool> first;
+    // Receive now (expect mode, `tl receive`): 0 not available yet, 1
+    // available, 2 receiving until `receive-until`.
+    in property <int> receive;
+    in property <string> receive-until;
     out property <length> content-height: body.preferred-height;
 
     // By ask id, never by row index.
@@ -43,6 +49,7 @@ export component Popover inherits Window {
     callback decline-ask(int);
     // `window ROUTE`, `send` or `code`: the tray opens it.
     callback open-view(string);
+    callback receive-now();
     callback dismiss();
 
     title: "tunlion";
@@ -98,11 +105,6 @@ export component Popover inherits Window {
                                     horizontal-stretch: 1;
                                 }
                             }
-                            Text {
-                                text: "From the command line";
-                                font-size: TypeSize.small;
-                                color: Theme.sub;
-                            }
                         }
                         Text {
                             text: root.online;
@@ -110,6 +112,54 @@ export component Popover inherits Window {
                             color: Theme.sub;
                             vertical-alignment: center;
                             horizontal-alignment: right;
+                        }
+                    }
+                    if root.first: VerticalLayout {
+                        padding-top: 14px;
+                        padding-bottom: Space.s4;
+                        spacing: Space.s4;
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "tunlion is on.";
+                                font-weight: 600;
+                                color: Theme.ink;
+                            }
+                            Text {
+                                text: "It runs on " + root.me + ".";
+                                color: Theme.ink;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        Text {
+                            text: "It lives here in the menu bar. Asks from your devices show here and as a notification.";
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            padding-top: 6px;
+                            spacing: Space.s8;
+                            Button {
+                                text: "Open window";
+                                kind: ButtonKind.primary;
+                                clicked => {
+                                    root.first = false;
+                                    root.open-view("window");
+                                }
+                            }
+                            Button {
+                                text: "Done";
+                                is-default: true;
+                                clicked => {
+                                    root.first = false;
+                                    root.dismiss();
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
                     if root.phase == "loading": Text {
@@ -125,7 +175,7 @@ export component Popover inherits Window {
                         color: Theme.sub;
                         wrap: word-wrap;
                     }
-                    if root.phase == "ok" && root.asks.length == 0 && root.note == "": VerticalLayout {
+                    if root.phase == "ok" && !root.first && root.asks.length == 0 && root.note == "": VerticalLayout {
                         padding-top: Space.s16;
                         padding-bottom: Space.s4;
                         spacing: Space.s4;
@@ -150,7 +200,6 @@ export component Popover inherits Window {
                             accessible-label: "Waiting on you, " + root.waiting;
                             for a[i] in root.asks: AskCard {
                                 ask: a;
-                                me: root.me;
                                 pick(k) => {
                                     root.pick(a.id, k);
                                 }
@@ -161,7 +210,7 @@ export component Popover inherits Window {
                                     root.decline-ask(a.id);
                                 }
                                 details => {
-                                    root.open-view("window asks");
+                                    root.open-view("window ask=" + a.id);
                                 }
                             }
                         }
@@ -170,7 +219,7 @@ export component Popover inherits Window {
                             accessible-role: none;
                         }
                         Text {
-                            text: "Accept allows the length picked. No end is set in Details.";
+                            text: "Accept gives the length you pick. No end is set in the window.";
                             font-size: TypeSize.small;
                             color: Theme.sub;
                             wrap: word-wrap;
@@ -206,10 +255,19 @@ export component Popover inherits Window {
                         HorizontalLayout {
                             spacing: Space.s8;
                             Button {
-                                text: "Send a file…";
+                                text: "Send…";
                                 horizontal-stretch: 1;
                                 clicked => {
                                     root.open-view("send");
+                                }
+                            }
+                            Button {
+                                text: root.receive == 2 ? "Receiving" : "Receive now";
+                                spoken: root.receive == 0 ? "Receive now, not available yet" : root.receive == 2 ? "Receiving, until " + root.receive-until : "Receive now: for 10 minutes your devices' files land without asking";
+                                enabled: root.receive != 0;
+                                horizontal-stretch: 1;
+                                clicked => {
+                                    root.receive-now();
                                 }
                             }
                             Button {
@@ -217,6 +275,31 @@ export component Popover inherits Window {
                                 horizontal-stretch: 1;
                                 clicked => {
                                     root.open-view("code");
+                                }
+                            }
+                        }
+                        if root.receive == 2: HorizontalLayout {
+                            spacing: Space.s8;
+                            VerticalLayout {
+                                alignment: center;
+                                Mark {
+                                    size: 16px;
+                                    pulse: true;
+                                }
+                            }
+                            Text {
+                                text: "Ready to receive until " + root.receive-until + ". Your devices' files land without asking.";
+                                font-size: TypeSize.small;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                kind: ButtonKind.quiet;
+                                height: 20px;
+                                text: "Stop";
+                                clicked => {
+                                    root.receive-now();
                                 }
                             }
                         }

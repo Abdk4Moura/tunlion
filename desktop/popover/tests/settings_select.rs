@@ -34,7 +34,9 @@ fn key(ui: &pop::AppWindow, k: Key) {
 fn stepping_an_enum_select_writes_nothing_until_a_choice_or_save() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = pop::AppWindow::new().unwrap();
-    pop::window::fixture(&ui, "settings", Some("relay")).unwrap();
+    // Settings, with Advanced open and relay's editor open (the mockup's A/adv).
+    pop::window::fixture(&ui, "A/adv", false).unwrap();
+    ui.set_page_y(0.0);
     // Tall enough that the open editor is on screen for the clicks.
     ui.window().set_size(slint::LogicalSize::new(pop::window::WIDTH, 3000.0));
     ui.show().unwrap();

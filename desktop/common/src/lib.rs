@@ -398,6 +398,9 @@ pub struct Shared {
     /// file again first). None: the bundled one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<String>,
+    /// Start at login, as the tray last read it (None: not managed here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<bool>,
 }
 
 /// Preferences that outlive a run.
@@ -413,18 +416,21 @@ pub struct Prefs {
     pub no_tray_hint_seen: bool,
     #[serde(default)]
     pub last_update_check: u64,
-    /// "Open the dashboard in my browser". None means the platform default
+    /// "Open tunlion in the browser". None means the platform default
     /// (see `browser_mode`).
     #[serde(default)]
     pub open_in_browser: Option<bool>,
+    /// The first run's popover was shown (the owner's Q6: once, anchored to
+    /// the icon; the window instead where there is no tray).
+    #[serde(default)]
+    pub first_run_seen: bool,
 }
 
-/// Open the dashboard window in the default browser instead of a webview?
-/// ON by default on every OS (the reviewer's decision, from the first
-/// measurements). A system webview window costs far more private memory
-/// than the dashboard child that browser mode adds to a browser the person
-/// already runs. The window is always one checkbox away.
-pub const BROWSER_MODE_DEFAULT: bool = true;
+/// Open tunlion in the browser instead of the app's native window? OFF by
+/// default (the owner's Q1, 2026-12-04): the native window (Slint, 8 to 26
+/// MB) takes the place of the dashboard wherever it runs, and the browser
+/// stays for headless machines and the screens the window lacks.
+pub const BROWSER_MODE_DEFAULT: bool = false;
 
 pub fn browser_mode() -> bool {
     prefs().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT)
@@ -795,6 +801,14 @@ pub fn save_prefs(p: &Prefs) {
 /// secret: the tray owns the dashboard child.
 pub const OPEN_VIEW_REQUEST: &str = "open-view.request";
 
+/// The native window asks the tray to start tunlion (its "Start tunlion"
+/// banner) by creating this.
+pub const START_REQUEST: &str = "start.request";
+/// The native window changes one of the tray's settings by writing this,
+/// one line: `login on|off` or `window on|off` (open tunlion in this window
+/// rather than the browser). The tray applies it.
+pub const TRAY_SET_REQUEST: &str = "tray-set.request";
+
 /// The window process asks the tray to quit the whole app by creating this.
 pub const QUIT_REQUEST: &str = "quit.request";
 /// The tray asks the window process to close by itself (so its dashboard
@@ -999,11 +1013,10 @@ mod tests {
     }
 
     #[test]
-    fn browser_mode_defaults_are_pinned_per_os() {
-        // On for Linux, Windows and macOS alike, and a fresh profile follows it.
-        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-        assert!(BROWSER_MODE_DEFAULT);
-        assert_eq!(Prefs::default().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT), true);
+    fn the_native_window_is_the_default() {
+        // Off for Linux, Windows and macOS alike, and a fresh profile follows it.
+        assert!(!BROWSER_MODE_DEFAULT);
+        assert!(!Prefs::default().open_in_browser.unwrap_or(BROWSER_MODE_DEFAULT));
     }
 
     #[test]

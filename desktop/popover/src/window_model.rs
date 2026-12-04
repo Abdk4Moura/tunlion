@@ -1,19 +1,24 @@
-//! The app window's data as rows, pure, so it is tested here. Everything
-//! comes from the CLI's `--json`, through the same binary the tray runs:
+//! The app window's data as rows and sentences, pure, so it is tested here.
+//! Everything comes from the CLI's `--json`, through the same binary the
+//! tray runs:
 //! - `devices --json`: the devices, online or not, the held link's route
 //!   (`lan`, `direct`, `relay`), and what each may do on this device;
-//! - `status --json`: what happened lately (`recent`);
-//! - `requests --json`: the asks and what ends soon (the popover's rules,
-//!   `crate::model`);
-//! - `set --json`: every setting, its value and where it comes from, how to
-//!   edit it, and each device's own values.
+//! - `devices NAME --json` (#964): a device's own view, its lines of who may
+//!   do what there, its groups, whether it pauses outsiders;
+//! - `status --json`: whether tunlion runs, its version, what happened lately;
+//! - `requests --json`: the asks, the signed requests (#964,
+//!   `access_requests`) and what ends soon (`crate::model`);
+//! - `reach NAME --json`: Check now;
+//! - `owner list --json`, `pending list --json`, `keys --json`: the Fleet
+//!   page, read-only;
+//! - `set --json`: every setting, for the curated rows and Advanced.
 //!
-//! The access model's screens (owner keys, pending changes, auth keys, who
-//! can do what, a device's own rules) have no CLI yet. [`Preview`] reads them
-//! from sample JSON in the shape those commands are expected to print, and
-//! the window marks every such screen Preview.
+//! The words are the design's (desktop-window-design.md, section 3): "can
+//! use ... for", "via relay", "local", Accept, "Waiting for your OK", "Join
+//! keys". Nothing here runs a command or reads a file.
 
 use serde_json::Value;
+use tunlion_desktop_common::answer::cap_word;
 
 /// One device from `devices --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,7 +28,7 @@ pub struct Device {
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
     pub route: Option<String>,
-    /// FLEET, MESH, NEEDS REVIEW, PAIRED...
+    /// FLEET, MESH, NEEDS REVIEW, PAIRED, EXTERNAL, EPHEMERAL.
     pub tier: String,
     /// What it may do on this device now (the gate's effective set).
     pub caps: Vec<String>,
@@ -35,14 +40,16 @@ pub struct Device {
     /// active, expired, revoked...
     pub state: String,
     pub address: String,
+    /// Its name inside the owner's mesh (`dovm.lion`).
+    pub mesh: String,
     pub ephemeral: bool,
 }
 
-/// `devices --json` (`{"data":{"devices":[...]}}`, or a bare
-/// `{"devices":[...]}`).
+/// `devices --json` (`{"data":{"devices":[...]}}`).
 pub fn devices(v: &Value) -> Vec<Device> {
     let list = v.pointer("/data/devices").and_then(Value::as_array);
-    list.into_iter()
+    let mut out: Vec<Device> = list
+        .into_iter()
         .flatten()
         .filter_map(|d| {
             let name = d["name"].as_str()?.to_string();
@@ -60,34 +67,21 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 access_until: d["accessUntil"].as_u64(),
                 state: d["state"].as_str().unwrap_or("active").to_string(),
                 address: d["address"].as_str().unwrap_or_default().to_string(),
+                mesh: d["mesh"].as_str().unwrap_or_default().to_string(),
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
             })
         })
-        .collect()
+        .collect();
+    // Alphabetical and stable: rows never reorder on a poll, so the row
+    // under the pointer and the focus never move (design section 4).
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
 }
 
-/// Is it one of your own devices (enrolled in your fleet), rather than a
-/// person, a guest or a device under review? People are shown apart.
+/// One of your own devices (enrolled in your fleet, or on its roster),
+/// rather than a person: people are listed apart, with a person mark.
 pub fn is_mine(d: &Device) -> bool {
-    matches!(d.tier.as_str(), "FLEET" | "MESH" | "OWNER")
-}
-
-/// The quiet tag beside a device: what is off about it, in words. Empty for
-/// one of yours in good standing.
-pub fn tag(d: &Device) -> String {
-    if d.state != "active" && !d.state.is_empty() {
-        return d.state.clone();
-    }
-    match d.tier.as_str() {
-        "FLEET" | "MESH" | "OWNER" | "" => {
-            if d.ephemeral {
-                "ephemeral".into()
-            } else {
-                String::new()
-            }
-        }
-        t => t.to_lowercase(),
-    }
+    matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL")
 }
 
 /// "5m ago", "3h ago", "2d ago"; "just now" under a minute.
@@ -100,8 +94,18 @@ pub fn ago(secs: u64) -> String {
     }
 }
 
-/// "online · direct", "online", "offline · seen 3h ago", "offline", or
-/// "not seen here" for a device this one has never been in contact with.
+/// The route as people read it: "local", "direct", "via relay". "LAN"
+/// means nothing to a guest.
+pub fn route_word(r: &str) -> &str {
+    match r {
+        "lan" => "local",
+        "relay" => "via relay",
+        other => other,
+    }
+}
+
+/// The status in words, always beside the dot: "online · direct", "online
+/// · via relay", "offline · seen 3d ago", "not seen here".
 pub fn status_line(d: &Device, now: u64) -> String {
     match d.online {
         Some(true) => match d.route.as_deref() {
@@ -116,33 +120,36 @@ pub fn status_line(d: &Device, now: u64) -> String {
     }
 }
 
-/// The route as people read it: LAN, direct, relay.
-pub fn route_word(r: &str) -> &str {
-    match r {
-        "lan" => "LAN",
-        other => other,
+/// The sidebar row's right-hand word: the route, or when it was last seen.
+pub fn short_status(d: &Device, now: u64) -> String {
+    match d.online {
+        Some(true) => d.route.as_deref().map(route_word).unwrap_or("online").to_string(),
+        Some(false) => d.last_seen.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "offline".into()),
+        None => String::new(),
     }
 }
 
-/// A capability as a verb line: "Send files", "Open folders", "Open a shell".
-pub fn verb_line(cap: &str) -> String {
-    match cap {
-        "transfer" => "Send files".into(),
-        "mount" => "Open folders".into(),
-        "shell" => "Open a shell".into(),
-        _ => match cap.split_once(':') {
-            Some(("route", p)) => format!("Route {p}"),
-            _ => cap.into(),
-        },
+/// A device's caps in words: "files, folders", or "nothing".
+pub fn caps_words(caps: &[String]) -> String {
+    if caps.is_empty() {
+        return "nothing".into();
     }
+    sorted_caps(caps).iter().map(|c| cap_word(c)).collect::<Vec<_>>().join(", ")
 }
 
-/// A device's caps in words: "files, shell", or "nothing here".
-pub fn caps_words(d: &Device) -> String {
-    if d.caps.is_empty() {
-        return "nothing here".into();
-    }
-    d.caps.iter().map(|c| tunlion_desktop_common::answer::cap_word(c)).collect::<Vec<_>>().join(", ")
+/// The sidebar row's line: what it can do here ("files, folders here"),
+/// or "nothing here".
+pub fn row_line(d: &Device) -> String {
+    if d.caps.is_empty() { "nothing here".into() } else { format!("{} here", caps_words(&d.caps)) }
+}
+
+/// The order verbs are listed in.
+const VERBS: [&str; 4] = ["transfer", "mount", "shell", "connect"];
+
+fn sorted_caps(caps: &[String]) -> Vec<String> {
+    let mut c = caps.to_vec();
+    c.sort_by_key(|c| VERBS.iter().position(|v| v == c).unwrap_or(VERBS.len()));
+    c
 }
 
 /// When a capability of `d` ends: its own end, else the end of all its
@@ -151,98 +158,210 @@ pub fn cap_end(d: &Device, cap: &str) -> Option<u64> {
     d.cap_ends.iter().find(|(c, _)| c == cap).map(|(_, t)| *t).or(d.access_until)
 }
 
-/// "until 21 Dec 08:27", in local time.
-pub fn until_word(t: u64) -> String {
-    format!("until {}", local(t, "%-d %b %H:%M"))
+/// The earliest end of anything `d` holds here.
+pub fn first_end(d: &Device) -> Option<u64> {
+    d.caps.iter().filter_map(|c| cap_end(d, c)).min()
 }
 
-fn local(t: u64, fmt: &str) -> String {
+/// A time as the window shows it: "15:30" today, "tomorrow 14:35", "11 Dec"
+/// later, in local time. Tabular figures do the rest.
+pub fn when_word(t: u64, now: u64) -> String {
     use chrono::TimeZone;
-    chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format(fmt).to_string()).unwrap_or_default()
+    let (Some(at), Some(n)) = (chrono::Local.timestamp_opt(t as i64, 0).single(), chrono::Local.timestamp_opt(now as i64, 0).single()) else {
+        return String::new();
+    };
+    let days = (at.date_naive() - n.date_naive()).num_days();
+    match days {
+        0 => at.format("%H:%M").to_string(),
+        1 => format!("tomorrow {}", at.format("%H:%M")),
+        _ => at.format("%-d %b").to_string(),
+    }
 }
 
-/// One line of "others can".
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Allow {
-    pub what: String,
-    pub who: String,
-    pub until: String,
-    pub off: bool,
+/// "until 15:30".
+pub fn until_word(t: u64, now: u64) -> String {
+    format!("until {}", when_word(t, now))
 }
 
-/// The order verbs are listed in.
-const VERBS: [&str; 3] = ["transfer", "mount", "shell"];
-
-/// What `d` may do on this device: one line per capability, with its end.
-pub fn device_can(d: &Device) -> Vec<Allow> {
-    let mut caps = d.caps.clone();
-    caps.sort_by_key(|c| VERBS.iter().position(|v| v == c).unwrap_or(VERBS.len()));
-    caps.iter()
-        .map(|c| Allow { what: verb_line(c), who: String::new(), until: cap_end(d, c).map(until_word).unwrap_or_default(), off: false })
-        .collect()
+/// The accent chip beside a row: its end, when that is under 24 h away.
+pub fn end_chip(d: &Device, now: u64) -> String {
+    match first_end(d) {
+        Some(t) if t > now && t - now < 86_400 => when_word(t, now),
+        _ => String::new(),
+    }
 }
 
-/// "On this device, others can": for each verb, the devices that may (the
-/// gate's effective caps), "nobody" when none. Files, folders and shell are
-/// always listed; a route only when someone holds it. The end shows when
-/// one device holds it and its access ends.
-pub fn my_allows(devs: &[Device]) -> Vec<Allow> {
-    let mut caps: Vec<String> = VERBS.iter().map(|s| s.to_string()).collect();
-    for d in devs {
-        for c in &d.caps {
-            if !caps.contains(c) {
-                caps.push(c.clone());
-            }
+/// Ends within the hour: "ending soon", and listed under Requests.
+pub fn ending_soon(t: u64, now: u64) -> bool {
+    t > now && t - now <= 3600
+}
+
+/// One "X can use Y for: ..." line, in its parts so the names are bold.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Plain {
+    pub subj: String,
+    pub obj: String,
+    pub caps: String,
+    /// After the caps, quiet: "no end set", "ended 14:35".
+    pub extra: String,
+    /// The end, in the accent: "until 18:00 · ending soon".
+    pub chip: String,
+}
+
+/// The device page's plain lines, both directions (design section 3):
+/// "pop-os can use this Mac for: files, folders" and "This Mac can use
+/// pop-os for: ...". The second needs the device's own view (`devices NAME
+/// --json`, #964); without it the line is left out, never guessed.
+pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) -> Vec<Plain> {
+    let mut out = vec![];
+    let ends: Vec<u64> = d.caps.iter().filter_map(|c| cap_end(d, c)).collect();
+    let (extra, chip) = match ends.iter().min() {
+        _ if d.caps.is_empty() => (String::new(), String::new()),
+        None => ("no end set".to_string(), String::new()),
+        Some(&t) => (String::new(), format!("{}{}", until_word(t, now), if ending_soon(t, now) { " · ending soon" } else { "" })),
+    };
+    out.push(Plain { subj: d.name.clone(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
+    if let Some(t) = theirs {
+        out.push(Plain { subj: here.to_string(), obj: d.name.clone(), caps: caps_words(t), extra: String::new(), chip: String::new() });
+    }
+    out
+}
+
+trait LowerFirst {
+    fn to_lowercase_first(&self) -> String;
+}
+
+impl LowerFirst for str {
+    /// "This Mac" as an object: "this Mac".
+    fn to_lowercase_first(&self) -> String {
+        let mut c = self.chars();
+        c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+    }
+}
+
+/// What this device can use on `name`, from that device's own view
+/// (`devices NAME --json`, #964): the verbs whose line is on and names this
+/// device, your devices, or everyone. None when the CLI has no such view.
+pub fn their_caps(view: &Value, me: &str) -> Option<Vec<String>> {
+    let lines = view["lines"].as_array()?;
+    let mut out = vec![];
+    for l in lines {
+        if l["state"].as_str() == Some("off") {
+            continue;
+        }
+        let names_me = l["who"].as_array().into_iter().flatten().any(|w| {
+            let g = w["grantee"].as_str().unwrap_or_default();
+            g == me || g == "your devices" || g == "everyone"
+        });
+        if names_me && let Some(s) = l["subject"].as_str() {
+            out.push(match s {
+                "files" => "transfer".to_string(),
+                "folders" => "mount".to_string(),
+                other => other.to_string(),
+            });
         }
     }
-    caps.iter()
-        .map(|c| {
-            // `caps` is the gate's effective set (`devices --json`): empty
-            // once a device expired, lapsed or was revoked. No second
-            // opinion here.
-            let who: Vec<&Device> = devs.iter().filter(|d| d.caps.contains(c)).collect();
-            let until = match who.as_slice() {
-                [one] => cap_end(one, c).map(until_word).unwrap_or_default(),
-                _ => String::new(),
-            };
-            let names = if who.is_empty() { "nobody".to_string() } else { who.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ") };
-            Allow { what: verb_line(c), who: names, until, off: false }
-        })
-        .collect()
+    Some(out)
 }
 
-/// A device's facts, label then value; a fact it lacks is left out.
-pub fn facts(d: &Device, now: u64) -> Vec<(String, String)> {
+/// The groups in a device's own view (#964), "servers, home".
+pub fn view_groups(view: &Value) -> String {
+    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+}
+
+/// The reachability sentence: the first check that fails, in order
+/// (design section 1, journey 4). `running` is false when tunlion does not
+/// run here; `paused` when the device pauses outsiders (#964's view).
+pub fn reach_sentence(d: &Device, here: &str, running: bool, paused: bool, now: u64) -> String {
+    if !running {
+        return format!("tunlion isn't running on {}.", here.to_lowercase_first());
+    }
+    match d.online {
+        Some(false) | None => {
+            return match d.last_seen {
+                Some(t) => format!("{} has been offline since {}.", d.name, local(t, "%-d %b %H:%M")),
+                None => format!("{} hasn't been seen from {}.", d.name, here.to_lowercase_first()),
+            };
+        }
+        Some(true) => {}
+    }
+    if paused {
+        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.name);
+    }
+    let _ = now;
+    match d.route.as_deref() {
+        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.name),
+        Some("lan") => "Reachable on this network (local).".into(),
+        Some(_) => "Reachable directly.".into(),
+        None => format!("{} is online. No link is held right now.", d.name),
+    }
+}
+
+/// What Check now found, from `reach NAME --json` (None: it did not answer
+/// in time). (kind, line): 2 reached directly, 3 still via relay, 4 no
+/// answer.
+pub fn reach_result(name: &str, v: Option<&Value>, waited_secs: u64) -> (i32, String) {
+    let Some(v) = v else { return (4, format!("No answer from {name} in {waited_secs} s.")) };
+    let d = &v["data"];
+    if v["ok"].as_bool() != Some(true) {
+        return (4, format!("No answer from {name} in {waited_secs} s."));
+    }
+    let ms = d["rtt_ms"].as_u64().or_else(|| d["connect_ms"].as_u64());
+    if d["direct"].as_bool() == Some(true) {
+        return (2, match ms {
+            Some(ms) => format!("Reached {name} directly in {ms} ms."),
+            None => format!("Reached {name} directly."),
+        });
+    }
+    (3, "Still via relay. No direct path from this network right now.".into())
+}
+
+/// A device's facts, folded under Details: how it joined, its groups, its
+/// address, its version. No raw keys (design section 2).
+pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
     let mut f = vec![];
-    if let Some(r) = d.route.as_deref().filter(|_| d.online == Some(true)) {
-        f.push(("Route".into(), route_word(r).to_string()));
+    let joined = match d.tier.as_str() {
+        "FLEET" | "MESH" => "Your device",
+        "EPHEMERAL" => "Your device, for a while (ends when it leaves)",
+        "NEEDS REVIEW" => "Paired, not yet one of your devices",
+        _ => "Connected with a code",
+    };
+    f.push(("Joined".into(), joined.into()));
+    if !groups.is_empty() {
+        f.push(("Groups".into(), groups.into()));
+    }
+    let addr = [d.mesh.as_str(), d.address.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    if !addr.is_empty() {
+        f.push(("Address".into(), addr));
+    }
+    if d.state != "active" && !d.state.is_empty() {
+        f.push(("State".into(), d.state.clone()));
     }
     if d.online != Some(true)
         && let Some(t) = d.last_seen
     {
         f.push(("Last seen".into(), ago(now.saturating_sub(t))));
     }
-    if !d.address.is_empty() {
-        f.push(("Address".into(), d.address.clone()));
-    }
-    if !d.tier.is_empty() {
-        f.push(("Kind".into(), d.tier.to_lowercase()));
-    }
-    if d.state != "active" {
-        f.push(("State".into(), d.state.clone()));
-    }
-    if let Some(t) = d.access_until {
-        f.push(("Access".into(), until_word(t)));
-    }
     f
 }
 
+pub(crate) fn local(t: u64, fmt: &str) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format(fmt).to_string()).unwrap_or_default()
+}
+
 /// What happened lately, from `status --json`'s `recent` (sends and
-/// receives), newest first, at most `max`: ("03:12", "sent report.pdf to
-/// dovm").
-pub fn recent(status: &Value, max: usize) -> Vec<(String, String)> {
-    let mut items: Vec<&Value> = status["recent"].as_array().into_iter().flatten().collect();
+/// receives), newest first, at most `max`: ("14:30", "pop-os sent
+/// report.pdf to this Mac").
+pub fn recent(status: &Value, here: &str, only: Option<&str>, max: usize) -> Vec<(String, String)> {
+    let mut items: Vec<&Value> = status["recent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| only.is_none_or(|n| r["peer"].as_str() == Some(n)))
+        .collect();
     items.sort_by_key(|r| std::cmp::Reverse(r["time"].as_u64().unwrap_or(0)));
+    let here = here.to_lowercase_first();
     items
         .into_iter()
         .take(max)
@@ -251,14 +370,216 @@ pub fn recent(status: &Value, max: usize) -> Vec<(String, String)> {
             let peer = r["peer"].as_str().unwrap_or("?");
             let ok = r["ok"].as_bool().unwrap_or(true);
             let line = match (r["direction"].as_str(), ok) {
-                (Some("in"), true) => format!("{peer} sent {file}"),
-                (Some("in"), false) => format!("{peer} could not send {file}"),
-                (_, true) => format!("sent {file} to {peer}"),
-                (_, false) => format!("could not send {file} to {peer}"),
+                (Some("in"), true) => format!("{peer} sent {file} to {here}"),
+                (Some("in"), false) => format!("{peer} could not send {file} to {here}"),
+                (_, true) => format!("You sent {file} to {peer}"),
+                (_, false) => format!("You could not send {file} to {peer}"),
             };
             (r["time"].as_u64().map(|t| local(t, "%H:%M")).unwrap_or_default(), line)
         })
         .collect()
+}
+
+/// `status --json`: does tunlion run here, and which version.
+pub fn running(status: &Value) -> bool {
+    status["running"].as_bool() == Some(true)
+}
+
+pub fn version(status: &Value) -> String {
+    status.pointer("/daemon/version").and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+/// "Who can do what here": one line per verb, who may (from `devices
+/// --json`), and the end when one holder has one. The "Allowed here"
+/// switch is a never on this device (#964, step 4); `live` is false until
+/// the CLI can set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Here {
+    pub cap: String,
+    pub label: String,
+    pub who: String,
+    pub chips: Vec<(String, String)>,
+    pub nobody: String,
+}
+
+pub fn here_lines(devs: &[Device], here: &str, owner_here: bool, now: u64) -> Vec<Here> {
+    let label = |c: &str| match c {
+        "transfer" => "Ask to send files",
+        "mount" => "Open folders",
+        "shell" => "Open a shell",
+        _ => "Connect to a service",
+    };
+    VERBS
+        .iter()
+        .map(|c| {
+            let holders: Vec<&Device> = devs.iter().filter(|d| d.caps.iter().any(|x| x == c)).collect();
+            // Your devices are named as a group when every one of them holds it.
+            let mine: Vec<&Device> = devs.iter().filter(|d| is_mine(d)).collect();
+            let all_mine = !mine.is_empty() && mine.iter().all(|d| d.caps.iter().any(|x| x == c));
+            let mut names: Vec<String> = vec![];
+            let mut chips = vec![];
+            if all_mine {
+                names.push("your devices".into());
+            }
+            for d in holders.iter().filter(|d| !(all_mine && is_mine(d))) {
+                names.push(d.name.clone());
+                if let Some(t) = cap_end(d, c).filter(|t| *t > now && *t - now < 86_400) {
+                    chips.push((d.name.clone(), when_word(t, now)));
+                }
+            }
+            let nobody = if *c == "shell" && owner_here {
+                format!("Nobody: {} holds an owner key, so shell stays closed unless you open it here.", here.to_lowercase_first())
+            } else {
+                "Nobody.".to_string()
+            };
+            Here { cap: c.to_string(), label: label(c).into(), who: names.join(", "), chips, nobody }
+        })
+        .collect()
+}
+
+/// The words for an ask's verb, in a sentence: "open a shell".
+pub fn ask_verb(cap: &str) -> String {
+    match cap {
+        "shell" => "open a shell".into(),
+        "mount" | "folders" => "open folders".into(),
+        "transfer" | "files" => "send files".into(),
+        "connect" => "connect to a service".into(),
+        other => other.replacen(':', " ", 1),
+    }
+}
+
+/// One signed request (#964, `requests --json`'s `access_requests`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed {
+    /// The request's hex id: `requests approve <id>`.
+    pub id: String,
+    pub asker: String,
+    /// "open a shell", "send files".
+    pub verb: String,
+    /// The device it asks about.
+    pub target: String,
+    /// When the asked access ends (Unix seconds), None for no end.
+    pub until: Option<u64>,
+    pub note: String,
+    /// This device answers it itself; else it is the owner's (a fleet
+    /// answer, with owner proof).
+    pub here: bool,
+}
+
+pub fn signed_requests(report: &Value) -> Vec<Signed> {
+    report["access_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            Some(Signed {
+                id: r["id"].as_str()?.to_string(),
+                asker: r["asker"].as_str().unwrap_or("?").to_string(),
+                verb: r["verb"].as_str().unwrap_or_default().to_string(),
+                target: r["target"].as_str().unwrap_or_default().to_string(),
+                until: r["until"].as_u64(),
+                note: r["note"].as_str().unwrap_or_default().to_string(),
+                here: r["answer_here"].as_bool() == Some(true),
+            })
+        })
+        .collect()
+}
+
+/// The argv that answers a signed request on this device: `requests
+/// approve <hex> --for <len> -y` (the window's press is the confirmation),
+/// or `requests deny <hex> -y`. A request for another device is the
+/// owner's, with owner proof: this window does not sign it (None).
+pub fn signed_answer_args(r: &Signed, accept: bool, pick: &str) -> Option<Vec<String>> {
+    if !r.here {
+        return None;
+    }
+    let mut a = vec!["requests".to_string(), if accept { "approve" } else { "deny" }.to_string(), r.id.clone()];
+    if accept {
+        a.extend(["--for".to_string(), pick.to_string()]);
+    }
+    a.push("-y".into());
+    Some(a)
+}
+
+/// What ends in an ending-soon line: `cap`, the one capability that ends
+/// then, or every capability held (`caps`) when all access ends then.
+pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
+    match cap {
+        Some(c) => cap_word(c),
+        None => caps.iter().map(|c| cap_word(c)).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// The argv that extends `cap` for `device` to `secs` from now (rounded up
+/// to whole minutes), as the tray's Extend does: `grant D CAP --for Nm -y`.
+pub fn extend_args(device: &str, cap: &str, secs: u64) -> Vec<String> {
+    vec!["grant".into(), device.into(), cap.into(), "--for".into(), format!("{}m", secs.div_ceil(60).max(1)), "-y".into()]
+}
+
+/// The argv that ends `cap` for `device` now: `revoke D CAP`.
+pub fn end_args(device: &str, cap: &str) -> Vec<String> {
+    vec!["revoke".into(), device.into(), cap.into()]
+}
+
+/// The Fleet page, read-only: (label, count, summary, action). Absent on a
+/// device without a live owner key here (the dashboard brief's D8: absent,
+/// not disabled).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Fleet {
+    pub here: bool,
+    pub lines: Vec<(String, String, String, String)>,
+}
+
+/// From `owner list --json`, `pending list --json` and `keys --json`.
+/// Groups and rules arrive with #964 (`groups`, `rules` there); until then
+/// those lines are left out.
+pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
+    let creds = owner.and_then(|o| o["credentials"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let live = |c: &&Value| c["live"].as_bool() == Some(true);
+    let holds = creds.iter().filter(live).any(|c| c["kind"] == "device" && c["here"] == true);
+    if !holds {
+        return Fleet::default();
+    }
+    let owner_line = creds
+        .iter()
+        .filter(live)
+        .map(|c| match (c["kind"].as_str(), c["here"].as_bool()) {
+            (Some("device"), Some(true)) => format!("{} (Touch ID)", here),
+            (Some("phrase"), _) => "recovery phrase".to_string(),
+            _ => c["label"].as_str().unwrap_or("a key").to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line, "Manage".to_string())];
+    let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let first = items.first().map(|i| {
+        format!("{} · from {}", i["summary"].as_str().unwrap_or("a change"), i["queued_by_name"].as_str().unwrap_or("another device"))
+    });
+    lines.push((
+        "Waiting for your OK".into(),
+        if items.is_empty() { String::new() } else { items.len().to_string() },
+        first.unwrap_or_else(|| "Nothing waiting".into()),
+        "Review".into(),
+    ));
+    let ks = keys.and_then(|k| k["keys"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let key_words: Vec<String> = ks
+        .iter()
+        .map(|k| {
+            let name = k["name"].as_str().or_else(|| k["key_id"].as_str()).unwrap_or("a key").to_string();
+            let used = k["used"].as_u64().unwrap_or(0);
+            match k["uses"].as_u64() {
+                Some(n) => format!("{name} ({used}/{n} used)"),
+                None => format!("{name} (reusable, {used} used)"),
+            }
+        })
+        .collect();
+    lines.push((
+        "Join keys".into(),
+        if ks.is_empty() { String::new() } else { ks.len().to_string() },
+        if key_words.is_empty() { "None yet".into() } else { key_words.join(" · ") },
+        "Manage".into(),
+    ));
+    Fleet { here: true, lines }
 }
 
 /// One setting from `set --json`.
@@ -315,6 +636,36 @@ pub fn settings(v: &Value) -> Vec<Setting> {
     out
 }
 
+/// The curated rows' keys (design section 2, the owner's Q2): the rest are
+/// under Advanced. "Accept files without asking" is `auto-accept`, which
+/// arrives with send-as-request; until `set --json` lists it, its row says
+/// so and does nothing.
+pub const CURATED: [&str; 4] = ["name", "drop-dir", "auto-extract", "relay"];
+pub const AUTO_ACCEPT: &str = "auto-accept";
+
+/// The value of `key`, if `set --json` has it.
+pub fn value_of<'a>(all: &'a [Setting], key: &str) -> Option<&'a Setting> {
+    all.iter().find(|s| s.key == key)
+}
+
+/// The relay choices in words, in the CLI's order.
+pub fn relay_word(v: &str) -> &str {
+    match v {
+        "auto" => "Automatic",
+        "always" => "Always use the relay",
+        "never" => "Never use the relay",
+        other => other,
+    }
+}
+
+/// A path as people read it: the home directory as `~`.
+pub fn home_short(p: &str, home: Option<&str>) -> String {
+    match home.filter(|h| !h.is_empty()).and_then(|h| p.strip_prefix(h)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => format!("~{rest}"),
+        _ => p.to_string(),
+    }
+}
+
 /// Where a value comes from, as a number for the window: 0 default, 1 the
 /// config file, 2 the environment.
 pub fn origin_kind(origin: &str) -> i32 {
@@ -323,23 +674,6 @@ pub fn origin_kind(origin: &str) -> i32 {
         o if o.starts_with("env:") => 2,
         _ => 0,
     }
-}
-
-/// The groups that sit under "Show connections and network": everyday
-/// settings first, the network and routing ones a press away.
-pub const ADVANCED: [&str; 2] = ["Connections", "Network"];
-
-/// The settings in their groups, in the order the groups first appear (the
-/// terminal menu's order), each marked advanced or not.
-pub fn groups(all: &[Setting]) -> Vec<(String, bool, Vec<Setting>)> {
-    let mut out: Vec<(String, bool, Vec<Setting>)> = vec![];
-    for s in all {
-        match out.iter_mut().find(|(g, ..)| *g == s.group) {
-            Some((.., rows)) => rows.push(s.clone()),
-            None => out.push((s.group.clone(), ADVANCED.contains(&s.group.as_str()), vec![s.clone()])),
-        }
-    }
-    out
 }
 
 /// A value as the window shows it.
@@ -368,6 +702,20 @@ pub fn unset_args(key: &str, device: &str) -> Vec<String> {
         a.extend(["--peer".to_string(), device.to_string()]);
     }
     a
+}
+
+/// "Copy command" for a curated row: what a terminal would run.
+pub fn set_command(key: &str, value: &str) -> String {
+    format!("tl set {key} {}", if value.contains(' ') || value.is_empty() { format!("'{value}'") } else { value.to_string() })
+}
+
+/// The device menu's commands: one per verb (every window action is one
+/// CLI command, design section 1).
+pub fn device_commands(name: &str, person: bool) -> Vec<String> {
+    if person {
+        return vec![format!("tl send <file> --to {name}")];
+    }
+    vec![format!("tl shell {name}"), format!("tl send <file> --to {name}"), format!("tl mount {name}"), format!("tl reach {name} --json")]
 }
 
 /// What the CLI said about a change, as one line: its last lines, without
@@ -403,132 +751,103 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// The access model's screens, from sample JSON, until the commands that
-/// print them exist. Times in the sample are moved so its `now` is now.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Preview {
-    /// (who, verb, target, until).
-    pub rules: Vec<(String, String, String, String)>,
-    /// (label, "added 2 Dec · used today").
-    pub owner_keys: Vec<(String, String)>,
-    /// (what, from device).
-    pub pending: Vec<(String, String)>,
-    /// A pending change came from a device other than this one.
-    pub pending_from_other: bool,
-    /// (key id, groups, "3 of 10 uses · ends 1 Jan · ephemeral", "joined: a, b").
-    pub auth_keys: Vec<(String, String, String, String)>,
-    /// A device's own rules: device -> lines.
-    pub device_allows: Vec<(String, Vec<Allow>)>,
-    /// A device's groups: device -> "servers, home".
-    pub groups: Vec<(String, String)>,
-}
-
-/// "today", "yesterday", "3 days ago", "last month".
-fn used_word(secs: u64) -> String {
-    match secs / 86_400 {
-        0 => "today".into(),
-        1 => "yesterday".into(),
-        d @ 2..30 => format!("{d} days ago"),
-        30..60 => "last month".into(),
-        d => format!("{} months ago", d / 30),
+/// How often the window reads again: every 5 s while focused, every 30 s
+/// when not, and not at all while minimized (design section 4, weight).
+pub fn poll_every(focused: bool, minimized: bool) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    match (minimized, focused) {
+        (true, _) => None,
+        (false, true) => Some(Duration::from_secs(5)),
+        (false, false) => Some(Duration::from_secs(30)),
     }
 }
 
-pub fn preview(v: &Value, me: &str, now: u64) -> Preview {
-    let shift = |t: &Value| t.as_u64().map(|t| t.saturating_add(now).saturating_sub(v["now"].as_u64().unwrap_or(now)));
-    let s = |r: &Value, k: &str| r[k].as_str().unwrap_or_default().to_string();
-    let rules = v["rules"].as_array().into_iter().flatten().map(|r| (s(r, "who"), s(r, "verb"), s(r, "target"), s(r, "until"))).collect();
-    let owner_keys = v["owner_keys"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|k| {
-            let mut sub = vec![];
-            if let Some(t) = shift(&k["added"]) {
-                sub.push(format!("added {}", local(t, "%-d %b")));
-            }
-            if let Some(t) = shift(&k["used"]) {
-                sub.push(format!("used {}", used_word(now.saturating_sub(t))));
-            }
-            if k["synced"].as_bool() == Some(true) {
-                sub.push("synced: counts as one key".into());
-            }
-            (s(k, "label"), sub.join(" · "))
-        })
-        .collect();
-    let pending: Vec<(String, String)> = v["pending"].as_array().into_iter().flatten().map(|p| (s(p, "what"), s(p, "from"))).collect();
-    let pending_from_other = pending.iter().any(|(_, from)| from != me);
-    let auth_keys = v["auth_keys"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|k| {
-            let groups = k["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-            let used = k["used"].as_u64().unwrap_or(0);
-            let mut sub = vec![match k["uses"].as_u64() {
-                Some(n) => format!("{used} of {n} uses"),
-                None => format!("{used} uses, reusable"),
-            }];
-            if let Some(t) = shift(&k["expires"]) {
-                sub.push(format!("ends {}", local(t, "%-d %b")));
-            }
-            if k["ephemeral"].as_bool() == Some(true) {
-                sub.push("ephemeral".into());
-            }
-            // The CLI's own order of states (`tunlion keys`).
-            let flag = |f: &str| k[f].as_bool() == Some(true);
-            if k["signer_live"].as_bool() == Some(false) {
-                sub.push("signer cut".into());
-            } else if flag("revoked") {
-                sub.push("revoked".into());
-            } else if flag("expired") {
-                sub.push("expired".into());
-            } else if k["open"].as_bool() == Some(false) {
-                sub.push("used up".into());
-            }
-            let devices = k["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
-            let devices = if devices.is_empty() { "no devices joined yet".to_string() } else { format!("joined: {}", devices.join(", ")) };
-            (s(k, "key_id"), groups, sub.join(" · "), devices)
-        })
-        .collect();
-    let device_allows = v["device_allows"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(dev, lines)| {
-            let lines = lines
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|l| Allow { what: s(l, "what"), who: s(l, "who"), until: s(l, "until"), off: l["off"].as_bool().unwrap_or(false) })
-                .collect();
-            (dev.clone(), lines)
-        })
-        .collect();
-    let groups = v["groups"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(dev, g)| (dev.clone(), g.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
-        .collect();
-    Preview { rules, owner_keys, pending, pending_from_other, auth_keys, device_allows, groups }
-}
-
-impl Preview {
-    /// A device's own rules: its sample lines, else the sample's generic
-    /// ones (`*`).
-    pub fn allows_of(&self, device: &str) -> Vec<Allow> {
-        let find = |k: &str| self.device_allows.iter().find(|(d, _)| d == k).map(|(_, l)| l.clone());
-        find(device).or_else(|| find("*")).unwrap_or_default()
-    }
-
-    pub fn groups_of(&self, device: &str) -> String {
-        self.groups.iter().find(|(d, _)| d == device).map(|(_, g)| g.clone()).unwrap_or_default()
+/// The OS's word for this device in the sidebar and in sentences.
+pub fn this_word() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "This Mac"
+    } else if cfg!(windows) {
+        "This PC"
+    } else {
+        "This computer"
     }
 }
 
-/// The sample the preview screens are drawn from.
-pub const PREVIEW_JSON: &str = include_str!("../fixtures/access-preview.json");
+/// Quote one argument for a POSIX shell.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// "Open a shell": the system terminal running `tl shell NAME` (the owner's
+/// Q4: the window never hosts a shell). (program, args) to try in order, per
+/// OS; the browser's web shell is the fallback when none starts. `tl` is the
+/// CLI the tray chose. Pure.
+pub fn terminal_commands(os: &str, tl: &str, device: &str, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    let line = format!("{} shell {}", sh_quote(tl), sh_quote(device));
+    match os {
+        "macos" => {
+            // AppleScript string: backslash and double quote escaped.
+            let script = line.replace('\\', "\\\\").replace('"', "\\\"");
+            vec![(
+                "osascript".into(),
+                vec![
+                    "-e".into(),
+                    format!("tell application \"Terminal\" to do script \"{script}\""),
+                    "-e".into(),
+                    "tell application \"Terminal\" to activate".into(),
+                ],
+            )]
+        }
+        "windows" => vec![("cmd".into(), vec!["/C".into(), "start".into(), "tunlion shell".into(), "cmd".into(), "/K".into(), tl.into(), "shell".into(), device.into()])],
+        _ => {
+            let mut out = vec![];
+            if let Some(t) = env_terminal.filter(|t| !t.is_empty()) {
+                out.push((t.to_string(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
+            }
+            out.push(("x-terminal-emulator".into(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
+            out.push(("gnome-terminal".into(), vec!["--".into(), "sh".into(), "-c".into(), line.clone()]));
+            out.push(("konsole".into(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
+            out.push(("xterm".into(), vec!["-e".into(), "sh".into(), "-c".into(), line]));
+            out
+        }
+    }
+}
+
+/// The OS's folder dialog for "Received files go to: Choose…", each
+/// printing the chosen path on stdout (nothing when cancelled). No toolkit
+/// is linked: AppleScript on macOS, PowerShell on Windows, zenity or
+/// kdialog on Linux.
+pub fn folder_pick_commands(os: &str) -> Vec<(String, Vec<String>)> {
+    match os {
+        "macos" => vec![("osascript".into(), vec!["-e".into(), "POSIX path of (choose folder with prompt \"Received files go to\")".into()])],
+        "windows" => vec![(
+            "powershell".into(),
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }".into(),
+            ],
+        )],
+        _ => vec![
+            ("zenity".into(), vec!["--file-selection".into(), "--directory".into(), "--title=Received files go to".into()]),
+            ("kdialog".into(), vec!["--getexistingdirectory".into()]),
+        ],
+    }
+}
+
+/// The OS's clipboard command for "Copy command" and "Copy details".
+pub fn clipboard_commands(os: &str, wayland: bool) -> Vec<(String, Vec<String>)> {
+    match os {
+        "macos" => vec![("pbcopy".into(), vec![])],
+        "windows" => vec![("clip".into(), vec![])],
+        _ if wayland => vec![("wl-copy".into(), vec![])],
+        _ => vec![("xclip".into(), vec!["-selection".into(), "clipboard".into()]), ("xsel".into(), vec!["--clipboard".into(), "--input".into()])],
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -537,70 +856,83 @@ mod tests {
 
     fn devs() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "pop-os", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "ephemeral": false},
+            {"name": "pop-os", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "pop-os.lion", "ephemeral": false},
             {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
-            {"name": "jane", "tier": "NEEDS REVIEW", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
-            {"name": "ci-1", "tier": "FLEET", "online": false, "caps": [], "state": "expired", "ephemeral": true},
-            {"name": "roster-only", "tier": "MESH", "online": null, "caps": [], "state": "active"},
+            {"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
+            {"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true},
+            {"name": "dovm", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
             {"tier": "FLEET"}
         ]}}))
     }
 
     #[test]
-    fn devices_read_the_cli_json_and_say_their_route() {
+    fn status_is_words_local_and_via_relay_never_lan() {
         let d = devs();
-        assert_eq!(d.len(), 5, "a row without a name is skipped");
-        assert_eq!(status_line(&d[0], 10_000), "online · direct");
-        assert_eq!(status_line(&d[1], 10_000), "online · LAN");
-        assert_eq!(status_line(&d[2], 10_000), "offline · seen 2h ago");
-        assert_eq!(status_line(&d[3], 10_000), "offline");
-        assert_eq!(status_line(&d[4], 10_000), "not seen here");
-        assert!(is_mine(&d[0]) && is_mine(&d[4]) && !is_mine(&d[2]));
-        assert_eq!(tag(&d[0]), "");
-        assert_eq!(tag(&d[2]), "needs review");
-        assert_eq!(tag(&d[3]), "expired");
-        assert_eq!(caps_words(&d[0]), "shell, files");
-        assert_eq!(caps_words(&d[3]), "nothing here");
+        assert_eq!(d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["ci-1", "dovm", "jane", "nas", "pop-os"], "alphabetical, a row without a name skipped");
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(status_line(&by("pop-os"), 10_000), "online · direct");
+        assert_eq!(status_line(&by("nas"), 10_000), "online · local");
+        assert_eq!(status_line(&by("dovm"), 10_000), "online · via relay");
+        assert_eq!(status_line(&by("jane"), 10_000), "offline · seen 2h ago");
+        assert_eq!(short_status(&by("jane"), 10_000), "2h ago");
+        assert_eq!(short_status(&by("dovm"), 10_000), "via relay");
+        assert!(is_mine(&by("pop-os")) && is_mine(&by("ci-1")) && !is_mine(&by("jane")));
+        assert_eq!(row_line(&by("pop-os")), "files, shell here");
+        assert_eq!(row_line(&by("dovm")), "nothing here");
         assert_eq!(devices(&json!({"devices": [{"name": "x"}]})), vec![], "the envelope (`data.devices`) only");
-        assert_eq!(devices(&json!({"ok": false})), vec![]);
     }
 
     #[test]
-    fn others_can_lists_every_verb_and_who_holds_it() {
-        let a = my_allows(&devs());
-        let line = |w: &str| a.iter().find(|l| l.what == w).unwrap().clone();
-        assert_eq!(line("Send files").who, "pop-os, nas, jane");
-        assert_eq!(line("Open folders").who, "nas");
-        assert!(line("Open folders").until.starts_with("until "), "one holder with an end");
-        assert_eq!(line("Open a shell").who, "pop-os");
-        assert_eq!(line("Open a shell").until, "");
-        assert_eq!(a.iter().map(|l| l.what.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell"]);
-        // Nobody: the line still shows.
-        assert_eq!(my_allows(&[])[2].who, "nobody");
-        // `caps` is what the gate allows: the CLI empties it for an
-        // expired device, and what it lists is shown as it is.
-        let mut d = devs();
-        assert!(d[3].caps.is_empty(), "the fixture's expired device, as the CLI prints it");
-        d[3].caps = vec!["shell".into()];
-        assert_eq!(my_allows(&d).iter().find(|l| l.what == "Open a shell").unwrap().who, format!("pop-os, {}", d[3].name));
-        d[3].caps.clear();
-        // A route someone holds gets its own line.
-        d[0].caps.push("route:10.0.0.0/8".into());
-        assert!(my_allows(&d).iter().any(|l| l.what == "Route 10.0.0.0/8" && l.who == "pop-os"));
-        // One device's own lines, in verb order.
-        assert_eq!(device_can(&d[0]).iter().map(|l| l.what.as_str()).collect::<Vec<_>>(), ["Send files", "Open a shell", "Route 10.0.0.0/8"]);
-    }
-
-    #[test]
-    fn facts_leave_out_what_a_device_lacks() {
+    fn plain_lines_read_both_ways_and_leave_out_what_is_unknown() {
         let d = devs();
-        let f = facts(&d[0], 10_000);
-        assert_eq!(f[0], ("Route".to_string(), "direct".to_string()));
-        assert!(f.iter().all(|(l, _)| l != "Last seen"), "online: no last seen");
-        assert!(f.iter().any(|(l, v)| l == "Address" && v == "fd00::1"));
-        let f = facts(&d[3], 10_000);
-        assert!(f.iter().any(|(l, v)| l == "State" && v == "expired"));
-        assert!(f.iter().all(|(l, _)| l != "Route" && l != "Address"));
+        let pop = d.iter().find(|x| x.name == "pop-os").unwrap();
+        let l = plain_lines(pop, "This Mac", None, 10_000);
+        assert_eq!(l.len(), 1, "no view of pop-os: the other line is left out, never guessed");
+        assert_eq!((l[0].subj.as_str(), l[0].obj.as_str(), l[0].caps.as_str(), l[0].extra.as_str()), ("pop-os", "this Mac", "files, shell", "no end set"));
+        let theirs = vec!["transfer".to_string(), "mount".to_string()];
+        let l = plain_lines(pop, "This Mac", Some(&theirs), 10_000);
+        assert_eq!((l[1].subj.as_str(), l[1].obj.as_str(), l[1].caps.as_str()), ("This Mac", "pop-os", "files, folders"));
+        let nas = d.iter().find(|x| x.name == "nas").unwrap();
+        let l = plain_lines(nas, "This Mac", None, 2000);
+        assert!(l[0].chip.starts_with("until ") && l[0].chip.ends_with("ending soon"), "{:?}", l[0]);
+        // #964's view: the lines that name this device or your devices.
+        let view = json!({"lines": [
+            {"subject": "files", "state": "on", "who": [{"grantee": "your devices", "until": null}]},
+            {"subject": "shell", "state": "off", "who": [{"grantee": "your devices", "until": null}]},
+            {"subject": "folders", "state": "on", "who": [{"grantee": "jane", "until": null}]}
+        ], "groups": ["home", "servers"]});
+        assert_eq!(their_caps(&view, "macbook"), Some(vec!["transfer".to_string()]), "an off line, or one for someone else, is not ours");
+        assert_eq!(their_caps(&json!({"ok": false}), "m"), None);
+        assert_eq!(view_groups(&view), "home, servers");
+    }
+
+    #[test]
+    fn the_reachability_sentence_is_the_first_check_that_fails() {
+        let d = devs();
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(reach_sentence(&by("pop-os"), "This Mac", false, false, 0), "tunlion isn't running on this Mac.");
+        assert!(reach_sentence(&by("jane"), "This Mac", true, false, 0).starts_with("jane has been offline since "));
+        assert_eq!(reach_sentence(&by("dovm"), "This Mac", true, false, 0), "dovm is online through the relay: it works, but slower.");
+        assert!(reach_sentence(&by("dovm"), "This Mac", true, true, 0).starts_with("dovm is pausing outsiders"));
+        assert_eq!(reach_sentence(&by("nas"), "This Mac", true, false, 0), "Reachable on this network (local).");
+        assert_eq!(reach_sentence(&by("pop-os"), "This Mac", true, false, 0), "Reachable directly.");
+        // Check now, from reach --json.
+        let warm = json!({"ok": true, "verb": "reach", "data": {"route": "direct-quic", "direct": true, "rtt_ms": 42, "addr": "x"}});
+        assert_eq!(reach_result("nas", Some(&warm), 10), (2, "Reached nas directly in 42 ms.".to_string()));
+        let relay = json!({"ok": true, "data": {"route": "relay", "direct": false, "rtt_ms": 80}});
+        assert_eq!(reach_result("nas", Some(&relay), 10).0, 3);
+        let none = json!({"ok": false, "data": {"route": null, "direct": false}});
+        assert_eq!(reach_result("nas", Some(&none), 10), (4, "No answer from nas in 10 s.".to_string()));
+        assert_eq!(reach_result("nas", None, 10).0, 4);
+    }
+
+    #[test]
+    fn facts_carry_no_raw_keys_and_say_how_it_joined() {
+        let d = devs();
+        let f = facts(d.iter().find(|x| x.name == "pop-os").unwrap(), "home", 10_000);
+        assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
+        assert!(f.iter().any(|(l, v)| l == "Address" && v == "pop-os.lion · fd00::1"));
+        assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
     }
 
     #[test]
@@ -610,16 +942,83 @@ mod tests {
             {"direction": "in", "file": "b.pdf", "peer": "pop-os", "ok": true, "time": 300},
             {"direction": "out", "file": "c.bin", "peer": "nas", "ok": false, "time": 200}
         ]});
-        let r: Vec<String> = recent(&st, 2).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(r, ["pop-os sent b.pdf", "could not send c.bin to nas"]);
-        assert!(recent(&json!({}), 5).is_empty());
+        let r: Vec<String> = recent(&st, "This Mac", None, 2).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(r, ["pop-os sent b.pdf to this Mac", "You could not send c.bin to nas"]);
+        let r: Vec<String> = recent(&st, "This Mac", Some("dovm"), 5).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(r, ["You sent a.tar to dovm"]);
+        assert!(recent(&json!({}), "x", None, 5).is_empty());
+    }
+
+    #[test]
+    fn who_can_do_what_here_names_your_devices_as_one() {
+        let d = devs();
+        let h = here_lines(&d, "This Mac", true, 2000);
+        assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Ask to send files", "Open folders", "Open a shell", "Connect to a service"]);
+        assert_eq!(h[0].who, "jane, nas, pop-os", "not every one of yours holds files (dovm does not)");
+        assert_eq!(h[1].who, "nas");
+        assert_eq!(h[1].chips, [("nas".to_string(), when_word(5000, 2000))], "an end under 24 h is a chip");
+        assert_eq!(h[3].who, "");
+        assert!(h[2].nobody.contains("holds an owner key"));
+        assert_eq!(here_lines(&d, "This Mac", false, 0)[3].nobody, "Nobody.");
+        let mut all = d.clone();
+        for x in all.iter_mut().filter(|x| is_mine(x)) {
+            x.caps = vec!["transfer".into()];
+        }
+        assert_eq!(here_lines(&all, "This Mac", false, 0)[0].who, "your devices, jane");
+    }
+
+    #[test]
+    fn a_signed_request_is_answered_here_or_left_to_the_owner() {
+        let rep = json!({"asks": [], "access_requests": [
+            {"id": "b20d64a7c1", "asker": "jane", "verb": "open a shell", "target": "macbook", "until": 5000, "note": null, "answer_here": true},
+            {"id": "e91c0f5300", "asker": "dovm", "verb": "open a shell", "target": "pop-os", "until": null, "note": "deploy", "answer_here": false},
+            {"asker": "no id"}
+        ]});
+        let s = signed_requests(&rep);
+        assert_eq!(s.len(), 2, "a request without an id is skipped");
+        assert_eq!(signed_answer_args(&s[0], true, "1h").unwrap(), ["requests", "approve", "b20d64a7c1", "--for", "1h", "-y"]);
+        assert_eq!(signed_answer_args(&s[0], false, "1h").unwrap(), ["requests", "deny", "b20d64a7c1", "-y"]);
+        assert_eq!(signed_answer_args(&s[1], true, "1h"), None, "another device's request: owner proof, not this window");
+        assert_eq!(s[1].note, "deploy");
+        assert!(signed_requests(&json!({"asks": []})).is_empty(), "main's shape: no signed requests");
+    }
+
+    #[test]
+    fn ending_soon_names_only_what_ends_and_extend_is_one_grant() {
+        let caps = vec!["transfer".to_string(), "shell".to_string()];
+        assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
+        assert_eq!(ending_what(None, &caps), "files, shell");
+        assert_eq!(extend_args("sam", "transfer", 3601), ["grant", "sam", "transfer", "--for", "61m", "-y"]);
+        assert_eq!(end_args("sam", "transfer"), ["revoke", "sam", "transfer"]);
+    }
+
+    #[test]
+    fn fleet_is_absent_without_a_live_owner_key_here() {
+        let owner = json!({"credentials": [
+            {"kind": "device", "label": "macbook", "here": true, "live": true},
+            {"kind": "passkey", "label": "iPhone", "here": false, "live": true},
+            {"kind": "passkey", "label": "YubiKey", "here": false, "live": true},
+            {"kind": "passkey", "label": "old", "here": false, "live": false}
+        ]});
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": "Freeze old-laptop", "queued_by_name": "pop-os"}]});
+        let keys = json!({"keys": [{"name": "home-servers", "used": 3}, {"key_id": "3f9c", "uses": 1, "used": 0}]});
+        let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
+        assert!(f.here);
+        assert_eq!(f.lines[0].2, "This Mac (Touch ID) · iPhone · YubiKey", "a removed key is not listed");
+        assert_eq!((f.lines[1].1.as_str(), f.lines[1].2.as_str()), ("1", "Freeze old-laptop · from pop-os"));
+        assert_eq!(f.lines[2].2, "home-servers (reusable, 3 used) · 3f9c (0/1 used)");
+        let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});
+        assert_eq!(fleet(Some(&elsewhere), None, None, "x"), Fleet::default(), "the owner key is on another device");
+        let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});
+        assert!(!fleet(Some(&cut), None, None, "x").here);
+        assert!(!fleet(None, None, None, "x").here, "no owner store");
     }
 
     fn settings_json() -> Value {
         json!([
             {"key": "name", "value": "dovm", "scope": "global", "origin": "config", "default": "host", "help": "Display name", "kind": "text", "choices": [], "per_device": false, "group": "This device"},
             {"key": "relay", "value": "auto", "scope": "global", "origin": "default", "default": "auto", "help": "Relay policy", "kind": "enum", "choices": ["auto", "always", "never"], "per_device": true, "group": "Connections"},
-            {"key": "shell", "value": "off", "scope": "global", "origin": "env:X", "default": "off", "help": "Shell", "kind": "bool", "choices": [], "per_device": true, "group": "Shell"},
+            {"key": "auto-extract", "value": "off", "scope": "global", "origin": "env:X", "default": "off", "help": "Unpack", "kind": "bool", "choices": [], "per_device": true, "group": "This device"},
             {"key": "prefer", "value": "", "scope": "global", "origin": "default", "default": "", "help": "Prefer", "kind": "list", "choices": [], "per_device": true, "group": "Connections", "strength": "soft"},
             {"key": "relay", "value": "never", "scope": "peer:pop-os", "origin": "peer:pop-os", "default": "auto"}
         ])
@@ -628,16 +1027,16 @@ mod tests {
     #[test]
     fn settings_carry_kind_provenance_and_each_devices_value() {
         let s = settings(&settings_json());
-        assert_eq!(s.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["name", "relay", "shell", "prefer"]);
-        assert_eq!(s[1].kind, "enum");
+        assert_eq!(s.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["name", "relay", "auto-extract", "prefer"]);
         assert_eq!(s[1].choices, ["auto", "always", "never"]);
         assert_eq!(s[1].overrides, [("pop-os".to_string(), "never".to_string())]);
         assert_eq!(s[3].strength, "soft");
-        assert_eq!(origin_kind(&s[0].origin), 1);
-        assert_eq!(origin_kind(&s[1].origin), 0);
-        assert_eq!(origin_kind(&s[2].origin), 2);
-        let g = groups(&s);
-        assert_eq!(g.iter().map(|(t, a, r)| (t.as_str(), *a, r.len())).collect::<Vec<_>>(), [("This device", false, 1), ("Connections", true, 2), ("Shell", false, 1)]);
+        assert_eq!((origin_kind(&s[0].origin), origin_kind(&s[1].origin), origin_kind(&s[2].origin)), (1, 0, 2));
+        assert!(value_of(&s, AUTO_ACCEPT).is_none(), "send-as-request has not landed: the curated row says so");
+        assert_eq!(relay_word("never"), "Never use the relay");
+        assert_eq!(home_short("/Users/you/Downloads", Some("/Users/you")), "~/Downloads");
+        assert_eq!(home_short("/Users/youth/x", Some("/Users/you")), "/Users/youth/x");
+        assert_eq!(set_command("drop-dir", "/a b"), "tl set drop-dir '/a b'");
     }
 
     #[test]
@@ -659,34 +1058,36 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_sample_reads_and_moves_to_now() {
-        let v: Value = serde_json::from_str(PREVIEW_JSON).unwrap();
-        let base = v["now"].as_u64().unwrap();
-        let p = preview(&v, "macs-macbook-pro", base + 86_400 * 3);
-        assert_eq!(p.owner_keys.len(), 3);
-        assert!(p.owner_keys[0].1.contains("used today"), "{:?}", p.owner_keys[0]);
-        assert!(p.owner_keys.iter().any(|(_, s)| s.contains("synced")));
-        assert_eq!(p.pending.len(), 3);
-        assert!(p.pending_from_other, "one came from pop-os");
-        assert!(!preview(&json!({"pending": [{"what": "x", "from": "me"}]}), "me", 0).pending_from_other);
-        assert_eq!(p.rules.len(), 3);
-        assert!(!p.auth_keys.is_empty());
-        assert!(p.auth_keys[0].2.contains("uses"));
-        // The fields `tunlion keys --json` prints: a hex key id, `devices`.
-        assert_eq!(p.auth_keys[0].0, "3f9c2a7e5b1d0c84");
-        assert!(p.auth_keys[0].0.chars().all(|c| c.is_ascii_hexdigit()), "a key id, not a token");
-        assert_eq!(p.auth_keys[0].3, "joined: ci-runner-1, ci-runner-2, ci-runner-3");
-        assert_eq!(p.auth_keys[1].3, "no devices joined yet");
-        let state = |k: serde_json::Value| preview(&json!({"auth_keys": [k]}), "me", 0).auth_keys[0].2.clone();
-        assert!(state(json!({"key_id": "00", "signer_live": false, "revoked": true})).ends_with("signer cut"));
-        assert!(state(json!({"key_id": "00", "signer_live": true, "revoked": true})).ends_with("revoked"));
-        assert!(state(json!({"key_id": "00", "signer_live": true, "open": false})).ends_with("used up"));
-        assert!(!state(json!({"key_id": "00", "signer_live": true, "open": true})).contains("used up"));
-        assert!(!p.allows_of("pop-os").is_empty());
-        assert_eq!(p.allows_of("unknown"), p.allows_of("*"));
-        assert_eq!(p.groups_of("pop-os"), "servers, home");
-        assert_eq!(used_word(0), "today");
-        assert_eq!(used_word(3 * 86_400), "3 days ago");
-        assert_eq!(used_word(40 * 86_400), "last month");
+    fn polling_slows_when_unfocused_and_stops_when_minimized() {
+        use std::time::Duration;
+        assert_eq!(poll_every(true, false), Some(Duration::from_secs(5)));
+        assert_eq!(poll_every(false, false), Some(Duration::from_secs(30)));
+        assert_eq!(poll_every(true, true), None);
+    }
+
+    #[test]
+    fn open_a_shell_starts_the_system_terminal_with_tl_shell() {
+        let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dovm", None);
+        assert_eq!(mac[0].0, "osascript");
+        assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion shell dovm\"");
+        // A name that is not plain is quoted for the shell, then for AppleScript.
+        let odd = terminal_commands("macos", "tl", "a b\"c", None);
+        assert_eq!(odd[0].1[1], "tell application \"Terminal\" to do script \"tl shell 'a b\\\"c'\"");
+        let lin = terminal_commands("linux", "/usr/bin/tunlion", "dovm.lion", Some("kitty"));
+        assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dovm.lion"].map(String::from).to_vec()));
+        assert_eq!(lin.len(), 5, "$TERMINAL, then the usual terminals in order");
+        let win = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", None);
+        assert_eq!(win[0].1.last().unwrap(), "dovm", "an argument of its own, never a shell line");
+        assert_eq!(clipboard_commands("linux", true)[0].0, "wl-copy");
+        assert_eq!(folder_pick_commands("macos")[0].1[1], "POSIX path of (choose folder with prompt \"Received files go to\")");
+        assert_eq!(folder_pick_commands("linux").len(), 2);
+    }
+
+    #[test]
+    fn the_device_menu_copies_one_command_per_verb() {
+        assert_eq!(device_commands("pop-os", false), ["tl shell pop-os", "tl send <file> --to pop-os", "tl mount pop-os", "tl reach pop-os --json"]);
+        assert_eq!(device_commands("jane-thinkpad", true), ["tl send <file> --to jane-thinkpad"]);
+        assert_eq!(ask_verb("mount"), "open folders");
+        assert_eq!(ask_verb("transfer"), "send files");
     }
 }

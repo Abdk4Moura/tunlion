@@ -1508,6 +1508,10 @@ pub(crate) enum PendingAction {
         /// Inspect every item individually before confirming.
         #[arg(long)]
         review: bool,
+        /// Sign only if the queue is still exactly this batch: the `batch`
+        /// id that `pending list --json` printed when it was reviewed.
+        #[arg(long, value_name = "ID")]
+        batch: Option<String>,
     },
     /// Discard all queued pending changes.
     Clear,

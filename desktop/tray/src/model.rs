@@ -103,7 +103,7 @@ pub struct Ctx<'a> {
     pub autostart: Option<bool>,
     pub path: &'a PathState,
     pub starting: bool,
-    /// "Open the dashboard in my browser".
+    /// "Open tunlion in the browser".
     pub browser: bool,
     /// The app updates itself here (not a .deb or .rpm).
     pub updates: bool,
@@ -268,7 +268,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
     }
     {
-        m.push(Item::Check { label: "Open the dashboard in my browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
+        m.push(Item::Check { label: "Open tunlion in the browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
     }
     if c.updates {
         m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });

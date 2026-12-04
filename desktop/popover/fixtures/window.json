@@ -1,9 +1,7 @@
 {
- "_comment": "Sample CLI output for the window's headless renders: devices --json, requests --json, status --json (its recent part) and set --json (recorded from the CLI with an empty config, then two values set). Times are Unix seconds near `now`.",
- "now": 1796220000,
- "me": "dovm",
- "open_device": "pop-os",
- "status_line": "Applied on dovm. jane can use shell for 1 hour.",
+ "_comment": "Sample CLI output for the window's headless renders, with the mockup's sample data (window-mock/index.html), in the shapes the CLI prints: devices --json, requests --json (with #964's access_requests), status --json, set --json, owner list --json, pending list --json, keys --json, reach --json, and #964's devices NAME --json views. `preview` holds the states whose commands have not landed (send-as-request, Receive now, Touch ID, codes from the window); only --preview renders draw them. Times are Unix seconds; `now` is 4 Dec 2026 14:35 UTC (renders run with TZ=UTC).",
+ "now": 1796394900,
+ "me": "macs-macbook-pro",
  "devices": {
   "ok": true,
   "verb": "devices",
@@ -11,226 +9,238 @@
   "data": {
    "devices": [
     {
-     "accessUntil": null,
-     "address": "fdf1:1af7:c30d:757d::1",
-     "capEnds": {},
-     "caps": [
-      "transfer",
-      "mount",
-      "shell"
-     ],
-     "certExpires": null,
-     "channel": null,
-     "ephemeral": false,
-     "grantedCaps": [],
-     "invitationEnds": null,
-     "lastSeen": 1796219970,
-     "mesh": "pop-os.mesh",
+     "name": "dovm",
+     "tier": "FLEET",
      "online": true,
      "route": "direct",
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::4",
+     "mesh": "dovm.lion",
+     "lastSeen": 1796394880,
      "state": "active",
-     "status": "online",
-     "tier": "FLEET",
-     "name": "pop-os"
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
     },
     {
-     "accessUntil": null,
-     "address": "fdf1:1af7:c30d:2a10::1",
+     "name": "media-pc",
+     "tier": "FLEET",
+     "online": true,
+     "route": "lan",
+     "caps": [
+      "transfer"
+     ],
      "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::9",
+     "mesh": "media-pc.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "nas",
+     "tier": "FLEET",
+     "online": true,
+     "route": "relay",
+     "caps": [
+      "transfer"
+     ],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::6",
+     "mesh": "nas.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "old-laptop",
+     "tier": "FLEET",
+     "online": false,
+     "route": null,
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::3",
+     "mesh": "old-laptop.lion",
+     "lastSeen": 1796116440,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "offline"
+    },
+    {
+     "name": "pop-os",
+     "tier": "FLEET",
+     "online": true,
+     "route": "direct",
      "caps": [
       "transfer",
       "mount"
      ],
-     "certExpires": null,
-     "channel": null,
-     "ephemeral": false,
-     "grantedCaps": [],
-     "invitationEnds": null,
-     "lastSeen": 1796219995,
-     "mesh": "macs-macbook-pro.mesh",
-     "online": true,
-     "route": "lan",
-     "state": "active",
-     "status": "online",
-     "tier": "FLEET",
-     "name": "macs-macbook-pro"
-    },
-    {
-     "accessUntil": null,
-     "address": "",
      "capEnds": {},
-     "caps": [
-      "transfer"
-     ],
-     "certExpires": null,
-     "channel": null,
-     "ephemeral": false,
-     "grantedCaps": [],
-     "invitationEnds": null,
-     "lastSeen": 1796219940,
-     "mesh": "nas.mesh",
-     "online": true,
-     "route": "relay",
-     "state": "active",
-     "status": "online",
-     "tier": "FLEET",
-     "name": "nas"
-    },
-    {
      "accessUntil": null,
-     "address": "",
-     "capEnds": {},
-     "caps": [
-      "transfer"
-     ],
-     "certExpires": null,
-     "channel": null,
-     "ephemeral": false,
-     "grantedCaps": [],
-     "invitationEnds": null,
-     "lastSeen": 1795960800,
-     "mesh": "old-laptop.mesh",
-     "online": false,
-     "route": null,
+     "address": "fd7a:115c:a1e0::2",
+     "mesh": "pop-os.lion",
+     "lastSeen": 1796394880,
      "state": "active",
-     "status": "offline",
-     "tier": "FLEET",
-     "name": "old-laptop"
-    },
-    {
-     "accessUntil": 1796216400,
-     "address": "",
-     "capEnds": {},
-     "caps": [],
-     "certExpires": null,
-     "channel": null,
-     "ephemeral": true,
-     "grantedCaps": [],
-     "invitationEnds": null,
-     "lastSeen": 1796212800,
-     "mesh": "ci-runner-3.mesh",
-     "online": false,
-     "route": null,
-     "state": "expired",
-     "status": "offline",
-     "tier": "FLEET",
-     "name": "ci-runner-3"
-    },
-    {
-     "accessUntil": null,
-     "address": "",
-     "capEnds": {
-      "shell": 1796230800
-     },
-     "caps": [
-      "transfer",
-      "shell"
-     ],
-     "certExpires": null,
-     "channel": null,
      "ephemeral": false,
      "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
      "invitationEnds": null,
-     "lastSeen": 1796219990,
-     "mesh": "jane.mesh",
+     "status": "online"
+    },
+    {
+     "name": "jane",
+     "tier": "PAIRED",
      "online": true,
      "route": "direct",
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::21",
+     "mesh": "",
+     "lastSeen": 1796394880,
      "state": "active",
-     "status": "online",
-     "tier": "NEEDS REVIEW",
-     "name": "jane"
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
     },
     {
-     "accessUntil": 1796652000,
-     "address": "",
-     "capEnds": {},
+     "name": "sam",
+     "tier": "PAIRED",
+     "online": true,
+     "route": "relay",
      "caps": [
       "transfer"
      ],
-     "certExpires": null,
-     "channel": null,
+     "capEnds": {
+      "transfer": 1796398200
+     },
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::22",
+     "mesh": "",
+     "lastSeen": 1796394880,
+     "state": "active",
      "ephemeral": false,
      "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
      "invitationEnds": null,
-     "lastSeen": 1796126400,
-     "mesh": "ana-laptop.mesh",
-     "online": false,
-     "route": null,
-     "state": "active",
-     "status": "offline",
-     "tier": "PAIRED",
-     "name": "ana-laptop"
+     "status": "online"
     }
-   ],
-   "invitations": [],
-   "l3": null
+   ]
   }
  },
  "requests": {
   "api_version": 1,
+  "ok": true,
+  "verb": "requests",
   "asks": [
    {
-    "ago": "1m ago",
-    "capability": "shell",
-    "id": 3,
-    "peer": "jane"
-   },
-   {
-    "ago": "4m ago",
-    "capability": "transfer",
-    "id": 4,
-    "peer": "ana-laptop",
-    "wants": "3d"
-   },
-   {
-    "ago": "9m ago",
+    "ago": "2m ago",
     "capability": "mount",
-    "id": 5,
-    "peer": "nas",
-    "wants": "never"
+    "id": 7,
+    "peer": "pop-os",
+    "accept": "1h"
+   },
+   {
+    "ago": "5m ago",
+    "capability": "shell",
+    "id": 8,
+    "peer": "jane",
+    "accept": "1h"
+   }
+  ],
+  "access_requests": [
+   {
+    "id": "e91c0f53a2b4",
+    "asker": "dovm",
+    "verb": "open a shell",
+    "target": "pop-os",
+    "until": null,
+    "note": null,
+    "answer_here": false
    }
   ],
   "devices": {
-   "online": 3,
-   "total": 5
+   "online": 5,
+   "total": 7
   },
   "ending_soon": [
    {
+    "name": "sam",
+    "cap": "transfer",
     "caps": [
-     "shell"
+     "transfer"
     ],
-    "ends": 1796230800,
-    "name": "jane"
+    "ends": 1796398200
    }
-  ],
-  "ok": true,
-  "verb": "requests"
+  ]
  },
  "status": {
+  "verb": "status",
+  "ok": true,
+  "running": true,
+  "daemon": {
+   "version": "0.9.2"
+  },
+  "role": "owner",
   "recent": [
    {
-    "bytes": 2100000,
     "direction": "in",
     "file": "report.pdf",
-    "ok": true,
     "peer": "pop-os",
-    "time": 1796218200
+    "ok": true,
+    "time": 1796394600,
+    "bytes": 2100000
    },
    {
-    "bytes": 50000000,
+    "direction": "in",
+    "file": "slides.key",
+    "peer": "sam",
+    "ok": true,
+    "time": 1796391660,
+    "bytes": 8000000
+   },
+   {
+    "direction": "in",
+    "file": "clip.mp4",
+    "peer": "media-pc",
+    "ok": true,
+    "time": 1796386800,
+    "bytes": 48000000
+   },
+   {
     "direction": "out",
     "file": "backup.tar",
+    "peer": "dovm",
     "ok": true,
-    "peer": "nas",
-    "time": 1796214600
-   },
-   {
-    "bytes": 0,
-    "direction": "out",
-    "file": "photos.zip",
-    "ok": false,
-    "peer": "old-laptop",
-    "time": 1796211000
+    "time": 1796375400,
+    "bytes": 50000000
    }
   ]
  },
@@ -246,7 +256,7 @@
    "origin": "config",
    "per_device": false,
    "scope": "global",
-   "value": "dovm"
+   "value": "macs-macbook-pro"
   },
   {
    "choices": [],
@@ -264,7 +274,7 @@
   {
    "choices": [],
    "daemon": true,
-   "default": "/home/you/Tunlion",
+   "default": "/Users/you/Downloads",
    "group": "This device",
    "help": "Where received files are saved",
    "key": "drop-dir",
@@ -272,7 +282,7 @@
    "origin": "default",
    "per_device": false,
    "scope": "global",
-   "value": "/home/you/Tunlion"
+   "value": "/Users/you/Downloads"
   },
   {
    "choices": [
@@ -412,19 +422,6 @@
   {
    "choices": [],
    "daemon": true,
-   "default": "off",
-   "group": "Shell",
-   "help": "Accept seamless `tunlion shell` from paired devices (per-peer with --peer)",
-   "key": "shell",
-   "kind": "bool",
-   "origin": "default",
-   "per_device": true,
-   "scope": "global",
-   "value": "off"
-  },
-  {
-   "choices": [],
-   "daemon": true,
    "default": "",
    "group": "Shell",
    "help": "Drop the ssh/web-shell PTY to this non-root account (runuser)",
@@ -549,23 +546,6 @@
    "value": "info"
   },
   {
-   "choices": [
-    "off",
-    "files",
-    "all"
-   ],
-   "daemon": true,
-   "default": "files",
-   "group": "Shell",
-   "help": "What your owner device may grant on THIS device with `tunlion grant ... --on`: off (nothing; your other devices can only send files to the inbox), files (transfer and mount, the default), all (also shell). Set here only; never changed over the network.",
-   "key": "fleet.owner_grants",
-   "kind": "enum",
-   "origin": "default",
-   "per_device": false,
-   "scope": "global",
-   "value": "files"
-  },
-  {
    "choices": [],
    "daemon": true,
    "default": "auto",
@@ -619,19 +599,378 @@
   },
   {
    "daemon": true,
-   "default": "off",
-   "key": "shell",
-   "origin": "peer:nas",
-   "scope": "peer:nas",
-   "value": "on"
-  },
-  {
-   "daemon": true,
    "default": "auto",
    "key": "relay",
    "origin": "peer:pop-os",
    "scope": "peer:pop-os",
-   "value": "never"
+   "value": "always"
   }
- ]
+ ],
+ "owner": {
+  "ok": true,
+  "credentials": [
+   {
+    "kind": "device",
+    "label": "macs-macbook-pro",
+    "rank": 1,
+    "here": true,
+    "live": true,
+    "removed": false
+   },
+   {
+    "kind": "passkey",
+    "label": "iPhone",
+    "rank": 1,
+    "here": false,
+    "live": true,
+    "removed": false
+   },
+   {
+    "kind": "passkey",
+    "label": "YubiKey",
+    "rank": 1,
+    "here": false,
+    "live": true,
+    "removed": false
+   }
+  ]
+ },
+ "pending": {
+  "ok": true,
+  "count": 1,
+  "needs_review": true,
+  "batch": "9b1c000000000000000000000000000000000000000000000000000000000000",
+  "items": [
+   {
+    "kind": "freeze",
+    "summary": "Freeze old-laptop",
+    "queued_by": "5b5b5b5b",
+    "queued_by_name": "pop-os",
+    "from_here": false,
+    "note": null
+   }
+  ]
+ },
+ "keys": {
+  "ok": true,
+  "keys": [
+   {
+    "key_id": "3f9c2a7e5b1d0c84",
+    "name": "home-servers",
+    "groups": [
+     "home",
+     "servers"
+    ],
+    "used": 3,
+    "devices": [
+     "nas",
+     "media-pc",
+     "dovm"
+    ]
+   },
+   {
+    "key_id": "8d41b07c2e6f9a13",
+    "name": "gpu-box",
+    "groups": [
+     "servers"
+    ],
+    "uses": 1,
+    "used": 0,
+    "devices": []
+   }
+  ]
+ },
+ "reach": {
+  "direct": {
+   "ok": true,
+   "verb": "reach",
+   "data": {
+    "route": "direct-quic",
+    "direct": true,
+    "rtt_ms": 42,
+    "addr": "203.0.113.7:41641"
+   }
+  },
+  "relay": {
+   "ok": true,
+   "verb": "reach",
+   "data": {
+    "route": "relay",
+    "direct": false,
+    "rtt_ms": 88,
+    "addr": null
+   }
+  }
+ },
+ "views": {
+  "dovm": {
+   "ok": true,
+   "device": "dovm",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "servers"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      },
+      {
+       "grantee": "jane",
+       "until": 1796407200
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "media-pc": {
+   "ok": true,
+   "device": "media-pc",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "nas": {
+   "ok": true,
+   "device": "nas",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home",
+    "servers"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "old-laptop": {
+   "ok": true,
+   "device": "old-laptop",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "pop-os": {
+   "ok": true,
+   "device": "pop-os",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  }
+ },
+ "preview": {
+  "_comment": "States the CLI cannot reach yet. Each names what it waits for.",
+  "remote_grants": {
+   "jane": {
+    "on": "dovm",
+    "cap": "shell",
+    "until": 1796407200,
+    "sessions": 1,
+    "waits_for": "#964 device views across devices, owner proof for End and Extend"
+   }
+  },
+  "people": {
+   "jane": "jane-thinkpad",
+   "sam": "sam-laptop",
+   "kim": "kim-laptop"
+  },
+  "offer": {
+   "key": 9,
+   "peer": "media-pc",
+   "count": "2 files",
+   "names": "clip.mp4, notes.txt",
+   "size": "48 MB",
+   "ago": "1m",
+   "waits_for": "send-as-request"
+  },
+  "send": {
+   "files": "report.pdf, scan-01.jpg",
+   "size": "3.1 MB",
+   "waits_for": "send-as-request"
+  },
+  "kim": {
+   "name": "kim",
+   "tier": "PAIRED",
+   "online": true,
+   "route": "direct",
+   "caps": [
+    "transfer"
+   ],
+   "capEnds": {
+    "transfer": 1796398500
+   },
+   "accessUntil": null,
+   "address": "fd7a:115c:a1e0::23",
+   "mesh": "",
+   "lastSeen": 1796394880,
+   "state": "active",
+   "ephemeral": false,
+   "grantedCaps": [],
+   "certExpires": null,
+   "channel": null,
+   "invitationEnds": null,
+   "status": "online"
+  },
+  "code": "7-tiger-lamp",
+  "long_code": "tl1-9f2k-lm4q-x7cd-r2hw-b8ne",
+  "code_until": 1796395500
+ }
 }

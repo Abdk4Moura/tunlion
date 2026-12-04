@@ -118,7 +118,7 @@ pub fn sub_line(a: &Ask) -> String {
 
 /// What a screen reader says for a row.
 pub fn spoken(a: &Ask, me: &str, focused: bool) -> String {
-    let mut s = format!("{} asks for {} on {me}", a.peer, cap_word(&a.capability));
+    let mut s = format!("{} asks to {} on {}", a.peer, crate::window_model::ask_verb(&a.capability), crate::lower_first(me));
     // Commas, not the visible "·", which some screen readers say as "dot".
     let sub = sub_line(a).replace(" · ", ", ");
     if !sub.is_empty() {
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(cap_word("route:10.0.0.0/8"), "route 10.0.0.0/8");
         assert_eq!(sub_line(&ask(1, Some("never"))), "asked 2m ago · wants no end");
         assert_eq!(sub_line(&ask(1, Some("31535999s"))), "asked 2m ago · wants a length it named");
-        assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks for shell on bench, asked 2m ago, wants 3 days, from the notification");
+        assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks to open a shell on bench, asked 2m ago, wants 3 days, from the notification");
         assert_eq!(online_line(&report(vec![])), "1 of 2 online");
     }
 

@@ -1,16 +1,19 @@
 //! tunlion-popover: the tray popover as its own on-demand process.
 //!
-//!     tunlion-popover [--ask ID] [--at X,Y] [--me NAME]
+//!     tunlion-popover [--ask ID] [--at X,Y] [--me NAME] [--first]
 //!     tunlion-popover --png OUT.png --theme light|dark [--scale 2]
 //!         [--fixture asks.json] [--focus ID] [--status ok|declined|gone]
-//!     tunlion-popover --window [--me NAME] [--screen SCREEN]
+//!         [--state B/STATE [--preview]]
+//!     tunlion-popover --window [--me NAME] [--route LINK]
 //!     tunlion-popover --window --png OUT.png --theme light|dark
-//!         [--scale 2] [--screen SCREEN] [--open SETTING]
+//!         [--scale 2] --state SCREEN/STATE [--preview]
 //!
-//! `--window` is the app window (Devices, This device, Requests, Settings,
-//! and the access model's preview screens), in this same binary so the app
-//! ships one copy of Slint. Its screens: devices, device, this, requests,
-//! settings, rules, pending, owner-keys, auth-keys.
+//! `--window` is the app window, in this same binary so the app ships one
+//! copy of Slint. `--route` is a deep link (`device=pop-os`, `ask=7`,
+//! `requests`); links only navigate. `--first` is the popover's first-run
+//! note. A render's `--state` is one of the mockup's (window-mock/
+//! index.html), drawn from fixtures/window.json; `--preview` allows the
+//! states whose commands have not landed.
 //!
 //! It exits when the popover closes (Escape, focus loss, or after asking the
 //! tray to open a window), with a non-zero status when it could not be shown,
@@ -32,6 +35,14 @@ fn main() {
         println!("tunlion-popover {} (Slint, software renderer)", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // Every state a render can show, one a line: `A/pop live` or `A/jane
+    // preview` (its command has not landed).
+    if args.states {
+        for (st, p) in pop::window::STATES {
+            println!("{st} {}", if *p { "preview" } else { "live" });
+        }
+        return;
+    }
     if let Some(out) = args.get("--png") {
         std::process::exit(match if args.window { window_png(&out, &args) } else { png(&out, &args) } {
             Ok(()) => 0,
@@ -46,7 +57,7 @@ fn main() {
             eprintln!("tunlion-popover: no window backend: {e}");
             std::process::exit(1);
         }
-        if let Err(e) = pop::window::run(args.get("--me").filter(|s| !s.is_empty()), args.get("--screen")) {
+        if let Err(e) = pop::window::run(args.get("--me").filter(|s| !s.is_empty()), args.get("--route")) {
             eprintln!("tunlion-popover: {e}");
             std::process::exit(1);
         }
@@ -59,6 +70,7 @@ fn main() {
             Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
         }),
         me: args.get("--me").filter(|s| !s.is_empty()),
+        first: args.first,
         t0_unix_ns: std::env::var("TUNLION_POPOVER_T0_NS").ok().and_then(|s| s.parse().ok()),
     };
     if let Err(e) = pop::init_backend(true) {
@@ -101,18 +113,23 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
         _ => 1,
     });
     ui.set_rounded(true);
-    let rep: RequestsReport = match args.get("--fixture") {
-        Some(f) => serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?,
-        None => serde_json::from_str(FIXTURE).map_err(|e| e.to_string())?,
-    };
-    let status = match args.get("--status").as_deref() {
-        Some("ok") => Some((1, answer::applied_line("dovm", "jane", "shell", "1h"))),
-        Some("declined") => Some((3, answer::DECLINED_LINE.to_string())),
-        Some("gone") => Some((2, answer::gone_line("web"))),
-        _ => None,
-    };
-    let focus = args.get("--focus").and_then(|s| s.parse().ok()).or(Some(3));
-    pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dovm".into()), rep, focus, status, &ui);
+    if let Some(state) = args.get("--state") {
+        // The popover beside the window, in one of the mockup's B states.
+        pop::popover_state(&ui, &state, args.preview)?;
+    } else {
+        let rep: RequestsReport = match args.get("--fixture") {
+            Some(f) => serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?).map_err(|e| format!("{f}: {e}"))?,
+            None => serde_json::from_str(FIXTURE).map_err(|e| e.to_string())?,
+        };
+        let status = match args.get("--status").as_deref() {
+            Some("ok") => Some((1, answer::applied_line("dovm", "jane", "shell", "1h"))),
+            Some("declined") => Some((3, answer::DECLINED_LINE.to_string())),
+            Some("gone") => Some((2, answer::gone_line("web"))),
+            _ => None,
+        };
+        let focus = args.get("--focus").and_then(|s| s.parse().ok()).or(Some(3));
+        pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dovm".into()), rep, focus, status, &ui);
+    }
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     use slint::ComponentHandle;
     let (w, h) = pop::headless::render_png(&window, &ui, scale, std::path::Path::new(out))?;
@@ -120,7 +137,8 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
     Ok(())
 }
 
-/// A headless render of the app window from fixtures/window.json.
+/// A headless render of the app window from fixtures/window.json, in one
+/// of the mockup's states.
 fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
     use slint::ComponentHandle;
     let window = pop::headless::install();
@@ -129,8 +147,8 @@ fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
         Some("dark") => 2,
         _ => 1,
     });
-    let screen = args.get("--screen").unwrap_or_else(|| "devices".into());
-    pop::window::fixture(&ui, &screen, args.get("--open").as_deref())?;
+    let state = args.get("--state").unwrap_or_else(|| "A/pop".into());
+    let _state = pop::window::fixture(&ui, &state, args.preview)?;
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     let (w, h) = pop::headless::render_window_png(&window, &ui, pop::window::WIDTH, pop::window::HEIGHT, scale, std::path::Path::new(out))?;
     println!("{out}: {w}x{h}");

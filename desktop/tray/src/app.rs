@@ -139,6 +139,10 @@ pub struct Core {
     owned: Option<Owned>,
     starting_since: Option<Instant>,
     ui: Vec<Child>,
+    /// The native app window (`tunlion-popover --window`) while it is open.
+    window: Option<Child>,
+    /// The first run's popover is still to be shown (Q6).
+    first_run: bool,
     /// The popover process (`tunlion-popover`, Slint) while it is open, when
     /// it started, and what it shows.
     popover: Option<Popover>,
@@ -165,7 +169,7 @@ pub struct Core {
     /// Under the tray icon, where a popover opened from a notification
     /// goes (set by the platform backend once the icon is placed).
     pub anchor: Option<(i32, i32)>,
-    /// "Open the dashboard in my browser".
+    /// "Open tunlion in the browser".
     pub browser: bool,
     /// The dashboard child serving a browser tab, and when it was started.
     /// There is at most one. It ends on the next open, after BROWSER_TTL,
@@ -187,6 +191,8 @@ impl Core {
             owned: None,
             starting_since: None,
             ui: Vec::new(),
+            window: None,
+            first_run: !common::prefs().first_run_seen,
             popover: None,
             popover_gen: 0,
             said: None,
@@ -377,6 +383,7 @@ impl Core {
                 mode: self.mode().to_string(),
                 no_tray: self.no_tray,
                 cli: self.snap.cli.as_ref().map(|p| p.display().to_string()),
+                autostart: self.autostart,
             },
         );
     }
@@ -596,6 +603,22 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if self.window.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+            self.window = None;
+        }
+        self.first_run_popover();
+        // The native window's requests: start tunlion, and the tray's two
+        // settings it shows.
+        let s = common::state_file(common::START_REQUEST);
+        if s.exists() {
+            let _ = std::fs::remove_file(&s);
+            self.start_daemon();
+        }
+        let t = common::state_file(common::TRAY_SET_REQUEST);
+        if let Ok(req) = std::fs::read_to_string(&t) {
+            let _ = std::fs::remove_file(&t);
+            self.tray_set(req.trim());
+        }
         if let Some(Popover { child, started, view, .. }) = self.popover.as_mut() {
             match child.try_wait() {
                 Ok(None) => {}
@@ -768,7 +791,7 @@ impl Core {
             let exe = common::popover_exe();
             match popover_choice(std::env::var("TUNLION_POPOVER").ok().as_deref(), exe.is_file()) {
                 PopoverKind::Slint => {
-                    if self.open_popover(&exe, v, ask, *at) {
+                    if self.open_popover(&exe, v, ask, *at, false) {
                         return;
                     }
                 }
@@ -776,11 +799,82 @@ impl Core {
                 PopoverKind::Webview => {}
             }
         }
-        if let (View::Window(route), true) = (v, self.browser) {
+        if let View::Window(route) = v {
             let route = route.clone();
-            return self.open_in_browser(&route);
+            if self.browser {
+                return self.open_in_browser(&route);
+            }
+            // The native window where it runs (Q1); the webview if it cannot
+            // be started.
+            if self.open_window(&route) {
+                return;
+            }
         }
         self.open_webview(v)
+    }
+
+    /// Open the native window on `route` (a deep link). One window: an open
+    /// one is closed and opened again on the new route.
+    fn open_window(&mut self, route: &str) -> bool {
+        let exe = common::popover_exe();
+        if !exe.is_file() {
+            return false;
+        }
+        if let Some(mut w) = self.window.take() {
+            let _ = w.kill();
+            let _ = w.wait();
+        }
+        let mut c = std::process::Command::new(exe);
+        common::no_window(&mut c);
+        c.args(window_args(route, self.snap.me.as_deref()));
+        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => {
+                self.window = Some(child);
+                true
+            }
+            Err(e) => {
+                log(&format!("could not open the native window: {e}; opening the webview"));
+                false
+            }
+        }
+    }
+
+    /// The first run after install: the popover once, anchored to the icon,
+    /// so the person sees where tunlion lives (Q6). Where there is no tray
+    /// the window opens instead. Waits for the icon to be placed (a few
+    /// seconds), or 8 s where it never reports a place.
+    fn first_run_popover(&mut self) {
+        if !self.first_run || (self.anchor.is_none() && !self.no_tray && self.started.elapsed() < Duration::from_secs(8)) {
+            return;
+        }
+        self.first_run = false;
+        let mut p = common::prefs();
+        p.first_run_seen = true;
+        common::save_prefs(&p);
+        if self.no_tray {
+            self.open_window("");
+            return;
+        }
+        let exe = common::popover_exe();
+        let at = self.anchor;
+        if !exe.is_file() || !self.open_popover(&exe, &View::Tray { at }, None, at, true) {
+            log("first run: the popover could not open");
+        }
+    }
+
+    /// A tray setting from the native window: `login on|off`, `window on|off`.
+    fn tray_set(&mut self, req: &str) {
+        let on = req.ends_with(" on");
+        if req.starts_with("login ") {
+            if self.autostart.is_some_and(|a| a != on) {
+                self.autostart = crate::autostart::toggle();
+            }
+        } else if req.starts_with("window ") {
+            self.browser = !on;
+            let mut p = common::prefs();
+            p.open_in_browser = Some(self.browser);
+            common::save_prefs(&p);
+        }
     }
 
     /// The launcher asked for the tray view (no tray icon on this desktop):
@@ -796,11 +890,14 @@ impl Core {
     /// Answers come back on the popover's stdout (one JSON line each, read by
     /// a thread of this tray) and results go to its stdin: only a popover
     /// this tray started can ask it to grant anything.
-    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
+    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>, first: bool) -> bool {
         self.close_popover();
         let mut c = std::process::Command::new(exe);
         common::no_window(&mut c);
         c.args(popover_args(ask, at, self.snap.me.as_deref()));
+        if first {
+            c.arg("--first");
+        }
         // When the click happened, for the click-to-first-frame figure the
         // popover writes to TUNLION_POPOVER_TIMING (benchmarks only).
         let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -918,6 +1015,11 @@ impl Core {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&req);
+        // The native window holds no session of its own: it ends at once.
+        if let Some(mut w) = self.window.take() {
+            let _ = w.kill();
+            let _ = w.wait();
+        }
     }
 
     pub fn quit(&mut self) {
@@ -932,7 +1034,7 @@ impl Core {
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
         self.stop_owned();
-        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray, cli: None });
+        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray, cli: None, autostart: self.autostart });
         log("quit");
     }
 
@@ -1124,6 +1226,19 @@ pub fn popover_args(ask: Option<u64>, at: Option<(i32, i32)>, me: Option<&str>) 
     a
 }
 
+/// The native window's arguments: `--window`, the deep link, this device's
+/// name. Pure.
+pub fn window_args(route: &str, me: Option<&str>) -> Vec<String> {
+    let mut a = vec!["--window".to_string()];
+    if !route.is_empty() {
+        a.extend(["--route".to_string(), route.to_string()]);
+    }
+    if let Some(me) = me.filter(|m| !m.is_empty()) {
+        a.extend(["--me".to_string(), me.to_string()]);
+    }
+    a
+}
+
 /// What the popover asked to open (OPEN_VIEW_REQUEST): `window ROUTE`,
 /// `send` or `code`. The route keeps only the characters a screen name
 /// uses. None for anything else. Pure.
@@ -1192,6 +1307,9 @@ mod tests {
         assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
         assert_eq!(view_request("window device=pop-os"), Some(View::Window("device=pop-os".into())));
         assert_eq!(view_request("window"), Some(View::Window(String::new())));
+        assert_eq!(view_request("window ask=7"), Some(View::Window("ask=7".into())));
+        assert_eq!(super::window_args("device=pop-os", Some("mac")), ["--window", "--route", "device=pop-os", "--me", "mac"]);
+        assert_eq!(super::window_args("", None), ["--window"]);
         assert_eq!(view_request("window a#k=x&y"), Some(View::Window("ak=xy".into())));
         assert_eq!(view_request("send"), Some(View::Send));
         assert_eq!(view_request("code"), Some(View::Code));

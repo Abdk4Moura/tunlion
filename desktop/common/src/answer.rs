@@ -82,6 +82,17 @@ pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
 /// not answer) and, for `today`, the minutes until local midnight. Either
 /// the CLI's arguments or the result to report without running anything.
 pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
+    plan_with(req, fresh, now, today_minutes, false)
+}
+
+/// [`plan`] for the app window, which also offers "No end" (`--for never`),
+/// confirmed there in two steps. The popover's answers come through the
+/// tray's [`plan`], which never grants no end.
+pub fn plan_window(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
+    plan_with(req, fresh, now, today_minutes, true)
+}
+
+fn plan_with(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64, no_end: bool) -> Result<Vec<String>, AnswerResult> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return Err(req.result(Outcome::Gone, format!("That press on {}'s ask is too old to act on. Nothing changed.", req.peer)));
     }
@@ -96,7 +107,7 @@ pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today
     if !req.accept {
         return Ok(vec!["requests".into(), "deny".into(), id]);
     }
-    if !pick_ok(req.wants.as_deref(), &req.pick) {
+    if !(pick_ok(req.wants.as_deref(), &req.pick) || (no_end && req.pick == "never")) {
         return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
     }
     let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
@@ -186,6 +197,24 @@ pub fn gone_line(peer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No end: only the window's plan grants it; the popover's (the tray's
+    /// `plan`) refuses it whatever arrives on its pipe.
+    #[test]
+    fn no_end_is_the_windows_alone() {
+        let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "ending_soon": [],
+            "asks": [{"ago": "1m ago", "capability": "transfer", "id": 7, "peer": "phone", "wants": "3d"}]
+        }))
+        .unwrap();
+        let r = req(true, "never");
+        let mut r = AnswerRequest { id: 7, at: 1000, ..r };
+        r.wants = Some("3d".into());
+        assert!(plan(&r, Some(&fresh), 1000, 60).is_err(), "the tray never grants no end");
+        assert_eq!(plan_window(&r, Some(&fresh), 1000, 60).unwrap(), ["requests", "approve", "7", "--allow", "transfer", "--for", "never"]);
+        r.pick = "3d".into();
+        assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap(), plan_window(&r, Some(&fresh), 1000, 60).unwrap(), "otherwise the same plan");
+    }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {
         AnswerRequest {

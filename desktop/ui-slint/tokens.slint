@@ -58,7 +58,8 @@ export global Radius {
     out property <length> panel: 10px;
 }
 
-// The six type sizes, largest first.
+// The type sizes, largest first: six for text, and one for a code read
+// out loud.
 export global TypeSize {
     // A window's page title.
     out property <length> display: 22px;
@@ -72,6 +73,8 @@ export global TypeSize {
     out property <length> small: 12px;
     // Section labels (upper case), badges.
     out property <length> label: 11px;
+    // A pairing code, read out across a room (the one size above display).
+    out property <length> code: 32px;
 }
 
 // Control sizes shared by every component.

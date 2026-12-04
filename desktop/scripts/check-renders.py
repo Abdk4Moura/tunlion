@@ -11,7 +11,7 @@ For every DIR/*.png whose name starts with light or dark (or has -light or
   minimum height; the rounded corners are clear and the panel inside is
   opaque;
 - the window: 920 x 640 logical px at scale 2, opaque, the page colour
-  around the sidebar;
+  around the sidebar (not under a sheet's scrim: `sheet-` renders);
 - the panel is the theme's surface (white in light, near black in dark);
 - it has text: enough pixels far from the surface colour.
 """
@@ -72,7 +72,7 @@ def near(p, c):
     return p[3] == 255 and max(abs(p[i] - c[i]) for i in range(3)) <= 6
 
 
-def check(path, theme, window=False):
+def check(path, theme, window=False, sheet=False):
     errs = []
     w, h, rows = read_png(path)
     surf = SURF[theme]
@@ -80,13 +80,21 @@ def check(path, theme, window=False):
         if (w, h) != (1840, 1280):
             errs.append(f"size {w}x{h}, expected 1840x1280")
             return errs
-        for (x, y) in ((0, 0), (0, h - 1), (w - 1, h - 1)):
-            if not near(px(rows, x, y), PAGE[theme]):
-                errs.append(f"page at {x},{y} is {px(rows, x, y)}, expected the {theme} page {PAGE[theme]}")
-        # Inside the panel, above its content.
-        inner = px(rows, w - 40, 30)
-        if not near(inner, surf):
-            errs.append(f"panel at {w - 40},30 is {inner}, expected the {theme} surface {surf}")
+        if sheet:
+            # Under the scrim nothing is the page or the panel colour; the
+            # sheet itself, at the top centre, is the surface.
+            top = px(rows, w // 2 + 200, 30)
+            if not near(top, surf):
+                errs.append(f"sheet at {w // 2 + 200},30 is {top}, expected the {theme} surface {surf}")
+        else:
+            for (x, y) in ((0, 0), (0, h - 1), (w - 1, h - 1)):
+                if not near(px(rows, x, y), PAGE[theme]):
+                    errs.append(f"page at {x},{y} is {px(rows, x, y)}, expected the {theme} page {PAGE[theme]}")
+            # Inside the panel, under its content and any toast (a banner
+            # may fill its top).
+            inner = px(rows, w - 40, h - 30)
+            if not near(inner, surf):
+                errs.append(f"panel at {w - 40},{h - 30} is {inner}, expected the {theme} surface {surf}")
     else:
         if w != 680 or h < 240:
             errs.append(f"size {w}x{h}, expected 680 wide and at least 240 high")
@@ -116,7 +124,7 @@ def main():
         if theme is None:
             continue
         seen += 1
-        errs = check(os.path.join(d, f), theme, window)
+        errs = check(os.path.join(d, f), theme, window, stem.startswith("sheet-"))
         for e in errs:
             print(f"check-renders: {f}: {e}")
         bad += bool(errs)
