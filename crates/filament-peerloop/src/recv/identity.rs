@@ -1252,6 +1252,33 @@ mod tests {
         assert!(!paired_as_another_device(&l, &cert([9u8; 32])), "a record with no key yet: the first identity");
     }
 
+    /// The verifier refuses, on a link its pair record authenticates, a valid
+    /// link-bound proof of a key other than the record's.
+    #[tokio::test]
+    async fn the_verifier_refuses_another_key_on_a_paired_link() {
+        use crate::shell_gate::link_fixture::{conn_with, link, StoreHost, PID};
+        let dir = tmp("paired-verify");
+        let other_root = tmp("paired-other");
+        let other = OverlayKey::new(other_root.join("overlay.ed25519"));
+        let cert = DeviceCert::self_certify(&other.keypair().unwrap(), now_secs(), 3600).unwrap();
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(StoreHost { dir: dir.clone(), me: CHALLENGER });
+        let mut paired = link(host.clone(), Some([6u8; 32]), None);
+        paired.trusted = true;
+        paired.identity_binding = BindingStrength::Inferred;
+        let (conn, _far) = conn_with(host, paired).await;
+        let mut frame = expose_answer(&NONCE, &cert, &other.sign(&link_possession_message(&NONCE, LINK.0, LINK.1, &cert, &CHALLENGER)).unwrap());
+        frame["binding_type"] = json!(0x03);
+        let mut nonces = HashMap::new();
+        nonces.insert(PID.to_string(), (NONCE, Instant::now(), CHALLENGER));
+        assert!(check_expose(&frame, &NONCE, Some(CHALLENGER), Some(LINK)).is_ok(), "the proof itself is valid");
+        assert_eq!(
+            verify_expose(&conn, PID, &frame, &nonces, Some(CHALLENGER), Some(LINK)).unwrap_err(),
+            "the certificate names a different device than the one this link's pairing names"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_root);
+    }
+
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
         IdentityService::new(
             DeviceStore::open(root),
