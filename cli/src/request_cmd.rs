@@ -1,5 +1,5 @@
 //! Requests on signed objects (design section 10): `tunlion ask`, and the
-//! signed half of `tunlion requests` (list, approve, decline).
+//! signed half of `tunlion requests` (list, approve, deny).
 //!
 //! A request is a `Request` object the asker signs and gossip carries; an
 //! answer is an `Answer` object that grants exactly the scope it shows. Which

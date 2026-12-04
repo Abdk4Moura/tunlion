@@ -1416,7 +1416,6 @@ pub(crate) enum RequestsAction {
         duration: Option<String>,
     },
     /// Deny a pending request by id.
-    #[command(alias = "decline")]
     Deny {
         /// Request id
         id: String,
