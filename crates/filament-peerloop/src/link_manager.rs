@@ -116,11 +116,7 @@ pub enum Placement {
 /// link must be alive; a non-direct link must also not have gone quiet past
 /// `WARM_RELAY_STALE_MS`, since that is a relay path that may already be evicted.
 pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
-    let reaches_peer = (l.identity_known
-        && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
-        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k));
-    reaches_peer
+    reaches_peer(l, peer)
         && l.has_transport
         && l.alive
         && (l.direct || l.idle_ms < WARM_RELAY_STALE_MS)
@@ -208,15 +204,25 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     decision
 }
 
-/// Does the key name `peer` match the authenticated keys of more than one
-/// device among `links`? Pure.
+/// Does this link reach `peer`: by the name it proved, by an exact
+/// authenticated LAN reservation, or by a key name of the key it
+/// authenticated? Routing only. Pure.
+fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
+    (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
+        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k))
+}
+
+/// Does the key name `peer` reach links of more than one device among
+/// `links`: two authenticated keys, or a key on one link and a proved name
+/// (equal to that key name) on a link that names another key or none? Pure.
 pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
-    let mut keys = links
-        .iter()
-        .filter_map(|l| l.device_key)
-        .filter(|k| crate::petname::key_name_matches(peer, k));
-    match keys.next() {
-        Some(first) => keys.any(|k| k != first),
+    if !crate::petname::is_key_name(peer) {
+        return false;
+    }
+    let mut ids = links.iter().filter(|l| reaches_peer(l, peer)).map(|l| l.device_key);
+    match ids.next() {
+        Some(first) => ids.any(|k| k != first),
         None => false,
     }
 }
@@ -684,6 +690,12 @@ mod tests {
         // Two links to ONE device are not ambiguous.
         let links = [keyed("a1", a), keyed("a2", a)];
         assert!(matches!(place(Work::Interactive, &kn, &links), Placement::Reuse { .. }));
+        // A link that PROVED a petname equal to another device's key name,
+        // beside that device's keyed link: two devices, no placement.
+        let named = LinkObs { device_key: Some(b), ..obs("named", Some(&kn)) };
+        assert_eq!(place(Work::Interactive, &kn, &[keyed("a", a), named.clone()]), Placement::Establish);
+        let unkeyed_named = obs("named", Some(&kn));
+        assert_eq!(place(Work::Interactive, &kn, &[keyed("a", a), unkeyed_named]), Placement::Establish);
     }
 
     #[test]

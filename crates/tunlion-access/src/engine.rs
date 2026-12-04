@@ -521,8 +521,9 @@ impl<'a> Engine<'a> {
                     until = until.min(left);
                 }
                 // The device's own record of its departure: in its own view
-                // the membership ends then, and for good.
-                if let Some(left) = self.local(d).left.filter(|l| *l >= mine) {
+                // the membership ends then, and for good. Its clock is not
+                // the recorder's, so it is not compared with the redemption.
+                if let Some(left) = self.local(d).left {
                     until = until.min(left);
                 }
             }

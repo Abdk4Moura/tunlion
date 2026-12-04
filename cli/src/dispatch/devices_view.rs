@@ -176,7 +176,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
 
 /// The rows for devices that are members of this mesh through an auth key and
 /// have no record here (a record's row already lists its device). Named by
-/// petname else key name, never by a name the device chose.
+/// key name, never by a name the device chose.
 fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
     let silent = silent_names(warm);
@@ -187,7 +187,7 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
             !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
         })
         .map(|m| {
-            let name = crate::device_names::key_member_name(&m.device, records);
+            let name = filament_peerloop::petname::key_name(&m.device);
             let online = key_member_online(&name, warm.is_some(), &here, &silent);
             key_member_row(m, &name, online, crate::warm_device_route(warm, &name))
         })

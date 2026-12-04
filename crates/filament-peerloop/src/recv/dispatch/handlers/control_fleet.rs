@@ -1040,81 +1040,88 @@ impl RecvLoop<'_> {
                                     ));
                                     return Ok(Step::NextPass);
                                 }
-                                let who = conn
-                                    .link(&pid)
-                                    .map(|l| l.shown().to_string())
-                                    .unwrap_or_default();
+                                // The name the link PROVED, if any. A presence
+                                // name chose itself: it never selects a device
+                                // record, a pinned certificate or a provisional
+                                // identity (a key-joined runner calling itself
+                                // after a paired device must neither be refused
+                                // as that device nor clear its provisional).
+                                let anchor = anchor_name(conn.link(&pid));
                                 // The overlay name (served to native tools and dial) is
                                 // proved, or key-derived: never the name a
                                 // presence chose for itself.
-                                let l3_name = crate::mesh::l3_peer_name(
-                                    conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
-                                    &ann.pubkey,
-                                );
-                                // Verify-order fix: overlay key vs pinned cert check happens HERE at overlay establishment,
-                                // not at expose time. Possession-proven key already committed at expose time (provisional).
-                                // On mismatch, tear down with named error, never overwrite anchor.
-                                // Durable trust is written ONLY after this check passes.
-                                {
-                                    let p = ports.store.devices_path();
-                                    if let Ok(raw) = std::fs::read_to_string(&p) {
-                                        if let Ok(arr) =
-                                            serde_json::from_str::<Vec<Value>>(&raw)
-                                        {
-                                            if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, &who, &ann.pubkey) {
-                                                log.say(&log.paint(Tone::Warn, &format!("  {}", e)));
-                                                // Tear down: do not add peer, do not overwrite anchor, clear provisional
-                                                ports.identity.clear_provisional_identity(&who);
-                                                return Ok(Step::NextPass);
+                                let l3_name = crate::mesh::l3_peer_name(anchor.as_deref(), &ann.pubkey);
+                                let who = anchor.clone().unwrap_or_else(|| l3_name.clone());
+                                // Pinned-certificate and provisional-identity
+                                // steps exist only for a link that proved a
+                                // petname; an unproved link's announce key is
+                                // self-certifying and selects no record.
+                                if let Some(who) = anchor.as_deref() {
+                                    // Verify-order fix: overlay key vs pinned cert check happens HERE at overlay establishment,
+                                    // not at expose time. Possession-proven key already committed at expose time (provisional).
+                                    // On mismatch, tear down with named error, never overwrite anchor.
+                                    // Durable trust is written ONLY after this check passes.
+                                    {
+                                        let p = ports.store.devices_path();
+                                        if let Ok(raw) = std::fs::read_to_string(&p) {
+                                            if let Ok(arr) =
+                                                serde_json::from_str::<Vec<Value>>(&raw)
+                                            {
+                                                if let Err(e) = identity::check_overlay_against_pinned_cert(&arr, &who, &ann.pubkey) {
+                                                    log.say(&log.paint(Tone::Warn, &format!("  {}", e)));
+                                                    // Tear down: do not add peer, do not overwrite anchor, clear provisional
+                                                    ports.identity.clear_provisional_identity(&who);
+                                                    return Ok(Step::NextPass);
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                // Promote provisional identity to durable if present and matches overlay key
-                                if let Some(prov_cert) =
-                                    ports.identity.load_provisional_identity(&who)
-                                {
-                                    if let Err(e) = identity::provisional_promote_ok(
-                                        &prov_cert,
-                                        &ann.pubkey,
-                                    ) {
-                                        log.say(&log.paint(
-                                            Tone::Warn,
-                                            &format!(
-                                                "  {} for device {} - clearing provisional, no anchor written",
-                                                e, who
-                                            ),
-                                        ));
-                                        ports.identity.clear_provisional_identity(&who);
-                                        // Do not add peer, no durable write
-                                        return Ok(Step::NextPass);
-                                    }
-                                    // Check takeover guard and scope-aware anchor before promoting
+                                    // Promote provisional identity to durable if present and matches overlay key
+                                    if let Some(prov_cert) =
+                                        ports.identity.load_provisional_identity(&who)
                                     {
-                                        // For promote, use Device-scope as fixed convention for pair
-                                        let scope =
-                                            filament_id::IntroScope::Device.to_byte();
-                                        match ports.store.promote_provisional_identity(
-                                            &who, &prov_cert, scope,
+                                        if let Err(e) = identity::provisional_promote_ok(
+                                            &prov_cert,
+                                            &ann.pubkey,
                                         ) {
-                                            Ok(_) => {
-                                                // Write durable anchor only after overlay assertion passes
-                                                ports
-                                                    .identity
-                                                    .clear_provisional_identity(&who);
-                                            }
-                                            Err(e) => {
-                                                log.say(&log.paint(
-                                                    Tone::Warn,
-                                                    &format!(
-                                                        "  takeover guard at overlay establishment: {}",
-                                                        e
-                                                    ),
-                                                ));
-                                                ports
-                                                    .identity
-                                                    .clear_provisional_identity(&who);
-                                                return Ok(Step::NextPass);
+                                            log.say(&log.paint(
+                                                Tone::Warn,
+                                                &format!(
+                                                    "  {} for device {} - clearing provisional, no anchor written",
+                                                    e, who
+                                                ),
+                                            ));
+                                            ports.identity.clear_provisional_identity(&who);
+                                            // Do not add peer, no durable write
+                                            return Ok(Step::NextPass);
+                                        }
+                                        // Check takeover guard and scope-aware anchor before promoting
+                                        {
+                                            // For promote, use Device-scope as fixed convention for pair
+                                            let scope =
+                                                filament_id::IntroScope::Device.to_byte();
+                                            match ports.store.promote_provisional_identity(
+                                                &who, &prov_cert, scope,
+                                            ) {
+                                                Ok(_) => {
+                                                    // Write durable anchor only after overlay assertion passes
+                                                    ports
+                                                        .identity
+                                                        .clear_provisional_identity(&who);
+                                                }
+                                                Err(e) => {
+                                                    log.say(&log.paint(
+                                                        Tone::Warn,
+                                                        &format!(
+                                                            "  takeover guard at overlay establishment: {}",
+                                                            e
+                                                        ),
+                                                    ));
+                                                    ports
+                                                        .identity
+                                                        .clear_provisional_identity(&who);
+                                                    return Ok(Step::NextPass);
+                                                }
                                             }
                                         }
                                     }
@@ -1354,6 +1361,14 @@ impl RecvLoop<'_> {
     }
 }
 
+/// The name whose device record, pinned certificate and provisional
+/// identity an overlay announce on this link may touch: the petname the link
+/// PROVED, and nothing for a link that proved none. Pure.
+#[cfg(feature = "mesh")]
+pub(crate) fn anchor_name(link: Option<&crate::conn::Link>) -> Option<String> {
+    link.and_then(|l| l.verified_name.clone())
+}
+
 #[cfg(feature = "mesh")]
 fn record_verified_announce_if(
     l3_verified: &mut HashMap<String, [u8; 32]>,
@@ -1372,6 +1387,44 @@ fn record_verified_announce_if(
 #[cfg(all(test, feature = "mesh"))]
 mod tests {
     use super::record_verified_announce_if;
+
+    /// A key-joined runner that calls itself after a paired device: its
+    /// presence name selects no record (no pinned-certificate refusal, no
+    /// provisional identity touched); only a proved petname does.
+    #[tokio::test]
+    async fn an_unproved_link_named_after_a_record_selects_no_record() {
+        use crate::host::NoHost;
+        use std::sync::Arc;
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(NoHost);
+        let mut l = crate::shell_gate::link_fixture::link(host.clone(), None, None);
+        l.name = "dovm-sim".into();
+        l.verified_name = None;
+        assert_eq!(super::anchor_name(Some(&l)), None, "a presence name is no anchor");
+        assert_eq!(l.shown(), "dovm-sim", "the name the old path looked records up by");
+        l.verified_name = Some("dovm-sim".into());
+        assert_eq!(super::anchor_name(Some(&l)).as_deref(), Some("dovm-sim"), "a proved petname is");
+        assert_eq!(super::anchor_name(None), None);
+    }
+
+    /// The immediate announce path runs the pinned-certificate and
+    /// provisional-identity steps only under a proved name.
+    #[test]
+    fn record_steps_on_the_announce_path_run_only_under_a_proved_name() {
+        let src = include_str!("control_fleet.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(all(test, feature = \"mesh\"))]\nmod tests").unwrap()];
+        let at = src.find("let anchor = anchor_name(conn.link(&pid));").expect("the anchor");
+        let gate = src[at..].find("if let Some(who) = anchor.as_deref() {").expect("the gate") + at;
+        for step in [
+            concat!("check_overlay_", "against_pinned_cert("),
+            concat!("load_provisional_", "identity("),
+            concat!("clear_provisional_", "identity("),
+            concat!("promote_provisional_", "identity("),
+        ] {
+            let first = src.find(step).unwrap_or_else(|| panic!("{step} gone"));
+            assert!(first > gate, "{step} runs before the proved-name gate");
+        }
+        assert!(!src.contains(concat!(".map(|l| l.", "shown()")), "a presence name selects a record again");
+    }
     use filament_overlay::{Announce, Identity};
     use std::collections::HashMap;
 
@@ -1394,10 +1447,6 @@ mod tests {
         assert!(!record_verified_announce_if(&mut l3_verified, &pid, &ann, wrong_cb, true));
         assert!(l3_seen.contains_key(&pid));
         assert!(!l3_verified.contains_key(&pid));
-        assert_eq!(
-            super::control_links::resolve_peer_device_key(None, l3_verified.get(&pid).copied()),
-            None
-        );
 
         assert!(record_verified_announce_if(&mut l3_verified, &pid, &ann, good_cb, true));
         assert_eq!(l3_verified.get(&pid).copied(), Some(id.public_key_bytes()));

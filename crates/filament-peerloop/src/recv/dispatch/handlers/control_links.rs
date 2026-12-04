@@ -178,15 +178,11 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// The device key the peer on `pid` authenticated: the one rule
+    /// (`access_gate::peer_device_key`) every decision, gossip and placement
+    /// uses.
     pub(in crate::recv::dispatch) fn peer_device_key(&self, pid: &str) -> Option<[u8; 32]> {
-        #[cfg(feature = "mesh")]
-        let verified = self.mesh.l3_verified.get(pid).copied();
-        #[cfg(not(feature = "mesh"))]
-        let verified = None;
-        resolve_peer_device_key(
-            self.conn.link(pid).and_then(|l| l.identity_device_pub),
-            verified,
-        )
+        self.conn.link(pid).and_then(crate::access_gate::peer_device_key)
     }
 
     /// The key access-object gossip with `pid` is scoped by

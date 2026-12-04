@@ -392,8 +392,6 @@ impl RecvLoop<'_> {
                 ref mut mesh_backoff,
                 ..
             },
-            #[cfg(feature = "mesh")]
-            mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
                 ref mut last_gossip,
                 ref mut gossip_cursor,
@@ -419,9 +417,7 @@ impl RecvLoop<'_> {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
                 continue;
             }
-            let dk = l.identity_device_pub;
-            #[cfg(feature = "mesh")]
-            let dk = dk.or_else(|| l3_verified.get(pid).copied());
+            let dk = crate::access_gate::peer_device_key(l);
             if let Some(dk) = dk {
                 ephemeral_last_seen.insert(dk, now_sec);
                 peers.push((pid.clone(), dk));

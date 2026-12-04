@@ -649,7 +649,7 @@ pub async fn open_pty(
         install_end_cleanup(&mux, sid, &sess).await;
         conn.log.say(&format!(
             "l2: pty REATTACHED to '{}', {cols}x{rows}",
-            dev.unwrap_or_default()
+            dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
         ));
         return;
     }
@@ -679,7 +679,7 @@ pub async fn open_pty(
         install_end_cleanup(&mux, sid, &sess).await;
         conn.log.say(&format!(
             "l2: pty REATTACHED to '{}', {cols}x{rows}",
-            dev.unwrap_or_default()
+            dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
         ));
         return;
     }
@@ -726,7 +726,7 @@ pub async fn open_pty(
         .insert(sid, session_id.clone());
     conn.log.say(&format!(
         "l2: pty granted to '{}', {cols}x{rows}",
-        dev.unwrap_or_default()
+        dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
     ));
 }
 
