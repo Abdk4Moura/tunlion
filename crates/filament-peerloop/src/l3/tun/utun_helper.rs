@@ -50,7 +50,6 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
-/// Longest request line accepted; the longest valid one is well under this.
 /// The helper's protocol and behaviour version, recorded in its plist at
 /// install. Bump it ONLY when what the helper accepts or does changes; a
 /// tunlion of another build with the same protocol needs no reinstall.
@@ -61,7 +60,8 @@ pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.pl
 /// alone.
 pub const PROTOCOL: u32 = 2;
 
-/// Longer than the longest valid request (`dns set` with two 63-byte labels,
+/// Longest request line accepted: longer than the longest valid request
+/// (`dns set` with two 63-byte labels,
 /// 135 bytes); a longer line gets an error reply, never the end of the session.
 const MAX_LINE: usize = 160;
 /// Shortest route prefix accepted, per family. Anything shorter is a default

@@ -167,7 +167,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::l3::mesh_name().as_deref(),
             ) {
                 BareTarget::Help => {
-                    // `help` / `help <sub>` as a local mesh name for `--help`. clap's built-in
+                    // `help` / `help <sub>` as an alias for `--help`. clap's built-in
                     // `help` subcommand is not surfaced by `get_subcommands()` on the
                     // un-built command, so it never lands in `cmd_names` and the
                     // unknown-token guard would otherwise reject it. Rewrite it
@@ -718,7 +718,7 @@ pub(crate) async fn async_main() -> Result<()> {
             if background {
                 // 0.8.5: receive --background was a second name for `up --install`
                 // (the same call), created because `up` was hidden. `up` is now
-                // visible, so the local mesh name is gone. Teach, do not silently route.
+                // visible, so the alias is gone. Teach, do not silently route.
                 bail!(
                     "`receive --background` was renamed: the always-on receiver is the daemon. Run `up --install` instead"
                 );
@@ -1247,7 +1247,6 @@ pub(crate) async fn async_main() -> Result<()> {
             crate::platform::ServiceHost::detect().uninstall();
             crate::platform::network_helper_remove(&ui_caps)?;
             // Device names: what outlives the daemon goes with the autostart.
-            crate::platform::names_grant::remove();
             if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
                 crate::ui::say(&format!("  device names are still registered with the system: {e}"));
             }

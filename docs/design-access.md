@@ -401,13 +401,10 @@ Connect with Ana's laptop
     `b.<mesh label>`: a bare `printer` reaches the stub as
     `printer.b.<mesh label>`. No device may be named `b`.
     Nothing is written to `/etc/hosts` or `resolv.conf`, on any system.
-    - **Linux** registers through systemd-resolved, per link. A root daemon
-      may; a service runs as the user (`tunlion up --install`, or
-      `--install --system`), and both installs add a polkit rule granting
-      that user four
-      `org.freedesktop.resolve1` actions (set-default-route,
-      set-dns-servers, set-domains, revert) on the link `tunlion0` and no
-      other. `tunlion uninstall` removes the rule.
+    - **Linux** registers through systemd-resolved, per link, and only from
+      a daemon running as root: resolved takes link DNS settings from root
+      alone. A non-root daemon registers nothing; its names work through
+      tunlion's own commands, and `tunlion status` says so in its names line.
     - **Linux without systemd-resolved** registers nothing. Names work through
       tunlion's own commands (the proxy, `tunlion shell`), and `tunlion doctor`
       says why and how to get them system-wide.

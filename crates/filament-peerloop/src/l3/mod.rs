@@ -40,7 +40,7 @@ pub use crate::dns;
 pub mod exit_route;
 mod names_svc;
 pub use crate::access_store::mesh_label_of;
-pub use names_svc::{host_domains_now, nrpt_script, polkit_rule, public_domain_check, withdraw_os_names, PUBLIC_RESOLVERS, RESOLVE1_ACTIONS};
+pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
 
@@ -608,10 +608,6 @@ impl L3 {
             access,
         });
         let _ = names_svc.spawn_rebuilder();
-        // Earlier versions wrote names into /etc/hosts; remove that block once.
-        if !userspace {
-            names_svc::remove_legacy_hosts_block(&*names_svc.log);
-        }
 
         // TUN -> datagram: one reader for the whole node. Each packet's dest IP
         // selects the peer link (cryptokey-routing style). A miss (no route) or a

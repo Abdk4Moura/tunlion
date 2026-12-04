@@ -511,7 +511,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let lan = crate::lan_doctor::facts(&context);
     let state = state_problems(&crate::settings::config_dir());
     let names = crate::names_doctor::facts();
-    let names_row = crate::names_doctor::row(cfg!(target_os = "linux"), &names);
+    let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history, &sshca);

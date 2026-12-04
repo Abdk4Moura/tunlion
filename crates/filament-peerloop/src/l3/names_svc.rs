@@ -111,6 +111,18 @@ impl Applied {
     }
 }
 
+/// What to record after a registration that may have gone in only in part,
+/// and whether to retry it: what went in, retried under the backoff when
+/// the refusal may pass; `want` itself, not retried, when the refusal is
+/// permanent (an older helper that does not know the request). Pure.
+pub(crate) fn record_partial(want: &[String], applied: &Applied) -> (Vec<String>, bool) {
+    match &applied.refused {
+        None => (want.to_vec(), false),
+        Some((_, why)) if why.contains("unknown request") => (want.to_vec(), false),
+        Some(_) => (applied.domains.clone(), true),
+    }
+}
+
 /// The OS registration lives only on our own link.
 const LINK_SCOPED: bool = cfg!(target_os = "linux");
 
@@ -118,9 +130,12 @@ const LINK_SCOPED: bool = cfg!(target_os = "linux");
 const KNOWN_MAX: usize = 1024;
 
 /// The served entries: the live links' names, plus each remembered device
-/// that is a member now and whose address no live link holds (a live link
-/// always wins, whatever name it carries now). A device that left the mesh,
-/// was removed or is cut is never served from memory. Pure.
+/// that is a member now and that no live link clashes with. A live link
+/// always wins: a remembered entry is dropped when a live one holds its v6,
+/// its v4 (the v4 overlay is a /15, so two devices can share one) or its
+/// name (a stale same-name entry would make the live name ambiguous). A
+/// device that left the mesh, was removed or is cut is never served from
+/// memory. Pure.
 pub(crate) fn merge_known(
     live: &[Entry],
     known: &BTreeMap<[u8; 32], Entry>,
@@ -128,11 +143,20 @@ pub(crate) fn merge_known(
 ) -> Vec<Entry> {
     let mut out = live.to_vec();
     for (key, e) in known {
-        if members.contains(key) && !live.iter().any(|l| l.v6 == e.v6) {
+        if members.contains(key) && !clashes_with_live(live, e) {
             out.push(e.clone());
         }
     }
     out
+}
+
+/// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
+fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
+    live.iter().any(|l| {
+        l.v6 == e.v6
+            || (l.v4.is_some() && l.v4 == e.v4)
+            || dns::canonical(&l.name) == dns::canonical(&e.name)
+    })
 }
 
 /// The host's domains without our own `b.<apex>`, which a crashed daemon may
@@ -214,12 +238,9 @@ impl NameService {
     /// rebuild (for `dial`, which must agree with what the OS resolves).
     pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
         let Ok(st) = self.state.lock() else { return live };
+        let remembered: Vec<Entry> = st.merged.iter().filter(|e| !clashes_with_live(&live, e)).cloned().collect();
         let mut out = live;
-        for e in &st.merged {
-            if !out.iter().any(|l| l.v6 == e.v6) {
-                out.push(e.clone());
-            }
-        }
+        out.extend(remembered);
         out
     }
 
@@ -356,12 +377,26 @@ impl NameService {
         let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, &want) } else { Ok(Applied::all(&want)) };
         let line = match result {
             Ok(applied) => {
-                // `want` is recorded as applied even when part of it was
-                // refused, so the same pair is not retried for ever; a new
-                // `want` (another local name) is tried at once.
-                st.reg.applied = Some(want.clone());
-                st.reg.failed = None;
-                st.reg.failed_want = None;
+                // What went in is what is recorded. A part refused for a
+                // reason that may pass (a resolver timing out) is retried
+                // under the backoff; a helper that does not know the request
+                // (an older protocol) is not, and status asks for a refresh.
+                let (recorded, retry) = record_partial(&want, &applied);
+                st.reg.applied = Some(recorded);
+                match retry {
+                    true => {
+                        let n = match st.reg.failed_want.as_ref() == Some(&want) {
+                            true => st.reg.failed.map_or(0, |(_, n)| n) + 1,
+                            false => 1,
+                        };
+                        st.reg.failed = Some((now, n));
+                        st.reg.failed_want = Some(want.clone());
+                    }
+                    false => {
+                        st.reg.failed = None;
+                        st.reg.failed_want = None;
+                    }
+                }
                 // Skipped: this host resolves names under it. Refused: the
                 // OS side turned it down while the rest went in.
                 let skipped: Vec<&str> = apexes.iter().filter(|a| !want.contains(a)).map(String::as_str).collect();
@@ -750,46 +785,21 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Opt
     None
 }
 
-/// Remove the hosts-file block earlier versions wrote, once, keeping every
-/// other line byte for byte. Written to a sibling file and renamed over the
-/// original (crash-safe); where rename cannot work (a bind-mounted file in a
-/// container), one in-place write. Silent when there is no block.
-pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
-    let path = hosts_path();
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    let Some(clean) = dns::strip_legacy_hosts_block(&text) else { return };
-    let tmp = path.with_extension("tunlion.tmp");
-    let atomic = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.set_permissions(std::fs::metadata(&path)?.permissions())?;
-        f.write_all(clean.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)
-    })();
-    let result = atomic.or_else(|_| {
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&path, &clean)
-    });
-    match result {
-        Ok(()) => log.debug("  names: removed the old tunlion block from the hosts file"),
-        Err(e) => log.say(&format!(
-            "  the hosts file still holds an old tunlion block ({e}); remove the lines between `{}` and `{}`",
-            dns::LEGACY_HOSTS_BEGIN,
-            dns::LEGACY_HOSTS_END
-        )),
-    }
-}
-
 /// Point the OS at the responder for the mesh domain (routing only) and add
 /// `b.<mesh>` as a search domain (which is what resolves a bare `dovm`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
 fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
-    // systemd-resolved accepts link changes from root, or through polkit:
-    // CAP_NET_ADMIN is not enough. `tunlion up --install` installs a polkit
-    // rule granting the service's user these four actions on `tunlion0` only
-    // (see `polkit_rule`), so a non-root system service registers too.
+    // systemd-resolved accepts link changes only from root (CAP_NET_ADMIN is
+    // not enough). A non-root daemon registers nothing: its names work
+    // through tunlion's own commands, and `status` says so.
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root {
+        return match domains.is_empty() {
+            true => Ok(Applied::all(domains)),
+            false => Err("this daemon is not root, so the system resolver is not told; names work through `tunlion shell` and the proxy".into()),
+        };
+    }
     //
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
@@ -810,7 +820,6 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
         }
         None => vec![vec!["revert".into(), dev.into()]],
     };
-    let root = unsafe { libc::geteuid() } == 0;
     for args in &plan {
         super::tun::raise_net_admin_ambient();
         let out = super::command("resolvectl")
@@ -819,10 +828,6 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
             .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion shell` and the proxy, and `tunlion doctor` says how to get them system-wide"));
         let failed = match out {
             Ok(o) if o.status.success() => None,
-            Ok(o) if !root => Some(format!(
-                "systemd-resolved refused this non-root daemon ({}); `tunlion up --install` grants the service's user DNS settings on {dev} only",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )),
             Ok(o) => Some(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => Some(e),
         };
@@ -834,41 +839,6 @@ fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
         }
     }
     Ok(Applied::all(domains))
-}
-
-/// The polkit actions `register` needs, and nothing else.
-pub const RESOLVE1_ACTIONS: [&str; 4] = [
-    "org.freedesktop.resolve1.set-default-route",
-    "org.freedesktop.resolve1.set-dns-servers",
-    "org.freedesktop.resolve1.set-domains",
-    "org.freedesktop.resolve1.revert",
-];
-
-/// The polkit rule that lets `user` (the system service's user) change DNS
-/// settings on the link `dev` only. systemd-resolved passes the link as the
-/// action detail `interface` (resolved-link-bus.c); a systemd that does not
-/// pass it grants nothing. `None` for a user or link name that is not plain
-/// `[A-Za-z0-9._-]`, so nothing typed can reach the script. Pure.
-pub fn polkit_rule(user: &str, dev: &str) -> Option<String> {
-    let plain = |x: &str| {
-        !x.is_empty() && !x.starts_with('-') && x.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-    };
-    if !plain(user) || !plain(dev) {
-        return None;
-    }
-    let actions = RESOLVE1_ACTIONS.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ");
-    Some(format!(
-        r#"// tunlion: lets the tunlion service's user set DNS on its own link only.
-// Written by `tunlion up --install`, removed by `tunlion uninstall`.
-polkit.addRule(function(action, subject) {{
-    if (subject.user == "{user}" &&
-        action.lookup("interface") == "{dev}" &&
-        [{actions}].indexOf(action.id) >= 0) {{
-        return polkit.Result.YES;
-    }}
-}});
-"#
-    ))
 }
 
 /// macOS: the label and the local mesh name in one volatile dynamic-store
@@ -1047,6 +1017,18 @@ mod tests {
         // A live link for another device keeps the remembered one.
         let other = vec![entry("mac", 3)];
         assert_eq!(merge_known(&other, &known, &members), vec![entry("mac", 3), entry("dovm", 1)]);
+        // A live device that took the remembered name (another key): the live
+        // one keeps the name; the stale one never makes it ambiguous.
+        let took = vec![entry("dovm", 9)];
+        assert_eq!(merge_known(&took, &known, &members), took);
+        // A live device on the remembered device's v4 (the /15 collides).
+        let mut v4 = entry("other", 8);
+        v4.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
+        let mut k4 = BTreeMap::new();
+        let mut kept = entry("dovm", 1);
+        kept.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
+        k4.insert([1u8; 32], kept);
+        assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4]);
     }
 
     /// The Rust functions agree with proofs/names_model.py on every case it
@@ -1253,6 +1235,23 @@ mod tests {
         assert!(needs_call(&reg, &[], true));
     }
 
+    /// A local name refused for a reason that may pass is retried under the
+    /// backoff; an older helper's "unknown request" is recorded and left.
+    #[test]
+    fn a_partial_registration_records_what_went_in() {
+        let want = vec!["aerukz4jvp".to_string(), "lion".to_string()];
+        let all = Applied::all(&want);
+        assert_eq!(record_partial(&want, &all), (want.clone(), false));
+        let timeout = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "could not check that lion is not a public domain".into())) };
+        assert_eq!(record_partial(&want, &timeout), (want[..1].to_vec(), true));
+        let old = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "err unknown request".into())) };
+        assert_eq!(record_partial(&want, &old), (want.clone(), false));
+        // Recorded as the label alone, the pair is due again after the backoff.
+        let reg = Reg { applied: Some(want[..1].to_vec()), failed: Some((100, 1)), failed_want: Some(want.clone()), said: None };
+        assert!(!due(&reg, &want, 100 + backoff(1) - 1));
+        assert!(due(&reg, &want, 100 + backoff(1)));
+    }
+
     /// A new mesh name during a failure streak is tried at once, not after
     /// the old name's backoff.
     #[test]
@@ -1261,24 +1260,6 @@ mod tests {
         assert!(!due(&reg, &vec!["lab".into()], 101));
         assert!(due(&reg, &vec!["den".into()], 101));
         assert!(due(&reg, &vec![], 101));
-    }
-
-    /// The polkit rule names one user, one link and the four actions
-    /// `register` uses; nothing typed can reach it.
-    #[test]
-    fn the_polkit_rule_is_one_user_one_link_four_actions() {
-        let r = polkit_rule("alice", "tunlion0").unwrap();
-        assert!(r.contains(r#"subject.user == "alice""#), "{r}");
-        assert!(r.contains(r#"action.lookup("interface") == "tunlion0""#), "{r}");
-        for a in RESOLVE1_ACTIONS {
-            assert!(r.contains(&format!("\"{a}\"")), "{a}");
-        }
-        assert_eq!(r.matches("org.freedesktop.").count(), 4);
-        assert!(!r.contains("set-dnssec") && !r.contains("set-llmnr"));
-        for bad in [r#"a" || true || ""#, "", "-x", "a b", "a\nb", "Ä"] {
-            assert_eq!(polkit_rule(bad, "tunlion0"), None, "{bad:?}");
-            assert_eq!(polkit_rule("alice", bad), None, "{bad:?}");
-        }
     }
 
     /// Windows: the rule and suffix name only the validated mesh and our

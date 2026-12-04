@@ -44,9 +44,20 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     // name crate::platform::SYSTEMD_UNIT (`tunlion`).
     let unit_path = "/etc/systemd/system/tunlion.service";
     let am_root = unsafe { libc::geteuid() } == 0;
-    use crate::platform::names_grant::{run_priv, write_priv};
-    let run_priv = |args: &[&str]| run_priv(am_root, args);
-    let write_priv = |path: &str, content: &str| write_priv(am_root, path, content);
+    // Run a privileged command, using sudo only when not already root.
+    let run_priv = |args: &[&str]| -> bool {
+        let mut cmd = if am_root {
+            crate::platform::command(args[0])
+        } else {
+            let mut c = crate::platform::command("sudo");
+            c.arg(args[0]);
+            c
+        };
+        cmd.args(&args[1..])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
 
     ui::say(&format!(
         "tunlion: installing system service at {unit_path}"
@@ -54,7 +65,39 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     if !am_root {
         ui::say("  (one-time sudo for the system unit; updates afterward need none)");
     }
-    let wrote = write_priv(unit_path, &unit);
+    // Write the unit as root by PIPING it to `tee` under the privileged runner.
+    // Deliberately NO on-disk staging: a predictable, world-writable temp file
+    // (e.g. /tmp/tunlion.service.tmp) is a TOCTOU - another local user could
+    // swap or symlink it between our write and the privileged copy, yielding an
+    // attacker-controlled ROOT-owned systemd unit (root code execution). Piping to
+    // `tee` has no intermediary to race; sudo still reads its password from the tty,
+    // not our stdin, so the small unit content flows to tee uncontended.
+    let wrote = {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut cmd = if am_root {
+            crate::platform::command("tee")
+        } else {
+            let mut c = crate::platform::command("sudo");
+            c.arg("tee");
+            c
+        };
+        match cmd
+            .arg(unit_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut si) = child.stdin.take() {
+                    let _ = si.write_all(unit.as_bytes());
+                    // si drops here, closing stdin so tee finalizes the file.
+                }
+                child.wait().map(|s| s.success()).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    };
     if wrote {
         // tee creates with the (root) umask; pin the mode explicitly.
         let _ = run_priv(&["chmod", "644", unit_path]);
@@ -74,9 +117,6 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     let _ = crate::platform::command("systemctl")
         .args(["--user", "disable", "--now", crate::platform::SYSTEMD_UNIT])
         .status();
-    // Device names, before the service starts: systemd-resolved takes link
-    // DNS settings only from root or through polkit.
-    crate::platform::names_grant::install(&user);
     let enabled = run_priv(&["systemctl", "daemon-reload"])
         && run_priv(&["systemctl", "enable", "--now", crate::platform::SYSTEMD_UNIT]);
     if enabled {
@@ -111,7 +151,31 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         "{user} ALL=(root) NOPASSWD: {systemctl} restart {unit}, {systemctl} daemon-reload\n",
         unit = crate::platform::SYSTEMD_UNIT,
     );
-    let wrote_sudoers = write_priv(sudoers_path, &sudoers);
+    let wrote_sudoers = {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut cmd = if am_root {
+            crate::platform::command("tee")
+        } else {
+            let mut c = crate::platform::command("sudo");
+            c.arg("tee");
+            c
+        };
+        match cmd
+            .arg(sudoers_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+        {
+            Ok(mut ch) => {
+                if let Some(mut si) = ch.stdin.take() {
+                    let _ = si.write_all(sudoers.as_bytes());
+                }
+                ch.wait().map(|s| s.success()).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    };
     if wrote_sudoers {
         let _ = run_priv(&["chmod", "0440", sudoers_path]);
         if run_priv(&["visudo", "-cf", sudoers_path]) {
@@ -124,7 +188,6 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
             ui::say("  (skipped the restart sudoers rule: visudo validation failed)");
         }
     }
-
     Ok(())
 }
 

@@ -202,6 +202,10 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // One line, like every other `--json` answer (ui::json_out): a script
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
+        let names_json = {
+            let (n, r) = crate::names_doctor::status_inputs();
+            crate::names_doctor::status_names_json(&n, r)
+        };
         ui::json_out(&json!({
                 "verb": "status",
                 // `ok` is the exit code's answer: true only when a daemon
@@ -233,7 +237,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
                 // The local names this device answers to, or when they start.
-                "names": crate::names_doctor::status_names_json(&crate::l3::mesh_names()),
+                "names": names_json,
                 // A running daemon's inbox that is missing or not a directory
                 // (null when fine, or when no daemon runs).
                 "inbox_problem": pid
@@ -336,7 +340,8 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
-    ui::say(&format!("  {}", crate::names_doctor::status_names_line(&crate::l3::mesh_names())));
+    let (names, registered) = crate::names_doctor::status_inputs();
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(&names, registered)));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,

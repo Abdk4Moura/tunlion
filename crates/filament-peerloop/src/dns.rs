@@ -213,25 +213,6 @@ pub fn fold_verdicts(v: &[Upstream]) -> Upstream {
     }
 }
 
-/// The markers of the hosts-file block earlier versions wrote. Only ever read
-/// to remove it once: names are served by this responder now.
-pub const LEGACY_HOSTS_BEGIN: &str = "# BEGIN tunlion-mesh";
-pub const LEGACY_HOSTS_END: &str = "# END tunlion-mesh";
-
-/// `text` without the legacy tunlion block, or `None` when it has none. Every
-/// other line is kept byte for byte. An unterminated block is left alone: a
-/// missing end marker means the file is not what we wrote. Pure.
-pub fn strip_legacy_hosts_block(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let begin = lines.iter().position(|l| l.trim_start().starts_with(LEGACY_HOSTS_BEGIN))?;
-    let end = begin + lines[begin..].iter().position(|l| l.trim_start().starts_with(LEGACY_HOSTS_END))?;
-    let mut out = String::with_capacity(text.len());
-    for l in lines[..begin].iter().chain(&lines[end + 1..]) {
-        out.push_str(l);
-    }
-    Some(out)
-}
-
 /// One device in the zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -1056,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn hosts_file_and_legacy_block() {
+    fn hosts_file_names_cover_every_line() {
         let text = "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n# BEGIN tunlion-mesh (managed by tunlion; edits here are overwritten)\nfdf1:1af7:c30d::1 dovm.mesh\n# END tunlion-mesh\n::1 ip6-localhost\n";
         let names = hosts_file_names(text);
         assert!(names.contains("printer") && names.contains("printer.lan") && names.contains("localhost"));
@@ -1064,13 +1045,6 @@ mod tests {
         // Lines after an unterminated old block still count.
         let names = hosts_file_names("# BEGIN tunlion-mesh x\n10.0.0.9 nas\n");
         assert!(names.contains("nas"));
-        assert_eq!(
-            strip_legacy_hosts_block(text).unwrap(),
-            "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n::1 ip6-localhost\n"
-        );
-        assert_eq!(strip_legacy_hosts_block("127.0.0.1 localhost\n"), None);
-        // Unterminated: not what we wrote, left alone.
-        assert_eq!(strip_legacy_hosts_block("a\n# BEGIN tunlion-mesh x\nb\n"), None);
     }
 
     #[test]

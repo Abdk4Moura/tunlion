@@ -10,8 +10,9 @@ Three pieces, each checked exhaustively over a small world, and each with
 mutants that the checks must catch:
 
 1. SERVED (merge + zone): the live links' names plus remembered devices that
-   the LOCAL store lists as members, minus remembered devices whose address a
-   live link holds. A name two devices share resolves to nothing.
+   the LOCAL store lists as members, minus remembered devices a live link
+   clashes with (same address, or same name: the live one wins). A name two
+   devices share resolves to nothing.
 2. VERDICT (bare names): a bare name is served only when the hosts file does
    not list it and the last SETTLED upstream check said "absent". An
    unsettled check (offline) never replaces a settled verdict.
@@ -41,6 +42,8 @@ def merge_known(live, known, members, m=frozenset()):
         if "no_member_filter" not in m and key not in members:
             continue
         if "seed_beats_live" not in m and any(a == addr for _, a in live):
+            continue
+        if "seed_name_clash" not in m and any(n == name for n, _ in live):
             continue
         out.append((name, addr))
     return out
@@ -163,8 +166,10 @@ def check_served(m=frozenset()):
             for n, a in live:
                 if n == q:
                     holders.add(a)
+            live_names = {n for n, _ in live}
             for key, (n, a) in known.items():
-                if n == q and key in members and a not in live_addrs:
+                # Memory holds a name only where no live link holds it.
+                if n == q and key in members and a not in live_addrs and n not in live_names:
                     holders.add(a)
             if len(holders) > 1:
                 return f"P4 shared name resolved: {q} {world}"
@@ -179,12 +184,17 @@ def check_served(m=frozenset()):
                         return f"P5 offline member lost its qualified name: {n} {world}"
                     if prev[n] == ABSENT and n not in hosts and served[(n, True)] != a:
                         return f"P5 offline member lost its settled bare name: {n} {world}"
-        # P6: a live link is never shadowed by its own remembered entry (the
-        # same device under an old name must not make its new name shared).
+        # P7: a live device answers only to its current name: memory never
+        # keeps an old name pointing at a live device's address.
+        for (q, bare), addr in served.items():
+            if addr in live_addrs and all(n != q for n, a in live if a == addr):
+                return f"P7 a live device still answers to an old name: {q} {world}"
+        # P6: a live link's name is never taken from it by memory: a stale
+        # remembered entry (the same device under an old name, or another
+        # device that once had the name) never makes the live name shared.
         for n, a in live:
             same = [x for x in live if x[0] == n]
-            others_known = [k for k, (n2, a2) in known.items() if n2 == n and a2 != a and k in members and a2 not in live_addrs]
-            if len(same) == 1 and not others_known and mesh and served[(n, False)] != a:
+            if len(same) == 1 and mesh and served[(n, False)] != a:
                 return f"P6 live device lost its name: {n} {world}"
     return None
 
@@ -210,7 +220,7 @@ def check_due(m=frozenset()):
     return None
 
 
-MUTANTS = ["no_member_filter", "seed_beats_live", "unknown_overwrites", "ignore_hosts", "backoff_ignores_want"]
+MUTANTS = ["no_member_filter", "seed_beats_live", "seed_name_clash", "unknown_overwrites", "ignore_hosts", "backoff_ignores_want"]
 
 
 def vectors():

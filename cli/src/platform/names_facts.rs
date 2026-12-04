@@ -1,0 +1,59 @@
+//! What `tunlion doctor` and `tunlion status` read about device names on
+//! this host: whether the system resolver can be told about the mesh at all,
+//! and whether the running daemon's registration is in place now (read from
+//! the OS, never assumed). Both arms of every platform branch are here.
+
+/// What decides whether device names resolve system-wide here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Resolver {
+    /// Linux: systemd-resolved runs. Elsewhere true.
+    pub resolved: bool,
+    /// Linux: the host's lookups go through it (resolv.conf points at its
+    /// stub, or nsswitch asks it). Elsewhere true.
+    pub in_path: bool,
+    /// The OS holds our registration now: the responder on tunlion0 (Linux),
+    /// our NRPT rule (Windows), a resolver at the responder (macOS).
+    pub registered: bool,
+}
+
+/// The responder's address as the OS tools print it.
+const RESPONDER: &str = "fdf1:1af7:c30d::53";
+
+pub(crate) fn resolver() -> Resolver {
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
+        let stub = std::fs::read_to_string("/etc/resolv.conf")
+            .map(|t| t.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["nameserver", "127.0.0.53"]))
+            .unwrap_or(false);
+        let nss = std::fs::read_to_string("/etc/nsswitch.conf")
+            .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
+            .unwrap_or(false);
+        let registered = super::command("resolvectl")
+            .args(["dns", filament_peerloop::mesh::IFNAME])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(RESPONDER))
+            .unwrap_or(false);
+        Resolver { resolved, in_path: stub || nss, registered }
+    }
+    #[cfg(windows)]
+    {
+        let registered = super::command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "@(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'tunlion' }).Count"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().unwrap_or(0) > 0)
+            .unwrap_or(false);
+        Resolver { resolved: true, in_path: true, registered }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let registered = super::command("/usr/sbin/scutil")
+            .arg("--dns")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(RESPONDER))
+            .unwrap_or(false);
+        Resolver { resolved: true, in_path: true, registered }
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    Resolver::default()
+}
