@@ -1801,15 +1801,25 @@ mod reduced_part_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A FIFO at the `.part` path is refused without blocking.
-    #[tokio::test]
-    async fn reduced_resume_refuses_a_fifo() {
+    /// A FIFO at the `.part` path is refused without blocking. The open runs
+    /// on its own thread and runtime, so a regression that blocks in open(2)
+    /// fails at the deadline instead of hanging the test binary.
+    #[test]
+    fn reduced_resume_refuses_a_fifo() {
         let d = dir("fifo");
         let p = d.join("f.part");
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
-        let r = tokio::time::timeout(std::time::Duration::from_secs(5), safe_resume_part(&p)).await;
-        assert!(matches!(r, Ok(Err(_))), "must refuse at once, got {r:?}");
+        let (done, result) = std::sync::mpsc::channel();
+        let path = p.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = done.send(rt.block_on(safe_resume_part(&path)).is_ok());
+        });
+        match result.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(opened) => assert!(!opened, "must refuse a FIFO"),
+            Err(_) => panic!("safe_resume_part blocked on a FIFO for 5 s: O_NONBLOCK missing"),
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
