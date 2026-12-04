@@ -38,7 +38,7 @@ use filament_transport::clock::Instant;
 use crate::retry::Resend;
 
 /// Why a pairing with a build that predates the ML-KEM exchange is refused.
-const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
+pub(crate) const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
 key exchange; update both devices, then pair again";
 
 /// The capability set v2 first-pairing / ephemeral transfer-auth agrees on.

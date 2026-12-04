@@ -19,6 +19,7 @@ impl RecvLoop<'_> {
                 recv_pake_budget,
                 ref mut recv_pake_overall_deadline,
                 ref mut recv_pake_heard,
+                recv_old_peer,
                 ..
             },
             ..
@@ -101,6 +102,9 @@ impl RecvLoop<'_> {
         if recv_code_path && !*recv_pake_done {
             if let Some(dl) = *recv_pake_overall_deadline {
                 if Instant::now() > dl {
+                    if recv_old_peer {
+                        bail!("{}. Nothing was received.", crate::recv::ceremony::OLD_PEER);
+                    }
                     bail!(recv_pake_expired_message(
                         *recv_pake_heard,
                         recv_pake_budget.as_secs()
