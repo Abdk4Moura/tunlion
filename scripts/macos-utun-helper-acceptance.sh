@@ -57,6 +57,7 @@ start() { T up --detach >>"$EV/mac.log" 2>&1; }
 stop() { T down --yes >>"$EV/mac.log" 2>&1; sleep 2; }
 
 # ---- join ------------------------------------------------------------------
+chmod 600 "$INV/mac.key"   # an artifact download is world-readable; join refuses that
 T join --invite-file "$INV/mac.key" --name "$MAC_NAME" >>"$EV/mac.log" 2>&1 || { rec join FAIL "join"; exit 1; }
 T set explicit-only on >>"$EV/mac.log" 2>&1 || rec setup FAIL "set explicit-only on"
 
