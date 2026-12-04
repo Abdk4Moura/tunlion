@@ -392,11 +392,18 @@ Connect with Ana's laptop
   - **Device names never win by order.** A device name two devices share
     resolves to nothing. This is the device rule; services clash differently
     (above: `jellyfin.home-nas`).
-  - **Shadowing.** A device name is not served while it resolves elsewhere on
-    the host: `localhost` and the other loopback names, any name in the hosts
-    file, or an upstream DNS answer (A or AAAA) for the name or for the name
-    under one of the host's own search domains. A name the upstream check
-    cannot settle (offline) is not served until it can.
+  - **The mesh name** is one DNS label that is neither a public top-level
+    domain (`com`, `dev`, ...) nor a special-use name (`local`, `localhost`,
+    `arpa`, `onion`, `test`, `invalid`, `example`, `home`); it is refused
+    when set otherwise.
+  - **Shadowing.** `<device>.<mesh name>` is ours to answer and is always
+    served (unless two devices share the name). A **bare** device name is
+    served only while it resolves nowhere else on the host: not `localhost`
+    or another loopback name, not in the hosts file, and no upstream DNS
+    answer (A or AAAA) for the name or for the name under one of the host's
+    own search domains (the mesh name excluded). The last settled upstream
+    answer is reused while offline; a bare name never yet checked is not
+    served until it can be, and its qualified form still resolves.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -856,9 +863,10 @@ simpler.
   - **Who may publish.** A request signed by any live owner credential,
     carrying the chain from the genesis (Genesis plus the CredAdd and CredRm
     objects that make that credential live). The service verifies the chain
-    the way a device does and keeps the newest chain it has seen per label,
-    refusing older ones; that is not account state. Residual: a removed but
-    stolen credential can still publish until a newer chain reaches the
+    the way a device does and keeps the union of the verified credential
+    objects it has seen per label, so a CredRm it has once seen holds for
+    every later request; that is not account state. Residual: a removed but
+    stolen credential can still publish until its removal reaches the
     service, which any later publish by the mesh provides.
   - **What is published.** Only the devices the owner opts in, and only their
     overlay addresses under their device names. Those names become public: anyone
