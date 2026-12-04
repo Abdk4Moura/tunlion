@@ -114,7 +114,8 @@ pub(crate) async fn grant_cmd(
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let grant = Grant {
+    let mut grant = Grant {
+        intro: None,
         from: parse_grantee(&from, ps.store())?,
         verb,
         target: parse_target(on.as_deref(), me, ps.store())?,
@@ -123,9 +124,12 @@ pub(crate) async fn grant_cmd(
     if matches!(grant.verb, GrantVerb::Route(_)) && !matches!(grant.target, Target::Device(_)) {
         bail_usage!("a route grant is on one device (the router): --on <device>");
     }
+    let device_layer = is_device_layer(&grant.target, &me);
+    let queued_enrols = queued_enrolments(&config_dir)?;
+    attach_intro(&mut grant, ps.store(), ps.local_state(), me, device_layer, &queued_enrols, now)?;
     let text = grant_text(&grant);
     let object = Object::Grant(grant.clone());
-    if is_device_layer(&grant.target, &me) {
+    if device_layer {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
         return report_signed("grant", &text, signed.hash(), "this device", json_out);
     }
@@ -145,6 +149,74 @@ pub(crate) async fn grant_cmd(
             report_signed("grant", &text, signed.hash(), "owner proof", json_out)
         }
     }
+}
+
+/// The devices whose enrolment waits in `pending` (a grant queued with it
+/// rests on it once confirmed).
+fn queued_enrolments(config_dir: &std::path::Path) -> Result<Vec<DeviceKey>> {
+    let mut out = Vec::new();
+    for e in crate::owner_proof::load_pending_entries(config_dir)? {
+        if let Ok(item) = crate::owner_proof::decode_pending_entry(&e) {
+            if let Object::Enrol { device, .. } = item.object {
+                out.push(device);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What a grant to one device rests on (design section 2: a grant ends with
+/// the introduction or enrolment it rests on). A member of the mesh, or a
+/// device whose enrolment is queued with it, needs nothing more. Anyone else
+/// is reached only through a pairing, and only the target device holds it:
+/// - on this device, the grant is made under this device's live pairing of
+///   it and ends no later than that pairing;
+/// - with owner proof on another device, nothing here can name that device's
+///   pairing, so it is refused with what works.
+///
+/// A grant to a group, everyone or a mesh needs no introduction. Pure over its
+/// inputs.
+pub(crate) fn attach_intro(
+    grant: &mut Grant,
+    store: &tunlion_objects::Store,
+    local: &filament_peerloop::access_store::LocalState,
+    me: DeviceKey,
+    device_layer: bool,
+    queued_enrols: &[DeviceKey],
+    now: u64,
+) -> Result<()> {
+    let Grantee::Device(subject) = grant.from else { return Ok(()) };
+    if queued_enrols.contains(&subject)
+        || filament_peerloop::access_store::member_keys(store, Some(&me), local, now).contains(&subject)
+    {
+        return Ok(());
+    }
+    let who = format!("{} ({})", label(&subject), device_id(&subject));
+    if !device_layer {
+        return Err(err(
+            ExitKind::Denied,
+            format!(
+                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} <verb>` on that device, or enrol it first (`tunlion enrol {}`)",
+                device_id(&subject),
+                device_id(&subject)
+            ),
+        ));
+    }
+    let Some((pair, pair_until)) = filament_peerloop::access_gate::live_pair_of(store, local, me, subject, now) else {
+        return Err(err(
+            ExitKind::Denied,
+            format!(
+                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it (`tunlion enrol {}`)",
+                device_id(&subject)
+            ),
+        ));
+    };
+    grant.intro = Some(pair);
+    grant.until = match (grant.until, pair_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Ok(())
 }
 
 fn report_signed(action: &str, text: &str, hash: Hash, by: &str, json_out: bool) -> Result<()> {
@@ -342,12 +414,101 @@ mod tests {
     fn row(target: Target, signer: PublicKey) -> GrantRow {
         GrantRow {
             name: [0xab; 32],
-            grant: Grant { from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
+            grant: Grant { intro: None, from: Grantee::All, verb: GrantVerb::Use(Verb::Files), target, until: None },
             signer,
             signer_live: true,
             revoked: false,
             ended: false,
         }
+    }
+
+    /// The remedy a refusal prints (`refusal::grant_shell_cmd`), run as
+    /// printed: parsed by the CLI, planned against the store, signed the way
+    /// the command signs it, and then the engine allows the shell. A device
+    /// outside the mesh gets an introduction from this device's pairing, or is
+    /// refused when it has none; with owner proof on another device it is
+    /// refused.
+    #[test]
+    fn the_printed_shell_remedy_works_end_to_end() {
+        use filament_peerloop::access_store::{PersistentAccessStore, decide};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tunlion_objects::{CredKind, Credential, PublicKey, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+        let key = |seed: u8| {
+            let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+            let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            (kp, pk)
+        };
+        let dir = std::env::temp_dir().join(format!("tl-grant-remedy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let ppk = sk.public_key();
+        let by_phrase = |o: Object| Signed::sign(o, ppk.clone(), |m| sk.sign(m).to_vec());
+        let (me_kp, me) = key(1);
+        let by_me = |o: Object| Signed::sign(o, PublicKey::ed25519(me), |m| me_kp.sign(m).as_ref().to_vec());
+        let (_, member) = key(2);
+        let (_, paired) = key(3);
+        let (_, stranger) = key(4);
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&ppk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: ppk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None },
+            Object::Enrol { device: member, until: None },
+        ] {
+            ps.insert_signed(&by_phrase(o)).unwrap();
+        }
+        ps.insert_signed(&by_me(Object::Pair { subject: paired, until: None, introduced_by: None })).unwrap();
+        let now = 1_800_000_000;
+        // Heard from the mesh just now, so outsiders are not paused (rule 7).
+        ps.record_heard(now).unwrap();
+        let shell = tunlion_access::Ask::Use(tunlion_access::Verb::Shell);
+        let allowed = |ps: &PersistentAccessStore, s: &DeviceKey| decide(ps.store(), &me, ps.local_state(), s, &shell, now).0;
+
+        // Run each printed remedy on this device (the target): device layer.
+        for subject in [member, paired] {
+            assert!(!allowed(&ps, &subject), "refused before the remedy");
+            let line = crate::refusal::grant_shell_cmd(&device_id(&subject), &device_id(&me));
+            let argv: Vec<&str> = line.split_whitespace().collect();
+            let Some(crate::Cmd::Grant { from, verb, on, until, .. }) =
+                <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the remedy parses").cmd
+            else {
+                panic!("not a grant: {line}")
+            };
+            let mut g = Grant {
+                intro: None,
+                from: parse_grantee(&from, ps.store()).unwrap(),
+                verb: parse_grant_verb(&verb).unwrap(),
+                target: parse_target(on.as_deref(), me, ps.store()).unwrap(),
+                until: grant_until(until.as_deref(), now).unwrap(),
+            };
+            assert!(is_device_layer(&g.target, &me));
+            attach_intro(&mut g, ps.store(), ps.local_state(), me, true, &[], now).unwrap();
+            assert_eq!(g.intro.is_some(), subject == paired, "only the outsider rests on the pairing");
+            ps.insert_signed(&by_me(Object::Grant(g))).unwrap();
+            assert!(allowed(&ps, &subject), "the remedy, run as printed, allows the shell");
+        }
+
+        // Neither a member nor paired: refused, nothing signed.
+        let mut g = Grant {
+            intro: None,
+            from: Grantee::Device(stranger),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(me),
+            until: None,
+        };
+        let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, true, &[], now).unwrap_err();
+        assert!(e.to_string().contains("pair it first"), "{e}");
+        // With owner proof on another device, an outsider is refused even when
+        // paired here; a queued enrolment makes it a member.
+        let mut g = Grant { from: Grantee::Device(paired), target: Target::Device(member), ..g };
+        assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).is_err());
+        assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[paired], now).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

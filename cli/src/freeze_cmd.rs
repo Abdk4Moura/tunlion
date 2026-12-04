@@ -473,6 +473,7 @@ mod tests {
         let x1 = item(1, Object::Enrol { device: [1; 32], until: None });
         let fr = item(2, Object::Freeze { device: [2; 32] });
         let gr = item(3, Object::Grant(Grant {
+            intro: None,
             from: Grantee::Group("laptops".into()),
             verb: GrantVerb::Use(Verb::Shell),
             target: Target::Group("servers".into()),

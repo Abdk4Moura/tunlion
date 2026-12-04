@@ -4935,6 +4935,7 @@ mod tests {
         ))
         .unwrap();
         let shell = Grant {
+            intro: None,
             from: Grantee::Device(laptop),
             verb: GrantVerb::Use(Verb::Shell),
             target: Target::Device(srv),

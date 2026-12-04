@@ -82,11 +82,9 @@ pub(crate) fn resolve_device_in(
 /// Resolve a device argument against the store and this device's petnames.
 /// This device's own name means this device.
 pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
-    let me = crate::overlay::overlay_pubkey_bytes().ok();
-    let own = crate::display_name();
     resolve_device_in(input, &store_devices(store), |n| {
-        if n == own {
-            return me;
+        if n == crate::display_name() {
+            return crate::overlay::overlay_pubkey_bytes().ok();
         }
         crate::owner_proof::resolve_expose_peer_device_key(n)
     })
