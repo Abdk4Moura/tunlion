@@ -220,6 +220,21 @@ pub fn dial_targets(
     out
 }
 
+/// Send our local-discovery hello on `pid` if its identity is proven
+/// ([`hello_identity`]). A sibling's identity becomes proven at one of two
+/// moments: its fleet-hello verifies against a record we already hold, or
+/// the record its certificate names is written afterwards (first contact).
+/// Both call this, so the hello goes out at whichever comes last.
+pub async fn hello_if_proven(conn: &Conn, pid: &str) {
+    let Some(svc) = conn.lan.as_ref() else { return };
+    if conn.link(pid).and_then(hello_identity).is_none() {
+        return;
+    }
+    if let Some(t) = conn.transport_of(pid) {
+        let _ = t.send_control(&svc.hello_json()).await;
+    }
+}
+
 /// The proven name a link may exchange local-discovery hellos under (spec
 /// section 8): its pair secret proved it (`trusted`), or its fleet-hello
 /// verified a current certificate of our owner on this very link

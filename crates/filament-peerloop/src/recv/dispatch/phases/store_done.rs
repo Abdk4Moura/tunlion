@@ -114,12 +114,18 @@ impl RecvLoop<'_> {
                             // the same device key, and not bound meanwhile: a
                             // link that changed since is not the one the
                             // certificate named.
-                            if let Some(l) = conn.link_mut(&pid).filter(|l| {
+                            let bound = if let Some(l) = conn.link_mut(&pid).filter(|l| {
                                 l.generation == generation
                                     && l.identity_device_pub == Some(device_pub)
                                     && l.verified_name.is_none()
                             }) {
                                 l.verified_name = Some(stored.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            if bound {
+                                crate::lan_glue::hello_if_proven(conn, &pid).await;
                             }
                             log.debug(&format!("fleet peer indexed as '{stored}'"));
                             format!("outcome=indexed why=indexed-new-record name={stored:?}")
