@@ -56,12 +56,12 @@ That works today. The rest of this file is what it costs.
 
 ## What the dogfood run actually does
 
-`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The owner mints one
-single-use runner invitation, sets it as the `TUNLION_INVITE` secret, dispatches,
-waits until the device answers (`reach`, not `devices --json`), and sends a
-payload tarball. The box joins, runs `up --detach --dir`, waits for the payload,
-executes `job.json`'s declared `cmd`, bundles the outputs with their hashes, and
-sends one bundle back. The owner verifies `sha256sum -c` and prints the build
+`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The box joins with
+the standing `TUNLION_CI_AUTH_KEY` auth key into the group `ci` and uploads the
+device ID it joined as. The script finds the box by that ID (never by name),
+sends a payload tarball to it, and the box runs `job.json`'s declared `cmd`,
+bundles the outputs with their hashes, and holds the bundle until the script
+pulls it over exec. The owner verifies `sha256sum -c` and prints the build
 info.
 
 The box no longer checks out this repo or builds tunlion. It downloads the
@@ -80,8 +80,8 @@ on both ends.
    `--timeout 0` waits without limit; it conflicts with `--keep-open`. This
    removes the `timeout(1)` wrapper from every caller.
 2. DONE: a key can be presented the way Tailscale presents one, without argv:
-   `TUNLION_AUTHKEY=... tunlion join` (or `tunlion up`, which joins first when
-   it has no identity). `--authkey-file -` reads stdin. No file has to be
+   `TUNLION_AUTH_KEY=... tunlion up`, which joins first. `--auth-key-file -`
+   reads stdin. No file has to be
    written by the job.
 3. IMPLEMENTED: `receive --expect-sha256 <hex>` refuses an offer unless its
    whole-file digest matches; accepted bytes are still verified against that
