@@ -315,14 +315,15 @@ impl RecvLoop<'_> {
             // DirectReady-specific release policy: HOLD ChannelReady (do not
             // emit it here) and RE-EMIT it when the 3s hold expires, so a
             // direct link's gates never observe Inferred at all.
+            st.ready_withheld.lock().unwrap_or_else(|e| e.into_inner()).insert(pid.clone());
             let hold_t = t.clone();
             let hold_tx = tx.clone();
             let hold_pending = st.pending_proven.clone();
+            let hold_withheld = st.ready_withheld.clone();
             let hold_pid = pid.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(PROVEN_CHALLENGE_DEADLINE).await;
-                if hold_pending.lock().unwrap().contains_key(&hold_pid) {
-                    hold_pending.lock().unwrap().remove(&hold_pid);
+                if release_withheld_at_deadline(&hold_pending, &hold_withheld, &hold_pid) {
                     let _ = hold_tx.send(Ev::sourced_channel_ready(hold_pid, hold_t));
                 }
             });

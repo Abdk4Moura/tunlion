@@ -96,6 +96,7 @@ fn empty_recv_state() -> RecvState {
         ever_received: false,
         pending: Default::default(),
         pending_proven: Arc::new(Mutex::new(HashMap::new())),
+        ready_withheld: Default::default(),
         question_open: Arc::new(AtomicBool::new(false)),
         question_shown: Instant::now(),
         recv_pending_offers: HashMap::new(),

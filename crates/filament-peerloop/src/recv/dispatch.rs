@@ -129,7 +129,10 @@ pub use park::{
     deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, policy_decline_msg, settle_timeout_reason,
     sweep_arm, ParkKind, ParkedOpen,
 };
-pub use state::{proven_hold_registered, settle_proven_hold, CompletionInFlight, DeferredControl, ProvenHolds, RecvState};
+pub use state::{
+    proven_hold_registered, release_withheld_at_deadline, settle_proven_hold, CompletionInFlight, DeferredControl,
+    ProvenHolds, RecvState, WithheldReady,
+};
 pub(crate) use tasks::SyncTask;
 pub use tasks::{report_sync_join, RecvCleanup};
 
@@ -486,6 +489,7 @@ async fn recv_run(
         ever_received: false,
         pending: Default::default(),
         pending_proven: Arc::new(Mutex::new(HashMap::new())),
+        ready_withheld: Default::default(),
         question_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         question_shown: Instant::now(),
         recv_pending_offers: HashMap::new(),

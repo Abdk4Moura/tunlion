@@ -236,9 +236,12 @@ impl RecvLoop<'_> {
                                 l3.as_ref(),
                             )
                             .await;
-                        } else if let Some((held_t, _deadline)) =
+                        } else if let Some((held_t, _deadline)) = {
+                            // Proven: a withheld ChannelReady is released here,
+                            // not again at the deadline.
+                            st.ready_withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
                             st.pending_proven.lock().unwrap().remove(&pid)
-                        {
+                        } {
                             // Release held ChannelReady: Proven settled before timeout.
                             let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
                         }

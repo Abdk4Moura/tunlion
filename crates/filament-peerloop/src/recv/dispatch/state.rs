@@ -15,12 +15,35 @@ pub fn proven_hold_registered(holds: &ProvenHolds, pid: &str) -> bool {
     holds.lock().unwrap_or_else(|e| e.into_inner()).contains_key(pid)
 }
 
-/// Settle `pid`'s proven challenge (answered, or the peer says it has no
-/// identity): drop the hold and hand back the ChannelReady it held, which the
-/// caller emits. Dropping the hold without emitting it left the link never
-/// ready.
-pub fn settle_proven_hold(holds: &ProvenHolds, pid: &str) -> Option<Arc<dyn Transport>> {
-    holds.lock().unwrap_or_else(|e| e.into_inner()).remove(pid).map(|(t, _)| t)
+/// The links whose ChannelReady a DirectReady WITHHOLDS for the proven
+/// challenge. Only that site withholds: a challenge issued at ChannelReady or
+/// at pair-proof registers a hold too, but its link is already ready.
+pub type WithheldReady = Arc<Mutex<std::collections::HashSet<String>>>;
+
+/// Settle `pid`'s proven challenge (the peer says it has no identity): drop
+/// the hold, and hand back the ChannelReady only if a DirectReady withheld it,
+/// for the caller to emit. Dropping a withheld one left the link never ready;
+/// re-emitting one that was never withheld re-runs ChannelReady, which issues
+/// the challenge again, which the peer answers the same way: a loop.
+pub fn settle_proven_hold(holds: &ProvenHolds, withheld: &WithheldReady, pid: &str) -> Option<Arc<dyn Transport>> {
+    let held = holds.lock().unwrap_or_else(|e| e.into_inner()).remove(pid).map(|(t, _)| t);
+    if withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(pid) {
+        held
+    } else {
+        None
+    }
+}
+
+/// The proven-challenge deadline passed: release a ChannelReady a DirectReady
+/// withheld (and drop its hold). False when nothing is withheld any more: the
+/// answer or the proof released it already.
+pub fn release_withheld_at_deadline(holds: &ProvenHolds, withheld: &WithheldReady, pid: &str) -> bool {
+    if withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(pid) {
+        holds.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+        true
+    } else {
+        false
+    }
 }
 
 /// A received Control deferred for later re-dispatch, with the immutable source
@@ -59,6 +82,8 @@ pub struct RecvState {
     pub ever_received: bool,
     pub pending: std::collections::VecDeque<(String, DeferredControl)>,
     pub pending_proven: Arc<Mutex<HashMap<String, (Arc<dyn Transport>, Instant)>>>,
+    /// See [`WithheldReady`].
+    pub ready_withheld: WithheldReady,
     pub question_open: Arc<std::sync::atomic::AtomicBool>,
     pub question_shown: Instant,
     pub recv_pending_offers: HashMap<String, DeferredControl>,
