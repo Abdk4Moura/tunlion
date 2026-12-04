@@ -21,7 +21,11 @@ pub mod filter;
 pub mod net;
 pub mod objects;
 pub mod packet;
+pub mod requests;
+pub mod rules;
+pub mod view;
 
 pub use engine::{Ask, Engine, Reason, Service};
+pub use view::{Line, LineState, Subject};
 pub use net::Prefix;
 pub use objects::*;

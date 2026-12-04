@@ -13,7 +13,8 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill promote demote dashboard requests setup owner pending key keys`. Other commands refuse
+   set reach send receive sync doctor addr devices skill promote demote dashboard requests setup owner pending key keys tag allow block unblock ask schema`.
+   Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:
@@ -288,6 +289,27 @@ refuses under `--json` (exit 2): tell the user to run `tunlion promote
 tunlion doctor <device> --json   # per-phase ladder and verdict
 tunlion doctor --json            # environment preflight, no device
 ```
+
+### Rules, groups and requests (a device with `tunlion setup`)
+
+Rules only allow; a device's never switch (`block`) wins over every rule.
+Owner changes need a person: from an agent, add `--queue` and tell the user to
+run `tunlion pending confirm`. Never pass a recovery phrase yourself.
+
+```bash
+tunlion devices <device> --json                         # who may do what on it, and what switch stops it
+tunlion tag <device> <group> --queue --json             # owner proof: queued for the user
+tunlion allow <group> shell <group> --queue --json      # a fleet rule: queued for the user
+tunlion allow <device> connect <this-device>/<service> --yes --json   # on this device: yours to give
+tunlion block <this-device> shell --json                # this device's own never switch
+tunlion ask <device> shell --for 1h --note "why" --json # ask; the device or the user's passkey answers
+tunlion requests --json                                 # access_requests: what waits on this device
+tunlion requests approve <id> --yes --json              # answer a request for this device
+tunlion schema                                          # every command, flag and JSON shape
+```
+
+A refusal says why and exits 2 with the flag to pass; `allow` reports in
+`stopped_by` any switch that still refuses the rule on its target.
 
 ## Environment
 

@@ -77,7 +77,7 @@ pub enum Ask {
 
 /// Which mesh two devices share.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Inside {
+pub(crate) enum Inside {
     Own,
     Linked,
 }
@@ -85,10 +85,10 @@ enum Inside {
 /// One evaluation of the held objects at one time. Cheap to build for the
 /// object counts a device holds; build a new one when anything changes.
 pub struct Engine<'a> {
-    now: Time,
-    world: &'a World,
-    local: &'a BTreeMap<Id, Local>,
-    objs: Vec<Object>,
+    pub(crate) now: Time,
+    pub(crate) world: &'a World,
+    pub(crate) local: &'a BTreeMap<Id, Local>,
+    pub(crate) objs: Vec<Object>,
     r2: BTreeSet<Id>,
     r2_ever: BTreeSet<Id>,
     /// Rank-1 credential -> its adder (`None`: genesis).
@@ -136,6 +136,9 @@ impl<'a> Engine<'a> {
         };
         e.rank2();
         e.cuts();
+        // An answer that counts is the grant it shows, signed by its answerer.
+        let answered = e.answer_grants();
+        e.objs.extend(answered.into_iter().map(Object::Grant));
         e.mesh_until = e
             .objs
             .iter()
@@ -157,7 +160,7 @@ impl<'a> Engine<'a> {
         e
     }
 
-    fn local(&self, d: &str) -> &Local {
+    pub(crate) fn local(&self, d: &str) -> &Local {
         self.local.get(d).unwrap_or(&NO_LOCAL)
     }
 
@@ -268,7 +271,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn rank(&self, s: &Signer) -> u8 {
+    pub(crate) fn rank(&self, s: &Signer) -> u8 {
         match cred(s) {
             Some(c) if self.r2.contains(c) => 2,
             Some(c) if self.r1_all.contains(c) => 1,
@@ -561,7 +564,7 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn shares_mesh(&self, t: &str, s: &str) -> Option<Inside> {
+    pub(crate) fn shares_mesh(&self, t: &str, s: &str) -> Option<Inside> {
         if self.in_mesh(t) && self.in_mesh(s) {
             return Some(Inside::Own);
         }
@@ -571,7 +574,7 @@ impl<'a> Engine<'a> {
         linked.then_some(Inside::Linked)
     }
 
-    fn intro_until(&self, t: &str, s: &str) -> Time {
+    pub(crate) fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
             let Object::Pair { target, subject, until, signer, .. } = o else { continue };
@@ -597,7 +600,7 @@ impl<'a> Engine<'a> {
 
     // --- grants ---
 
-    fn from_matches(&self, frm: &Grantee, s: &str) -> bool {
+    pub fn from_matches(&self, frm: &Grantee, s: &str) -> bool {
         match frm {
             Grantee::Device(d) => d == s,
             Grantee::Group(g) => self.groups(s).contains(g),
@@ -607,7 +610,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn to_matches(&self, tgt: &Target, t: &str, svc: Option<&str>) -> bool {
+    pub(crate) fn to_matches(&self, tgt: &Target, t: &str, svc: Option<&str>) -> bool {
         match svc {
             None => match tgt {
                 Target::Device(d) => d == t,
@@ -627,7 +630,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn signer_may(&self, sg: &Signer, t: &str) -> bool {
+    pub(crate) fn signer_may(&self, sg: &Signer, t: &str) -> bool {
         if matches!(sg, Signer::Device(d) if d == t) {
             return true;
         }
@@ -687,7 +690,7 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    pub(crate) fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 
@@ -714,14 +717,14 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn never(&self, t: &str, verb: Verb) -> bool {
+    pub fn never(&self, t: &str, verb: Verb) -> bool {
         self.local(t).never.contains(&verb)
             || self.objs.iter().any(|o| {
                 matches!(o, Object::Never { device, verb: v, signer } if device == t && *v == verb && self.cred_ok(signer))
             })
     }
 
-    fn heard_recently(&self, t: &str) -> bool {
+    pub fn heard_recently(&self, t: &str) -> bool {
         if !self.in_mesh(t) {
             return true; // one-shot or mesh-less devices are exempt
         }

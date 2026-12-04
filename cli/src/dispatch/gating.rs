@@ -7,6 +7,13 @@ use super::*;
 /// exactly these; `json_help_lists_exactly_the_supported_commands` keeps the
 /// two in agreement.
 pub(crate) fn json_supported(cmd: &Cmd) -> bool {
+    // answering a signed request (a hex id) prints JSON; the numeric consent ids do not
+    if let Cmd::Requests {
+        action: Some(crate::cli_def::RequestsAction::Approve { id, .. } | crate::cli_def::RequestsAction::Deny { id, .. }),
+    } = cmd
+    {
+        return crate::request_cmd::is_object_id(id);
+    }
     matches!(
         cmd,
         Cmd::Init { .. }
@@ -32,6 +39,12 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Pending { .. }
             | Cmd::Key { .. }
             | Cmd::Keys
+            | Cmd::Tag { .. }
+            | Cmd::Allow { .. }
+            | Cmd::Block { .. }
+            | Cmd::Unblock { .. }
+            | Cmd::Ask { .. }
+            | Cmd::Schema
             | Cmd::Update { check: true, .. }
     )
 }

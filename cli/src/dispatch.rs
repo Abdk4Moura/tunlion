@@ -15,6 +15,7 @@ use crate::DEFAULT_SERVER;
 use crate::DevicesAction;
 use crate::FORCE_INTERACTIVE;
 use crate::IdAction;
+use crate::cli_def::RequestsAction;
 use crate::NO_INTERACTIVE;
 use crate::NO_RELAY;
 use crate::ShellPolicy;
@@ -610,6 +611,23 @@ pub(crate) async fn async_main() -> Result<()> {
             }
         },
         Cmd::Keys => crate::auth_keys::keys_cmd(ui_caps.json || cli.json),
+        Cmd::Tag { device, group, queue, auth } => {
+            crate::rules_cmd::tag_cmd(device, group, queue, auth, ui_caps.json || cli.json).await
+        }
+        Cmd::Allow { from, verb, target, until, exception, queue, auth } => {
+            crate::rules_cmd::allow_cmd(from, verb, target, until, exception, queue, cli.yes, auth, ui_caps.json || cli.json)
+                .await
+        }
+        Cmd::Block { device, verb, queue, auth } => {
+            crate::rules_cmd::block_cmd(device, verb, true, queue, auth, ui_caps.json || cli.json).await
+        }
+        Cmd::Unblock { device, verb } => {
+            crate::rules_cmd::block_cmd(device, verb, false, false, Default::default(), ui_caps.json || cli.json).await
+        }
+        Cmd::Ask { target, verb, for_, note } => {
+            crate::request_cmd::ask_cmd(target, verb, for_, note, ui_caps.json || cli.json).await
+        }
+        Cmd::Schema => crate::schema::schema_cmd(),
         Cmd::Send {
             paths,
             code,
@@ -1565,8 +1583,20 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Debug { action } => match action {
             crate::cli_def::DebugAction::GateDiff { json } => crate::gate_diff::gate_diff_cmd(json || cli.json),
         },
-        Cmd::Devices { action, json, caps } => {
+        Cmd::Devices { device, action, json, caps } => {
             crate::exit_codes::set_json_mode(json || ui_caps.json, Some("devices"));
+            if let Some(d) = device {
+                if action.is_some() || caps.is_some() {
+                    crate::bail_usage!("`tunlion devices <device>` is one device's view; it takes no subcommand or --caps");
+                }
+                if !crate::device_access::applies(&d) {
+                    return Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::UnknownDevice,
+                        format!("no device view for '{d}': it needs `tunlion setup` here and a device this one knows"),
+                    ));
+                }
+                return crate::device_access::device_view_cmd(&d, json || ui_caps.json);
+            }
             if let Some(selector) = caps {
                 if action.is_some() {
                     crate::bail_usage!("--caps is a view; it takes a device name, not a subcommand");
@@ -2209,7 +2239,20 @@ pub(crate) async fn async_main() -> Result<()> {
             }
         }
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
-        Cmd::Requests { action } => requests_cmd(action).await,
+        Cmd::Requests { action: Some(RequestsAction::Approve { id, duration, widen, queue, auth, .. }) }
+            if crate::request_cmd::is_object_id(&id) =>
+        {
+            crate::request_cmd::answer_cmd(id, true, duration, widen, queue, cli.yes, auth, ui_caps.json || cli.json).await
+        }
+        Cmd::Requests { action: Some(RequestsAction::Deny { id, queue, auth }) } if crate::request_cmd::is_object_id(&id) => {
+            crate::request_cmd::answer_cmd(id, false, None, false, queue, cli.yes, auth, ui_caps.json || cli.json).await
+        }
+        Cmd::Requests { action } => {
+            if matches!(action, None | Some(RequestsAction::List { all: false })) {
+                crate::request_cmd::print_open()?;
+            }
+            requests_cmd(action).await
+        }
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
         Cmd::Dashboard { no_open, port } => crate::dashboard::dashboard_cmd(no_open, port, &server, ui_caps.json || cli.json).await,
         Cmd::Demo { auto, step, speed, reduced_motion } => {

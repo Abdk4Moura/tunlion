@@ -150,7 +150,12 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let requests: Vec<crate::PendingRequest> =
         crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
     let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
-    crate::ui::json_out(&serde_json::to_value(&r)?);
+    let mut v = serde_json::to_value(&r)?;
+    // Signed requests (Request objects) for a device with an access store.
+    if let (Some(obj), Some(a)) = (v.as_object_mut(), crate::request_cmd::access_requests_json()) {
+        obj.insert("access_requests".into(), a);
+    }
+    crate::ui::json_out(&v);
     Ok(())
 }
 

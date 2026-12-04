@@ -307,7 +307,11 @@ pub fn bridge_store(
     let mut mesh_windows: Vec<(AccessSigner, Time)> = Vec::new();
     let mut objects = Vec::new();
 
-    for (_, s) in store.iter() {
+    for (h, s) in store.iter() {
+        if let Object::Request { grant, at, .. } = &s.object {
+            objects.extend(convert_request(h, grant, *at, &s.signer));
+            continue;
+        }
         if let Some(converted) = convert_object(
             store,
             &s.object,
@@ -343,6 +347,7 @@ pub fn bridge_store(
         interfaces,
         overlays,
         window: DEFAULT_FAIL_CLOSED_WINDOW,
+        hour: 3600,
     };
 
     if !mesh_windows.is_empty() {
@@ -378,7 +383,7 @@ fn to_time(t: Option<Time>) -> i64 {
     t.map(|v| v.min(i64::MAX as u64) as i64).unwrap_or(FOREVER)
 }
 
-fn convert_verb(v: Verb) -> AccessVerb {
+pub fn convert_verb(v: Verb) -> AccessVerb {
     match v {
         Verb::Files => AccessVerb::Files,
         Verb::Folders => AccessVerb::Folders,
@@ -390,7 +395,7 @@ fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
     AccessPrefix::new(p.addr(), p.len())
 }
 
-fn convert_grantee(g: &Grantee) -> AccessGrantee {
+pub fn convert_grantee(g: &Grantee) -> AccessGrantee {
     match g {
         Grantee::Device(dk) => AccessGrantee::Device(device_id(dk)),
         Grantee::Group(name) => AccessGrantee::Group(name.clone()),
@@ -399,7 +404,7 @@ fn convert_grantee(g: &Grantee) -> AccessGrantee {
     }
 }
 
-fn convert_target(t: &Target) -> AccessTarget {
+pub fn convert_target(t: &Target) -> AccessTarget {
     match t {
         Target::Device(dk) => AccessTarget::Device(device_id(dk)),
         Target::All => AccessTarget::All,
@@ -409,7 +414,7 @@ fn convert_target(t: &Target) -> AccessTarget {
     }
 }
 
-fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
+pub fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
     let verb = match g.verb {
         GrantVerb::Use(v) => AccessGrantVerb::Use(convert_verb(v)),
         GrantVerb::Connect => AccessGrantVerb::Connect,
@@ -439,6 +444,23 @@ fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
         Object::Answer { scope: Some(g), .. } => convert_grant(g, signer),
         _ => None,
     }
+}
+
+/// A held request as the engine's object, named by its hash. Its asker is the
+/// grant's `from`; the engine refuses it unless the asker signed it.
+fn convert_request(h: &Hash, grant: &Grant, at: Time, signer_pk: &PublicKey) -> Option<AccessObject> {
+    let Grantee::Device(from) = &grant.from else { return None };
+    let signer = AccessSigner::Device(device_id(&signer_pk.device_key()?));
+    let g = convert_grant(grant, signer.clone())?;
+    Some(AccessObject::Request {
+        id: hash_id(h),
+        from: device_id(from),
+        verb: g.verb,
+        target: g.target,
+        until: g.until,
+        at: to_time(Some(at)),
+        signer,
+    })
 }
 
 fn convert_object(
@@ -612,13 +634,23 @@ fn convert_object(
             mesh_windows.extend(batch_windows);
             Some(AccessObject::Batch { items: converted, signer })
         }
-        Object::Answer { request, scope: Some(g) } => {
-            match store.get(request).map(|s| &s.object) {
-                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(g, signer)?)),
-                _ => None,
-            }
+        Object::Answer { request, scope, at } => {
+            // An answer grants to the asker only; the engine decides whether
+            // it counts (held request, entitled signer, current, not expired).
+            let Some(Object::Request { grant: asked, .. }) = store.get(request).map(|s| &s.object) else {
+                return None;
+            };
+            let scope = match scope {
+                Some(g) if g.from != asked.from => return None,
+                Some(g) => {
+                    let c = convert_grant(g, signer.clone())?;
+                    Some(tunlion_access::Scope { verb: c.verb, target: c.target, until: c.until })
+                }
+                None => None,
+            };
+            Some(AccessObject::Answer { request: hash_id(request), scope, at: to_time(Some(*at)), signer })
         }
-        Object::Request { .. } | Object::Answer { scope: None, .. } | Object::History { .. } => None,
+        Object::Request { .. } | Object::History { .. } => None,
     }
 }
 
@@ -3521,6 +3553,93 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// Requests and answers with real signatures through the bridge: an
+    /// answer by the target to its asker's current request grants exactly its
+    /// scope; a stale, expired, unentitled or re-addressed answer grants
+    /// nothing, and a request signed by someone else never shows.
+    #[test]
+    fn signed_requests_and_answers_reach_the_engine_through_the_bridge() {
+        const T0: u64 = 1_800_000_000;
+        let dir = TempDir::new("requests");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (mac_kp, mac_dev) = gen_ed25519();
+        let (srv_kp, srv_dev) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None };
+        for o in [
+            Object::Genesis { cred },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: mac_dev, until: None },
+            Object::Enrol { device: srv_dev, until: None },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let folders = |until| Grant {
+            from: Grantee::Device(mac_dev),
+            verb: GrantVerb::Use(Verb::Folders),
+            target: Target::Device(srv_dev),
+            until: Some(until),
+        };
+        let ask = Ask::Use(AccessVerb::Folders);
+        let local = LocalState::default();
+        let at = |ps: &PersistentAccessStore, now: u64| decide(ps.store(), &srv_dev, &local, &mac_dev, &ask, now).0;
+        let open = |ps: &PersistentAccessStore, now: u64| {
+            let b = bridge_store(ps.store(), Some(&srv_dev), &local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+            Engine::new(&b.objects, &b.local, &b.world, now as i64).open_requests(&device_id(&srv_dev))
+        };
+
+        // a request signed by the target "for" the Mac is not the Mac's
+        let forged = sign_ed(&srv_kp, Object::Request { grant: folders(T0 + 9000), at: T0, note: None });
+        ps.insert_signed(&forged).unwrap();
+        assert!(open(&ps, T0 + 10).is_empty(), "a request its asker did not sign shows");
+
+        let req = sign_ed(&mac_kp, Object::Request { grant: folders(T0 + 9000), at: T0, note: Some("photos".into()) });
+        ps.insert_signed(&req).unwrap();
+        assert_eq!(open(&ps, T0 + 10), vec![hash_id(&req.hash())]);
+        assert!(!at(&ps, T0 + 10), "a request grants nothing until answered");
+
+        // the asker answering itself counts for nothing
+        let self_answer = sign_ed(&mac_kp, Object::Answer { request: req.hash(), scope: Some(folders(T0 + 9000)), at: T0 + 5 });
+        ps.insert_signed(&self_answer).unwrap();
+        assert!(!at(&ps, T0 + 10));
+        // an answer that moves the grant to someone else is dropped
+        let mut other = folders(T0 + 9000);
+        other.from = Grantee::Device(srv_dev);
+        let moved = sign_ed(&srv_kp, Object::Answer { request: req.hash(), scope: Some(other), at: T0 + 5 });
+        ps.insert_signed(&moved).unwrap();
+        assert!(!at(&ps, T0 + 10));
+        // an answer after the request expired (24 h) counts for nothing
+        let late = sign_ed(&srv_kp, Object::Answer { request: req.hash(), scope: Some(folders(T0 + 200_000)), at: T0 + 86_400 });
+        ps.insert_signed(&late).unwrap();
+        assert!(!at(&ps, T0 + 86_401));
+
+        // the target's answer grants exactly what it shows: narrowed to T0 + 600
+        let yes = sign_ed(&srv_kp, Object::Answer { request: req.hash(), scope: Some(folders(T0 + 600)), at: T0 + 20 });
+        ps.insert_signed(&yes).unwrap();
+        assert!(at(&ps, T0 + 30), "the target's answer grants");
+        assert!(!at(&ps, T0 + 601), "and only for the time it showed");
+        assert!(open(&ps, T0 + 30).is_empty(), "an answered request clears");
+
+        // a re-ask replaces the open request; an answer to the old one after it does not count
+        let req2 = sign_ed(&mac_kp, Object::Request { grant: folders(T0 + 90_000), at: T0 + 700, note: None });
+        let req3 = sign_ed(&mac_kp, Object::Request { grant: folders(T0 + 95_000), at: T0 + 710, note: None });
+        ps.insert_signed(&req2).unwrap();
+        ps.insert_signed(&req3).unwrap();
+        assert_eq!(open(&ps, T0 + 720), vec![hash_id(&req3.hash())]);
+        let stale = sign_ed(&srv_kp, Object::Answer { request: req2.hash(), scope: Some(folders(T0 + 90_000)), at: T0 + 720 });
+        ps.insert_signed(&stale).unwrap();
+        assert!(!at(&ps, T0 + 730), "an answer to a replaced request counts");
+        // owner proof answers on the device's behalf
+        let by_owner = sign_phrase(&phrase, Object::Answer { request: req3.hash(), scope: Some(folders(T0 + 95_000)), at: T0 + 730 });
+        ps.insert_signed(&by_owner).unwrap();
+        assert!(at(&ps, T0 + 740));
+        // and a device that takes only its own decisions ignores it
+        let only_local = LocalState { local_only: true, ..LocalState::default() };
+        assert!(!decide(ps.store(), &srv_dev, &only_local, &mac_dev, &ask, T0 + 740).0);
     }
 
     #[test]

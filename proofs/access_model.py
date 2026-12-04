@@ -176,6 +176,13 @@ class Engine:
             self.by.setdefault(o[0], []).append(o)
         self._rank2()
         self._cuts()
+        # An answer that counts is the grant it shows, signed by its answerer.
+        for a in self.of("answer"):
+            if a[2] is not None and self.answer_ok(a):
+                g = ("grant", a[1][1], a[2][0], a[2][1], a[2][2], a[-1])
+                self.objs.append(g)
+                self.set.add(g)
+                self.by.setdefault("grant", []).append(g)
         self.revoked = {o[1] for o in self.of("revoke") if self.revoke_ok(o)}
 
     def of(self, k):
@@ -508,6 +515,153 @@ class Engine:
             return False, "OWNERSHELL"
         return (True, "GRANT") if self.granted(t, s, verb, None) else (False, self.refusal(t, s, verb, None))
 
+    # --- requests (section 10): Request and Answer objects ---
+    # ("request", ("dev", asker), verb, target, until, at, signer): a verb on a device,
+    #   ("dev", t), or connect on a service, ("svc", t, name)
+    # ("answer", request, scope, at, signer)   scope: (verb, target, until), or None to decline
+    def req_ok(self, r):
+        """Well formed: the asker signed it for itself, about one device, and is not cut."""
+        _, frm, verb, tgt, until, at, sg = r
+        typed = (verb in VERBS and tgt[0] == "dev") or (verb == "connect" and tgt[0] == "svc")
+        if MUTANT == "req-forged-asker":
+            return typed
+        return typed and frm == ("dev", sg) and self.device_ok(sg)
+
+    def replaced(self, r, when):
+        """A later request for the same thing by the same asker was held by `when`."""
+        if MUTANT == "req-answer-stale":
+            return False
+        return any(o != r and o[1:4] == r[1:4] and self.req_ok(o) and o[5] <= when and (o[5], H(o)) > (r[5], H(r))
+                   for o in self.of("request"))
+
+    def answer_ok(self, a):
+        """An answer counts when its request is held and well formed, its signer may
+        answer for the target (the target itself, or owner proof the target takes),
+        and it came while the request was current: not expired, not replaced."""
+        _, r, scope, at, sg = a
+        if r not in self.set or not self.req_ok(r):
+            return False
+        t = r[3][1]
+        if sg in DEVICES:
+            if not self.device_ok(sg) or (sg != t and MUTANT != "req-answer-anyone"):
+                return False
+        elif not self.cred_ok(sg) or self.local.get(t, {}).get("local_only"):
+            return False
+        if at > self.now:
+            return False                          # not yet: no answer from the future
+        if not r[5] <= at < r[5] + req_ttl(r[2]) and MUTANT != "req-answer-expired":
+            return False
+        return not self.replaced(r, at)
+
+    def answered(self, r):
+        return any(a[1] == r and self.answer_ok(a) for a in self.of("answer")) and MUTANT != "req-not-cleared"
+
+    def open_requests(self, t):
+        """The requests a device that can answer for `t` shows now. The same on
+        every device holding the same objects: answered anywhere, cleared
+        everywhere."""
+        out = []
+        for r in self.of("request"):
+            if not self.req_ok(r) or r[3][1] != t:
+                continue
+            asker, at = r[1][1], r[5]
+            if not at <= self.now < at + req_ttl(r[2]) or self.replaced(r, self.now) or self.answered(r):
+                continue
+            if not (self.shares_mesh(t, asker) or self.intro_until(t, asker) > self.now) \
+                    and MUTANT != "req-stranger":
+                continue
+            if self.decide(t, asker, r[2], req_arg(r))[0] and MUTANT != "req-allowed":
+                continue
+            earlier = [o for o in self.of("request") if o[1] == r[1] and o[3] == r[3] and self.req_ok(o)
+                       and at - REQ_PERIOD < o[5] <= at and (o[5], H(o)) < (at, H(r))]
+            if len(earlier) >= REQ_RATE:
+                continue
+            out.append(r)
+        return sorted(out, key=H)
+
+    # --- the device view (section 7) ---
+    def view(self, t):
+        """{verb: (status, who, exceptions)}: who may use each verb on `t` and why
+        not. `who` are the live grants' grantees with their ends; status is
+        "never", "owner-closed" or "on"."""
+        loc = self.local.get(t, {})
+        out = {}
+        for verb in VERBS:
+            if self.never(t, verb) and MUTANT != "view-ignores-never":
+                status = "never"
+            elif verb == "shell" and t in OWNER_DEVICES and not loc.get("admin_shell_open"):
+                status = "owner-closed"
+            else:
+                status = "on"
+            who = set()
+            for g in self.matching_any(t, verb):
+                if g in self.revoked or g[4] <= self.now:
+                    continue
+                if g[-1] != t and self.mesh_until() <= self.now:
+                    continue
+                if MUTANT == "view-skips-groups" and g[1][0] == "group":
+                    continue
+                who.add((g[1], g[4]))
+            exc = {(o[2], o[4]) for o in self.of("exception") if o[1] == t and o[3] == verb and o[4] > self.now
+                   and self.cred_ok(o[-1]) and self.rank(o[-1]) == 2 and not loc.get("local_only")}
+            out[verb] = (status, sorted(who, key=repr), sorted(exc, key=repr))
+        for svc in sorted({o[2] for o in self.of("publish") if o[1] == t and o[3] == t}):
+            who = {(g[1], g[4]) for g in self.matching_any(t, "connect", svc) if g not in self.revoked
+                   and g[4] > self.now and (g[-1] == t or self.mesh_until() > self.now)
+                   and not (MUTANT == "view-skips-groups" and g[1][0] == "group")}
+            out["svc:" + svc] = ("on", sorted(who, key=repr), [])
+        return out
+
+    def matching_any(self, t, verb, svc=None):
+        """Grants on `t` (or its service `svc`) for `verb` whose signer may make
+        them, whoever they are from."""
+        for g in self.of("grant"):
+            if g[2] == verb and self.to_matches(g[3], t, svc) and self.signer_may(g[-1], t):
+                yield g
+
+
+REQ_RATE, REQ_PERIOD = 5, 1      # requests an hour per asker and target
+
+
+def req_arg(r):
+    """The decision argument a request asks about: a service name, or none."""
+    return r[3][2] if r[3][0] == "svc" else None
+
+
+def req_ttl(verb):
+    """Unanswered requests expire after 24 h (1 h for shell)."""
+    return 1 if verb == "shell" else 24
+
+
+# --- rules as they are made (section 2, 7) ----------------------------------------------
+
+def rule_ok(frm, verb, tgt, kinds):
+    """Is a rule well typed? `kinds` maps a group name to "devices" or "services"
+    (a name not yet used is free). Returns None, or the plain sentence that
+    refuses it when it is made."""
+    if frm[0] == "group" and kinds.get(frm[1]) == "services":
+        return f"{frm[1]} is a group of services; a rule is from devices or a group of devices"
+    if verb == "connect":
+        if tgt[0] == "group":
+            return f"connect is to a service; {tgt[1]} is a group of devices (use a group of services)"
+        if tgt[0] == "svcgroup" and kinds.get(tgt[1]) == "devices":
+            return f"{tgt[1]} is a group of devices, not of services"
+        return None
+    if tgt[0] in ("svc", "svcgroup"):
+        return f"{verb} is used on devices, not on a service"
+    if tgt[0] == "group" and kinds.get(tgt[1]) == "services":
+        return f"{tgt[1]} is a group of services; {verb} is used on devices"
+    return None
+
+
+POSTURES = {"files": ("files",), "folders": ("files", "folders"), "shell": ("files", "folders", "shell")}
+
+
+def posture_grants(posture, signer):
+    """The onboarding answer: what Everyone may do on every device, until revoked."""
+    return [("grant", ("all",), v, ("all",), FOREVER, signer) for v in POSTURES[posture]]
+
+
 
 # --- scenarios ------------------------------------------------------------------------
 
@@ -776,6 +930,31 @@ def check_decision(e, objs, local, now, q, got, tr):
     return None
 
 
+def check_view(e, views, q, got):
+    """VIEW: the device view agrees with the decision. An allow by a grant shows a
+    line that names the subject; a never or the owner-shell closure shows as the
+    line's state; an exception shows its subject; and a line naming the subject
+    never sits beside a refusal for want of a grant."""
+    t, s, verb, arg = q
+    key = verb if verb in VERBS else f"svc:{arg}" if verb == "connect" and f"svc:{arg}" in views[t] else None
+    if key is None:
+        return None
+    status, who, exc = views[t][key]
+    allow, reason = got
+    covers = [w for w in who if e.from_matches(w[0], s)]
+    if reason == "GRANT" and (status != "on" or not covers):
+        return f"VIEW violated: {t} allows {s} {verb} by a grant the device view does not show"
+    if reason == "NEVER" and status != "never":
+        return f"VIEW violated: {t} refuses {s} {verb} by its never switch, but the view shows it on"
+    if reason == "OWNERSHELL" and status != "owner-closed":
+        return f"VIEW violated: owner device {t} is closed to shell, but the view does not say so"
+    if reason == "EXCEPTION" and not any(x[0] == s for x in exc):
+        return f"VIEW violated: {t} lets {s} {verb} through an exception the view does not show"
+    if reason == "NO-GRANT" and covers and status == "on":
+        return f"VIEW violated: the view says {s} may {verb} on {t}, which refuses it for want of a grant"
+    return None
+
+
 def fixed_cases():
     """Lifetimes, checked on fixed cases before the random ones, so a broken
     cascade cannot hide behind sampling."""
@@ -864,9 +1043,10 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                     return f"ESCALATE violated: {c} was removed by a rank-1 key [scenario {i} step {step}]"
             if passkeys and not {"pk1"} <= e.r2 | {o[1] for o in objs if o[0] == "cred_rm" and o[-1] in e.r2_ever}:
                 return f"ESCALATE violated: a passkey was removed by a key that may not [scenario {i} step {step}]"
+            views = {t: e.view(t) for t in OWN + ("solo",)}
             for q in QUERIES:
                 got = e.decide(*q)
-                err = check_decision(e, objs, loc, now, q, got, tr)
+                err = check_decision(e, objs, loc, now, q, got, tr) or check_view(e, views, q, got)
                 if err:
                     return f"{err} [scenario {i} step {step}]"
                 if collect is not None:
@@ -1104,6 +1284,111 @@ def request_check(mutant=None):
     return len(seen), None
 
 
+# --- requests as objects ----------------------------------------------------------------
+# The engine's Request and Answer objects against a ground truth computed a second
+# way: replaying the objects in time order (requests before answers at the same
+# time), the way a device that saw each one arrive would.
+
+RQ = {
+    "ana1": ("request", ("dev", "ana"), "folders", ("dev", "pop"), 30, 1, "ana"),
+    "ana2": ("request", ("dev", "ana"), "folders", ("dev", "pop"), 40, 3, "ana"),     # re-ask: replaces ana1
+    "dovm": ("request", ("dev", "dovm"), "shell", ("dev", "pop"), 10, 2, "dovm"),
+    "eve": ("request", ("dev", "eve"), "folders", ("dev", "pop"), 30, 1, "eve"),       # never introduced
+    "forged": ("request", ("dev", "dovm"), "folders", ("dev", "pop"), 30, 1, "ana"),   # signed by someone else
+    "jf": ("request", ("dev", "ana"), "connect", ("svc", "pop", "jellyfin"), 50, 2, "ana"),
+}
+RA = [
+    ("answer", RQ["ana1"], ("folders", ("dev", "pop"), 30), 2, "pop"),
+    ("answer", RQ["ana1"], ("folders", ("dev", "pop"), 30), 4, "pop"),    # after the re-ask
+    ("answer", RQ["dovm"], ("shell", ("dev", "pop"), 5), 2, "pk1"),       # owner proof on its behalf
+    ("answer", RQ["dovm"], ("shell", ("dev", "pop"), 9), 4, "pop"),       # after it expired (1 h for shell)
+    ("answer", RQ["ana2"], ("folders", ("dev", "pop"), 40), 5, "dovm"),   # not the target, not owner proof
+    ("answer", RQ["ana2"], None, 5, "pop"),                               # declined
+    ("answer", RQ["forged"], ("folders", ("dev", "pop"), 30), 2, "pop"),
+    ("answer", RQ["jf"], ("connect", ("svc", "pop", "jellyfin"), 20), 3, "pop"),     # narrowed in time
+]
+RQ_NOWS = (2, 3, 5)
+
+
+def request_truth(objs, now, intro):
+    """(granted, open): the answers that count and the requests still open at
+    `now`, by replaying in time order. `intro[a]` says whether asker a may ask."""
+    events = sorted((o[5] if o[0] == "request" else o[3], 0 if o[0] == "request" else 1, H(o), o)
+                    for o in objs if o[0] in ("request", "answer") and (o[5] if o[0] == "request" else o[3]) <= now)
+    current, done, granted = {}, set(), []
+    for _, _, _, o in events:
+        if o[0] == "request":
+            if o[1] != ("dev", o[-1]):
+                continue                          # not signed by its asker
+            current[(o[1], o[2], o[3])] = o       # a re-ask replaces the open one
+            continue
+        _, r, scope, at, sg = o
+        if r not in objs or r[1] != ("dev", r[-1]) or current.get((r[1], r[2], r[3])) != r:
+            continue                              # unheld, forged, or replaced by then
+        if at >= r[5] + req_ttl(r[2]) or sg not in (r[3][1], "pk1", "pk2", "phrase"):
+            continue                              # expired, or a signer that may not answer
+        done.add(r)
+        if scope is not None:
+            granted.append((r[1], scope))
+    still = {r for r in current.values() if r not in done and now < r[5] + req_ttl(r[2]) and intro[r[1][1]]}
+    return granted, still
+
+
+def request_object_check(mutant=None):
+    global MUTANT
+    MUTANT = mutant
+    try:
+        return _request_object_check()
+    finally:
+        MUTANT = None
+
+
+def _request_object_check():
+    objs0, local = genesis(True)
+    objs0 = objs0 + [("pair", "pop", "ana", FOREVER, None, "pop")]
+    for d in local:
+        local[d]["last_heard"] = 5
+    intro = {"ana": True, "dovm": True, "eve": False}
+    cands = list(RQ.values()) + RA
+    n = 0
+    for mask in range(1 << len(cands)):
+        objs = objs0 + [c for i, c in enumerate(cands) if mask >> i & 1]
+        for now in RQ_NOWS:
+            n += 1
+            e = Engine(objs, local, now)
+            granted, still = request_truth(objs, now, intro)
+            for a in e.of("answer"):
+                if a[2] is None:
+                    continue
+                if a[3] <= now and e.answer_ok(a) and (a[1][1], a[2]) not in granted:
+                    return n, f"REQUEST violated: an answer counted that was stale, expired, forged or unentitled ({a[1][1][1]} {a[1][2]} at {a[3]} by {a[-1]})"
+            for asker, scope in granted:
+                g = ("grant", asker, scope[0], scope[1], scope[2])
+                if not any(x[:5] == g for x in e.of("grant")):
+                    return n, f"LIVE violated: an answer to a current request by {scope[1][1]} granted nothing"
+            got = set(e.open_requests("pop"))
+            for r in got:
+                if r not in still:
+                    return n, f"REQUEST violated: {r[1][1]}'s request for {r[2]} shows although it is answered, replaced, expired or not introduced"
+                if e.decide("pop", r[1][1], r[2], req_arg(r))[0]:
+                    return n, f"REQUEST violated: a request for something already allowed shows ({r[1][1]} {r[2]})"
+            for r in still:
+                if r not in got and not e.decide("pop", r[1][1], r[2], req_arg(r))[0]:
+                    return n, f"LIVE violated: an open request from {r[1][1]} does not show"
+    return n, None
+
+
+REQOBJ_MUTANTS = [
+    ("req-answer-stale", "an answer to a replaced request grants"),
+    ("req-answer-expired", "an answer after the request expired grants"),
+    ("req-answer-anyone", "a device other than the target answers for it"),
+    ("req-not-cleared", "an answered request keeps showing"),
+    ("req-stranger", "a party nobody introduced can ask"),
+    ("req-allowed", "a request for something already allowed shows"),
+    ("req-forged-asker", "a request signed by someone other than its asker counts"),
+]
+
+
 RANK_VERB = {"files": 1, "shell": 2}
 
 
@@ -1321,6 +1606,8 @@ ENGINE_MUTANTS = [
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
     ("any-recorder", "KEYJOIN", "a redemption recorded by any device counts"),
     ("key-no-expiry", "KEYJOIN", "a key redeemed after expiry or revocation still admits"),
+    ("view-skips-groups", "VIEW", "the device view leaves out grants to groups"),
+    ("view-ignores-never", "VIEW", "the device view shows a switched-off verb as on"),
 ]
 ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
@@ -1393,6 +1680,88 @@ def fixture_rows():
     return rows
 
 
+def enc_req(o):
+    """A request or answer for the vectors: each request carries its id (the
+    model's hash), and an answer names its request by that id."""
+    if o[0] == "request":
+        return ["request", H(o)] + enc(list(o[1:]))
+    if o[0] == "answer":
+        return ["answer", H(o[1]), enc(o[2]), o[3], o[4]]
+    return enc(o)
+
+
+def request_rows():
+    """Request cases sampled from the exhaustive check: the requests that show
+    for pop, and the decisions the answers make."""
+    objs0, local = genesis(True)
+    objs0 = objs0 + [("pair", "pop", "ana", FOREVER, None, "pop")]
+    for d in local:
+        local[d]["last_heard"] = 5
+    cands = list(RQ.values()) + RA
+    rows = []
+    for mask in range(0, 1 << len(cands), 97):
+        extra = [c for i, c in enumerate(cands) if mask >> i & 1]
+        now = RQ_NOWS[mask % len(RQ_NOWS)]
+        e = Engine(objs0 + extra, local, now)
+        qs = [("pop", "ana", "folders", None), ("pop", "dovm", "shell", None), ("pop", "ana", "connect", "jellyfin")]
+        rows.append({"now": now, "extra": [enc_req(o) for o in extra],
+                     "open": [H(r) for r in e.open_requests("pop")],
+                     "decisions": [list(q) + list(e.decide(*q)) for q in qs]})
+    return {"objects": enc(objs0), "local": enc_local(local), "rows": rows}
+
+
+def view_rows():
+    """Device views on fixed cases: groups, a never, an owner device, exceptions."""
+    rows = []
+    for passkeys in (True, False):
+        objs, local = genesis(passkeys)
+        g = "pk1" if passkeys else "phrase"
+        for d in local:
+            local[d]["last_heard"] = 5
+        extra = [("grant", ("group", "laptops"), "shell", ("group", "servers"), FOREVER, g),
+                 ("grant", ("dev", "mac"), "folders", ("dev", "pop"), 9, "pop"),
+                 ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, "pop"),
+                 ("never", "dovm", "shell", g),
+                 ("grant", ("all",), "shell", ("all",), 4, g)]
+        if passkeys:
+            extra.append(("exception", "mac", "pop", "shell", 9, "pk1"))
+        loc = {d: dict(x) for d, x in local.items()}
+        loc["pop"] = dict(loc["pop"], never={"folders"})
+        for now in (3, 5):
+            e = Engine(objs + extra, loc, now)
+            rows.append({"now": now, "objects": enc(objs + extra), "local": enc_local(loc),
+                         "views": {t: {v: enc(list(x)) for v, x in e.view(t).items()} for t in ("pop", "dovm", "mac")}})
+    return rows
+
+
+RULE_KINDS = {"laptops": "devices", "servers": "devices", "media": "services"}
+
+
+def rule_rows():
+    """Rule typing: every from, verb and target shape against known group kinds."""
+    froms = [("all",), ("dev", "mac"), ("group", "laptops"), ("group", "media"), ("group", "newgroup")]
+    tgts = [("all",), ("dev", "pop"), ("group", "servers"), ("group", "media"), ("group", "newgroup"),
+            ("svc", "pop", "jellyfin"), ("svcgroup", "media"), ("svcgroup", "servers")]
+    rows = []
+    for f in froms:
+        for v in VERBS + ("connect",):
+            for t in tgts:
+                why = rule_ok(f, v, t, RULE_KINDS)
+                rows.append([enc(f), v, enc(t), why is None])
+    return {"kinds": RULE_KINDS, "rows": rows,
+            "postures": {p: enc(posture_grants(p, "pk1")) for p in POSTURES}}
+
+
+def access_tail_text():
+    """The requests, views and rules half of the vectors file. Cheap and
+    exhaustive or fixed, so the fast tier regenerates it exactly."""
+    body = lambda rows: ",\n".join("  " + json.dumps(r, sort_keys=True) for r in rows)
+    rq = request_rows()
+    head = json.dumps({"objects": rq["objects"], "local": rq["local"]}, sort_keys=True)
+    return ('"requests_setup": %s,\n"requests": [\n%s\n],\n"views": [\n%s\n],\n"rules": %s,\n'
+            % (head, body(rq["rows"]), body(view_rows()), json.dumps(rule_rows(), sort_keys=True)))
+
+
 def filter_vectors_text():
     """The filter half of the vectors file. Cheap: no random scenarios."""
     fcases = []
@@ -1415,7 +1784,7 @@ def vectors():
     assert err is None, err
     flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows()
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
-    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body + filter_vectors_text()
+    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body + access_tail_text() + filter_vectors_text()
 
 
 def _tup(x):
@@ -1465,7 +1834,8 @@ def main(argv):
         return 0
     checks = [("adversary", adversarial_check), ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("reqobjects", request_object_check),
+              ("history", lambda: (0, history_check())),
               ("filter", filter_check)]
     for name, fn in checks:
         n_cases, e = fn()
@@ -1479,10 +1849,10 @@ def main(argv):
         # regenerate them; here every row is decided again, and the filter
         # half (exhaustive, cheap) is regenerated exactly.
         err = replay_rows() if text else "missing"
-        if err or not text.endswith(filter_vectors_text()):
-            print(f"  vectors: proofs/access_vectors.json is stale ({err or 'filter cases'}); regenerate with --vectors")
+        if err or not text.endswith(access_tail_text() + filter_vectors_text()):
+            print(f"  vectors: proofs/access_vectors.json is stale ({err or 'requests, views, rules or filter cases'}); regenerate with --vectors")
             return 1
-        print("  vectors: every row decides as recorded; the filter cases match the model")
+        print("  vectors: every row decides as recorded; the request, view, rule and filter cases match the model")
     else:
         if text != vectors():
             print("  vectors: proofs/access_vectors.json is stale; regenerate with --vectors")
@@ -1524,6 +1894,8 @@ def main(argv):
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))
         for m, what in REQUEST_MUTANTS:
             ok &= report(m, "REQUEST", what, request_check(m)[1])
+        for m, what in REQOBJ_MUTANTS:
+            ok &= report(m + " (objects)", "REQUEST|LIVE", what, request_object_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])

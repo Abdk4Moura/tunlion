@@ -199,8 +199,9 @@ pub enum Object {
     Batch { items: Vec<BatchItem> },
     /// A proposed grant, signed by the asker.
     Request { grant: Grant, at: Time, note: Option<String> },
-    /// The answer to a request: the shown scope it grants, or `None` to decline.
-    Answer { request: Hash, scope: Option<Grant> },
+    /// The answer to a request: the shown scope it grants, or `None` to
+    /// decline, and when it was given (re-checked against the request's life).
+    Answer { request: Hash, scope: Option<Grant>, at: Time },
     /// One entry of the signer's history: `prev` is the previous entry's hash
     /// (zero for `seq` 0).
     History { seq: u64, at: Time, subject: DeviceKey, verb: String, outcome: String, prev: Hash },
@@ -350,8 +351,8 @@ impl Object {
             Object::Request { grant, at, note } => {
                 m.put("grant", grant_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
             }
-            Object::Answer { request, scope } => {
-                m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value))
+            Object::Answer { request, scope, at } => {
+                m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value)).put("at", uint(*at))
             }
             Object::History { seq, at, subject, verb, outcome, prev } => m
                 .put("seq", uint(*seq))
@@ -438,7 +439,11 @@ impl Object {
                 at: get_uint(f.req("at")?)?,
                 note: f.opt("note", get_text)?,
             },
-            Kind::Answer => Object::Answer { request: arr(f.req("request")?)?, scope: f.opt("scope", grant)? },
+            Kind::Answer => Object::Answer {
+                request: arr(f.req("request")?)?,
+                scope: f.opt("scope", grant)?,
+                at: get_uint(f.req("at")?)?,
+            },
             Kind::History => Object::History {
                 seq: get_uint(f.req("seq")?)?,
                 at: get_uint(f.req("at")?)?,

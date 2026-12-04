@@ -1065,6 +1065,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     assert!(msg.contains("pop-os") && msg.contains("pop-o-s"), "{msg}");
     // A name being GIVEN is normalized: `devices rename x "Pop OS 2"`.
     match canonicalize_cmd(Cmd::Devices {
+        device: None,
         action: Some(DevicesAction::Rename { old: "pop-os".into(), new: "Pop OS 2".into() }),
         json: false,
         caps: None,

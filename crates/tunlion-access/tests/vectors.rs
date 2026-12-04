@@ -73,6 +73,7 @@ fn world() -> World {
         interfaces,
         overlays: vec!["100.64.0.0/10".parse().unwrap(), "fd7a:115c:a1e0::/48".parse().unwrap()],
         window: 24,
+        hour: 1,
     }
 }
 
@@ -136,13 +137,16 @@ fn target(v: &Value) -> Target {
     }
 }
 
-fn grant(a: &[Value]) -> Grant {
-    let v = a[2].as_str().unwrap();
-    let verb = match v {
+fn grant_verb(v: &str) -> GrantVerb {
+    match v {
         "connect" => GrantVerb::Connect,
         _ if v.starts_with("route:") => GrantVerb::Route(v["route:".len()..].parse().unwrap()),
         _ => GrantVerb::Use(verb(v)),
-    };
+    }
+}
+
+fn grant(a: &[Value]) -> Grant {
+    let verb = grant_verb(a[2].as_str().unwrap());
     Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), signer: signer(&a[5]) }
 }
 
@@ -238,6 +242,27 @@ fn object(v: &Value) -> Option<Object> {
             let items = a[1].as_array().unwrap().iter().map(|i| object(i).expect("batch item")).collect();
             Object::Batch { items, signer: signer(last) }
         }
+        // ["request", id, ["dev", asker], verb, target, until, at, signer]
+        "request" => Object::Request {
+            id: st(&a[1]),
+            from: st(&a[2].as_array().unwrap()[1]),
+            verb: grant_verb(a[3].as_str().unwrap()),
+            target: target(&a[4]),
+            until: time(&a[5]),
+            at: time(&a[6]),
+            signer: signer(last),
+        },
+        // ["answer", request id, [verb, target, until] or null, at, signer]
+        "answer" => Object::Answer {
+            request: st(&a[1]),
+            scope: a[2].as_array().map(|sc| Scope {
+                verb: grant_verb(sc[0].as_str().unwrap()),
+                target: target(&sc[1]),
+                until: time(&sc[2]),
+            }),
+            at: time(&a[3]),
+            signer: signer(last),
+        },
         _ => panic!("object kind {k}"),
     })
 }
@@ -411,4 +436,131 @@ fn every_filter_packet_case_matches_the_model() {
     assert_eq!(cases.len(), 8720, "filter case count changed; regenerate and update");
     assert!(passes > 0 && passes < cases.len(), "both verdicts must occur");
     println!("replayed {} filter cases ({passes} pass), {parsed} of them also from raw bytes", cases.len());
+}
+
+#[test]
+fn every_request_case_matches_the_model() {
+    let v = vectors();
+    let setup = &v["requests_setup"];
+    let base: Vec<Object> = setup["objects"].as_array().unwrap().iter().filter_map(object).collect();
+    let local = locals(&setup["local"]);
+    let w = world();
+    let rows = v["requests"].as_array().unwrap();
+    let (mut shown, mut allowed, mut failures) = (0, 0, Vec::new());
+    for (i, r) in rows.iter().enumerate() {
+        let mut objs = base.clone();
+        objs.extend(r["extra"].as_array().unwrap().iter().filter_map(object));
+        let e = Engine::new(&objs, &local, &w, time(&r["now"]));
+        let mut want: Vec<String> = r["open"].as_array().unwrap().iter().map(st).collect();
+        want.sort();
+        let got = e.open_requests("pop");
+        if got != want {
+            failures.push(format!("row {i}: open {got:?}, model {want:?}"));
+        }
+        shown += got.len();
+        for d in r["decisions"].as_array().unwrap() {
+            let d = d.as_array().unwrap();
+            let (allow, reason) = e.decide(&st(&d[0]), &st(&d[1]), &ask(d[2].as_str().unwrap(), &d[3]));
+            if (allow, reason.as_str()) != (d[4].as_bool().unwrap(), d[5].as_str().unwrap()) {
+                failures.push(format!("row {i} {d:?}: got ({allow}, {})", reason.as_str()));
+            }
+            allowed += usize::from(allow);
+        }
+    }
+    assert!(failures.is_empty(), "{} request cases differ:\n{}", failures.len(), failures.join("\n"));
+    assert_eq!(rows.len(), 169, "request case count changed; regenerate and update");
+    assert!(shown > 0 && allowed > 0, "requests must show and answers must allow");
+    println!("replayed {} request cases ({shown} open requests, {allowed} allows)", rows.len());
+}
+
+fn grantee_json(g: &Grantee) -> Value {
+    match g {
+        Grantee::Device(d) => serde_json::json!(["dev", d]),
+        Grantee::Group(x) => serde_json::json!(["group", x]),
+        Grantee::All => serde_json::json!(["all"]),
+        Grantee::Mesh(m) => serde_json::json!(["mesh", m]),
+    }
+}
+
+#[test]
+fn every_device_view_matches_the_model() {
+    let v = vectors();
+    let w = world();
+    let rows = v["views"].as_array().unwrap();
+    let mut failures = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let objs: Vec<Object> = r["objects"].as_array().unwrap().iter().filter_map(object).collect();
+        let local = locals(&r["local"]);
+        let e = Engine::new(&objs, &local, &w, time(&r["now"]));
+        for (t, lines) in r["views"].as_object().unwrap() {
+            let got = e.view(t);
+            let want = lines.as_object().unwrap();
+            assert_eq!(got.len(), want.len(), "row {i} {t}: line count");
+            for line in &got {
+                let key = match &line.subject {
+                    Subject::Verb(Verb::Files) => "files".to_string(),
+                    Subject::Verb(Verb::Folders) => "folders".to_string(),
+                    Subject::Verb(Verb::Shell) => "shell".to_string(),
+                    Subject::Service(s) => format!("svc:{s}"),
+                };
+                let m = want[&key].as_array().unwrap();
+                let mut who: Vec<String> = line.who.iter().map(|(g, u)| serde_json::json!([grantee_json(g), u]).to_string()).collect();
+                let mut want_who: Vec<String> = m[1].as_array().unwrap().iter().map(|x| x.to_string()).collect();
+                who.sort();
+                want_who.sort();
+                let mut exc: Vec<String> = line.exceptions.iter().map(|(s, u)| serde_json::json!([s, u]).to_string()).collect();
+                let mut want_exc: Vec<String> = m[2].as_array().unwrap().iter().map(|x| x.to_string()).collect();
+                exc.sort();
+                want_exc.sort();
+                if line.state.as_str() != m[0].as_str().unwrap() || who != want_who || exc != want_exc {
+                    failures.push(format!("row {i} {t} {key}: got {} {who:?} {exc:?}, model {m:?}", line.state.as_str()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} view lines differ:\n{}", failures.len(), failures.join("\n"));
+    assert_eq!(rows.len(), 4, "view case count changed; regenerate and update");
+}
+
+#[test]
+fn every_rule_typing_and_posture_matches_the_model() {
+    use tunlion_access::rules::{group_kinds, rule_ok, GroupKind, Posture};
+    let v = vectors();
+    let r = &v["rules"];
+    let kinds = r["kinds"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(g, k)| (g.clone(), if k == "devices" { GroupKind::Devices } else { GroupKind::Services }))
+        .collect();
+    let rows = r["rows"].as_array().unwrap();
+    let mut refused = 0;
+    for row in rows {
+        let row = row.as_array().unwrap();
+        let (from, verb, tgt) = (grantee(&row[0]), grant_verb(row[1].as_str().unwrap()), target(&row[2]));
+        let got = rule_ok(&from, &verb, &tgt, &kinds);
+        assert_eq!(got.is_none(), row[3].as_bool().unwrap(), "{row:?}: {got:?}");
+        refused += usize::from(got.is_some());
+    }
+    assert_eq!(rows.len(), 160);
+    assert!(refused > 0 && refused < rows.len());
+    for (name, grants) in r["postures"].as_object().unwrap() {
+        // "until revoked": the model writes its FOREVER, the engine its own
+        let want: Vec<Grant> = grants
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| Grant { until: FOREVER, ..grant(g.as_array().unwrap()) })
+            .collect();
+        assert!(grants.as_array().unwrap().iter().all(|g| g[4] == 1_000_000));
+        assert_eq!(Posture::parse(name).unwrap().grants(&Signer::credential("pk1")), want, "posture {name}");
+    }
+    // the store's own tags type the groups
+    let objs = vec![
+        Object::Tag { device: "pop".into(), group: "servers".into(), signer: Signer::credential("pk1") },
+        Object::SvcTag { device: "pop".into(), service: "jellyfin".into(), group: "media".into(), signer: Signer::credential("pk1") },
+    ];
+    let k = group_kinds(&objs);
+    assert_eq!(k["servers"], GroupKind::Devices);
+    assert_eq!(k["media"], GroupKind::Services);
 }

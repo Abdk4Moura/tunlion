@@ -48,6 +48,10 @@ COMMANDS
     key create             an auth key; a device joins with `up --auth-key <token>`
     keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
+    ask <device> <verb>    ask a device for access (it, or your passkey, answers)
+    tag <device> <group>   put a device in a group (owner proof)
+    allow <from> <verb> <target>  a rule: laptops may shell on servers
+    block / unblock        a device's own never switch for a verb
     dashboard              devices, people, codes and asks in your browser
     promote / demote       move a device a step: cut off, paired, your device, + shell
     grant / revoke         give or take one capability on a device
@@ -58,6 +62,7 @@ COMMANDS
     doctor                 diagnose a link
   Agents
     skill install          teach your AI agent tunlion (opt-in; writes ~/.claude/skills)
+    schema                 every command, flag and JSON shape, as JSON
   Learn
     demo                   a guided tour in this terminal, played offline
 
@@ -184,7 +189,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys and update. Any other command refuses
+    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys, tag, allow, block, unblock, ask, schema and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
     /// Independent of TTY: a pipe still gets human text unless --json is set.
@@ -293,6 +298,75 @@ pub(crate) enum Cmd {
     },
     /// List auth keys: groups, uses, expiry, and the devices each one joined.
     Keys,
+    /// Put a device in a group (owner proof). Groups are made by using them.
+    #[command(after_help = crate::schema::epilogue("tag"))]
+    Tag {
+        device: String,
+        group: String,
+        /// Queue it for `tunlion pending confirm` instead of signing now.
+        #[arg(long)]
+        queue: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Add a rule: <from> may <verb> on <target>. On this device it is yours
+    /// to give; anything wider needs owner proof.
+    #[command(after_help = crate::schema::epilogue("allow"))]
+    Allow {
+        /// everyone, a device, or a group
+        from: String,
+        /// files, folders, shell, connect or route:<cidr>
+        verb: String,
+        /// all, a device, <device>/<service>, or a group
+        target: String,
+        /// When it ends: 2h, 30d, "2026-12-21 08:27" (UTC) or revoked (default)
+        #[arg(long, value_name = "WHEN")]
+        until: Option<String>,
+        /// A passkey exception past the target's never switch (default 1h).
+        #[arg(long)]
+        exception: bool,
+        /// Queue it for `tunlion pending confirm` instead of signing now.
+        #[arg(long)]
+        queue: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Switch a verb off on a device (its never switch); no rule opens it.
+    #[command(after_help = crate::schema::epilogue("block"))]
+    Block {
+        device: String,
+        /// files, folders or shell
+        verb: String,
+        /// Queue a remote never for `tunlion pending confirm`.
+        #[arg(long)]
+        queue: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
+    },
+    /// Switch a verb back on: only on the device itself.
+    #[command(after_help = crate::schema::epilogue("unblock"))]
+    Unblock {
+        device: String,
+        /// files, folders or shell
+        verb: String,
+    },
+    /// Ask a device for access: a verb on it, or to connect to its service.
+    #[command(after_help = crate::schema::epilogue("ask"))]
+    Ask {
+        /// A device, or <device>/<service>
+        target: String,
+        /// files, folders or shell (omit for a service)
+        verb: Option<String>,
+        /// How long: 2h, 1d, or a date (default 1h)
+        #[arg(long = "for", value_name = "WHEN")]
+        for_: Option<String>,
+        /// One short line, shown quoted as your words.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Every command, flag, verb, target form, JSON shape and exit code, as JSON.
+    #[command(after_help = crate::schema::epilogue("schema"))]
+    Schema,
     // ── Share ───────────────────────────────────────────────────────
     /// Send files or directories to a peer (browser or CLI).
     ///
@@ -526,7 +600,11 @@ pub(crate) enum Cmd {
     // ── Devices ─────────────────────────────────────────────────────
     /// List known devices (trusted for --to and auto-accept)
     #[command(next_help_heading = "Devices")]
+    #[command(after_help = crate::schema::epilogue("devices"))]
     Devices {
+        /// One device's view: who may do what on it (needs `tunlion setup`).
+        #[arg(value_name = "DEVICE")]
+        device: Option<String>,
         #[command(subcommand)]
         action: Option<DevicesAction>,
         /// Machine-readable JSON (for scripts): [{name, channel, caps}].
@@ -1317,9 +1395,18 @@ pub(crate) enum RequestsAction {
     /// asker asked for (1h when it named none), and says which window it
     /// chose. An ask for NO END is never granted by a bare approve: a terminal
     /// asks to confirm, and anything else needs `--for never`.
+    #[command(after_help = crate::schema::epilogue("requests approve"))]
     Approve {
-        /// Request id (the number `tunlion requests` shows)
-        id: u64,
+        /// Request id (the number, or the signed request's hex id, `tunlion requests` shows)
+        id: String,
+        /// A signed request: grant longer than it asked.
+        #[arg(long)]
+        widen: bool,
+        /// A signed request for another device: queue the answer for `tunlion pending confirm`.
+        #[arg(long)]
+        queue: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
         /// Capability to grant (default: the one asked for; must match it)
         #[arg(long)]
         allow: Option<String>,
@@ -1331,7 +1418,12 @@ pub(crate) enum RequestsAction {
     /// Deny a pending request by id.
     Deny {
         /// Request id
-        id: u64,
+        id: String,
+        /// A signed request for another device: queue the answer.
+        #[arg(long)]
+        queue: bool,
+        #[command(flatten)]
+        auth: OwnerAuthArgs,
     },
 }
 
@@ -1701,6 +1793,10 @@ mod tests {
                 "skill" => vec!["skill", "show"],
                 "update" => vec!["update", "--check"],
                 "key" => vec!["key", "revoke", "0011223344556677"],
+                "tag" => vec!["tag", "pop-os", "servers"],
+                "allow" => vec!["allow", "laptops", "shell", "servers"],
+                "block" | "unblock" => vec![name, "pop-os", "shell"],
+                "ask" => vec!["ask", "pop-os", "shell"],
                 other => vec![other],
             }
         }
