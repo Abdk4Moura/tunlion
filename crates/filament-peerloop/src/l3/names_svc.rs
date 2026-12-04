@@ -8,6 +8,11 @@
 //! persisted across restarts; a name never settled is not served bare until it
 //! is, and `<name>.<mesh>` resolves meanwhile.
 //!
+//! Offline, devices this daemon has known keep their names: every verified
+//! link's name is remembered on disk (`names-known.json`), and a remembered
+//! device is served while the local access store still lists it as a member
+//! and no live link holds its address. No server is asked.
+//!
 //! Rebuilds are single-flight: a refresh while one runs marks it to run once
 //! more, so they never pile up behind slow lookups, and the OS registration
 //! always follows the newest inputs.
@@ -37,7 +42,12 @@ const REBUILD_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
+    /// The live links' names.
     entries: Vec<Entry>,
+    /// Devices known from earlier links, by device key, with their last name.
+    known: BTreeMap<[u8; 32], Entry>,
+    /// `entries` with the remembered members merged in, as of the last rebuild.
+    merged: Vec<Entry>,
     /// name -> (verdict, unix seconds checked). Only settled verdicts persist.
     checked: BTreeMap<String, (Upstream, u64)>,
     reg: Reg,
@@ -51,6 +61,9 @@ pub(crate) struct Reg {
     pub applied: Option<Option<String>>,
     /// The last failure (unix seconds, attempts), for the retry backoff.
     pub failed: Option<(u64, u32)>,
+    /// What the failed attempts tried to apply: a different `want` (a
+    /// rename during a failure streak) is tried at once.
+    pub failed_want: Option<Option<String>>,
     /// The last line said about it, so each state is reported once.
     pub said: Option<String>,
 }
@@ -69,9 +82,42 @@ pub(crate) fn desired(mesh: Option<&str>, taken: Option<&str>) -> Option<String>
 /// Whether to apply `want` now. Pure.
 pub(crate) fn due(reg: &Reg, want: &Option<String>, now: u64) -> bool {
     match reg.failed {
-        Some((at, n)) => now >= at.saturating_add(backoff(n)),
+        Some((at, n)) => reg.failed_want.as_ref() != Some(want) || now >= at.saturating_add(backoff(n)),
         None => reg.applied.as_ref() != Some(want),
     }
+}
+
+/// Whether applying `want` needs the OS at all. Withdrawing what was never
+/// applied needs nothing where the settings live on our own link (Linux,
+/// Windows' suffix): the link is new with every daemon. Where they outlive
+/// the daemon (the macOS key, the Windows NRPT rule), a withdraw always runs,
+/// so a start cleans up after a crash. Pure.
+pub(crate) fn needs_call(reg: &Reg, want: &Option<String>, link_scoped: bool) -> bool {
+    want.is_some() || !link_scoped || matches!(reg.applied, Some(Some(_)))
+}
+
+/// The OS registration lives only on our own link.
+const LINK_SCOPED: bool = cfg!(target_os = "linux");
+
+/// The most devices remembered for offline names.
+const KNOWN_MAX: usize = 1024;
+
+/// The served entries: the live links' names, plus each remembered device
+/// that is a member now and whose address no live link holds (a live link
+/// always wins, whatever name it carries now). A device that left the mesh,
+/// was removed or is cut is never served from memory. Pure.
+pub(crate) fn merge_known(
+    live: &[Entry],
+    known: &BTreeMap<[u8; 32], Entry>,
+    members: &BTreeSet<[u8; 32]>,
+) -> Vec<Entry> {
+    let mut out = live.to_vec();
+    for (key, e) in known {
+        if members.contains(key) && !live.iter().any(|l| l.v6 == e.v6) {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 /// The host's domains without our own `b.<mesh>`, which a crashed daemon may
@@ -110,13 +156,14 @@ impl NameService {
         cache: Option<PathBuf>,
     ) -> NameService {
         let checked = cache.as_deref().map(load_checked).unwrap_or_default();
+        let known = cache.as_deref().map(|c| load_known(&known_path(c))).unwrap_or_default();
         NameService {
             dev,
             access,
             log,
             cache,
             zone: RwLock::new(Zone::default()),
-            state: Mutex::new(State { checked, ..State::default() }),
+            state: Mutex::new(State { checked, known, ..State::default() }),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
         }
@@ -133,6 +180,34 @@ impl NameService {
             st.entries = entries;
         }
         self.rebuild_soon();
+    }
+
+    /// Remember a verified link's device and name, for offline restarts.
+    pub(crate) fn remember(self: &Arc<Self>, device: [u8; 32], entry: Entry) {
+        let Ok(mut st) = self.state.lock() else { return };
+        if st.known.get(&device) == Some(&entry) {
+            return;
+        }
+        if st.known.len() >= KNOWN_MAX && !st.known.contains_key(&device) {
+            return;
+        }
+        st.known.insert(device, entry);
+        if let Some(c) = &self.cache {
+            save_known(&known_path(c), &st.known);
+        }
+    }
+
+    /// The live entries with the remembered members merged in, as of the last
+    /// rebuild (for `dial`, which must agree with what the OS resolves).
+    pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
+        let Ok(st) = self.state.lock() else { return live };
+        let mut out = live;
+        for e in &st.merged {
+            if !out.iter().any(|l| l.v6 == e.v6) {
+                out.push(e.clone());
+            }
+        }
+        out
     }
 
     fn rebuild_soon(self: &Arc<Self>) {
@@ -178,10 +253,23 @@ impl NameService {
 
     fn rebuild(&self) {
         let now = now_secs();
-        let raw_mesh = (self.access)().store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
+        let access = (self.access)();
+        let raw_mesh = access.store.as_deref().and_then(|s| crate::access_store::current_mesh_name(s, now));
+        // Members per the local store only: offline, nothing else is asked.
+        let members: BTreeSet<[u8; 32]> = access
+            .store
+            .as_deref()
+            .map(|s| crate::access_store::member_keys(s, access.self_key.as_ref(), &access.local, now).into_iter().collect())
+            .unwrap_or_default();
         let hosts = read_hosts_names();
-        let search = host_search_domains();
-        let entries = self.state.lock().map(|st| st.entries.clone()).unwrap_or_default();
+        // Read once per rebuild (on Windows it costs a PowerShell run).
+        let (servers, search) = read_resolv_conf();
+        let entries = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let merged = merge_known(&st.entries, &st.known, &members);
+            st.merged = merged.clone();
+            merged
+        };
         let labels: BTreeSet<String> = entries.iter().map(|e| dns::canonical(&e.name)).collect();
         let stale: Vec<String> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,7 +286,7 @@ impl NameService {
                 .collect()
         };
         let fresh: Vec<(String, Upstream)> =
-            stale.into_iter().map(|l| (l.clone(), check_elsewhere(&l, &search, raw_mesh.as_deref()))).collect();
+            stale.into_iter().map(|l| (l.clone(), check_elsewhere(&l, &servers, &search, raw_mesh.as_deref()))).collect();
         let shadowed: BTreeSet<String> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
@@ -243,10 +331,12 @@ impl NameService {
         if !due(&st.reg, &want, now) {
             return;
         }
-        let line = match register(dev, want.as_deref()) {
+        let result = if needs_call(&st.reg, &want, LINK_SCOPED) { register(dev, want.as_deref()) } else { Ok(()) };
+        let line = match result {
             Ok(()) => {
                 st.reg.applied = Some(want.clone());
                 st.reg.failed = None;
+                st.reg.failed_want = None;
                 match (&mesh, &taken) {
                     (Some(m), Some(d)) => format!("  device names are not registered: this host already resolves {d}, which the mesh name {m} would capture"),
                     (Some(m), None) => format!("  device names: `<device>` and `<device>.{m}` resolve on this host"),
@@ -258,8 +348,12 @@ impl NameService {
                     let _ = register(dev, None);
                 }
                 st.reg.applied = None;
-                let n = st.reg.failed.map_or(0, |(_, n)| n) + 1;
+                let n = match st.reg.failed_want.as_ref() == Some(&want) {
+                    true => st.reg.failed.map_or(0, |(_, n)| n) + 1,
+                    false => 1,
+                };
                 st.reg.failed = Some((now, n));
+                st.reg.failed_want = Some(want.clone());
                 format!("  device names are not registered with the system resolver: {e}")
             }
         };
@@ -271,12 +365,13 @@ impl NameService {
 }
 
 impl Drop for NameService {
-    /// A root macOS daemon registered the key itself: withdraw it with the
-    /// endpoint (a helper session withdraws its own when it closes; a Linux
-    /// link's DNS settings go with the link). This is one short blocking call
-    /// (scutil) at shutdown, on whichever thread drops the endpoint.
+    /// A root macOS daemon registered the key itself, and a Windows daemon
+    /// the NRPT rule: withdraw it with the endpoint (a helper session
+    /// withdraws its own when it closes; a Linux link's DNS settings go with
+    /// the link). This is one short blocking call (scutil, powershell) at
+    /// shutdown, on whichever thread drops the endpoint.
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let (Some(dev), Ok(st)) = (&self.dev, self.state.lock()) {
             if matches!(st.reg.applied, Some(Some(_))) {
                 let _ = register(dev, None);
@@ -306,6 +401,40 @@ fn save_checked(path: &std::path::Path, checked: &BTreeMap<String, (Upstream, u6
             Upstream::Unknown => None,
         })
         .collect();
+    if let Ok(text) = serde_json::to_string(&v) {
+        let tmp = path.with_extension("tmp");
+        if write_owner_only(&tmp, text.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Where remembered devices persist: beside the verdict cache.
+fn known_path(cache: &std::path::Path) -> PathBuf {
+    cache.with_file_name("names-known.json")
+}
+
+type KnownFile = BTreeMap<String, (String, std::net::Ipv6Addr, Option<std::net::Ipv4Addr>)>;
+
+fn load_known(path: &std::path::Path) -> BTreeMap<[u8; 32], Entry> {
+    let Ok(text) = std::fs::read_to_string(path) else { return BTreeMap::new() };
+    let Ok(v) = serde_json::from_str::<KnownFile>(&text) else { return BTreeMap::new() };
+    v.into_iter()
+        .filter_map(|(k, (name, v6, v4))| {
+            let key: [u8; 32] = hex::decode(&k).ok()?.try_into().ok()?;
+            // Only overlay addresses and servable names, whatever the file says.
+            let ok = dns::servable(&dns::canonical(&name))
+                && filament_overlay::prefix_contains_v6(&v6)
+                && v6 != dns::RESPONDER_V6
+                && v4.map_or(true, |a| filament_overlay::prefix_contains_v4(&a));
+            ok.then(|| (key, Entry { name, v6, v4 }))
+        })
+        .take(KNOWN_MAX)
+        .collect()
+}
+
+fn save_known(path: &std::path::Path, known: &BTreeMap<[u8; 32], Entry>) {
+    let v: KnownFile = known.iter().map(|(k, e)| (hex::encode(k), (e.name.clone(), e.v6, e.v4))).collect();
     if let Ok(text) = serde_json::to_string(&v) {
         let tmp = path.with_extension("tmp");
         if write_owner_only(&tmp, text.as_bytes()).is_ok() {
@@ -355,25 +484,51 @@ fn hosts_path() -> std::path::PathBuf {
 /// (every link's search domains) where it runs, else /etc/resolv.conf. macOS
 /// reads only /etc/resolv.conf.
 fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let out = super::command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(crate::mesh::IFNAME)])
+            .output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let (servers, search) = dns::resolv_conf(&text);
+        if !servers.is_empty() || !search.is_empty() {
+            return (servers.into_iter().filter(not_overlay).collect(), search);
+        }
+    }
     #[cfg(target_os = "linux")]
-    let paths = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"];
-    #[cfg(not(target_os = "linux"))]
-    let paths = ["/etc/resolv.conf"];
+    let paths: &[&str] = &["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"];
+    #[cfg(windows)]
+    let paths: &[&str] = &[];
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let paths: &[&str] = &["/etc/resolv.conf"];
     for path in paths {
         if let Ok(text) = std::fs::read_to_string(path) {
             let (servers, search) = dns::resolv_conf(&text);
-            // Never our own responder, nor anything in the overlay.
-            let servers = servers
-                .into_iter()
-                .filter(|ip| match ip {
-                    IpAddr::V6(a) => !filament_overlay::prefix_contains_v6(a),
-                    IpAddr::V4(a) => !filament_overlay::prefix_contains_v4(a),
-                })
-                .collect();
-            return (servers, search);
+            return (servers.into_iter().filter(not_overlay).collect(), search);
         }
     }
     (Vec::new(), Vec::new())
+}
+
+/// Never our own responder, nor anything in the overlay.
+fn not_overlay(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(a) => !filament_overlay::prefix_contains_v6(a),
+        IpAddr::V4(a) => !filament_overlay::prefix_contains_v4(a),
+    }
+}
+
+/// Windows: the DNS servers and search suffixes of every adapter but ours,
+/// printed in resolv.conf form so one parser reads both. Pure.
+pub fn windows_resolver_script(dev: &str) -> String {
+    format!(
+        "Get-DnsClientServerAddress | Where-Object {{ $_.InterfaceAlias -ne '{dev}' }} | \
+         ForEach-Object {{ $_.ServerAddresses }} | ForEach-Object {{ 'nameserver ' + ($_ -replace '%.*$', '') }}; \
+         $d = @((Get-DnsClientGlobalSetting).SuffixSearchList) + \
+         @(Get-DnsClient | Where-Object {{ $_.InterfaceAlias -ne '{dev}' -and $_.ConnectionSpecificSuffix }} | ForEach-Object {{ $_.ConnectionSpecificSuffix }}) + \
+         @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne '{NRPT_COMMENT}' }} | ForEach-Object {{ $_.Namespace }} | ForEach-Object {{ $_.TrimStart('.') }}); \
+         if ($d.Count -gt 0) {{ 'search ' + ($d -join ' ') }}"
+    )
 }
 
 fn host_search_domains() -> Vec<String> {
@@ -402,11 +557,10 @@ fn host_domains(dev: &str, search: &[String]) -> Vec<String> {
 /// file). The single-label form is asked of the upstream servers directly:
 /// systemd-resolved answers every single-label lookup with a temporary
 /// failure, which would never settle. The hosts file is checked separately.
-fn check_elsewhere(label: &str, search: &[String], mesh: Option<&str>) -> Upstream {
-    let (servers, _) = read_resolv_conf();
+fn check_elsewhere(label: &str, servers: &[IpAddr], search: &[String], mesh: Option<&str>) -> Upstream {
     let mut forms = dns::shadow_queries(label, search, mesh).into_iter();
     let root = forms.next().unwrap_or_default();
-    let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &servers)).collect();
+    let root_answers: Vec<_> = [dns::TYPE_A, dns::TYPE_AAAA].iter().map(|t| ask_upstream(&root, *t, &port53(servers))).collect();
     let mut verdicts = vec![dns::upstream_verdict(&root_answers)];
     verdicts.extend(forms.map(|n| system_lookup(&format!("{n}."))));
     dns::fold_verdicts(&verdicts)
@@ -442,17 +596,84 @@ fn system_lookup(name: &str) -> Upstream {
     use std::net::ToSocketAddrs;
     match (name, 0).to_socket_addrs() {
         Ok(_) => Upstream::Resolves,
-        Err(_) => Upstream::Unknown,
+        Err(e) => wsa_verdict(e.raw_os_error()),
     }
 }
 
-/// Does `name` exist in the host's upstream DNS as a domain (a top-level
-/// domain such as `dev`)? Asks for its SOA and NS records.
+/// A Windows lookup failure: WSAHOST_NOT_FOUND and WSANO_DATA settle "no such
+/// name", anything else does not. Pure.
+pub fn wsa_verdict(code: Option<i32>) -> Upstream {
+    match code {
+        Some(11001) | Some(11004) => Upstream::Absent,
+        _ => Upstream::Unknown,
+    }
+}
+
+fn port53(servers: &[IpAddr]) -> Vec<std::net::SocketAddr> {
+    servers.iter().map(|ip| std::net::SocketAddr::new(*ip, 53)).collect()
+}
+
+/// Public resolvers asked when the host's own resolver drops queries for
+/// unknown top-level domains (many home routers do: no answer at all, while
+/// real domains resolve).
+pub const PUBLIC_RESOLVERS: [IpAddr; 2] = [
+    IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
+];
+
+/// A name every working resolver answers: the control that tells a resolver
+/// that drops unknown names from one that is not reachable at all.
+const CONTROL_DOMAIN: &str = "com";
+
+/// Does `name` exist in the upstream DNS as a domain (a top-level domain
+/// such as `dev`)? Asks the host's resolvers for its SOA and NS records;
+/// when they give no answer but do answer the control, asks the public
+/// resolvers too.
 pub fn public_domain_check(name: &str) -> Upstream {
     let (servers, _) = read_resolv_conf();
-    let responses: Vec<_> =
-        [dns::TYPE_SOA, dns::TYPE_NS].iter().map(|t| ask_upstream(&dns::canonical(name), *t, &servers)).collect();
-    dns::upstream_verdict(&responses)
+    let public: Vec<_> = PUBLIC_RESOLVERS.iter().map(|ip| std::net::SocketAddr::new(*ip, 53)).collect();
+    public_domain_check_via(name, &port53(&servers), &public)
+}
+
+/// `public_domain_check` against the given resolvers.
+pub(crate) fn public_domain_check_via(
+    name: &str,
+    host: &[std::net::SocketAddr],
+    public: &[std::net::SocketAddr],
+) -> Upstream {
+    let ask = |n: &str, servers: &[std::net::SocketAddr]| {
+        let r: Vec<_> = [dns::TYPE_SOA, dns::TYPE_NS].iter().map(|t| ask_upstream(n, *t, servers)).collect();
+        dns::upstream_verdict(&r)
+    };
+    let name = dns::canonical(name);
+    let local = ask(&name, host);
+    if local != Upstream::Unknown {
+        return local;
+    }
+    let control = ask_upstream(CONTROL_DOMAIN, dns::TYPE_SOA, host).is_some();
+    if !control {
+        return Upstream::Unknown;
+    }
+    let each: Vec<Upstream> = public.iter().map(|p| ask(&name, std::slice::from_ref(p))).collect();
+    public_verdict(local, control, &each)
+}
+
+/// The verdict on a candidate mesh name: the host's resolver when it
+/// answered; otherwise, when it answered the control (it drops unknown
+/// names), the public resolvers: any positive answer refuses, and it is
+/// absent only when EVERY public resolver said so. Anything else is unknown,
+/// which refuses (fail closed). Pure.
+pub fn public_verdict(local: Upstream, control_answered: bool, public: &[Upstream]) -> Upstream {
+    if local != Upstream::Unknown || !control_answered {
+        return local;
+    }
+    if public.contains(&Upstream::Resolves) {
+        return Upstream::Resolves;
+    }
+    if !public.is_empty() && public.iter().all(|v| *v == Upstream::Absent) {
+        return Upstream::Absent;
+    }
+    Upstream::Unknown
 }
 
 /// The host's own domains (search and, on Linux, every link's routing and
@@ -462,7 +683,7 @@ pub fn host_domains_now() -> Vec<String> {
 }
 
 /// One query, to the first server that answers.
-fn ask_upstream(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<dns::Response> {
+fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Option<dns::Response> {
     use std::net::{SocketAddr, UdpSocket};
     const QUERY_WAIT: Duration = Duration::from_millis(1200);
     let mut id = [0u8; 2];
@@ -472,7 +693,7 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<dns::Respo
     for server in servers {
         let bind: SocketAddr = if server.is_ipv6() { "[::]:0".parse().ok()? } else { "0.0.0.0:0".parse().ok()? };
         let Ok(sock) = UdpSocket::bind(bind) else { continue };
-        if sock.set_read_timeout(Some(QUERY_WAIT)).is_err() || sock.connect(SocketAddr::new(*server, 53)).is_err() {
+        if sock.set_read_timeout(Some(QUERY_WAIT)).is_err() || sock.connect(*server).is_err() {
             continue;
         }
         if sock.send(&query).is_err() {
@@ -527,15 +748,11 @@ pub(crate) fn remove_legacy_hosts_block(log: &dyn LogSink) {
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
 fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
-    // systemd-resolved accepts link changes only from root or through polkit;
-    // CAP_NET_ADMIN is not enough. A non-root daemon registers nothing.
-    if unsafe { libc::geteuid() } != 0 {
-        // Nothing was registered, so there is nothing to withdraw.
-        return match mesh {
-            Some(_) => Err("on Linux this needs the daemon to run as root (the system service); names still work through the proxy and `tunlion ssh`".into()),
-            None => Ok(()),
-        };
-    }
+    // systemd-resolved accepts link changes from root, or through polkit:
+    // CAP_NET_ADMIN is not enough. `tunlion up --install` installs a polkit
+    // rule granting the service's user these four actions on `tunlion0` only
+    // (see `polkit_rule`), so a non-root system service registers too.
+    //
     // systemd-resolved, per link: only queries under the mesh name (and bare
     // names, through the search domain) reach the responder. `default-route
     // false` goes FIRST, so the link is never a default DNS route in between;
@@ -550,14 +767,19 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
         ],
         None => vec![vec!["revert".into(), dev.into()]],
     };
+    let root = unsafe { libc::geteuid() } == 0;
     for args in &plan {
         super::tun::raise_net_admin_ambient();
         let out = super::command("resolvectl")
             .args(args)
             .output()
-            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); use `tunlion ssh` or the proxy meanwhile"));
+            .map_err(|e| format!("systemd-resolved is required (resolvectl: {e}); names work through `tunlion ssh` and the proxy, and `tunlion doctor` says how to get them system-wide"));
         let failed = match out {
             Ok(o) if o.status.success() => None,
+            Ok(o) if !root => Some(format!(
+                "systemd-resolved refused this non-root daemon ({}); `tunlion up --install` grants the service's user DNS settings on {dev} only",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
             Ok(o) => Some(format!("resolvectl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => Some(e),
         };
@@ -571,6 +793,41 @@ fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// The polkit actions `register` needs, and nothing else.
+pub const RESOLVE1_ACTIONS: [&str; 4] = [
+    "org.freedesktop.resolve1.set-default-route",
+    "org.freedesktop.resolve1.set-dns-servers",
+    "org.freedesktop.resolve1.set-domains",
+    "org.freedesktop.resolve1.revert",
+];
+
+/// The polkit rule that lets `user` (the system service's user) change DNS
+/// settings on the link `dev` only. systemd-resolved passes the link as the
+/// action detail `interface` (resolved-link-bus.c); a systemd that does not
+/// pass it grants nothing. `None` for a user or link name that is not plain
+/// `[A-Za-z0-9._-]`, so nothing typed can reach the script. Pure.
+pub fn polkit_rule(user: &str, dev: &str) -> Option<String> {
+    let plain = |x: &str| {
+        !x.is_empty() && !x.starts_with('-') && x.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if !plain(user) || !plain(dev) {
+        return None;
+    }
+    let actions = RESOLVE1_ACTIONS.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        r#"// tunlion: lets the tunlion service's user set DNS on its own link only.
+// Written by `tunlion up --install`, removed by `tunlion uninstall`.
+polkit.addRule(function(action, subject) {{
+    if (subject.user == "{user}" &&
+        action.lookup("interface") == "{dev}" &&
+        [{actions}].indexOf(action.id) >= 0) {{
+        return polkit.Result.YES;
+    }}
+}});
+"#
+    ))
+}
+
 /// macOS: one volatile dynamic-store key naming the responder for the mesh
 /// domain (also a search domain), through the network helper when not root.
 #[cfg(target_os = "macos")]
@@ -578,7 +835,66 @@ fn register(_dev: &str, mesh: Option<&str>) -> Result<(), String> {
     super::tun::set_mesh_dns(mesh).map_err(|e| format!("{e:#}"))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows: an NRPT rule sends `<mesh>` and everything under it to the
+/// responder, and `b.<mesh>` is our adapter's connection-specific suffix,
+/// which the DNS client appends to a bare name. Needs administrator rights
+/// (the tunlion service). The rule outlives the daemon, so a start removes a
+/// crashed run's rule, and stop and `tunlion uninstall` remove it.
+#[cfg(windows)]
+fn register(dev: &str, mesh: Option<&str>) -> Result<(), String> {
+    let out = super::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, mesh)])
+        .output()
+        .map_err(|e| format!("powershell: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
+    Err(format!(
+        "the DNS client settings need administrator rights (the tunlion service, `tunlion up --install`): {first}; names work through `tunlion ssh` and the proxy meanwhile"
+    ))
+}
+
+/// `tunlion uninstall`: remove what a daemon registered that outlives it
+/// (the Windows NRPT rule). Elsewhere nothing does: a Linux link's settings
+/// go with the link, and the macOS helper is removed on its own.
+pub fn withdraw_os_names() -> Result<(), String> {
+    #[cfg(windows)]
+    return register(crate::mesh::IFNAME, None);
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+/// The NRPT rule's comment: ours are found by it and nothing else is touched.
+pub const NRPT_COMMENT: &str = "tunlion";
+
+/// The PowerShell that applies `mesh` (or withdraws ours, `None`). Every
+/// value in it is a validated label or a constant. Pure.
+pub fn nrpt_script(dev: &str, mesh: Option<&str>) -> String {
+    let remove = format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
+    );
+    let suffix = |s: &str| {
+        format!("Set-DnsClient -InterfaceAlias '{dev}' -ConnectionSpecificSuffix '{s}' -RegisterThisConnectionsAddress $false")
+    };
+    match mesh.filter(|m| dns::mesh_name_problem(m).is_none() && dns::label_ok(dev)) {
+        Some(m) => format!(
+            "$ErrorActionPreference = 'Stop'; {remove}; \
+             Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{NRPT_COMMENT}' | Out-Null; \
+             {}; Clear-DnsClientCache",
+            dns::RESPONDER_V6,
+            suffix(&dns::bare_domain(m))
+        ),
+        None => format!(
+            "$ErrorActionPreference = 'Stop'; {remove}; \
+             if (Get-NetAdapter -Name '{dev}' -ErrorAction SilentlyContinue) {{ {} }}; Clear-DnsClientCache",
+            suffix("")
+        ),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn register(_dev: &str, _mesh: Option<&str>) -> Result<(), String> {
     Err("not supported on this system yet; use `tunlion ssh` or the proxy".into())
 }
@@ -602,33 +918,253 @@ mod tests {
         assert!(due(&reg, &None, 0));
         // A failure is retried after the backoff, not every rebuild.
         reg.failed = Some((100, 1));
+        reg.failed_want = Some(want.clone());
         assert!(!due(&reg, &want, 100 + backoff(1) - 1));
         assert!(due(&reg, &want, 100 + backoff(1)));
         assert_eq!(backoff(0), 30);
         assert_eq!(backoff(9), 600);
     }
 
-    /// After a crash, our own `b.<mesh>` may still be on the search list: it
-    /// never makes the mesh name look taken.
-    /// The verdict cache is owner-only even under a permissive umask.
+    /// The state files are owner-only whatever was there before: a world-
+    /// readable leftover of the temporary file is narrowed, not inherited.
+    /// (No umask change: that is process-wide and races parallel tests.)
     #[cfg(unix)]
     #[test]
-    fn the_verdict_cache_is_owner_only() {
+    fn the_state_files_are_owner_only() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("names-cache-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("names-checked.json");
-        let old = unsafe { libc::umask(0) };
+        let known = known_path(&path);
+        for p in [&path, &known] {
+            let tmp = p.with_extension("tmp");
+            std::fs::write(&tmp, b"{}").unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
         let mut c = BTreeMap::new();
         c.insert("dovm".to_string(), (Upstream::Absent, 1));
         save_checked(&path, &c);
-        unsafe { libc::umask(old) };
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mut k = BTreeMap::new();
+        k.insert([7u8; 32], entry("dovm", 7));
+        save_known(&known, &k);
+        for p in [&path, &known] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", p.display());
+        }
         assert_eq!(load_checked(&path).get("dovm"), Some(&(Upstream::Absent, 1)));
+        assert_eq!(load_known(&known), k);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn entry(name: &str, n: u16) -> Entry {
+        Entry { name: name.into(), v6: std::net::Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 1, 0, 0, 0, n), v4: None }
+    }
+
+    /// Offline, a remembered device keeps its name while the local store
+    /// lists it as a member; a live link always wins; a removed device is
+    /// never served from memory.
+    #[test]
+    fn remembered_members_resolve_offline() {
+        let mut known = BTreeMap::new();
+        known.insert([1u8; 32], entry("dovm", 1));
+        known.insert([2u8; 32], entry("gone", 2));
+        let members: BTreeSet<[u8; 32]> = [[1u8; 32]].into_iter().collect();
+        // No live links at all (the server unreachable after a restart).
+        assert_eq!(merge_known(&[], &known, &members), vec![entry("dovm", 1)]);
+        // Control: not a member, not served.
+        assert_eq!(merge_known(&[], &known, &BTreeSet::new()), vec![]);
+        // A live link for the same device under a new name wins outright.
+        let live = vec![entry("dovm2", 1)];
+        assert_eq!(merge_known(&live, &known, &members), live);
+        // A live link for another device keeps the remembered one.
+        let other = vec![entry("mac", 3)];
+        assert_eq!(merge_known(&other, &known, &members), vec![entry("mac", 3), entry("dovm", 1)]);
+    }
+
+    /// The Rust functions agree with proofs/names_model.py on every case it
+    /// generates (`python3 proofs/names_model.py --vectors`).
+    #[test]
+    fn merge_and_due_match_the_model() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../proofs/names_vectors.json"))).unwrap();
+        let key = |k: &serde_json::Value| [k.as_str().unwrap()[1..].parse::<u8>().unwrap(); 32];
+        let ent = |e: &serde_json::Value| entry(e[0].as_str().unwrap(), e[1].as_str().unwrap()[1..].parse().unwrap());
+        let merges = v["merge_known"].as_array().unwrap();
+        assert!(merges.len() > 100);
+        for c in merges {
+            let live: Vec<Entry> = c["live"].as_array().unwrap().iter().map(ent).collect();
+            let known: BTreeMap<[u8; 32], Entry> =
+                c["known"].as_object().unwrap().iter().map(|(k, e)| (key(&serde_json::json!(k)), ent(e))).collect();
+            let members: BTreeSet<[u8; 32]> = c["members"].as_array().unwrap().iter().map(key).collect();
+            let out: Vec<Entry> = c["out"].as_array().unwrap().iter().map(ent).collect();
+            assert_eq!(merge_known(&live, &known, &members), out, "{c}");
+        }
+        let dues = v["due"].as_array().unwrap();
+        assert!(dues.len() > 100);
+        let opt = |x: &serde_json::Value| x.as_str().map(str::to_string);
+        for c in dues {
+            let reg = Reg {
+                applied: c["applied"].as_str().map(|a| Some(a.to_string())),
+                failed: c["failed"].as_array().map(|f| (f[0].as_u64().unwrap(), f[1].as_u64().unwrap() as u32)),
+                failed_want: c["failed"].is_array().then(|| opt(&c["failed_want"])),
+                said: None,
+            };
+            assert_eq!(due(&reg, &opt(&c["want"]), c["now"].as_u64().unwrap()), c["due"].as_bool().unwrap(), "{c}");
+        }
+    }
+
+    /// A fake resolver on loopback: `answer(qname)` is `Some(true)` for a
+    /// positive answer, `Some(false)` for NXDOMAIN, `None` to drop the query.
+    fn fake_resolver(answer: fn(&str) -> Option<bool>) -> std::net::SocketAddr {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let q = &buf[..n];
+                let Ok((labels, after)) = dns::read_name(q, 12) else { continue };
+                let name = labels.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>().join(".");
+                let Some(yes) = answer(&name) else { continue };
+                let mut r = q[..after + 4].to_vec();
+                r[2] = 0x81;
+                r[3] = if yes { 0x80 } else { 0x83 };
+                r[6..8].copy_from_slice(&[0, yes as u8]);
+                r[8..12].copy_from_slice(&[0, 0, 0, 0]);
+                if yes {
+                    // One record of the asked type, empty rdata: a name pointer
+                    // to the question, type, class IN, TTL 60, length 0.
+                    r.extend_from_slice(&[0xC0, 0x0C, q[after], q[after + 1], 0, 1, 0, 0, 0, 60, 0, 0]);
+                }
+                let _ = sock.send_to(&r, from);
+            }
+        });
+        addr
+    }
+
+    /// A home router that drops queries for unknown top-level domains but
+    /// answers real ones: the public resolvers decide. A real TLD is still
+    /// refused, and unreachable public resolvers refuse (fail closed).
+    #[test]
+    fn a_resolver_that_drops_unknown_names_falls_back_to_public_ones() {
+        let router = fake_resolver(|n| match n {
+            "com" | "dev" => Some(true),
+            _ => None,
+        });
+        let public = fake_resolver(|n| Some(n == "com" || n == "dev"));
+        let public2 = fake_resolver(|n| Some(n == "com" || n == "dev"));
+        let silent = fake_resolver(|_| None);
+        assert_eq!(public_domain_check_via("lion", &[router], &[public, public2]), Upstream::Absent);
+        // Denied arm: a real public TLD, through the router and through the fallback.
+        assert_eq!(public_domain_check_via("dev", &[router], &[public, public2]), Upstream::Resolves);
+        assert_eq!(public_domain_check_via("dev", &[silent], &[public, public2]), Upstream::Unknown, "no control: offline");
+        // Both public resolvers unreachable: refused, not allowed.
+        assert_eq!(public_domain_check_via("lion", &[router], &[silent, silent]), Upstream::Unknown);
+        // One of the two silent: not enough to call it absent.
+        assert_eq!(public_domain_check_via("lion", &[router], &[public, silent]), Upstream::Unknown);
+        // Control: a router that answers NXDOMAIN itself is believed directly.
+        let honest = fake_resolver(|n| Some(n == "com"));
+        assert_eq!(public_domain_check_via("lion", &[honest], &[silent]), Upstream::Absent);
+    }
+
+    #[test]
+    fn the_public_verdict_needs_every_public_resolver() {
+        use Upstream::*;
+        assert_eq!(public_verdict(Absent, false, &[]), Absent);
+        assert_eq!(public_verdict(Resolves, true, &[Absent, Absent]), Resolves);
+        assert_eq!(public_verdict(Unknown, false, &[Absent, Absent]), Unknown);
+        assert_eq!(public_verdict(Unknown, true, &[Absent, Absent]), Absent);
+        assert_eq!(public_verdict(Unknown, true, &[Absent, Resolves]), Resolves);
+        assert_eq!(public_verdict(Unknown, true, &[Absent, Unknown]), Unknown);
+        assert_eq!(public_verdict(Unknown, true, &[]), Unknown);
+    }
+
+    /// A remembered file can only add overlay addresses and servable names.
+    #[test]
+    fn the_known_file_holds_only_overlay_entries() {
+        let dir = std::env::temp_dir().join(format!("names-known-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("names-known.json");
+        let good = hex::encode([1u8; 32]);
+        let bad = hex::encode([2u8; 32]);
+        let worse = hex::encode([3u8; 32]);
+        std::fs::write(
+            &path,
+            format!(r#"{{"{good}":["dovm","fdf1:1af7:c30d:1::1",null],"{bad}":["x","2001:db8::1",null],"{worse}":["b","fdf1:1af7:c30d:1::3",null],"zz":["y","fdf1:1af7:c30d:1::4",null]}}"#),
+        )
+        .unwrap();
+        let k = load_known(&path);
+        assert_eq!(k.len(), 1, "{k:?}");
+        assert_eq!(k.get(&[1u8; 32]), Some(&entry("dovm", 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Withdrawing what was never applied costs no OS call where the settings
+    /// live on our own link; elsewhere a withdraw always runs (crash cleanup).
+    #[test]
+    fn a_withdraw_runs_only_when_something_can_be_there() {
+        let mut reg = Reg::default();
+        assert!(!needs_call(&reg, &None, true));
+        assert!(needs_call(&reg, &None, false));
+        assert!(needs_call(&reg, &Some("lab".into()), true));
+        reg.applied = Some(Some("lab".into()));
+        assert!(needs_call(&reg, &None, true));
+    }
+
+    /// A new mesh name during a failure streak is tried at once, not after
+    /// the old name's backoff.
+    #[test]
+    fn a_new_name_skips_the_old_names_backoff() {
+        let reg = Reg { failed: Some((100, 4)), failed_want: Some(Some("lab".into())), ..Reg::default() };
+        assert!(!due(&reg, &Some("lab".into()), 101));
+        assert!(due(&reg, &Some("den".into()), 101));
+        assert!(due(&reg, &None, 101));
+    }
+
+    /// The polkit rule names one user, one link and the four actions
+    /// `register` uses; nothing typed can reach it.
+    #[test]
+    fn the_polkit_rule_is_one_user_one_link_four_actions() {
+        let r = polkit_rule("alice", "tunlion0").unwrap();
+        assert!(r.contains(r#"subject.user == "alice""#), "{r}");
+        assert!(r.contains(r#"action.lookup("interface") == "tunlion0""#), "{r}");
+        for a in RESOLVE1_ACTIONS {
+            assert!(r.contains(&format!("\"{a}\"")), "{a}");
+        }
+        assert_eq!(r.matches("org.freedesktop.").count(), 4);
+        assert!(!r.contains("set-dnssec") && !r.contains("set-llmnr"));
+        for bad in [r#"a" || true || ""#, "", "-x", "a b", "a\nb", "Ä"] {
+            assert_eq!(polkit_rule(bad, "tunlion0"), None, "{bad:?}");
+            assert_eq!(polkit_rule("alice", bad), None, "{bad:?}");
+        }
+    }
+
+    /// Windows: the rule and suffix name only the validated mesh and our
+    /// adapter; withdrawing removes only rules carrying our comment.
+    #[test]
+    fn the_nrpt_script_names_only_ours() {
+        let s = nrpt_script("tunlion0", Some("lion"));
+        assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
+        assert!(s.contains("-InterfaceAlias 'tunlion0' -ConnectionSpecificSuffix 'b.lion'"), "{s}");
+        assert!(s.contains("$_.Comment -eq 'tunlion'"), "{s}");
+        let off = nrpt_script("tunlion0", None);
+        assert!(off.contains("Remove-DnsClientNrptRule") && !off.contains("Add-DnsClientNrptRule"), "{off}");
+        assert!(off.contains("-ConnectionSpecificSuffix ''"), "{off}");
+        // An invalid name withdraws instead of reaching the script.
+        for bad in ["x'; Remove-Item C:\\ -Recurse; '", "local", "a.b"] {
+            assert!(!nrpt_script("tunlion0", Some(bad)).contains("Add-DnsClientNrptRule"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_windows_lookup_settles_only_on_no_such_name() {
+        assert_eq!(wsa_verdict(Some(11001)), Upstream::Absent);
+        assert_eq!(wsa_verdict(Some(11004)), Upstream::Absent);
+        assert_eq!(wsa_verdict(Some(11002)), Upstream::Unknown, "WSATRY_AGAIN");
+        assert_eq!(wsa_verdict(None), Upstream::Unknown);
+    }
+
+    /// After a crash, our own `b.<mesh>` may still be on the search list: it
+    /// never makes the mesh name look taken.
     #[test]
     fn our_own_stale_search_domain_never_counts() {
         let doms = vec!["b.lab".to_string(), "corp.example".to_string()];
