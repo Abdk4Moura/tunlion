@@ -385,6 +385,210 @@ impl RecvLoop<'_> {
         true
     }
 
+    /// Handle an incoming `authkey-redeem-hello` off the event loop.
+    pub(in crate::recv::dispatch) fn on_authkey_hello(&mut self, pid: String, v: Value) {
+        if !allow_authkey_rate(&mut self.reads.authkey_rate, &pid) {
+            return;
+        }
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else {
+            return;
+        };
+        let cache = self.reads.access_cache.clone();
+        let admitter = self.reads.authkey_admitter.clone();
+        self.reads.store_lane.write(move || {
+            let now = crate::access_store::now_utc_secs();
+            let reply = match cache.with_store(&config_dir, |ps| {
+                let mut state = admitter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Ok(state.handle_hello(ps, &self_key, &pid, &v, now))
+            }) {
+                Ok(msg) => msg,
+                Err(_) => json!({
+                    "type": crate::authkey_access::AUTHKEY_DENY_TYPE,
+                    "reason": "access store unavailable",
+                }),
+            };
+            StoreDone::AuthKeyHandled {
+                pid,
+                reply,
+                gossip_messages: Vec::new(),
+                newly_cut_devices: Vec::new(),
+                authkey_channels: None,
+            }
+        });
+    }
+
+    /// Handle an incoming `authkey-redeem-proof` off the event loop, signing and
+    /// storing `Object::Redeem` on success and returning the objects snapshot.
+    pub(in crate::recv::dispatch) fn on_authkey_proof(&mut self, pid: String, v: Value) {
+        if !allow_authkey_rate(&mut self.reads.authkey_rate, &pid) {
+            return;
+        }
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else {
+            return;
+        };
+        let host = self.host.clone();
+        let connected = self.connected_device_peers();
+        let cache = self.reads.access_cache.clone();
+        let admitter = self.reads.authkey_admitter.clone();
+        self.reads.store_lane.write(move || {
+            let now = crate::access_store::now_utc_secs();
+            let mut gossip_messages = Vec::new();
+            let mut newly_cut_devices = Vec::new();
+            let mut authkey_channels = None;
+            let reply = match cache.with_store(&config_dir, |ps| {
+                let mut state = admitter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let reply = state.handle_proof(
+                    ps,
+                    &self_key,
+                    &pid,
+                    &v,
+                    |m| host.device_sign_bytes(m).map(|s| s.to_vec()).unwrap_or_default(),
+                    now,
+                );
+                if reply.get("type").and_then(|x| x.as_str())
+                    == Some(crate::authkey_access::AUTHKEY_ACK_TYPE)
+                {
+                    let cuts = crate::access_store::all_cut_devices(
+                        ps.store(),
+                        Some(&self_key),
+                        ps.local_state(),
+                        now,
+                    );
+                    cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+                        cuts.iter().copied().collect(),
+                    ));
+                    newly_cut_devices = cuts;
+                    let live: Vec<(String, [u8; 32])> = connected
+                        .into_iter()
+                        .filter(|(_, k)| !newly_cut_devices.contains(k))
+                        .collect();
+                    gossip_messages = crate::access_store::build_gossip_fingerprints(
+                        ps,
+                        Some(self_key),
+                        &live,
+                        now,
+                    );
+                    authkey_channels = Some(
+                        crate::authkey_access::active_authkey_channels(
+                            ps.store(),
+                            Some(&self_key),
+                            ps.local_state(),
+                            now,
+                        )
+                        .into_iter()
+                        .collect(),
+                    );
+                }
+                Ok(reply)
+            }) {
+                Ok(msg) => msg,
+                Err(_) => json!({
+                    "type": crate::authkey_access::AUTHKEY_DENY_TYPE,
+                    "reason": "access store unavailable",
+                }),
+            };
+            StoreDone::AuthKeyHandled {
+                pid,
+                reply,
+                gossip_messages,
+                newly_cut_devices,
+                authkey_channels,
+            }
+        });
+    }
+
+    /// A signed `authkey-depart` from an ephemeral key-joined device leaving
+    /// (`tunlion down`). Only the device itself may say it left: the signature
+    /// must be by the key this link proved. An owner-enrolled member that is
+    /// not cut records the departure at its own time.
+    pub(in crate::recv::dispatch) fn on_authkey_depart(&mut self, pid: String, v: Value) {
+        if !allow_authkey_rate(&mut self.reads.authkey_rate, &pid) {
+            return;
+        }
+        let Some((device, _)) = crate::authkey_access::verify_depart_msg(&v) else {
+            return;
+        };
+        if self.peer_device_key(&pid) != Some(device) {
+            return;
+        }
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let Some(self_key) = self.host.device_pubkey_bytes() else {
+            return;
+        };
+        let host = self.host.clone();
+        let connected = self.connected_device_peers();
+        let cache = self.reads.access_cache.clone();
+        self.reads.store_lane.write(move || {
+            let now = crate::access_store::now_utc_secs();
+            let mut gossip_messages = Vec::new();
+            let mut newly_cut_devices = Vec::new();
+            let _ = cache.with_store(&config_dir, |ps| {
+                if !crate::authkey_access::should_record_departure(
+                    ps.store(),
+                    &self_key,
+                    ps.local_state(),
+                    &device,
+                    now,
+                ) {
+                    return Ok(());
+                }
+                let signed = tunlion_objects::Signed::sign(
+                    tunlion_objects::Object::Left { device, at: now },
+                    tunlion_objects::PublicKey::ed25519(self_key),
+                    |m| host.device_sign_bytes(m).map(|s| s.to_vec()).unwrap_or_default(),
+                );
+                let _ = ps.insert_signed(&signed)?;
+                let cuts = crate::access_store::all_cut_devices(
+                    ps.store(),
+                    Some(&self_key),
+                    ps.local_state(),
+                    now,
+                );
+                cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+                    cuts.iter().copied().collect(),
+                ));
+                newly_cut_devices = cuts;
+                let live: Vec<(String, [u8; 32])> = connected
+                    .into_iter()
+                    .filter(|(_, k)| !newly_cut_devices.contains(k) && *k != device)
+                    .collect();
+                gossip_messages = crate::access_store::build_gossip_fingerprints(
+                    ps,
+                    Some(self_key),
+                    &live,
+                    now,
+                );
+                Ok(())
+            });
+            StoreDone::AuthKeyDeparted {
+                device,
+                gossip_messages,
+                newly_cut_devices,
+            }
+        });
+    }
+
     /// Append a metadata-only entry to this device's hash-chained history off the loop.
     pub(in crate::recv::dispatch) fn record_access_history(
         &self,
@@ -432,6 +636,17 @@ pub(in crate::recv::dispatch) fn allow_gossip_rate(
 ) -> bool {
     const WINDOW: Duration = Duration::from_secs(10);
     const MAX_PER_WINDOW: u32 = 16;
+    allow_window_rate(map, pid, WINDOW, MAX_PER_WINDOW)
+}
+
+/// Auth-key messages (hello, proof, departure) per link: each costs an
+/// engine pass on the store lane.
+pub(in crate::recv::dispatch) fn allow_authkey_rate(
+    map: &mut HashMap<String, (Instant, u32)>,
+    pid: &str,
+) -> bool {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const MAX_PER_WINDOW: u32 = 4;
     allow_window_rate(map, pid, WINDOW, MAX_PER_WINDOW)
 }
 

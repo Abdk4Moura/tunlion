@@ -403,47 +403,91 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The admissions of one auth-key record: each device with a valid,
+    /// recorded redemption, its first redemption time, and whether the key's
+    /// use count admits it. Use counts are settled by recorder time: a device
+    /// is admitted when fewer than `uses` devices redeemed strictly earlier
+    /// (ties both in). `None` when the record's signer is not a live credential.
+    fn key_admissions<'b>(&'b self, key: &'b Object) -> Option<Vec<(&'b Id, Time, bool)>> {
+        let Object::AuthKey { key_id, uses, expires, public, signer, .. } = key else { return None };
+        if !self.cred_ok(signer) {
+            return None;
+        }
+        let revoked_at = self.key_revoked_at(key_id);
+        let mut firsts: BTreeMap<&Id, Time> = BTreeMap::new();
+        for r in &self.objs {
+            let Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. } = r else { continue };
+            if rkid != key_id || signed_by.as_ref() != Some(public) || !self.owner_enrolled(recorder) {
+                continue;
+            }
+            if *at >= *expires || *at >= revoked_at {
+                continue;
+            }
+            let e = firsts.entry(device).or_insert(*at);
+            *e = (*e).min(*at);
+        }
+        Some(
+            firsts
+                .iter()
+                .map(|(dev, mine)| {
+                    let admitted = match uses {
+                        Some(uses) => firsts.values().filter(|t| *t < mine).count() < *uses as usize,
+                        None => true,
+                    };
+                    (*dev, *mine, admitted)
+                })
+                .collect(),
+        )
+    }
+
+    /// When an auth key was revoked by a live credential (`FOREVER` if not).
+    pub fn key_revoked_at(&self, key_id: &str) -> Time {
+        self.objs
+            .iter()
+            .filter_map(|x| match x {
+                Object::KeyRevoke { key_id: kid, at, signer } if kid == key_id && self.cred_ok(signer) => Some(*at),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(FOREVER)
+    }
+
+    /// The valid, recorded redemptions of one auth key: each device, its first
+    /// redemption time, and whether the use count admits it. `None` when no
+    /// record for `key_id` signed by a live credential is held.
+    pub fn key_redemptions(&self, key_id: &str) -> Option<Vec<(Id, Time, bool)>> {
+        let mut out: Option<Vec<(Id, Time, bool)>> = None;
+        for k in &self.objs {
+            if !matches!(k, Object::AuthKey { key_id: kid, .. } if kid == key_id) {
+                continue;
+            }
+            let Some(adm) = self.key_admissions(k) else { continue };
+            let v = out.get_or_insert_with(Vec::new);
+            for (d, t, ok) in adm {
+                match v.iter_mut().find(|(x, _, _)| x == d) {
+                    Some(e) => e.2 |= ok,
+                    None => v.push((d.clone(), t, ok)),
+                }
+            }
+        }
+        out
+    }
+
+    /// The devices one auth key admitted, with their first redemption time.
+    pub fn key_admitted(&self, key_id: &str) -> Option<Vec<(Id, Time)>> {
+        self.key_redemptions(key_id)
+            .map(|v| v.into_iter().filter(|(_, _, ok)| *ok).map(|(d, t, _)| (d, t)).collect())
+    }
+
     /// (until, groups) for a device admitted by an auth key.
     pub fn key_join(&self, d: &str) -> Option<(Time, BTreeSet<Id>)> {
         let mut best = None;
         for k in &self.objs {
-            let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public, signer } = k else { continue };
-            if !self.cred_ok(signer) {
+            let Object::AuthKey { groups, ephemeral, .. } = k else { continue };
+            let Some(adm) = self.key_admissions(k) else { continue };
+            let Some(&(_, mine, admitted)) = adm.iter().find(|(dev, _, _)| dev.as_str() == d) else { continue };
+            if !admitted {
                 continue;
-            }
-            let revoked_at = self
-                .objs
-                .iter()
-                .filter_map(|x| match x {
-                    Object::KeyRevoke { key_id: kid, at, signer } if kid == key_id && self.cred_ok(signer) => Some(*at),
-                    _ => None,
-                })
-                .min()
-                .unwrap_or(FOREVER);
-            let mut valid: Vec<(Time, &Id)> = Vec::new();
-            for r in &self.objs {
-                let Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. } = r else { continue };
-                if rkid != key_id || signed_by.as_ref() != Some(public) || !self.owner_enrolled(recorder) {
-                    continue;
-                }
-                if *at >= *expires || *at >= revoked_at {
-                    continue;
-                }
-                valid.push((*at, device));
-            }
-            // Use counts are settled by recorder time: a device is admitted when
-            // fewer than `uses` devices redeemed strictly earlier (ties both in).
-            let mut firsts: BTreeMap<&Id, Time> = BTreeMap::new();
-            for (at, dev) in valid {
-                let e = firsts.entry(dev).or_insert(at);
-                *e = (*e).min(at);
-            }
-            let Some(&mine) = firsts.get(&d.to_string()) else { continue };
-            if let Some(uses) = uses {
-                let earlier = firsts.values().filter(|t| **t < mine).count();
-                if earlier >= *uses as usize {
-                    continue;
-                }
             }
             let mut until = FOREVER;
             if *ephemeral {

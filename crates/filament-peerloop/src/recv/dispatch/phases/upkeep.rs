@@ -382,7 +382,13 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut loop_budget,
             run: RunArgs { daemon, .. },
-            reads: StoreReads { ref store_lane, ref access_cache, .. },
+            reads: StoreReads {
+                ref store_lane,
+                ref access_cache,
+                ref mut ephemeral_last_seen,
+                ephemeral_watch_start,
+                ..
+            },
             #[cfg(feature = "mesh")]
             mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
@@ -403,6 +409,7 @@ impl RecvLoop<'_> {
         {
             return;
         }
+        let now_sec = crate::access_store::now_utc_secs();
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
@@ -412,27 +419,54 @@ impl RecvLoop<'_> {
             #[cfg(feature = "mesh")]
             let dk = dk.or_else(|| l3_verified.get(pid).copied());
             if let Some(dk) = dk {
+                ephemeral_last_seen.insert(dk, now_sec);
                 peers.push((pid.clone(), dk));
             }
         }
-        if peers.is_empty() {
-            return;
+        let mut selected = Vec::new();
+        if !peers.is_empty() {
+            peers.sort_by(|a, b| a.0.cmp(&b.0));
+            let n = peers.len();
+            let start = *gossip_cursor % n;
+            let pick_count = n.min(2);
+            selected.reserve(pick_count);
+            for i in 0..pick_count {
+                selected.push(peers[(start + i) % n].clone());
+            }
+            *gossip_cursor = (start + pick_count) % n;
         }
-        peers.sort_by(|a, b| a.0.cmp(&b.0));
-        let n = peers.len();
-        let start = *gossip_cursor % n;
-        let pick_count = n.min(2);
-        let mut selected = Vec::with_capacity(pick_count);
-        for i in 0..pick_count {
-            selected.push(peers[(start + i) % n].clone());
-        }
-        *gossip_cursor = (start + pick_count) % n;
 
+        let candidate_keys: Vec<[u8; 32]> = peers.iter().map(|(_, k)| *k).collect();
+        let last_seen_snap = ephemeral_last_seen.clone();
         let self_key = host.device_pubkey_bytes();
+        let host_for_sign = host.clone();
         let cache = access_cache.clone();
         store_lane.write(move || {
-            let messages = match cache.with_store(&config_dir, |ps| {
+            match cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
+                if let Some(sk) = self_key {
+                    let due = crate::authkey_access::due_ephemeral_departures(
+                        ps.store(),
+                        &sk,
+                        ps.local_state(),
+                        &last_seen_snap,
+                        ephemeral_watch_start,
+                        now,
+                    );
+                    for dk in due {
+                        let signed = tunlion_objects::Signed::sign(
+                            tunlion_objects::Object::Left { device: dk, at: now },
+                            tunlion_objects::PublicKey::ed25519(sk),
+                            |m| {
+                                host_for_sign
+                                    .device_sign_bytes(m)
+                                    .map(|s| s.to_vec())
+                                    .unwrap_or_default()
+                            },
+                        );
+                        let _ = ps.insert_signed(&signed);
+                    }
+                }
                 let cuts: std::collections::BTreeSet<[u8; 32]> =
                     crate::access_store::all_cut_devices(
                         ps.store(),
@@ -449,21 +483,36 @@ impl RecvLoop<'_> {
                     now,
                 );
                 let held = crate::access_store::held_hashes_from_store(ps.store());
-                Ok((
-                    cuts,
-                    privs,
-                    held,
-                    ps.revision(),
-                    now,
+                let msgs = if selected.is_empty() {
+                    Vec::new()
+                } else {
                     crate::access_store::build_gossip_fingerprints(
                         ps,
                         self_key,
                         &selected,
                         now,
-                    ),
-                ))
+                    )
+                };
+                let ak_chans: std::collections::BTreeSet<String> =
+                    crate::authkey_access::active_authkey_channels(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )
+                    .into_iter()
+                    .collect();
+                let mesh_ch = Some(crate::authkey_access::mesh_channel(ps.store().root()));
+                let lapsed = crate::authkey_access::lapsed_key_joined_devices(
+                    ps.store(),
+                    self_key.as_ref(),
+                    ps.local_state(),
+                    &candidate_keys,
+                    now,
+                );
+                Ok((cuts, privs, held, ps.revision(), now, msgs, ak_chans, mesh_ch, lapsed))
             }) {
-                Ok((cuts, privs, held, rev, now, msgs)) => {
+                Ok((cuts, privs, held, rev, now, messages, authkey_channels, mesh_channel, lapsed_devices)) => {
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(cuts),
                         privs,
@@ -471,14 +520,23 @@ impl RecvLoop<'_> {
                         rev,
                         now,
                     );
-                    msgs
+                    StoreDone::AccessTick {
+                        messages,
+                        authkey_channels,
+                        mesh_channel,
+                        lapsed_devices,
+                    }
                 }
                 Err(_) => {
                     cache.set_cut_snapshot(crate::access_store::CutSnapshot::FailClosed);
-                    Vec::new()
+                    StoreDone::AccessTick {
+                        messages: Vec::new(),
+                        authkey_channels: std::collections::BTreeSet::new(),
+                        mesh_channel: None,
+                        lapsed_devices: Vec::new(),
+                    }
                 }
-            };
-            StoreDone::GossipOutbound { messages }
+            }
         });
     }
 

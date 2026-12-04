@@ -224,6 +224,24 @@ impl RecvLoop<'_> {
                 self.on_roster(v);
                 Step::Proceed
             }
+            Some(crate::authkey_access::AUTHKEY_HELLO_TYPE)
+                if self.conn.links.contains_key(&pid) =>
+            {
+                self.on_authkey_hello(pid, v);
+                Step::Proceed
+            }
+            Some(crate::authkey_access::AUTHKEY_PROOF_TYPE)
+                if self.conn.links.contains_key(&pid) =>
+            {
+                self.on_authkey_proof(pid, v);
+                Step::Proceed
+            }
+            Some(crate::authkey_access::AUTHKEY_DEPART_TYPE)
+                if self.conn.links.contains_key(&pid) =>
+            {
+                self.on_authkey_depart(pid, v);
+                Step::Proceed
+            }
             Some(
                 crate::access_store::GOSSIP_FP_TYPE
                 | crate::access_store::GOSSIP_BUCKETS_TYPE

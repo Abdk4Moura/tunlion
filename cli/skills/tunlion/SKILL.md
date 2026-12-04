@@ -13,7 +13,7 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill promote demote dashboard requests setup owner pending`. Other commands refuse
+   set reach send receive sync doctor addr devices skill promote demote dashboard requests setup owner pending key keys`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:
@@ -81,6 +81,23 @@ id). `tunlion add --withdraw <name> -y` takes one back: from then on the owner
 refuses every claim with it (`--json` reports what was withdrawn). Devices
 that already joined with it keep their access; cut one off with
 `tunlion demote <device> --to cut -y`.
+
+### Join an access mesh with an auth key (`tlk_`)
+
+```bash
+# on an owner device: one owner confirmation; the token is shown once
+tunlion key create --group ci --reusable --ephemeral --expires 30d --json
+# on the joining machine: no prompts
+TUNLION_AUTH_KEY=tlk_... tunlion up --detach
+```
+
+`up --auth-key <token>` and `up --auth-key-file <path>` (`-` for stdin) work
+too; prefer the environment or a file, since argv shows in `ps`. `up` never
+prints the token. The device joins only the key's groups: it is never part of
+Everyone and reaches only what those groups are granted. With `--ephemeral` it
+leaves on `tunlion down`. `tunlion keys --json` lists keys, their uses and the
+devices they joined; `tunlion key revoke <key-id>` stops new joins (devices
+already joined stay until removed).
 
 ### Fleet permissions and limits
 

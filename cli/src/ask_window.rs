@@ -71,7 +71,7 @@ fn time_of(t: &str) -> Option<NaiveTime> {
 /// The end an `until ...` names, in unix seconds. A weekday is its next
 /// occurrence (today when the time is still ahead); a bare time is today, or
 /// tomorrow once it has passed; a date with no time is its midnight. Pure.
-fn parse_until(rest: &str, now: u64) -> Option<u64> {
+pub(crate) fn parse_until(rest: &str, now: u64) -> Option<u64> {
     let now_dt: DateTime<Utc> = Utc.timestamp_opt(now as i64, 0).single()?;
     let mut parts = rest.split_whitespace();
     let first = parts.next()?;

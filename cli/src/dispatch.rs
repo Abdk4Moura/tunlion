@@ -592,6 +592,24 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Pending { action } => {
             crate::owner_proof::pending_cmd(action, ui_caps.json || cli.json, cli.yes).await
         }
+        Cmd::Key { action } => match action {
+            crate::cli_def::KeyAction::Create { groups, uses, reusable, expires, ephemeral, auth } => {
+                crate::auth_keys::key_create_cmd(
+                    groups,
+                    uses,
+                    reusable,
+                    expires,
+                    ephemeral,
+                    auth,
+                    ui_caps.json || cli.json,
+                )
+                .await
+            }
+            crate::cli_def::KeyAction::Revoke { key_id, auth } => {
+                crate::auth_keys::key_revoke_cmd(key_id, auth, ui_caps.json || cli.json).await
+            }
+        },
+        Cmd::Keys => crate::auth_keys::keys_cmd(ui_caps.json || cli.json),
         Cmd::Send {
             paths,
             code,
@@ -1119,6 +1137,8 @@ pub(crate) async fn async_main() -> Result<()> {
             userspace,
             dir,
             authkey_file,
+            auth_key,
+            auth_key_file,
             shell,
             shell_only,
             shell_program,
@@ -1164,6 +1184,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 dir,
                 &ui_caps,
                 authkey_file,
+                crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?,
                 relay,
                 shell,
                 shell_only,
@@ -1183,7 +1204,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // the offline budget runs out. Asked over the control socket
             // because a stop signal drops the daemon loop at once. Advisory:
             // a box that cannot say goodbye still stops.
-            if crate::enrollment::joined_ephemeral() {
+            if crate::enrollment::joined_ephemeral() || crate::auth_keys::self_ephemeral() {
                 if let Some(reply) = crate::ctl::try_depart().await {
                     if reply["told"].as_u64().unwrap_or(0) > 0 {
                         crate::ui::say("  told the owner this ephemeral device is leaving");

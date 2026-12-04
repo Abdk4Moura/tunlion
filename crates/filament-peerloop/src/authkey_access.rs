@@ -1,0 +1,1269 @@
+//! Auth keys (`tlk_` tokens, mesh-held `AuthKey` records, joiner-signed
+//! redemptions, use counts settled by recorder time, and ephemeral departures).
+//! Design: `docs/design-access.md` section 9 and `CONTRACT.md` A10.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{compiler_fence, Ordering};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tunlion_access::Engine;
+use tunlion_objects::{
+    authkey_seed, redeem_bytes, DeviceKey, Hash, KeyId, Kind, Object, PublicKey, Signed, Store,
+    Time, MAX_OBJECT,
+};
+
+use crate::access_store::{
+    bridge_store, cred_id, device_id, effective_now, hash_id, is_owner_enrolled, key_id_str,
+    parse_device_id, parse_hash_id, LocalState, PersistentAccessStore,
+};
+
+pub const TLK_PREFIX: &str = "tlk_";
+pub const AUTHKEY_CHANNEL_DOMAIN: &[u8] = b"tunlion/authkey-channel/v1\0";
+pub const MESH_CHANNEL_DOMAIN: &[u8] = b"tunlion/mesh-channel/v1\0";
+const DEPART_DOMAIN: &[u8] = b"tunlion/authkey-depart/v1\0";
+/// The key ID is derived from the mesh fingerprint and the secret, so a joiner
+/// can check, before it signs anything, that an admitter speaks for the mesh
+/// the key was made in. Copying a record into another mesh cannot pass this
+/// without the secret.
+const KEY_ID_DOMAIN: &[u8] = b"tunlion/authkey-id/v1\0";
+/// What a joiner's device key signs alongside the redemption: possession of
+/// the device key being admitted, bound to the admitter's challenge.
+const DEVICE_PROOF_DOMAIN: &[u8] = b"tunlion/authkey-device/v1\0";
+
+pub const AUTHKEY_HELLO_TYPE: &str = "authkey-redeem-hello";
+pub const AUTHKEY_CHALLENGE_TYPE: &str = "authkey-redeem-challenge";
+pub const AUTHKEY_PROOF_TYPE: &str = "authkey-redeem-proof";
+pub const AUTHKEY_ACK_TYPE: &str = "authkey-redeem-ack";
+pub const AUTHKEY_DENY_TYPE: &str = "authkey-redeem-deny";
+pub const AUTHKEY_DEPART_TYPE: &str = "authkey-depart";
+
+/// Ephemeral key-joined devices lapse after 30 minutes unheard by any
+/// owner-enrolled member (design section 9).
+pub const EPHEMERAL_UNHEARD_SECS: u64 = 30 * 60;
+
+const CHALLENGE_TTL_SECS: u64 = 60;
+/// How long members keep answering on a key's channel after it stopped
+/// admitting (expired or revoked), so a joiner hears why instead of waiting
+/// for a timeout. A key that is used up is answered until it expires.
+const REFUSAL_GRACE_SECS: u64 = 7 * 86_400;
+const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+// ---- Base58 & tlk_ token ---------------------------------------------------
+
+pub fn b58_encode(input: &[u8]) -> String {
+    let zeros = input.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(input.len() * 138 / 100 + 1);
+    for &byte in input {
+        let mut carry = byte as u32;
+        for d in &mut digits {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(B58_ALPHABET[d as usize] as char);
+    }
+    out
+}
+
+pub fn b58_decode(s: &str) -> Result<Vec<u8>> {
+    if s.is_empty() {
+        bail!("empty base58 string");
+    }
+    let zeros = s.bytes().take_while(|&b| b == b'1').count();
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
+    for ch in s.bytes() {
+        let val = B58_ALPHABET
+            .iter()
+            .position(|&c| c == ch)
+            .ok_or_else(|| anyhow!("invalid base58 character"))? as u32;
+        let mut carry = val;
+        for b in &mut bytes {
+            carry += (*b as u32) * 58;
+            *b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut out = vec![0u8; zeros];
+    out.extend(bytes.into_iter().rev());
+    Ok(out)
+}
+
+/// A parsed `tlk_` auth key token carrying the 8-byte key ID and 16-byte secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthKeyToken {
+    pub key_id: KeyId,
+    pub secret: [u8; 16],
+}
+
+impl fmt::Debug for AuthKeyToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthKeyToken")
+            .field("key_id", &key_id_str(&self.key_id))
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for AuthKeyToken {
+    fn drop(&mut self) {
+        for b in &mut self.secret {
+            // SAFETY: `b` is a valid, aligned mutable reference inside `self.secret`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl AuthKeyToken {
+    /// A fresh token for the mesh `root`: a random 16-byte secret, and a key ID
+    /// derived from the root and the secret (see [`key_id_for`]).
+    pub fn generate(root: &Hash) -> Result<Self> {
+        let mut secret = [0u8; 16];
+        getrandom::getrandom(&mut secret).map_err(|e| anyhow!("random source failed: {e}"))?;
+        let key_id = key_id_for(root, &secret);
+        Ok(AuthKeyToken { key_id, secret })
+    }
+
+    /// Whether this token was made in the mesh `root`.
+    pub fn made_in(&self, root: &Hash) -> bool {
+        key_id_for(root, &self.secret) == self.key_id
+    }
+
+    pub fn from_parts(key_id: KeyId, secret: [u8; 16]) -> Self {
+        AuthKeyToken { key_id, secret }
+    }
+
+    pub fn encode(&self) -> String {
+        let mut raw = [0u8; 24];
+        raw[..8].copy_from_slice(&self.key_id);
+        raw[8..].copy_from_slice(&self.secret);
+        let s = format!("{TLK_PREFIX}{}", b58_encode(&raw));
+        for b in &mut raw {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        s
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix(TLK_PREFIX)
+            .ok_or_else(|| anyhow!("auth key must start with {TLK_PREFIX}"))?;
+        let bytes = b58_decode(body).context("decode auth key token")?;
+        if bytes.len() != 24 {
+            bail!("auth key payload must be 24 bytes, got {}", bytes.len());
+        }
+        let mut key_id = [0u8; 8];
+        let mut secret = [0u8; 16];
+        key_id.copy_from_slice(&bytes[..8]);
+        secret.copy_from_slice(&bytes[8..]);
+        Ok(AuthKeyToken { key_id, secret })
+    }
+
+    pub fn keypair(&self) -> Result<Ed25519KeyPair> {
+        let seed = authkey_seed(&self.key_id, &self.secret);
+        Ed25519KeyPair::from_seed_unchecked(&seed)
+            .map_err(|_| anyhow!("failed to derive Ed25519 key from auth key secret"))
+    }
+
+    pub fn public_key(&self) -> Result<[u8; 32]> {
+        let kp = self.keypair()?;
+        let pk: [u8; 32] = kp
+            .public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| anyhow!("unexpected Ed25519 public key length"))?;
+        Ok(pk)
+    }
+
+    pub fn sign_redemption(&self, device: &DeviceKey, nonce: u64, at: Time) -> Result<[u8; 64]> {
+        let kp = self.keypair()?;
+        let msg = redeem_bytes(&self.key_id, device, nonce, at);
+        let sig: [u8; 64] = kp
+            .sign(&msg)
+            .as_ref()
+            .try_into()
+            .map_err(|_| anyhow!("unexpected Ed25519 signature length"))?;
+        Ok(sig)
+    }
+}
+
+/// The 8-byte key ID of a token with `secret` made in the mesh `root`.
+pub fn key_id_for(root: &Hash, secret: &[u8; 16]) -> KeyId {
+    let mut h = Sha256::new();
+    h.update(KEY_ID_DOMAIN);
+    h.update(root);
+    h.update(secret);
+    let d = h.finalize();
+    let mut k = [0u8; 8];
+    k.copy_from_slice(&d[..8]);
+    k
+}
+
+/// What the joiner's device key signs to prove it holds the key it asks to
+/// admit, bound to the admitter's challenge and the mesh.
+pub fn device_proof_bytes(root: &Hash, key_id: &KeyId, device: &DeviceKey, nonce: u64, at: Time) -> Vec<u8> {
+    let mut out = DEVICE_PROOF_DOMAIN.to_vec();
+    out.extend_from_slice(root);
+    out.extend(redeem_bytes(key_id, device, nonce, at));
+    out
+}
+
+/// Signaling rendezvous channel for an auth key, derived only from its 8-byte key ID.
+pub fn authkey_channel(key_id: &KeyId) -> String {
+    let mut h = Sha256::new();
+    h.update(AUTHKEY_CHANNEL_DOMAIN);
+    h.update(key_id);
+    hex::encode(h.finalize())
+}
+
+/// Shared signaling presence channel for all members of an access mesh (`root`).
+pub fn mesh_channel(root: &Hash) -> String {
+    let mut h = Sha256::new();
+    h.update(MESH_CHANNEL_DOMAIN);
+    h.update(root);
+    hex::encode(h.finalize())
+}
+
+pub fn parse_key_id(s: &str) -> Option<KeyId> {
+    let raw = hex::decode(s).ok()?;
+    raw.try_into().ok()
+}
+
+// ---- Engine view -------------------------------------------------------------
+
+/// Run `f` against the access engine for `store` at the effective time.
+fn with_engine<R>(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+    f: impl FnOnce(&Engine<'_>, u64) -> R,
+) -> R {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(
+        store,
+        local_device,
+        local_state,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        now,
+    );
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    f(&engine, now)
+}
+
+// ---- Auth key listing & active channels ------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthKeySummary {
+    pub key_id: String,
+    pub groups: Vec<String>,
+    pub uses: Option<u64>,
+    /// Devices the key admitted (use count settled by recorder time).
+    pub used: usize,
+    /// Admitted devices that are still members through this key.
+    pub devices: Vec<String>,
+    pub expires: u64,
+    pub ephemeral: bool,
+    pub revoked: bool,
+    /// When a live credential revoked it, if one did.
+    pub revoked_at: Option<u64>,
+    pub expired: bool,
+    /// The record's signer is a live credential (not cut, not removed).
+    pub signer_live: bool,
+    pub created_by: String,
+    pub created_on: Option<String>,
+}
+
+impl AuthKeySummary {
+    /// Whether a new device may still redeem this key.
+    pub fn open_for_joins(&self) -> bool {
+        self.signer_live
+            && !self.revoked
+            && !self.expired
+            && self.uses.is_none_or(|limit| (self.used as u64) < limit)
+    }
+
+    /// Whether members still listen on this key's channel at `now`: while it
+    /// admits, and for `REFUSAL_GRACE_SECS` after it expired or was revoked,
+    /// to answer with the reason.
+    pub fn answered_at(&self, now: u64) -> bool {
+        let ended = match self.revoked_at {
+            Some(r) => r.min(self.expires),
+            None => self.expires,
+        };
+        self.signer_live && now < ended.saturating_add(REFUSAL_GRACE_SECS)
+    }
+
+    /// Why a new device may not redeem this key, if it may not.
+    pub fn refusal(&self) -> Option<&'static str> {
+        if !self.signer_live {
+            Some("unknown auth key")
+        } else if self.revoked {
+            Some("this key was revoked")
+        } else if self.expired {
+            Some("this key has expired")
+        } else if self.uses.is_some_and(|limit| (self.used as u64) >= limit) {
+            Some("this key was used up")
+        } else {
+            None
+        }
+    }
+}
+
+fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeMap<String, String>) -> Vec<AuthKeySummary> {
+    let mut out = Vec::new();
+    for (_, s) in store.of_kind(Kind::AuthKey) {
+        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } = &s.object else {
+            continue;
+        };
+        let kid = key_id_str(key_id);
+        let creator_id = cred_id(&s.signer);
+        let signer_live = engine.cred_ok(&tunlion_access::Signer::Credential(creator_id.clone()));
+        let admitted = engine.key_admitted(&kid).unwrap_or_default();
+        let mut devices: Vec<String> = admitted
+            .iter()
+            .filter(|(d, _)| engine.key_join(d).is_some_and(|(until, _)| until > now as i64) && engine.device_ok(d))
+            .map(|(d, _)| d.clone())
+            .collect();
+        devices.sort();
+        let revoked_at = engine.key_revoked_at(&kid);
+        out.push(AuthKeySummary {
+            key_id: kid,
+            groups: groups.clone(),
+            uses: *uses,
+            used: admitted.len(),
+            devices,
+            expires: *expires,
+            ephemeral: *ephemeral,
+            revoked: revoked_at <= now as i64,
+            revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
+            expired: *expires <= now,
+            signer_live,
+            created_by: creator_id.clone(),
+            created_on: held_on.get(&creator_id).cloned(),
+        });
+    }
+    out
+}
+
+/// Every `AuthKey` record in `store`: its admitted devices and use count,
+/// revocation and expiry, and the device its creating credential is held on.
+/// All membership rules come from the engine.
+pub fn list_auth_keys(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<AuthKeySummary> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(
+        store,
+        local_device,
+        local_state,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        now,
+    );
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    summarize_keys(store, &engine, now, &b.world.held_on)
+}
+
+/// Channels this device listens on to admit auth-key joiners, or to tell them
+/// why not (see [`AuthKeySummary::answered_at`]). Empty unless this device is
+/// enrolled with owner proof and not cut (only such a device may record a
+/// redemption).
+pub fn active_authkey_channels(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<String> {
+    let Some(dk) = local_device else {
+        return Vec::new();
+    };
+    if !is_owner_enrolled(store, Some(dk), local_state, dk, clock_now) {
+        return Vec::new();
+    }
+    let now = effective_now(clock_now, store, Some(dk), local_state);
+    list_auth_keys(store, Some(dk), local_state, clock_now)
+        .into_iter()
+        .filter(|k| k.answered_at(now))
+        .filter_map(|k| parse_key_id(&k.key_id).map(|kid| authkey_channel(&kid)))
+        .collect()
+}
+
+// ---- Wire messages ----------------------------------------------------------
+
+pub fn depart_signing_bytes(device: &DeviceKey, at: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DEPART_DOMAIN.len() + 32 + 8);
+    out.extend_from_slice(DEPART_DOMAIN);
+    out.extend_from_slice(device);
+    out.extend_from_slice(&at.to_be_bytes());
+    out
+}
+
+pub fn build_depart_msg(
+    device: &DeviceKey,
+    at: u64,
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> Value {
+    let sig = sign(&depart_signing_bytes(device, at));
+    json!({
+        "type": AUTHKEY_DEPART_TYPE,
+        "device": device_id(device),
+        "at": at,
+        "sig": B64.encode(sig),
+    })
+}
+
+/// The device a signed departure is from, when its signature verifies.
+pub fn verify_depart_msg(v: &Value) -> Option<(DeviceKey, u64)> {
+    if v.get("type")?.as_str()? != AUTHKEY_DEPART_TYPE {
+        return None;
+    }
+    let dk = parse_device_id(v.get("device")?.as_str()?)?;
+    let at = v.get("at")?.as_u64()?;
+    let sig = B64.decode(v.get("sig")?.as_str()?).ok()?;
+    let msg = depart_signing_bytes(&dk, at);
+    UnparsedPublicKey::new(&ED25519, &dk).verify(&msg, &sig).ok()?;
+    Some((dk, at))
+}
+
+pub fn make_hello_msg(key_id: &KeyId, device: &DeviceKey) -> Value {
+    json!({
+        "type": AUTHKEY_HELLO_TYPE,
+        "key_id": key_id_str(key_id),
+        "device": device_id(device),
+    })
+}
+
+pub fn make_proof_msg(key_id: &KeyId, nonce: u64, at: u64, proof: &[u8; 64], device_sig: &[u8]) -> Value {
+    json!({
+        "type": AUTHKEY_PROOF_TYPE,
+        "key_id": key_id_str(key_id),
+        "nonce": nonce,
+        "at": at,
+        "proof": B64.encode(proof),
+        "device_sig": B64.encode(device_sig),
+    })
+}
+
+fn make_deny_msg(reason: &str) -> Value {
+    json!({
+        "type": AUTHKEY_DENY_TYPE,
+        "reason": reason,
+    })
+}
+
+// ---- Admitter ------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct PendingChallenge {
+    pub key_id: KeyId,
+    pub device: DeviceKey,
+    pub nonce: u64,
+    pub at: u64,
+}
+
+/// Outstanding challenges, one per link, each valid for `CHALLENGE_TTL_SECS`.
+#[derive(Default)]
+pub struct AdmitterState {
+    pending: BTreeMap<String, PendingChallenge>,
+}
+
+/// Why this device refuses to admit `device` with `key_id` now, if it does.
+fn admission_refusal(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    key_id: &KeyId,
+    device: &DeviceKey,
+    clock_now: u64,
+) -> Option<&'static str> {
+    with_engine(store, Some(self_key), local_state, clock_now, |engine, now| {
+        if !engine.owner_enrolled(&device_id(self_key)) {
+            return Some("this device cannot admit auth keys");
+        }
+        if !engine.device_ok(&device_id(device)) {
+            return Some("this device was removed from the mesh");
+        }
+        if engine.owner_enrolled(&device_id(device)) {
+            return Some("this device is already enrolled");
+        }
+        let kid = key_id_str(key_id);
+        let held_on = BTreeMap::new();
+        let summary = summarize_keys(store, engine, now, &held_on)
+            .into_iter()
+            .filter(|k| k.key_id == kid)
+            .find(|k| k.signer_live);
+        match summary {
+            None => Some("unknown auth key"),
+            Some(k) => k.refusal(),
+        }
+    })
+}
+
+impl AdmitterState {
+    pub fn prune(&mut self, now: u64) {
+        self.pending.retain(|_, ch| now.saturating_sub(ch.at) <= CHALLENGE_TTL_SECS);
+    }
+
+    /// A joiner on link `pid` asks to redeem: answer with a fresh challenge,
+    /// or a refusal.
+    pub fn handle_hello(
+        &mut self,
+        ps: &PersistentAccessStore,
+        self_key: &DeviceKey,
+        pid: &str,
+        v: &Value,
+        now: u64,
+    ) -> Value {
+        self.prune(now);
+        let Some(key_id) = v.get("key_id").and_then(Value::as_str).and_then(parse_key_id) else {
+            return make_deny_msg("malformed auth key request");
+        };
+        let Some(device) = v.get("device").and_then(Value::as_str).and_then(parse_device_id) else {
+            return make_deny_msg("malformed auth key request");
+        };
+        if let Some(reason) =
+            admission_refusal(ps.store(), self_key, ps.local_state(), &key_id, &device, now)
+        {
+            return make_deny_msg(reason);
+        }
+        let mut nb = [0u8; 8];
+        if getrandom::getrandom(&mut nb).is_err() {
+            return make_deny_msg("random source unavailable");
+        }
+        let nonce = u64::from_le_bytes(nb);
+        self.pending
+            .insert(pid.to_string(), PendingChallenge { key_id, device, nonce, at: now });
+        json!({
+            "type": AUTHKEY_CHALLENGE_TYPE,
+            "key_id": key_id_str(&key_id),
+            "nonce": nonce,
+            "at": now,
+            "root": hash_id(ps.store().root()),
+            "admitter": device_id(self_key),
+        })
+    }
+
+    /// The joiner's signed redemption: verify both signatures and the key's
+    /// standing again, record the `Redeem` signed by this device, and answer
+    /// with the mesh objects (never history).
+    pub fn handle_proof(
+        &mut self,
+        ps: &mut PersistentAccessStore,
+        self_key: &DeviceKey,
+        pid: &str,
+        v: &Value,
+        sign_device: impl FnOnce(&[u8]) -> Vec<u8>,
+        now: u64,
+    ) -> Value {
+        self.prune(now);
+        let Some(ch) = self.pending.remove(pid) else {
+            return make_deny_msg("no pending auth key challenge");
+        };
+        let key_id = v.get("key_id").and_then(Value::as_str).and_then(parse_key_id);
+        let nonce = v.get("nonce").and_then(Value::as_u64);
+        let at = v.get("at").and_then(Value::as_u64);
+        if key_id != Some(ch.key_id) || nonce != Some(ch.nonce) || at != Some(ch.at) {
+            return make_deny_msg("redemption challenge mismatch");
+        }
+        let b64 = |k: &str| v.get(k).and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
+        let Some(Ok(proof)) = b64("proof").map(<[u8; 64]>::try_from) else {
+            return make_deny_msg("malformed redemption proof");
+        };
+        let Some(device_sig) = b64("device_sig") else {
+            return make_deny_msg("malformed redemption proof");
+        };
+        let root = *ps.store().root();
+        let held = device_proof_bytes(&root, &ch.key_id, &ch.device, ch.nonce, ch.at);
+        if UnparsedPublicKey::new(&ED25519, &ch.device).verify(&held, &device_sig).is_err() {
+            return make_deny_msg("invalid device proof");
+        }
+        if let Some(reason) =
+            admission_refusal(ps.store(), self_key, ps.local_state(), &ch.key_id, &ch.device, now)
+        {
+            return make_deny_msg(reason);
+        }
+        let redeem = Signed::sign(
+            Object::Redeem { key_id: ch.key_id, device: ch.device, nonce: ch.nonce, at: ch.at, proof },
+            PublicKey::ed25519(*self_key),
+            sign_device,
+        );
+        if ps.insert_signed(&redeem).is_err() {
+            return make_deny_msg("invalid redemption proof");
+        }
+        // Admitted only if the engine now says so (the record is the one
+        // whose public key verified the proof, and the use count holds).
+        let joined = with_engine(ps.store(), Some(self_key), ps.local_state(), now, |e, now| {
+            e.key_join(&device_id(&ch.device))
+                .filter(|(until, _)| *until > now as i64)
+                .map(|(_, g)| g)
+        });
+        let Some(groups) = joined else {
+            return make_deny_msg("this key was used up");
+        };
+        let ephemeral = list_auth_keys(ps.store(), Some(self_key), ps.local_state(), now)
+            .iter()
+            .any(|k| k.ephemeral && k.devices.contains(&device_id(&ch.device)));
+        let objects: Vec<String> = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| s.object.kind() != Kind::History)
+            .map(|(_, s)| B64.encode(s.encode()))
+            .collect();
+        json!({
+            "type": AUTHKEY_ACK_TYPE,
+            "root": hash_id(&root),
+            "groups": groups.into_iter().collect::<Vec<_>>(),
+            "ephemeral": ephemeral,
+            "objects": objects,
+        })
+    }
+}
+
+// ---- Joiner --------------------------------------------------------------------
+
+/// The joiner's checks on a challenge before it signs anything: the right key,
+/// and an admitter that speaks for the mesh the key was made in. Returns the
+/// mesh root, nonce and time to sign over.
+pub fn check_challenge(token: &AuthKeyToken, v: &Value) -> Result<(Hash, u64, u64)> {
+    let kid = v.get("key_id").and_then(Value::as_str).and_then(parse_key_id);
+    if kid != Some(token.key_id) {
+        bail!("challenge names another key");
+    }
+    let root = v
+        .get("root")
+        .and_then(Value::as_str)
+        .and_then(parse_hash_id)
+        .ok_or_else(|| anyhow!("challenge carries no mesh"))?;
+    if !token.made_in(&root) {
+        bail!("the admitting device is not in the mesh this key was made in");
+    }
+    let nonce = v.get("nonce").and_then(Value::as_u64).ok_or_else(|| anyhow!("challenge has no nonce"))?;
+    let at = v.get("at").and_then(Value::as_u64).ok_or_else(|| anyhow!("challenge has no time"))?;
+    Ok((root, nonce, at))
+}
+
+/// Joiner side: verify the objects in an `authkey-redeem-ack` for the mesh
+/// `expected_root` in memory, and write and activate the store only when this
+/// device is admitted by an auth key there. Nothing is written on refusal.
+pub fn apply_redeem_ack(
+    config_dir: &Path,
+    self_key: &DeviceKey,
+    expected_root: &Hash,
+    v: &Value,
+    now: u64,
+) -> Result<(Vec<String>, bool)> {
+    if v.get("type").and_then(Value::as_str) != Some(AUTHKEY_ACK_TYPE) {
+        bail!("expected {AUTHKEY_ACK_TYPE}");
+    }
+    let root = v
+        .get("root")
+        .and_then(Value::as_str)
+        .and_then(parse_hash_id)
+        .ok_or_else(|| anyhow!("missing mesh root in ack"))?;
+    if root != *expected_root {
+        bail!("ack is for another mesh than the challenge");
+    }
+    if PersistentAccessStore::has_files(config_dir) {
+        bail!("an access store already exists here; run `tunlion reset` first");
+    }
+    let obj_arr = v
+        .get("objects")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("missing objects in ack"))?;
+    if obj_arr.len() > crate::access_store::MAX_STORE_OBJECTS {
+        bail!("ack carries too many objects");
+    }
+    let mut raws = Vec::with_capacity(obj_arr.len());
+    for item in obj_arr {
+        let s = item.as_str().ok_or_else(|| anyhow!("non-string object in ack"))?;
+        let raw = B64.decode(s).context("decode object base64")?;
+        if raw.len() > MAX_OBJECT {
+            bail!("object in ack exceeds MAX_OBJECT");
+        }
+        // Key-joined devices never hold history (design section 9).
+        if Signed::decode(&raw).is_ok_and(|s| s.object.kind() == Kind::History) {
+            continue;
+        }
+        raws.push(raw);
+    }
+
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    let mut mem = Store::new(root);
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    // Twice: an object may arrive before the one that lets it verify.
+    let _ = mem.insert_many(&refs, &verifier);
+    let _ = mem.insert_many(&refs, &verifier);
+    let joined = with_engine(&mem, Some(self_key), &LocalState::default(), now, |e, now| {
+        e.key_join(&device_id(self_key))
+            .filter(|(until, _)| *until > now as i64 && e.device_ok(&device_id(self_key)))
+            .map(|(_, g)| g)
+    });
+    let Some(groups) = joined else {
+        bail!("the admitting device did not establish a membership for this device");
+    };
+    let ephemeral = list_auth_keys(&mem, Some(self_key), &LocalState::default(), now)
+        .iter()
+        .any(|k| k.ephemeral && k.devices.contains(&device_id(self_key)));
+
+    let mut ps = PersistentAccessStore::open(config_dir)?;
+    ps.set_root(root)?;
+    let frames: Vec<Vec<u8>> = mem.iter().map(|(_, s)| s.encode()).collect();
+    let _ = ps.insert_many_raw(&frames)?;
+    ps.mark_setup_complete_and_activate(self_key)?;
+    Ok((groups.into_iter().collect(), ephemeral))
+}
+
+/// Whether `device` is a member through an ephemeral auth key right now.
+fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) -> bool {
+    let did = device_id(device);
+    if engine.owner_enrolled(&did) || !engine.device_ok(&did) {
+        return false;
+    }
+    if !engine.key_join(&did).is_some_and(|(until, _)| until > now as i64) {
+        return false;
+    }
+    store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
+        Object::AuthKey { key_id, ephemeral: true, .. } => engine
+            .key_admitted(&key_id_str(key_id))
+            .is_some_and(|a| a.iter().any(|(d, _)| *d == did)),
+        _ => false,
+    })
+}
+
+/// True when this device is currently a member only through an ephemeral key.
+pub fn is_self_ephemeral_key_joined(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> bool {
+    with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
+        ephemeral_member(e, store, self_key, now)
+    })
+}
+
+/// Whether this member should record a departure for `device` now: this
+/// device is enrolled with owner proof and not cut, and `device` is a live
+/// ephemeral key-joined member. The record carries this member's time.
+pub fn should_record_departure(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    device: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
+        e.owner_enrolled(&device_id(self_key)) && ephemeral_member(e, store, device, now)
+    })
+}
+
+/// Ephemeral key-joined devices this member has not heard from for
+/// `EPHEMERAL_UNHEARD_SECS`. "Heard" counts from when this member started
+/// watching (`watch_start`), so a member that just came up never declares a
+/// device gone that it has had no chance to hear.
+pub fn due_ephemeral_departures(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    last_seen: &BTreeMap<DeviceKey, u64>,
+    watch_start: u64,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
+        if !e.owner_enrolled(&device_id(self_key)) {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        for (_, s) in store.of_kind(Kind::AuthKey) {
+            let Object::AuthKey { key_id, ephemeral: true, .. } = &s.object else { continue };
+            for (did, first) in e.key_admitted(&key_id_str(key_id)).unwrap_or_default() {
+                let Some(dk) = parse_device_id(&did) else { continue };
+                if due.contains(&dk) || !ephemeral_member(e, store, &dk, now) {
+                    continue;
+                }
+                let heard = last_seen
+                    .get(&dk)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(watch_start)
+                    .max(first.max(0) as u64);
+                if now.saturating_sub(heard) >= EPHEMERAL_UNHEARD_SECS {
+                    due.push(dk);
+                }
+            }
+        }
+        due
+    })
+}
+
+/// Connected key-joined peers whose membership has ended: a surplus use
+/// settled by recorder time, an ephemeral departure, or a cut recorder or
+/// key signer. Owner-enrolled devices and devices that never redeemed are
+/// not this function's business (freeze and removal have their own path).
+pub fn lapsed_key_joined_devices(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    candidates: &[DeviceKey],
+    clock_now: u64,
+) -> Vec<(DeviceKey, &'static str)> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let redeemed: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect();
+    with_engine(store, local_device, local_state, clock_now, |e, now| {
+        let mut out = Vec::new();
+        for dk in candidates {
+            let did = device_id(dk);
+            if !redeemed.contains(dk) || e.owner_enrolled(&did) || !e.device_ok(&did) {
+                continue;
+            }
+            if e.key_join(&did).is_some_and(|(until, _)| until > now as i64) {
+                continue;
+            }
+            let surplus = store.of_kind(Kind::AuthKey).any(|(_, s)| match &s.object {
+                Object::AuthKey { key_id, .. } => e
+                    .key_redemptions(&key_id_str(key_id))
+                    .is_some_and(|r| r.iter().any(|(d, _, ok)| *d == did && !ok)),
+                _ => false,
+            });
+            out.push((
+                *dk,
+                if surplus { "this key was used up" } else { "this device's membership through its auth key ended" },
+            ));
+        }
+        out
+    })
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use std::fs;
+    use std::path::PathBuf;
+    use tunlion_objects::{owner_fingerprint, CredKind, Credential};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let mut b = [0u8; 8];
+            getrandom::getrandom(&mut b).unwrap();
+            let p = std::env::temp_dir().join(format!(
+                "tunlion-authkey-test-{label}-{}",
+                u64::from_le_bytes(b)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gen_ed25519() -> (Ed25519KeyPair, DeviceKey) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let dk: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
+        (kp, dk)
+    }
+
+    fn sign_ed(kp: &Ed25519KeyPair, obj: Object) -> Signed {
+        let pk = PublicKey::ed25519(kp.public_key().as_ref().try_into().unwrap());
+        Signed::sign(obj, pk, |m| kp.sign(m).as_ref().to_vec())
+    }
+
+    fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
+        let sk = phrase.signing_key();
+        Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec())
+    }
+
+    /// A mesh with a phrase genesis, a mesh object, and `members` enrolled.
+    struct Mesh {
+        phrase: RecoveryPhrase,
+        root: Hash,
+        base: Vec<Signed>,
+    }
+
+    impl Mesh {
+        fn new(members: &[DeviceKey]) -> Mesh {
+            let phrase = RecoveryPhrase::generate().unwrap();
+            let pk = phrase.signing_key().public_key();
+            let root = owner_fingerprint(&pk);
+            let mut base = vec![
+                sign_phrase(
+                    &phrase,
+                    Object::Genesis {
+                        cred: Credential { kind: CredKind::Phrase, key: pk, label: "paper".into(), held_on: None },
+                    },
+                ),
+                sign_phrase(&phrase, Object::Mesh { window: 3600, until: None }),
+            ];
+            for m in members {
+                base.push(sign_phrase(&phrase, Object::Enrol { device: *m, until: None }));
+            }
+            Mesh { phrase, root, base }
+        }
+
+        fn store(&self, dir: &Path) -> PersistentAccessStore {
+            let mut ps = PersistentAccessStore::open(dir).unwrap();
+            ps.set_root(self.root).unwrap();
+            for s in &self.base {
+                ps.insert_signed(s).unwrap();
+            }
+            ps
+        }
+
+        fn key(&self, uses: Option<u64>, expires: u64, ephemeral: bool) -> (AuthKeyToken, Signed) {
+            let tok = AuthKeyToken::generate(&self.root).unwrap();
+            let rec = sign_phrase(
+                &self.phrase,
+                Object::AuthKey {
+                    key_id: tok.key_id,
+                    public: tok.public_key().unwrap(),
+                    groups: vec!["ci".into()],
+                    uses,
+                    expires,
+                    ephemeral,
+                },
+            );
+            (tok, rec)
+        }
+    }
+
+    /// Run the hello/challenge/proof exchange from the joiner's side with its
+    /// real checks; returns the admitter's final answer.
+    fn redeem(
+        state: &mut AdmitterState,
+        ps: &mut PersistentAccessStore,
+        adm: (&Ed25519KeyPair, &DeviceKey),
+        tok: &AuthKeyToken,
+        joiner: (&Ed25519KeyPair, &DeviceKey),
+        pid: &str,
+        now: u64,
+    ) -> (Value, Option<Hash>) {
+        let ch = state.handle_hello(ps, adm.1, pid, &make_hello_msg(&tok.key_id, joiner.1), now);
+        if ch["type"] != AUTHKEY_CHALLENGE_TYPE {
+            return (ch, None);
+        }
+        let (root, nonce, at) = check_challenge(tok, &ch).unwrap();
+        let proof = tok.sign_redemption(joiner.1, nonce, at).unwrap();
+        let dsig = joiner.0.sign(&device_proof_bytes(&root, &tok.key_id, joiner.1, nonce, at));
+        let reply = state.handle_proof(
+            ps,
+            adm.1,
+            pid,
+            &make_proof_msg(&tok.key_id, nonce, at, &proof, dsig.as_ref()),
+            |m| adm.0.sign(m).as_ref().to_vec(),
+            now,
+        );
+        (reply, Some(root))
+    }
+
+    #[test]
+    fn token_round_trip_length_binding_and_refusals() {
+        let root = [7u8; 32];
+        for _ in 0..32 {
+            let tok = AuthKeyToken::generate(&root).unwrap();
+            let enc = tok.encode();
+            assert!(enc.starts_with(TLK_PREFIX));
+            assert!((32..=38).contains(&enc.len()), "unexpected length {}: {enc}", enc.len());
+            let parsed = AuthKeyToken::parse(&format!("  {enc}\n")).unwrap();
+            assert_eq!(parsed, tok);
+            assert!(parsed.made_in(&root));
+            assert!(!parsed.made_in(&[8u8; 32]));
+            assert!(!format!("{tok:?}").contains(&hex::encode(tok.secret)));
+        }
+        let z = AuthKeyToken::from_parts([0, 0, 1, 2, 3, 4, 5, 6], [0; 16]);
+        assert_eq!(AuthKeyToken::parse(&z.encode()).unwrap(), z);
+        assert!(AuthKeyToken::parse("not_a_key").is_err());
+        assert!(AuthKeyToken::parse("tlk_").is_err());
+        assert!(AuthKeyToken::parse("tlk_0OIl").is_err());
+        assert!(AuthKeyToken::parse(&format!("tlk_{}", b58_encode(&[1u8; 23]))).is_err());
+        // One changed character of a real token is a different key: either it
+        // fails to parse or it is no longer bound to its mesh.
+        let tok = AuthKeyToken::generate(&root).unwrap();
+        let enc = tok.encode();
+        let last = enc.chars().last().unwrap();
+        let swapped = if last == '2' { '3' } else { '2' };
+        let tampered = format!("{}{swapped}", &enc[..enc.len() - 1]);
+        assert!(AuthKeyToken::parse(&tampered).map_or(true, |t| !t.made_in(&root)));
+    }
+
+    #[test]
+    fn redemption_admits_once_into_the_key_groups_only_and_writes_nothing_on_refusal() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j1_kp, j1) = gen_ed25519();
+        let (j2_kp, j2) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let (tok, rec) = mesh.key(Some(1), 10_000, true);
+        let d_adm = TempDir::new("adm");
+        let mut ps = mesh.store(&d_adm.0);
+        ps.insert_signed(&rec).unwrap();
+        ps.append_history(&adm, 500, adm, "shell", "allowed", |m| adm_kp.sign(m).as_ref().to_vec())
+            .unwrap();
+        assert_eq!(
+            active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1000),
+            vec![authkey_channel(&tok.key_id)]
+        );
+        // Only an owner-enrolled device listens for joiners.
+        assert!(active_authkey_channels(ps.store(), Some(&j1), ps.local_state(), 1000).is_empty());
+
+        let mut state = AdmitterState::default();
+        // The wrong secret for this key ID: the proof does not verify.
+        let wrong = AuthKeyToken::from_parts(tok.key_id, [0x77; 16]);
+        let ch = state.handle_hello(&ps, &adm, "w", &make_hello_msg(&tok.key_id, &j1), 1000);
+        let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
+        let dsig = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j1, nonce, at));
+        let deny = state.handle_proof(
+            &mut ps,
+            &adm,
+            "w",
+            &make_proof_msg(&tok.key_id, nonce, at, &wrong.sign_redemption(&j1, nonce, at).unwrap(), dsig.as_ref()),
+            |m| adm_kp.sign(m).as_ref().to_vec(),
+            1000,
+        );
+        assert_eq!(deny["reason"], "invalid redemption proof");
+        // A device key the joiner does not hold.
+        let ch = state.handle_hello(&ps, &adm, "x", &make_hello_msg(&tok.key_id, &j2), 1000);
+        let (nonce, at) = (ch["nonce"].as_u64().unwrap(), ch["at"].as_u64().unwrap());
+        let not_j2 = j1_kp.sign(&device_proof_bytes(&mesh.root, &tok.key_id, &j2, nonce, at));
+        let deny = state.handle_proof(
+            &mut ps,
+            &adm,
+            "x",
+            &make_proof_msg(&tok.key_id, nonce, at, &tok.sign_redemption(&j2, nonce, at).unwrap(), not_j2.as_ref()),
+            |m| adm_kp.sign(m).as_ref().to_vec(),
+            1000,
+        );
+        assert_eq!(deny["reason"], "invalid device proof");
+        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "refusals record nothing");
+        // Expired.
+        let deny = state.handle_hello(&ps, &adm, "e", &make_hello_msg(&tok.key_id, &j1), 10_000);
+        assert_eq!(deny["reason"], "this key has expired");
+
+        let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "p1", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+        let root = root.unwrap();
+        assert_eq!(root, mesh.root);
+        let d_j1 = TempDir::new("j1");
+        // An ack checked against another mesh than the challenge is refused,
+        // and nothing is written.
+        assert!(apply_redeem_ack(&d_j1.0, &j1, &[9u8; 32], &ack, 1001).is_err());
+        assert!(!PersistentAccessStore::has_files(&d_j1.0));
+        // j2 cannot use j1's ack: it holds no redemption for j2.
+        let d_j2 = TempDir::new("j2");
+        assert!(apply_redeem_ack(&d_j2.0, &j2, &root, &ack, 1001).is_err());
+        assert!(!PersistentAccessStore::has_files(&d_j2.0));
+
+        let (groups, eph) = apply_redeem_ack(&d_j1.0, &j1, &root, &ack, 1001).unwrap();
+        assert_eq!(groups, vec!["ci".to_string()]);
+        assert!(eph);
+        assert!(PersistentAccessStore::exists(&d_j1.0));
+        let j1s = PersistentAccessStore::open(&d_j1.0).unwrap();
+        assert_eq!(j1s.store().of_kind(Kind::History).count(), 0, "no history for key-joined devices");
+        with_engine(j1s.store(), Some(&j1), j1s.local_state(), 1001, |e, _| {
+            let me = device_id(&j1);
+            assert!(!e.owner_enrolled(&me), "key-joined is not owner-enrolled");
+            assert!(!e.everyone(&me), "key-joined is never in Everyone");
+            assert_eq!(e.groups(&me).into_iter().collect::<Vec<_>>(), vec!["ci".to_string()]);
+        });
+        assert!(is_self_ephemeral_key_joined(j1s.store(), &j1, j1s.local_state(), 1001));
+        assert!(!is_self_ephemeral_key_joined(ps.store(), &adm, ps.local_state(), 1001));
+
+        // One use: the next device is refused, and the channel closes.
+        let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j2_kp, &j2), "p2", 1010);
+        assert_eq!(deny["reason"], "this key was used up");
+        // Still answered (with the reason) until it expires, then for the grace.
+        assert_eq!(
+            active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1010),
+            vec![authkey_channel(&tok.key_id)]
+        );
+        assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 10_000 + REFUSAL_GRACE_SECS)
+            .is_empty());
+        let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
+        assert_eq!((k.used, k.devices.clone()), (1, vec![device_id(&j1)]));
+    }
+
+    #[test]
+    fn revoked_removed_and_cut_recorder_are_refused() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j_kp, j) = gen_ed25519();
+        let (gone_kp, gone) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let d = TempDir::new("rev");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        let mut state = AdmitterState::default();
+
+        // A removed device cannot come back with a key.
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Remove { device: gone })).unwrap();
+        let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&gone_kp, &gone), "g", 1000);
+        assert_eq!(deny["reason"], "this device was removed from the mesh");
+
+        // Revoked: no new joins.
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::KeyRevoke { key_id: tok.key_id, at: 1100 }))
+            .unwrap();
+        let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j_kp, &j), "r", 1200);
+        assert_eq!(deny["reason"], "this key was revoked");
+
+        // A frozen member cannot admit.
+        let (tok2, rec2) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec2).unwrap();
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Freeze { device: adm })).unwrap();
+        let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok2, (&j_kp, &j), "f", 1200);
+        assert_eq!(deny["reason"], "this device cannot admit auth keys");
+        assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1200).is_empty());
+    }
+
+    #[test]
+    fn a_copied_record_in_another_mesh_gets_no_signature_from_the_joiner() {
+        // An impostor that learned the key ID and public key (they are mesh
+        // records) builds its own mesh around a copy of the record.
+        let (imp_kp, imp) = gen_ed25519();
+        let (_j_kp, _j) = gen_ed25519();
+        let real = Mesh::new(&[]);
+        let (tok, _) = real.key(None, 20_000, false);
+        let fake = Mesh::new(&[imp]);
+        let copied = sign_phrase(
+            &fake.phrase,
+            Object::AuthKey {
+                key_id: tok.key_id,
+                public: tok.public_key().unwrap(),
+                groups: vec!["ci".into()],
+                uses: None,
+                expires: 20_000,
+                ephemeral: false,
+            },
+        );
+        let d = TempDir::new("imp");
+        let mut ps = fake.store(&d.0);
+        ps.insert_signed(&copied).unwrap();
+        let mut state = AdmitterState::default();
+        let ch = state.handle_hello(&ps, &imp, "i", &make_hello_msg(&tok.key_id, &_j), 1000);
+        assert_eq!(ch["type"], AUTHKEY_CHALLENGE_TYPE, "the impostor itself would admit");
+        let e = check_challenge(&tok, &ch).unwrap_err().to_string();
+        assert!(e.contains("not in the mesh this key was made in"), "{e}");
+        // Control: the same check passes for the real mesh's root.
+        let mut real_ch = ch.clone();
+        real_ch["root"] = json!(hash_id(&real.root));
+        assert!(check_challenge(&tok, &real_ch).is_ok());
+        let _ = imp_kp;
+    }
+
+    #[test]
+    fn surplus_after_partition_and_ephemeral_departure() {
+        let (a_kp, a) = gen_ed25519();
+        let (b_kp, b) = gen_ed25519();
+        let (_j1_kp, j1) = gen_ed25519();
+        let (_j2_kp, j2) = gen_ed25519();
+        let mesh = Mesh::new(&[a, b]);
+        let (tok, rec) = mesh.key(Some(1), 50_000, true);
+        let d = TempDir::new("part");
+        let mut pa = mesh.store(&d.0);
+        pa.insert_signed(&rec).unwrap();
+        // Partition: A admits j1 at 1000, B admits j2 at 1050; the records meet.
+        let r1 = sign_ed(
+            &a_kp,
+            Object::Redeem { key_id: tok.key_id, device: j1, nonce: 1, at: 1000, proof: tok.sign_redemption(&j1, 1, 1000).unwrap() },
+        );
+        let r2 = sign_ed(
+            &b_kp,
+            Object::Redeem { key_id: tok.key_id, device: j2, nonce: 2, at: 1050, proof: tok.sign_redemption(&j2, 2, 1050).unwrap() },
+        );
+        pa.insert_signed(&r1).unwrap();
+        pa.insert_signed(&r2).unwrap();
+        let lapsed = lapsed_key_joined_devices(pa.store(), Some(&a), pa.local_state(), &[j1, j2], 1100);
+        assert_eq!(lapsed, vec![(j2, "this key was used up")]);
+
+        // Departure is recorded only by an owner-enrolled member, only for a
+        // live ephemeral member, and ends it at the recorder's time.
+        assert!(should_record_departure(pa.store(), &a, pa.local_state(), &j1, 1200));
+        assert!(!should_record_departure(pa.store(), &a, pa.local_state(), &a, 1200));
+        assert!(!should_record_departure(pa.store(), &j1, pa.local_state(), &j1, 1200));
+        pa.insert_signed(&sign_ed(&a_kp, Object::Left { device: j1, at: 1200 })).unwrap();
+        assert!(!should_record_departure(pa.store(), &a, pa.local_state(), &j1, 1201));
+        let lapsed = lapsed_key_joined_devices(pa.store(), Some(&a), pa.local_state(), &[j1], 1201);
+        assert_eq!(lapsed, vec![(j1, "this device's membership through its auth key ended")]);
+    }
+
+    #[test]
+    fn departure_messages_verify_only_with_the_device_key() {
+        let (a_kp, _) = gen_ed25519();
+        let (j_kp, j) = gen_ed25519();
+        let forged = build_depart_msg(&j, 1200, |m| a_kp.sign(m).as_ref().to_vec());
+        assert!(verify_depart_msg(&forged).is_none());
+        let good = build_depart_msg(&j, 1200, |m| j_kp.sign(m).as_ref().to_vec());
+        assert_eq!(verify_depart_msg(&good), Some((j, 1200)));
+    }
+
+    #[test]
+    fn unheard_ephemeral_devices_are_due_only_after_this_member_watched_long_enough() {
+        let (a_kp, a) = gen_ed25519();
+        let (_j_kp, j) = gen_ed25519();
+        let mesh = Mesh::new(&[a]);
+        let (tok, rec) = mesh.key(None, 1_000_000, true);
+        let d = TempDir::new("due");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&sign_ed(
+            &a_kp,
+            Object::Redeem { key_id: tok.key_id, device: j, nonce: 1, at: 1000, proof: tok.sign_redemption(&j, 1, 1000).unwrap() },
+        ))
+        .unwrap();
+        let none = BTreeMap::new();
+        let later = 1000 + 10 * EPHEMERAL_UNHEARD_SECS;
+        // A member that started watching just now declares nobody gone.
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, later - 5, later).is_empty());
+        // Watching for the whole window without hearing it: due.
+        let start = later - EPHEMERAL_UNHEARD_SECS;
+        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, start, later), vec![j]);
+        // Heard recently: not due.
+        let seen = BTreeMap::from([(j, later - 60)]);
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, start, later).is_empty());
+    }
+}
