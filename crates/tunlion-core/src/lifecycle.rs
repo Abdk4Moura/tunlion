@@ -2,28 +2,20 @@
 //!
 //! Removal delegates to `filament_peerloop::removal`; this module only builds
 //! the plan from one fail-closed snapshot and maps the receipt across the
-//! boundary. Capability edits write the same two stores the CLI writes: the
-//! per-device policy record (`caps`/`deniedCaps`) and the owner-signed
-//! capability store. A delegated device's authority comes from its enrollment
+//! boundary. Capability edits sign, with this device's key, a grant (or the
+//! revoke of this device's grants) on this device in its access store. A
+//! delegated device's authority comes from its enrollment
 //! ceiling, so a grant cannot widen it and a revoke cannot narrow it; both are
 //! typed outcomes instead of a silent no-op.
 use crate::devices::delegated_ceiling;
 use crate::{ActionKind, Core, CoreError};
-use filament_cap::capability::{
-    apply_cap_op, hlc_next, latest_op_version, now_ms, now_secs, self_resource_id,
-    self_resource_nonce, sign_cap_header, sign_cap_op, CapHeader, CapOp, CapOpKind, CAP_TRANSFER,
-};
-use filament_id::{DeviceCert, UserKey};
+use filament_cap::capability::now_secs;
+use filament_id::DeviceCert;
 use filament_peerloop::recv::store::DeviceStore;
 use filament_peerloop::removal::{
     plan_removal, plan_restore_by_name, RemovalMode as SharedRemovalMode,
     SessionsSummary as SharedSessionsSummary,
 };
-use serde_json::{json, Value};
-
-/// The owner-signed grant lifetime the CLI uses. The per-device record keeps
-/// no expiry of its own, matching `tunlion grant`.
-const CAP_OP_TTL_SECS: u64 = 90 * 24 * 3600;
 
 /// What a removal request does to this phone's stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -51,7 +43,6 @@ pub struct RemovalReceipt {
     pub name: String,
     pub device_key: Option<String>,
     pub refused_until: Option<u64>,
-    pub grants_revoked: u64,
     pub record_removed: bool,
     pub sessions: SessionsSummary,
     pub local_only: bool,
@@ -80,10 +71,9 @@ pub struct CapabilityReceipt {
     pub action: ActionKind,
     pub capability: String,
     pub outcome: CapabilityOutcome,
-    /// True only when an owner-signed op was written to the capability store.
+    /// True only when this device signed a grant or revoke into its store.
     pub signed: bool,
-    /// The signed grant's horizon. `None` for a revoke, a plain pair and a
-    /// ceiling outcome.
+    /// The grant's end. This device's own grants have none.
     pub expires_at: Option<u64>,
     /// The delegated ceiling when the outcome is about one; empty otherwise.
     pub ceiling: Vec<String>,
@@ -136,7 +126,6 @@ impl From<filament_peerloop::removal::RemovalReceipt> for RemovalReceipt {
             name: receipt.name,
             device_key: receipt.device_key.map(hex::encode),
             refused_until: receipt.refused_until,
-            grants_revoked: receipt.grants_revoked as u64,
             record_removed: receipt.record_removed,
             sessions: receipt.sessions.into(),
             local_only: receipt.local_only,
@@ -201,17 +190,16 @@ impl Core {
             // documented presentation fallback; no record is recreated.
             None => plan_restore_by_name(name, now),
         };
-        let owner_key = UserKey::load(&store.keystore()).map_err(crate::id_err)?;
         let receipt = store
-            .apply_removal(&plan, owner_key.as_ref(), |_| Ok(()))
+            .apply_removal(&plan, |_| Ok(()))
             .map_err(crate::store_err)?;
         Ok(receipt.into())
     }
 
     /// Grant one action's enforcing capability to a known device. The four
     /// action kinds map to the existing capability names (`transfer` covers
-    /// both directions, `shell`, `mount`); the receipt says whether an
-    /// owner-signed op was written and when it expires.
+    /// both directions, `shell`, `mount`); the receipt says whether this
+    /// device signed a grant into its access store.
     pub fn grant_capability(
         &self,
         device: &str,
@@ -274,33 +262,30 @@ impl Core {
             });
         }
 
-        let cert = DeviceCert::from_json(&record["deviceCert"]);
-        let owner_key = UserKey::load(&store.keystore()).map_err(crate::id_err)?;
-        if let (Some(cert), Some(_)) = (cert.as_ref(), owner_key.as_ref()) {
-            cert.verify(now).map_err(|_| {
-                CoreError::Usage(format!(
-                    "peer identity cert for '{device}' is expired; re-pair to refresh it"
-                ))
-            })?;
-            // Preflight the store the signed write will touch before changing
-            // the per-device record, so damage is refused with nothing written.
-            store.cap_store_checked().map_err(crate::store_err)?;
-        }
-
-        set_legacy_capability(&store, device, capability, grant)?;
-        let signed = write_signed_capability(
-            &store,
-            cert.as_ref(),
-            capability,
-            grant,
-            owner_key.as_ref(),
-            now,
-        )?;
-        let expires_at = if grant && signed {
-            Some(now.saturating_add(CAP_OP_TTL_SECS))
-        } else {
-            None
+        let subject = DeviceCert::from_json(&record["deviceCert"])
+            .map(|cert| cert.device_pub)
+            .ok_or_else(|| CoreError::Usage(format!("'{device}' has no device key to grant to")))?;
+        let verb = filament_peerloop::access_gate::verb_of_request(capability)
+            .ok_or_else(|| CoreError::Usage(format!("'{capability}' cannot be granted")))?;
+        let overlay = filament_peerloop::recv::store::OverlayKey::new(self.dir.join("overlay.ed25519"));
+        let self_key = overlay.public_key_bytes().map_err(|e| CoreError::Config(e.to_string()))?;
+        let keypair = overlay.keypair().map_err(|e| CoreError::Config(e.to_string()))?;
+        let sign = |m: &[u8]| -> Result<[u8; 64], String> {
+            keypair.sign(m).as_ref().try_into().map_err(|_| "bad signature length".to_string())
         };
+        let mut ps = filament_peerloop::access_store::PersistentAccessStore::open(&self.dir)
+            .map_err(|e| CoreError::Config(e.to_string()))?;
+        let signed = if grant {
+            filament_peerloop::access_gate::grant_here_in(&mut ps, self_key, &sign, subject, verb, None, now)
+                .map_err(CoreError::Config)?;
+            true
+        } else {
+            filament_peerloop::access_gate::revoke_here_in(&mut ps, self_key, &sign, subject, verb)
+                .map_err(CoreError::Config)?
+                > 0
+        };
+        let _ = now;
+        let expires_at = None;
         Ok(CapabilityReceipt {
             action,
             capability: capability.to_string(),
@@ -337,235 +322,17 @@ fn key_block_named(store: &DeviceStore, name: &str) -> Result<bool, CoreError> {
         }))
 }
 
-/// Write the per-device policy record the same way the CLI does: a v1 record
-/// is promoted to v2 with the transfer baseline, a revoke records an explicit
-/// deny, and cap expiry/source entries for this capability are cleared.
-fn set_legacy_capability(
-    store: &DeviceStore,
-    device: &str,
-    capability: &str,
-    grant: bool,
-) -> Result<(), CoreError> {
-    store
-        .with_devices_mut(|records| {
-            let Some(record) = records
-                .iter_mut()
-                .find(|record| record["name"].as_str() == Some(device))
-            else {
-                anyhow::bail!("no known device named '{device}'");
-            };
-            let mut denied: Vec<String> = record
-                .get("deniedCaps")
-                .and_then(|value| value.as_array())
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|entry| entry.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            denied.retain(|entry| entry.as_str() != capability);
-            if !grant {
-                denied.push(capability.to_string());
-            }
-            denied.sort();
-            denied.dedup();
-            record["deniedCaps"] = json!(denied);
 
-            let mut caps: Vec<String> = match record.get("caps").and_then(|value| value.as_array()) {
-                Some(entries) => entries
-                    .iter()
-                    .filter_map(|entry| entry.as_str().map(String::from))
-                    .collect(),
-                // v1 records (no caps field) read as the transfer baseline.
-                None => vec![CAP_TRANSFER.to_string()],
-            };
-            caps.retain(|entry| entry.as_str() != capability);
-            if grant {
-                caps.push(capability.to_string());
-            }
-            record["v"] = json!(2);
-            record["caps"] = json!(caps);
 
-            if let Some(object) = record.as_object_mut() {
-                let mut expiries = object
-                    .get("capExpires")
-                    .and_then(|value| value.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                expiries.remove(capability);
-                object.insert("capExpires".to_string(), json!(expiries));
-                let mut sources = object
-                    .get("capSources")
-                    .and_then(|value| value.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                sources.remove(capability);
-                object.insert("capSources".to_string(), json!(sources));
-            }
-            Ok(())
-        })
-        .map_err(crate::store_err)
-}
 
-/// Write an owner-signed grant or revoke. A revoke also takes a user-wide grant
-/// that still covers this peer, otherwise the device would keep the capability
-/// through its user key after the per-device grant was removed.
-fn write_signed_capability(
-    store: &DeviceStore,
-    cert: Option<&DeviceCert>,
-    capability: &str,
-    grant: bool,
-    owner_key: Option<&UserKey>,
-    now: u64,
-) -> Result<bool, CoreError> {
-    let (Some(cert), Some(owner_key)) = (cert, owner_key) else {
-        return Ok(false);
-    };
-    let owner_pub = owner_key.public_key_bytes();
-    let expires = now.saturating_add(CAP_OP_TTL_SECS);
-    store
-        .with_cap_store_mut(|cap_store| {
-            let header = ensure_self_header(cap_store, owner_key, now)?;
-            if header.owner_pub != owner_pub {
-                anyhow::bail!(
-                    "this device's capability store is owned by another key; an owner-signed edit cannot be written here"
-                );
-            }
-            let kind = if grant { CapOpKind::Grant } else { CapOpKind::Revoke };
-            let op = sign_next_cap_op(
-                cap_store,
-                owner_key,
-                kind,
-                (1, cert.device_pub),
-                "self",
-                vec![capability.to_string()],
-                expires,
-                now,
-            )?;
-            apply_cap_op(cap_store, &header, &op, now)?;
-            if !grant && user_wide_grant_covers(cap_store, &owner_pub, cert, capability, now) {
-                let user_op = sign_next_cap_op(
-                    cap_store,
-                    owner_key,
-                    CapOpKind::Revoke,
-                    (0, cert.user_pub),
-                    "self",
-                    vec![capability.to_string()],
-                    expires,
-                    now,
-                )?;
-                apply_cap_op(cap_store, &header, &user_op, now)?;
-            }
-            Ok(((), true))
-        })
-        .map_err(crate::store_err)?;
-    Ok(true)
-}
 
-/// Ensure the owner's "self" capability header exists. The stored header keeps
-/// `resource: "self"`; its signature is over the self-certifying id, matching
-/// the CLI writer.
-fn ensure_self_header(
-    store: &mut Vec<Value>,
-    owner_key: &UserKey,
-    now: u64,
-) -> anyhow::Result<CapHeader> {
-    let owner_pub = owner_key.public_key_bytes();
-    let existing = store
-        .iter()
-        .find(|entry| {
-            entry.get("type").and_then(|value| value.as_str()) == Some("cap_header")
-                && entry["resource"].as_str() == Some("self")
-        })
-        .and_then(CapHeader::from_json);
-    if let Some(header) = existing {
-        return Ok(header);
-    }
-    let mut header = CapHeader {
-        resource: self_resource_id(&owner_pub),
-        epoch: 0,
-        owner_pub,
-        nonce: self_resource_nonce(),
-        floors: Vec::new(),
-        issued_at: now,
-        prev_owner_pub: None,
-        prev_header_hash: None,
-        sig: [0; 64],
-    };
-    header.sig = sign_cap_header(&header, owner_key.keypair());
-    let mut value = header.to_json();
-    value["resource"] = json!("self");
-    store.push(value);
-    CapHeader::from_json(store.last().expect("just pushed"))
-        .ok_or_else(|| anyhow::anyhow!("capability store header did not round-trip"))
-}
-
-/// Mint one owner-signed op at a version strictly above everything recorded
-/// for the same (grantor, resource, target), revoke tombstones included.
-fn sign_next_cap_op(
-    store: &[Value],
-    owner_key: &UserKey,
-    kind: CapOpKind,
-    (target_kind, target): (u8, [u8; 32]),
-    resource: &str,
-    permissions: Vec<String>,
-    expires: u64,
-    now: u64,
-) -> anyhow::Result<CapOp> {
-    let grantor = owner_key.public_key_bytes();
-    let latest = latest_op_version(store, &grantor, resource, target_kind, &target);
-    let mut op = CapOp {
-        op: kind,
-        grantor,
-        target_kind,
-        target,
-        resource: resource.to_string(),
-        permissions,
-        expires,
-        issued_at: now,
-        version: hlc_next(latest, now_ms()),
-        sig: [0; 64],
-    };
-    op.sig = sign_cap_op(&op, owner_key.keypair());
-    Ok(op)
-}
-
-fn user_wide_grant_covers(
-    store: &[Value],
-    grantor: &[u8; 32],
-    cert: &DeviceCert,
-    capability: &str,
-    now: u64,
-) -> bool {
-    let grantor_hex = hex::encode(grantor);
-    let target_hex = hex::encode(cert.user_pub);
-    store.iter().any(|entry| {
-        entry.get("type").and_then(|value| value.as_str()) == Some("cap_grant")
-            && entry["grantor"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&grantor_hex))
-            && entry["resource"].as_str() == Some("self")
-            && entry["targetKind"].as_u64() == Some(0)
-            && entry["target"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&target_hex))
-            && entry["expires"]
-                .as_u64()
-                .map_or(true, |expires| now < expires)
-            && entry["permissions"].as_array().is_some_and(|permissions| {
-                permissions
-                    .iter()
-                    .any(|permission| permission.as_str() == Some(capability))
-            })
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{AccessState, EnrollmentKind};
-    use serde_json::json;
+    use filament_id::UserKey;
+    use serde_json::{json, Value};
     use std::path::Path;
 
     fn enrolled(root: &Path) -> (Core, UserKey) {
@@ -592,12 +359,6 @@ mod tests {
         .unwrap()
     }
 
-    fn read_caps(root: &Path) -> Vec<Value> {
-        serde_json::from_str(
-            &std::fs::read_to_string(DeviceStore::open(root).cap_store_path()).unwrap(),
-        )
-        .unwrap()
-    }
 
     #[test]
     fn forget_writes_the_key_block_before_removing_the_record() {
@@ -684,72 +445,7 @@ mod tests {
         assert!(matches!(core.restore_device("ghost"), Err(CoreError::Usage(_))));
     }
 
-    #[test]
-    fn granting_a_capability_writes_the_record_and_the_owner_signed_store() {
-        let root = tempfile::tempdir().unwrap();
-        let (core, owner) = enrolled(root.path());
-        let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x21; 32], now, 10_000).unwrap();
-        write_record(
-            root.path(),
-            json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json(), "caps":["transfer"]}),
-        );
 
-        let receipt = core.grant_capability("beta", ActionKind::Terminal).unwrap();
-        assert_eq!(receipt.outcome, CapabilityOutcome::Applied);
-        assert!(receipt.signed);
-        assert_eq!(receipt.capability, "shell");
-        assert!(receipt.expires_at.is_some());
-        assert!(read_records(root.path())[0]["caps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry.as_str() == Some("shell")));
-        let caps = read_caps(root.path());
-        assert!(caps.iter().any(|entry| {
-            entry["type"] == json!("cap_grant")
-                && entry["target"] == json!(hex::encode([0x21u8; 32]))
-                && entry["permissions"]
-                    .as_array()
-                    .is_some_and(|permissions| permissions.iter().any(|p| p.as_str() == Some("shell")))
-        }));
-
-        let policy = core.device_policy("beta").unwrap();
-        assert_eq!(policy.enrollment.kind, EnrollmentKind::OwnerDevice);
-        // This reduced profile does not serve terminals, so a written grant is
-        // not displayed as working access.
-        assert_eq!(policy.actions[2].state, AccessState::Unsupported);
-    }
-
-    #[test]
-    fn revoking_a_capability_writes_a_deny_and_a_tombstone() {
-        let root = tempfile::tempdir().unwrap();
-        let (core, owner) = enrolled(root.path());
-        let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x22; 32], now, 10_000).unwrap();
-        write_record(
-            root.path(),
-            json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json(), "caps":["transfer"]}),
-        );
-        core.grant_capability("beta", ActionKind::Terminal).unwrap();
-
-        let receipt = core.revoke_capability("beta", ActionKind::Terminal).unwrap();
-        assert_eq!(receipt.outcome, CapabilityOutcome::Applied);
-        assert!(receipt.signed);
-        assert!(read_records(root.path())[0]["deniedCaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry.as_str() == Some("shell")));
-        let caps = read_caps(root.path());
-        assert!(caps.iter().any(|entry| entry["type"] == json!("cap_revoked")));
-        assert!(!caps.iter().any(|entry| {
-            entry["type"] == json!("cap_grant")
-                && entry["permissions"]
-                    .as_array()
-                    .is_some_and(|permissions| permissions.iter().any(|p| p.as_str() == Some("shell")))
-        }));
-    }
 
     #[test]
     fn a_ceiling_capability_is_not_revocable_by_a_grant_edit() {
@@ -789,80 +485,7 @@ mod tests {
         assert_eq!(policy.enrollment.reason, None);
     }
 
-    #[test]
-    fn a_plain_pair_grant_is_stored_but_not_signed() {
-        let root = tempfile::tempdir().unwrap();
-        let (core, _) = enrolled(root.path());
-        write_record(
-            root.path(),
-            json!({"name":"browser", "secret":"s".repeat(64)}),
-        );
-        let receipt = core.grant_capability("browser", ActionKind::Folder).unwrap();
-        assert_eq!(receipt.outcome, CapabilityOutcome::Applied);
-        assert!(!receipt.signed);
-        assert_eq!(receipt.expires_at, None);
-        assert!(read_records(root.path())[0]["caps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry.as_str() == Some("mount")));
-    }
 
-    #[test]
-    fn revoking_a_device_grant_also_takes_a_user_wide_grant() {
-        let root = tempfile::tempdir().unwrap();
-        let (core, owner) = enrolled(root.path());
-        let now = now_secs();
-        let cert = DeviceCert::certify(&owner, [0x24; 32], now, 10_000).unwrap();
-        write_record(
-            root.path(),
-            json!({"name":"beta", "secret":"s".repeat(64), "deviceCert": cert.to_json(), "caps":["transfer"]}),
-        );
-        // A user-wide grant made with the same owner key. The old grant's
-        // signature is irrelevant to this test: the writer verifies the NEW op
-        // it mints, and the point is that the revoke also names this target.
-        std::fs::write(
-            DeviceStore::open(root.path()).cap_store_path(),
-            serde_json::to_string_pretty(&json!([
-                {
-                    "type": "cap_header",
-                    "resource": "self",
-                    "owner_pub": hex::encode(owner.public_key_bytes()),
-                    "nonce": hex::encode(self_resource_nonce()),
-                    "floors": [],
-                    "issued_at": now,
-                    "epoch": 0,
-                    "prev_owner_pub": null,
-                    "prev_header_hash": null,
-                    "sig": hex::encode([0u8; 64]),
-                },
-                {
-                    "type": "cap_grant",
-                    "grantor": hex::encode(owner.public_key_bytes()),
-                    "targetKind": 0,
-                    "target": hex::encode(cert.user_pub),
-                    "resource": "self",
-                    "permissions": ["shell"],
-                    "expires": now + 1_000,
-                    "issued_at": now,
-                    "version": 1,
-                    "sig": hex::encode([0u8; 64]),
-                },
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let receipt = core.revoke_capability("beta", ActionKind::Terminal).unwrap();
-        assert_eq!(receipt.outcome, CapabilityOutcome::Applied);
-        assert!(receipt.signed);
-        let caps = read_caps(root.path());
-        assert!(caps.iter().any(|entry| {
-            entry["type"] == json!("cap_revoked")
-                && entry["targetKind"] == json!(0)
-                && entry["target"] == json!(hex::encode(cert.user_pub))
-        }));
-    }
 
     #[test]
     fn enrollment_status_reports_the_linked_invitation_surface() {

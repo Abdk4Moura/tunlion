@@ -13,6 +13,7 @@ impl RecvLoop<'_> {
             ref log,
             ref mut conn,
             ref mut st,
+            ref tx,
             run: RunArgs {
                 yes,
                 daemon,
@@ -62,7 +63,14 @@ impl RecvLoop<'_> {
                 .is_some_and(|l| l.identity_state != cap::IdentityState::Resolved);
             if ours {
                 identity_nonces.remove(&pid);
-                st.pending_proven.lock().unwrap().remove(&pid);
+                // The answer settles the challenge: release a ChannelReady
+                // held for it (a direct link holds it until Proven or the
+                // deadline). Dropping the hold without releasing it left the
+                // link with no ChannelReady at all, so nothing that runs on
+                // it (the fleet hello, the overlay announce) ever started.
+                if let Some(held_t) = settle_proven_hold(&st.pending_proven, &st.ready_withheld, &pid) {
+                    let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), held_t));
+                }
             }
             if anonymous {
                 if let Some(l) = conn.link_mut(&pid) {
@@ -102,7 +110,10 @@ impl RecvLoop<'_> {
         // then times out while we look idle, which is exactly the
         // asymmetry that made an unprovable link invisible.
         match conn.transport_of(&pid) {
-            Some(t) => ports.identity.respond_to_identity_challenge(&t, &v).await,
+            Some(t) => {
+                let fps = conn.proof_fps(&pid).await;
+                ports.identity.respond_to_identity_challenge(&t, &v, fps).await
+            }
             None => log.say(&format!(
                 "l2: identity challenge received for {pid} but that link has no transport; not answered"
             )),
@@ -110,7 +121,7 @@ impl RecvLoop<'_> {
     }
 
     /// `Some("identity-expose")`.
-    pub(in crate::recv::dispatch) fn on_identity_expose(
+    pub(in crate::recv::dispatch) async fn on_identity_expose(
         &mut self,
         pid: String,
         v: Value,
@@ -150,16 +161,21 @@ impl RecvLoop<'_> {
         // writes: off the loop, in order (StoreLane). The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
+        // A link-bound (0x03) proof signs this link's DTLS fingerprints.
+        let fps = conn.proof_fps(&pid).await;
+        let link_fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
         if let Some(cert) =
-            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces)
+            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
             let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             exposing.insert(pid.clone());
             let (identity, pid) = (ports.identity.clone(), pid.clone());
+            // A link-bound proof holds only on these fingerprints.
+            let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
             store_lane.write(move || {
                 let record = identity.record_exposed_identity(&pid, &petname, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record }
+                StoreDone::IdentityExposed { pid, nonce, cert, petname, record, fps: proven_fps }
             });
         }
         Ok(Step::Proceed)

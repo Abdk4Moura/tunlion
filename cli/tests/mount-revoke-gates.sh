@@ -90,15 +90,18 @@ say "mount-revoke gate B"
 # process, a dropped link, a FUSE error unrelated to the gate. So the revoke
 # must itself succeed, and the acceptor must say it closed the session BECAUSE
 # the peer was revoked (the critical line mount_proto.rs prints on that branch).
-REASON="mount: peer revoked, closing the live session"
-reason_before=$(grep -cF "$REASON" "$WORK/up.log" 2>/dev/null || true)
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" demote bravo --to cut --yes >"$WORK/revoke.out" 2>&1
+# The acceptor closes the live mount for the cut either on its recheck tick
+# (mount_proto) or when it ends the cut link's streams first (store_done):
+# both lines name the revocation as the cause.
+REASON="mount: peer revoked, closing the live session|l2: peer revoked, closing the live stream"
+reason_before=$(grep -cE "$REASON" "$WORK/up.log" 2>/dev/null || true)
+access_freeze "$DA" "$WORK/bravo" >"$WORK/revoke.out" 2>&1
 revoke_rc=$?
 echo "## revoke rc=$revoke_rc"
 echo "written AFTER the revoke" > "$WORK/share/after.txt"
 sleep "$GRACE"
 AFTER=$(fs_bounded 15 cat "$WORK/mnt/after.txt"); stB="$(fs_state)"
-reason_after=$(grep -cF "$REASON" "$WORK/up.log" 2>/dev/null || true)
+reason_after=$(grep -cE "$REASON" "$WORK/up.log" 2>/dev/null || true)
 echo "## read after revoke (${GRACE}s): [$stB] $AFTER"
 echo "## acceptor revoked-close lines: $reason_before -> $reason_after"
 if [ "$revoke_rc" != "0" ]; then
@@ -132,7 +135,7 @@ elif [ "$stC" = "wedged" ]; then
   bad "gateC: the listing did not return, but the client WEDGED (no denial reached it)"
 elif [ "$stC" = "ok" ] && [ "$mountedC" = "yes" ]; then
   bad "gateC: the mount is still mounted and answered the listing successfully without its files"
-elif [ "$(grep -cF "$REASON" "$WORK/up.log" 2>/dev/null || true)" -le "$reason_before" ]; then
+elif [ "$(grep -cE "$REASON" "$WORK/up.log" 2>/dev/null || true)" -le "$reason_before" ]; then
   bad "gateC: the mount stopped serving, but the acceptor never logged '$REASON'"
 else
   ok "gateC: the revoked mount stopped serving within ${GRACE}s (listing [$stC], mounted=$mountedC), for the revocation"

@@ -64,14 +64,17 @@ fn p(s: &str) -> Prefix {
     s.parse().expect("built-in prefix")
 }
 
-/// Loopback, link-local, multicast and the limited broadcast, both families.
-/// With the overlay ranges, our own addresses and our subnets' broadcasts,
-/// these are never a route destination, so routing cannot reach anything the
-/// port rules would refuse.
-pub fn special_prefixes() -> [Prefix; 7] {
+/// Loopback, the unspecified address, link-local, multicast and the limited
+/// broadcast, both families. With the overlay ranges, our own addresses and
+/// our subnets' broadcasts, these are never a route destination, so routing
+/// cannot reach anything the port rules would refuse (a dial to the
+/// unspecified address lands on this host).
+pub fn special_prefixes() -> [Prefix; 9] {
     [
         p("127.0.0.0/8"),
         p("::1/128"),
+        p("0.0.0.0/32"),
+        p("::/128"),
         p("169.254.0.0/16"),
         p("fe80::/10"),
         p("224.0.0.0/4"),
@@ -99,5 +102,18 @@ mod tests {
         assert_eq!("172.17.0.0/16".parse::<Prefix>().unwrap().broadcast(), Some("172.17.255.255".parse().unwrap()));
         assert!("10.0.0.0/33".parse::<Prefix>().is_err());
         assert!("fd00::/129".parse::<Prefix>().is_err());
+    }
+
+    #[test]
+    fn the_unspecified_addresses_are_never_routed() {
+        let special = special_prefixes();
+        for a in ["0.0.0.0", "::", "127.0.0.1", "::1"] {
+            let a: IpAddr = a.parse().unwrap();
+            assert!(special.iter().any(|p| p.contains(a)), "{a}");
+        }
+        for a in ["0.0.0.1", "::2", "8.8.8.8"] {
+            let a: IpAddr = a.parse().unwrap();
+            assert!(!special.iter().any(|p| p.contains(a)), "{a}");
+        }
     }
 }

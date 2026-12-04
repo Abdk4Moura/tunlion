@@ -22,47 +22,16 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, RawHandle};
 
-/// How much privilege the served shell may keep.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShellPrivilege {
-    /// Linked medium token when the daemon is elevated; current token when not.
-    #[default]
-    Standard,
-    /// Explicit owner-equivalent shell. Requires --i-know at startup.
-    OwnerEquivalent,
-}
-
-impl ShellPrivilege {
-    pub fn from_env() -> Self {
-        match std::env::var("TUNLION_SHELL_PRIVILEGE").as_deref() {
-            Ok("owner-equivalent") => Self::OwnerEquivalent,
-            _ => Self::Standard,
-        }
-    }
-}
-
-/// Pure policy used by both the startup gate and the spawn path.
-///
-/// `privileged` is not just UAC elevation: a LocalSystem service reports no
-/// TokenElevation but is strictly more powerful than an Administrator. The
-/// caller passes `elevated || SYSTEM`.
-pub fn check_spawn_policy(
-    privilege: ShellPrivilege,
-    i_know: bool,
-    privileged: bool,
-    linked_medium: bool,
-) -> Result<()> {
-    if privilege == ShellPrivilege::OwnerEquivalent {
-        if !i_know {
-            bail!("owner-equivalent shell needs the explicit --i-know acknowledgement");
-        }
-        return Ok(());
-    }
+/// Pure policy for the spawn path: the served shell never keeps a privileged
+/// token. A privileged daemon (elevated, or LocalSystem: the caller passes
+/// `elevated || SYSTEM`) serves its linked medium token, and refuses when it
+/// has none. Who may open a shell at all is the access engine's decision.
+pub fn check_spawn_policy(privileged: bool, linked_medium: bool) -> Result<()> {
     if privileged && !linked_medium {
         bail!(
             "this privileged Windows process (elevated or LocalSystem) has no linked medium \
              token; refusing to serve its Administrator/SYSTEM token. Run the daemon as the \
-             normal user, or choose owner-equivalent shell explicitly with --i-know."
+             normal user."
         );
     }
     Ok(())
@@ -101,7 +70,7 @@ impl WinChild {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{ShellPrivilege, check_spawn_policy};
+    use super::check_spawn_policy;
     use anyhow::{Context, Result, anyhow};
     use std::ffi::c_void;
     use std::io::{Read, Write};
@@ -221,10 +190,7 @@ mod windows_impl {
 
     /// Returns `(privileged, linked_medium_primary_token)`, where `privileged`
     /// includes LocalSystem even though a SYSTEM token reports no UAC elevation.
-    ///
-    /// `want_linked` is false for an owner-equivalent shell: that mode must use
-    /// the daemon's own token, not silently downgrade to the linked medium one.
-    fn process_token(want_linked: bool) -> Result<(bool, Option<OwnedHandle>)> {
+    fn process_token() -> Result<(bool, Option<OwnedHandle>)> {
         let mut raw: HANDLE = null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw) }
             == 0
@@ -248,7 +214,7 @@ mod windows_impl {
         }
         let elevated = elevation.TokenIsElevated != 0;
         let privileged = elevated || token_is_local_system(token.0);
-        if !privileged || !want_linked {
+        if !privileged {
             return Ok((privileged, None));
         }
         // A LocalSystem token has no linked token at all. The caller must turn
@@ -458,18 +424,13 @@ mod windows_impl {
     }
 
     pub fn spawn(argv: &[String], cols: u16, rows: u16) -> Result<WinPty> {
-        let privilege = ShellPrivilege::from_env();
-        // Owner-equivalent means the daemon's own token; only Standard may use
-        // the linked medium token.
-        let want_linked = privilege == ShellPrivilege::Standard;
-        let (elevated, token) = process_token(want_linked)?;
-        let owner_ack = std::env::var("TUNLION_SHELL_OWNER_ACK").as_deref() == Ok("1");
+        let (elevated, token) = process_token()?;
         #[cfg(feature = "test-hooks")]
         crate::ui::critical(&format!(
-            "WIN-PTY-SPAWN privilege={privilege:?} privileged={elevated} linked={}",
+            "WIN-PTY-SPAWN privileged={elevated} linked={}",
             token.is_some()
         ));
-        check_spawn_policy(privilege, owner_ack, elevated, token.is_some())?;
+        check_spawn_policy(elevated, token.is_some())?;
         let exe = std::env::current_exe().context("current executable")?;
         let exe_w = wide(&exe.to_string_lossy());
         let (in_read, in_write) = inherit_pipe()?;
@@ -704,16 +665,8 @@ pub fn smoke(mode: &str) -> Result<()> {
         crate::ui::critical("WIN-PTY-SMOKE watchdog timeout");
         std::process::exit(99);
     });
-    match mode {
-        "owner-equivalent" => unsafe {
-            std::env::set_var("TUNLION_SHELL_PRIVILEGE", "owner-equivalent");
-            std::env::set_var("TUNLION_SHELL_OWNER_ACK", "1");
-        },
-        "standard" => unsafe {
-            std::env::set_var("TUNLION_SHELL_PRIVILEGE", "standard");
-            std::env::remove_var("TUNLION_SHELL_OWNER_ACK");
-        },
-        other => bail!("unknown smoke mode {other:?}; use owner-equivalent or standard"),
+    if mode != "standard" {
+        bail!("unknown smoke mode {mode:?}; the only mode is standard");
     }
     let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
     crate::ui::critical("WIN-PTY-SMOKE before spawn");
@@ -975,60 +928,19 @@ fn relay_diag(_message: &str) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ShellPrivilege, check_spawn_policy};
+    use super::check_spawn_policy;
 
     #[test]
-    fn standard_non_elevated_is_allowed() {
-        check_spawn_policy(ShellPrivilege::Standard, false, false, false)
-            .expect("an ordinary user token needs no linked token");
-        check_spawn_policy(ShellPrivilege::Standard, true, false, false)
-            .expect("the acknowledgement is irrelevant without elevation");
+    fn an_ordinary_user_token_is_served() {
+        check_spawn_policy(false, false).expect("an ordinary user token needs no linked token");
     }
 
     #[test]
-    fn standard_elevated_with_linked_token_is_allowed() {
-        check_spawn_policy(ShellPrivilege::Standard, false, true, true)
-            .expect("an elevated daemon may serve the linked medium token");
-    }
-
-    #[test]
-    fn standard_elevated_without_linked_token_is_refused() {
-        let err = check_spawn_policy(ShellPrivilege::Standard, false, true, false)
+    fn a_privileged_daemon_serves_only_its_linked_medium_token() {
+        check_spawn_policy(true, true).expect("an elevated daemon may serve the linked medium token");
+        let err = check_spawn_policy(true, false)
             .expect_err("no linked token must fail closed, never serve SYSTEM")
             .to_string();
         assert!(err.contains("linked medium token"), "{err}");
-        assert!(err.contains("--i-know"), "{err}");
-    }
-
-    #[test]
-    fn i_know_does_not_unlock_a_standard_elevated_shell() {
-        check_spawn_policy(ShellPrivilege::Standard, true, true, false)
-            .expect_err("--i-know only authorizes owner-equivalent, not a SYSTEM shell");
-    }
-
-    #[test]
-    fn owner_equivalent_requires_the_acknowledgement() {
-        let err = check_spawn_policy(ShellPrivilege::OwnerEquivalent, false, true, false)
-            .expect_err("owner-equivalent must be explicit")
-            .to_string();
-        assert!(err.contains("--i-know"), "{err}");
-    }
-
-    #[test]
-    fn owner_equivalent_with_acknowledgement_is_allowed() {
-        check_spawn_policy(ShellPrivilege::OwnerEquivalent, true, true, false)
-            .expect("an explicit owner-equivalent shell may use the daemon token");
-        check_spawn_policy(ShellPrivilege::OwnerEquivalent, true, false, false)
-            .expect("an ordinary owner-equivalent shell is allowed");
-    }
-
-    #[test]
-    fn owner_equivalent_ignores_the_linked_token() {
-        // The spawn path must use the daemon's own token in this mode; a
-        // linked medium token existing (or not) must not change the verdict.
-        check_spawn_policy(ShellPrivilege::OwnerEquivalent, true, true, true)
-            .expect("owner-equivalent does not depend on a linked token");
-        check_spawn_policy(ShellPrivilege::OwnerEquivalent, false, true, true)
-            .expect_err("a linked token never substitutes for --i-know");
     }
 }

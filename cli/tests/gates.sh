@@ -1344,10 +1344,15 @@ say "20: U1 implicit identity: minted once by a verb that signs, never by one th
 # having an identity). So: `id` on a fresh dir answers "no identity yet" with
 # exit 9 (ExitKind::NoIdentity) and writes nothing, `id --json` answers
 # `"identity": null` with exit 9 and writes nothing, and the minting is proven
-# on `grant`, a verb that SIGNS: run 1 creates and says so once on stderr, run 2
-# says nothing, `id` then prints the same identity twice, and `init`
+# on `add --for`, a verb that SIGNS (the invitation, offline): run 1 creates and
+# says so once on stderr, run 2
+# says nothing (both runs exit 0: a second run that fails instead of reusing
+# the key is not "silent"), `id` then prints the same identity twice, and `init`
 # afterwards still refuses. Then the two that must NOT mint: the bare tour
 # screen, and a signing verb under the opt-out (still fails fast).
+#
+# The signing verb was `grant` until the access redesign removed it; #1002
+# brings `grant` back on the access engine and returns this gate to it.
 #
 # Changed with the exit-code taxonomy: the opt-out `id` used to exit 0 with
 # "no identity yet"; it now exits 9 like every keyless `id` (documented in
@@ -1362,8 +1367,8 @@ import json,sys
 v=json.load(open('$WORK/g20-j.out'))
 print('ok' if v.get('identity',1) is None and v.get('ok') is False and v['error']['exit']==9 else 'bad')
 " 2>/dev/null)
-TUNLION_CONFIG_DIR="$D20" "$BIN" grant g20peer route:10.66.0.0/24 >"$WORK/g20-1.out" 2>"$WORK/g20-1.err"
-TUNLION_CONFIG_DIR="$D20" "$BIN" grant g20peer route:10.66.0.0/24 >"$WORK/g20-2.out" 2>"$WORK/g20-2.err"
+TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-inv1.txt" --yes </dev/null >"$WORK/g20-1.out" 2>"$WORK/g20-1.err"; R20S1=$?
+TUNLION_CONFIG_DIR="$D20" "$BIN" --server "$SERVER" add --for g20peer2 --out "$WORK/g20-inv2.txt" --yes </dev/null >"$WORK/g20-2.out" 2>"$WORK/g20-2.err"; R20S2=$?
 N20A=$(grep -c "created your identity" "$WORK/g20-1.err"); N20B=$(grep -c "created your identity" "$WORK/g20-2.err")
 M20K=$(stat -c %a "$D20/identity.ed25519" 2>/dev/null); M20D=$(stat -c %a "$D20" 2>/dev/null)
 TUNLION_CONFIG_DIR="$D20" "$BIN" id >"$WORK/g20-id1.out" 2>&1; R20A=$?
@@ -1373,10 +1378,10 @@ D20T="$WORK/g20-tour"; rm -rf "$D20T"
 TUNLION_CONFIG_DIR="$D20T" "$BIN" >"$WORK/g20-t.log" 2>&1; R20T=$?
 D20N="$WORK/g20-noimplicit"; rm -rf "$D20N"
 TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" id >"$WORK/g20-n.log" 2>&1; R20N=$?
-TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" grant g20peer route:10.66.0.0/24 >"$WORK/g20-g.log" 2>&1; R20G=$?
+TUNLION_NO_IMPLICIT_INIT=1 TUNLION_CONFIG_DIR="$D20N" "$BIN" --server "$SERVER" add --for g20peer --out "$WORK/g20-invn.txt" --yes </dev/null >"$WORK/g20-g.log" 2>&1; R20G=$?
 if [ $R20Z -eq 9 ] && grep -q "no identity yet" "$WORK/g20-0.err" && [ ! -e "$D20Z/identity.ed25519" ] \
    && [ $R20J -eq 9 ] && [ "$J20" = ok ] && [ ! -e "$D20J/identity.ed25519" ] \
-   && [ "$N20A" = 1 ] && [ "$N20B" = 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] \
+   && [ $R20S1 -eq 0 ] && [ $R20S2 -eq 0 ] && [ "$N20A" = 1 ] && [ "$N20B" = 0 ] && [ "$M20K" = 600 ] && [ "$M20D" = 700 ] \
    && [ $R20A -eq 0 ] && [ $R20B -eq 0 ] && cmp -s "$WORK/g20-id1.out" "$WORK/g20-id2.out" \
    && [ $R20I -ne 0 ] && grep -q "already has identity" "$WORK/g20-init.log" \
    && [ $R20T -eq 0 ] && grep -q "do this:" "$WORK/g20-t.log" && [ ! -e "$D20T/identity.ed25519" ] \
@@ -1385,7 +1390,7 @@ if [ $R20Z -eq 9 ] && grep -q "no identity yet" "$WORK/g20-0.err" && [ ! -e "$D2
   ok "U1: created once ($N20A line, key $M20K, dir $M20D) by a signing verb, second run silent, init refuses; id and id --json mint nothing (exit 9), tour and opt-out mint nothing"
 else
   bad "u1-implicit-init"
-  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 lines=$N20A/$N20B key=$M20K dir=$M20D id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
+  echo "  rc: id-fresh=$R20Z id-json=$R20J/$J20 sign=$R20S1/$R20S2 lines=$N20A/$N20B key=$M20K dir=$M20D id=$R20A/$R20B init=$R20I tour=$R20T optout-id=$R20N optout-grant=$R20G"
   tail -n 3 "$WORK/g20-0.err" "$WORK/g20-j.out" "$WORK/g20-1.err" "$WORK/g20-2.err" "$WORK/g20-init.log" "$WORK/g20-t.log" "$WORK/g20-n.log" "$WORK/g20-g.log"
 fi
 fi  # want 20
@@ -1438,8 +1443,9 @@ if want 22; then
 say "22: exit codes from the blind automation run: usage is 2, an offline known device is 6, fast"
 # Each of these exited 1 before. Usage (2): a missing local file for `send`
 # (and its --json names the local file, not the peer), non-interactive `init`
-# without --recovery-file/--yes, `add <name> --for <name>`, `grant` with an
-# unknown capability. Offline (6): `send --to` a known device whose daemon is
+# without --recovery-file/--yes, `add <name> --for <name>`, `setup
+# --window-secs 0`, and `grant` with an unknown verb (checked before any
+# state, so on any device). Offline (6): `send --to` a known device whose daemon is
 # not running answers after the short offline wait, not the 60 s timeout.
 D22="$WORK/g22-cfg"; rm -rf "$D22"; mkdir -p "$D22"
 TUNLION_CONFIG_DIR="$D22" "$BIN" --server "$SERVER" send "$WORK/g22-no-such-file" --to nobody >"$WORK/g22-send.out" 2>"$WORK/g22-send.err"; R22S=$?
@@ -1453,6 +1459,7 @@ print('ok' if v['ok'] is False and e['code']=='usage' and e['exit']==2 and 'g22-
 D22I="$WORK/g22-init"; rm -rf "$D22I"
 TUNLION_CONFIG_DIR="$D22I" "$BIN" init --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" add g22a --for g22b </dev/null >"$WORK/g22-add.log" 2>&1; R22A=$?
+TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-setup.log" 2>&1; R22W=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" grant g22peer nosuchcap >"$WORK/g22-grant.log" 2>&1; R22G=$?
 # A known device that never comes online. The secret only names its channel.
 printf '[{"name":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
@@ -1462,13 +1469,14 @@ E22=$(( $(date +%s) - T22 ))
 if [ $R22S -eq 2 ] && [ $R22SJ -eq 2 ] && [ "$J22" = ok ] \
    && [ $R22I -eq 2 ] && grep -q "non-interactive init needs" "$WORK/g22-init.log" \
    && [ $R22A -eq 2 ] && grep -q "named the invitee twice" "$WORK/g22-add.log" \
-   && [ $R22G -eq 2 ] && grep -q "unknown capability" "$WORK/g22-grant.log" \
+   && [ $R22W -eq 2 ] && grep -q "window-secs must be greater than zero" "$WORK/g22-setup.log" \
+   && [ $R22G -eq 2 ] && grep -q "unknown verb 'nosuchcap'" "$WORK/g22-grant.log" \
    && [ $R22O -eq 6 ] && grep -q "is offline" "$WORK/g22-off.err" && [ "$E22" -lt 40 ]; then
-  ok "exit codes: send missing file / init / add twice / unknown capability are usage (2), send to an offline known device is 6 in ${E22}s"
+  ok "exit codes: send missing file / init / add twice / a bad setup argument / grant with an unknown verb are usage (2), send to an offline known device is 6 in ${E22}s"
 else
   bad "exit-codes-blind-run"
-  echo "  rc: send-missing=$R22S json=$R22SJ/$J22 init=$R22I add-twice=$R22A grant=$R22G offline=$R22O in ${E22}s"
-  tail -n 3 "$WORK/g22-send.err" "$WORK/g22-sendj.out" "$WORK/g22-init.log" "$WORK/g22-add.log" "$WORK/g22-grant.log" "$WORK/g22-off.err"
+  echo "  rc: send-missing=$R22S json=$R22SJ/$J22 init=$R22I add-twice=$R22A setup=$R22W grant=$R22G offline=$R22O in ${E22}s"
+  tail -n 3 "$WORK/g22-send.err" "$WORK/g22-sendj.out" "$WORK/g22-init.log" "$WORK/g22-add.log" "$WORK/g22-setup.log" "$WORK/g22-grant.log" "$WORK/g22-off.err"
 fi
 fi  # want 22
 

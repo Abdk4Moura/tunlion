@@ -142,7 +142,9 @@ pub fn reinvite_from_record(record: &Value) -> Option<crate::refusal::Reinvite> 
         .as_u64()
         .or_else(|| record["addedAt"].as_u64())
         .unwrap_or(end);
-    (!ceiling.is_empty()).then(|| crate::refusal::Reinvite {
+    // An invitation no longer carries authority, so an empty ceiling still
+    // re-invites with the same lifetime.
+    Some(crate::refusal::Reinvite {
         ceiling,
         lifetime: end.saturating_sub(start).max(1),
     })
@@ -236,29 +238,6 @@ pub fn record_is_revoked(record: &Value) -> bool {
         || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
 }
 
-/// The names of records whose capability list includes `shell`.
-pub fn shell_grant_names_at(path: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(arr) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = arr
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| {
-            d.get("caps")
-                .and_then(|c| c.as_array())
-                .map(|list| list.iter().any(|c| c.as_str() == Some("shell")))
-                .unwrap_or(false)
-        })
-        .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(String::from))
-        .collect();
-    names.sort();
-    names
-}
 
 /// Upsert the (secret, cert, caps, scope) fields for `name` into `arr` as ONE
 /// record, returning the final stored name (auto-suffixed on a new-name

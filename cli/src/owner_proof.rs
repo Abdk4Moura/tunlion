@@ -42,7 +42,7 @@ use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
 use zeroize::Zeroizing;
 
-use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction, PendingAddAction};
+use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
 use crate::net::{self, Ev};
 use crate::platform::SecretFile;
@@ -246,7 +246,13 @@ pub(crate) fn build_batch_plan(
     Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
 }
 
+/// One line for an object on a confirming screen, safe to print (see
+/// [`crate::access_target::shown`]).
 pub(crate) fn describe_object(obj: &Object) -> String {
+    crate::access_target::shown(&describe_object_raw(obj))
+}
+
+fn describe_object_raw(obj: &Object) -> String {
     let short_dev = |dk: &DeviceKey| -> String {
         let h = device_id(dk);
         h[..8].to_string()
@@ -298,8 +304,8 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         // The full key: the person confirming compares it with the joining
         // device's own screen.
         Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
-        Object::Remove { device } => format!("remove device {}", short_dev(device)),
-        Object::Freeze { device } => format!("freeze {}", short_dev(device)),
+        Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
+        Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
         Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
         Object::SvcTag { device, service, group } => {
@@ -322,7 +328,7 @@ pub(crate) fn describe_object(obj: &Object) -> String {
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!("never {v} on {}", short_dev(device))
+            format!("never {v} on {}", device_id(device))
         }
         Object::Exception { device, subject, verb, until } => {
             let v = match verb {
@@ -523,25 +529,7 @@ pub(crate) fn check_cred_removal_allowed(
     Ok(())
 }
 
-fn parse_grantee(s: &str) -> Result<Grantee> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") {
-        return Ok(Grantee::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group grantee needs a name: group:<name>");
-        }
-        return Ok(Grantee::Group(name.to_string()));
-    }
-    if let Some(h) = s.strip_prefix("mesh:") {
-        return Ok(Grantee::Mesh(decode_hex_32(h, "mesh hash")?));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Grantee::Device(decode_hex_32(hex_part, "grantee device_key")?))
-}
-
-fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
+pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
         "files" => Ok(GrantVerb::Use(Verb::Files)),
@@ -569,37 +557,7 @@ fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     }
 }
 
-fn parse_target(s: &str) -> Result<Target> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") {
-        return Ok(Target::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group target needs a name: group:<name>");
-        }
-        return Ok(Target::Group(name.to_string()));
-    }
-    if let Some(name) = s.strip_prefix("svcgroup:") {
-        if name.is_empty() {
-            bail_usage!("service group target needs a name: svcgroup:<name>");
-        }
-        return Ok(Target::ServiceGroup(name.to_string()));
-    }
-    if let Some(rest) = s.strip_prefix("service:") {
-        let (dk_s, svc) = rest
-            .split_once(':')
-            .ok_or_else(|| err(ExitKind::Usage, "service target needs service:<device_hex>:<service>"))?;
-        if svc.is_empty() {
-            bail_usage!("service target needs a service name");
-        }
-        return Ok(Target::Service(decode_hex_32(dk_s, "target device_key")?, svc.to_string()));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Target::Device(decode_hex_32(hex_part, "target device_key")?))
-}
-
-fn parse_use_verb(s: &str) -> Result<Verb> {
+pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
     match s.trim().to_ascii_lowercase().as_str() {
         "files" => Ok(Verb::Files),
         "folders" => Ok(Verb::Folders),
@@ -608,52 +566,6 @@ fn parse_use_verb(s: &str) -> Result<Verb> {
     }
 }
 
-pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
-    match action {
-        PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
-            from: parse_grantee(from)?,
-            verb: parse_grant_verb(verb)?,
-            target: parse_target(target)?,
-            until: *until,
-        })),
-        PendingAddAction::Tag { device_key, group } => {
-            if group.trim().is_empty() {
-                bail_usage!("group name cannot be empty");
-            }
-            Ok(Object::Tag {
-                device: decode_hex_32(device_key, "device_key")?,
-                group: group.trim().to_string(),
-            })
-        }
-        PendingAddAction::Enrol { device_key, until } => Ok(Object::Enrol {
-            device: decode_hex_32(device_key, "device_key")?,
-            until: *until,
-        }),
-        PendingAddAction::Freeze { device_key } => {
-            Ok(Object::Freeze { device: decode_hex_32(device_key, "device_key")? })
-        }
-        PendingAddAction::Never { device_key, verb } => Ok(Object::Never {
-            device: decode_hex_32(device_key, "device_key")?,
-            verb: parse_use_verb(verb)?,
-        }),
-        PendingAddAction::Revoke { grant_hash } => {
-            Ok(Object::Revoke { grant: decode_hex_32(grant_hash, "grant_hash")? })
-        }
-        PendingAddAction::Object { kind, body_cbor_hex } => {
-            let k = Kind::parse(kind.trim())
-                .ok_or_else(|| err(ExitKind::Usage, format!("unknown object kind '{}'", kind)))?;
-            batch::batchable(k).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
-            let raw = hex::decode(body_cbor_hex.trim()).context("invalid body CBOR hex")?;
-            let val = cbor::decode(&raw)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid CBOR body: {}", r.as_str())))?;
-            if cbor::encode(&val) != raw {
-                bail_usage!("body CBOR is not canonical");
-            }
-            Object::from_body(k, &val)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid {} body: {}", k.name(), r.as_str())))
-        }
-    }
-}
 
 // ---- Imperative Shell: Paths & Storage Helpers ------------------------------
 
@@ -673,7 +585,7 @@ fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
 }
 
-fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
+pub(crate) fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     let path = pending_path(config_dir);
     match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -683,7 +595,7 @@ fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     }
 }
 
-fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
+pub(crate) fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
     let path = pending_path(config_dir);
     let raw = serde_json::to_string_pretty(entries)?;
     SecretFile::write_str(&path, &raw)
@@ -779,7 +691,7 @@ fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     norm_cand.starts_with(&norm_dir)
 }
 
-fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let ans = crate::prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
@@ -1419,12 +1331,19 @@ fn validate_accept_join_policy(
 }
 
 /// Pure: may `pending confirm` sign with the on-disk rank-1 owner-device key?
-/// Not for an enrolment confirmed without its prompt (no terminal or `--yes`):
-/// that is the path an unattended `accept-join` queues for a person, so it
-/// needs a passkey assertion or the phrase.
+/// Only with a person at the prompt, whatever the batch holds: without one (no
+/// terminal or `--yes`) the key on disk would sign for whoever runs the
+/// command, so it needs a passkey assertion or the phrase.
 fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
-    let prompted = interactive && !yes;
-    prompted || !items.iter().any(|i| matches!(i.object, Object::Enrol { .. }))
+    let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
+    interactive && !yes && !resigns_cut_narrowing(&objects)
+}
+
+/// A removal that re-signs kept freezes or removals (the removal screen's
+/// keep): those are re-signed at rank 2 only (design section 4). Pure.
+fn resigns_cut_narrowing(objects: &[Object]) -> bool {
+    objects.iter().any(|o| matches!(o, Object::Remove { .. }))
+        && objects.iter().filter(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. })).count() >= 2
 }
 
 /// What to do with one verified joiner.
@@ -1519,7 +1438,7 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
         .map_err(|_| anyhow!("{what} must be {N} bytes"))
 }
 
-fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
+pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     let trimmed = peer.trim();
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
@@ -1542,6 +1461,145 @@ fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
             .and_then(parse_device_id)
             .or_else(|| d["devicePub"].as_str().and_then(parse_device_id))
     })
+}
+
+/// The live (unrevoked) connect grants on this device's share `svc`.
+fn live_share_grants(store: &Store, target: &Target) -> (Vec<(Hash, Grant)>, BTreeSet<Hash>) {
+    let revoked: BTreeSet<Hash> = store
+        .of_kind(Kind::Revoke)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Revoke { grant } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    let live = store
+        .of_kind(Kind::Grant)
+        .filter_map(|(h, s)| match &s.object {
+            Object::Grant(g) if g.verb == GrantVerb::Connect && &g.target == target && !revoked.contains(h) => {
+                Some((*h, g.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    (live, revoked)
+}
+
+/// `expose <port>` on a device with an access store: the port is a share.
+/// This device publishes `port-<port>` and grants connect on it to exactly
+/// `grantees` (every member when `--peer` names none), signing both with its
+/// own key; a live grant to anyone else on that share is revoked. Returns the
+/// number of objects written.
+pub(crate) fn share_port_in_store(
+    ps: &mut PersistentAccessStore,
+    self_dev: [u8; 32],
+    sign_device: impl Fn(&[u8]) -> Vec<u8>,
+    port: u16,
+    grantees: &[Grantee],
+) -> Result<usize> {
+    let self_pk = PublicKey::ed25519(self_dev);
+    let svc = format!("port-{port}");
+    let target = Target::Service(self_dev, svc.clone());
+    let (live, revoked) = live_share_grants(ps.store(), &target);
+    let mut n = 0usize;
+    record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port }, &mut n)?;
+    for (h, g) in &live {
+        if !grantees.contains(&g.from) {
+            record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+        }
+    }
+    for who in grantees {
+        if live.iter().any(|(_, g)| &g.from == who) {
+            continue;
+        }
+        // An object's hash leaves out the signature, so the same grant made
+        // again (expose, unexpose, expose) is the one its revoke names. The
+        // new one gets a distinct end, a century out.
+        // A device this one only paired is reached under that pairing (its
+        // newest live pair), and no longer than it; a member through its
+        // enrolment.
+        let now = now_utc_secs();
+        let under = match who {
+            Grantee::Device(d)
+                if !filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now)
+                    .contains(d) =>
+            {
+                filament_peerloop::access_gate::live_pair_of(ps.store(), ps.local_state(), self_dev, *d, now)
+            }
+            _ => None,
+        };
+        let mut grant = Grant {
+            from: who.clone(),
+            verb: GrantVerb::Connect,
+            target: target.clone(),
+            until: under.and_then(|(_, until)| until),
+            intro: under.map(|(pair, _)| pair),
+        };
+        let hash_of = |g: &Grant| Signed::sign(Object::Grant(g.clone()), self_pk.clone(), |_| Vec::new()).hash();
+        let mut end = now_utc_secs().saturating_add(100 * 365 * 86_400);
+        while revoked.contains(&hash_of(&grant)) {
+            grant.until = Some(end);
+            end += 1;
+        }
+        record_signed_object(ps, &self_pk, &sign_device, Object::Grant(grant), &mut n)?;
+    }
+    Ok(n)
+}
+
+/// `unexpose <port>` on a device with an access store: every live connect
+/// grant on the share is revoked (this device may revoke any grant on its own
+/// service). The publish stays, since no object retracts one; with no grant
+/// it opens nothing. Returns the number of grants revoked.
+pub(crate) fn unshare_port_in_store(
+    ps: &mut PersistentAccessStore,
+    self_dev: [u8; 32],
+    sign_device: impl Fn(&[u8]) -> Vec<u8>,
+    port: u16,
+) -> Result<usize> {
+    let self_pk = PublicKey::ed25519(self_dev);
+    let target = Target::Service(self_dev, format!("port-{port}"));
+    let (live, _) = live_share_grants(ps.store(), &target);
+    let mut n = 0usize;
+    for (h, _) in &live {
+        record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+    }
+    Ok(n)
+}
+
+/// The grantees `expose --peer` names: each name must resolve to a device key
+/// (no name is dropped), and no name means every member.
+pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+    let Some(names) = peers.filter(|p| !p.is_empty()) else {
+        return Ok(vec![Grantee::All]);
+    };
+    let mut out = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        match resolve_expose_peer_device_key(name) {
+            Some(k) if !out.contains(&Grantee::Device(k)) => out.push(Grantee::Device(k)),
+            Some(_) => {}
+            None => unknown.push(name.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        bail_usage!(
+            "expose --peer names no device this one knows the key of: {}. Pair with it first, or name it by its device key",
+            unknown.join(", ")
+        );
+    }
+    Ok(out)
+}
+
+/// Open this device's access store and its signing key for `expose` and
+/// `unexpose`, or `None` when there is no store (then `setup` migrates
+/// expose.json).
+pub(crate) fn open_store_for_share() -> Result<Option<(PersistentAccessStore, crate::overlay::Identity)>> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Ok(None);
+    }
+    let ps = PersistentAccessStore::open_with_verifier(&config_dir, Arc::new(OwnerVerifier::tunlion()))?;
+    let id = crate::overlay::load_identity().context("load the local device key")?;
+    Ok(Some((ps, id)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1571,13 +1629,24 @@ fn migrate_legacy_config_into_store(
         )?;
         match &binding.peers {
             Some(peers) if !peers.is_empty() => {
+                // An owner-proof grant counts only for a member of the mesh
+                // (enrolled, or joined by key); a peer that is only paired
+                // would get a grant that rests on nothing, so it is skipped
+                // and said.
+                let members = filament_peerloop::access_store::member_keys(
+                    ps.store(),
+                    Some(&self_dev),
+                    ps.local_state(),
+                    now_utc_secs(),
+                );
                 for peer in peers {
-                    if let Some(pk) = resolve_peer(peer) {
+                    if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
                         record_signed_object(
                             ps,
                             owner_pk,
                             &sign_owner,
                             Object::Grant(Grant {
+                                intro: None,
                                 from: Grantee::Device(pk),
                                 verb: GrantVerb::Connect,
                                 target: Target::Service(self_dev, svc.clone()),
@@ -1596,6 +1665,7 @@ fn migrate_legacy_config_into_store(
                     owner_pk,
                     &sign_owner,
                     Object::Grant(Grant {
+                        intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Connect,
                         target: Target::Service(self_dev, svc),
@@ -1617,6 +1687,7 @@ fn migrate_legacy_config_into_store(
             owner_pk,
             &sign_owner,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Route(prefix),
                 target: Target::Device(self_dev),
@@ -1854,6 +1925,7 @@ pub(crate) async fn setup_cmd(
             &genesis_pk,
             sign_phrase_fn,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),
                 target: Target::All,
@@ -2032,7 +2104,7 @@ pub(crate) async fn setup_cmd(
         }
         for (port, peer) in &migration.skipped_expose_peers {
             ui::say(&format!(
-                "  warning:  skipped unresolved expose peer '{peer}' for port {port}"
+                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh"
             ));
         }
         ui::say("  next: tunlion owner list");
@@ -3490,7 +3562,6 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => queue_pending(&config_dir, &build_pending_object(&action)?, json_output),
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
@@ -3590,6 +3661,12 @@ pub(crate) async fn pending_cmd(
                     "ok": true,
                     "batch_hash": bhash,
                     "items_confirmed": plan.items.len(),
+                    // Each item's name: what `revoke` and `unfreeze` name it by.
+                    "items": plan.items.iter().map(|it| json!({
+                        "kind": it.object.kind().name(),
+                        "summary": describe_object(&it.object),
+                        "name": hash_id(&Signed::item_name(&it.object, &signed.signer)),
+                    })).collect::<Vec<_>>(),
                     "needs_review": plan.needs_review,
                     "signer_alg": match signed.signer.alg {
                         Alg::Ed25519 => "ed25519",
@@ -4089,6 +4166,59 @@ mod tests {
     }
 
     #[test]
+    fn expose_on_a_store_shares_the_port_with_exactly_the_named_peers() {
+        let dir = TempDir::new("share");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let owner_pk = sk.public_key();
+        let (self_kp, self_dev) = gen_ed();
+        let (_a, alice) = gen_ed();
+        let (_b, bob) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
+        let genesis = Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [self_dev, alice, bob] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.record_heard(100).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        // Not explicit-only: the LAN rule would admit every member to a port
+        // on the overlay address. A relayed port is asked as localhost.
+        ps.update_local_settings(|ls| ls.explicit_only = Some(false)).unwrap();
+        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
+        let reach = |ps: &PersistentAccessStore, who: [u8; 32]| {
+            let me = device_id(&self_dev);
+            let listening = [(me.clone(), tunlion_access::Ports::Any)].into_iter().collect();
+            let b = bridge_store(ps.store(), Some(&self_dev), ps.local_state(), listening, BTreeMap::new(), Vec::new(), 100);
+            let eng = Engine::new(&b.objects, &b.local, &b.world, 100);
+            eng.decide(&me, &device_id(&who), &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(9090))).0
+        };
+        let alice_only = [Grantee::Device(alice)];
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "the named peer reaches the share");
+        assert!(!reach(&ps, bob), "a member it does not name does not");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &[Grantee::All]).unwrap();
+        assert!(reach(&ps, alice) && reach(&ps, bob), "no --peer shares with every member");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice));
+        assert!(!reach(&ps, bob), "narrowing the share revokes the wider grant");
+
+        assert_eq!(unshare_port_in_store(&mut ps, self_dev, sign, 9090).unwrap(), 1);
+        assert!(!reach(&ps, alice), "unexpose revokes the share");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "exposing again after unexpose shares again");
+        assert!(!reach(&ps, bob));
+    }
+
+    #[test]
     fn repair_store_recovers_valid_objects_and_restores_active_marker() {
         let dir = TempDir::new("repair");
         let phrase = RecoveryPhrase::generate().unwrap();
@@ -4323,17 +4453,23 @@ mod tests {
     }
 
     #[test]
-    fn pending_confirm_without_prompt_needs_rank2_for_enrolments() {
+    fn pending_confirm_without_prompt_never_signs_with_the_owner_device_key() {
+        // Every batch kind: the on-disk rank-1 key signs only with a person at
+        // the prompt. Unattended, only a passkey assertion or the phrase on
+        // stdin can confirm.
         let (_kp, me) = gen_ed();
-        let enrol = vec![BatchItem { queued_by: me, object: Object::Enrol { device: [1; 32], until: None } }];
-        let tag = vec![BatchItem {
-            queued_by: me,
-            object: Object::Tag { device: [1; 32], group: "g".into() },
-        }];
-        assert!(pending_confirm_allows_rank1(&enrol, true, false));
-        assert!(!pending_confirm_allows_rank1(&enrol, true, true));
-        assert!(!pending_confirm_allows_rank1(&enrol, false, true));
-        assert!(pending_confirm_allows_rank1(&tag, false, true));
+        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: "g".into() } }];
+        assert!(pending_confirm_allows_rank1(&tag, true, false));
+        assert!(!pending_confirm_allows_rank1(&tag, true, true));
+        assert!(!pending_confirm_allows_rank1(&tag, false, false));
+        assert!(!pending_confirm_allows_rank1(&tag, false, true));
+        // a removal that re-signs a kept freeze needs rank 2, even at the prompt
+        let keep = vec![
+            BatchItem { queued_by: me, object: Object::Remove { device: [1; 32] } },
+            BatchItem { queued_by: me, object: Object::Freeze { device: [2; 32] } },
+        ];
+        assert!(!pending_confirm_allows_rank1(&keep, true, false));
+        assert!(pending_confirm_allows_rank1(&keep[..1], true, false));
     }
 
     #[test]

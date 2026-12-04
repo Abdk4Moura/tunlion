@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 36);
+    assert_eq!(objs.len(), 37);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -238,6 +238,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         .insert(
             &sign_as(
                 Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Use(ObjVerb::Folders),
                     target: Target::Device(pop),
@@ -440,13 +441,26 @@ fn parse_prefix(cidr: &str) -> Prefix {
     Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
 }
 
+thread_local! {
+    /// The row's own mesh: the model's "M" is the mesh the row's genesis
+    /// roots, whose id is the owner fingerprint (what `bridge_store` calls
+    /// `own_mesh`). Any other mesh name is a linked mesh.
+    static OWN_MESH: std::cell::Cell<Option<Hash>> = const { std::cell::Cell::new(None) };
+}
+
 fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
-        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        "mesh" => {
+            let name = a[1].as_str().unwrap();
+            match OWN_MESH.with(|m| m.get()) {
+                Some(own) if name == "M" => Grantee::Mesh(own),
+                _ => Grantee::Mesh(model_hash(name)),
+            }
+        }
         other => panic!("unexpected grantee {other}"),
     }
 }
@@ -473,7 +487,12 @@ fn parse_grant(a: &[Json]) -> Grant {
         _ if v.starts_with("route:") => GrantVerb::Route(parse_prefix(&v["route:".len()..])),
         _ => GrantVerb::Use(parse_obj_verb(v)),
     };
+    // ("grant", frm, verb, tgt, until, intro, s): made under the pair
+    // `intro`, named by its hash. A pair the wire cannot carry (signed by a
+    // device other than its target) names a hash no store holds.
+    let intro = (a.len() == 7).then(|| build_model_signed(&a[5]).map_or([0xEE; 32], |p| p.hash()));
     Grant {
+        intro,
         from: parse_grantee(&a[1]),
         verb,
         target: parse_target(&a[3]),
@@ -736,6 +755,7 @@ fn access_vectors_replay_through_bridge_store() {
             .expect("row has genesis");
         let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
         let root = owner_fingerprint(&gen_pk);
+        OWN_MESH.with(|m| m.set(Some(root)));
 
         let raws: Vec<Vec<u8>> = objs
             .iter()
@@ -783,6 +803,10 @@ fn access_vectors_replay_through_bridge_store() {
             "connect" => match &q[3] {
                 Json::String(s) => Ask::Connect(Service::Named(s.clone())),
                 Json::Number(n) => Ask::Connect(Service::Port(n.as_u64().unwrap() as u16)),
+                // ["lo", port]: a port on the target's loopback.
+                Json::Array(a) if a.first().and_then(Json::as_str) == Some("lo") => {
+                    Ask::Connect(Service::Loopback(a[1].as_u64().unwrap() as u16))
+                }
                 other => panic!("unexpected connect arg {other}"),
             },
             "route" => Ask::Route(q[3].as_str().unwrap().parse().unwrap()),
@@ -819,12 +843,60 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 322, "expected all 322 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 29, "expected 29 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 34, "expected 34 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
+}
+
+const HISTORY_VECTORS: &str = include_str!("../../../proofs/history_vectors.json");
+
+/// Replays every history view the model decided (`proofs/history_vectors.json`):
+/// which entries count, and the alert, for each store a thief can leave
+/// against each held head.
+#[test]
+fn history_views_match_the_model() {
+    use filament_peerloop::access_store::history_view;
+    use tunlion_objects::chain::{Head, Link};
+    let d: Json = serde_json::from_str(HISTORY_VECTORS).unwrap();
+    let zero = d["zero"].as_str().unwrap().to_string();
+    let h32 = |s: &str| -> Hash {
+        if s == zero {
+            [0; 32]
+        } else {
+            Sha256::digest(s.as_bytes()).as_slice().try_into().unwrap()
+        }
+    };
+    let cases = d["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 880);
+    for (n, c) in cases.iter().enumerate() {
+        let mut links: Vec<Link> = c["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| Link {
+                seq: e[0].as_u64().unwrap(),
+                prev: h32(e[1].as_str().unwrap()),
+                hash: h32(e[2].as_str().unwrap()),
+            })
+            .collect();
+        links.sort_by_key(|l| (l.seq, l.hash));
+        let held = c["held"].as_array().map(|h| Head { len: h[0].as_u64().unwrap(), hash: h32(h[1].as_str().unwrap()) });
+        let v = history_view(&links, held);
+        assert_eq!(v.counted.len() as u64, c["counted"].as_u64().unwrap(), "case {n}: {c}");
+        let want_entries: Vec<(u64, Hash)> = c["counted_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e[0].as_u64().unwrap(), h32(e[1].as_str().unwrap())))
+            .collect();
+        let got_entries: Vec<(u64, Hash)> = v.counted.iter().map(|&i| (links[i].seq, links[i].hash)).collect();
+        assert_eq!(got_entries, want_entries, "case {n}: the counted entries are the model's, not only as many");
+        let want = c["alert"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap()));
+        assert_eq!(v.alert.map(|(k, s)| (k.to_string(), s)), want, "case {n}: {c}");
+    }
 }

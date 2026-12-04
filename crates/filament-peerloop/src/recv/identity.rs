@@ -209,8 +209,9 @@ impl IdentityService {
         pid: &str,
         v: &Value,
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> bool {
-        let Some(cert) = self.verify_identity_expose(conn, pid, v, identity_nonces) else {
+        let Some(cert) = self.verify_identity_expose(conn, pid, v, identity_nonces, link_fps) else {
             return false;
         };
         let petname = conn.link(pid).map(|l| l.name.clone()).unwrap_or_default();
@@ -229,9 +230,10 @@ impl IdentityService {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert> {
         let own_dpub = self.overlay.public_key_bytes().ok();
-        match verify_expose(conn, pid, v, identity_nonces, own_dpub) {
+        match verify_expose(conn, pid, v, identity_nonces, own_dpub, link_fps) {
             Ok(cert) => Some(cert),
             Err(why) => {
                 self.reject_expose(pid, why);
@@ -285,7 +287,15 @@ impl IdentityService {
     }
 
     /// Answer a challenge addressed to us, proving device-key possession.
-    pub async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
+    /// `link_fps`: the DTLS fingerprints of the link the challenge came on,
+    /// read from our own link (never from the frame). A device with no owner
+    /// can answer only with them: its proof is bound to that link.
+    pub async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    ) {
         let nonce_hex = v["nonce"].as_str().unwrap_or_default();
         let recv_dpub_hex = v["receiver_device_pub"].as_str().unwrap_or_default();
         let (Ok(nonce_bytes), Ok(recv_dpub_bytes)) =
@@ -313,14 +323,16 @@ impl IdentityService {
             }
         }
         let Some(local_cert) = self.local_device_cert() else {
-            let msg =
-                "identity challenge NOT answered: this device holds no certificate for its own key";
             if self.store.has_identity() {
-                self.log.say(msg);
-            } else {
-                self.log.debug(msg);
+                self.log.say(
+                    "identity challenge NOT answered: this device holds no certificate for its own key",
+                );
+                Self::say_identity_unavailable(t, nonce_hex).await;
+                return;
             }
-            Self::say_identity_unavailable(t, nonce_hex).await;
+            // No owner: prove the device key as a browser does, with a
+            // self-certificate on a proof bound to this link.
+            self.answer_with_self_cert(t, nonce_hex, &nonce_arr, &recv_dpub_arr, link_fps).await;
             return;
         };
         match self.overlay.public_key_bytes() {
@@ -352,6 +364,41 @@ impl IdentityService {
         } else {
             self.log
                 .debug("identity challenge NOT answered: possession signing failed");
+        }
+    }
+
+    /// Answer a challenge with this device's self-certificate, bound to the
+    /// link's DTLS fingerprints (`0x03`), as a browser does. Without the
+    /// fingerprints there is no such proof: identity-unavailable.
+    async fn answer_with_self_cert(
+        &self,
+        t: &Arc<dyn Transport>,
+        nonce_hex: &str,
+        nonce: &[u8; 32],
+        receiver: &[u8; 32],
+        link_fps: Option<(String, String)>,
+    ) {
+        let (Some((ours, theirs)), Ok(kp)) = (link_fps, self.overlay.keypair()) else {
+            self.log.debug("identity challenge NOT answered: no link-bound proof is possible here");
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let Ok(cert) = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS) else {
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let msg = link_possession_message(nonce, &ours, &theirs, &cert, receiver);
+        let Ok(sig) = self.overlay.sign(&msg) else {
+            Self::say_identity_unavailable(t, nonce_hex).await;
+            return;
+        };
+        let mut payload = expose_answer(nonce, &cert, &sig);
+        payload["binding_type"] = json!(0x03);
+        match t.send_control(&payload).await {
+            Ok(()) => self.log.debug("identity challenge answered with this device's self-certificate"),
+            Err(e) => self.log.say(&format!(
+                "l2: identity-expose could NOT be sent ({e}); the challenger will see no proof"
+            )),
         }
     }
 
@@ -559,6 +606,9 @@ impl IdentityService {
 /// the CLI always did. Free-standing so a caller that only needs the cert (the
 /// CLI's one-shot commands) does not construct an IdentityService and thereby
 /// reset its drop-once state.
+/// How long a self-certificate made for one proof lives.
+pub const SELF_CERT_TTL_SECS: u64 = 24 * 3600;
+
 pub fn local_device_cert(
     store: &DeviceStore,
     overlay: &OverlayKey,
@@ -597,14 +647,39 @@ pub struct ExposeRecord {
 
 /// Check an identity-expose against the challenge held for link `pid`: the
 /// certificate it proves, or why it is dropped. `own_dpub` is this device's
-/// key (None when it has none). Pure: reads the held nonce and the link,
-/// writes nothing.
+/// key (None when it has none). `link_fps` are the DTLS fingerprints of the
+/// link (ours, theirs), which a `0x03` proof signs. Pure: reads the held
+/// nonce and the link, writes nothing.
 pub fn verify_expose(
     conn: &Conn,
     pid: &str,
     v: &Value,
     identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     own_dpub: Option<[u8; 32]>,
+    link_fps: Option<(&str, &str)>,
+) -> std::result::Result<DeviceCert, &'static str> {
+    let Some((held_nonce, _ts, _held_recv_dpub)) = identity_nonces.get(pid) else {
+        return Err("no challenge is held for this link (proof arrived on a different link?)");
+    };
+    let cert = check_expose(v, held_nonce, own_dpub, link_fps)?;
+    // A fleet-admitted sibling link may only be proven by the key it was
+    // admitted on. Checked before anything is stored or changed.
+    if admitted_as_another_device(conn, pid, &cert) {
+        return Err("the certificate names a different device than the sibling admitted on this link");
+    }
+    Ok(cert)
+}
+
+/// Check one identity-expose answer to the challenge `held_nonce`: the
+/// certificate (its own signature and lifetime; a browser's is a
+/// self-certificate, which names a key and grants nothing), and the
+/// possession signature over the nonce (`0x02`) or over the nonce and both
+/// DTLS fingerprints of the link (`0x03`, `link_fps` = ours, theirs). Pure.
+pub fn check_expose(
+    v: &Value,
+    held_nonce: &[u8; 32],
+    own_dpub: Option<[u8; 32]>,
+    link_fps: Option<(&str, &str)>,
 ) -> std::result::Result<DeviceCert, &'static str> {
     let nonce_hex = v["nonce"].as_str().unwrap_or_default();
     let Ok(nonce_bytes) = hex::decode(nonce_hex) else {
@@ -615,9 +690,6 @@ pub fn verify_expose(
     }
     let mut nonce_arr = [0u8; 32];
     nonce_arr.copy_from_slice(&nonce_bytes);
-    let Some((held_nonce, _ts, _held_recv_dpub)) = identity_nonces.get(pid) else {
-        return Err("no challenge is held for this link (proof arrived on a different link?)");
-    };
     if held_nonce != &nonce_arr {
         return Err("nonce does not match the one held for this link");
     }
@@ -644,17 +716,26 @@ pub fn verify_expose(
     let Some(own_dpub) = own_dpub else {
         return Err("this device has no overlay key");
     };
-    let msg = possession_message(&nonce_arr, &cert, &own_dpub);
+    let msg = match v.get("binding_type").and_then(|b| b.as_u64()) {
+        None | Some(0x02) => possession_message(&nonce_arr, &cert, &own_dpub),
+        Some(0x03) => {
+            let Some((ours, theirs)) = link_fps else {
+                return Err("a link-bound proof on a link whose fingerprints are not known");
+            };
+            link_possession_message(&nonce_arr, ours, theirs, &cert, &own_dpub)
+        }
+        Some(_) => return Err("unknown binding type"),
+    };
+    // A self-certificate (a browser's, or a device with no owner) names a key
+    // and nothing else: it counts only as a proof bound to this link.
+    if cert.is_self_cert() && v.get("binding_type").and_then(|b| b.as_u64()) != Some(0x03) {
+        return Err("a self-certificate proves its key only on a link-bound proof");
+    }
     if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_err() {
         return Err("possession signature does not verify");
     }
     if cert.device_pub == own_dpub {
         return Err("reflection: the certificate is this device's own");
-    }
-    // A fleet-admitted sibling link may only be proven by the key it was
-    // admitted on. Checked before anything is stored or changed.
-    if admitted_as_another_device(conn, pid, &cert) {
-        return Err("the certificate names a different device than the sibling admitted on this link");
     }
     Ok(cert)
 }
@@ -687,6 +768,31 @@ pub fn possession_message(
     filament_id::possession_msg(
         0x02,
         nonce,
+        scope,
+        &caps_d,
+        &chash,
+        &cert.device_pub,
+        receiver_dpub,
+    )
+}
+
+/// The possession message a `0x03` (link) proof signs: as `0x02`, with the
+/// nonce replaced by [`filament_id::link_binding`] of the link's two DTLS
+/// fingerprints and the nonce, so the proof holds only on the link whose
+/// DTLS handshake both ends ran. A browser device key proves itself this way.
+pub fn link_possession_message(
+    nonce: &[u8; 32],
+    fp_a: &str,
+    fp_b: &str,
+    cert: &DeviceCert,
+    receiver_dpub: &[u8; 32],
+) -> Vec<u8> {
+    let scope = IntroScope::User.to_byte();
+    let caps_d = filament_id::caps_digest("transfer");
+    let chash = filament_id::cert_hash(cert);
+    filament_id::possession_msg(
+        0x03,
+        &filament_id::link_binding(fp_a, fp_b, nonce),
         scope,
         &caps_d,
         &chash,
@@ -759,10 +865,9 @@ pub fn say_pin_outcome(rec: &ExposeRecord, petname: &str, log: &dyn LogSink) {
     match &rec.pinned {
         None => {}
         Some(Ok(())) => log.say(&format!(
-            "  {} first identity for '{}' pinned; `tunlion demote {} --to cut` can now reach it",
+            "  {} first identity for '{}' pinned; a freeze with owner proof (`tunlion freeze`) can now reach it",
             log.paint(Tone::Ok, log.glyph_ok()),
             petname,
-            petname
         )),
         Some(Err(e)) => log.caution(
             &format!("'{petname}' is paired but not certified"),
@@ -793,6 +898,107 @@ fn short_duration(secs: u64) -> String {
 mod tests {
     use super::*;
     use crate::host::{Level, VecLog};
+
+    const BROWSER_KEY: &str = include_str!("../../../../proofs/browser_key_vectors.json");
+
+    /// The browser key vector: its self-certificate, the expose frame it sends
+    /// for the vector's challenge, the daemon key it answers and the link's
+    /// fingerprints (daemon, browser).
+    fn browser_expose() -> (DeviceCert, Value, [u8; 32], [u8; 32], String, String) {
+        let d: Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let cert = DeviceCert::from_json(&d["cert"]).unwrap();
+        let nonce: [u8; 32] = hex::decode(d["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let receiver: [u8; 32] =
+            hex::decode(d["receiver_device_pub"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let v = json!({
+            "type": "identity-expose",
+            "v": 2,
+            "binding_type": 3,
+            "nonce": hex::encode(nonce),
+            "cert": d["cert"].clone(),
+            "possession_sig": d["possession_sig"].clone(),
+        });
+        let fp = |k: &str| d[k].as_str().unwrap().to_string();
+        (cert, v, nonce, receiver, fp("fp_daemon"), fp("fp_browser"))
+    }
+
+    #[test]
+    fn the_link_bound_possession_message_is_the_vector() {
+        let d: Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let (cert, _, nonce, receiver, daemon, browser) = browser_expose();
+        // The browser sends its fingerprint lowercased; the binding does not care.
+        let binding = filament_id::link_binding(&browser.to_lowercase(), &daemon, &nonce);
+        assert_eq!(hex::encode(binding), d["link_binding"].as_str().unwrap());
+        assert_eq!(filament_id::link_binding(&daemon, &browser, &nonce), binding, "order-independent");
+        let msg = link_possession_message(&nonce, &daemon, &browser, &cert, &receiver);
+        assert_eq!(hex::encode(msg), d["possession_message"].as_str().unwrap());
+        assert_eq!(cert.device_pub, cert.user_pub, "a browser key travels as a self-certificate");
+    }
+
+    #[tokio::test]
+    async fn a_link_bound_proof_holds_only_on_the_link_it_names() {
+        use crate::shell_gate::link_fixture::{conn_with, link, StoreHost, PID};
+        let (cert, v, nonce, receiver, daemon, browser) = browser_expose();
+        let dir = std::env::temp_dir().join(format!("fil-id-link-{}-{}", std::process::id(), line!()));
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(StoreHost { dir: dir.clone(), me: receiver });
+        let (conn, _far) = conn_with(host.clone(), link(host, None, None)).await;
+        let mut nonces = HashMap::new();
+        nonces.insert(PID.to_string(), (nonce, Instant::now(), receiver));
+        let on = |fps: Option<(&str, &str)>, v: &Value| verify_expose(&conn, PID, v, &nonces, Some(receiver), fps);
+
+        let proven = on(Some((&daemon, &browser)), &v).expect("the link it was made on");
+        assert_eq!(proven.device_pub, cert.device_pub);
+        assert!(on(Some((&browser, &daemon)), &v).is_ok(), "either end's order");
+        let other = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:88";
+        assert_eq!(
+            on(Some((other, &browser)), &v).unwrap_err(),
+            "possession signature does not verify",
+            "another link's fingerprints"
+        );
+        assert!(on(None, &v).is_err(), "a link whose fingerprints are unknown proves nothing");
+        let mut as_nonce = v.clone();
+        as_nonce["binding_type"] = json!(2);
+        assert!(on(Some((&daemon, &browser)), &as_nonce).is_err(), "the signature is not a nonce-only proof");
+        let mut unknown = v.clone();
+        unknown["binding_type"] = json!(9);
+        assert_eq!(on(Some((&daemon, &browser)), &unknown).unwrap_err(), "unknown binding type");
+        // Another challenge (nonce) on the same link: refused.
+        nonces.insert(PID.to_string(), ([9u8; 32], Instant::now(), receiver));
+        assert!(verify_expose(&conn, PID, &v, &nonces, Some(receiver), Some((&daemon, &browser))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device with no owner proves its key as a browser does: a
+    /// self-certificate, on a proof bound to the link. A nonce-only proof with
+    /// it is refused, and it never chains to an owner.
+    #[test]
+    fn a_device_without_an_owner_proves_its_key_only_on_the_link() {
+        let root = std::env::temp_dir().join(format!("fil-id-self-{}-{}", std::process::id(), line!()));
+        let key = OverlayKey::new(root.join("overlay.ed25519"));
+        let kp = key.keypair().unwrap();
+        let cert = DeviceCert::self_certify(&kp, now_secs(), SELF_CERT_TTL_SECS).unwrap();
+        assert!(cert.is_self_cert() && cert.verify(now_secs()).is_ok());
+        assert_eq!(cert.device_pub, key.public_key_bytes().unwrap());
+        let (nonce, receiver) = ([7u8; 32], [8u8; 32]);
+        let (a, b) = ("AA:BB", "CC:DD");
+        let frame = |binding: u64, msg: Vec<u8>| {
+            let mut v = expose_answer(&nonce, &cert, &key.sign(&msg).unwrap());
+            v["binding_type"] = json!(binding);
+            v
+        };
+        let linked = frame(3, link_possession_message(&nonce, a, b, &cert, &receiver));
+        let proven = check_expose(&linked, &nonce, Some(receiver), Some((b, a))).expect("link-bound");
+        assert_eq!(proven.device_pub, cert.device_pub);
+        let bare = frame(2, possession_message(&nonce, &cert, &receiver));
+        assert_eq!(
+            check_expose(&bare, &nonce, Some(receiver), Some((a, b))).unwrap_err(),
+            "a self-certificate proves its key only on a link-bound proof"
+        );
+        // Denied: it is no owner's certificate.
+        let owner = UserKey::from_seed(&[3u8; 32]).unwrap();
+        assert!(cert.verify_chain(&owner.public_key_bytes(), now_secs()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
         IdentityService::new(

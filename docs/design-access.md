@@ -60,7 +60,9 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
 - **Lifetimes are first-class.** Every introduction, grant, mesh, service and
   key has one: a duration, an absolute date and time (stored absolutely, shown
   in local time), or "until revoked". When something ends, what rests on it
-  ends. A grant ends with the introduction or enrolment it rests on. Anything
+  ends. A grant ends with the introduction or enrolment it rests on. A grant
+  belongs to the introduction it was made under: a new introduction starts
+  with nothing and never revives an older grant. Anything
   signed with owner proof ends with the mesh. A mesh ending does not end a
   device's own pairs and grants (device layer).
 
@@ -89,7 +91,19 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
    your mesh it works like a home LAN: anything listening on `tunlion0` is
-   reachable by a device you **enrolled with owner proof**. A key-joined device
+   reachable by a device you **enrolled with owner proof**. That covers
+   listeners on the device's overlay address or on all interfaces, **never
+   localhost**: a service bound only to `127.0.0.1` or `::1` is reached only
+   when it is explicitly shared (a published service and a grant naming it),
+   and that includes a `forward` to a loopback target. A port the device
+   relays from its overlay address to such a service (`tl expose`) is the same
+   question: `expose <port> --peer a,b` publishes the port and grants exactly
+   the devices it names (every member when it names none), and `unexpose`
+   revokes those grants. The one exception: a
+   device that may open a shell there (a shell grant, or a passkey exception
+   for shell, with the same end) may also connect to its localhost ports,
+   since a shell already reaches every one of them; a frozen device, or one
+   the never switch shuts out of shell, gets nothing. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
    device can switch to "only what I explicitly expose", and **owner devices
    default to it** (so even ssh to an owner device over the mesh needs
@@ -583,8 +597,9 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - `tl skill install` writes an agent skill generated from the same source, so
   it never drifts.
 - Every error names the next command to run.
-- Owner actions: an agent queues them (`tl pending add …`, or any owner command
-  with `--queue`), and the human confirms with one passkey tap. Agents never
+- Owner actions: an agent queues them (any owner command run with `--json`,
+  `--yes` or no terminal queues instead of signing, and exits 17), and the
+  human confirms with one passkey tap (`tl pending confirm`). Agents never
   hold owner proof.
 
 ## 12. Hubs, local data, browser, self-hosting
@@ -596,8 +611,12 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - **Local data:** keys in the OS key store where free (Keychain, DPAPI, Secret
   Service), otherwise owner-only files. The phrase is never stored. History is
   metadata only. No telemetry. Disk encryption is the OS's job.
-- **Browser:** pairs, sends and receives files, opens a shell into devices that
-  allow it, approves requests, performs owner actions with a passkey, and opens
+- **Browser:** a device with a key (a non-extractable WebCrypto key, proven on
+  every link; CONTRACT.md "Browser device keys"). Non-extractable means the key
+  cannot be copied out, not that it cannot be used: any script running on the
+  app's origin can sign with it while a tab is open, so that origin serves no
+  user content and no third-party scripts. It pairs, sends and receives
+  files, opens a shell into devices that allow it, approves requests, performs owner actions with a passkey, and opens
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
@@ -653,7 +672,7 @@ verify path.
 | `KeyRevoke` | owner proof | key ID |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
-| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
+| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
 | `Revoke` | grant signer, target, or owner proof | grant hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` | passkey or phrase | device, subject, verb, until |
@@ -693,7 +712,10 @@ engine:
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
-  - history chains;
+  - history chains, and the local history view (what of a device's history
+    counts here: a chain walked by `prev` with the held head on it; on a fork,
+    a break or a lost head, nothing counts), replayed from
+    `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;

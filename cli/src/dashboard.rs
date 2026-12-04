@@ -316,24 +316,6 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
     };
     let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     Ok(match verb {
-        "grant" => { let (d, c) = (device()?, cap()?); [v(&["grant"]), vec![d, c], v(&["-y"])].concat() }
-        "revoke-cap" => { let (d, c) = (device()?, cap()?); [v(&["revoke"]), vec![d, c], v(&["-y"])].concat() }
-        "cut" => [v(&["demote"]), vec![device()?], v(&["--to", "cut", "-y"])].concat(),
-        "restore" => [v(&["promote"]), vec![device()?], v(&["-y"])].concat(),
-        // The ladder: one step, or `to` a named rung.
-        "promote" | "demote" => {
-            let d = device()?;
-            let to = opt(&a.to);
-            let mut argv = [vec![verb.to_string()], vec![d]].concat();
-            if !to.is_empty() {
-                let Some(r) = crate::ladder::Rung::parse(&to) else {
-                    return Err("Pick a rung: cut, paired, device or shell.".to_string());
-                };
-                argv.extend(v(&["--to", r.word()]));
-            }
-            argv.push("-y".to_string());
-            argv
-        }
         "forget" => [v(&["devices", "forget"]), vec![device()?], v(&["-y"])].concat(),
         "approve" => {
             let (i, c, dur) = (id()?, cap()?, opt(&a.for_));
@@ -352,21 +334,6 @@ pub(crate) fn action_argv(a: &api::ActRequest, is_known: &dyn Fn(&str) -> bool) 
         }
         "deny" => [v(&["requests", "deny"]), vec![id()?], v(&["-y"])].concat(),
         // Set when a device's access here ends ("Extend 7 days", "Ends").
-        // `for` is a duration or `never`; the CLI applies an earlier end at
-        // once and decides whether a later one needs consent.
-        "extend" => {
-            let (d, c, dur) = (device()?, cap()?, opt(&a.for_));
-            // `never` (no end) only with the page's explicit confirm, as
-            // for approve.
-            if dur == "never" {
-                if a.confirm != Some(true) {
-                    return Err("No end needs confirming: confirm it on the page.".to_string());
-                }
-            } else if !valid_duration(&dur) {
-                return Err("Pick when it ends: for example 1d or 7d, or never.".to_string());
-            }
-            [v(&["grant"]), vec![d, c], v(&["--for"]), vec![dur], v(&["-y"])].concat()
-        }
         // An invitation is named by its listed id (12 hex digits), never by a
         // free-form string, so nothing the page sends can become a flag. The
         // CLI then refuses an id that is not outstanding.
@@ -490,11 +457,11 @@ fn clean_text_keep_all(s: &str) -> String {
     out
 }
 
-async fn state_json() -> api::State<Value, Value, Value, Value> {
+async fn state_json() -> api::State<Value, Value, Value> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
-    let perms: Vec<Value> = crate::device_perms::all_device_perms(now).iter().map(crate::device_perms::to_json).collect();
+    let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
     let pending = crate::ctl::try_list_pending().await;
     let requests: Vec<api::Ask> = pending
         .as_ref()
@@ -511,7 +478,6 @@ async fn state_json() -> api::State<Value, Value, Value, Value> {
         devices,
         history: daemon_log_tail(300),
         invitations: crate::armed::outstanding().iter().map(|o| o.to_json()).collect(),
-        ladder: crate::ladder::dashboard_ladder(),
         me: api::Me {
             identity: crate::identity_flow::has_identity(),
             name: crate::display_name(),
@@ -1330,12 +1296,10 @@ mod tests {
     #[test]
     fn actions_take_only_known_devices_and_shaped_values() {
         let known = |n: &str| n == "laptop" || n == "web-vps";
-        let a = act(json!({"device": "laptop", "cap": "shell"}), "grant", &known).unwrap();
-        assert_eq!(a, ["grant", "laptop", "shell", "-y"]);
-        assert!(act(json!({"device": "--all", "cap": "shell"}), "grant", &known).is_err());
-        assert!(act(json!({"device": "nobody", "cap": "shell"}), "grant", &known).is_err());
-        assert!(act(json!({"device": "laptop", "cap": "--yes"}), "grant", &known).is_err());
-        assert!(act(json!({"device": "laptop", "cap": "shell; rm -rf /"}), "grant", &known).is_err());
+        // Grants are signed objects now, never a dashboard argv.
+        for verb in ["grant", "revoke-cap", "extend", "cut", "restore", "promote", "demote"] {
+            assert!(act(json!({"device": "laptop", "cap": "shell", "for": "7d"}), verb, &known).is_err(), "{verb}");
+        }
         assert!(act(json!({}), "reset", &known).is_err());
         let a = act(json!({"id": 3, "cap": "shell", "for": "1d"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "1d", "-y"]);
@@ -1351,33 +1315,6 @@ mod tests {
         let a = act(json!({"id": 3, "cap": "shell", "for": "2w"}), "approve", &known).unwrap();
         assert_eq!(a, ["requests", "approve", "3", "--allow", "shell", "--for", "2w", "-y"]);
         assert!(act(json!({"id": "3", "cap": "shell", "for": "1d"}), "approve", &known).is_err());
-        assert_eq!(
-            act(json!({"device": "laptop", "cap": "shell", "for": "7d"}), "extend", &known).unwrap(),
-            ["grant", "laptop", "shell", "--for", "7d", "-y"]
-        );
-        // No end needs the page's explicit confirm here too, as for approve.
-        assert!(act(json!({"device": "laptop", "cap": "shell", "for": "never"}), "extend", &known).is_err());
-        assert_eq!(
-            act(json!({"device": "laptop", "cap": "shell", "for": "never", "confirm": true}), "extend", &known).unwrap(),
-            ["grant", "laptop", "shell", "--for", "never", "-y"]
-        );
-        for bad in [
-            json!({"device": "laptop", "cap": "shell", "for": "forever"}),
-            json!({"device": "laptop", "cap": "shell", "for": "--on"}),
-            json!({"device": "laptop", "cap": "shell"}),
-            json!({"device": "nobody", "cap": "shell", "for": "1d"}),
-            json!({"device": "laptop", "cap": "--tag", "for": "1d"}),
-        ] {
-            assert!(act(bad.clone(), "extend", &known).is_err(), "{bad}");
-        }
-        assert_eq!(act(json!({"device": "web-vps"}), "cut", &known).unwrap(), ["demote", "web-vps", "--to", "cut", "-y"]);
-        assert_eq!(act(json!({"device": "laptop"}), "promote", &known).unwrap(), ["promote", "laptop", "-y"]);
-        assert_eq!(
-            act(json!({"device": "laptop", "to": "cut"}), "demote", &known).unwrap(),
-            ["demote", "laptop", "--to", "cut", "-y"]
-        );
-        assert!(act(json!({"device": "laptop", "to": "--json"}), "promote", &known).is_err());
-        assert!(act(json!({"device": "nobody"}), "promote", &known).is_err());
         assert_eq!(
             act(json!({"invite": "0123456789ab"}), "withdraw", &known).unwrap(),
             ["add", "--withdraw", "0123456789ab", "-y"]

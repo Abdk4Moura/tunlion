@@ -37,6 +37,9 @@ pub struct Store {
     /// Every kind each credential key was added as.
     credentials: BTreeMap<PublicKey, BTreeSet<CredKind>>,
     authkeys: BTreeMap<KeyId, Vec<[u8; 32]>>,
+    /// Each batch item's name ([`Signed::item_name`]): the batch and the
+    /// item's index in it.
+    items: BTreeMap<Hash, (Hash, usize)>,
 }
 
 impl Store {
@@ -48,6 +51,7 @@ impl Store {
             by_ref: BTreeMap::new(),
             credentials: BTreeMap::new(),
             authkeys: BTreeMap::new(),
+            items: BTreeMap::new(),
         }
     }
 
@@ -143,6 +147,11 @@ impl Store {
                 self.credentials.entry(cred.key.clone()).or_default().insert(cred.kind);
             }
             Object::AuthKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
+            Object::Batch { items } => {
+                for (i, it) in items.iter().enumerate() {
+                    self.items.entry(Signed::item_name(&it.object, &s.signer)).or_insert((h, i));
+                }
+            }
             _ => {}
         }
         self.objects.insert(h, s);
@@ -159,6 +168,22 @@ impl Store {
     }
     pub fn get(&self, h: &Hash) -> Option<&Signed> {
         self.objects.get(h)
+    }
+
+    /// The object named `h` and its signer: a held object, or an item of a
+    /// held batch by its item name. A batch item counts as signed by the
+    /// batch's signer, so a revoke or an unfreeze names it the same way it
+    /// names an object signed on its own.
+    pub fn named(&self, h: &Hash) -> Option<(&Object, &PublicKey)> {
+        if let Some(s) = self.objects.get(h) {
+            return Some((&s.object, &s.signer));
+        }
+        let (b, i) = self.items.get(h)?;
+        let s = &self.objects[b];
+        match &s.object {
+            Object::Batch { items } => Some((&items[*i].object, &s.signer)),
+            _ => None,
+        }
     }
 
     /// Every object, in hash order.

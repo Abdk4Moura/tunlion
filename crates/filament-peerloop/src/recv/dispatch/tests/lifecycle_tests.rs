@@ -27,7 +27,6 @@ async fn invalid_receive_with(
         None,
         false,
         None,
-        ShellPolicy::Granted,
         None,
         false,
         filament_transport::TransportContext::default(),
@@ -97,6 +96,7 @@ fn empty_recv_state() -> RecvState {
         ever_received: false,
         pending: Default::default(),
         pending_proven: Arc::new(Mutex::new(HashMap::new())),
+        ready_withheld: Default::default(),
         question_open: Arc::new(AtomicBool::new(false)),
         question_shown: Instant::now(),
         recv_pending_offers: HashMap::new(),
@@ -485,6 +485,7 @@ fn sync_server(
         dry_run: false,
         stream,
         max_record_bytes: crate::sync::MAX_SYNC_RECORD_BYTES,
+        recheck: None,
         finalization_gate: None,
         staging_gate: None,
     })

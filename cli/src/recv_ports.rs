@@ -10,8 +10,6 @@
 //! implementations are linked; the adapter has no separate server feature.
 
 use crate::l2;
-use crate::recv_cmd::park_on_deny;
-use crate::ShellPolicy;
 use crate::{enqueue_if_requestable, identity, refusal};
 use crate::{shell_argv, shell_root_note, spawn_session_pumps};
 use anyhow::{Context, Result};
@@ -38,7 +36,6 @@ use filament_peerloop::recv::IncomingFile;
 use filament_peerloop::recv::MeshTunnel;
 use filament_peerloop::session::Session;
 use filament_peerloop::shell::ShellHost;
-use filament_peerloop::shell_gate::PeerAuthz;
 use filament_proto as protocol;
 use filament_signal::Client as SignalClient;
 use filament_transport::net::{Ev, Transport};
@@ -191,7 +188,6 @@ impl PtyBackend for CliPty {
             spec.argv,
             *guard,
             spec.device_pub,
-            spec.admitted_via_ceiling,
             spec.terminal_scope,
             spec.access_cut,
         )
@@ -279,8 +275,13 @@ impl RecvIdentity for CliRecv {
             .issue_proven_challenge_and_hold(conn, pid, t, pending_proven, identity_nonces)
             .await
     }
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
-        self.identity().respond_to_identity_challenge(t, v).await
+    async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    ) {
+        self.identity().respond_to_identity_challenge(t, v, link_fps).await
     }
     fn verify_identity_expose(
         &self,
@@ -288,9 +289,10 @@ impl RecvIdentity for CliRecv {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<identity::DeviceCert> {
         self.identity()
-            .verify_identity_expose(conn, pid, v, identity_nonces)
+            .verify_identity_expose(conn, pid, v, identity_nonces, link_fps)
     }
     fn record_exposed_identity(
         &self,
@@ -396,17 +398,6 @@ impl RecvIdentity for CliRecv {
             now,
         )
     }
-    fn verify_and_store_fleet_grants(
-        &self,
-        blob: &Value,
-        owner_pub: &[u8; 32],
-        device_pub: &[u8; 32],
-        now: u64,
-    ) -> Result<filament_cap::fleet_grants::GrantSetJudgement> {
-        self.identity
-            .store()
-            .verify_and_store_fleet_grants(blob, owner_pub, device_pub, now)
-    }
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -459,7 +450,7 @@ impl RecvStore for CliRecv {
         crate::device_view::devices_touch(name, v6, v4)
     }
     fn devices_remove(&self, name: &str) -> Result<()> {
-        crate::device_caps::devices_remove(name)
+        crate::devices_store::store().devices_remove(name)
     }
     fn devices_store(&self, name: &str, secret: &str) -> Result<String> {
         crate::device_view::devices_store(name, secret)
@@ -513,15 +504,6 @@ impl RecvStore for CliRecv {
             .store()
             .promote_provisional_identity(name, cert, scope)
     }
-    fn mark_bounded_cap_source(&self, name: &str, capability: &str, source: &str) -> Result<()> {
-        crate::device_caps::mark_bounded_cap_source(name, capability, source)
-    }
-    fn merge_owner_cap_ops(&self, ops: &[Value]) -> usize {
-        crate::identity_state::merge_owner_cap_ops(ops)
-    }
-    fn owner_signed_cap_ops(&self) -> Vec<Value> {
-        crate::identity_state::owner_signed_cap_ops()
-    }
     fn mark_lapsed_now(&self, device_pub: &[u8; 32]) -> Option<String> {
         crate::identity_state::mark_lapsed_now(device_pub)
     }
@@ -530,9 +512,6 @@ impl RecvStore for CliRecv {
     }
     fn devices_find_by_device_pub(&self, device_pub: &[u8; 32]) -> Option<Value> {
         crate::device_view::devices_find_by_device_pub(device_pub)
-    }
-    fn any_shell_grant(&self) -> bool {
-        crate::shell_support::any_shell_grant()
     }
 }
 
@@ -550,7 +529,6 @@ impl RecvServers for CliRecv {
         conn: &mut Conn,
         pid: String,
         v: &Value,
-        policy: &ShellPolicy,
         shell_user: &Option<String>,
         muxes: &mut HashMap<String, Arc<Mux>>,
         l2_enabled: bool,
@@ -562,7 +540,6 @@ impl RecvServers for CliRecv {
                 conn,
                 &pid,
                 v,
-                policy,
                 shell_user,
                 muxes,
                 l2_enabled,
@@ -573,7 +550,7 @@ impl RecvServers for CliRecv {
         }
         #[cfg(not(feature = "exec-server"))]
         {
-            let _ = (policy, shell_user, muxes, l2_enabled, parked);
+            let _ = (shell_user, muxes, l2_enabled, parked);
             filament_peerloop::recv::servers::exec::open_exec_unavailable(conn, &pid, v).await;
             false
         }
@@ -585,7 +562,6 @@ impl RecvServers for CliRecv {
         pid: &str,
         t: Arc<dyn Transport>,
         v: &Value,
-        policy: &ShellPolicy,
         parked: &mut Vec<ParkedOpen>,
     ) {
         #[cfg(feature = "ssh-sign")]
@@ -595,13 +571,12 @@ impl RecvServers for CliRecv {
             pid,
             t,
             v,
-            policy,
             parked,
         )
         .await;
         #[cfg(not(feature = "ssh-sign"))]
         {
-            let _ = (conn, policy, parked);
+            let _ = (conn, parked);
             // The wire vocabulary is common; the signer is not compiled in this
             // reduced profile. Refuse a well-formed L2 sid by name so the
             // initiator reports a build limitation instead of timing out.
@@ -619,9 +594,6 @@ impl RecvServers for CliRecv {
         }
     }
 
-    fn is_exposed(&self, port: u16) -> bool {
-        crate::expose::load().iter().any(|b| b.port == port)
-    }
     fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool {
         crate::l2_policy::l2_target_allowed(name, host, port)
     }
@@ -647,9 +619,7 @@ impl RecvServers for CliRecv {
         &mut self,
         key: &str,
         dir: &mut PathBuf,
-        shell_policy: &mut ShellPolicy,
         shell_user: &mut Option<String>,
-        l2_enabled: bool,
         sess: &mut Session,
         sio: &SignalClient,
         my_uid: &str,
@@ -657,9 +627,7 @@ impl RecvServers for CliRecv {
         crate::fleet_support::apply_reconfigure(
             key,
             dir,
-            shell_policy,
             shell_user,
-            l2_enabled,
             sess,
             sio,
             my_uid,
@@ -932,41 +900,3 @@ impl RecvPrompt for CliPrompt {
     }
 }
 
-/// The CLI's ambient settle-then-evaluate entry. The library decision takes
-/// the four host answers as closures; this adapter supplies the process's own
-/// device store/capability answers, exactly as the pre-move call sites did.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn cli_park_on_deny(
-    parked: &mut Vec<ParkedOpen>,
-    conn: &Conn,
-    pid: &str,
-    kind: ParkKind,
-    t: &Arc<dyn Transport>,
-    sid: u32,
-    v: &Value,
-    gate_reason: &str,
-) -> bool {
-    let known = |p: &[u8; 32]| crate::device_view::devices_find_by_device_pub(p).is_some();
-    let revoked = |p: &[u8; 32]| crate::device_view::device_cert_revoked(p);
-    let delegated = |p: &[u8; 32]| {
-        crate::identity_state::delegated_access_for(p)
-            .is_some_and(|a| a.expired(identity::now_secs()))
-    };
-    let denied = |n: &str, c: &str| crate::device_capability_denied(n, c);
-    filament_peerloop::recv::dispatch::park_on_deny(
-        &known,
-        &revoked,
-        &delegated,
-        &denied,
-        crate::identity_state::gate_settle_ms(),
-        parked,
-        conn,
-        pid,
-        kind,
-        t,
-        sid,
-        v,
-        gate_reason,
-    )
-    .await
-}

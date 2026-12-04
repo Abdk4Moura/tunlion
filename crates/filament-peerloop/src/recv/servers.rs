@@ -13,7 +13,6 @@ use crate::l2::forward;
 use crate::l2::Mux;
 use crate::recv::dispatch::{park_on_deny, ParkKind, ParkedOpen};
 use crate::recv::ports::RecvPorts;
-use crate::shell_gate::ShellPolicy;
 use filament_transport::net::Transport;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,19 +25,14 @@ pub async fn open_forward(
     conn: &mut crate::conn::Conn,
     pid: String,
     v: &Value,
-    shell_policy: &ShellPolicy,
     muxes: &mut HashMap<String, Arc<Mux>>,
     l2_enabled: bool,
     parked: &mut Vec<ParkedOpen>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let is_exposed = |port: u16| ports.servers.is_exposed(port);
     let target_allowed =
         |name: &str, host: &str, port: u16| ports.servers.forward_target_allowed(name, host, port);
     let cfg = forward::ForwardConfig {
-        shell_policy,
         l2_enabled,
-        l2_forced: ports.env.l2_forced,
-        is_exposed: &is_exposed,
         target_allowed: &target_allowed,
     };
     match forward::admit_forward_open(conn, &pid, v, muxes, &cfg).await {
@@ -48,10 +42,17 @@ pub async fn open_forward(
             port,
             rx,
             mux,
+            ask,
         } => {
-            let spawn_idev = conn.link(&pid).and_then(|l| l.identity_device_pub);
+            let spawn_idev = conn.authenticated_device_key(&pid);
+            // The recheck asks again exactly what the admission allowed.
+            let recheck = Some(crate::l2::StreamRecheck {
+                cache: conn.access_cache().clone(),
+                ask,
+                what: "forward",
+            });
             return Some(tokio::spawn(
-                mux.dial_and_serve(sid, host, port, rx, spawn_idev),
+                mux.dial_and_serve(sid, host, port, rx, spawn_idev, recheck),
             ));
         }
         forward::ForwardAdmission::Denied(d) => {
@@ -62,12 +63,10 @@ pub async fn open_forward(
                     host.delegated_access_for(p)
                         .is_some_and(|a| a.expired(filament_id::now_secs()))
                 };
-                let denied = |n: &str, c: &str| host.device_capability_denied(n, c);
                 if park_on_deny(
                     &known,
                     &revoked,
                     &delegated,
-                    &denied,
                     ports.identity.gate_settle_ms(),
                     parked,
                     conn,
@@ -77,6 +76,7 @@ pub async fn open_forward(
                     p.sid,
                     v,
                     &p.reason,
+                    p.engine,
                 )
                 .await
                 {
@@ -85,12 +85,7 @@ pub async fn open_forward(
             }
             conn.log
                 .say(&format!("l2: refused stream {:#x}: {}", d.sid, d.reason));
-            let who = conn.link(&pid).and_then(|l| l.verified_name.clone());
-            let close = d.close_frame(who, || {
-                conn.link(&pid)
-                    .and_then(|l| l.identity_device_pub)
-                    .and_then(|d| ports.identity.reinvite_for(&d))
-            });
+            let close = d.close_frame();
             let _ = d.transport.send_control(&close).await;
         }
         forward::ForwardAdmission::Refused(r) => {
@@ -161,6 +156,7 @@ pub async fn open_sync(
                     pin,
                     dry_run,
                     delete,
+                    recheck,
                     rx,
                     mux,
                     transport: t,
@@ -181,6 +177,7 @@ pub async fn open_sync(
                         dry_run,
                         stream: rx,
                         max_record_bytes: crate::sync::MAX_SYNC_RECORD_BYTES,
+                        recheck: Some(recheck),
                         #[cfg(test)]
                         finalization_gate: None,
                         #[cfg(test)]
@@ -196,12 +193,10 @@ pub async fn open_sync(
                     host.delegated_access_for(p)
                         .is_some_and(|a| a.expired(filament_id::now_secs()))
                 };
-                let denied = |n: &str, c: &str| host.device_capability_denied(n, c);
                 if park_on_deny(
                     &known,
                     &revoked,
                     &delegated,
-                    &denied,
                     ports.identity.gate_settle_ms(),
                     parked,
                     conn,
@@ -211,16 +206,20 @@ pub async fn open_sync(
                     d.park.sid,
                     v,
                     &d.park.reason,
+                    d.park.engine,
                 )
                 .await
                 {
                     return None;
                 }
                 let name = conn.link(pid).and_then(|l| l.verified_name.clone());
-                host.enqueue_request_if_requestable(
-                    name.as_deref().unwrap_or("<unverified>"),
-                    "transfer",
-                );
+                if let Some(device) = conn.authenticated_device_key(pid) {
+                    host.enqueue_request_if_requestable(
+                        name.as_deref().unwrap_or("<unverified>"),
+                        device,
+                        "transfer",
+                    );
+                }
                 let err = d.err();
                 conn.log.say(&format!("sync: refused: {err}"));
                 let _ = d.transport.send_control(&d.close_frame()).await;

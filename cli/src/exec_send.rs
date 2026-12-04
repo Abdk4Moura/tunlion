@@ -433,12 +433,17 @@ async fn exec_once(
                     // comment states which key is which, and why the path can
                     // only ever sign as itself.
                     if v.get("type").and_then(|t| t.as_str()) == Some("identity-nonce-challenge") {
-                        respond_to_identity_challenge(identity, &t, &v).await;
+                        respond_to_identity_challenge(identity, &t, &v, None).await;
                     }
                     if v.get("type").and_then(|t| t.as_str()) == Some("exec-open-ack")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
                     {
                         break Ok(v);
+                    }
+                    // Cut there (frozen, removed) before the open was answered:
+                    // a refusal with the peer's reason, not a link that died.
+                    if v.get("type").and_then(|t| t.as_str()) == Some("link-revoked") {
+                        break Err(revoked_mid_session(peer, &v));
                     }
                     if v.get("type").and_then(|t| t.as_str()) == Some("l2-close")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
@@ -627,7 +632,7 @@ async fn exec_once(
                         if v.get("type").and_then(|t| t.as_str())
                             == Some("identity-nonce-challenge")
                         {
-                            respond_to_identity_challenge(identity, &t, &v).await;
+                            respond_to_identity_challenge(identity, &t, &v, None).await;
                         }
                         if v.get("type").and_then(|t| t.as_str()) == Some("exec-close")
                             && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)

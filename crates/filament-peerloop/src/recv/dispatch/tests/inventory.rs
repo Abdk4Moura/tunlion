@@ -4,7 +4,6 @@ use serde_json::json;
 /// of the contract: a relocation that silently drops one (or a suite) must
 /// fail here, not be hidden by unrelated new tests elsewhere.
 const RECEIVE_LOOP_TESTS: &[&str] = &[
-    "a_grant_or_last_revoke_is_announced_on_live_links",
     "older_version_only_when_no_peer_ran_a_ceremony",
     "a_code_is_consent_and_nothing_else_is",
     "the_receive_help_promises_what_the_code_path_does",
@@ -91,7 +90,7 @@ fn fleet_presence_is_disabled_without_a_verifier() {
 fn every_receive_loop_test_is_present_once() {
     // Every file of the module: the loop, its helpers and their tests.
     let source = super::source::everything();
-    assert_eq!(RECEIVE_LOOP_TESTS.len(), 35, "the base suite has 35 tests");
+    assert_eq!(RECEIVE_LOOP_TESTS.len(), 34, "the base suite has 34 tests");
     let mut seen = std::collections::HashSet::new();
     for name in RECEIVE_LOOP_TESTS {
         assert!(seen.insert(*name), "duplicate inventory name {name}");

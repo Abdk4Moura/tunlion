@@ -23,8 +23,6 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Addr { .. }
             | Cmd::Devices { action: None, .. }
             | Cmd::Skill { .. }
-            | Cmd::Promote { .. }
-            | Cmd::Demote { .. }
             | Cmd::Dashboard { .. }
             | Cmd::Requests { action: None }
             | Cmd::Setup { .. }
@@ -32,6 +30,15 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Pending { .. }
             | Cmd::Key { .. }
             | Cmd::Keys
+            | Cmd::Grant { .. }
+            | Cmd::Grants
+            | Cmd::Revoke { .. }
+            | Cmd::Never { .. }
+            | Cmd::Freeze { .. }
+            | Cmd::Enrol { .. }
+            | Cmd::Unfreeze { .. }
+            | Cmd::Remove { .. }
+            | Cmd::History { .. }
             | Cmd::Update { check: true, .. }
     )
 }

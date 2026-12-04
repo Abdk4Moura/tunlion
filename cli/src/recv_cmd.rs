@@ -9,7 +9,7 @@
 use crate::exit_codes;
 use crate::recv_lifecycle::Signals;
 use crate::recv_report::RecvReport;
-use crate::{display_name, host_impl, mk_uid, ShellPolicy};
+use crate::{display_name, host_impl, mk_uid};
 use anyhow::Result;
 use filament_peerloop::driver::{Cancellation, DriverOutcome, Engine};
 use filament_peerloop::host::{HostServices, LogSink, Tone};
@@ -18,7 +18,6 @@ use filament_peerloop::recv::ports::{RecvEnv, RecvPorts};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(crate) use crate::recv_ports::cli_park_on_deny as park_on_deny;
 /// Re-exported so the CLI's host-side server implementations (and the existing
 /// `exec_recv`/`sync_cmd`/`ssh_ca` modules) share the one parked-open type.
 pub(crate) use filament_peerloop::recv::dispatch::{settle_timeout_reason, ParkKind, ParkedOpen};
@@ -64,7 +63,6 @@ pub(crate) async fn recv_cmd(
     remember: Option<String>,
     daemon: bool,
     output: Option<String>,
-    shell_policy: ShellPolicy,
     shell_user: Option<String>,
     no_proxy_fallback: bool,
     transport_context: filament_transport::TransportContext,
@@ -77,7 +75,9 @@ pub(crate) async fn recv_cmd(
     let server = server.to_string();
     let engine_log = log.clone();
     let engine_report = RecvReport::clone(report);
-    let l2_launch = shell_policy.enables_l2() || crate::any_shell_grant();
+    // A daemon serves the acceptor (the engine decides each open); a
+    // foreground receive only on the TUNLION_L2 opt-in.
+    let l2_launch = daemon || std::env::var("TUNLION_L2").as_deref() == Ok("1");
     let env = RecvEnv {
         display_name: display_name(),
         uid: mk_uid("r"),
@@ -144,7 +144,6 @@ pub(crate) async fn recv_cmd(
             remember,
             daemon,
             output,
-            shell_policy,
             shell_user,
             no_proxy_fallback,
             transport_context,

@@ -54,36 +54,21 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     let mut wiped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    // 3. Strip the managed authorized_keys blocks BEFORE devices.json is gone,
-    //    so we know every petname whose block tunlion may have installed. Only
-    //    the delimited `# BEGIN/END tunlion-managed <device>` blocks are removed;
-    //    everything else in authorized_keys is preserved verbatim.
+    // 3. Strip every per-device authorized_keys block an older build wrote.
+    //    Only the delimited `# BEGIN/END tunlion-managed <device>` blocks are
+    //    removed; everything else in authorized_keys is preserved verbatim.
     let ak_path = crate::sshkeys::authorized_keys_path();
-    if let Ok(existing) = std::fs::read_to_string(&ak_path) {
-        let mut content = existing.clone();
-        let mut stripped: Vec<String> = Vec::new();
-        for (name, _) in devices_load() {
-            if crate::sshkeys::has_block(&content, &name) {
-                content = crate::sshkeys::strip_block(&content, &name);
-                stripped.push(name);
-            }
-        }
-        if content != existing {
-            // Best-effort restrictive write (owner-only), same as the installer.
-            if crate::platform::SecretFile::write_str(&ak_path, &content).is_ok() {
-                wiped.push(format!(
-                    "managed authorized_keys blocks: {}  ({})",
-                    stripped.join(", "),
-                    ak_path.display()
-                ));
-            } else {
-                failed.push(format!(
-                    "managed authorized_keys blocks: {}  ({}): could not rewrite the file",
-                    stripped.join(", "),
-                    ak_path.display()
-                ));
-            }
-        }
+    match crate::sshkeys::remove_device_blocks() {
+        Ok(stripped) if !stripped.is_empty() => wiped.push(format!(
+            "managed authorized_keys blocks: {}  ({})",
+            stripped.join(", "),
+            ak_path.display()
+        )),
+        Ok(_) => {}
+        Err(e) => failed.push(format!(
+            "managed authorized_keys blocks ({}): could not rewrite the file: {e}",
+            ak_path.display()
+        )),
     }
 
     // 4. Remove tunlion's own state files (RESET_STATE). Every failure is
@@ -92,10 +77,6 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     let outcome = reset_state_in(&cfg, &reset_remove);
     wiped.extend(outcome.wiped);
     failed.extend(outcome.failed);
-
-    // 5. Invalidate the in-process cap-store read cache so a same-process reader
-    //    can't serve the just-deleted store from memory.
-    crate::capability::invalidate_cap_cache();
 
     if !wiped.is_empty() {
         ui::say(&format!(

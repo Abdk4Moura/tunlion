@@ -869,6 +869,11 @@ pub struct MountServerConfig {
     /// means no resolved identity, which `live_session_cut` treats as
     /// no-opinion, so behaviour is unchanged for those links.
     pub device_pub: Option<[u8; 32]>,
+    /// The access question the mount was admitted on, asked again of the
+    /// engine on the same recheck tick as `live_session_cut`: a revoked grant,
+    /// a passed end or the never switch ends a running mount. `None` for an
+    /// agreement-scoped mount, whose admission callback rechecks instead.
+    pub access: Option<crate::l2::StreamRecheck>,
     /// The verdict and cadence source: `live_session_cut` and
     /// `revoke_recheck_interval`.
     pub host: Arc<dyn HostServices>,
@@ -963,6 +968,7 @@ fn spawn_mount_server_root(
         protocol_version: proto_version,
         read_only,
         device_pub: idev,
+        access,
         host,
         log,
     } = cfg;
@@ -1037,16 +1043,31 @@ fn spawn_mount_server_root(
                 // Re-ask the gate, rate-limited by the shared interval helper so a
                 // read-heavy mount does not re-read the device store per operation
                 // (#235).
-                if let Some(cut) = recheck.cut(host.as_ref(), idev.as_ref()) {
-                    let cut_reason = cut.reason.clone();
-                    log.critical(&format!(
-                        "mount: peer {}, closing the live session (sid {sid})",
-                        match cut.cause {
-                            LiveCutCause::Revoked => "revoked",
-                            LiveCutCause::Expired => "access expired",
-                            LiveCutCause::Forgotten => "not recognized",
+                // Two questions on one tick: the session cut first (its
+                // reason wins), then the engine for the admitted ask.
+                let ended = if recheck.due() {
+                    match host.live_session_cut(idev.as_ref()) {
+                        Some(cut) => {
+                            log.critical(&format!(
+                                "mount: peer {}, closing the live session (sid {sid})",
+                                match cut.cause {
+                                    LiveCutCause::Revoked => "revoked",
+                                    LiveCutCause::Expired => "access expired",
+                                    LiveCutCause::Forgotten => "not recognized",
+                                }
+                            ));
+                            Some(cut.reason)
                         }
-                    ));
+                        None => access.as_ref().and_then(|a| a.withdrawn(host.as_ref(), idev)).inspect(|_| {
+                            log.critical(&format!(
+                                "mount: the peer's access to this folder was withdrawn, closing the live session (sid {sid})"
+                            ));
+                        }),
+                    }
+                } else {
+                    None
+                };
+                if let Some(cut_reason) = ended {
                     // Answer the in-flight request before tearing the stream
                     // down, and then say so on the control channel. Returning
                     // silently is NOT enough: the client is a FUSE filesystem
@@ -3581,7 +3602,7 @@ pub fn safe_unlink_beneath(root: &std::path::Path, rel: &std::path::Path) -> std
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
@@ -4169,6 +4190,212 @@ mod tests {
         }
     }
 
+    /// This device over an on-disk access store, with a clock the test sets
+    /// and a recheck on every request.
+    pub(crate) struct EngineHost {
+        pub(crate) dir: PathBuf,
+        pub(crate) me: [u8; 32],
+        pub(crate) now: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::HostServices for EngineHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> {
+            crate::host::NoHost.settings_get_str(key)
+        }
+        fn devices_load(&self) -> Vec<(String, String)> {
+            crate::host::NoHost.devices_load()
+        }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool {
+            crate::host::NoHost.is_self_uid(a, b)
+        }
+        fn rejoin_unwarned(&self) -> std::time::Duration {
+            crate::host::NoHost.rejoin_unwarned()
+        }
+        fn relay_banner(&self) -> String {
+            crate::host::NoHost.relay_banner()
+        }
+        fn relay_forbidden(&self) -> bool {
+            crate::host::NoHost.relay_forbidden()
+        }
+        fn channel_of(&self, secret: &str) -> String {
+            crate::host::NoHost.channel_of(secret)
+        }
+        fn roster_snapshot_json(&self) -> Option<String> {
+            crate::host::NoHost.roster_snapshot_json()
+        }
+        fn fleet_rv_present(&self) -> bool {
+            false
+        }
+        fn config_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+            Some(self.me)
+        }
+        fn now_secs(&self) -> u64 {
+            self.now.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn revoke_recheck_interval(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+        fn live_session_cut(&self, _idev: Option<&[u8; 32]>) -> Option<crate::host::LiveCut> {
+            None
+        }
+    }
+
+    /// Frames and controls a served mount sends, as they arrive.
+    struct ChanTransport {
+        frames: mpsc::UnboundedSender<Vec<u8>>,
+        controls: mpsc::UnboundedSender<Value>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ChanTransport {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            let _ = self.controls.send(msg.clone());
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, payload: &[u8]) -> anyhow::Result<()> {
+            let _ = self.frames.send(payload.to_vec());
+            Ok(())
+        }
+        async fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            64 * 1024
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn is_dead(&self) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    const ME: [u8; 32] = [1; 32];
+    const PEER: [u8; 32] = [2; 32];
+
+    /// A peer holding a folders grant mounts; `withdraw` then changes the
+    /// store or the clock while the mount is live. Returns whether the first
+    /// request was served, and the close reason the second one met (`None`:
+    /// it was served too).
+    async fn mount_then(
+        until: Option<u64>,
+        withdraw: impl FnOnce(&crate::access_gate::test_store::TestMesh, tunlion_objects::Hash, &EngineHost),
+    ) -> (bool, Option<String>) {
+        let mesh = crate::access_gate::test_store::TestMesh::new(ME, &[PEER]);
+        let now = crate::access_store::now_utc_secs();
+        let grant = mesh.owner(tunlion_objects::Object::Grant(tunlion_objects::Grant {
+            intro: None,
+            from: tunlion_objects::Grantee::Device(PEER),
+            verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Folders),
+            target: tunlion_objects::Target::Device(ME),
+            until,
+        }));
+        let host = Arc::new(EngineHost {
+            dir: mesh.dir.clone(),
+            me: ME,
+            now: std::sync::atomic::AtomicU64::new(now),
+        });
+        let (ftx, mut frames) = mpsc::unbounded_channel();
+        let (ctx, mut controls) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(4);
+        let handle = spawn_mount_server(MountServerConfig {
+            root: mesh.dir.clone(),
+            transport: Arc::new(ChanTransport { frames: ftx, controls: ctx }),
+            sid: 9,
+            stream: rx,
+            protocol_version: 2,
+            read_only: false,
+            device_pub: Some(PEER),
+            access: Some(crate::l2::StreamRecheck {
+                cache: crate::access_store::SharedAccessStore::new(),
+                ask: crate::access_gate::use_ask(tunlion_access::Verb::Folders),
+                what: "mount",
+            }),
+            host: host.clone(),
+            log: Arc::new(crate::host::NoLog),
+        });
+        let request = |id: u64| {
+            let req = MountRequest {
+                id,
+                bin: None,
+                op: MountOp::GetAttr { path: path_encode(std::path::Path::new("")) },
+            };
+            let mut payload = serde_json::to_vec(&req).unwrap();
+            payload.push(b'\n');
+            Some(Bytes::from(payload))
+        };
+        let status = |frame: Vec<u8>| -> Value {
+            let (header, _) = decode_frame(&frame);
+            serde_json::from_slice(header).unwrap()
+        };
+        tx.send(request(1)).await.unwrap();
+        let first = status(frames.recv().await.unwrap());
+        let served = first["id"].as_u64() == Some(1) && first["status"].as_str() != Some("err");
+        withdraw(&mesh, grant, &host);
+        tx.send(request(2)).await.unwrap();
+        let second = status(frames.recv().await.unwrap());
+        if second["status"].as_str() != Some("err") {
+            drop(tx);
+            handle.await.unwrap();
+            return (served, None);
+        }
+        assert_eq!(second["value"]["code"].as_i64(), Some(EACCES as i64), "{second}");
+        handle.await.unwrap();
+        let close = controls.recv().await.expect("a refused live mount says why on the control channel");
+        assert_eq!(close["type"].as_str(), Some("l2-close"), "{close}");
+        assert_eq!(close["sid"].as_u64(), Some(9), "{close}");
+        (served, close["err"].as_str().map(str::to_string))
+    }
+
+    #[tokio::test]
+    async fn a_live_mount_is_still_served_while_its_grant_holds() {
+        let (served, closed) = mount_then(None, |_, _, _| {}).await;
+        assert!(served);
+        assert_eq!(closed, None);
+    }
+
+    #[tokio::test]
+    async fn a_revoke_ends_a_live_mount() {
+        let (served, closed) = mount_then(None, |mesh, grant, _| {
+            mesh.owner(tunlion_objects::Object::Revoke { grant });
+        })
+        .await;
+        assert!(served, "the grant held when the mount opened");
+        let why = closed.expect("the revoked grant ends the mount");
+        assert!(why.contains("mount refused"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_ends_ends_a_live_mount() {
+        let end = crate::access_store::now_utc_secs() + 600;
+        let (served, closed) = mount_then(Some(end), |_, _, host| {
+            host.now.store(end + 1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        assert!(served, "the grant held when the mount opened");
+        let why = closed.expect("a passed end ends the mount");
+        // The grant reached its own end: the close says it ended, and when.
+        assert_eq!(crate::refusal::grant_ended_from_reason(&why), Some(("mount".to_string(), end)), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_never_switch_ends_a_live_mount() {
+        let (served, closed) = mount_then(None, |mesh, _, _| {
+            mesh.owner(tunlion_objects::Object::Never { device: ME, verb: tunlion_objects::Verb::Folders });
+        })
+        .await;
+        assert!(served, "the grant held when the mount opened");
+        let why = closed.expect("never ends the mount");
+        assert!(why.contains("mount refused"), "{why}");
+    }
+
     #[tokio::test]
     async fn a_live_cut_answers_eacces_then_closes_with_the_host_reason() {
         let transport = Arc::new(CutTransport::default());
@@ -4181,6 +4408,7 @@ mod tests {
             protocol_version: 2,
             read_only: false,
             device_pub: Some([7; 32]),
+            access: None,
             host: Arc::new(CutHost),
             log: Arc::new(crate::host::NoLog),
         });

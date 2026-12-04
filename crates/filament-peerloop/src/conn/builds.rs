@@ -1344,6 +1344,7 @@ impl Conn {
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
                 host: self.host.clone(),
             },
@@ -1631,13 +1632,23 @@ impl Conn {
                 &|name: &str| self.store_record_revoked(name),
             )?
             .to_string();
-        if self.store_record_revoked(&name)
-            || !self.host.device_allows(&name, "transfer")
-            || self.host.device_capability_denied(&name, "transfer")
-        {
+        if self.store_record_revoked(&name) {
             return None;
         }
         Some(name)
+    }
+
+    /// The device key the peer on `pid` authenticated: the link's own proven
+    /// identity, else the key of the record an exact authenticated LAN binding
+    /// names. Identity only: what the key may do is the access engine's call.
+    pub fn authenticated_device_key(&self, pid: &str) -> Option<[u8; 32]> {
+        self.links
+            .get(pid)
+            .and_then(crate::access_gate::peer_device_key)
+            .or_else(|| {
+                let name = self.authenticated_lan_peer(pid)?;
+                self.host.device_cert_for(&name).map(|c| c.device_pub)
+            })
     }
 
     /// The name a link-keyed reply (the `reach-pong` registry) may key this link

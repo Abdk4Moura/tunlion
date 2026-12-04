@@ -139,7 +139,7 @@ if [ "$rcW3" = "0" ] \
    && grep -q "withdrew the invitation for $NAME" "$WORK/W3.out" \
    && grep -q "running receiver" "$WORK/W3.out" \
    && grep -q "NOT affected: $NAME" "$WORK/W3.out" \
-   && grep -q "tunlion demote $NAME --to cut" "$WORK/W3.out"; then
+   && grep -q "to cut one off as well:  tunlion devices forget $NAME" "$WORK/W3.out"; then
   ok "gateW3: the withdrawal says what it did, names '$NAME' as not affected, and gives the cut off"
 else
   cat "$WORK/W3.out"

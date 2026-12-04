@@ -11,16 +11,18 @@
 //      days, the asked one, No end) and the real end time before Accept, or
 //      hides that an earlier end clamps it, or scrolls sideways in light,
 //      dark, wide or narrow;
-//   3. Allow shell takes effect on the first click (it must confirm), or a
-//      narrowing (Remove) does not say it applied;
-//   4. Cut off on an online device does not confirm first;
+//   3. the device page does not show the engine's answer for each of files,
+//      shell and folders (allowed, with its source and end, or not allowed),
+//      or offers any control that grants or takes access away (that needs
+//      owner proof, which the page names), or sends anything while read;
+//   4. Forget on an online device does not confirm first, or a device page,
+//      the device list or Exposure offers a cut off, a bulk action, or any
+//      write the daemon no longer takes (grant, revoke-cap, cut, restore);
 //   5. Exposure does not list a high-risk item first;
 //   6. a made invitation stays readable after "Copy and hide";
 //   7. a nav control cannot be reached with Tab or shows no focus ring;
 //   8. on a phone, the bottom nav targets are under 44 px;
 //   9. any screen shows an em dash;
-//  11. the device ladder does not mark the current rung, offers an illegal
-//      move, skips the confirm for a cut off, or omits the undo;
 //  13. the device list does not tell the truth about who is reachable: a
 //      device not reachable now is not called "offline" with its last-seen
 //      time, online ones do not sort first in their group, a capability held
@@ -84,26 +86,6 @@ function seed() {
       { name: 'old-phone', tier: 'EXTERNAL', caveats: [], caps: [] },
       { name: 'pop-os', tier: 'NEEDS REVIEW', caveats: ['uncertified: pairing permissions only, not yet one of your devices. If it is yours: `tunlion add pop-os` on your owner device, then `tunlion join <code>` on pop-os'], caps: [
         { action: 'transfer', resource: 'self', source: 'pairing', valid_until: null, effective: null }] },
-    ],
-    ladder: [
-      { name: 'web-vps', kind: 'mine', rung: 'shell', label: 'your device + shell',
-        rungs: [
-          { rung: 'cut', label: 'cut off', meaning: 'refused on every connection' },
-          { rung: 'paired', label: 'paired', meaning: 'you can send each other files; not one of your devices' },
-          { rung: 'device', label: 'your device', meaning: 'certified with your owner key: files and your shared folder' },
-          { rung: 'shell', label: 'your device + shell', meaning: 'can open a shell here: it can act as you' }],
-        moves: [
-          { to: 'device', label: 'your device', meaning: 'certified with your owner key: files and your shared folder', dir: 'demote', confirm: false, says: ['web-vps can no longer open a shell here'], needs_terminal: false, undo: 'tunlion promote web-vps' },
-          { to: 'cut', label: 'cut off', meaning: 'refused on every connection', dir: 'demote', confirm: true, says: ['web-vps is refused on every connection; its open sessions end'], needs_terminal: false, undo: 'tunlion promote web-vps --to shell' }] },
-      { name: 'pop-os', kind: 'mine', rung: 'paired', label: 'paired',
-        rungs: [
-          { rung: 'cut', label: 'cut off', meaning: 'refused on every connection' },
-          { rung: 'paired', label: 'paired', meaning: 'you can send each other files; not one of your devices' },
-          { rung: 'device', label: 'your device', meaning: 'certified with your owner key: files and your shared folder' },
-          { rung: 'shell', label: 'your device + shell', meaning: 'can open a shell here: it can act as you' }],
-        moves: [
-          { to: 'device', label: 'your device', meaning: '', dir: 'promote', confirm: false, says: [], needs_terminal: true, undo: 'tunlion demote pop-os' },
-          { to: 'cut', label: 'cut off', meaning: 'refused on every connection', dir: 'demote', confirm: true, says: ['pop-os is refused on every connection; its open sessions end'], needs_terminal: false, undo: 'tunlion promote pop-os --to paired' }] },
     ],
     invitations: [
       { id: '0123456789ab', name: 'ci', kind: 'device', allow: ['transfer'], uses: 1, maxUses: 20, usesLeft: 19, expires: NOW + 30 * 86400, created: NOW - 3600 },
@@ -288,60 +270,59 @@ function startServer() {
   await p.getByRole('button', { name: 'Overview', exact: true }).click();
   await p.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
 
-  // 3. device page: Allow shell confirms; Remove says applied
+  // 3. device page: the engine's answer, read only, with the owner-proof way
+  // to change it.
+  const WRITES = ['grant', 'revoke-cap', 'cut', 'restore', 'extend', 'promote', 'demote'];
   await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
   await p.getByRole('button', { name: /jane-phone/ }).first().click();
   await p.getByRole('heading', { name: 'jane-phone', exact: true }).waitFor();
   const before = state.acts.length;
-  await p.getByRole('button', { name: 'Allow shell' }).first().click();
+  const caps = p.getByTestId('caps-here');
+  if ((await p.getByTestId('cap-transfer').innerText()).trim() !== 'allowed') fail('files held by jane-phone is not shown as allowed');
+  if (!(await caps.getByText(/enrolment ceiling · until /).count())) fail('the allowed row does not name its source and end');
+  if ((await p.getByTestId('cap-shell').innerText()).trim() !== 'not allowed') fail('shell not held by jane-phone is not shown as not allowed');
+  if ((await p.getByTestId('cap-mount').innerText()).trim() !== 'not allowed') fail('folders not held by jane-phone is not shown as not allowed');
+  for (const name of [/^Allow/, /^Remove/, /Allow shell/, /Cut off/, /Restore/]) {
+    if (await p.getByRole('button', { name }).count()) fail(`the device page offers a write control (${name})`);
+  }
+  const proof = p.getByTestId('owner-proof');
+  for (const cmd of ['tunlion grant', 'tunlion freeze', 'tunlion pending confirm']) {
+    if (!(await proof.getByText(cmd, { exact: true }).count())) fail(`the device page does not name ${cmd}`);
+  }
+  await caps.click();
   await p.waitForTimeout(200);
-  if (state.acts.length !== before) fail('Allow shell took effect without a confirm');
-  if (!(await p.getByText(/A shell lets jane-phone do anything you can/).count())) fail('no shell warning before granting');
-  await p.getByRole('button', { name: 'Allow shell' }).last().click();
-  await p.waitForTimeout(300);
-  const g = state.acts[state.acts.length - 1];
-  if (!(g.verb === 'grant' && g.device === 'jane-phone' && g.cap === 'shell')) fail(`grant sent ${JSON.stringify(g)}`);
-  if (!(await p.getByText(/Applied on laptop/).count())) fail('a grant did not say it applied on this device');
-  ok('Allow shell confirms first, then applies on this device');
+  if (state.acts.length !== before) fail(`reading the device page sent ${JSON.stringify(state.acts.slice(before))}`);
+  ok('the device page shows the engine\'s answer per verb, read only, and names the owner-proof commands');
   await shot('device'); await noEmDash('device page');
 
-  // 11. the ladder: the current rung is marked, only legal moves are offered,
-  // a confirm says what changes and the undo, and Yes sends the ladder verb.
+  // 4. Forget on an online device confirms; no cut off, bulk action or
+  // removed write anywhere.
   await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
-  await p.getByRole('button', { name: /web-vps/ }).first().click();
-  await p.getByTestId('ladder').waitFor();
-  if ((await p.getByTestId('rung-shell').getAttribute('data-current')) !== 'yes') fail('the ladder does not mark the current rung');
-  if (await p.getByTestId('move-shell').count()) fail('the current rung is offered as a move');
-  if (await p.getByTestId('move-paired').count()) fail('an illegal move (your device -> paired) is offered');
-  const n11 = state.acts.length;
-  await p.getByTestId('move-cut').click();
-  await p.getByTestId('ladder-confirm').waitFor();
-  if (state.acts.length !== n11) fail('a cut off on the ladder took effect without a confirm');
-  if (!(await p.getByTestId('ladder-confirm').getByText('Undo: tunlion promote web-vps --to shell').count())) fail('the ladder confirm does not name the undo');
-  await shot('ladder-confirm'); await noEmDash('ladder confirm');
-  await p.getByTestId('ladder-yes').click();
-  await p.waitForTimeout(300);
-  const la = state.acts[state.acts.length - 1];
-  if (!(la.verb === 'demote' && la.device === 'web-vps' && la.to === 'cut')) fail(`ladder sent ${JSON.stringify(la)}`);
-  await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
-  await p.getByRole('button', { name: /pop-os/ }).first().click();
-  await p.getByTestId('ladder').waitFor();
-  if (!(await p.getByTestId('move-device').getByText(/tunlion promote pop-os/).count())) fail('the your-device move does not send the person to the terminal code step');
-  ok('the ladder marks the rung, offers only legal moves, confirms with the undo and sends demote --to cut');
-
-  // 4. cut off an online device confirms
-  await p.getByRole('button', { name: 'Devices and people', exact: true }).click();
+  if (await p.getByRole('checkbox').count()) fail('the device list still offers a selection for a bulk action');
   await p.getByRole('button', { name: /web-vps/ }).first().click();
   await p.getByRole('heading', { name: 'web-vps', exact: true }).waitFor();
+  if ((await p.getByTestId('cap-shell').innerText()).trim() !== 'allowed') fail('shell held by web-vps is not shown as allowed');
+  if (await p.getByTestId('cut').count()) fail('the device page offers Cut off');
   const n4 = state.acts.length;
-  await p.getByTestId('cut').click();
+  await p.getByTestId('forget').click();
   await p.waitForTimeout(200);
-  if (state.acts.length !== n4) fail('Cut off on an online device took effect without a confirm');
-  if (!(await p.getByText(/is online now/).count())) fail('Cut off on an online device does not say it is online');
-  await p.getByRole('button', { name: 'Cut off and close' }).click();
+  if (state.acts.length !== n4) fail('Forget on an online device took effect without a confirm');
+  if (!(await p.getByText(/web-vps is online now/).count())) fail('Forget on an online device does not say it is online');
+  await p.getByTestId('forget-yes').click();
   await p.waitForTimeout(300);
-  if (state.acts[state.acts.length - 1].verb !== 'cut') fail('confirmed cut off was not sent');
-  ok('Cut off on an online device confirms first');
+  const fg = state.acts[state.acts.length - 1];
+  if (!(fg && fg.verb === 'forget' && fg.device === 'web-vps')) fail(`confirmed forget sent ${JSON.stringify(fg)}`);
+  await p.locator('nav[aria-label=Dashboard]').getByRole('button', { name: /^Exposure/ }).click();
+  await p.getByRole('heading', { name: 'Exposure', exact: true }).waitFor();
+  const n4x = state.acts.length;
+  const shellItem = p.locator('[data-testid=exposure-item][data-risk=high]', { hasText: 'can open a shell' }).first();
+  if (!(await shellItem.count())) fail('exposure does not list the no-end shell');
+  await shellItem.getByRole('button', { name: 'Review' }).click();
+  await p.getByRole('heading', { name: 'web-vps', exact: true }).waitFor();
+  if (state.acts.length !== n4x) fail(`an exposure fix wrote ${JSON.stringify(state.acts.slice(n4x))}`);
+  const sent = state.acts.filter((a) => WRITES.includes(a.verb));
+  if (sent.length) fail(`the page sent removed verbs: ${JSON.stringify(sent)}`);
+  ok('Forget on an online device confirms first; no cut off, bulk action or removed write anywhere; exposure fixes open the device');
 
   // 5. exposure riskiest first
   await p.locator('nav[aria-label=Dashboard]').getByRole('button', { name: /^Exposure/ }).click();

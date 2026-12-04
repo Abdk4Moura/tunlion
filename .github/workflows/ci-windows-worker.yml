@@ -4,9 +4,9 @@
 # The runner builds THIS ref's tunlion.exe (so a Windows fix can be exercised
 # on the binary under test), joins the owner's fleet with a bounded invitation
 # from the TUNLION_CI_WINDOWS_WORKER_INVITE secret (the owner names the device
-# when minting, e.g. ci-worker-win-N), and serves with `--shell-only <host>`:
-# one trusted caller, no sshd, no tunnel service, the Actions sandbox only. It
-# then holds for the lease, so the owner can reuse one warm box:
+# when minting, e.g. ci-worker-win-N), and serves: no sshd, no tunnel service,
+# the Actions sandbox only. It then holds for the lease, so the owner can reuse
+# one warm box:
 #
 #   TUNLION_NO_WARM_REUSE=1 tunlion exec ci-worker-win-N -- powershell -NoProfile -Command '...'
 #
@@ -117,7 +117,7 @@ jobs:
           & (Join-Path $bin 'tunlion.exe') --version
           "$bin" | Out-File -Append $env:GITHUB_PATH
 
-      - name: Join the fleet and serve (shell for one host only)
+      - name: Join the fleet and serve
         shell: pwsh
         env:
           # From the environment, never argv or a file the job writes.
@@ -150,8 +150,14 @@ jobs:
           # that lives for the whole lease, so the step never returned. Wait
           # for the `up` process alone. Reading Handle right away keeps it
           # open, so ExitCode is still readable after the process has gone.
+          # Who may open a shell here is the access engine's decision. MISSING
+          # STEP: this worker's access store must hold a shell grant to the
+          # minting host (HOST_NAME). The worker can sign that grant itself,
+          # unattended (`tunlion grant <host-key> shell`, device layer), once
+          # it holds an access store (it joined the mesh); until then, exec
+          # from the host is refused here.
           $p = Start-Process -FilePath tunlion.exe -NoNewWindow -PassThru `
-            -ArgumentList @('up', '--detach', '--userspace', '--dir', (Join-Path $root 'inbox'), '--shell-only', $env:HOST_NAME, '--i-know', '--no-interactive') `
+            -ArgumentList @('up', '--detach', '--userspace', '--dir', (Join-Path $root 'inbox'), '--no-interactive') `
             -RedirectStandardOutput $out -RedirectStandardError $err
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { throw 'up --detach did not return within 180 s' }

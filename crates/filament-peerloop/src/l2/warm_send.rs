@@ -264,6 +264,19 @@ pub fn in_range(sid: u32, base: u32, n: u32) -> bool {
 #[cfg(unix)]
 pub use imp::handle_warm_send;
 
+/// Why the held `link` may not carry a send to `peer`, if it may not: the
+/// record's key proves itself (a browser) and this link has not proved it on
+/// its current fingerprints. Pure.
+pub fn key_refusal(
+    host: &dyn crate::host::HostServices,
+    link: &crate::conn::Link,
+    peer: &str,
+    current: Option<(&str, &str)>,
+) -> Option<&'static str> {
+    (!crate::conn::link_proves_recorded_key(host, link, peer, current))
+        .then_some("no warm path: the held link has not proved that device's key")
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -315,6 +328,16 @@ mod imp {
             req.reject("no warm path: no live link to that peer").await;
             return;
         };
+        // A device whose key proves itself (a browser) is sent to only on a
+        // link that proved that key, on the fingerprints it has now: the
+        // daemon's link may hold only the pair secret. The CLI's own link
+        // then challenges for the key itself.
+        let fps = crate::conn::proof_fps(link).await;
+        if let Some(why) = super::key_refusal(conn.host.as_ref(), link, &peer, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+            conn.log.debug(&format!("warm-send: refused for '{peer}' (pid={pid}): {why}"));
+            req.reject(why).await;
+            return;
+        }
         // Direct QUIC first: a relayed or data-channel link is the slow path
         // this exists to avoid, and the CLI's own build may do better. Once a
         // send's warm link died, though, the daemon's repaired link (often a

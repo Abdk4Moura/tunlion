@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use crate::net::special_prefixes;
+use crate::net::{special_prefixes, Prefix};
 use crate::objects::*;
 
 /// Why a decision came out the way it did. The names are the model's.
@@ -60,11 +60,15 @@ impl Reason {
     }
 }
 
-/// A service a `connect` asks for: a published name, or a bare port.
+/// A service a `connect` asks for: a published name, a bare port, or a port
+/// on the device's loopback (a listener bound only to 127.0.0.0/8 or ::1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Service {
     Named(Id),
     Port(u16),
+    /// Rule 6 excludes localhost: never reached by the LAN rule, only as the
+    /// service the device published on that port, by grant.
+    Loopback(u16),
 }
 
 /// What is asked.
@@ -392,29 +396,35 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
+    /// When `d`'s enrolment with owner proof (not by key) ends; 0 if it has
+    /// none or is cut.
+    pub fn owner_enrolled_until(&self, d: &str) -> Time {
+        if !self.device_ok(d) {
+            return 0;
+        }
+        self.enrolments(d).into_iter().max().map_or(0, |e| e.min(self.mesh_until))
+    }
+
     /// Enrolled with owner proof (not by key), live, not cut.
     pub fn owner_enrolled(&self, d: &str) -> bool {
-        if !self.device_ok(d) {
-            return false;
-        }
-        match self.enrolments(d).into_iter().max() {
-            Some(e) => e.min(self.mesh_until) > self.now,
-            None => false,
-        }
+        self.owner_enrolled_until(d) > self.now
     }
 
     /// The admissions of one auth-key record: each device with a valid,
     /// recorded redemption, its first redemption time, and whether the key's
     /// use count admits it. Use counts are settled by recorder time: a device
     /// is admitted when fewer than `uses` devices redeemed strictly earlier
-    /// (ties both in). `None` when the record's signer is not a live credential.
-    fn key_admissions<'b>(&'b self, key: &'b Object) -> Option<Vec<(&'b Id, Time, bool)>> {
+    /// (ties both in). The last field is when the admission's recorders stop
+    /// standing behind it: the earliest end of an owner enrolment among the
+    /// device's counted redemptions. `None` when the record's signer is not a
+    /// live credential.
+    fn key_admissions<'b>(&'b self, key: &'b Object) -> Option<Vec<(&'b Id, Time, bool, Time)>> {
         let Object::AuthKey { key_id, uses, expires, public, signer, .. } = key else { return None };
         if !self.cred_ok(signer) {
             return None;
         }
         let revoked_at = self.key_revoked_at(key_id);
-        let mut firsts: BTreeMap<&Id, Time> = BTreeMap::new();
+        let mut firsts: BTreeMap<&Id, (Time, Time)> = BTreeMap::new();
         for r in &self.objs {
             let Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. } = r else { continue };
             if rkid != key_id || signed_by.as_ref() != Some(public) || !self.owner_enrolled(recorder) {
@@ -423,18 +433,19 @@ impl<'a> Engine<'a> {
             if *at >= *expires || *at >= revoked_at {
                 continue;
             }
-            let e = firsts.entry(device).or_insert(*at);
-            *e = (*e).min(*at);
+            let rec_end = self.owner_enrolled_until(recorder);
+            let e = firsts.entry(device).or_insert((*at, rec_end));
+            *e = (e.0.min(*at), e.1.min(rec_end));
         }
         Some(
             firsts
                 .iter()
-                .map(|(dev, mine)| {
+                .map(|(dev, (mine, rec_end))| {
                     let admitted = match uses {
-                        Some(uses) => firsts.values().filter(|t| *t < mine).count() < *uses as usize,
+                        Some(uses) => firsts.values().filter(|(t, _)| t < mine).count() < *uses as usize,
                         None => true,
                     };
-                    (*dev, *mine, admitted)
+                    (*dev, *mine, admitted, *rec_end)
                 })
                 .collect(),
         )
@@ -463,7 +474,7 @@ impl<'a> Engine<'a> {
             }
             let Some(adm) = self.key_admissions(k) else { continue };
             let v = out.get_or_insert_with(Vec::new);
-            for (d, t, ok) in adm {
+            for (d, t, ok, _) in adm {
                 match v.iter_mut().find(|(x, _, _)| x == d) {
                     Some(e) => e.2 |= ok,
                     None => v.push((d.clone(), t, ok)),
@@ -485,11 +496,16 @@ impl<'a> Engine<'a> {
         for k in &self.objs {
             let Object::AuthKey { groups, ephemeral, .. } = k else { continue };
             let Some(adm) = self.key_admissions(k) else { continue };
-            let Some(&(_, mine, admitted)) = adm.iter().find(|(dev, _, _)| dev.as_str() == d) else { continue };
+            let Some(&(_, mine, admitted, rec_end)) = adm.iter().find(|(dev, _, _, _)| dev.as_str() == d) else {
+                continue;
+            };
             if !admitted {
                 continue;
             }
-            let mut until = FOREVER;
+            // A redemption counts while its recorder stays owner-enrolled, so
+            // the admission lasts no longer than the first of the device's
+            // recorders does.
+            let mut until = rec_end;
             if *ephemeral {
                 // ends on `tunlion down`, or after 30 minutes unheard by any
                 // owner-enrolled member, which signs the departure
@@ -502,7 +518,7 @@ impl<'a> Engine<'a> {
                     })
                     .min()
                 {
-                    until = left;
+                    until = until.min(left);
                 }
             }
             best = Some((until, groups.iter().cloned().collect()));
@@ -571,10 +587,12 @@ impl<'a> Engine<'a> {
         linked.then_some(Inside::Linked)
     }
 
-    fn intro_until(&self, t: &str, s: &str) -> Time {
+    /// Until when `t` holds a live introduction of `s` (its own pair, or a
+    /// linked mesh); 0 when none.
+    pub fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
-            let Object::Pair { target, subject, until, signer, .. } = o else { continue };
+            let Object::Pair(Pair { target, subject, until, signer, .. }) = o else { continue };
             let Signer::Device(sd) = signer else { continue };
             if subject != s || !self.device_ok(sd) {
                 continue;
@@ -583,16 +601,7 @@ impl<'a> Engine<'a> {
                 best = best.max(*until);
             }
         }
-        for m in self.link_member(s) {
-            let links = self.objs.iter().filter_map(|o| match o {
-                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
-                _ => None,
-            });
-            if let Some(l) = links.max() {
-                best = best.max(l.min(self.mesh_until));
-            }
-        }
-        best
+        best.max(self.link_until(s))
     }
 
     // --- grants ---
@@ -604,6 +613,24 @@ impl<'a> Engine<'a> {
             Grantee::All => self.everyone(s),
             Grantee::Mesh(m) if *m == self.world.own_mesh => self.everyone(s),
             Grantee::Mesh(m) => self.link_member(s).any(|x| x == m),
+        }
+    }
+
+    /// How long `s` keeps matching the grantee `frm`: Everyone lasts while
+    /// `s`'s enrolment with owner proof does, a group joined by an auth key
+    /// while that admission does; a device, a tag and a linked mesh do not end.
+    fn grantee_until(&self, frm: &Grantee, s: &str) -> Time {
+        match frm {
+            Grantee::All => self.owner_enrolled_until(s),
+            Grantee::Mesh(m) if *m == self.world.own_mesh => self.owner_enrolled_until(s),
+            Grantee::Group(g) => {
+                let tagged = self.objs.iter().any(|o| {
+                    matches!(o, Object::Tag { device, group, signer }
+                        if device == s && group == g && self.cred_ok(signer) && self.world.device_groups.contains(group))
+                });
+                if tagged { FOREVER } else { self.member_until(s) }
+            }
+            _ => FOREVER,
         }
     }
 
@@ -656,17 +683,100 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// How long `s` stays introduced to `t` through a mesh link (0: not linked).
+    fn link_until(&self, s: &str) -> Time {
+        let mut best = 0;
+        for m in self.link_member(s) {
+            let links = self.objs.iter().filter_map(|o| match o {
+                Object::Link { mesh, until, signer } if mesh == m && self.cred_ok(signer) => Some(*until),
+                _ => None,
+            });
+            if let Some(l) = links.max() {
+                best = best.max(l.min(self.mesh_until));
+            }
+        }
+        best
+    }
+
+    /// How long the pair `p` introduces `s` to `t`: a held pair, signed by
+    /// `t`, of `s`. 0 for anything else, so a grant made under it rests on
+    /// nothing.
+    fn pair_until(&self, p: Option<&Pair>, t: &str, s: &str) -> Time {
+        let Some(p) = p else { return 0 };
+        let by_t = matches!(&p.signer, Signer::Device(d) if d == t);
+        if p.target != t || p.subject != s || !by_t || !self.device_ok(t) {
+            return 0;
+        }
+        if !self.objs.iter().any(|o| matches!(o, Object::Pair(h) if h == p)) {
+            return 0;
+        }
+        p.until
+    }
+
+    /// A grant naming an introduction counts only if that pair is held and
+    /// signed by the device it names as target; one naming anything else is
+    /// not a grant this device holds (the store drops it the same way).
+    fn intro_held(&self, g: &Grant) -> bool {
+        let Some(p) = &g.intro else { return true };
+        matches!(&p.signer, Signer::Device(d) if *d == p.target)
+            && self.objs.iter().any(|o| matches!(o, Object::Pair(h) if h == p))
+    }
+
     fn grant_end(&self, g: &Grant, t: &str, s: &str) -> Time {
+        let intro = g.intro.as_ref();
         let base = match self.shares_mesh(t, s) {
             Some(Inside::Own) => self.member_until(s),
             Some(Inside::Linked) => FOREVER,
-            None => self.intro_until(t, s),
+            None => self.link_until(s).max(self.pair_until(intro, t, s)),
         };
         let mut end = g.until.min(base);
+        if intro.is_some() {
+            // it ends with the introduction it was made under
+            end = end.min(self.pair_until(intro, t, s));
+        }
         if !matches!(&g.signer, Signer::Device(d) if d == t) {
             end = end.min(self.mesh_until);
         }
         end
+    }
+
+    /// A connect to a port on `t`'s loopback (rule 6 keeps localhost out of
+    /// LAN-like reach): allowed when `t` published a service on that port and
+    /// `s` holds a connect grant to it, or when `s` may open a shell on `t` (a
+    /// shell already reaches every localhost port, so that adds no reach).
+    /// Returns the decision and the ask it rests on.
+    fn lo_decide(&self, t: &str, s: &str, port: u16) -> ((bool, Reason), Ask) {
+        let svc = self.service_on(t, port);
+        if matches!(svc, Service::Named(_)) {
+            let a = Ask::Connect(svc.clone());
+            let r = self.by_grant(t, s, &a);
+            if r.0 {
+                return (r, a);
+            }
+        }
+        let shell = Ask::Use(Verb::Shell);
+        let r = self.decide(t, s, &shell);
+        // Allowed by shell; or the shell it rested on ended (say so, not
+        // "not shared").
+        if r.0 || r.1 == Reason::Cascade {
+            return (r, shell);
+        }
+        match svc {
+            Service::Named(_) => {
+                let a = Ask::Connect(svc);
+                (self.by_grant(t, s, &a), a)
+            }
+            _ => ((false, Reason::Expose), Ask::Connect(Service::Loopback(port))),
+        }
+    }
+
+    /// The ask a decision rests on: a loopback connect rests on the published
+    /// service's grant or on shell; every other ask on itself.
+    fn basis(&self, t: &str, s: &str, ask: &Ask) -> Ask {
+        match ask {
+            Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).1,
+            other => other.clone(),
+        }
     }
 
     fn matching<'b>(&'b self, t: &'b str, s: &'b str, ask: &'b Ask) -> impl Iterator<Item = &'b Grant> + 'b {
@@ -676,7 +786,8 @@ impl<'a> Engine<'a> {
         };
         self.objs.iter().filter_map(move |o| match o {
             Object::Grant(g)
-                if self.verb_matches(&g.verb, ask, t)
+                if self.intro_held(g)
+                    && self.verb_matches(&g.verb, ask, t)
                     && self.from_matches(&g.from, s)
                     && self.to_matches(&g.target, t, svc)
                     && self.signer_may(&g.signer, t) =>
@@ -687,7 +798,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    /// Whether a counting revoke names `g`.
+    pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 
@@ -781,10 +893,11 @@ impl<'a> Engine<'a> {
         }
         match ask {
             Ask::Route(_) => self.by_grant(t, s, ask),
+            Ask::Connect(Service::Loopback(p)) => self.lo_decide(t, s, *p).0,
             Ask::Connect(svc) => {
                 let port = match svc {
                     Service::Named(n) => self.published(t, n),
-                    Service::Port(p) => Some(*p),
+                    Service::Port(p) | Service::Loopback(p) => Some(*p),
                 };
                 let published = matches!(svc, Service::Named(_)) && port.is_some();
                 let listening = port.is_some_and(|p| {
@@ -818,8 +931,126 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// When the allow [`decide`] gives for `ask` ends. For an allow by grant:
+    /// the latest end among the live, unrevoked grants that allow it, with
+    /// their cascade applied. For an allow by exception: the latest live
+    /// exception's end. Either way no later than `t` and `s` stay members of
+    /// one mesh (or `t`'s introduction of `s` lasts). `None` for a refusal and for an allow that rests on
+    /// neither (the LAN rule). For a caller that hands out something
+    /// time-bound (an ssh certificate) and must not let it outlive the allow.
+    /// `FOREVER` when nothing ends it.
+    ///
+    /// [`decide`]: Engine::decide
+    pub fn grant_until(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
+        let decision = self.decide(t, s, ask);
+        let ask = &self.basis(t, s, ask);
+        let end = match decision {
+            (true, Reason::Grant) => self
+                .matching(t, s, ask)
+                .filter(|g| !self.is_revoked(g))
+                .map(|g| self.grant_end(g, t, s).min(self.grantee_until(&g.from, s)))
+                .filter(|end| *end > self.now)
+                .max(),
+            (true, Reason::Exception) => {
+                let Ask::Use(verb) = ask else { return None };
+                self.objs
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::Exception { device, subject, verb: v, until, signer }
+                            if device == t
+                                && subject == s
+                                && v == verb
+                                && *until > self.now
+                                && self.cred_ok(signer)
+                                && self.rank(signer) == 2 =>
+                        {
+                            Some(*until)
+                        }
+                        _ => None,
+                    })
+                    .max()
+            }
+            _ => None,
+        }?;
+        Some(end.min(self.inside_until(t, s)))
+    }
+
+    /// When the access [`decide`] refuses for want of a grant ended: the
+    /// latest own end among the unrevoked grants that match the ask and whose
+    /// end has passed. `None` when `decide` allows, refuses for any other
+    /// reason, or no such grant exists. A reason-level answer for the person
+    /// refused ("it ended", not "there never was any"); it changes no
+    /// decision.
+    ///
+    /// [`decide`]: Engine::decide
+    pub fn ended_at(&self, t: &str, s: &str, ask: &Ask) -> Option<Time> {
+        if self.decide(t, s, ask) != (false, Reason::NoGrant) {
+            return None;
+        }
+        let ask = &self.basis(t, s, ask);
+        self.matching(t, s, ask)
+            .filter(|g| !self.is_revoked(g) && g.until <= self.now)
+            .map(|g| g.until)
+            .max()
+    }
+
+    /// How long `t` and `s` stay as they are to each other: both members of
+    /// the mesh, a linked mesh (no end), or `t`'s own introduction of `s`.
+    fn inside_until(&self, t: &str, s: &str) -> Time {
+        match self.shares_mesh(t, s) {
+            Some(Inside::Own) => self.member_until(t).min(self.member_until(s)),
+            Some(Inside::Linked) => FOREVER,
+            None => self.intro_until(t, s),
+        }
+    }
+
+    /// May `s` route the whole of `prefix` through `t`? Asked by `s` before it
+    /// installs a route `t` advertised: a live, unrevoked route grant on `t`
+    /// from `s` must contain the prefix, and the two must share a mesh
+    /// (outsiders route nothing). `prefix.addr` must be its network address.
+    /// Which destinations a packet may reach is still the filter's per-packet
+    /// question on `t`.
+    pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
+        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
+            return false;
+        }
+        self.objs.iter().any(|o| match o {
+            Object::Grant(g) => {
+                matches!(&g.verb, GrantVerb::Route(p) if p.len <= prefix.len && p.contains(prefix.addr))
+                    && self.from_matches(&g.from, s)
+                    && self.to_matches(&g.target, t, None)
+                    && self.signer_may(&g.signer, t)
+                    && self.intro_held(g)
+                    && !self.is_revoked(g)
+                    && self.grant_end(g, t, s) > self.now
+            }
+            _ => false,
+        })
+    }
+
     /// The filter's question for a new packet to one of `t`'s own addresses.
     pub fn port_allowed(&self, t: &str, s: &str, port: u16) -> (bool, Reason) {
         self.decide(t, s, &Ask::Connect(self.service_on(t, port)))
+    }
+
+    /// [`port_allowed`] for a packet to one of `t`'s own addresses. A port on
+    /// localhost (`t`'s loopback, or a port its overlay address relays there:
+    /// [`crate::filter::Own::localhost`]) is asked as [`Service::Loopback`],
+    /// which the LAN rule never covers.
+    ///
+    /// [`port_allowed`]: Engine::port_allowed
+    pub fn port_allowed_on(&self, t: &str, s: &str, port: u16, localhost: bool) -> (bool, Reason) {
+        if localhost {
+            return self.decide(t, s, &Ask::Connect(Service::Loopback(port)));
+        }
+        self.port_allowed(t, s, port)
+    }
+}
+
+/// Loopback in either family, including a v4-mapped IPv6 loopback.
+pub fn is_loopback(a: std::net::IpAddr) -> bool {
+    match a {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
 }

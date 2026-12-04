@@ -90,7 +90,7 @@ fi
 say B
 REASON="l2: peer revoked, closing the live stream"
 reason_before=$(grep -cF "$REASON" "$WORK/up.log" 2>/dev/null || true)
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" demote bravo --to cut --yes >"$WORK/revoke.out" 2>&1
+access_freeze "$DA" "$WORK/bravo" >"$WORK/revoke.out" 2>&1
 revoke_rc=$?
 sleep "$GRACE"
 reason_after=$(grep -cF "$REASON" "$WORK/up.log" 2>/dev/null || true)
@@ -127,6 +127,62 @@ else
   else
     bad "gateC: the forward ended rc=$FWD_RC without the denied code and reason"
     echo "-- fwd.log --"; printf '%s\n' "$fwdlog" | tail -5
+  fi
+fi
+
+# ===================================================================== GATE D ==
+# Revoking the GRANT a live forward was admitted on (not freezing the device)
+# ends it: the stream's own recheck asks the engine again and finds the grant
+# gone. charlie may only send files; alpha shares one port with it (`expose
+# --peer charlie`, a connect grant), charlie forwards it, and alpha stops the
+# share (`expose --off`, which revokes that grant). A forward opened without
+# its recheck (recv/servers.rs passing none) keeps streaming here.
+say D
+COUNTER2_PORT=$((COUNTER_PORT + 1))
+python3 -c "
+import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',$COUNTER2_PORT)); s.listen(5)
+while True:
+    c,_=s.accept(); c.settimeout(60)
+    i=0
+    try:
+        while True:
+            i+=1; c.sendall(('TICK-%d\\n'%i).encode()); time.sleep(1)
+    except Exception: pass
+    c.close()
+" >/dev/null 2>&1 &
+FIX_PIDS+=($!)
+enroll_delegate charlie --allow transfer
+env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --peer charlie >"$WORK/expose.out" 2>&1
+expose_rc=$?
+sleep 2
+env TUNLION_CONFIG_DIR="$WORK/charlie" "$BIN" --server "$SERVER" forward "alpha:$COUNTER2_PORT" --lport 9124 >"$WORK/fwd2.log" 2>&1 &
+FWD2_PID=$!; FIX_PIDS+=($FWD2_PID)
+sleep 3
+( timeout 60 nc 127.0.0.1 9124 >"$WORK/counter2.out" 2>/dev/null ) &
+NC2_PID=$!; FIX_PIDS+=($NC2_PID)
+sleep 6
+WITHDRAWN="l2: the peer's access for this stream was withdrawn, closing it"
+withdrawn_before=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)
+if [ "$expose_rc" != 0 ] || ! tail -3 "$WORK/counter2.out" | grep -q "TICK-"; then
+  bad "gateD: the shared port never streamed to charlie (expose rc $expose_rc), the rest proves nothing"
+  tail -3 "$WORK/expose.out" "$WORK/fwd2.log"
+else
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" expose "$COUNTER2_PORT" --off >"$WORK/unexpose.out" 2>&1
+  unexpose_rc=$?
+  sleep "$GRACE"
+  withdrawn_after=$(grep -cF "$WITHDRAWN" "$WORK/up.log" 2>/dev/null || true)
+  echo "## unexpose rc=$unexpose_rc; acceptor withdrawn-close lines: $withdrawn_before -> $withdrawn_after"
+  if [ "$unexpose_rc" != 0 ]; then
+    bad "gateD: revoking the share's grant failed (rc $unexpose_rc): $(tail -2 "$WORK/unexpose.out" | tr '\n' ' ')"
+  elif kill -0 "$NC2_PID" 2>/dev/null; then
+    bad "gateD: the forward still streams after the grant it was admitted on was revoked"
+  elif [ "$withdrawn_after" -le "$withdrawn_before" ]; then
+    bad "gateD: the client's connection closed, but the acceptor never said the stream's access was withdrawn"
+    tail -8 "$WORK/up.log"
+  else
+    ok "gateD: revoking the grant (not the device) closed the live forward, and the acceptor names why"
   fi
 fi
 
