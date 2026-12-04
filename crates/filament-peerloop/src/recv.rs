@@ -953,31 +953,52 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
         let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
-    // Non-Linux Unix: open with O_NOFOLLOW, then fstat the opened fd
-    // (not stat the path before open — that races a swap)
+    // Other Unix (macOS, the BSDs): no RESOLVE_BENEATH, so O_NOFOLLOW, and
+    // the same non-blocking open and fstat of the opened fd.
     #[cfg(not(target_os = "linux"))]
     {
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .await?;
-
-        // fstat on the opened fd — no TOCTOU
-        let meta = file.metadata().await?;
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to resume: .part is not a regular file (type: {:?})",
-                    meta.file_type()
-                ),
-            ));
-        }
-        let file = file.into_std().await;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true);
+        let file = open_regular_nonblocking(path, opts).await?;
         let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
+}
+
+/// Open `path` with `opts` plus O_NOFOLLOW | O_NONBLOCK, refuse anything that
+/// is not a regular file (checked on the opened fd, not the path, so a swap
+/// cannot race it), then clear O_NONBLOCK for the writes that follow.
+///
+/// O_NONBLOCK is what makes the refusal reachable: a FIFO planted at the
+/// `.part` path, opened for writing WITHOUT it, blocks in open(2) until a
+/// reader appears, so the fstat after it never runs and the receive's worker
+/// thread is held for good. Only the Linux path had it; macOS hung there.
+#[cfg(unix)]
+async fn open_regular_nonblocking(
+    path: &std::path::Path,
+    mut opts: tokio::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to resume: .part is not a regular file (type: {:?})",
+                meta.file_type()
+            ),
+        ));
+    }
+    let file = file.into_std().await;
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on an fd this function owns; no memory is passed.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Windows: create a FRESH .part file, refusing to follow symlinks/junctions.
@@ -1631,9 +1652,12 @@ pub async fn safe_create_part(path: &std::path::Path) -> std::io::Result<tokio::
 
 #[cfg(not(feature = "mount-server"))]
 pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    // Without the confined open there is still no reason to block on, or
+    // write through, something that is not a regular file.
+    #[cfg(unix)]
+    return open_regular_nonblocking(path, opts).await.map(tokio::fs::File::from_std);
+    #[cfg(not(unix))]
+    opts.open(path).await
 }
