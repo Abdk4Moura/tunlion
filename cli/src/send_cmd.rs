@@ -212,7 +212,9 @@ pub(crate) async fn send_cmd(
             .any(|(n, _)| n.eq_ignore_ascii_case(target))
             || (fleet_indexed_name(target)
                 && (ctl::daemon_present().await
-                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")));
+                    || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")))
+            // A member through an auth key: reached over the daemon's link.
+            || crate::device_names::is_key_member_only(target);
         if !known {
             if fleet_indexed_name(target) {
                 bail!(
@@ -2388,9 +2390,13 @@ pub(crate) async fn send_cmd(
                     // matches on its exact authenticated DEVICE reservation while
                     // that binding is still the store's. Either way this decides
                     // which link is the target, not what it may do.
+                    // A member through an auth key has no secret to match: its
+                    // target is the daemon's link to it, which the daemon placed
+                    // by the key that link authenticated.
                     let proves_target = known_target
                         .as_ref()
-                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec));
+                        .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec))
+                        || (key_target.is_some() && warm_pid.as_deref() == Some(pid.as_str()));
                     if proves_target {
                         if let Some(old) = conn.active.clone() {
                             ui::debug(&format!(
