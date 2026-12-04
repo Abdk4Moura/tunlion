@@ -110,4 +110,4 @@ Contributions that only touch MIT-licensed directories (`cli/`, `crates/`, `pake
 ## Where to ask questions
 
 - **GitHub Discussions:** https://github.com/Abdk4Moura/tunlion/discussions (design questions, contributor help, feature ideas)
-- **Matrix room:** coming soon (placeholder; link will be added here once the room is open)
+- **Matrix room:** [#tunlion:matrix.org](https://matrix.to/#/#tunlion:matrix.org)
