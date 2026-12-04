@@ -176,10 +176,17 @@ class Pool:
         fields = {"state": state, "context": CONTEXT, "description": description[:139]}
         if url:
             fields["target_url"] = url
-        try:
-            gh_api(f"statuses/{sha}", "POST", fields, timeout=20)
-        except Exception as e:  # a status that fails to post is logged, not fatal
-            self.event("status_post_failed", sha=sha, state=state, error=str(e)[:200])
+        # A verdict that never posts leaves the PR pending forever, so final
+        # states retry with backoff; a pending status is tried once.
+        attempts = 1 if state == "pending" else 5
+        for i in range(attempts):
+            try:
+                gh_api(f"statuses/{sha}", "POST", fields, timeout=20)
+                return
+            except Exception as e:  # a status that fails to post is logged, not fatal
+                self.event("status_post_failed", sha=sha, state=state, attempt=i + 1, error=str(e)[:200])
+                if i + 1 < attempts:
+                    time.sleep(min(60, 5 * 2 ** i))
 
     def pending_status(self, sha, description, url=None):
         """A pending status posted in the background. final_status waits for
