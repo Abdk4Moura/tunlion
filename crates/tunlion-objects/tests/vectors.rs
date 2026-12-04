@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 35);
+    assert_eq!(objs.len(), 36);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -98,6 +98,8 @@ fn objects_built_here_match_the_reference_bytes() {
         },
     };
     assert_eq!(sign(genesis, 1).encode(), by_name("genesis-phrase"));
+    // The mesh name: an owner object built here matches the reference bytes.
+    assert_eq!(sign(Object::MeshName { name: "home".into(), at: now }, 1).encode(), by_name("meshname"));
 
     let route = Object::Grant(Grant {
         from: Grantee::Device(mac),
@@ -176,7 +178,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 35);
+    assert_eq!(st.len(), 36);
     assert_eq!(st.of_kind(Kind::Grant).count(), 6);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -204,7 +206,7 @@ fn every_refusal_gives_its_reason() {
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 35);
+    assert_eq!(st.len(), 36);
 }
 
 #[test]

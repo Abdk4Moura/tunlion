@@ -244,7 +244,7 @@ pub struct MountTransport {
     pub rport: u16,
     pub key_path: PathBuf,
     pub known_hosts_path: PathBuf,
-    /// `login@peer.mesh` when an L3 path is proven reachable; `None` falls back
+    /// `login@<device>.<mesh>` when an L3 path is proven reachable; `None` falls back
     /// to the L2 ProxyCommand.
     pub direct_dest: Option<String>,
 }
@@ -406,7 +406,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     /// Is there a fleet rendezvous value on this machine at all?
     fn fleet_rv_present(&self) -> bool;
-    /// This machine's short host label, as the mesh uses it for `<name>.mesh`.
+    /// This machine's short host label, as the mesh uses it for its device name.
     ///
     /// A host with no mesh endpoint may leave the empty default: the loop only
     /// asks once an overlay is up, and an empty label is a true "no name"

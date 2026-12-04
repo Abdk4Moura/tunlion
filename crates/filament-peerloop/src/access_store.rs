@@ -495,6 +495,8 @@ fn convert_object(
             group: group.clone(),
             signer,
         }),
+        // A name is never authority: the engine never sees it.
+        Object::MeshName { .. } => None,
         Object::Link { mesh, until, .. } => Some(AccessObject::Link {
             mesh: hash_id(mesh),
             until: to_time(*until),
@@ -1441,6 +1443,38 @@ pub fn handle_gossip_msg(
     step
 }
 
+/// How far ahead of this device's clock a mesh name's `at` may be. A name
+/// dated further out would outrank every later one for good.
+pub const MESH_NAME_SKEW: u64 = 600;
+
+/// The mesh name the owner set last: the newest VALID owner-signed mesh-name
+/// object, alone or in a batch (ties broken by the larger name, so every
+/// device picks the same one). Valid means a usable mesh name
+/// ([`crate::dns::mesh_name_problem`]) dated no later than `now` plus
+/// [`MESH_NAME_SKEW`]: whatever was signed, nothing else reaches the system
+/// resolver, the proxy's PAC or a host string. Only verified objects reach a
+/// store.
+pub fn current_mesh_name(store: &Store, now: u64) -> Option<String> {
+    let single = store.of_kind(Kind::MeshName).map(|(_, s)| &s.object);
+    let batched = store.of_kind(Kind::Batch).flat_map(|(_, s)| match &s.object {
+        Object::Batch { items } => items.iter().map(|i| &i.object).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    single
+        .chain(batched)
+        .filter_map(|o| match o {
+            Object::MeshName { name, at } => Some((*at, name.clone())),
+            _ => None,
+        })
+        .filter(|(at, name)| {
+            *at <= now.saturating_add(MESH_NAME_SKEW)
+                && *name == crate::dns::canonical(name)
+                && crate::dns::mesh_name_problem(name).is_none()
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
 fn is_membership_object(obj: &Object) -> bool {
     match obj {
         Object::Genesis { .. }
@@ -1560,6 +1594,7 @@ fn is_phase1_gossip_object(obj: &Object) -> bool {
         obj,
         Object::Genesis { .. }
             | Object::Mesh { .. }
+            | Object::MeshName { .. }
             | Object::CredAdd { .. }
             | Object::CredRm { .. }
             | Object::Enrol { .. }
@@ -3599,6 +3634,40 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// Whatever an owner credential signed, only a usable, not far-future
+    /// mesh name is current: the newest VALID one wins.
+    #[test]
+    fn only_a_valid_mesh_name_is_current() {
+        let dir = TempDir::new("meshname");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "phrase".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        let now = 1_000_000;
+        let name = |n: &str, at: u64| sign_phrase(&phrase, Object::MeshName { name: n.into(), at });
+        assert_eq!(current_mesh_name(ps.store(), now), None);
+        ps.insert_signed(&name("homelab", now - 10)).unwrap();
+        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"));
+        // Newer but unusable: each is skipped, the valid one stays current.
+        for (i, bad) in ["~.", "a\"b", "com.example", "-lab", "local", "home", "Homelab", "lab.", ""].iter().enumerate() {
+            ps.insert_signed(&name(bad, now + i as u64)).unwrap();
+            assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"), "{bad:?} took over");
+        }
+        // Dated far ahead (it would outrank every later name for good): skipped.
+        ps.insert_signed(&name("pinned", u64::MAX)).unwrap();
+        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("homelab"));
+        // Within the clock skew, a newer valid name wins.
+        ps.insert_signed(&name("lab", now + MESH_NAME_SKEW)).unwrap();
+        assert_eq!(current_mesh_name(ps.store(), now).as_deref(), Some("lab"));
     }
 
     #[test]

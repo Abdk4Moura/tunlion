@@ -218,6 +218,19 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     route(true, cidr, dev)
 }
 
+/// Route the mesh name to the device-name responder, or withdraw it. Without
+/// root the network helper does it (`dns set|clear`), bound to its session.
+pub fn set_mesh_dns(mesh: Option<&str>) -> Result<()> {
+    let label = mesh.map(utun_helper::DnsLabel::new).transpose().map_err(|e| anyhow::anyhow!(e))?;
+    if !is_root() {
+        return utun_helper::client_request(&match label {
+            Some(l) => format!("dns set {}", l.as_str()),
+            None => "dns clear".to_string(),
+        });
+    }
+    utun_helper::apply_dns(label)
+}
+
 /// Withdraw a route previously installed by `add_route`.
 pub fn del_route(cidr: &str, dev: &str) -> Result<()> {
     if !is_root() {
@@ -310,8 +323,6 @@ pub fn l3_blocker() -> Option<String> {
     None
 }
 
-/// MagicDNS writes /etc/hosts, which only a root daemon can. Nothing to grant.
-pub fn ensure_hosts_writable() {}
 
 fn ifconfig(args: &[&str]) -> Result<()> {
     let out = crate::l3::command("/sbin/ifconfig")

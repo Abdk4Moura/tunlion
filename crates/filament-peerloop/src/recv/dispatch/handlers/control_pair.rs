@@ -162,7 +162,7 @@ impl RecvLoop<'_> {
             #[cfg(feature = "mesh")]
             if let Some(l3) = l3.as_ref() {
                 if l3.rename_peer(&pid, &sanitize_host(n)).await {
-                    l3.refresh_hosts().await;
+                    l3.refresh_names().await;
                 }
             }
             if let Some(dk) = conn.link(&pid).and_then(|l| l.identity_device_pub) {

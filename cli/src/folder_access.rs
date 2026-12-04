@@ -157,7 +157,7 @@ fn show(folder: &FolderAccess, output: Output) -> Result<()> {
         }
         Output::DurabilityUnknown(_) => unreachable!(),
     }
-    ui::say("  OS mount and .mesh DNS integration are unavailable; this is not a mounted folder.");
+    ui::say("  OS mount and device-name DNS integration are unavailable; this is not a mounted folder.");
     Ok(())
 }
 

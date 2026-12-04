@@ -743,7 +743,7 @@ fn offer_l3_grant(caps: &UiCapability) {
 }
 
 /// The optional-grant question. Plain words: what it gives, what it costs.
-pub(crate) const L3_GRANT_QUESTION: &str = "  Optional: let tunlion create a virtual network interface so devices get addresses like laptop.mesh. Needs your password once. [y/N]: ";
+pub(crate) const L3_GRANT_QUESTION: &str = "  Optional: let tunlion create a virtual network interface so native tools reach devices by name (ssh laptop). Needs your password once. [y/N]: ";
 
 /// Default No: only an explicit yes grants anything.
 pub(crate) fn l3_grant_answer_is_yes(answer: &str) -> bool {

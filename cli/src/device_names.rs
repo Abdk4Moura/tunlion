@@ -2,7 +2,7 @@
 //!
 //! The hostname default already goes through `short_host_label` (lowercase,
 //! `[a-z0-9-]`, everything else to `-`, dashes collapsed and trimmed), so it
-//! works as a `<name>.mesh` label. A name the person TYPES (`add "pop os"`,
+//! works as a DNS label (`<name>.<mesh name>`). A name the person TYPES (`add "pop os"`,
 //! `--name`, `devices rename`) used to keep its spaces, which made a name that
 //! could never be a mesh label and could only be typed back with quotes. Every
 //! user-supplied name now takes the same rule, and the person is told the final

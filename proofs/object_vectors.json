@@ -9,7 +9,7 @@
     "d5016620dd86f6ad7e746cf6551f90f8678e9205bccee668883ff7733fe6f58d",
     "b1c371ea80d535ac09d316b4741148918d6a8160827f1319ea06e0a875a93261",
     "5d0f6d1f521d5ce27c65202cdedf9233b13cc6dd33166a1fadf72796bba46e32",
-    "a21d7b57ac713509a86a3482f456e1190c5cf4bce0835c3ecdfddb7e12f35fa7",
+    "04871e694fd273654b4022f09b76596831caaf9cd357b33185567ca1e7d1d7d7",
     "4ca41b04b777ad296a25092239939e4e88df4ac970916233a6e1bc2bf8d68246",
     "7e4e9bedcb1523a8dfd5af8cfb830caee41742fe773ba5355f7e586a57486752",
     "4ca41b04b777ad296a25092239939e4e88df4ac970916233a6e1bc2bf8d68246",
@@ -65,6 +65,13 @@
       "hash": "3807e8a61bd8b1be66e57b2aa6419f80809c39233a25a654ae387999792074da",
       "kind": "mesh",
       "name": "mesh",
+      "signer": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+    },
+    {
+      "bytes": "a5617601637369675840b08f8c4e7dd011addbee91a21c95907cf16805bb1e45816846c4dba276a7868a56e27c414582319ab69c6eb950b42dc44ed37f927b970eacc82a8127040b910a64626f6479a26261741a6afd86c0646e616d6564686f6d65646b696e64686d6573686e616d65667369676e657282676564323535313958208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "hash": "45d87fb6713d63f398f75aacc2a0e1f5fe312ef9731a07ca46b7019746898b27",
+      "kind": "meshname",
+      "name": "meshname",
       "signer": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
     },
     {
@@ -389,7 +396,7 @@
     }
   ],
   "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, mac owner key 3, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
-  "set_fingerprint": "ea4971ef9d2b620b9b635ec0009a9f597f64d5db3665beb1d0a1e04d41caa8b1",
+  "set_fingerprint": "1d5e6dee5335fe2bd579675647b0d123e4b655c7c1dbd80ec818e3e0c9508c60",
   "signature_backend": "ed25519",
   "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18"
 }

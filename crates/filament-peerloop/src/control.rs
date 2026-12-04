@@ -30,7 +30,7 @@ pub enum ReqKind {
     Open { peer: String, rport: u16 },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The
-    /// proxy `.mesh` path uses this as a FALLBACK after the L2 `Open`.
+    /// proxy device path uses this as a FALLBACK after the L2 `Open`.
     Dial { peer: String, port: u16 },
     /// Open a PTY shell on `peer` (the warm pty fast path). `session` keys the
     /// peer's persistent PTY so a later reconnect reattaches the same shell.
