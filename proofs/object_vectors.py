@@ -213,7 +213,8 @@ SCHEMA = {
     "svctag": [("device", "dev", 1), ("service", "text", 1), ("group", "text", 1)],
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
-    "publish": [("service", "text", 1), ("port", "port", 1)],
+    "publish": [("service", "text", 1), ("name", "text", 1), ("port", "port", 1), ("until", "uint", 0),
+                ("at", "uint", 1)],
     "grant": GRANT_FIELDS,
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
@@ -449,7 +450,9 @@ def samples():
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
     add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
         (POP, POP_PUB))
-    add("publish", "publish", {"service": "jellyfin", "port": 8096}, (POP, POP_PUB))
+    add("publish", "publish", {"service": "jellyfin", "name": "jellyfin", "port": 8096, "at": NOW}, (POP, POP_PUB))
+    add("publish-until", "publish", {"service": "jellyfin", "name": "media", "port": 8096, "until": NOW + DAY,
+                                     "at": NOW + 60}, (POP, POP_PUB))
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
     add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],

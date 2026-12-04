@@ -113,7 +113,11 @@ pub enum Object {
     LinkEnrol { device: Id, mesh: Id },
     /// An introduction, device layer: `target` paired `subject`.
     Pair { target: Id, subject: Id, until: Time, introduced_by: Option<Id>, signer: Signer },
-    Publish { device: Id, service: Id, port: u16, signer: Signer },
+    /// `service` is the service's id, which grants name, so they follow a
+    /// rename; `name` is what the device calls it. The latest publish of a
+    /// service by its device (greatest `at`) decides its name, port and end:
+    /// a later publish ending now ends it.
+    Publish { device: Id, service: Id, name: Id, port: u16, until: Time, at: Time, signer: Signer },
     Grant(Grant),
     /// Names the grant it revokes.
     Revoke { grant: Grant, signer: Signer },

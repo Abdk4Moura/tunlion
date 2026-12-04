@@ -382,6 +382,11 @@ impl<'a> Engine<'a> {
         self.mesh_until
     }
 
+    /// Owner-proof objects (enrolments, tags, links, grants) end with the mesh.
+    pub fn mesh_live(&self) -> bool {
+        self.mesh_until > self.now
+    }
+
     fn enrolments(&self, d: &str) -> Vec<Time> {
         self.objs
             .iter()
@@ -530,12 +535,13 @@ impl<'a> Engine<'a> {
     }
 
     pub fn groups(&self, d: &str) -> BTreeSet<Id> {
+        let live = self.mesh_live();
         let mut g: BTreeSet<Id> = self
             .objs
             .iter()
             .filter_map(|o| match o {
                 Object::Tag { device, group, signer }
-                    if device == d && self.cred_ok(signer) && self.world.device_groups.contains(group) =>
+                    if live && device == d && self.cred_ok(signer) && self.world.device_groups.contains(group) =>
                 {
                     Some(group.clone())
                 }
@@ -618,7 +624,7 @@ impl<'a> Engine<'a> {
             Some(svc) => match tgt {
                 Target::Service(d, x) => d == t && x == svc,
                 Target::Device(d) => d == t,
-                Target::ServiceGroup(g) => self.objs.iter().any(|o| {
+                Target::ServiceGroup(g) => self.mesh_live() && self.objs.iter().any(|o| {
                     matches!(o, Object::SvcTag { device, service, group, signer }
                         if device == t && service == svc && group == g && self.cred_ok(signer))
                 }),
@@ -631,7 +637,9 @@ impl<'a> Engine<'a> {
         if matches!(sg, Signer::Device(d) if d == t) {
             return true;
         }
-        self.cred_ok(sg) && !self.local(t).local_only
+        // owner proof decides only for a device of its mesh: a device in no
+        // mesh (a borrowed box, a one-shot guest) holds no owner key to verify
+        self.cred_ok(sg) && self.in_mesh(t) && !self.local(t).local_only
     }
 
     /// Never routed: our own interface addresses, the overlay (v4 and v6),
@@ -732,31 +740,54 @@ impl<'a> Engine<'a> {
         self.local(t).explicit_only.unwrap_or_else(|| self.world.owner_devices.contains(t))
     }
 
-    /// The port of `t`'s published service `name`, if `t` published it.
-    fn published(&self, t: &str, name: &str) -> Option<u16> {
-        self.objs.iter().find_map(|o| match o {
-            Object::Publish { device, service, port, signer: Signer::Device(sd) }
-                if device == t && service == name && sd == t =>
-            {
-                Some(*port)
-            }
-            _ => None,
-        })
-    }
-
-    /// The service `t` published on `port`, as the filter asks about it: a
-    /// published name, else the bare port.
-    pub fn service_on(&self, t: &str, port: u16) -> Service {
+    /// The latest publish of `service` by `t` itself: the greatest `at`; on
+    /// a tie the earliest end, then the least name, so the answer never
+    /// depends on the order objects arrived.
+    fn last_publish(&self, t: &str, svc: &str) -> Option<(&Id, u16, Time)> {
         self.objs
             .iter()
-            .find_map(|o| match o {
-                Object::Publish { device, service, port: p, signer: Signer::Device(sd) }
-                    if device == t && *p == port && sd == t =>
+            .filter_map(|o| match o {
+                Object::Publish { device, service, name, port, until, at, signer: Signer::Device(sd) }
+                    if device == t && service == svc && sd == t =>
                 {
-                    Some(Service::Named(service.clone()))
+                    Some((*at, *until, name, *port))
                 }
                 _ => None,
             })
+            .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)))
+            .map(|(_, until, name, port)| (name, port, until))
+    }
+
+    /// The port of `t`'s service `svc` (its id), while its latest publish is live.
+    fn published(&self, t: &str, svc: &str) -> Option<u16> {
+        self.last_publish(t, svc).filter(|(_, _, until)| *until > self.now).map(|(_, port, _)| port)
+    }
+
+    /// `t`'s live services: id, name and port, by id.
+    pub fn services(&self, t: &str) -> Vec<(Id, Id, u16)> {
+        let ids: BTreeSet<&Id> = self
+            .objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::Publish { device, service, .. } if device == t => Some(service),
+                _ => None,
+            })
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let (name, port, until) = self.last_publish(t, id)?;
+                (until > self.now).then(|| (id.clone(), name.clone(), port))
+            })
+            .collect()
+    }
+
+    /// The service `t` publishes on `port`, as the filter asks about it: the
+    /// live service on that port (the least id if several), else the bare port.
+    pub fn service_on(&self, t: &str, port: u16) -> Service {
+        self.services(t)
+            .into_iter()
+            .find(|(_, _, p)| *p == port)
+            .map(|(id, _, _)| Service::Named(id))
             .unwrap_or(Service::Port(port))
     }
 

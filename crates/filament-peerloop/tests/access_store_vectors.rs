@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 35);
+    assert_eq!(objs.len(), 36);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -440,13 +440,22 @@ fn parse_prefix(cidr: &str) -> Prefix {
     Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
 }
 
+thread_local! {
+    /// The row's own mesh fingerprint: the model's mesh "M" is the mesh the
+    /// row's genesis credential roots, not a hash of the letter.
+    static OWN_MESH: std::cell::Cell<Option<Hash>> = const { std::cell::Cell::new(None) };
+}
+
 fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
-        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        "mesh" => match (a[1].as_str().unwrap(), OWN_MESH.with(|m| m.get())) {
+            ("M", Some(own)) => Grantee::Mesh(own),
+            (m, _) => Grantee::Mesh(model_hash(m)),
+        },
         other => panic!("unexpected grantee {other}"),
     }
 }
@@ -487,6 +496,7 @@ fn model_service_port(dev: &str, svc: &str) -> u16 {
         ("pop", "ssh") => 22,
         ("dovm", "web") => 8080,
         ("mac", "dev") => 3000,
+        ("solo" | "ana" | "phone", "jupyter") => 8888,
         other => panic!("unexpected model service {other:?}"),
     }
 }
@@ -569,7 +579,13 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             }
             let svc = a[2].as_str().unwrap();
             let port = model_service_port(signer_name, svc);
-            Object::Publish { service: svc.to_string(), port }
+            Object::Publish {
+                service: svc.to_string(),
+                name: a[3].as_str().unwrap().to_string(),
+                port,
+                until: Some(a[4].as_u64().unwrap()),
+                at: a[5].as_u64().unwrap(),
+            }
         }
         "grant" => Object::Grant(parse_grant(a)),
         "revoke" => {
@@ -682,6 +698,7 @@ fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces
         (device_id(&model_device_key("pop")), ports(&[8096, 22, 9000])),
         (device_id(&model_device_key("dovm")), ports(&[8080, 5432])),
         (device_id(&model_device_key("mac")), ports(&[3000, 22])),
+        (device_id(&model_device_key("solo")), ports(&[8888])),
     ]
     .into_iter()
     .collect();
@@ -736,6 +753,7 @@ fn access_vectors_replay_through_bridge_store() {
             .expect("row has genesis");
         let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
         let root = owner_fingerprint(&gen_pk);
+        OWN_MESH.with(|m| m.set(Some(root)));
 
         let raws: Vec<Vec<u8>> = objs
             .iter()
@@ -819,8 +837,8 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 274, "expected all 274 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 32, "expected 32 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
     assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");

@@ -225,7 +225,15 @@ impl View {
         }
         for (port, allow) in &st.host.exposed {
             let service = format!("port-{port}");
-            objects.push(Object::Publish { device: ME.into(), service: service.clone(), port: *port, signer: me.clone() });
+            objects.push(Object::Publish {
+                device: ME.into(),
+                service: service.clone(),
+                name: service.clone(),
+                port: *port,
+                until: FOREVER,
+                at: 0,
+                signer: me.clone(),
+            });
             for pid in &pids {
                 let named = match allow {
                     Some(list) if !list.is_empty() => list.iter().any(|n| crate::mesh::sanitize_host(n) == st.peers[*pid].name),
@@ -649,7 +657,7 @@ mod tests {
 
         // Publish 8096 and grant connect to ci group and outsider.
         store
-            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), port: 8096 }), &v)
+            .insert(&sign_d(&me_kp, me_dev, Object::Publish { service: "jellyfin".into(), name: "jellyfin".into(), port: 8096, until: None, at: 0 }), &v)
             .unwrap();
         store
             .insert(

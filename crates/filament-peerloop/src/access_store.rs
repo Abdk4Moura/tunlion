@@ -510,12 +510,15 @@ fn convert_object(
                 signer,
             })
         }
-        Object::Publish { service, port } => {
+        Object::Publish { service, name, port, until, at } => {
             let dev = signer_pk.device_key()?;
             Some(AccessObject::Publish {
                 device: device_id(&dev),
                 service: service.clone(),
+                name: name.clone(),
                 port: *port,
+                until: to_time(*until),
+                at: *at as i64,
                 signer,
             })
         }
@@ -3606,7 +3609,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "jellyfin".into(), port: 8096 },
+                Object::Publish { service: "jellyfin".into(), name: "jellyfin".into(), port: 8096, until: None, at: 0 },
             ))
             .unwrap();
         pstore
@@ -3651,7 +3654,7 @@ mod tests {
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
-                Object::Publish { service: "metrics".into(), port: 9100 },
+                Object::Publish { service: "metrics".into(), name: "metrics".into(), port: 9100, until: None, at: 0 },
             ))
             .unwrap();
         pstore
@@ -4510,7 +4513,13 @@ mod tests {
             .map(|p| {
                 sign_ed(
                     &out_kp,
-                    Object::Publish { service: format!("svc-{p}"), port: 8000 + p as u16 },
+                    Object::Publish {
+                        service: format!("svc-{p}"),
+                        name: format!("svc-{p}"),
+                        port: 8000 + p as u16,
+                        until: None,
+                        at: 0,
+                    },
                 )
                 .encode()
             })
@@ -4800,7 +4809,13 @@ mod tests {
             .map(|i| {
                 sign_ed(
                     &runner_kp,
-                    Object::Publish { service: format!("r-{i}"), port: 9000 + i as u16 },
+                    Object::Publish {
+                        service: format!("r-{i}"),
+                        name: format!("r-{i}"),
+                        port: 9000 + i as u16,
+                        until: None,
+                        at: 0,
+                    },
                 )
                 .encode()
             })
@@ -5318,7 +5333,10 @@ mod tests {
                     &kp,
                     Object::Publish {
                         service: format!("svc-{i}"),
+                        name: format!("svc-{i}"),
                         port: 9100 + i,
+                        until: None,
+                        at: 0,
                     },
                 ))
                 .unwrap();

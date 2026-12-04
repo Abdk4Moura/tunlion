@@ -175,7 +175,15 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
         until: FOREVER,
         signer: cred("pk1"),
     }));
-    objs.push(Object::Publish { device: "pop".into(), service: "web".into(), port: 9000, signer: Signer::device("pop") });
+    objs.push(Object::Publish {
+        device: "pop".into(),
+        service: "web".into(),
+        name: "web".into(),
+        port: 9000,
+        until: FOREVER,
+        at: 0,
+        signer: Signer::device("pop"),
+    });
     let e = Engine::new(&objs, &local, &w, 5);
     assert!(e.in_mesh("ci1"));
     assert!(!e.everyone("ci1"), "a key-joined device is never Everyone");
