@@ -142,7 +142,7 @@ fn vector_json() -> serde_json::Value {
     let (ans, a) = answer_with_coins(&offer, FP_O, FP_A, coins).unwrap();
     // The shared secret, for the independent key schedule check only.
     let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::try_from(&offer[HEADER..]).unwrap();
-    let (_, ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, coins);
+    let (_, ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&ek, coins);
     let o = o.finish(&ans, FP_O, FP_A).unwrap();
     assert_eq!(o.binding(), a.binding());
     let binding = o.binding();

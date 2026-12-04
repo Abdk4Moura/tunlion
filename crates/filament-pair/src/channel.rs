@@ -149,7 +149,7 @@ impl Offerer {
 
     /// Test and vector seam: the key pair from a fixed 64-byte seed.
     pub fn from_seed(seed: [u8; 64]) -> (Offerer, Vec<u8>) {
-        let (dk, ek) = libcrux_ml_kem::mlkem768::generate_key_pair(seed).into_parts();
+        let (dk, ek) = libcrux_ml_kem::mlkem768::portable::generate_key_pair(seed).into_parts();
         let dk: [u8; KEM_DK_LEN] = dk.into();
         let ek = ek.as_slice().to_vec();
         let msg = frame(OFFER, &ek);
@@ -164,7 +164,7 @@ impl Offerer {
         let parsed =
             libcrux_ml_kem::mlkem768::MlKem768Ciphertext::try_from(ct).map_err(|_| ChannelError::Malformed)?;
         let dk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(&*self.dk);
-        let mut ss = libcrux_ml_kem::mlkem768::decapsulate(&dk, &parsed);
+        let mut ss = libcrux_ml_kem::mlkem768::portable::decapsulate(&dk, &parsed);
         let mut dk: [u8; KEM_DK_LEN] = dk.into();
         wipe(&mut dk);
         let keys = derive(&ss, &self.ek, ct, fp_offerer, fp_answerer, true);
@@ -193,10 +193,10 @@ pub fn answer_with_coins(
     let ek = parse(offer, OFFER, KEM_KEY_LEN)?;
     let parsed = libcrux_ml_kem::mlkem768::MlKem768PublicKey::try_from(ek).map_err(|_| ChannelError::Malformed)?;
     // FIPS 203 input check: an unreduced key is refused, not encapsulated to.
-    if !libcrux_ml_kem::mlkem768::validate_public_key(&parsed) {
+    if !libcrux_ml_kem::mlkem768::portable::validate_public_key(&parsed) {
         return Err(ChannelError::Malformed);
     }
-    let (ct, mut ss) = libcrux_ml_kem::mlkem768::encapsulate(&parsed, coins);
+    let (ct, mut ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&parsed, coins);
     let keys = derive(&ss, ek, ct.as_slice(), fp_offerer, fp_answerer, false);
     wipe(&mut ss);
     Ok((frame(ANSWER, ct.as_slice()), keys))
