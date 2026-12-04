@@ -265,13 +265,17 @@ mod imp {
     /// peer has already answered, and a cold retry only converts a clear refusal
     /// into a connect timeout.
     pub async fn try_pty_reason(
-        peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str,
+        peer: &str, session: &str, cols: u16, rows: u16, term: &str, cmd: &str, keep: bool,
     ) -> std::result::Result<UnixStream, Option<String>> {
         if reuse_disabled() {
             return Err(None);
         }
         let mut s = UnixStream::connect(control_sock_path()).await.map_err(|_| None)?;
         let mut req = json!({ "op": "pty", "peer": peer, "session": session, "cols": cols, "rows": rows, "term": term });
+        // #927: a named session outlives its client; the bridge detaches it.
+        if keep {
+            req["keep"] = json!(true);
+        }
         if !cmd.is_empty() {
             req["cmd"] = json!(cmd);
         }
@@ -918,7 +922,8 @@ mod imp {
                         let term = v["term"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or("xterm-256color").to_string();
                         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
                         let ask = filament_peerloop::consent::Ask::from_json(&v["ask"]);
-                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask }
+                        let keep = v["keep"].as_bool().unwrap_or(false);
+                        ReqKind::Pty { peer, session, cols, rows, term, cmd, ask, keep }
                     }
                     Some("resize") => {
                         let Some(session) = v["session"].as_str().map(str::to_string) else { return };

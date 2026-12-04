@@ -52,12 +52,60 @@ pub use mux::{
 pub use warm::{open_stream, open_stream_verified_reason, WarmOpen};
 #[cfg(unix)]
 pub use warm::{
-    open_pty_stream_verified, serve_opened_stream, serve_verified_stream, warm_verify_window,
-    WarmPtyVerdict,
+    open_pty_stream_verified, serve_opened_stream, serve_verified_stream,
+    serve_verified_stream_until_close, warm_verify_window, WarmPtyVerdict,
 };
 
 /// Process-wide live-PTY cap shared by acceptors and hosts.
 pub const MAX_PTYS_GLOBAL: usize = 32;
+
+/// A detached PTY session (its link dropped, nobody reattached) is reaped after
+/// this. Long enough to ride out a mobile network handoff, a tab suspend or a
+/// laptop lid closed for a coffee, short enough that a closed laptop does not
+/// leave a shell alive for hours. One definition: the host's reaper, the
+/// client's reconnect window and the capacity refusal all name this figure.
+pub const PTY_DETACHED_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How many DETACHED sessions one peer (one device scope) may hold. A fresh
+/// shell for that peer evicts its oldest detached session beyond this, so
+/// terminals that went away without a goodbye (a killed client, a closed tab, a
+/// dropped link nobody came back for) can never pile up until the peer is
+/// refused (#927). Attached sessions are never evicted, and one peer's open
+/// never evicts another peer's session.
+pub const MAX_DETACHED_PER_PEER: usize = 4;
+
+/// The device scope of a stable PTY session key: everything before its LAST
+/// separator. Admission keys are `<verified device | link id>\u{1}<client id>`
+/// (the client id may not contain the separator, and a client that sent none
+/// gets `<scope>\u{1}#<sid>`), so the scope is the device. An agreement key is
+/// `agreement\u{1}<id>\u{1}<sid>`, so its scope is that one agreement, never
+/// every agreement at once. A key without a separator is its own scope. Pure.
+pub fn pty_session_scope(session_id: &str) -> &str {
+    session_id
+        .rsplit_once('\u{1}')
+        .map(|(scope, _)| scope)
+        .unwrap_or(session_id)
+}
+
+/// The refusal when the process-wide PTY cap is full and this peer has no
+/// detached session of its own to give up. Starts with the old wire text, which
+/// clients already classify, and says what to do.
+pub fn pty_capacity_reason() -> String {
+    format!(
+        "too many streams: this device already runs {MAX_PTYS_GLOBAL} shells; \
+         exit a shell you no longer use, or wait up to {} min for disconnected ones to end",
+        PTY_DETACHED_IDLE.as_secs() / 60
+    )
+}
+
+/// The refusal when this link already carries [`MAX_STREAMS_PER_LINK`] live
+/// streams. Detached shells hold none, so the remedy is a live stream.
+pub fn pty_link_full_reason() -> String {
+    format!(
+        "too many streams: this connection already carries {MAX_STREAMS_PER_LINK} \
+         (shells, forwards, mounts); end one you no longer use and try again"
+    )
+}
 /// Close reason for a resume with no live session.
 pub const NO_SUCH_SESSION: &str = "no such session";
 
@@ -68,5 +116,31 @@ mod no_answer_tests {
         let m = super::no_answer_message("alpha");
         assert!(m.contains("stopped carrying traffic") && m.contains("`tunlion reach alpha`"), "{m}");
         assert!(!m.contains("build without exec"), "{m}");
+    }
+
+    #[test]
+    fn a_session_scope_is_the_admitted_device_prefix() {
+        assert_eq!(super::pty_session_scope("phone\u{1}client-1"), "phone");
+        assert_eq!(super::pty_session_scope("pid-7\u{1}a"), "pid-7");
+        // A client that sent no id is still scoped to its device (#927 review:
+        // per-sid scopes let it bypass the per-peer bound).
+        assert_eq!(super::pty_session_scope("phone\u{1}#0x80000009"), "phone");
+        // One agreement's sessions never share a scope with another's.
+        assert_eq!(super::pty_session_scope("agreement\u{1}a1\u{1}0x80000009"), "agreement\u{1}a1");
+        assert_ne!(
+            super::pty_session_scope("agreement\u{1}a1\u{1}0x80000009"),
+            super::pty_session_scope("agreement\u{1}b2\u{1}0x80000009")
+        );
+        // A key without a separator is its own scope.
+        assert_eq!(super::pty_session_scope("legacy"), "legacy");
+    }
+
+    #[test]
+    fn capacity_refusals_keep_the_classified_prefix_and_say_what_to_do() {
+        for r in [super::pty_capacity_reason(), super::pty_link_full_reason()] {
+            assert!(r.starts_with("too many streams"), "{r}");
+            assert!(r.contains("no longer use"), "{r}");
+        }
+        assert!(super::pty_capacity_reason().contains("10 min"));
     }
 }

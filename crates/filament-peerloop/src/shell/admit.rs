@@ -219,13 +219,16 @@ pub async fn admit_pty_open(
     // then only needs to be unique per device. The client id must not contain
     // the scope separator, or the scoped string would be ambiguous to the
     // resolver at close. Absent/invalid (older client) -> a per-sid id that
-    // never reattaches (old behavior).
-    let session = match v["session"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\u{1}'))
-    {
-        Some(s) => format!("{}\u{1}{}", device.as_deref().unwrap_or(pid), s),
-        None => format!("{pid}:{sid:#x}"),
+    // never reattaches (old behavior), still in the SAME device scope: a
+    // per-sid scope of its own let a client that omits its id sidestep the
+    // per-peer bound on detached shells (#927 review). A `#` prefix is
+    // reserved for that form, so a client id cannot spell it.
+    let scope = device.as_deref().unwrap_or(pid);
+    let session = match v["session"].as_str().filter(|s| {
+        !s.is_empty() && s.len() <= 128 && !s.contains('\u{1}') && !s.starts_with('#')
+    }) {
+        Some(s) => format!("{scope}\u{1}{s}"),
+        None => format!("{scope}\u{1}#{sid:#x}"),
     };
     let fields = parse_pty_open_fields(v);
     let plan = PtyOpen {
@@ -620,13 +623,16 @@ mod tests {
             json!(""),
             json!("x".repeat(129)),
             json!("dev\u{1}client"),
+            json!(format!("#{SID:#x}")),
         ] {
             let v = pty_frame(json!({"session": bad.clone()}));
             let out = admit_pty_open(&mut conn, PID, &v, &cfg(&policy, true), || false).await;
             let ShellAdmission::Admitted { plan, .. } = out else {
                 panic!("still admitted");
             };
-            assert_eq!(plan.session, format!("{PID}:{SID:#x}"), "{bad}");
+            // Per-sid, and still in the verified device's scope.
+            assert_eq!(plan.session, format!("phone\u{1}#{SID:#x}"), "{bad}");
+            assert_eq!(crate::l2::pty_session_scope(&plan.session), "phone", "{bad}");
         }
 
         // A non-graphic or over-long term falls back; defaults are 80x24.
@@ -674,8 +680,13 @@ mod tests {
         };
         assert_eq!(
             plan.session,
-            format!("{PID}:{SID:#x}"),
+            format!("phone\u{1}#{SID:#x}"),
             "a client id carrying the separator falls back to the per-sid id"
+        );
+        assert_eq!(
+            crate::l2::pty_session_scope(&plan.session),
+            "phone",
+            "in the proven device's own scope, never the spelled one"
         );
     }
 

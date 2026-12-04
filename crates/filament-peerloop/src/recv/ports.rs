@@ -1007,6 +1007,16 @@ pub mod test_support {
         fn user_drop_available(&self, _: &Option<String>) -> bool {
             false
         }
+        async fn evict_detached(
+            &self,
+            _: &str,
+            _: crate::recv::servers::shell::Eviction,
+        ) -> usize {
+            0
+        }
+        async fn end_device(&self, _: &[u8; 32]) -> usize {
+            0
+        }
     }
 
     impl RecvPrompt for NoPrompt {

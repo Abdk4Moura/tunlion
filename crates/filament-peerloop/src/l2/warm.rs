@@ -149,6 +149,19 @@ pub async fn serve_verified_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     serve_stream(mux, sid, sock, rx, true, Some(first), None).await;
 }
 
+/// [`serve_verified_stream`] that returns the trailing close instead of
+/// sending it (see [`crate::l2::mux::serve_stream_until_close`]).
+#[cfg(unix)]
+pub async fn serve_verified_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mux: Arc<Mux>,
+    sid: u32,
+    sock: S,
+    first: PipeItem,
+    rx: mpsc::Receiver<PipeItem>,
+) -> crate::l2::mux::StreamEnd {
+    crate::l2::mux::serve_stream_until_close(mux, sid, sock, rx, Some(first), None).await
+}
+
 /// WARM pty (daemon side): open a PTY on the peer over an EXISTING link's `mux`,
 /// sending `pty-open` (vs `open_stream`'s `l2-open`). Returns the sid + inbound
 /// pipe; the caller bridges with `serve_opened_stream` and relays `pty-resize` by
