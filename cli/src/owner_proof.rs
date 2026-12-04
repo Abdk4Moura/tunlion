@@ -1649,6 +1649,7 @@ pub(crate) async fn setup_cmd(
     add_passkey: Option<String>,
     passkey_label: String,
     join_codes: Option<usize>,
+    mesh_name: Option<String>,
     json_output: bool,
     yes: bool,
 ) -> Result<()> {
@@ -1730,6 +1731,7 @@ pub(crate) async fn setup_cmd(
     } else {
         Posture::Files
     };
+    let mesh_name = crate::mesh_name::choose_at_setup(mesh_name.as_deref(), interactive)?;
 
     let (phrase, generated) = if resumed {
         let p = match phrase_file {
@@ -1842,6 +1844,16 @@ pub(crate) async fn setup_cmd(
         DEFAULT_JOIN_CODE_TTL_SECS,
     )?;
 
+    if let Some(ref m) = mesh_name {
+        record_signed_object(
+            &mut ps,
+            &genesis_pk,
+            sign_phrase_fn,
+            Object::MeshName { name: m.clone(), at: now },
+            &mut inserted_count,
+        )?;
+    }
+
     let mut grant_names = Vec::new();
     for v in posture.verbs() {
         grant_names.push(match v {
@@ -1953,6 +1965,7 @@ pub(crate) async fn setup_cmd(
             "mesh_id": mesh_id,
             "device_key": dev_hex,
             "posture": posture.as_str(),
+            "mesh_name": mesh_name,
             "grants": grant_names,
             "window_secs": window_secs,
             "owner_device": owner_device,
@@ -1986,6 +1999,10 @@ pub(crate) async fn setup_cmd(
         ui::say(&format!("{} {heading} ({})", ui::paint(ui::Tone::Ok, "ok"), &mesh_id[..12]));
         ui::say(&format!("  device:   {}", &dev_hex[..12]));
         ui::say(&format!("  posture:  {} ({})", posture.as_str(), grant_names.join(", ")));
+        match mesh_name {
+            Some(ref m) => ui::say(&format!("  names:    <device> and <device>.{m}")),
+            None => ui::say("  names:    <device> (no mesh name yet: `tunlion set mesh-name <name>`)"),
+        }
         if let Some(ref out_path) = phrase_out {
             if !resumed {
                 ui::say(&format!("  phrase:   written once to {}", out_path.display()));

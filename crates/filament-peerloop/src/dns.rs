@@ -116,6 +116,26 @@ pub fn bare_domain(mesh: &str) -> String {
     format!("{BARE_LABEL}.{mesh}")
 }
 
+/// What an Android `VpnService.Builder` is given for device names:
+/// `addDnsServer(server)` and `addSearchDomain` for each of `search`.
+/// Android has no split DNS for a VPN: its DNS server answers every lookup
+/// on the device, so there (and only there) the responder must forward names
+/// outside the mesh to the underlying network's resolvers, over a socket the
+/// VPN does not capture (`VpnService.protect`). With no mesh name, bare names
+/// still reach it as single labels, so the server is given and no search
+/// domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VpnDns {
+    pub server: Ipv6Addr,
+    pub search: Vec<String>,
+}
+
+/// The Builder's DNS settings for `mesh` (an invalid name counts as none). Pure.
+pub fn vpn_dns(mesh: Option<&str>) -> VpnDns {
+    let mesh = mesh.map(canonical).filter(|m| mesh_name_problem(m).is_none());
+    VpnDns { server: RESPONDER_V6, search: mesh.map(|m| bare_domain(&m)).into_iter().collect() }
+}
+
 /// Can `name` be served at all (before any host check)?
 pub fn servable(name: &str) -> bool {
     let n = canonical(name);
@@ -757,6 +777,17 @@ mod tests {
 
     fn v6(n: u16) -> Ipv6Addr {
         Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 1, 0, 0, 0, n)
+    }
+
+    /// Android's Builder gets the responder always, and `b.<mesh>` as its
+    /// search domain only for a valid mesh name.
+    #[test]
+    fn the_vpn_builder_gets_the_responder_and_the_bare_domain() {
+        assert_eq!(vpn_dns(Some("Lion.")), VpnDns { server: RESPONDER_V6, search: vec!["b.lion".into()] });
+        assert_eq!(vpn_dns(None), VpnDns { server: RESPONDER_V6, search: vec![] });
+        for bad in ["local", "a.b", "~.", "123"] {
+            assert_eq!(vpn_dns(Some(bad)).search, Vec::<String>::new(), "{bad}");
+        }
     }
 
     fn zone(mesh: Option<&str>, names: &[(&str, u16)], shadowed: &[&str]) -> Zone {

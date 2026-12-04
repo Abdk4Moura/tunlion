@@ -386,9 +386,38 @@ Connect with Ana's laptop
     answers these names from a DNS stub. The OS sends it only the mesh domain
     (split DNS, routing only) and searches `b.<mesh name>`: a bare `printer`
     reaches the stub as `printer.b.<mesh name>`. No device may be named `b`.
-    Nothing is written to `/etc/hosts`. On Linux this needs systemd-resolved
-    and a daemon running as root (the system service); otherwise nothing is
-    registered and names work through the proxy and `tunlion ssh`.
+    Nothing is written to `/etc/hosts` or `resolv.conf`, on any system.
+    - **Linux** registers through systemd-resolved, per link. A root daemon
+      may; the system service (`tunlion up --install`) runs as the user, and
+      install adds a polkit rule granting that user four
+      `org.freedesktop.resolve1` actions (set-default-route,
+      set-dns-servers, set-domains, revert) on the link `tunlion0` and no
+      other. `tunlion uninstall` removes the rule.
+    - **Linux without systemd-resolved** registers nothing. Names work through
+      tunlion's own commands (the proxy, `tunlion ssh`), and `tunlion doctor`
+      says why and how to get them system-wide.
+    - **macOS** uses one volatile dynamic-store key, through the network
+      helper when not root.
+    - **Windows** adds one NRPT rule (the mesh name to the stub) and sets
+      `b.<mesh name>` as the adapter's connection-specific suffix. This needs
+      administrator rights (the service). Stop and `tunlion uninstall` remove
+      the rule, and a start removes one a crashed run left.
+    - **Android** gives the VPN builder the stub as its DNS server and
+      `b.<mesh name>` as a search domain. Android has no split DNS for a VPN,
+      so there the stub forwards names outside the mesh to the underlying
+      network's resolvers, over a socket the VPN does not capture.
+  - **The mesh name is asked at setup.** `tunlion setup` offers a friendly
+    name (Enter takes it) and `--mesh-name` sets one without asking.
+    `tunlion set mesh-name` changes it later. Until one is set, bare names
+    still work.
+  - **Choosing a mesh name online.** A mesh name is refused when the upstream
+    DNS says it exists. Some home routers drop queries for unknown top-level
+    domains while answering real ones. When the host's resolver gives no
+    answer for the candidate but does answer a control query, the public
+    resolvers 1.1.1.1 and 9.9.9.9 are asked instead. Both must say NXDOMAIN;
+    any positive answer refuses. When neither answers, the name is refused,
+    and `--unchecked` accepts it. A name a resolver says exists is never
+    accepted.
   - **Where names come from:** proofs, the owner's petnames, or the device's
     key (an unproved member is named by 20 hex characters of its key). Never a
     name a peer chose for itself.
@@ -413,7 +442,12 @@ Connect with Ana's laptop
     depending on the order the OS asks its resolvers in (systemd-resolved
     does not order them). The last settled answer is kept across restarts
     and reused while offline; a bare name never yet checked is not served
-    until it can be, and its full form still resolves. A name that resolved
+    until it can be, and its full form still resolves.
+  - **Offline.** A device keeps resolving with no server. Every verified
+    link's device and name are remembered on disk, and a remembered device is
+    served while the local store lists it as a member and no live link holds
+    its address. A live link always wins. A removed or cut device is never
+    served from memory. Model: `proofs/names_model.py`. A name that resolved
     elsewhere is checked again within a minute. These checks send device
     names to the host's DNS servers. Not checked: a single-label name a LAN
     host answers only over LLMNR or mDNS; there, both may answer.

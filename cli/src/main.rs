@@ -243,6 +243,7 @@ pub(crate) use shell_support::shell_grant_names_at;
 pub(crate) use shell_support::any_shell_grant_at;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
+mod names_doctor;
 use install_service::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;

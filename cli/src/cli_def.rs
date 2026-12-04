@@ -273,6 +273,11 @@ pub(crate) enum Cmd {
         /// Number of single-use join codes to generate (defaults to detected legacy devices).
         #[arg(long, value_name = "N")]
         join_codes: Option<usize>,
+        /// The mesh's name: devices answer as <device>.<name> as well as by
+        /// their bare name. Asked interactively when not given; change it
+        /// later with `tunlion set mesh-name`.
+        #[arg(long, value_name = "NAME")]
+        mesh_name: Option<String>,
     },
     /// Inspect and manage owner credentials (passkeys, owner devices, recovery phrase).
     Owner {
@@ -720,6 +725,11 @@ pub(crate) enum Cmd {
         /// `prefer` only.
         #[arg(long, conflicts_with = "hard")]
         soft: bool,
+        /// `mesh-name` only: accept a name whose public-domain check got no
+        /// answer from any resolver. A name a resolver says exists is still
+        /// refused.
+        #[arg(long)]
+        unchecked: bool,
     },
     // ── Mesh ────────────────────────────────────────────────────────
     /// Show this machine's overlay address, or a device's info

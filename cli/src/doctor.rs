@@ -506,6 +506,8 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let daemon = crate::daemon_health::inspect().await;
     let lan = crate::lan_doctor::facts(&context);
     let state = state_problems(&crate::settings::config_dir());
+    let names = crate::names_doctor::facts();
+    let names_row = crate::names_doctor::row(cfg!(target_os = "linux"), &names);
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history, &sshca);
@@ -515,6 +517,13 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
+        v["names"] = json!({
+            "ok": names_row.0 == Tone::Ok,
+            "state": names_row.1,
+            "detail": names_row.2,
+            "fix": names_row.3,
+            "mesh_name": names.mesh,
+        });
         // `ok` agrees with the exit code (see `preflight_result`).
         v["ok"] = json!(sig.is_ok() && state.is_empty());
         ui::json_out(&v);
@@ -652,6 +661,15 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         crate::outln!("  {:<13} {}  {}", "lan", ui::paint(tone, &word), ui::paint(Tone::Dim, &detail));
         if let Some(c) = cause {
             crate::outln!("  {:<13} {}", "", ui::paint(Tone::Warn, &c));
+        }
+    }
+
+    // Device names: system-wide, or only through tunlion's own commands.
+    {
+        let (tone, word, detail, fix) = &names_row;
+        ui::say(&format!("  {:<13} {}  {}", "names", ui::paint(*tone, word), ui::paint(Tone::Dim, detail)));
+        if let Some(f) = fix {
+            ui::say(&format!("  {:<13} {}", "", ui::paint(Tone::Warn, f)));
         }
     }
 
