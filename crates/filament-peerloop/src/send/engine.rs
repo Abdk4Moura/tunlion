@@ -1037,10 +1037,7 @@ async fn drive_over(
                     continue;
                 }
                 if let Some(gate) = key_gate.as_mut() {
-                    let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                        Some(p) => p.fingerprints().await,
-                        None => None,
-                    };
+                    let fps = conn.proof_fps(&pid).await;
                     let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
                     if !gate.proven_on(&pid, fps) {
                         if let Some(challenge) = gate.challenge(&pid, fps) {
@@ -1068,18 +1065,12 @@ async fn drive_over(
                 }
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                            Some(p) => p.fingerprints().await,
-                            None => None,
-                        };
+                        let fps = conn.proof_fps(&pid).await;
                         ports.identity.respond_to_identity_challenge(&t, &v, fps).await;
                     }
                 }
                 Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
-                    let fps = match conn.link(&pid).and_then(|l| l.peer.as_ref()) {
-                        Some(p) => p.fingerprints().await,
-                        None => None,
-                    };
+                    let fps = conn.proof_fps(&pid).await;
                     let gate = key_gate.as_mut().expect("checked");
                     match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         KeyAnswer::Proven => {

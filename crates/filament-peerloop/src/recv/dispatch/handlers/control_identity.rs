@@ -111,10 +111,7 @@ impl RecvLoop<'_> {
         // asymmetry that made an unprovable link invisible.
         match conn.transport_of(&pid) {
             Some(t) => {
-                let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
-                    Some(p) => p.fingerprints().await,
-                    None => None,
-                };
+                let fps = conn.proof_fps(&pid).await;
                 ports.identity.respond_to_identity_challenge(&t, &v, fps).await
             }
             None => log.say(&format!(
@@ -165,13 +162,7 @@ impl RecvLoop<'_> {
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
-        let fps = match conn.link(&pid) {
-            Some(l) => match &l.peer {
-                Some(p) => p.fingerprints().await,
-                None => None,
-            },
-            None => None,
-        };
+        let fps = conn.proof_fps(&pid).await;
         let link_fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
         if let Some(cert) =
             ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
