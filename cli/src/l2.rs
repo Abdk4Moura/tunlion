@@ -2468,6 +2468,8 @@ pub async fn forward_cmd(
     if !crate::devices_load()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(peer))
+        // A member through an auth key: reached over the daemon's link.
+        && !crate::device_names::is_key_member_only(peer)
     {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
