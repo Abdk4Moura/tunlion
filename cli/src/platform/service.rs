@@ -754,7 +754,7 @@ mod service_argv_encoding {
     /// launchd does not pass to the program at all.
     #[test]
     fn plist_has_one_string_element_per_argument() {
-        let a = argv(&["up", "--shell-only=a,b", "--dir=/Users/k/A&B <x>", "--i-know"]);
+        let a = argv(&["up", "--name-as=a,b", "--dir=/Users/k/A&B <x>", "--userspace"]);
         let p = launchd_plist("autumated.tunlion", Path::new("/opt/tun lion/tunlion"), &a);
         let start = p.find("<array>").expect("array");
         let end = p.find("</array>").expect("array end");
@@ -769,9 +769,9 @@ mod service_argv_encoding {
             vec![
                 "/opt/tun lion/tunlion",
                 "up",
-                "--shell-only=a,b",
+                "--name-as=a,b",
                 "--dir=/Users/k/A&amp;B &lt;x&gt;",
-                "--i-know",
+                "--userspace",
             ]
         );
         // Nothing but whitespace between the elements: no raw argument text.
@@ -792,7 +792,7 @@ mod service_argv_encoding {
     fn systemd_exec_start_quotes_what_would_split_or_expand() {
         let a = argv(&[
             "up",
-            "--shell-only=a,b",
+            "--name-as=a,b",
             "--dir=/home/u/My Files",
             "--shell-program=bash -l",
             "--name-as=100%",
@@ -802,12 +802,12 @@ mod service_argv_encoding {
         let line = systemd_exec_start(Path::new("/usr/local/bin/tunlion"), &a);
         assert_eq!(
             line,
-            "/usr/local/bin/tunlion up --shell-only=a,b \"--dir=/home/u/My Files\" \
+            "/usr/local/bin/tunlion up --name-as=a,b \"--dir=/home/u/My Files\" \
              \"--shell-program=bash -l\" --name-as=100%% \
              --server=https://x.example/$$HOME \"--shell-user=say \\\"hi\\\"\""
         );
-        let unit = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up", "--shell"]));
-        assert!(unit.contains("\nExecStart=/usr/local/bin/tunlion up --shell\n"), "{unit}");
+        let unit = systemd_user_unit(Path::new("/usr/local/bin/tunlion"), &argv(&["up", "--userspace"]));
+        assert!(unit.contains("\nExecStart=/usr/local/bin/tunlion up --userspace\n"), "{unit}");
     }
 
     /// A restart must not kill the shells tunlion opened, and one OOM-killed

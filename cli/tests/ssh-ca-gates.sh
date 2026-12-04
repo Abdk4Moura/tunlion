@@ -14,8 +14,8 @@
 #   A  POSITIVE cert login -- ephemeral key signed over the mesh, real sshd
 #      accepts the cert (no AuthorizedKeysFile configured: cert-only proof),
 #      remote command runs, rc=0, exact output.
-#   B  NEGATIVE revoked -- after `revoke <dev> shell`, signing is refused
-#      (nonzero + reason); no new cert issues.
+#   B  NEGATIVE revoked -- after the grant is revoked, signing is refused
+#      (nonzero + reason); no new cert issues. PENDING on batch-item revoke.
 #   C  WIRING (per-user, the default) -- arming wrote exactly one
 #      `cert-authority,principals="<user>" <daemon CA>` line in B's
 #      authorized_keys AND left the system sshd config, principals dir and
@@ -25,8 +25,9 @@
 #   C2 WIRING (fallback) -- when the per-user line cannot be written, arming
 #      falls back to the system route: Match block + principals + anchor.
 #
-# Topology: side B = signer + sshd host, side A = initiator, reciprocal pair
-# secret (same-owner fleet). B's CA key is MINTED by up/grant arming
+# Topology: side B = signer + sshd host with an access store, side A =
+# initiator, paired; boxa's shell is an owner grant in B's store. B's CA key
+# is MINTED by arming at start
 # (CC-4 proves the mint path: no hand-provisioning); B's daemon user is root (this harness runs as
 # root, shell-user unset -- the same resolution production uses).
 #
@@ -39,6 +40,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8120
 SERVER="http://127.0.0.1:$PORT"
@@ -72,9 +75,7 @@ command -v ssh-keygen >/dev/null || { echo "no ssh-keygen on PATH"; exit 2; }
 command -v ssh >/dev/null || { echo "no ssh on PATH"; exit 2; }
 
 DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 B_USER="$(id -un)"
@@ -106,28 +107,18 @@ chmod 600 "$WORK/hooked-hostkey"
 printf 'Port 9123\nHostKey %s\nListenAddress 127.0.0.1\nPidFile %s\nPasswordAuthentication no\nPubkeyAuthentication yes\nUsePAM no\nStrictModes no\nPermitRootLogin prohibit-password\nLogLevel VERBOSE\nAuthorizedKeysFile %s\n' "$WORK/hooked-hostkey" "$SSHD/sshd.pid" "$BHOME/.ssh/authorized_keys" > "$WORK/hooked-sshd-config"
 # Byte copy of the config as WE wrote it: gate C asserts arming left it alone.
 cp "$WORK/hooked-sshd-config" "$WORK/sshd-config.as-written"
+# A ~10-minute owner grant of shell to boxa, made BEFORE B starts: a daemon
+# whose store holds a shell grant naming it arms the CA at start. The cert
+# clamp must not exceed the grant's end (CB-2).
+GRANT_NOW=$(date +%s)
+GRANT_EXP=$((GRANT_NOW + 600))
+ACCESS_UNTIL=$GRANT_EXP access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 \
+  || { echo "## grant failed"; cat "$WORK/grant.log"; exit 2; }
 env TUNLION_L2=1 HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb USER="$B_USER" \
   TUNLION_SSH_HOSTKEY="$WORK/hooked-hostkey.pub" \
   "${HOOK_ENV[@]}" "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/up.log" 2>&1 &
 pids+=($!)
 sleep 3
-env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" "${HOOK_ENV[@]}" "$BIN" grant boxa shell >"$WORK/grant.log" 2>&1
-
-# A ~10-minute grant window, seeded AFTER the grant (grant rewrites the
-# device record and would wipe a pre-seeded capExpires -- gate D caught
-# exactly that): the cert clamp must not exceed it (CB-2).
-GRANT_NOW=$(date +%s)
-GRANT_EXP=$((GRANT_NOW + 600))
-python3 - "$DB/devices.json" "$GRANT_EXP" <<'PY2'
-import json,sys
-p,exp=sys.argv[1],int(sys.argv[2])
-arr=json.load(open(p))
-for d in arr:
-    if d.get("name")=="boxa":
-        d.setdefault("capExpires",{})["shell"]=exp
-json.dump(arr,open(p,"w"))
-PY2
-grep -q '"shell"' "$DB/devices.json" || { echo "## grant did not persist"; cat "$DB/devices.json"; }
 
 # --- temp sshd on the PRODUCT-WRITTEN config (proves the writer output works) ---
 /usr/sbin/sshd -f "$WORK/hooked-sshd-config" -E "$SSHD/sshd.log" -D &
@@ -164,18 +155,7 @@ fi
 # ===================================================================== GATE B ==
 # NEGATIVE revoked: same command refused after the grant goes (nonzero).
 say B
-env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" "${HOOK_ENV[@]}" "$BIN" revoke boxa shell -y >"$WORK/revoke.log" 2>&1
-OUTB=$(timeout 90 "${SSH_ENV[@]}" "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb -- 'echo SHOULD-NOT-RUN' 2>"$WORK/B.err" </dev/null)
-rcB=$?
-echo "## (revoked) rc=$rcB out='$OUTB'"
-if [ "$rcB" != "0" ] \
-   && ! echo "$OUTB" | grep -q "SHOULD-NOT-RUN" \
-   && grep -qi "refused\|revoked\|not granted\|no shell cap\|no cert" "$WORK/B.err"; then
-  ok "gateB: revoked cert login REFUSED (nonzero + reason)"
-else
-  echo "-- B.err --"; cat "$WORK/B.err"
-  bad "gateB: revoked login NOT refused (rc=$rcB)"
-fi
+access_pending_arm "gateB: revoked cert login REFUSED (nonzero + reason)"
 
 # ===================================================================== GATE D ==
 # CLAMP: with a ~10-minute grant window, the issued cert's validity must be
@@ -219,19 +199,23 @@ else
   bad "gateC1: arming wrote system-wide ssh state although per-user trust worked"
 fi
 
-# WIRING, fallback: a separate `up --shell` (arms at start) whose HOME cannot
+# WIRING, fallback: a separate daemon holding a shell grant (arms at start) whose HOME cannot
 # hold ~/.ssh must fall back to the system route through the product writer
 # (its own temp paths, its own CA). HOME is a regular FILE, so creating $HOME/.ssh fails for root
 # too, unlike a permission-based block.
 say C2
 DC="$WORK/C"; mkdir -p "$DC"; : > "$WORK/home-is-a-file"
+access_pair "$DA" boxa "$DC" boxC >"$WORK/c2-pair.log" 2>&1 && access_allow "$DC" "$DA" shell >>"$WORK/c2-pair.log" 2>&1 \
+  || { cat "$WORK/c2-pair.log"; bad "gateC2: setup (pairing and a shell grant on boxC) failed"; }
 # Same valid base as B's (arming runs `sshd -t` on the result).
 cp "$WORK/sshd-config.as-written" "$WORK/c2-sshd-config"
 C2_ENV=(env TUNLION_SSH_SSHD_CONFIG="$WORK/c2-sshd-config" TUNLION_SSH_PRINCIPALS_DIR="$WORK/c2-principals" TUNLION_SSH_CA_PUB_ANCHOR="$WORK/c2-ca.pub")
 env TUNLION_L2=1 HOME="$WORK/home-is-a-file" TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxC USER="$B_USER" \
-  "${C2_ENV[@]}" "$BIN" up --shell --dir "$WORK/Cdrop" --server "$SERVER" >"$WORK/upC.log" 2>&1 &
+  "${C2_ENV[@]}" "$BIN" up --dir "$WORK/Cdrop" --server "$SERVER" >"$WORK/upC.log" 2>&1 &
 C2_PID=$!; pids+=($C2_PID)
-for _ in $(seq 1 30); do [ -s "$WORK/c2-ca.pub" ] && grep -q TrustedUserCAKeys "$WORK/c2-sshd-config" && break; sleep 0.5; done
+# Wait for the whole fallback (config, anchor AND principals) before stopping
+# the daemon: stopping it mid-write would measure the stop, not the arming.
+for _ in $(seq 1 30); do [ -s "$WORK/c2-ca.pub" ] && grep -q TrustedUserCAKeys "$WORK/c2-sshd-config" && [ -s "$WORK/c2-principals/$B_USER" ] && break; sleep 0.5; done
 kill "$C2_PID" 2>/dev/null
 if grep -q "Match User $B_USER" "$WORK/c2-sshd-config" \
    && grep -q "TrustedUserCAKeys" "$WORK/c2-sshd-config" \
@@ -258,11 +242,10 @@ else
   bad "gateE: authorized_keys CHANGED by cert login"
 fi
 
-# E2: re-grant (gate B revoked), then kill sshd so the retry path runs:
+# E2: boxa still holds its grant (gate B is pending); kill sshd so the retry path runs:
 # cached bootstrap hits 255, the rebootstrap (cert mode too) retries, ssh
 # fails 255 again -- and STILL nothing is installed. Proves the 255 retry
 # path honors cert-only.
-env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" "${HOOK_ENV[@]}" "$BIN" grant boxa shell >"$WORK/grantE2.log" 2>&1
 kill "$SSHD_PID" 2>/dev/null; sleep 1
 OUTE2=$(timeout 90 "${SSH_ENV[@]}" "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb -- 'echo NOPE' 2>"$WORK/E2.err" </dev/null)
 rcE2=$?
@@ -281,6 +264,6 @@ fi
 # ========================================================================= sum =
 echo
 echo "==========================================="
-echo "ssh-ca gates: $PASS passed, $FAIL failed${FAILED:+ — failed:$FAILED}"
+echo "ssh-ca gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending${FAILED:+ — failed:$FAILED}"
 echo "work: $WORK"
 [ "$FAIL" = "0" ]

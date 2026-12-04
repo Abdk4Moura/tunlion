@@ -89,7 +89,19 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
    your mesh it works like a home LAN: anything listening on `tunlion0` is
-   reachable by a device you **enrolled with owner proof**. A key-joined device
+   reachable by a device you **enrolled with owner proof**. That covers
+   listeners on the device's overlay address or on all interfaces, **never
+   localhost**: a service bound only to `127.0.0.1` or `::1` is reached only
+   when it is explicitly shared (a published service and a grant naming it),
+   and that includes a `forward` to a loopback target. A port the device
+   relays from its overlay address to such a service (`tl expose`) is the same
+   question: `expose <port> --peer a,b` publishes the port and grants exactly
+   the devices it names (every member when it names none), and `unexpose`
+   revokes those grants. The one exception: a
+   device that may open a shell there (a shell grant, or a passkey exception
+   for shell, with the same end) may also connect to its localhost ports,
+   since a shell already reaches every one of them; a frozen device, or one
+   the never switch shuts out of shell, gets nothing. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
    device can switch to "only what I explicitly expose", and **owner devices
    default to it** (so even ssh to an owner device over the mesh needs

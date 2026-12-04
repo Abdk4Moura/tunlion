@@ -46,7 +46,7 @@ pub fn serving_off_refusal(conn: &Conn, pid: &str, off: Code, open: Option<&Valu
     let code = if outside { Code::Ceiling } else { off };
     let mut r = Refusal::new(code, who);
     if code == Code::ShellOff {
-        attach_request(conn.host.as_ref(), &mut r, open, CAP_SHELL);
+        attach_request(conn.host.as_ref(), &mut r, conn.authenticated_device_key(pid), open, CAP_SHELL);
     }
     r
 }
@@ -63,19 +63,27 @@ pub fn ask_subject(refusal: &Refusal) -> Option<&str> {
 
 /// Attach the asker's access request to `refusal`. When `open` asks
 /// (`"ask": <seconds>`), file one (or refresh the pending one) for that
-/// window; otherwise only REPORT the newest one, so an asker waiting on its
-/// request learns it was approved or denied. Never files without an ask, and
-/// never for a barred device (revoked, forgotten, expired).
-pub fn attach_request(host: &dyn HostServices, refusal: &mut Refusal, open: Option<&Value>, cap: &str) {
+/// window, under `device`, the asker's AUTHENTICATED key, which is what an
+/// approval grants; otherwise only REPORT the newest one, so an asker waiting
+/// on its request learns it was approved or denied. Never files without an
+/// ask or without an authenticated key, and never for a barred device
+/// (revoked, forgotten, expired).
+pub fn attach_request(
+    host: &dyn HostServices,
+    refusal: &mut Refusal,
+    device: Option<[u8; 32]>,
+    open: Option<&Value>,
+    cap: &str,
+) {
     let Some(peer) = ask_subject(refusal).map(str::to_string) else { return };
     if host.request_bar(&peer).is_some() {
         return;
     }
     let mut requests = host.requests_load();
     host.requests_expire(&mut requests);
-    match open.and_then(ask_of) {
-        Some(ask) if askable_capability(cap) => {
-            let id = file_ask(&mut requests, &peer, cap, Some(ask), host.now_secs(), MAX_PENDING_ASKS);
+    match (open.and_then(ask_of), device) {
+        (Some(ask), Some(device)) if askable_capability(cap) => {
+            let id = file_ask(&mut requests, &peer, &device, cap, Some(ask), host.now_secs(), MAX_PENDING_ASKS);
             host.requests_save(&requests);
             refusal.request = Some(AskState { id, status: "pending".to_string() });
         }

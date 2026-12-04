@@ -35,6 +35,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8124
@@ -72,9 +74,10 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
 DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+# Paired with a code; boxa sends to boxb's daemon on an owner grant of files
+# in boxb's access store.
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 || { echo "setup: files grant failed"; cat "$WORK/grant.log"; exit 2; }
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
 start_b() {

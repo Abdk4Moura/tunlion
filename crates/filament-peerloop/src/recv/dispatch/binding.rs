@@ -5,6 +5,12 @@
 use super::*;
 
 pub(super) fn link_nonce() -> Vec<u8> {
+    // The deterministic simulation draws from its seeded generator, so a
+    // world replays; a real daemon never runs in sim mode.
+    #[cfg(feature = "sim")]
+    if crate::sim_rt::is_sim_blocking_inline() {
+        return (0..4).flat_map(|_| crate::sim_rt::next_sim_u64().to_le_bytes()).collect();
+    }
     hex::decode(fresh_secret()).unwrap_or_else(|_| fresh_secret().into_bytes())
 }
 

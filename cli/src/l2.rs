@@ -1652,6 +1652,17 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
                         }
                     }
                 }
+                // The peer cut this device (freeze, removal): record why on
+                // the mux, so a stream that ends with the link reports the
+                // refusal instead of a clean exit.
+                Some("link-revoked") => {
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        Some(&mux),
+                        vec![mux.transport()],
+                        &v,
+                    )
+                    .await;
+                }
                 _ => {}
             },
             Ev::Chunk(_pid, sid, _offset, data) if is_l2_sid(sid) => {
@@ -1808,6 +1819,12 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 #[cfg(feature = "forward-server")]
 fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<String>)> {
     let code = crate::refusal::code_from_reason(reason)?;
+    // A forward asks to connect, never for a shell: a missing grant is the
+    // port's (connect) remedy, not the shell one.
+    let code = match code {
+        crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
+        c => c,
+    };
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
     Some(crate::refusal::remedy_from_reason(code, peer, &me, reason))
 }

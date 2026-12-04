@@ -459,12 +459,8 @@ pub async fn handle_warm_bootstrap(
     pending: &mut PendingBootstraps,
     req: control::Req,
 ) {
-    let (peer, pubkey, ssh_port) = match &req.kind {
-        control::ReqKind::Bootstrap {
-            peer,
-            pubkey,
-            ssh_port,
-        } => (peer.clone(), pubkey.clone(), *ssh_port),
+    let (peer, ssh_port) = match &req.kind {
+        control::ReqKind::Bootstrap { peer, ssh_port } => (peer.clone(), *ssh_port),
         _ => return,
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
@@ -473,7 +469,7 @@ pub async fn handle_warm_bootstrap(
         return;
     };
     if t.send_control(
-        &json!({ "type": "shell-bootstrap", "v": 1, "pubkey": pubkey, "ssh_port": ssh_port }),
+        &json!({ "type": "shell-bootstrap", "v": 1, "ssh_port": ssh_port }),
     )
     .await
     .is_err()

@@ -70,10 +70,9 @@ case "$ACTION" in
   shutdown)
     fs_bounded 20 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" down -y >/dev/null 2>&1 || true
     ;;
-  demote)
-    out=$(fs_bounded 25 env HOME="$WORK/home-alpha" TUNLION_CONFIG_DIR="$DA" "$BIN" demote bravo --to cut -y --no-interactive 2>&1)
-    state=$(fs_state)
-    [ "$state" = ok ] || echo "demote state=$state out=$out"
+  freeze)
+    HOME="$WORK/home-alpha" access_freeze "$DA" "$WORK/bravo" >"$WORK/freeze.log" 2>&1 \
+      || echo "freeze failed: $(tail -3 "$WORK/freeze.log")"
     ;;
   *) echo "unknown ACTION=$ACTION"; exit 2 ;;
 esac

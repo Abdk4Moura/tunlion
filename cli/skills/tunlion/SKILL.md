@@ -13,14 +13,13 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill promote demote dashboard requests setup owner pending key keys`. Other commands refuse
+   set reach send receive sync doctor addr devices skill dashboard requests setup owner pending key keys`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:
    `{"ok":false,"error":{"code":"unknown_device","exit":3,"message":"..."}}`.
 3. In a noninteractive tool session, prompts do not appear; commands that need
-   confirmation (`down`, `reset`, `revoke`, `devices forget`, `demote`,
-   `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
+   confirmation (`down`, `reset`, `devices forget`, `expose --off`) fail unless you pass `-y`. Pass `-y` only when the user asked for that exact
    action. A noninteractive `init` needs `--name`, `--recovery-file <path>` and `-y`. `reset` wipes this machine's identity: never run it unless the user
    explicitly asked. `tunlion demo` is a tour for people at a terminal; do not
    run it.
@@ -38,7 +37,7 @@ the exit codes that command can return.
 | 1 | `error` | other error | report the message; do not retry |
 | 2 | `usage`, `corrupt_state` | bad flags, local file problem, corrupt state file | fix the command; for `corrupt_state` report the named file, do not delete it |
 | 3 | `unknown_device` | no paired device by that name | run `tunlion devices --json`, pick an exact name or ask the user |
-| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs their consent (for example `tunlion grant <device> shell` run on the other machine) |
+| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant from the device's owner (owner proof, `tunlion pending add grant`) |
 | 5 | `still_relayed` | `reach --until-direct` timed out on a relay | the link works; report that it is relayed |
 | 6 | `unreachable` | peer offline or did not answer in time | retry once after `tunlion reach <device> --json`; if still 6, tell the user the device looks offline |
 | 7 | `network` | cannot reach the tunlion server | check this machine's internet; stop |
@@ -81,7 +80,7 @@ under `data.invitations` (name, kind, allow, uses, usesLeft, maxUses, expires,
 id). `tunlion add --withdraw <name> -y` takes one back: from then on the owner
 refuses every claim with it (`--json` reports what was withdrawn). Devices
 that already joined with it keep their access; cut one off with
-`tunlion demote <device> --to cut -y`.
+`tunlion devices forget <device> -y`.
 
 ### Join an access mesh with an auth key (`tlk_`)
 
@@ -109,34 +108,13 @@ An ordinary pairing is not fleet enrollment. `add --for device` (also
 Never enroll someone else's or a borrowed machine as the user's own device just
 to avoid a refusal. Invitation ceilings cannot be widened by a later grant.
 
-Fleet siblings prove their own certificate under the same owner and are admitted
-against the owner's signed roster. They need no pairwise pairing. Their one
-default is file transfer into the receiver's configured inbox, not arbitrary
-filesystem writes. Shell/exec, mount, forwarding and routes are not implied.
-Other relationship types have their own bounds; do not generalize sibling
-defaults to an owner link or an invitation-bounded device. A certificate-less
-authenticated pair keeps shell access granted explicitly on the serving
-machine. A peer with neither a certificate nor a pairing is transfer-only.
-
-The target can grant locally. The owner can distribute `transfer`, `mount` or
-`shell` with `grant <subject> <cap> --on <target>`. A successful owner command
-records intent, not delivery or effective access. On the target,
-`fleet.owner_grants` defaults to `files` (transfer/mount only); `all` permits
-owner shell grants; `off` refuses owner sets but does not remove the sibling
-inbox default. Do not change this setting or add grants to bypass a denial.
-Local denies, device revocation and certificate expiry override grants.
-
-Owner sets expire without refresh (15 minutes by default). Withdrawing one or
-narrowing the target policy refuses new sessions once effective, but does NOT
-terminate an already-open session. Whole-device revocation closes affected
-sibling links, but owner roster removal must reach each sibling first, and
-neither a cut nor a capability revoke is known to end every session kind. Do
-not claim a global cut before delivery/link closure is verified. A held roster
-can remain the admission input past its validity timestamp; unlike owner-grant sets,
-it does not automatically remove an offline-from-owner sibling on expiry.
-No rendezvous-secret
-rotation or multi-hop routing is implemented. Different versions enforce their
-own receiver policy.
+What any device may do on another is decided by one access engine on the
+receiving device, from signed objects it holds: an owner-signed grant (made
+with owner proof, `tunlion pending add grant` then `tunlion pending confirm`),
+a grant the device signed itself, and freezes and removals. A pairing or a
+user id grants nothing by itself. A device with no access store (no
+`tunlion setup`, not joined to a mesh) refuses every daemon open. Do not add
+grants to bypass a denial; tell the user.
 
 ### Check what is available
 
@@ -241,14 +219,9 @@ tunlion up --detach     # background daemon, survives the terminal closing
 tunlion down -y         # stop it
 ```
 
-Do not add `--shell` or `--install` unless the user asked. `--shell` lets
-devices paired directly with this one run commands here, once their pairing
-proof verifies. That includes pairs without a certificate and devices paired
-later. It does not include fleet siblings or any unpaired device, a device
-whose shell is denied or whose certificate is revoked, or a peer with a
-certificate whose identity is not resolved. It also exposes the loopback
-tunnel. On Unix it needs `--i-know` or `--shell-user`. `--install` creates
-a login service.
+Do not add `--install` unless the user asked; it creates a login service.
+Who may open a shell or run a command here is decided by the access engine
+per open (a grant), never by an `up` flag.
 
 ### Pair a new device
 
@@ -266,23 +239,16 @@ try to pair silently.
 
 ### Change what a device may do
 
-Distinguish revoking a capability from cutting off a device. Withdrawing an
-invitation stops future claims, not devices already enrolled. An invitation's
-own capability ceiling cannot be narrowed with a capability revoke; follow the
-command's refusal rather than reporting success. Owner-grant withdrawal is
-delivery/expiry bounded and does not close existing sessions (see above).
+Grants are signed objects. With owner proof:
 
 ```bash
-tunlion demote <device> --to cut -y --json   # cut it off (limits above)
-tunlion promote <device> -y --json           # one step up (from cut off: back to where it was)
+tunlion pending add grant --from device:<hex> --verb shell --target device:<hex> --json
+tunlion pending confirm --phrase-file - --yes --json   # the phrase on stdin
 ```
 
-Rungs: `cut`, `paired`, `device` (one of the user's devices), `shell` (it can
-act as the user). `--json` reports `from`, `to` and the `undo` command. Never
-promote to `shell` unless the user asked for exactly that. Making a paired
-device one of the user's devices needs a one-time code typed on it, so it
-refuses under `--json` (exit 2): tell the user to run `tunlion promote
-<device>` at a terminal.
+Withdrawing an invitation stops future claims, not devices already enrolled.
+Never grant `shell` unless the user asked for exactly that. To cut a device off
+on this machine, `tunlion devices forget <device> -y`.
 
 ### Diagnose a link
 

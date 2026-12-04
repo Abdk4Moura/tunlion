@@ -4,7 +4,7 @@
 //! used to forward to `cli/src/renewal_lifecycle.rs`. The host facts are
 //! explicit:
 //!
-//! * [`DeviceStore`] — devices/revocations/armed/used-invitations/cap store,
+//! * [`DeviceStore`] — devices/revocations/armed/used-invitations,
 //!   all rooted at the caller's config directory;
 //! * [`OverlayKey`] — the explicit-path verification key;
 //! * [`EnrollmentState`] — an **owned** nonce/burn/rate-limit runtime, so two
@@ -24,7 +24,7 @@ use crate::recv::store::{
     sanitize_device_name, DeviceStore, InvitationRefusal, OverlayKey, PRINCIPAL_STATE_LAPSED,
     PRINCIPAL_STATE_REVOKED,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use base64::Engine;
 use filament_cap::ephemeral::{
     EnrollmentPayload, EnrollmentPrincipal, EnrollmentState, Invitation,
@@ -502,25 +502,10 @@ pub fn build_enrolment(
     } else {
         None
     };
-    let cap_header = if persistent {
-        store.owner_cap_header()
-    } else {
-        None
-    };
-    let cap_ops = if persistent {
-        json!(store
-            .clone()
-            .with_owner_pub(Some(owner_key.public_key_bytes()))
-            .owner_signed_cap_ops())
-    } else {
-        Value::Null
-    };
     let payload = json!({
         "device_cert": cert.to_json(),
         "owner_cert": local_device_cert(store, overlay, display_name).map(|c| c.to_json()),
         "fleet_rv": fleet_rv,
-        "cap_header": cap_header,
-        "cap_ops": cap_ops,
         "ceiling": caps,
         "expires": expires,
         "persistent": persistent,
@@ -636,17 +621,6 @@ pub fn persist_join_ack(
             bail!("join acknowledgement's owner certificate does not verify this invitation");
         }
 
-        // Verify the owner-signed capability header BEFORE any of it is stored.
-        // `store_owner_cap_header` parses it, requires resource "self" and the
-        // verified owner key, runs the genesis check, and only then applies it.
-        if let Some(hdr) = ack["cap_header"].as_object() {
-            store
-                .store_owner_cap_header(&Value::Object(hdr.clone()), &owner_cert.user_pub)
-                .context("verify owner capability header")?;
-        }
-        // Owner-signed policy ops are verified by the store against the owner
-        // key the acknowledgement just proved.
-        let cap_ops = ack["cap_ops"].as_array().cloned().unwrap_or_default();
 
         // Durable principal record first: it is the owner-side relationship.
         store.devices_store_joined_owner(
@@ -662,8 +636,6 @@ pub fn persist_join_ack(
         if let Some(rv) = ack["fleet_rv"].as_str() {
             let _ = store.store_fleet_rv(rv);
         }
-        let owner_store = store.clone().with_owner_pub(Some(owner_cert.user_pub));
-        let _ = owner_store.merge_owner_cap_ops_outcome(&cap_ops);
         // The local name is presentation; write it before the certificate so a
         // joined device reports itself by the name the owner filed.
         store.set_device_name(assigned_name)?;
@@ -712,7 +684,8 @@ pub fn enrollment_refusal(prior: &Value) -> Option<String> {
     let revoked = prior["certRevoked"].as_bool() == Some(true)
         || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
     revoked.then(|| {
-        "this device was revoked; the owner must run 'tunlion promote <name>' to allow it back"
+        "this device was revoked; to allow it back the owner must forget its record \
+         ('tunlion devices forget <name>') and enrol it again ('tunlion add --for <name>')"
             .to_string()
     })
 }
@@ -752,11 +725,11 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_record_is_refused_in_the_old_words() {
+    fn a_revoked_record_is_refused_with_the_restoring_steps() {
         let record = json!({"certRevoked": true});
-        assert!(enrollment_refusal(&record)
-            .unwrap()
-            .contains("tunlion promote"));
+        let refusal = enrollment_refusal(&record).unwrap();
+        assert!(refusal.contains("tunlion devices forget <name>"), "{refusal}");
+        assert!(refusal.contains("tunlion add --for <name>"), "{refusal}");
         let lapsed = json!({"principalState": PRINCIPAL_STATE_LAPSED});
         assert!(enrollment_refusal(&lapsed).is_none());
     }
@@ -997,9 +970,10 @@ mod tests {
             Arc::new(crate::host::NoLog),
         );
 
-        let host = Arc::new(crate::shell_gate::pair_fixture::PairHost::default());
-        let (mut conn, _far) = crate::shell_gate::pair_fixture::pair_conn(host).await;
-        let pid = crate::shell_gate::pair_fixture::PID.to_string();
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(crate::host::NoHost);
+        let link = crate::shell_gate::link_fixture::link(host.clone(), Some([0x42; 32]), Some([0x33; 32]));
+        let (mut conn, _far) = crate::shell_gate::link_fixture::conn_with(host, link).await;
+        let pid = crate::shell_gate::link_fixture::PID.to_string();
         let cap_t = Arc::new(CaptureTransport::default());
         conn.link_mut(&pid).unwrap().transport = Some(cap_t.clone());
         let cache = crate::access_store::SharedAccessStore::new();

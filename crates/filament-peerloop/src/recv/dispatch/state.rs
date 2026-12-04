@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// The ChannelReady a link holds while its proven identity challenge is out,
+/// keyed by pid: the held transport and the deadline.
+pub type ProvenHolds = Arc<Mutex<HashMap<String, (Arc<dyn Transport>, Instant)>>>;
+
+/// After a DirectReady issued the proven challenge: does the link's
+/// ChannelReady wait for the answer or the deadline? Only when the identity
+/// port registered a hold. Every release (the answer, the deadline) releases
+/// a hold that exists, so with none the ChannelReady must go out now, or the
+/// link never becomes ready: no fleet hello, no overlay announce.
+pub fn proven_hold_registered(holds: &ProvenHolds, pid: &str) -> bool {
+    holds.lock().unwrap_or_else(|e| e.into_inner()).contains_key(pid)
+}
+
+/// Settle `pid`'s proven challenge (answered, or the peer says it has no
+/// identity): drop the hold and hand back the ChannelReady it held, which the
+/// caller emits. Dropping the hold without emitting it left the link never
+/// ready.
+pub fn settle_proven_hold(holds: &ProvenHolds, pid: &str) -> Option<Arc<dyn Transport>> {
+    holds.lock().unwrap_or_else(|e| e.into_inner()).remove(pid).map(|(t, _)| t)
+}
+
 /// A received Control deferred for later re-dispatch, with the immutable source
 /// captured at first handling. The source is replayed with the event so the
 /// final gate can still reject it if the link was replaced meanwhile.

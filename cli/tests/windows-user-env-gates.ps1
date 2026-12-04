@@ -2,7 +2,8 @@
 #
 #   pwsh -File cli/tests/windows-user-env-gates.ps1 -Bin <tunlion.exe> [-Python <python>]
 #
-# Hermetic: two config dirs, a local backend, reciprocal pairing; boxb serves.
+# Hermetic: two config dirs, a local backend, a code pairing and an owner
+# grant of shell to boxa in boxb's access store (lib/access.ps1); boxb serves.
 # boxb's daemon starts with one variable only it has (TUNLION_DAEMON_ONLY_PROBE).
 # AFTER the daemon is up, a user variable is set and a new directory appended
 # to the USER PATH in HKCU\Environment (restored on exit), holding a new tool.
@@ -68,17 +69,18 @@ try {
     # ---------------------------------------------------------------- pairing
     $da = Join-Path $work 'A'; $db = Join-Path $work 'B'; $drop = Join-Path $work 'Bdrop'
     New-Item -ItemType Directory -Force -Path $da, $db, $drop | Out-Null
-    $secret = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
-    "[{`"name`":`"boxb`",`"secret`":`"$secret`"}]" | Set-Content -LiteralPath (Join-Path $da 'devices.json') -Encoding Ascii
-    "[{`"name`":`"boxa`",`"secret`":`"$secret`"}]" | Set-Content -LiteralPath (Join-Path $db 'devices.json') -Encoding Ascii
+    '' | Set-Content -LiteralPath (Join-Path $da 'nul.in')
+    . (Join-Path $PSScriptRoot 'lib\access.ps1')
+    # Paired identities; boxa's shell on boxb is an owner grant in boxb's store.
+    Access-Pair $da 'boxa' $db 'boxb'
+    Access-Allow $db $da @('shell')
 
     # boxb's daemon, with a variable only it has.
     $env:TUNLION_CONFIG_DIR = $db; $env:TUNLION_NAME = 'boxb'; $env:TUNLION_L2 = '1'
-    $env:TUNLION_L3_USERSPACE = '1'; $env:TUNLION_CAP_AUTHORITATIVE = '0'
+    $env:TUNLION_L3_USERSPACE = '1'
     Set-Item -Path "Env:$leakVar" -Value $leakVal
-    & $Bin grant boxa shell 2>&1 | Write-Host
     $procs += Start-Process -FilePath $Bin -PassThru -NoNewWindow `
-        -ArgumentList "up --userspace --shell --i-know --dir `"$drop`" --server $server" `
+        -ArgumentList "up --userspace --dir `"$drop`" --server $server" `
         -RedirectStandardOutput (Join-Path $work 'upB.out') -RedirectStandardError (Join-Path $work 'upB.err')
     Remove-Item "Env:$leakVar", Env:TUNLION_NAME, Env:TUNLION_L2
     Start-Sleep -Seconds 4

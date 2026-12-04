@@ -44,7 +44,7 @@ pub mod gate;
 pub mod tun;
 
 pub use gate::HostAccess;
-use gate::{Gate, PeerRelation};
+use gate::Gate;
 use tun::{KernelTun, NetstackListener, NetstackStream, NetstackTun, TunDevice};
 
 /// How the overlay's packet endpoint is provided.
@@ -69,9 +69,9 @@ pub struct L3Options {
     pub log: Arc<dyn LogSink>,
     /// Next announce sequence. Defaults to an in-process counter.
     pub next_seq: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// The host's access inputs for the inbound gate, read every few seconds
-    /// (settings, `expose`, fleet role). Defaults to none: no fleet, nothing
-    /// exposed, so a peer reaches nothing it was not explicitly given.
+    /// The host's access inputs for the inbound gate (its access store and
+    /// device key), read every few seconds. Defaults to none: no store, so a
+    /// peer reaches nothing.
     pub access: Arc<dyn Fn() -> HostAccess + Send + Sync>,
     /// Where the device-name checks' settled verdicts persist, so a daemon
     /// restarted offline still serves the bare names it had cleared.
@@ -847,7 +847,6 @@ impl L3 {
         petname: &str,
         peer_ip: IpAddr,
         peer_ip_v4: Option<IpAddr>,
-        relation: PeerRelation,
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
@@ -884,7 +883,7 @@ impl L3 {
             self.refresh_names().await;
         }
         // The gate learns the peer before its first packet can arrive.
-        self.gate.peer_up(pid, petname, ips.clone(), relation, device_key);
+        self.gate.peer_up(pid, petname, ips.clone(), device_key);
         // ONE datagram->TUN pump per link (a peer's datagrams carry both families;
         // each packet passes the inbound gate, then the TUN demuxes by dest).
         let tun = self.tun.clone();
@@ -1297,14 +1296,10 @@ impl MeshTunnel for L3 {
         who: &str,
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
-        relation: PeerRelation,
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     ) {
-        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), relation, device_key, t).await
-    }
-    fn set_peer_relation(&self, pid: &str, relation: PeerRelation) {
-        self.gate.set_relation(pid, relation)
+        L3::add_peer(self, pid, who, v6, v4.map(IpAddr::V4), device_key, t).await
     }
     fn access_report(&self) -> serde_json::Value {
         self.gate.report()
@@ -1975,7 +1970,7 @@ mod tests {
             None
         );
     }
-    use super::{diagnose_tun_failure, dest_ip, kernel_overlay_blocker, prefix_contains, sanitize_host, PeerRelation, RouteTable, Transport};
+    use super::{diagnose_tun_failure, dest_ip, kernel_overlay_blocker, prefix_contains, sanitize_host, RouteTable, Transport};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
@@ -2224,7 +2219,7 @@ mod tests {
         let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
 
         // A verified dual-stack peer installs BOTH families, one pump for the link.
-        l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, None, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6, Some(v4), None, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(map.contains_host(&v6), "v6 route installed");
@@ -2236,7 +2231,7 @@ mod tests {
         // retracted and only the new pair remains, still one pump.
         let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
         let v4b: IpAddr = "198.18.9.9".parse().unwrap();
-        l3.add_peer("pidA", "alice", v6b, Some(v4b), PeerRelation::Member, None, t.clone()).await;
+        l3.add_peer("pidA", "alice", v6b, Some(v4b), None, t.clone()).await;
         {
             let map = l3.routes.lock().await;
             assert!(!map.contains_host(&v6) && !map.contains_host(&v4), "stale pair retracted on re-key");
@@ -2261,14 +2256,14 @@ mod tests {
             let v6: IpAddr = "fdf1:1af7:c30d::1".parse().unwrap();
             let v4: IpAddr = "198.18.5.6".parse().unwrap();
             let t: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidA", "alice", v6, Some(v4), PeerRelation::Member, None, t).await;
+            l3.add_peer("pidA", "alice", v6, Some(v4), None, t).await;
             // addr_of returns v6; addr_v4_of returns v4
             assert_eq!(l3.addr_of("alice").await, Some("fdf1:1af7:c30d::1".parse().unwrap()));
             assert_eq!(l3.addr_v4_of("alice").await, Some("198.18.5.6".parse().unwrap()));
             // v6-only peer: addr_v4_of returns None
             let v6b: IpAddr = "fdf1:1af7:c30d::2".parse().unwrap();
             let t2: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
-            l3.add_peer("pidB", "bob", v6b, None, PeerRelation::Member, None, t2).await;
+            l3.add_peer("pidB", "bob", v6b, None, None, t2).await;
             assert_eq!(l3.addr_v4_of("bob").await, None);
             assert_eq!(l3.addr_of("bob").await, Some("fdf1:1af7:c30d::2".parse().unwrap()));
         });
@@ -2288,8 +2283,8 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Both registered under same name, different pids
-            l3.add_peer("pidA", "host1", v6a, Some(v4a), PeerRelation::Member, None, ta).await;
-            l3.add_peer("pidB", "host1", v6b, Some(v4b), PeerRelation::Member, None, tb).await;
+            l3.add_peer("pidA", "host1", v6a, Some(v4a), None, ta).await;
+            l3.add_peer("pidB", "host1", v6b, Some(v4b), None, tb).await;
             // Both addresses are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
@@ -2312,8 +2307,8 @@ mod tests {
             let ta: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             let tb: std::sync::Arc<dyn Transport> = std::sync::Arc::new(DgramTransport);
             // Different case names
-            l3.add_peer("pidA", "Host1", v6a, None, PeerRelation::Member, None, ta).await;
-            l3.add_peer("pidB", "host1", v6b, None, PeerRelation::Member, None, tb).await;
+            l3.add_peer("pidA", "Host1", v6a, None, None, ta).await;
+            l3.add_peer("pidB", "host1", v6b, None, None, tb).await;
             // Both are routable
             assert!(l3.is_verified_peer(v6a).await);
             assert!(l3.is_verified_peer(v6b).await);
@@ -2401,9 +2396,53 @@ mod peerlink_tests {
     }
 
     fn identity() -> Identity {
+        identity_and_key().0
+    }
+
+    fn identity_and_key() -> (Identity, ring::signature::Ed25519KeyPair) {
         let rng = ring::rand::SystemRandom::new();
         let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        Identity::from_pkcs8(doc.as_ref()).unwrap()
+        (
+            Identity::from_pkcs8(doc.as_ref()).unwrap(),
+            ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+        )
+    }
+
+    /// B's access store: B enrolled by owner proof, A paired by B, and port
+    /// `port` published by B with a connect grant to A. Nothing else.
+    fn store_sharing(b: &Identity, b_kp: &ring::signature::Ed25519KeyPair, a: [u8; 32], port: u16) -> tunlion_objects::Store {
+        use ring::signature::KeyPair;
+        use tunlion_objects::{
+            owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, PublicKey, Signed,
+            Store, Target,
+        };
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        use tunlion_owner_proof::OwnerVerifier;
+        let v = OwnerVerifier::tunlion();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let me = b.pubkey();
+        assert_eq!(b_kp.public_key().as_ref(), &me[..]);
+        let mut store = Store::new(owner_fingerprint(&sk.public_key()));
+        let owner = |obj: Object| Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
+        let here = |obj: Object| Signed::sign(obj, PublicKey::ed25519(me), |m| b_kp.sign(m).as_ref().to_vec()).encode();
+        let cred = Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None };
+        for o in [
+            owner(Object::Genesis { cred }),
+            owner(Object::Mesh { window: 3600, until: None }),
+            owner(Object::Enrol { device: me, until: None }),
+            here(Object::Pair { subject: a, until: None, introduced_by: None }),
+            here(Object::Publish { service: "web".into(), port }),
+            here(Object::Grant(Grant {
+                from: Grantee::Device(a),
+                verb: GrantVerb::Connect,
+                target: Target::Service(me, "web".into()),
+                until: None,
+            })),
+        ] {
+            store.insert(&o, &v).unwrap();
+        }
+        store
     }
 
     /// The acceptance path for a zero-privilege node: two userspace L3 endpoints
@@ -2413,9 +2452,12 @@ mod peerlink_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn userspace_bind_and_verified_peer_dial_without_a_tun() {
         let a_id = identity();
-        let b_id = identity();
+        let (b_id, b_kp) = identity_and_key();
         let a_addr = a_id.addr();
         let b_addr = b_id.addr();
+        let (a_key, b_key) = (a_id.pubkey(), b_id.pubkey());
+        let b_store = Arc::new(store_sharing(&b_id, &b_kp, a_key, 19110));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let a = L3::start(
             &format!("{a_addr}/128"),
             1280,
@@ -2423,14 +2465,19 @@ mod peerlink_tests {
             L3Mode::Userspace,
         )
         .expect("A userspace L3 starts with no TUN");
-        // B exposes 19110 only; 19111 is bound but not shared.
+        // B shares 19110 with A in its access store; 19111 is bound but not shared.
         let b = L3::start_with(
             &format!("{b_addr}/128"),
             1280,
             Some(b_id),
             L3Mode::Userspace,
             L3Options {
-                access: Arc::new(|| HostAccess { exposed: vec![(19110, None)], ..HostAccess::default() }),
+                access: Arc::new(move || HostAccess {
+                    self_key: Some(b_key),
+                    store: Some(b_store.clone()),
+                    local: crate::access_store::LocalState { last_heard: now, ..Default::default() },
+                    now_utc: now,
+                }),
                 ..L3Options::default()
             },
         )
@@ -2438,8 +2485,8 @@ mod peerlink_tests {
         assert!(a.is_userspace() && b.is_userspace());
 
         let (ab, ba) = TestLink::pair();
-        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, PeerRelation::Member, None, ab).await;
-        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, PeerRelation::Member, None, ba).await;
+        a.add_peer("pid-b", "bob", IpAddr::V6(b_addr), None, Some(b_key), ab).await;
+        b.add_peer("pid-a", "alice", IpAddr::V6(a_addr), None, Some(a_key), ba).await;
 
         // A real listener on B's overlay address, accepting exactly one request
         // and answering 401 Unauthorized.

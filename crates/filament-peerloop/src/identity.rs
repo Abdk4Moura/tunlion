@@ -97,22 +97,17 @@ pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::Stor
     );
     link.identity_cert_expires = Some(deadline);
     // A delegated principal runs on three clocks: cert expiry, an absolute stop
-    // time, and an offline budget. `principal_deadline` composes them, and
-    // `cap_gate_effective` composes `identity_cert_expires` into the outcome,
-    // but that composer is a no-op while the capability engine is in SHADOW
-    // mode, where the effective decision is the legacy one. The ceiling is the
-    // only thing enforcing a delegated principal in shadow, so a passed deadline
-    // has to empty the ceiling here (#272).
+    // time, and an offline budget. `principal_deadline` composes them, and a
+    // passed deadline empties the ceiling here (#272).
     link.principal_kind = principal_after_liveness(principal.kind, deadline > now);
 }
 
 /// The principal a link must carry once liveness is known. `alive` is whether
 /// the peer's certificate verifies AND its composed deadline is still ahead.
 ///
-/// A delegated principal that is not alive collapses to an EMPTY ceiling, which
-/// denies every action, because an empty `auth_key_caps` matches no action in
-/// `cap_gate_effective`. An owner device passes through unchanged: owner cert
-/// semantics are a separate question and this is not the place to answer it.
+/// A delegated principal that is not alive collapses to an EMPTY ceiling. An
+/// owner device passes through unchanged: owner cert semantics are a separate
+/// question and this is not the place to answer it.
 ///
 /// Pure on purpose. The bug this closes (#272) lived in the one branch that had
 /// no test, so the branch is now reachable without a `Link` or a config dir.
@@ -262,13 +257,8 @@ mod proof_principal_tests {
 ///
 /// This is what "fail closed" has to mean on the resolver's early-return paths.
 /// A bare `return` was not it (#272): a `Link` is constructed with
-/// `PrincipalKind::OwnerDevice`, and `auth_key_caps()` returns None for an
-/// owner device, so the ceiling check in `cap_gate_effective` is skipped
-/// entirely. Leaving the principal untouched therefore left an expired guest
-/// owner-equivalent, and the same guest was refused MORE while its certificate
-/// was still valid. Measured: a transfer-only guest whose cert had expired
-/// opened a TCP connection to an arbitrary port on the owner's loopback, which
-/// it could not do three minutes earlier.
+/// `PrincipalKind::OwnerDevice`, so leaving the principal untouched left an
+/// expired guest looking like an owner device.
 fn pin_delegated_denied(link: &mut Link, ceiling: Option<Vec<String>>) {
     if let Some(caps) = ceiling {
         link.principal_kind =

@@ -205,20 +205,6 @@ impl HostServices for TestHost {
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
     }
-    fn device_capability_denied(&self, name: &str, capability: &str) -> bool {
-        capability == "transfer"
-            && self.denied_transfer.iter().any(|n| n.eq_ignore_ascii_case(name))
-    }
-    fn device_allows(&self, _name: &str, capability: &str) -> bool {
-        self.transfer_allowed && capability == "transfer"
-    }
-    fn device_ceiling(&self, name: &str) -> Vec<String> {
-        self.ceilings
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, caps)| caps.clone())
-            .unwrap_or_default()
-    }
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         self.principal_ceilings
             .iter()
@@ -533,21 +519,6 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut removed_conn, _far, _rx) = test_conn_with_host(removed_host).await;
     removed_conn.links.insert(pid.to_string(), lan_link(pid));
     assert!(removed_conn.link_peer_name(pid).is_none());
-
-    // A live record that DENIES transfer still routes (routing is not
-    // permission) but must not earn the daemon's baseline auto-consent or a
-    // ceiling from the record.
-    let denied_host = Arc::new(TestHost {
-        devices: vec![("boxb".to_string(), "s1".to_string())],
-        denied_transfer: vec!["boxb".to_string()],
-        transfer_allowed: true,
-        ceilings: vec![("boxb".to_string(), vec!["transfer".to_string()])],
-        ..Default::default()
-    });
-    let (mut denied_conn, _far, _rx) = test_conn_with_host(denied_host).await;
-    denied_conn.links.insert(pid.to_string(), lan_link(pid));
-    assert!(warm_link_for(&denied_conn, "boxb").is_some());
-    assert_eq!(denied_conn.authenticated_lan_peer(pid), None);
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
@@ -899,6 +870,28 @@ async fn a_fleet_arm_is_blocked_only_by_a_held_pair_link() {
     conn.links.insert("sid-f".into(), cert_only_sibling("sid-f", "sib", FakeQuic::live()));
     assert!(!blocked(&conn, "sid-f", &held), "a fleet link blocked the fleet arm");
     assert!(!blocked(&conn, "sid-none", &held), "a peer with no link blocked the arm");
+}
+
+/// A held pair link blocks the fleet arm only while its transport is live
+/// (link_manager_model R1). One still building (no transport) or one whose
+/// transport died carries nothing, and blocking on it left a restarted
+/// sibling's re-dial offer buffered with nothing to answer it.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_pair_link_that_carries_nothing_does_not_block_the_fleet_arm() {
+    use crate::recv::dispatch::fleet_arm_blocked_by_pair_link as blocked;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let held = vec![("dev".to_string(), "s3cret".to_string())];
+    let mut building = direct_link("sid-b", "dev", "user@dev", FakeQuic::live());
+    building.transport = None;
+    conn.links.insert("sid-b".into(), building);
+    assert!(!blocked(&conn, "sid-b", &held), "a pair link still building blocked the fleet arm");
+    let dead = FakeQuic::live();
+    dead.alive.store(false, Ordering::Relaxed);
+    conn.links.insert("sid-d".into(), direct_link("sid-d", "dev", "user@dev", dead));
+    assert!(!blocked(&conn, "sid-d", &held), "a pair link with a dead transport blocked the fleet arm");
+    conn.links.insert("sid-l".into(), direct_link("sid-l", "dev", "user@dev", FakeQuic::live()));
+    assert!(blocked(&conn, "sid-l", &held), "a live held pair link no longer blocks the fleet arm");
 }
 
 /// One completed receive from a certificate-only sibling, with no other

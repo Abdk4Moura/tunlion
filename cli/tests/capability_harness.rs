@@ -8,15 +8,10 @@
 //! The compiler strips it from default/release builds, so the signaling-bypass
 //! path can NEVER end up in a published binary (security gate per Claude).
 //!
-//! CAP MODE: every tunlion process spawned here runs with
-//! `TUNLION_CAP_AUTHORITATIVE=0` (shadow). These are TRANSPORT / mechanics
-//! smoke tests (byte-transparency, PTY exec, pairing, warm-hold latency) run
-//! between two FRESH, UNPROVISIONED daemons with NO cap grant. Since the 0.7
-//! authoritative-default flip, that same setup is denied-by-default, which
-//! would break these tests for a reason orthogonal to what they assert. None
-//! of them exercises a granted flow, so pinning shadow here masks no
-//! enforcement regression; cap enforcement is covered by the unit tests and
-//! the cross-machine rig, not this per-OS transport harness.
+//! ACCESS: every daemon decision is the access engine's (docs/design-access.md).
+//! A cell that opens a shell on a peer grants it there first through the
+//! owner-proof CLI (`setup`, `pending add enrol/grant`, `pending confirm`), in
+//! `access_allow` below; a cell that cuts a device freezes it the same way.
 
 #![cfg(feature = "test-hooks")]
 
@@ -435,7 +430,6 @@ fn spawn_daemon_inner(
     let stderr_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log_clone = stderr_log.clone();
     let mut child = Command::new(bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_CONFIG_DIR", config_dir)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_LOG", "trace")
@@ -447,10 +441,6 @@ fn spawn_daemon_inner(
         .env("TUNLION_NAME", name)
         .arg("up")
         .arg("--userspace")
-        .arg("--shell")
-        // This hermetic harness deliberately exercises the owner-equivalent shell
-        // path. Its config dir and paired peers are throwaway test state.
-        .arg("--i-know")
         .arg("--server")
         .arg(server)
         // NO `--relay` HERE. It means "force TURN relay": the ICE transport
@@ -459,7 +449,7 @@ fn spawn_daemon_inner(
         // daemon spawned with it can offer NO candidate at all. Every cell that
         // needs a WebRTC first contact with this daemon therefore failed with
         // ICE "failed" and "no response from peer": enrolment
-        // (join_does_not_change_the_capability_store) and the WebRTC-only #172
+        // (join_does_not_change_the_access_store) and the WebRTC-only #172
         // gate (revoked_device_direct_blocked_gets_no_fallback_access), which
         // died in its own pairing setup and so has never executed its
         // revocation check in CI. Cells that already hold a pair secret win on
@@ -582,7 +572,6 @@ fn pair_and_transfer_smoke() {
     // Spawn send; drain stderr continuously in background to avoid SIGPIPE.
     // Also watch for the minted code prefix.
     let mut send_proc = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env(
         "TUNLION_DIRECT_LOOPBACK_ONLY",
@@ -624,7 +613,6 @@ fn pair_and_transfer_smoke() {
     let recv_dir = h.b_dir.join("received");
     std::fs::create_dir_all(&recv_dir).expect("create recv dir");
     let mut recv_proc = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env(
         "TUNLION_DIRECT_LOOPBACK_ONLY",
@@ -701,9 +689,8 @@ fn revoked_device_first_transfer_is_denied() {
     let loopback_only =
         std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
     let base_env = [
-        ("TUNLION_CAP_AUTHORITATIVE", "0"),
-        ("TUNLION_DIRECT", &direct_flag),
-        ("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only),
+        ("TUNLION_DIRECT", direct_flag.as_str()),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", loopback_only.as_str()),
         ("TUNLION_L3_USERSPACE", "1"),
     ];
 
@@ -725,7 +712,6 @@ fn revoked_device_first_transfer_is_denied() {
         "name": "test-a",
         "secret": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
         "deviceCert": a_cert,
-        "caps": ["transfer"],
     }]);
     std::fs::write(
         h.b_dir.join("devices.json"),
@@ -734,16 +720,7 @@ fn revoked_device_first_transfer_is_denied() {
     .expect("write b devices.json");
 
     // 2. Durable revoke: A is no longer recognized on B.
-    let revoke = Command::new(&bin)
-        .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["demote", "test-a", "--to", "cut", "--yes"])
-        .output()
-        .expect("revoke");
-    assert!(
-        revoke.status.success(),
-        "demote --to cut failed: {}",
-        String::from_utf8_lossy(&revoke.stderr)
-    );
+    access_freeze(&bin, &h.b_dir, &h.a_dir);
 
     // 3. A sends a one-shot code transfer; B's FIRST gated operation must deny.
     let test_file = h.work_dir.join("revoked-payload.bin");
@@ -811,6 +788,96 @@ fn revoked_device_first_transfer_is_denied() {
         recv_stderr.contains("declined") || recv_stderr.contains("revoked"),
         "expected a revocation decline in receiver stderr, got: {recv_stderr}"
     );
+    assert_eq!(
+        recv_out.status.code(),
+        Some(4),
+        "the receive must end denied (exit 4), not succeed or hang: {recv_stderr}"
+    );
+}
+
+/// The device key of a config dir, hex: the overlay key's public half (the
+/// last 32 bytes of overlay.ed25519).
+fn device_key_hex(config_dir: &Path) -> String {
+    let raw = std::fs::read(config_dir.join("overlay.ed25519"))
+        .unwrap_or_else(|e| panic!("no overlay key in {}: {e}", config_dir.display()));
+    assert!(raw.len() >= 32, "overlay key too short in {}", config_dir.display());
+    raw[raw.len() - 32..].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Run the tunlion CLI on `config_dir`, feeding `stdin`, and require success.
+fn access_cli(bin: &Path, config_dir: &Path, args: &[&str], stdin: Option<&[u8]>) {
+    let mut c = Command::new(bin);
+    c.env("TUNLION_CONFIG_DIR", config_dir)
+        .args(args)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap_or_else(|e| panic!("spawn {args:?}: {e}"));
+    if let Some(input) = stdin {
+        child.stdin.take().unwrap().write_all(input).expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "`tunlion {}` on {} failed: {}{}",
+        args.join(" "),
+        config_dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// An access store on `config_dir` (once). Its phrase sits beside the config
+/// dir, never inside it (`setup` refuses that).
+fn access_root(bin: &Path, config_dir: &Path) -> PathBuf {
+    let phrase = PathBuf::from(format!("{}.phrase.txt", config_dir.display()));
+    if !phrase.exists() {
+        let p = phrase.to_str().unwrap().to_string();
+        access_cli(
+            bin,
+            config_dir,
+            &["setup", "--posture", "files", "--phrase-out", &p, "--yes", "--json"],
+            None,
+        );
+    }
+    phrase
+}
+
+fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
+    let words = std::fs::read(phrase).expect("read phrase");
+    access_cli(
+        bin,
+        config_dir,
+        &["pending", "confirm", "--phrase-file", "-", "--yes", "--json"],
+        Some(&words),
+    );
+}
+
+/// Enrol `subject_dir`'s device in `config_dir`'s mesh and grant it `verbs` on
+/// `config_dir`'s device, with owner proof.
+fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str]) {
+    let phrase = access_root(bin, config_dir);
+    let me = format!("device:{}", device_key_hex(config_dir));
+    let subject = device_key_hex(subject_dir);
+    access_cli(bin, config_dir, &["pending", "add", "enrol", &subject, "--json"], None);
+    let from = format!("device:{subject}");
+    for verb in verbs {
+        access_cli(
+            bin,
+            config_dir,
+            &["pending", "add", "grant", "--from", &from, "--verb", verb, "--target", &me, "--json"],
+            None,
+        );
+    }
+    access_confirm(bin, config_dir, &phrase);
+}
+
+/// Freeze `subject_dir`'s device on `config_dir`, with owner proof.
+fn access_freeze(bin: &Path, config_dir: &Path, subject_dir: &Path) {
+    let phrase = access_root(bin, config_dir);
+    let subject = device_key_hex(subject_dir);
+    access_cli(bin, config_dir, &["pending", "add", "freeze", &subject, "--json"], None);
+    access_confirm(bin, config_dir, &phrase);
 }
 
 /// Read a config dir's devices.json, dumping the dir listing on failure so a
@@ -979,9 +1046,8 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     // WebRTC-only (TUNLION_DIRECT=0): the direct-blocked fallback glare (#214)
     // prevents the artificial direct-block path for already-paired devices.
     let env = [
-        ("TUNLION_CAP_AUTHORITATIVE", "0"),
         ("TUNLION_DIRECT", "0"),
-        ("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only),
+        ("TUNLION_DIRECT_LOOPBACK_ONLY", loopback_only.as_str()),
         ("TUNLION_L3_USERSPACE", "1"),
     ];
 
@@ -994,6 +1060,10 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     let a_cert_path = h.a_dir.join("identity").join("device-cert.json");
     let pair_word = format!("cryptocell-pair-p{:x}", std::process::id());
     live_pair(&bin, &server, &env, &h.a_dir, &h.b_dir, &pair_word);
+    // B's access store enrols A; its posture grants files to every member,
+    // so the control below is allowed by the engine, and the freeze is what
+    // the revoked case changes.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &[]);
 
     // 2. B's DAEMON is the receiver: it is the only path that surfaces
     // xfer_deny_reason.
@@ -1041,17 +1111,8 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
         ctrl_send.stderr
     );
 
-    // 5. Revoke A on B.
-    let revoke = Command::new(&bin)
-        .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["demote", "test-a", "--to", "cut", "--yes"])
-        .output()
-        .expect("revoke");
-    assert!(
-        revoke.status.success(),
-        "demote --to cut failed: {}",
-        String::from_utf8_lossy(&revoke.stderr)
-    );
+    // 5. Freeze A on B with owner proof.
+    access_freeze(&bin, &h.b_dir, &h.a_dir);
 
     // 6. REVOKED CASE: A sends again under the same conditions. Three verdicts,
     // named explicitly.
@@ -1110,7 +1171,7 @@ fn pair_claimer_never_asserts_a_room_other_than_the_creators() {
     let h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
-    let env = [("TUNLION_CAP_AUTHORITATIVE", "0"), ("TUNLION_DIRECT", "0")];
+    let env = [("TUNLION_DIRECT", "0")];
     let word = format!("roomcell-pair-p{:x}", std::process::id());
     live_pair(&bin, &server, &env, &h.a_dir, &h.b_dir, &word);
 
@@ -1226,7 +1287,7 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     let loopback = std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
 
     let mut send = Command::new(&bin);
-    send.env("TUNLION_CAP_AUTHORITATIVE", "0")
+    send
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_TEST_BLOCK", "1")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
@@ -1254,7 +1315,7 @@ fn direct_blocked_falls_back_to_webrtc_promptly() {
     std::fs::create_dir_all(&recv_dir).expect("create recv dir");
 
     let mut recv = Command::new(&bin);
-    recv.env("TUNLION_CAP_AUTHORITATIVE", "0")
+    recv
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_TEST_BLOCK", "1")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
@@ -1356,7 +1417,6 @@ fn two_nodes_pair_each_other() {
     let server = h.server_url();
 
     let out = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .args(["--server", &server, "--help"])
         .output()
         .expect("help");
@@ -1398,7 +1458,6 @@ fn pty_one_shot_exec_smoke() {
 
     let pair_word = format!("pairtest-mesh-p{:x}", std::process::id());
     let mut create = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1437,7 +1496,6 @@ fn pty_one_shot_exec_smoke() {
     eprintln!("pair code: {pair_code}");
 
     let mut claim = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1454,6 +1512,8 @@ fn pty_one_shot_exec_smoke() {
 
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
+    // test-b serves test-a a shell only on an owner grant in its access store.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
 
     #[cfg(target_os = "macos")]
     {
@@ -1503,7 +1563,6 @@ fn pty_one_shot_exec_smoke() {
 
     let nonce = format!("PTY-OK-{}", std::process::id());
     let mut pty_proc = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1524,37 +1583,6 @@ fn pty_one_shot_exec_smoke() {
         pty_stdout.contains(&nonce) || pty_stderr.contains(&nonce),
         "pty output does not contain nonce '{nonce}'\nstdout: {pty_stdout}\nstderr: {pty_stderr}"
     );
-}
-
-#[test]
-fn shell_owner_gate_refuses_real_spawn() {
-    let root = std::env::temp_dir().join(format!("filament-shell-gate-{}", std::process::id()));
-    let drops = root.join("drops");
-    let out = Command::new(env!("CARGO_BIN_EXE_tunlion"))
-        .env("TUNLION_CONFIG_DIR", &root)
-        .args([
-            "up", "--userspace", "--shell", "--server", "http://127.0.0.1:1", "--dir",
-            drops.to_str().unwrap(),
-        ])
-        .output()
-        .expect("spawn shell gate probe");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "ungated shell spawn unexpectedly succeeded: {stderr}");
-    assert!(!stderr.contains("socket.io connect"), "a precondition did not fire before signaling: {stderr}");
-    // Unix: a plain `--shell` PTY runs as this process's user, so it is
-    // owner-equivalent and refused without --i-know.
-    #[cfg(unix)]
-    assert!(stderr.contains("owner's authority"), "missing owner-equivalence refusal: {stderr}");
-    // Windows (shell privilege plane): a plain `--shell` runs on the linked,
-    // NON-elevated standard token, so it is not owner-equivalent and needs no
-    // --i-know; it must get past the owner gate and stop at the next real
-    // precondition (no identity in this fresh dir), still before signaling.
-    #[cfg(windows)]
-    {
-        assert!(!stderr.contains("owner's authority"), "Windows standard shell wrongly treated as owner-equivalent: {stderr}");
-        assert!(stderr.contains("no identity yet"), "Windows standard shell did not reach the identity precondition: {stderr}");
-    }
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The scripted `set` contract on the smoke matrix. `set` at a terminal is a
@@ -1673,7 +1701,6 @@ fn shell_daemon_live_pairing_no_restart() {
     // pick it up without a restart.
     let pair_word = format!("livescan-pair-p{:x}", std::process::id());
     let mut create = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1712,7 +1739,6 @@ fn shell_daemon_live_pairing_no_restart() {
     eprintln!("live-pairing code: {pair_code}");
 
     let mut claim = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1729,6 +1755,8 @@ fn shell_daemon_live_pairing_no_restart() {
 
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
+    // test-b serves test-a a shell only on an owner grant in its access store.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
 
     // Assertion 2: WITHOUT restarting daemons on Linux/Windows, the
     // live-pairing scan (devices_load every 2s) must discover the newly
@@ -1765,7 +1793,6 @@ fn shell_daemon_live_pairing_no_restart() {
 
     let nonce = format!("LIVE-PTY-OK-{}", std::process::id());
     let mut pty_proc = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1818,7 +1845,6 @@ fn warm_all_makes_first_contact_warm() {
 
     let pair_word = format!("warmtest-mesh-p{:x}", std::process::id());
     let mut create = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1857,7 +1883,6 @@ fn warm_all_makes_first_contact_warm() {
     eprintln!("pair code: {pair_code}");
 
     let mut claim = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1874,6 +1899,8 @@ fn warm_all_makes_first_contact_warm() {
 
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("pair-create exit: {}", create_out.status);
+    // test-b serves test-a a shell only on an owner grant in its access store.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
 
     // Phase 2: Restart daemons so they come up with each other as known devices.
     // Stock config: no tun-addr, no warm-peers, no TUNLION_AUTO_WARM override.
@@ -1933,7 +1960,6 @@ fn warm_all_makes_first_contact_warm() {
     // Assertion 2: FIRST CONTACT TAKES THE WARM PATH
     eprintln!("warm_all: running tunlion ping --json...");
     let mut ping_proc = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1964,7 +1990,6 @@ fn warm_all_makes_first_contact_warm() {
     eprintln!("warm_all: waiting 20s then re-pinging...");
     std::thread::sleep(Duration::from_secs(20));
     let mut ping_proc2 = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -1990,7 +2015,6 @@ fn warm_all_makes_first_contact_warm() {
     // Spawn auto-warm-OFF daemon via custom Command (spawn_daemon_inner doesn't
     // support TUNLION_AUTO_WARM override).
     let mut daemon_a_off = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_LOG", "trace")
@@ -2003,10 +2027,6 @@ fn warm_all_makes_first_contact_warm() {
         .env("TUNLION_NAME", "test-a")
         .arg("up")
         .arg("--userspace")
-        .arg("--shell")
-        // This hermetic harness deliberately exercises the owner-equivalent shell
-        // path. Its config dir and paired peers are throwaway test state.
-        .arg("--i-know")
         .arg("--server")
         .arg(&server)
         .arg("--relay")
@@ -2083,7 +2103,6 @@ fn warm_one_shot_pty_reuse() {
 
     let pair_word = format!("warm-reuse-p{:x}", std::process::id());
     let mut create = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -2122,7 +2141,6 @@ fn warm_one_shot_pty_reuse() {
     eprintln!("warm pair code: {pair_code}");
 
     let mut claim = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -2139,11 +2157,12 @@ fn warm_one_shot_pty_reuse() {
 
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-pair-create exit: {}", create_out.status);
+    // test-b serves test-a a shell only on an owner grant in its access store.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
 
     // Enable daemon A to proactively warm-hold test-b: write warm-peers
     // config so the daemon's warm_hold_tick establishes ONE link.
     let set = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
         .args(["--server", &server, "set", "warm-peers", "test-b"])
         .output()
@@ -2191,11 +2210,12 @@ fn warm_one_shot_pty_reuse() {
     // establishes a warm link to test-b. Now pty should hit the warm path.
     let nonce = format!("WARM-OK-{}", std::process::id());
     let out = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        // The warm-path marker prints at trace level: set it here, not by CI.
+        .env("TUNLION_LOG", "trace")
         .args(["--server", &server, "shell", "test-b", "--", "echo", &nonce])
         .output()
         .expect("pty");
@@ -2318,7 +2338,7 @@ fn freeze_stall_detector_classification() {
     let loopback = std::env::var("TUNLION_DIRECT_LOOPBACK_ONLY").unwrap_or_else(|_| "1".into());
 
     let mut send = Command::new(&bin);
-    send.env("TUNLION_CAP_AUTHORITATIVE", "0")
+    send
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
         .env("TUNLION_LOG", "debug")
@@ -2346,7 +2366,7 @@ fn freeze_stall_detector_classification() {
     let recv_dir = h.b_dir.join("stall_received");
     std::fs::create_dir_all(&recv_dir).expect("create receive directory");
     let mut recv = Command::new(&bin);
-    recv.env("TUNLION_CAP_AUTHORITATIVE", "0")
+    recv
         .env("TUNLION_DIRECT", "1")
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback)
         .env("TUNLION_LOG", "debug")
@@ -2439,7 +2459,6 @@ fn warm_one_shot_pty_instant_eof() {
     // Pair a, claim b
     let pair_word = format!("warm-eof-p{:x}", std::process::id());
     let mut create = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -2478,7 +2497,6 @@ fn warm_one_shot_pty_instant_eof() {
     eprintln!("warm-eof pair code: {pair_code}");
 
     let mut claim = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
@@ -2494,10 +2512,11 @@ fn warm_one_shot_pty_instant_eof() {
 
     let create_out = create.wait_with_output().expect("pair create result");
     eprintln!("warm-eof-pair-create exit: {}", create_out.status);
+    // test-b serves test-a a shell only on an owner grant in its access store.
+    access_allow(&bin, &h.b_dir, &h.a_dir, &["shell"]);
 
     // Enable warm-hold and restart daemons.
     let set = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
         .args(["--server", &server, "set", "warm-peers", "test-b"])
         .output()
@@ -2551,11 +2570,12 @@ fn warm_one_shot_pty_instant_eof() {
     // serve_stream must NOT tear down the pty before output arrives.
     let nonce = format!("WARM-EOF-OK-{}", std::process::id());
     let out = Command::new(&bin)
-        .env("TUNLION_CAP_AUTHORITATIVE", "0")
         .env("TUNLION_DIRECT", &direct_flag)
         .env("TUNLION_DIRECT_LOOPBACK_ONLY", &loopback_only)
         .env("TUNLION_L3_USERSPACE", "1")
         .env("TUNLION_CONFIG_DIR", &h.a_dir)
+        // The warm-path marker prints at trace level: set it here, not by CI.
+        .env("TUNLION_LOG", "trace")
         .args(["--server", &server, "shell", "test-b", "--", "printf", &nonce])
         .stdin(Stdio::null())  // instant stdin-EOF
         .output()
@@ -2810,45 +2830,17 @@ fn wait_for_file(path: &Path, timeout: Duration) -> bool {
     path.exists()
 }
 
-/// Count capability GRANTS in a cap store. A store that exists but contains no
-/// grants (genesis header + ratchet only) is the allowed delta after a join.
-fn cap_store_grant_count(config_dir: &Path) -> usize {
-    let p = config_dir.join("caps.json");
-    let Ok(raw) = std::fs::read_to_string(&p) else {
-        return 0; // absent store: no grants by construction
-    };
-    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) else {
-        panic!("caps.json at {} is not a valid store: {raw}", p.display());
-    };
-    arr.iter()
-        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("cap_grant"))
-        .count()
+/// The access store's object log in a config dir.
+fn access_log(config_dir: &Path) -> PathBuf {
+    config_dir.join("access").join("objects.log")
 }
 
-/// #210/advisor invariant: a full join must not change the capability store.
+/// #210/advisor invariant: a full join writes nothing into either access store.
 ///
-/// No CapOp is ever parsed from the wire. `apply_cap_op` (capability.rs:1360)
-/// is the only owner-signature-verifying store writer and has exactly one
-/// production call site, the local `revoke`. This property contains owner-key
-/// compromise: fleet_auto_trust already grants transfer+mount fleet-wide with
-/// no local grant, so the local grant is the last boundary for the deliberate
-/// tier. The owner is considering putting permissions inside the invitation
-/// and applying them at join, which would be the first network-origin write.
-///
-/// This test turns "there is no network path into the cap store" from a grep
-/// someone ran once into an invariant that stays true. It performs a REAL join
-/// (not a seeded store) and asserts:
-///
-///   - the JOINER's cap store is unchanged across the ceremony (a clean joiner
-///     has no store before or after; if a genesis header appears, no grant may),
-///   - the ISSUER's cap store is byte-identical across mint + claim,
-///   - the join actually RAN (the joiner ends up with a device cert), so a
-///     no-op join cannot read as a pass.
-///
-/// Hash, not eyeball: the issuer side asserts byte equality of the whole file.
-/// The joiner side asserts the grant set specifically, because a genesis header
-/// written during the ceremony is legitimate and would break a byte comparison;
-/// the grant count is the strongest assertion available there.
+/// No access object is accepted from a join: the issuer's store is
+/// byte-identical across mint + claim, and the joiner, which started with no
+/// store, still has none. The join must actually RUN (the joiner ends up with
+/// a device cert), so a no-op join cannot read as a pass.
 #[test]
 // Windows has no daemon control channel yet (#205, open): `up` creates no
 // control.sock there, so the enrollment room this cell needs can never be
@@ -2858,24 +2850,19 @@ fn cap_store_grant_count(config_dir: &Path) -> usize {
 // visible, the same convention as the #31 cell below. It runs and passes on
 // Linux and macOS. Remove this attribute when #205 lands.
 #[cfg_attr(windows, ignore = "#205: no daemon control channel on Windows, so the enrollment room cannot be armed")]
-fn join_does_not_change_the_capability_store() {
+fn join_does_not_change_the_access_store() {
     let mut h = Harness::new();
     let bin = h.filament_bin().to_path_buf();
     let server = h.server_url();
 
     let joiner = clean_joiner_dir(&h, "joiner");
-    let issuer_caps = h.a_dir.join("caps.json");
-    let joiner_caps = joiner.join("caps.json");
+    let issuer_log = access_log(&h.a_dir);
+    let joiner_log = access_log(&joiner);
 
-    // The issuer (a_dir) was init'd, so its genesis header already exists; the
-    // daemon-start heal is a no-op and the store must stay byte-stable.
-    let issuer_before = sha256_file(&issuer_caps)
-        .unwrap_or_else(|| panic!("issuer caps.json absent after init: {}", issuer_caps.display()));
-    assert_eq!(
-        cap_store_grant_count(&h.a_dir),
-        0,
-        "issuer must start with zero grants"
-    );
+    // The issuer has an access store before the ceremony.
+    access_root(&bin, &h.a_dir);
+    let issuer_before = sha256_file(&issuer_log)
+        .unwrap_or_else(|| panic!("issuer access log absent after setup: {}", issuer_log.display()));
 
     // Start the issuer daemon: the join claim needs the armed enrollment room.
     let (child_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
@@ -2920,14 +2907,14 @@ fn join_does_not_change_the_capability_store() {
          the invitation 'cannot be claimed yet'). This run cannot exercise the \
          join. stderr: {mint_stderr}"
     );
-    let issuer_after_mint = sha256_file(&issuer_caps).unwrap();
+    let issuer_after_mint = sha256_file(&issuer_log).unwrap();
     assert_eq!(
         issuer_after_mint, issuer_before,
-        "minting an invitation must not change the issuer's cap store"
+        "minting an invitation must not change the issuer's access store"
     );
 
-    // The joiner starts clean: no cap store, no identity.
-    assert!(!joiner_caps.exists(), "clean joiner must have no cap store");
+    // The joiner starts clean: no access store, no identity.
+    assert!(!joiner_log.exists(), "clean joiner must have no access store");
 
     // Full join ceremony. The joiner must actually complete it (device cert
     // written), or the invariant below is vacuous. The joiner's transport env
@@ -2958,27 +2945,17 @@ fn join_does_not_change_the_capability_store() {
         join.stdout, join.stderr
     );
 
-    // ISSUER: byte-identical across the whole ceremony (mint + claim). This is
-    // the strong form: no writer touched the store at any step.
-    let issuer_after_claim = sha256_file(&issuer_caps).unwrap();
+    // ISSUER: byte-identical across the whole ceremony (mint + claim).
+    let issuer_after_claim = sha256_file(&issuer_log).unwrap();
     assert_eq!(
         issuer_after_claim, issuer_before,
-        "a full join changed the issuer's cap store: byte-level invariant broken.\n\
-         This is the network-origin write the advisor's grep said does not exist."
+        "a full join changed the issuer's access store: byte-level invariant broken"
     );
 
-    // JOINER: the store must contain no grants. The joiner started with NO
-    // store, so the byte-level invariant is "still absent". If a genesis
-    // header was legitimately written during the ceremony, a byte comparison
-    // becomes impossible, and the grant set is the strongest assertion
-    // available there: no cap_grant may appear, either way. Both cases are
-    // covered by the single grant count below.
-    assert_eq!(
-        cap_store_grant_count(&joiner),
-        0,
-        "a full join wrote a capability GRANT into the joiner's cap store.\n\
-         This is the network-origin write the advisor's grep said does not exist.\n\
-         joiner store: {}",
-        std::fs::read_to_string(&joiner_caps).unwrap_or_default()
+    // JOINER: still no access store: nothing arrived over the join.
+    assert!(
+        !joiner_log.exists(),
+        "a full join wrote an access store on the joiner: {}",
+        joiner_log.display()
     );
 }

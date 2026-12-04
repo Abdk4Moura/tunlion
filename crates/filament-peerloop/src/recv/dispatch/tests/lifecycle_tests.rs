@@ -27,7 +27,6 @@ async fn invalid_receive_with(
         None,
         false,
         None,
-        ShellPolicy::Granted,
         None,
         false,
         filament_transport::TransportContext::default(),
@@ -485,6 +484,7 @@ fn sync_server(
         dry_run: false,
         stream,
         max_record_bytes: crate::sync::MAX_SYNC_RECORD_BYTES,
+        recheck: None,
         finalization_gate: None,
         staging_gate: None,
     })

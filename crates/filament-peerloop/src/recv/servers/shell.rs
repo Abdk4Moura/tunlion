@@ -17,7 +17,6 @@ use crate::recv::dispatch::{park_on_deny, ParkKind};
 use crate::recv::ports::RecvPorts;
 #[cfg(feature = "pty-server")]
 use crate::shell::ShellHost;
-use crate::shell_gate::ShellPolicy;
 use async_trait::async_trait;
 use filament_transport::net::Transport;
 use serde_json::{json, Value};
@@ -120,7 +119,6 @@ pub struct PtySpawnSpec {
     pub term: String,
     pub argv: Vec<String>,
     pub device_pub: Option<[u8; 32]>,
-    pub admitted_via_ceiling: bool,
     /// The receive loop's access-store cut set, re-read by the live session
     /// on every recheck: a device frozen or removed there loses its shell,
     /// attached or detached. `None` where no store applies (an agreement
@@ -289,7 +287,6 @@ pub async fn attach_pty(
     term: String,
     argv: Vec<String>,
     device_pub: Option<[u8; 32]>,
-    admitted_via_ceiling: bool,
     terminal_scope: Option<crate::shell_gate::TerminalSessionScope>,
     access_cut: Option<crate::access_store::SharedAccessStore>,
     backend: &dyn PtyBackend,
@@ -356,7 +353,6 @@ pub async fn attach_pty(
         term,
         argv,
         device_pub,
-        admitted_via_ceiling,
         access_cut,
     };
     match backend.spawn(spec, reservation).await {
@@ -459,7 +455,6 @@ pub async fn open_pty(
     conn: &mut Conn,
     pid: String,
     v: &Value,
-    shell_policy: &ShellPolicy,
     shell_user: &Option<String>,
     muxes: &mut HashMap<String, Arc<Mux>>,
     bindings: &mut HashMap<String, HashMap<u32, String>>,
@@ -471,29 +466,18 @@ pub async fn open_pty(
         conn,
         &pid,
         v,
-        &crate::shell::admit::ShellAdmissionConfig {
-            policy: shell_policy,
-            serving: l2_enabled,
-        },
+        &crate::shell::admit::ShellAdmissionConfig { serving: l2_enabled },
         || backend.user_drop_available(shell_user),
     )
     .await;
-    let (t, sid, dev, device_pub, admitted_via_ceiling, plan) = match admission {
+    let (t, sid, dev, device_pub, plan) = match admission {
         crate::shell::admit::ShellAdmission::Admitted {
             transport,
             sid,
             device,
             device_pub,
-            admitted_via_ceiling,
             plan,
-        } => (
-            transport,
-            sid,
-            device,
-            device_pub,
-            admitted_via_ceiling,
-            plan,
-        ),
+        } => (transport, sid, device, device_pub, plan),
         crate::shell::admit::ShellAdmission::Ignored => return,
         crate::shell::admit::ShellAdmission::Denied(d) => {
             let known = |p: &[u8; 32]| ports.store.devices_find_by_device_pub(p).is_some();
@@ -503,12 +487,10 @@ pub async fn open_pty(
                     .delegated_access_for(p)
                     .is_some_and(|a| a.expired(filament_id::now_secs()))
             };
-            let denied = |n: &str, c: &str| conn.host.device_capability_denied(n, c);
             if park_on_deny(
                 &known,
                 &revoked,
                 &delegated,
-                &denied,
                 ports.identity.gate_settle_ms(),
                 parked,
                 conn,
@@ -518,6 +500,7 @@ pub async fn open_pty(
                 d.sid,
                 v,
                 &d.reason,
+                d.engine,
             )
             .await
             {
@@ -528,7 +511,7 @@ pub async fn open_pty(
                 .say(&format!("l2: pty refused: {who}: {}", d.reason));
             // Filed only when this open asks; otherwise the newest is reported.
             let mut d = d;
-            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, d.device_pub, Some(v), "shell");
             let refusal = ports
                 .identity
                 .reinvite_refusal(d.refusal, d.device_pub.as_ref());
@@ -710,10 +693,10 @@ pub async fn open_pty(
     } else {
         shell_host.exec_cmd_args(&pty_cmd)
     };
-    let terminal_scope = crate::shell_gate::TerminalSessionScope::capture(conn, &pid, shell_policy);
+    let terminal_scope = crate::shell_gate::TerminalSessionScope::capture(conn, &pid);
     let _sess = match attach_pty(
         &mux, t.clone(), sid, session_id.clone(), cols, rows, term, argv,
-        device_pub, admitted_via_ceiling, Some(terminal_scope),
+        device_pub, Some(terminal_scope),
         Some(conn.access_cache().clone()), backend, || Ok(()),
     )
     .await
@@ -757,7 +740,6 @@ pub async fn open_pty(
     conn: &mut Conn,
     pid: String,
     v: &Value,
-    _shell_policy: &ShellPolicy,
     _shell_user: &Option<String>,
     _muxes: &mut HashMap<String, Arc<Mux>>,
     _bindings: &mut HashMap<String, HashMap<u32, String>>,
@@ -812,7 +794,7 @@ pub async fn pty_resize(
 
 /// Does this link's stored session key name the client's raw id?
 ///
-/// Admission stores `<verified device|pid>\u{1}<client id>`; the browser sends
+/// Admission stores `<device key hex>\u{1}<client id>`; the browser sends
 /// only its raw client id. Both the raw form (a programmatic caller that holds
 /// the scoped key) and the suffix after the one acceptor-inserted separator
 /// match.
@@ -956,12 +938,11 @@ mod tests {
         PtySession, PtySpawnSpec,
     };
     use crate::conn::{Conn, Link, Presence};
-    use crate::host::{CapGate, HostServices, NoHost, VecLog};
+    use crate::host::{HostServices, NoHost, VecLog};
     use crate::l2;
     use crate::l2::{Mux, MuxMap, L2_SID_BASE, MAX_PTYS_GLOBAL, NO_SUCH_SESSION};
     use crate::recv::ports::{test_support, RecvEnv, RecvPorts};
     use crate::refusal::SHELL_OFF_REASON;
-    use crate::shell_gate::ShellPolicy;
     use filament_cap::capability as cap;
     use filament_cap::capability::BindingStrength;
     use filament_transport::net::Transport;
@@ -975,9 +956,12 @@ mod tests {
     const PID_B: &str = "pty-peer-b";
     const SID: u32 = L2_SID_BASE + 9;
     const DEVICE: [u8; 32] = [5; 32];
+    /// Another device: the `phone-b` links authenticate as it.
+    const DEVICE_B: [u8; 32] = [6; 32];
     /// The stable, device-scoped id the admission plan derives for `client-1`
     /// from the verified device name.
-    const SESSION: &str = "phone\u{1}client-1";
+    /// Sessions are scoped by the authenticated key (hex), never by a name.
+    const SESSION: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-1";
 
     #[tokio::test]
     async fn reattach_wins_over_resume_and_resume_without_a_session_closes() {
@@ -1018,15 +1002,28 @@ mod tests {
         }
     }
 
-    /// A host that admits every shell gate: these tests are about the order of
-    /// the backend/mux effects, not the capability matrix (shell/admit.rs owns
-    /// that).
-    struct AllowHost;
+    /// A host whose access store grants `DEVICE` a shell here: these tests
+    /// are about the order of the backend/mux effects, not the access rules
+    /// (`access_gate` and `shell_gate` own those).
+    struct AllowHost {
+        mesh: crate::access_gate::test_store::TestMesh,
+    }
+
+    impl AllowHost {
+        fn new() -> Self {
+            let mesh = crate::access_gate::test_store::TestMesh::new([0x52; 32], &[DEVICE, DEVICE_B]);
+            mesh.grant(DEVICE, tunlion_objects::Verb::Shell);
+            mesh.grant(DEVICE_B, tunlion_objects::Verb::Shell);
+            AllowHost { mesh }
+        }
+    }
 
     #[async_trait::async_trait]
     impl HostServices for AllowHost {
-        // The host facts the gate reads even on the allow path: inert answers,
-        // as `NoHost` gives, except that this host grants `shell`.
+        // A decision needs trusted time; the inert default (0) refuses.
+        fn now_secs(&self) -> u64 {
+            crate::access_store::now_utc_secs()
+        }
         fn settings_get_str(&self, key: &str) -> Option<String> {
             NoHost.settings_get_str(key)
         }
@@ -1054,26 +1051,11 @@ mod tests {
         fn fleet_rv_present(&self) -> bool {
             false
         }
-        fn now_secs(&self) -> u64 {
-            100
+        fn config_dir(&self) -> std::path::PathBuf {
+            self.mesh.dir.clone()
         }
-        fn device_allows(&self, _name: &str, _capability: &str) -> bool {
-            true
-        }
-        fn cert_revoked_for(&self, _device_pub: Option<&[u8; 32]>) -> bool {
-            false
-        }
-        fn device_capability_denied(&self, _name: &str, _capability: &str) -> bool {
-            false
-        }
-        fn principal_ceiling_for(&self, _name: &str) -> Option<Vec<String>> {
-            None
-        }
-        fn ceiling_covers_action(&self, _device_pub: Option<&[u8; 32]>, _action: &str) -> bool {
-            false
-        }
-        fn cap_gate_effective(&self, _gate: CapGate<'_>) -> cap::GateDecision {
-            cap::GateDecision::Allow
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+            Some(self.mesh.me)
         }
     }
 
@@ -1104,7 +1086,7 @@ mod tests {
             direct_route: "direct-quic".into(),
             established_at: None,
             peer_daemon: false,
-            identity_device_pub: Some(DEVICE),
+            identity_device_pub: Some(if verified_name == "phone-b" { DEVICE_B } else { DEVICE }),
             identity_user_pub: Some([3; 32]),
             identity_binding: BindingStrength::Proven,
             identity_state: cap::IdentityState::Resolved,
@@ -1117,7 +1099,7 @@ mod tests {
     async fn connection(t: Arc<CaptureTransport>, log: Arc<VecLog>) -> Conn {
         let (sio, _far) = filament_signal::Client::loopback().await.unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let host: Arc<dyn HostServices> = Arc::new(AllowHost);
+        let host: Arc<dyn HostServices> = Arc::new(AllowHost::new());
         let mut conn = Conn::for_command(
             filament_transport::TransportContext::default(),
             "http://127.0.0.1:9",
@@ -1377,7 +1359,6 @@ mod tests {
             &mut h.conn,
             pid.into(),
             frame,
-            &ShellPolicy::Granted,
             &None,
             &mut h.muxes,
             &mut h.bindings,
@@ -1450,7 +1431,6 @@ mod tests {
             &mut h.conn,
             PID.into(),
             &open_frame("client-1", false),
-            &ShellPolicy::Granted,
             &None,
             &mut h.muxes,
             &mut h.bindings,
@@ -1902,7 +1882,7 @@ mod tests {
 
         // A DIFFERENT exact session key naming the live sid is refused, and
         // neither the first shell nor its stream is closed.
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
         open(&mut h, &open_frame("client-2", false)).await;
 
@@ -2048,7 +2028,7 @@ mod tests {
         let mut h = harness(true).await;
         open(&mut h, &open_frame("client-1", false)).await;
         h.muxes[PID].drop_pty(SID).await; // natural-exit window: binding remains
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
 
         open(&mut h, &open_frame("client-2", false)).await;
@@ -2083,7 +2063,7 @@ mod tests {
             .entry(PID.into())
             .or_default()
             .insert(SID, SESSION.into());
-        const SESSION_B: &str = "phone\u{1}client-2";
+        const SESSION_B: &str = "0505050505050505050505050505050505050505050505050505050505050505\u{1}client-2";
         insert_live(&h, SESSION_B);
 
         open(&mut h, &open_frame("client-2", false)).await;
@@ -2107,7 +2087,7 @@ mod tests {
             fn end(&self) {}
         }
 
-        let mux = Mux::new(Arc::new(CaptureTransport::default()), Arc::new(AllowHost));
+        let mux = Mux::new(Arc::new(CaptureTransport::default()), Arc::new(AllowHost::new()));
         let sid = SID + 40;
         let _rx = mux.register_pty_stream(sid, SESSION.into()).await.unwrap();
         let (rtx, _rrx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
@@ -2130,7 +2110,7 @@ mod tests {
         open(&mut h, &open_frame("client-1", false)).await;
 
         add_link(&mut h, PID_B, "phone-b");
-        const SESSION_B: &str = "phone-b\u{1}client-1";
+        const SESSION_B: &str = "0606060606060606060606060606060606060606060606060606060606060606\u{1}client-1";
         insert_live(&h, SESSION_B);
         // Same raw client id AND same wire sid, but on another device's link:
         // the scoped keys differ, so neither map entry may be superseded.

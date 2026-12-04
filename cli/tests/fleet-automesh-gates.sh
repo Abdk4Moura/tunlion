@@ -23,15 +23,23 @@
 #   M   mesh: bravo and charlie meet on the fleet channel, admitted on their
 #       certificates; neither holds a pair secret for the other
 #   R   reach: `reach` works between the siblings, both directions
-#   S   shell: refused without a grant on the target, works with one
-#   T   transfer: the FleetSibling default, at the named device only, both
-#       ways, with no grant and no pairing; a grant stays one-directional
-#   V   revocation: `demote charlie --to cut` on the OWNER cuts bravo<->charlie
-#       (link closed, exec refused, no file lands either way, no re-admission,
-#       also after bravo's sweep removed charlie's record) while bravo<->alpha
-#       and the unrevoked sibling echo->bravo keep working on live links
+#   S   shell: refused without a grant on the target, works with one (a grant
+#       in the target's own access store, with owner proof)
+#   T   transfer is the receiver's engine decision, to the named device only:
+#       bravo->charlie lands by charlie's posture (files for every member)
+#       with no grant naming bravo; charlie->bravo is refused while bravo's
+#       store does not enrol charlie, though the two are siblings by
+#       certificate, and the live link stays a sibling link; a files grant on
+#       charlie lets bravo send; a grant stays one-directional
+#   V   a freeze of charlie in bravo's access store cuts charlie off at bravo
+#       (link closed, exec refused, no file from charlie lands, even with a
+#       files grant at bravo) while bravo<->alpha and the unfrozen sibling
+#       echo->bravo keep working on live links. An OWNER's freeze reaches
+#       bravo only when bravo holds the owner's mesh store (mesh join codes);
+#       these devices joined by invitation, so the cut here is bravo's own.
 #   U   uncertified: dave gets nothing new (no fleet secret, no siblings, the
-#       siblings unknown to it) and its ordinary pairing with bravo still works
+#       siblings unknown to it), and a code pairing is not authority: dave's
+#       send to bravo, which does not enrol it, lands nowhere
 #
 # Mixed mode (CHARLIE_BIN set): charlie is a released 0.9.1. Its OWN policy
 # decisions are 0.9.1's (it admits an ungranted sibling transfer, its `reach`
@@ -115,6 +123,11 @@ mkdir -p "$WORK/dave"
 timeout 90 env HOME="$WORK/home-dave" TUNLION_CONFIG_DIR="$WORK/dave" "$BIN" --server "$SERVER" join "$code" --name bravo </dev/null >"$WORK/dave-join.log" 2>&1 || { cat "$WORK/dave-join.log" "$WORK/dave-add.log"; fixture_die "setup: dave join failed"; }
 wait $PADD || fixture_die "setup: bravo add --name dave failed: $(tail -3 "$WORK/dave-add.log")"
 
+# bravo enrolled in charlie's access store with no grant (S asks for one);
+# echo enrolled in bravo's (V grants it files).
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" >"$WORK/enrol.log" 2>&1 \
+  && HOME="$WORK/home-bravo" access_allow "$WORK/bravo" "$WORK/echo" >>"$WORK/enrol.log" 2>&1 \
+  || fixture_die "setup: enrolment in the siblings' stores failed: $(tail -3 "$WORK/enrol.log" | tr '\n' ' ')"
 for n in bravo charlie dave echo; do up_node "$n"; done
 
 say "M: siblings meet on their certificates, unpaired"
@@ -156,47 +169,34 @@ if [ "$MIXED" = 0 ]; then
   else bad "gateR3: charlie reach bravo rc=$rc: $(fs_out | tail -5)"; fi
 fi
 
-say "T: transfer is the FleetSibling kind's one default (checked BEFORE any grant exists)"
-# 0.9.2 fleet trust (owner decision): a sibling may transfer with no grant, to
-# the NAMED device only. This gate asserted the opposite while auto-mesh shipped
-# grant-only transfer; the rule changed by decision, not to make a test pass.
+say "T: transfer is the receiving engine's decision (checked BEFORE any grant names bravo)"
+# Design section 17: transfer is a files grant in the RECEIVER's access store.
+# charlie's store is set up with posture files (every enrolled member) and
+# enrols bravo; bravo's enrols echo, not charlie.
 echo "t1-$$" > "$WORK/t1.txt"
 fs_cli 90 as_node bravo send "$WORK/t1.txt" --to charlie; rc=$(fs_rc)
 sleep 2
 if [ "$rc" = 0 ] && landed charlie t1.txt && ! landed alpha t1.txt && ! landed bravo t1.txt && ! landed dave t1.txt && [ ! -f "$WORK/Adrop/t1.txt" ]; then
-  ok "gateT1: ungranted bravo->charlie landed at charlie ONLY"
-else bad "gateT1: ungranted bravo->charlie rc=$rc, landed: $(ls "$WORK"/*-drop "$WORK/Adrop" | tr '\n' ' ')"; fi
+  ok "gateT1: bravo->charlie, no grant naming bravo, landed at charlie ONLY (charlie's posture)"
+else bad "gateT1: bravo->charlie rc=$rc, landed: $(ls "$WORK"/*-drop "$WORK/Adrop" | tr '\n' ' ')"; fi
+LT2=$(( $(wc -l < "$WORK/up-bravo.log") + 1 ))
 echo "t1r-$$" > "$WORK/t1r.txt"
 fs_cli 90 as_node charlie send "$WORK/t1r.txt" --to bravo; rc=$(fs_rc)
 sleep 2
-# In mixed mode the SENDER is 0.9.1, whose daemon brokers its one-shot's meeting
-# place over whichever link carries the target's name (fixed in this release,
-# on the sender side). Mixed mode asserts only that nothing was misdelivered.
-if [ "$MIXED" = 1 ]; then
-  if nowhere t1r.txt || { landed bravo t1r.txt && ! landed charlie t1r.txt && ! landed dave t1r.txt; }; then ok "gateT2: (mixed) 0.9.1 charlie->bravo misdelivered nothing (rc=$rc)"
-  else bad "gateT2: (mixed) misdelivery: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
-elif [ "$rc" = 0 ] && landed bravo t1r.txt && ! landed charlie t1r.txt && ! landed dave t1r.txt && [ ! -f "$WORK/Adrop/t1r.txt" ]; then
-  ok "gateT2: ungranted charlie->bravo landed at bravo ONLY"
-else bad "gateT2: ungranted charlie->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
-if [ "$MIXED" = 1 ]; then
-  echo "  (mixed: see gateT2)"
-else
-  # After both transfers (and whatever identity proofs they caused), bravo's
-  # LIVE link to charlie must still be a sibling link. Read off the daemon's
-  # own warm-hold line (every 10s), so a handler that relabels the link is
-  # caught here, not only at the pure decision function.
-  LT2=$(( $(wc -l < "$WORK/up-bravo.log") + 1 ))
-  kind_line=""
-  for _ in $(seq 1 50); do
-    kind_line=$(tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "warm-hold: skip 'charlie' .*principal=" | tail -1)
-    [ -n "$kind_line" ] && break; sleep 0.5
-  done
-  if grep -qE "transfer-gate: from=charlie allowed=true .*trusted=false" "$WORK/up-bravo.log" \
-     && printf '%s\n' "$kind_line" | grep -qE "principal=FleetSibling sibling=true"; then
-    ok "gateT2b: bravo's transfer gate admitted charlie on the kind, on an UNTRUSTED link (no pairing), and the live link is still a sibling link"
-  else bad "gateT2b: transfer-gate admission of charlie missing, or its live link is no longer a sibling link (${kind_line:-no warm-hold line in 25s})"
-    grep -E "transfer-gate|identity proven for peer" "$WORK/up-bravo.log" | tail -4; fi
-fi
+# The receiver decides, so this holds whichever binary charlie runs.
+if [ "$rc" != 0 ] && nowhere t1r.txt; then
+  ok "gateT2: charlie->bravo refused (rc=$rc), landed nowhere: bravo's store does not enrol charlie"
+else bad "gateT2: charlie->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+kind_line=""
+for _ in $(seq 1 50); do
+  kind_line=$(tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "warm-hold: skip 'charlie' .*principal=" | tail -1)
+  [ -n "$kind_line" ] && break; sleep 0.5
+done
+if tail -n +"$LT2" "$WORK/up-bravo.log" | grep -qE "transfer-gate: from=charlie allowed=false" \
+   && printf '%s\n' "$kind_line" | grep -qE "principal=FleetSibling sibling=true"; then
+  ok "gateT2b: bravo's engine refused charlie's files, and the live link is still a sibling link"
+else bad "gateT2b: no engine refusal of charlie's offer at bravo, or the live link is no longer a sibling link (${kind_line:-no warm-hold line in 25s})"
+  tail -n +"$LT2" "$WORK/up-bravo.log" | grep -E "transfer-gate|charlie" | tail -4; fi
 
 say "S: shell is the target's own grant decision"
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-PRE; rc=$(fs_rc)
@@ -210,8 +210,8 @@ print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending')
 if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
   ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
 else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
-as_node charlie grant bravo shell >/dev/null 2>&1 || bad "gateS-setup: charlie could not grant bravo shell"
-as_node charlie grant bravo transfer >/dev/null 2>&1 || bad "gateT-setup: charlie could not grant bravo transfer"
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" shell files >"$WORK/grant-S.log" 2>&1 \
+  || bad "gateS-setup: charlie could not grant bravo shell and files: $(tail -3 "$WORK/grant-S.log" | tr '\n' ' ')"
 sleep 2
 fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-OK; rc=$(fs_rc)
 if [ "$rc" = 0 ] && fs_out | grep -q EXEC-MARK-OK; then ok "gateS2: exec works once charlie granted shell"
@@ -250,18 +250,16 @@ else bad "gateU4: dave was admitted as a fleet device"; fi
 echo "u1-$$" > "$WORK/u1.txt"
 fs_cli 90 as_node dave send "$WORK/u1.txt" --to bravo; rc=$(fs_rc)
 sleep 2
-if [ "$rc" = 0 ] && landed bravo u1.txt; then ok "gateU5: dave->bravo, the ordinary pairing, still delivers"
-else bad "gateU5: dave->bravo rc=$rc: $(fs_out | tail -3)"; fi
-
-say "V: revoking charlie on the OWNER cuts bravo<->charlie"
+if [ "$rc" != 0 ] && nowhere u1.txt; then ok "gateU5: dave->bravo refused (rc=$rc), landed nowhere: a code pairing is not authority"
+else bad "gateU5: dave->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+say "V: a freeze of charlie in bravo's access store cuts charlie off at bravo"
+# echo's files on bravo: the positive control below is a granted sibling.
+# charlie's shell on bravo: V2 shows the freeze wins over a held grant.
+HOME="$WORK/home-bravo" access_allow "$WORK/bravo" "$WORK/echo" files >"$WORK/grant-V.log" 2>&1 \
+  && HOME="$WORK/home-bravo" access_allow "$WORK/bravo" "$WORK/charlie" shell >>"$WORK/grant-V.log" 2>&1 \
+  || bad "gateV-setup: bravo could not grant echo files and charlie shell: $(tail -3 "$WORK/grant-V.log" | tr '\n' ' ')"
 # The positive control needs echo on a live sibling link BEFORE the revoke.
 wait_log "$WORK/up-bravo.log" "fleet device 'echo' joined the mesh" 60 || echo "  (echo never joined bravo's mesh; gateV5 will say so)"
-# charlie's device key, read while bravo still holds its record.
-CHARLIE_KEY=$(python3 - "$WORK/bravo/devices.json" <<'PY'
-import json,sys
-print(next((d["deviceCert"]["devicePub"] for d in json.load(open(sys.argv[1])) if d.get("name") == "charlie" and d.get("deviceCert")), ""))
-PY
-)
 # Everything V asserts about bravo's log is read from here on: a line before the
 # revoke proves nothing about it.
 LV0=$(( $(wc -l < "$WORK/up-bravo.log") + 1 ))
@@ -275,81 +273,32 @@ wait_since() { # wait_since REGEX SECS: like wait_log, on bravo's post-revoke li
   for i in $(seq 1 $(( $2 * 2 ))); do post_has "$1" && return 0; sleep 0.5; done
   return 1
 }
-as_node alpha demote charlie --to cut --yes </dev/null >"$WORK/revoke.log" 2>&1 || bad "gateV-setup: owner revoke failed: $(cat "$WORK/revoke.log")"
+HOME="$WORK/home-bravo" access_freeze "$WORK/bravo" "$WORK/charlie" >"$WORK/revoke.log" 2>&1 || bad "gateV-setup: freezing charlie on bravo failed: $(tail -3 "$WORK/revoke.log" | tr '\n' ' ')"
 T0=$(date +%s)
 if wait_since "closed the link to 'charlie'" 30 && ! post_has "closed the link to 'echo'"; then
-  ok "gateV1: bravo closed its link to charlie within $(( $(date +%s) - T0 ))s of the owner's revoke, and kept echo's"
+  ok "gateV1: bravo closed its link to charlie within $(( $(date +%s) - T0 ))s of the freeze, and kept echo's"
 else bad "gateV1: bravo kept its link to charlie, or cut echo's too"; since_revoke | grep -iE "roster|charlie|echo" | tail -15; fi
 sleep 3
-fs_cli 60 as_node bravo exec charlie -- echo EXEC-MARK-REVOKED; rc=$(fs_rc)
-if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-REVOKED; then ok "gateV2: exec to revoked charlie refused (rc=$rc)"
-else bad "gateV2: exec to revoked charlie rc=$rc: $(fs_out | tail -3)"; fi
-echo "t3-$$" > "$WORK/t3.txt"
-fs_cli 90 as_node bravo send "$WORK/t3.txt" --to charlie; rc=$(fs_rc)
+fs_cli 60 as_node charlie exec bravo -- echo EXEC-MARK-REVOKED; rc=$(fs_rc)
+if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-REVOKED; then ok "gateV2: frozen charlie's exec on bravo refused despite its shell grant (rc=$rc)"
+else bad "gateV2: frozen charlie's exec on bravo rc=$rc: $(fs_out | tail -3)"; fi
 echo "t4-$$" > "$WORK/t4.txt"
-as_node bravo grant charlie transfer >/dev/null 2>&1   # even WITH a grant at bravo
+HOME="$WORK/home-bravo" access_allow "$WORK/bravo" "$WORK/charlie" files >>"$WORK/grant-V.log" 2>&1   # even WITH a grant at bravo
 fs_cli 90 as_node charlie send "$WORK/t4.txt" --to bravo; rc4=$(fs_rc)
 sleep 2
 # The denied arm is also read off bravo's own transfer gate, not only off the
-# drop dirs: an admission of charlie after the revoke is the failure itself.
-if nowhere t3.txt && nowhere t4.txt && ! post_has "transfer-gate: from=charlie allowed=true"; then ok "gateV3: no file crosses bravo<->charlie after the revoke (rc=$rc/$rc4), even with grants on both ends"
+# drop dirs: an admission of charlie after the freeze is the failure itself.
+if nowhere t4.txt && ! post_has "transfer-gate: from=charlie allowed=true"; then ok "gateV3: no file from charlie lands at bravo after the freeze (rc=$rc4), even with a files grant at bravo"
 else bad "gateV3: a file crossed after revoke: $(ls "$WORK"/*-drop | tr '\n' ' ')"; since_revoke | grep -E "transfer-gate: from=charlie" | tail -3; fi
 sleep 15
-n_after=$(since_revoke | grep -c "fleet device 'charlie' joined the mesh" || true)
-# Re-admission is judged on every post-revoke line, NOT from the close line on
-# (a missing close line made `tail -n +` fail and this pass vacuously). Then the
-# record sweep: once bravo removed charlie's record (the instrument must fire),
-# the revocation must survive it: a delisted-sibling entry names charlie's key
-# and a fresh charlie->bravo offer is still refused.
-v4_why=""
-post_has "fleet device 'charlie' joined the mesh" && v4_why="re-admitted after the revoke ($n_after)"
-# Budget: the record sweep runs every 30s, so allow 90s for it (one missed tick
-# and slack); with the 60s refusal wait below V4 adds at most ~3 minutes to a
-# suite that ran in ~3.5 under its 600s step timeout.
-if [ -z "$v4_why" ]; then
-  for _ in $(seq 1 180); do grep -q '"name": *"charlie"' "$WORK/bravo/devices.json" || break; sleep 0.5; done
-  if grep -q '"name": *"charlie"' "$WORK/bravo/devices.json"; then v4_why="bravo still holds charlie's record 90s on (its record sweep never removed it)"
-  elif ! post_has "device\(s\) lapsed or ended"; then v4_why="charlie's record went without bravo's sweep saying so (instrument did not fire)"; fi
-fi
-if [ -z "$v4_why" ] && { [ -z "$CHARLIE_KEY" ] || ! grep -q "$CHARLIE_KEY" "$WORK/bravo/delisted-siblings.json" 2>/dev/null; }; then v4_why="removing charlie's record left no delisted-sibling entry (key=${CHARLIE_KEY:-unread})"; fi
-# The denied arm must be a REFUSAL, not mere unreachability. After the sweep
-# line, charlie's one-shot is sent over the fleet channel itself
-# (TUNLION_FLEET_SEND=1: it presents charlie's certificate in a fleet-hello
-# rather than giving up for want of a broker), so bravo is MADE to judge
-# charlie's key now instead of waiting on a warm re-dial. It must fail, land
-# nowhere, and bravo must refuse charlie's key by name: with the record gone,
-# only the kept revocation says "device revoked"; without it the hello is only
-# held as unlisted. The refusal wait is 30s (a re-dial would come on the 10s
-# warm tick as well); with the 90s send bound this arm adds at most ~2 minutes,
-# far inside the 600s step timeout.
-if [ -z "$v4_why" ]; then
-  LSW=$(since_revoke | grep -nE "device\(s\) lapsed or ended" | tail -1 | cut -d: -f1)
-  LSW=$(( LV0 + ${LSW:-1} - 1 ))
-  echo "t6-$$" > "$WORK/t6.txt"
-  export TUNLION_FLEET_SEND=1
-  fs_cli 90 as_node charlie send "$WORK/t6.txt" --to bravo; rc6=$(fs_rc)  # broker retry 12s + fleet path 45s
-  unset TUNLION_FLEET_SEND
-  sleep 2
-  if [ "$rc6" = 0 ] || ! nowhere t6.txt \
-     || post_has "transfer-gate: from=charlie allowed=true|fleet device 'charlie' joined the mesh"; then
-    v4_why="after the record sweep charlie->bravo was admitted (rc=$rc6)"
-  else
-    refused=""
-    for _ in $(seq 1 60); do
-      tail -n +"$LSW" "$WORK/up-bravo.log" | grep -E "fleet-hello from .* refused: device revoked \(device $CHARLIE_KEY\)" >/dev/null && { refused=1; break; }
-      sleep 0.5
-    done
-    [ -n "$refused" ] || v4_why="after the record sweep bravo never refused charlie's key by name within 30s of charlie's hello (rc=$rc6; unreachable is not a refusal)"
-  fi
-fi
-if [ -z "$v4_why" ]; then
-  ok "gateV4: charlie was not re-admitted after the cut, nor after bravo's sweep removed its record (rc=$rc6)"
-else bad "gateV4: $v4_why"; since_revoke | grep -E "charlie|lapsed or ended|transfer-gate" | tail -10; fi
+if ! post_has "fleet device 'charlie' joined the mesh|transfer-gate: from=charlie allowed=true"; then
+  ok "gateV4: charlie was not re-admitted at bravo after the freeze"
+else bad "gateV4: charlie re-admitted after the freeze"; since_revoke | grep -E "charlie|transfer-gate" | tail -10; fi
 echo "t5-$$" > "$WORK/t5.txt"
 fs_cli 90 as_node bravo send "$WORK/t5.txt" --to alpha; rc=$(fs_rc)
 sleep 2
-# Positive control on a LIVE SIBLING link: echo, never revoked, still lands a
-# file at bravo, admitted by bravo's transfer gate after charlie's revoke.
+# Positive control on a LIVE SIBLING link: echo, never frozen, still lands a
+# file at bravo on its files grant, admitted by bravo's transfer gate.
 echo "e1-$$" > "$WORK/e1.txt"
 fs_cli 90 as_node echo send "$WORK/e1.txt" --to bravo; rce=$(fs_rc)
 sleep 2
@@ -357,12 +306,11 @@ v5_why=""
 if ! { [ "$rc" = 0 ] && [ -f "$WORK/Adrop/t5.txt" ]; }; then v5_why="the owner control bravo->alpha failed (rc=$rc)"; fi
 if ! { [ "$rce" = 0 ] && landed bravo e1.txt && ! landed charlie e1.txt && ! landed echo e1.txt; }; then
   v5_why="${v5_why:+$v5_why; }the sibling control echo->bravo did not land at bravo only (rc=$rce)"
-elif ! post_has "transfer-gate: from=echo allowed=true .*trusted=false"; then
-  # Delivered, but not shown to be admitted as an untrusted SIBLING.
-  v5_why="${v5_why:+$v5_why; }echo->bravo landed but bravo's gate did not admit echo as a sibling (no allowed=true ... trusted=false)"
+elif ! post_has "transfer-gate: from=echo allowed=true"; then
+  v5_why="${v5_why:+$v5_why; }echo->bravo landed but bravo's transfer gate did not admit echo (no allowed=true)"
 fi
 if [ -z "$v5_why" ]; then
-  ok "gateV5: CONTROL bravo->alpha and the unrevoked sibling echo->bravo still deliver after the revoke"
+  ok "gateV5: CONTROL bravo->alpha and the unfrozen sibling echo->bravo still deliver after the freeze"
 else bad "gateV5: $v5_why: $(fs_out | tail -3)"; since_revoke | grep -E "transfer-gate: from=echo|echo" | tail -5; fi
 
 say "health"

@@ -27,12 +27,6 @@ pub(crate) fn store() -> DeviceStore {
     DeviceStore::open(crate::platform::Paths::config_dir())
 }
 
-/// The same store with this process's owner key attached, for the two
-/// owner-signed capability operations. A device without an owner key gets the
-/// same fail-closed empty result it always did.
-pub(crate) fn store_with_owner() -> DeviceStore {
-    store().with_owner_pub(crate::fleet::my_owner_pub())
-}
 
 /// Map the library's typed corrupt-store error to the CLI's exit kind, so a
 /// damaged `devices.json` is still exit 2 / `corrupt_state`, not a generic

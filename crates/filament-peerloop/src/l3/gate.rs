@@ -7,18 +7,10 @@
 //! they decide from: the peers on the overlay, this host's live interface
 //! addresses, and the host's access inputs.
 //!
-//! Until the signed object store lands (design-access.md, step 3) the engine's
-//! objects are derived here from what the daemon already knows, in one place
-//! ([`View::build`]):
-//!   - an owner-enrolled fleet device is an `Enrol` by owner proof; a device
-//!     that joined by an invitation is a key-joined member; any other peer is
-//!     an outsider this device paired;
-//!   - an `expose`d port is a published service, granted to the peers its
-//!     allowlist names (every peer when it names none);
-//!   - each `advertise-routes` prefix is a route grant to Everyone (the
-//!     devices enrolled with owner proof);
-//!   - the `explicit-only` setting is the device's local switch, and owner
-//!     devices default to it.
+//! The engine's inputs come from this device's verified access store
+//! ([`View::build`]). With no store, or no readable device key, the view holds
+//! no objects and every packet that needs a decision is dropped: the overlay
+//! fails closed exactly as the daemon gates do.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -27,13 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tunlion_access::filter::{self, Conntrack, Drop, Own};
-use tunlion_access::{
-    packet, Ask, Engine, Grant, GrantVerb, Grantee, Interfaces, Local, Object, Ports, Prefix, Signer, Target,
-    World, FOREVER,
-};
+use tunlion_access::{packet, Ask, Engine, Interfaces, Local, Object, Ports, Prefix, World};
 
 use crate::access_store::{self, LocalState};
-pub use crate::conn::PeerRelation;
 
 /// The host facts the gate reads, refreshed every few seconds.
 #[derive(Clone, Debug, Default)]
@@ -47,35 +35,18 @@ pub struct HostAccess {
     pub local: LocalState,
     /// Current UTC epoch seconds (combined with `time_floor`).
     pub now_utc: u64,
-    /// Pre-migration inputs (used only when `store` is `None`, until Step 4
-    /// `tl setup` migrates existing hosts and deletes them).
-    pub in_fleet: bool,
-    /// This device holds the owner key.
-    pub owner_device: bool,
-    /// The `explicit-only` setting; `None` takes the default.
-    pub explicit_only: Option<bool>,
-    /// `expose`d ports and their peer allowlists (`None`: every peer).
-    pub exposed: Vec<(u16, Option<Vec<String>>)>,
-    /// `advertise-routes` prefixes.
-    pub advertised: Vec<String>,
 }
 
-const ME: &str = "@self";
-const OWNER: &str = "@owner";
-const LEGACY_KEY: &str = "@invitation";
-
 struct Peer {
-    /// The sanitized petname, as `expose --peer` names it.
+    /// The sanitized petname, for the drop report.
     name: String,
     addrs: Vec<IpAddr>,
-    relation: PeerRelation,
     device_key: Option<[u8; 32]>,
 }
 
 /// The engine's inputs, rebuilt whenever a peer or a host fact changes.
 struct View {
     self_id: String,
-    store_backed: bool,
     objects: Vec<Object>,
     world: World,
     local: BTreeMap<String, Local>,
@@ -85,6 +56,9 @@ struct View {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Port(u16),
+    /// A port on localhost: one of our loopback addresses, or a port our
+    /// overlay address relays there (rule 6 excludes localhost).
+    LoopbackPort(u16),
     Route(IpAddr),
 }
 
@@ -100,6 +74,8 @@ struct State {
     cache: HashMap<(String, Key), bool>,
     ct: Conntrack<String>,
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
+    /// The `access_gate::relayed_generation` that `own.relayed` was read at.
+    relayed_gen: Option<u64>,
 }
 
 pub struct Gate {
@@ -108,182 +84,77 @@ pub struct Gate {
 }
 
 impl View {
-    fn build(st: &State, now_mono: i64) -> View {
-        if let Some(store) = &st.host.store {
-            let Some(self_key) = st.host.self_key else {
-                // Present store with unreadable local key fails closed rather
-                // than falling back to legacy host inputs.
-                return View {
-                    self_id: String::new(),
-                    store_backed: true,
-                    objects: Vec::new(),
-                    world: World {
-                        own_mesh: String::new(),
-                        owner_devices: Default::default(),
-                        held_on: Default::default(),
-                        device_groups: Default::default(),
-                        listening: Default::default(),
-                        interfaces: Default::default(),
-                        overlays: st.own.overlays.clone(),
-                        window: 0,
-                    },
-                    local: BTreeMap::new(),
-                    now: 0,
-                };
-            };
-            let self_id = access_store::device_id(&self_key);
-            let now = access_store::effective_now(
-                st.host.now_utc,
-                store,
-                Some(&self_key),
-                &st.host.local,
-            );
-            let listening = [(self_id.clone(), Ports::Any)].into();
-            let interfaces = [(
-                self_id.clone(),
-                Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() },
-            )]
-            .into();
-            let mut b = access_store::bridge_store(
-                store,
-                Some(&self_key),
-                &st.host.local,
-                listening,
-                interfaces,
-                st.own.overlays.clone(),
-                now,
-            );
-            if now == 0 {
-                // Neither RTC nor trusted store floor is available: keep
-                // outsiders fail-closed without mixing uptime and UTC epochs.
-                if let Some(local) = b.local.get_mut(&self_id) {
-                    local.last_heard = -(b.world.window.saturating_add(1));
-                }
-            }
-            return View {
-                self_id,
-                store_backed: true,
-                objects: b.objects,
-                world: b.world,
-                local: b.local,
-                now: now.min(i64::MAX as u64) as i64,
-            };
+    /// No store, or a store without a readable device key: no objects, so the
+    /// engine allows nothing that needs a decision.
+    fn fail_closed(st: &State) -> View {
+        View {
+            self_id: String::new(),
+            objects: Vec::new(),
+            world: World {
+                own_mesh: String::new(),
+                owner_devices: Default::default(),
+                held_on: Default::default(),
+                device_groups: Default::default(),
+                listening: Default::default(),
+                interfaces: Default::default(),
+                overlays: st.own.overlays.clone(),
+                window: 0,
+            },
+            local: BTreeMap::new(),
+            now: 0,
         }
-        Self::build_legacy(st, now_mono)
     }
 
-    fn build_legacy(st: &State, now: i64) -> View {
-        let owner = Signer::Credential(OWNER.into());
-        let me = Signer::Device(ME.into());
-        let mut objects = vec![
-            Object::Genesis { cred: OWNER.into(), rank: 2, phrase: false },
-            Object::Mesh { until: FOREVER, signer: owner.clone() },
-        ];
-        let in_fleet = st.host.in_fleet;
-        if in_fleet {
-            objects.push(Object::Enrol { device: ME.into(), until: FOREVER, signer: owner.clone() });
-        }
-        let mut key = false;
-        let mut pids: Vec<&String> = st.peers.keys().collect();
-        pids.sort();
-        for pid in &pids {
-            let p = &st.peers[*pid];
-            match (p.relation, in_fleet) {
-                (PeerRelation::Member, true) => {
-                    objects.push(Object::Enrol { device: (*pid).clone(), until: FOREVER, signer: owner.clone() })
-                }
-                (PeerRelation::KeyJoined, true) => {
-                    if !key {
-                        key = true;
-                        objects.push(Object::AuthKey {
-                            key_id: LEGACY_KEY.into(),
-                            groups: vec![],
-                            uses: None,
-                            expires: FOREVER,
-                            ephemeral: false,
-                            public: LEGACY_KEY.into(),
-                            signer: owner.clone(),
-                        });
-                    }
-                    objects.push(Object::Redeem {
-                        key_id: LEGACY_KEY.into(),
-                        device: (*pid).clone(),
-                        nonce: 0,
-                        at: 0,
-                        signed_by: Some(LEGACY_KEY.into()),
-                        recorder: ME.into(),
-                    });
-                }
-                _ => objects.push(Object::Pair {
-                    target: ME.into(),
-                    subject: (*pid).clone(),
-                    until: FOREVER,
-                    introduced_by: None,
-                    signer: me.clone(),
-                }),
-            }
-        }
-        for (port, allow) in &st.host.exposed {
-            let service = format!("port-{port}");
-            objects.push(Object::Publish { device: ME.into(), service: service.clone(), port: *port, signer: me.clone() });
-            for pid in &pids {
-                let named = match allow {
-                    Some(list) if !list.is_empty() => list.iter().any(|n| crate::mesh::sanitize_host(n) == st.peers[*pid].name),
-                    _ => true,
-                };
-                if named {
-                    objects.push(Object::Grant(Grant {
-                        from: Grantee::Device((*pid).clone()),
-                        verb: GrantVerb::Connect,
-                        target: Target::Service(ME.into(), service.clone()),
-                        until: FOREVER,
-                        signer: me.clone(),
-                    }));
-                }
-            }
-        }
-        for prefix in st.host.advertised.iter().filter_map(|p| p.parse::<Prefix>().ok()) {
-            objects.push(Object::Grant(Grant {
-                from: Grantee::All,
-                verb: GrantVerb::Route(prefix),
-                target: Target::Device(ME.into()),
-                until: FOREVER,
-                signer: me.clone(),
-            }));
-        }
-        let world = World {
-            own_mesh: "fleet".into(),
-            owner_devices: if st.host.owner_device { [ME.to_string()].into() } else { Default::default() },
-            held_on: Default::default(),
-            device_groups: Default::default(),
-            // The host's own stack answers for ports nothing listens on.
-            listening: [(ME.to_string(), Ports::Any)].into(),
-            interfaces: [(ME.to_string(), Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() })].into(),
-            overlays: st.own.overlays.clone(),
-            window: 24 * 3600,
+    fn build(st: &State) -> View {
+        let (Some(store), Some(self_key)) = (&st.host.store, st.host.self_key) else {
+            return Self::fail_closed(st);
         };
-        // Nothing yet tells this device when it last heard from its mesh (that
-        // arrives with gossip, step 3), so it never pauses outsiders here.
-        let local = [(
-            ME.to_string(),
-            Local { last_heard: now, explicit_only: st.host.explicit_only, ..Local::default() },
+        let self_id = access_store::device_id(&self_key);
+        let engine_now =
+            crate::access_gate::engine_now(st.host.now_utc, store, Some(&self_key), &st.host.local);
+        let now = engine_now.unwrap_or(0);
+        let listening = [(self_id.clone(), Ports::Any)].into();
+        let interfaces = [(
+            self_id.clone(),
+            Interfaces { addrs: st.own.addrs.clone(), subnets: st.subnets.clone() },
         )]
         .into();
-        View { self_id: ME.to_string(), store_backed: false, objects, world, local, now }
+        let mut b = access_store::bridge_store(
+            store,
+            Some(&self_key),
+            &st.host.local,
+            listening,
+            interfaces,
+            st.own.overlays.clone(),
+            now,
+        );
+        if engine_now.is_none() {
+            // Neither RTC nor trusted store floor is available: nothing
+            // time-bound can be judged, so the view allows nothing (the same
+            // rule as access_gate::decide_in).
+            b.objects.clear();
+        }
+        View {
+            self_id,
+            objects: b.objects,
+            world: b.world,
+            local: b.local,
+            now: now.min(i64::MAX as u64) as i64,
+        }
     }
 
-    fn decide(&self, pid: &str, peer_key: Option<[u8; 32]>, key: Key) -> bool {
-        let subject = if self.store_backed {
-            let Some(dk) = peer_key else {
-                return false;
-            };
-            access_store::device_id(&dk)
-        } else {
-            pid.to_string()
+    fn decide(&self, peer_key: Option<[u8; 32]>, key: Key) -> bool {
+        let Some(dk) = peer_key else {
+            return false;
         };
+        if self.self_id.is_empty() {
+            return false;
+        }
+        let subject = access_store::device_id(&dk);
         let e = Engine::new(&self.objects, &self.local, &self.world, self.now);
         match key {
             Key::Port(p) => e.port_allowed(&self.self_id, &subject, p).0,
+            Key::LoopbackPort(p) => e.decide(&self.self_id, &subject, &Ask::Connect(tunlion_access::Service::Loopback(p))).0,
             Key::Route(a) => e.decide(&self.self_id, &subject, &Ask::Route(a)).0,
         }
     }
@@ -302,12 +173,13 @@ impl Gate {
             state: Mutex::new(State {
                 peers: HashMap::new(),
                 host: HostAccess::default(),
-                own: Own { addrs: overlay, overlays },
+                own: Own { addrs: overlay, overlays, relayed: Vec::new() },
                 subnets: Vec::new(),
                 view: None,
                 cache: HashMap::new(),
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
+                relayed_gen: None,
             }),
         }
     }
@@ -330,25 +202,11 @@ impl Gate {
         pid: &str,
         name: &str,
         addrs: Vec<IpAddr>,
-        relation: PeerRelation,
         device_key: Option<[u8; 32]>,
     ) {
         let mut st = self.lock();
-        st.peers.insert(
-            pid.to_string(),
-            Peer { name: crate::mesh::sanitize_host(name), addrs, relation, device_key },
-        );
+        st.peers.insert(pid.to_string(), Peer { name: crate::mesh::sanitize_host(name), addrs, device_key });
         Self::invalidate(&mut st);
-    }
-
-    pub fn set_relation(&self, pid: &str, relation: PeerRelation) {
-        let mut st = self.lock();
-        if let Some(p) = st.peers.get_mut(pid) {
-            if p.relation != relation {
-                p.relation = relation;
-                Self::invalidate(&mut st);
-            }
-        }
     }
 
     pub fn rename(&self, pid: &str, name: &str) {
@@ -393,6 +251,13 @@ impl Gate {
         let now = self.secs();
         let mut guard = self.lock();
         let st = &mut *guard;
+        // The relayed ports change the question, never a cached answer: the
+        // cache is keyed by the question.
+        let gen = crate::access_gate::relayed_generation();
+        if st.relayed_gen != Some(gen) {
+            st.own.relayed = crate::access_gate::relayed_ports();
+            st.relayed_gen = Some(gen);
+        }
         let verdict = match packet::parse(pkt) {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
@@ -401,7 +266,7 @@ impl Gate {
                     let peer_addrs = peer.addrs.clone();
                     let peer_key = peer.device_key;
                     if st.view.is_none() {
-                        st.view = Some(View::build(st, now as i64));
+                        st.view = Some(View::build(st));
                     }
                     let view = st.view.as_ref().expect("built above");
                     if st.cache.len() > CACHE_MAX {
@@ -412,7 +277,7 @@ impl Gate {
                         *cache
                             .borrow_mut()
                             .entry((pid.to_string(), k))
-                            .or_insert_with(|| view.decide(pid, peer_key, k))
+                            .or_insert_with(|| view.decide(peer_key, k))
                     };
                     let v = filter::check(
                         &pid.to_string(),
@@ -421,7 +286,7 @@ impl Gate {
                         &st.ct,
                         &st.own,
                         now,
-                        |port| ask(Key::Port(port)),
+                        |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
                         |a| ask(Key::Route(a)),
                     );
                     st.cache = cache.into_inner();
@@ -518,11 +383,91 @@ mod tests {
     const ME4: &str = "198.18.0.2";
     const PEER4: &str = "198.18.0.7";
 
-    fn gate(host: HostAccess, relation: PeerRelation) -> Gate {
-        let g = Gate::new(vec![a(ME4)]);
-        g.refresh(host, (vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
-        g.peer_up("pid1", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], relation, None);
-        g
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tunlion_objects::{
+        owner_fingerprint, CredKind, Credential, Grant as OGrant, GrantVerb as OVerb, Grantee as OGrantee,
+        Object as OObject, Prefix as ObjPrefix, PublicKey, Signed, Store, Target as OTarget,
+    };
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    use tunlion_owner_proof::OwnerVerifier;
+
+    fn gen_kp() -> (Ed25519KeyPair, [u8; 32]) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pk)
+    }
+
+    /// A mesh whose phrase enrolled this device (`me`), with this device's
+    /// own signing key for device-layer objects (publish, pair, grants here).
+    struct Mesh {
+        phrase: RecoveryPhrase,
+        me_kp: Ed25519KeyPair,
+        me: [u8; 32],
+        store: Store,
+    }
+
+    impl Mesh {
+        fn new() -> Mesh {
+            let phrase = RecoveryPhrase::generate().unwrap();
+            let (me_kp, me) = gen_kp();
+            let mut m = Mesh { store: Store::new(owner_fingerprint(&phrase.signing_key().public_key())), phrase, me_kp, me };
+            let cred = Credential {
+                kind: CredKind::Phrase,
+                key: m.phrase.signing_key().public_key(),
+                label: "paper".into(),
+                held_on: None,
+            };
+            m.owner(OObject::Genesis { cred });
+            m.owner(OObject::Mesh { window: 3600, until: None });
+            m.owner(OObject::Enrol { device: me, until: None });
+            m
+        }
+        fn owner(&mut self, obj: OObject) {
+            let sk = self.phrase.signing_key();
+            let bytes = Signed::sign(obj, sk.public_key(), |m| sk.sign(m).to_vec()).encode();
+            self.store.insert(&bytes, &OwnerVerifier::tunlion()).unwrap();
+        }
+        fn here(&mut self, obj: OObject) {
+            let bytes =
+                Signed::sign(obj, PublicKey::ed25519(self.me), |m| self.me_kp.sign(m).as_ref().to_vec()).encode();
+            self.store.insert(&bytes, &OwnerVerifier::tunlion()).unwrap();
+        }
+        fn publish(&mut self, port: u16) {
+            self.here(OObject::Publish { service: "web".into(), port });
+        }
+        fn connect(&mut self, to: OGrantee) {
+            self.here(OObject::Grant(OGrant {
+                from: to,
+                verb: OVerb::Connect,
+                target: OTarget::Service(self.me, "web".into()),
+                until: None,
+            }));
+        }
+        fn route(&mut self, cidr: &str, len: u8) {
+            let prefix = ObjPrefix::new(cidr.parse().unwrap(), len).unwrap();
+            self.here(OObject::Grant(OGrant {
+                from: OGrantee::All,
+                verb: OVerb::Route(prefix),
+                target: OTarget::Device(self.me),
+                until: None,
+            }));
+        }
+        /// A gate over this store (heard from the mesh just now), with one
+        /// peer `pid1` named laptop holding `peer`.
+        fn gate(&self, explicit_only: Option<bool>, peer: [u8; 32]) -> Gate {
+            let g = Gate::new(vec![a(ME4)]);
+            let host = HostAccess {
+                self_key: Some(self.me),
+                store: Some(Arc::new(self.store.clone())),
+                local: LocalState { last_heard: 2000, explicit_only, ..Default::default() },
+                now_utc: 2500,
+            };
+            g.refresh(host, (vec![a(ME4), a("192.168.1.9"), a("127.0.0.1")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
+            g.peer_up("pid1", "laptop", vec![a(PEER4), a("fdf1:1af7:c30d::7")], Some(peer));
+            g
+        }
     }
 
     fn syn(dport: u16) -> Vec<u8> {
@@ -530,9 +475,13 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_peer_reaches_only_exposed_ports() {
-        let host = HostAccess { in_fleet: true, exposed: vec![(8080, None)], ..Default::default() };
-        let g = gate(host, PeerRelation::Paired);
+    fn a_paired_peer_reaches_only_published_and_granted_ports() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.connect(OGrantee::Device(out));
+        let g = m.gate(None, out);
         assert!(g.inbound("pid1", &syn(8080)));
         assert!(!g.inbound("pid1", &syn(22)));
         assert!(!g.inbound("pid1", &build::tcp(a(PEER4), 40000, a("192.168.1.9"), 22)), "a LAN address is ours too");
@@ -540,37 +489,45 @@ mod tests {
     }
 
     #[test]
-    fn a_fleet_member_reaches_listeners_unless_the_device_is_explicit_only() {
-        let host = HostAccess { in_fleet: true, ..Default::default() };
-        assert!(gate(host.clone(), PeerRelation::Member).inbound("pid1", &syn(22)));
-        let owner = HostAccess { owner_device: true, ..host.clone() };
-        assert!(!gate(owner.clone(), PeerRelation::Member).inbound("pid1", &syn(22)), "owner devices default to explicit");
-        let opened = HostAccess { explicit_only: Some(false), ..owner };
-        assert!(gate(opened, PeerRelation::Member).inbound("pid1", &syn(22)));
-        assert!(!gate(host, PeerRelation::KeyJoined).inbound("pid1", &syn(22)), "key-joined peers are explicit-only");
+    fn an_enrolled_device_reaches_listeners_unless_this_device_is_explicit_only() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        assert!(m.gate(Some(false), mem).inbound("pid1", &syn(22)));
+        assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
+        let (_, stranger) = gen_kp();
+        assert!(!m.gate(Some(false), stranger).inbound("pid1", &syn(22)), "an unknown key reaches nothing");
     }
 
     #[test]
-    fn the_expose_allowlist_names_who_may_connect() {
-        let host = HostAccess { in_fleet: true, exposed: vec![(8080, Some(vec!["other".into()]))], ..Default::default() };
-        let g = gate(host.clone(), PeerRelation::Paired);
-        assert!(!g.inbound("pid1", &syn(8080)));
-        let host = HostAccess { exposed: vec![(8080, Some(vec!["laptop".into()]))], ..host };
-        assert!(gate(host, PeerRelation::Paired).inbound("pid1", &syn(8080)));
+    fn a_connect_grant_names_who_may_connect() {
+        let mut m = Mesh::new();
+        let (_, out) = gen_kp();
+        let (_, other) = gen_kp();
+        m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.publish(8080);
+        m.connect(OGrantee::Device(other));
+        assert!(!m.gate(None, out).inbound("pid1", &syn(8080)));
+        m.connect(OGrantee::Device(out));
+        assert!(m.gate(None, out).inbound("pid1", &syn(8080)));
     }
 
     #[test]
-    fn routes_need_a_member_and_an_advertised_prefix_and_never_reach_our_addresses() {
-        let host = HostAccess { in_fleet: true, advertised: vec!["10.66.0.0/24".into()], ..Default::default() };
+    fn routes_need_an_enrolled_device_and_a_route_grant_and_never_reach_our_addresses() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        let (_, out) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        m.here(OObject::Pair { subject: out, until: None, introduced_by: None });
+        m.route("10.66.0.0", 24);
         let to = |d: &str| build::tcp(a(PEER4), 40000, a(d), 80);
-        let g = gate(host.clone(), PeerRelation::Member);
+        let g = m.gate(None, mem);
         assert!(g.inbound("pid1", &to("10.66.0.5")));
         assert!(!g.inbound("pid1", &to("10.67.0.5")));
         assert!(!g.inbound("pid1", &to("198.18.0.9")), "another overlay address");
-        let g = gate(host.clone(), PeerRelation::Paired);
-        assert!(!g.inbound("pid1", &to("10.66.0.5")), "outsiders route nothing");
-        let wide = HostAccess { advertised: vec!["0.0.0.0/0".into()], ..host };
-        let g = gate(wide, PeerRelation::Member);
+        assert!(!m.gate(None, out).inbound("pid1", &to("10.66.0.5")), "outsiders route nothing");
+        m.route("0.0.0.0", 0);
+        let g = m.gate(None, mem);
         assert!(g.inbound("pid1", &to("8.8.8.8")));
         assert!(!g.inbound("pid1", &to("192.168.1.255")), "a subnet broadcast");
         assert!(!g.inbound("pid1", &to("224.0.0.251")));
@@ -578,8 +535,10 @@ mod tests {
 
     #[test]
     fn spoofed_sources_drop_and_our_own_flows_return() {
-        let host = HostAccess { in_fleet: true, owner_device: true, ..Default::default() };
-        let g = gate(host, PeerRelation::Member);
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        let g = m.gate(Some(true), mem);
         assert!(!g.inbound("pid1", &build::tcp(a("8.8.8.8"), 443, a(ME4), 50000)));
         g.outbound("pid1", &build::tcp(a(ME4), 50000, a("8.8.8.8"), 443));
         assert!(g.inbound("pid1", &build::tcp(a("8.8.8.8"), 443, a(ME4), 50000)));
@@ -590,6 +549,23 @@ mod tests {
         let r = g.report();
         assert_eq!(r["drops"]["laptop"]["source"], 1);
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
+    }
+
+    /// No access store: the overlay builds no rules of its own. A peer that
+    /// proved a key (a fleet member under the old rules) is dropped on 22,
+    /// on a route, and anywhere else that needs a decision.
+    #[test]
+    fn no_store_drops_every_peer_even_a_proven_member() {
+        let (_, mem) = gen_kp();
+        let (_, me) = gen_kp();
+        let g = Gate::new(vec![a(ME4)]);
+        let host = HostAccess { self_key: Some(me), store: None, local: LocalState::default(), now_utc: 2500 };
+        g.refresh(host, (vec![a(ME4), a("192.168.1.9")], vec!["192.168.1.0/24".parse().unwrap()]), &[a(ME4)]);
+        g.peer_up("mem", "member", vec![a(PEER4)], Some(mem));
+        assert!(!g.inbound("mem", &syn(22)));
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("192.168.1.9"), 8080)));
+        assert_eq!(g.report()["drops"]["member"]["port"], 2);
     }
 
     #[test]
@@ -753,10 +729,10 @@ mod tests {
             vec!["192.168.1.0/24".parse().unwrap()],
         );
         g.refresh(host.clone(), ifaces.clone(), &[a(ME4)]);
-        g.peer_up("mem", "member", vec![a(PEER4)], PeerRelation::Member, Some(mem_dev));
-        g.peer_up("ci", "runner", vec![a("198.18.0.8")], PeerRelation::KeyJoined, Some(ci_dev));
-        g.peer_up("out", "guest", vec![a("198.18.0.9")], PeerRelation::Paired, Some(out_dev));
-        g.peer_up("nokey", "nokey", vec![a("198.18.0.10")], PeerRelation::Paired, None);
+        g.peer_up("mem", "member", vec![a(PEER4)], Some(mem_dev));
+        g.peer_up("ci", "runner", vec![a("198.18.0.8")], Some(ci_dev));
+        g.peer_up("out", "guest", vec![a("198.18.0.9")], Some(out_dev));
+        g.peer_up("nokey", "nokey", vec![a("198.18.0.10")], None);
 
         // Owner-enrolled member reaches LAN port 22 and granted route 10.66.0.5.
         assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
@@ -792,17 +768,15 @@ mod tests {
             HostAccess {
                 self_key: None,
                 store: Some(Arc::new(store)),
-                in_fleet: true,
-                exposed: [(8096, None)].into_iter().collect(),
                 ..Default::default()
             },
             ifaces,
             &[a(ME4)],
         );
-        g_nokey.peer_up("mem", "member", vec![a(PEER4)], PeerRelation::Member, Some(mem_dev));
+        g_nokey.peer_up("mem", "member", vec![a(PEER4)], Some(mem_dev));
         assert!(
             !g_nokey.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8096)),
-            "present store without self_key must fail closed, never fall back to legacy"
+            "present store without self_key must fail closed"
         );
     }
 }

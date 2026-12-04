@@ -424,7 +424,7 @@ pub struct Link {
     /// only; never the fleet shared RV). A live binding makes the link the pair
     /// at adoption (`adopt_direct`).
     pub lan_binding: Option<LanBinding>,
-    /// The devices.json PETNAME this link proved as (the cap-store key). Set on a
+    /// The devices.json PETNAME this link proved as. Set on a
     /// verified `pair-proof` (WebRTC) or at birth for a direct link (already
     /// identity-bound). `None` until proven. Capability lookups (e.g. the `shell`
     /// gate) MUST key on this, NOT on `name` (a presence display string that may
@@ -548,12 +548,10 @@ impl Link {
     /// delegated principal with an empty ceiling and expiry zero.
     /// Admit a same-owner FLEET device: identity proven, no ceiling, not owner.
     ///
-    /// Deliberately NOT `admit_delegated`. That pins an auth-key ceiling, and the
-    /// ceiling check is unconditional and purely restrictive, so the empty
-    /// ceiling a sibling starts with denied everything before the fleet policy
-    /// was consulted. `trusted` stays false here for the same reason it does
-    /// there: binding=Proven is what authorizes, and `trusted` leaks into the
-    /// legacy_ok gates.
+    /// Deliberately NOT `admit_delegated`, which records an invitation
+    /// ceiling. `trusted` stays false: it is the pair-proof flag, and a fleet
+    /// link holds no pair secret. What the device may do is the access
+    /// engine's decision over its proven key.
     pub fn admit_fleet(&mut self, owner_pub: [u8; 32], device_pub: [u8; 32], expires: u64) {
         self.identity_user_pub = Some(owner_pub);
         self.identity_device_pub = Some(device_pub);
@@ -584,19 +582,6 @@ impl Link {
         matches!(&self.principal_kind, PrincipalKind::FleetSibling) && !self.trusted
     }
 
-    /// How this peer stands with us, for the overlay's inbound gate: a fleet
-    /// device enrolled with owner proof, a device that joined with an
-    /// invitation, or a peer we paired.
-    pub fn l3_relation(&self) -> PeerRelation {
-        if self.fleet_proven() {
-            PeerRelation::Member
-        } else if matches!(&self.principal_kind, PrincipalKind::Delegated { .. }) {
-            PeerRelation::KeyJoined
-        } else {
-            PeerRelation::Paired
-        }
-    }
-
     pub fn fleet_proven(&self) -> bool {
         // The rule lives in the crate (written once, shared with
         // `shell_gate::fleet_link_proven`); this is only the field extraction.
@@ -616,33 +601,17 @@ impl Link {
         caps: Vec<String>,
     ) {
         // A delegated principal acts UNDER the owner's user identity (the auth
-        // key issuer), so it presents user_pub = owner_pub. evaluate()'s owner
-        // shortcut then authorizes, but ONLY after the auth-key caps ceiling
-        // (checked first) has passed — so a transfer-only key gets transfer and
-        // is denied shell/mount. This is the delegation grant.
+        // key issuer), so it presents user_pub = owner_pub. Its proven device
+        // key is what the access engine decides on.
         self.identity_user_pub = Some(owner_pub);
         self.identity_device_pub = Some(device_pub);
         self.identity_binding = BindingStrength::Proven;
         self.identity_state = IdentityState::Resolved;
         self.identity_cert_expires = Some(expires);
         self.principal_kind = PrincipalKind::Delegated { caps };
-        // NOTE: deliberately do NOT set self.trusted. binding=Proven satisfies
-        // cap_trust_floor under authoritative mode, and the auth-key caps ceiling
-        // (auth_key_caps ∩ owner_effective) bounds the principal. Setting trusted
-        // would leak into legacy_ok for gates that read it directly (e.g. mount),
-        // handing an ephemeral borrower an unbounded, un-ceilinged grant.
+        // NOTE: deliberately do NOT set self.trusted: it is the pair-proof
+        // flag, and this link holds no pair secret.
     }
-}
-
-/// How a peer stands with this device, for the overlay's inbound gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerRelation {
-    /// A fleet device enrolled with owner proof.
-    Member,
-    /// A device that joined the fleet with an invitation (an auth key).
-    KeyJoined,
-    /// Paired with this device, not in its fleet.
-    Paired,
 }
 
 /// The CLI half of the petname rule: the two fields `filament_peerloop`'s
@@ -881,6 +850,10 @@ pub struct Conn {
     /// reconnect paths are untouched. Defaults false, so the send-side and
     /// connecting-phase `on_stuck` callers are unaffected.
     pub recv_done: bool,
+    /// Links this receive cut because the access store freezes or removes
+    /// their device, as (pid, display name). A one-shot receive reads them as
+    /// refusals: its sender is gone and was told why, so nothing will come.
+    pub cut_senders: Vec<(String, String)>,
     /// rung-1 (TUNLION_DIRECT): in-flight direct-QUIC attempts, keyed by peer
     /// sid. While an attempt is pending we do NOT establish WebRTC for that peer
     /// (sequential, per the design review, avoids two transports racing to
@@ -894,11 +867,11 @@ pub struct Conn {
     /// Is the rung-1 direct-QUIC path allowed for THIS session? Normally this is
     /// just `direct::direct_enabled()` (the TUNLION_DIRECT/TUNLION_L2 env gate),
     /// but ANY long-lived acceptor must ALSO take it even when those env vars are
-    /// unset: the L2/ssh ACCEPTOR (`up --shell`) AND the plain `up` daemon. An
+    /// unset: the `up` daemon, which is the L2/ssh acceptor. An
     /// acceptor that doesn't silently drops the initiator's `transport-offer` AND
     /// builds its own WebRTC peer dialing back, colliding with the initiator's
-    /// offer (GLARE), which for `up --shell` stalls at "stuck while connecting" and
-    /// for a plain `up` (two mutually-known daemons) loops the supersede churn and
+    /// offer (GLARE), which for a shell stalls at "stuck while connecting" and
+    /// for two mutually-known daemons loops the supersede churn and
     /// never settles to one link. Answering the direct dial instead is sequential,
     /// authenticated, and rides the reachable host candidate (e.g. the Tailscale
     /// link), so it neither glares nor depends on cross-NAT ICE. Set via
@@ -970,8 +943,6 @@ pub struct StoreView {
     pub devices: Vec<(String, String)>,
     pub revoked_records: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// Whether the capability engine is authoritative (a config read).
-    pub cap_authoritative: bool,
     /// What identity resolution reads, per paired device name, when the read
     /// was made for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
@@ -1000,7 +971,6 @@ impl StoreView {
             devices,
             revoked_records,
             fleet_rv_present: host.fleet_rv_present(),
-            cap_authoritative: host.cap_authoritative(),
             identity: None,
             files: None,
         }
@@ -1148,9 +1118,8 @@ fn with_link_observations<R>(
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
     // asking to route a request AT that peer. `l.trusted` is a narrower thing:
-    // the legacy blanket-trust flag, which a fleet link deliberately never sets
-    // (its identity comes from a verified certificate, and `admit_delegated`
-    // avoids `trusted` precisely so it cannot leak into the legacy_ok gates).
+    // the pair-proof flag, which a fleet link never sets (its identity comes
+    // from a verified certificate).
     // Testing only `trusted` made every fleet sibling ineligible for the warm
     // path, so `shell`/`open` fell through to a cold dial for a peer we hold no
     // secret for and reported it as unreachable while a healthy link sat right
@@ -1245,6 +1214,7 @@ impl Conn {
             digest: DigestTracker::default(),
             sources: SourceRouting::default(),
             recv_done: false,
+            cut_senders: Vec::new(),
             direct_pending: SimHashMap::default(),
             direct: DirectRaceState::default(),
             lan: None,
@@ -3195,7 +3165,7 @@ mod relay_privacy_tests {
                 false, // not relay mode
                 None,
                 false,
-                true, // direct requested, as `up --shell` does
+                true, // direct requested, as the `up` daemon does
                 Arc::new(crate::host::NoLog),
                 Arc::new(crate::host::NoHost),
             );

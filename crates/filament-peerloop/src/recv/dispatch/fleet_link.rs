@@ -138,12 +138,19 @@ pub fn fleet_arm_skips_pair_link(
 /// fleet event arrives. If the fleet KnownPeer for a device arrives BEFORE its
 /// pair KnownPeer, there is no pair link yet to protect, so the fleet arm
 /// proceeds and the pair establish that follows meets a fleet-pending link.
+///
+/// Only a LIVE pair link blocks (proofs/link_manager_model.py R1). A pair link
+/// still building, or one whose transport died, carries nothing for the
+/// sibling. Blocking on it left a sibling's re-dial offer buffered with no
+/// attempt to answer it: a buffered offer is replayed only when a first link
+/// installs, so after the sibling restarted the link never came back.
 pub fn fleet_arm_blocked_by_pair_link(conn: &Conn, pid: &str, devices: &[(String, String)]) -> bool {
     let link = conn.link(pid);
+    let live = link.and_then(|l| l.transport.as_ref()).is_some_and(|t| !t.is_dead());
     let trusted = link.map(|l| l.trusted).unwrap_or(false);
     let expected = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.as_str()));
     let held = expected.is_some_and(|s| devices.iter().any(|(_, d)| d == s));
-    fleet_arm_skips_pair_link(trusted, expected, held)
+    live && fleet_arm_skips_pair_link(trusted, expected, held)
 }
 
 /// What a binding epoch rotation does to the fleet standing.
@@ -230,6 +237,49 @@ pub fn forget_dropped_fleet_link<D, U, A, B>(
     }
     if let Some(m) = l3_verified {
         m.remove(pid);
+    }
+}
+
+/// An arm the cooldown refused while nothing was pending: what to arm once
+/// the cooldown ends (proofs/link_manager_model.py R3). Recorded with what
+/// the refused site knew, so firing it reads nothing from the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwedArm {
+    /// The pair re-arm: the device's name and its pair secret.
+    Pair { name: String, secret: String },
+    /// The fleet arm, on the fleet rendezvous secret.
+    Fleet { rv: String },
+}
+
+/// What the upkeep tick does with an owed arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwedStep {
+    /// Still inside the cooldown: keep it.
+    Wait,
+    /// Arm now; the attempt replays the buffered offer.
+    Fire,
+    /// Nothing is owed any more: an attempt is pending, no offer waits, or
+    /// a live link already carries the device.
+    Drop,
+}
+
+/// The owed arm's rule (R3). The cooldown still bounds attempts; it only
+/// never strands an offer: once it ends, a buffered offer with no attempt and
+/// no live link gets its arm, even if the sibling stopped re-offering. Pure.
+pub fn owed_arm_step(
+    last_armed_at: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+    pending: bool,
+    offer_buffered: bool,
+    link_live: bool,
+) -> OwedStep {
+    if pending || !offer_buffered || link_live {
+        OwedStep::Drop
+    } else if fleet_arm_allowed(last_armed_at, now, cooldown) {
+        OwedStep::Fire
+    } else {
+        OwedStep::Wait
     }
 }
 

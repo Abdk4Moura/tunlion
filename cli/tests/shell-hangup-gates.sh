@@ -355,7 +355,6 @@ python3 "$WORK/drive.py" "$WORK/f-att.tty" "$WORK/f-att.json" \
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha &
 FDRV=$!
 for _ in $(seq 1 120); do [ "$(remote 92705)" -ge 1 ] && break; sleep 0.25; done
-# The owner sets up the access store on alpha, then freezes bravo there.
 BHEX=$(python3 - "$DA/devices.json" <<'PY2'
 import json, sys
 for d in json.load(open(sys.argv[1])):
@@ -370,14 +369,11 @@ if [ "$pre" = "b:1/1 c:1" ] && [ -n "$BHEX" ]; then
 else
   bad "F0: before the freeze the shells were $pre (bravo key '${BHEX:0:16}'); F1/F2 test nothing"
 fi
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" setup --owner-device --posture shell \
-  --phrase-out "$WORK/owner-phrase.txt" --yes >"$WORK/setup.out" 2>&1 \
-  || echo "  setup: $(tail -2 "$WORK/setup.out" | tr '\n' ' ')"
-env TUNLION_CONFIG_DIR="$DA" "$BIN" pending add freeze "$BHEX" >"$WORK/freeze.out" 2>&1 \
-  || echo "  pending add: $(tail -2 "$WORK/freeze.out" | tr '\n' ' ')"
+# alpha's access store exists already (enroll_delegate set it up and
+# enrolled bravo and charlie with owner proof); freeze bravo there the same way.
 t0=$(date +%s)
-env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" pending confirm --owner-device --yes \
-  >"$WORK/confirm.out" 2>&1 || echo "  pending confirm: $(tail -2 "$WORK/confirm.out" | tr '\n' ' ')"
+access_freeze "$DA" "$DB" >"$WORK/freeze.out" 2>&1 \
+  || echo "  freeze: $(tail -2 "$WORK/freeze.out" | tr '\n' ' ')"
 gone=""
 for _ in $(seq 1 40); do
   if [ "$(remote 92703)" = "0" ] && [ "$(remote 92705)" = "0" ]; then gone=$(( $(date +%s) - t0 )); break; fi

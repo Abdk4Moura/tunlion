@@ -58,7 +58,23 @@ Invariants:
   FILTER      the inbound filter: a foreign source only as the return of a flow we
               opened through that peer; our addresses only on ports the engine
               allows; never another overlay address; a routed address only under
-              that peer's route grant, never the overlay range or our own addresses
+              that peer's route grant, never the overlay range, our own addresses
+              or the unspecified address
+  GRANTUNTIL  grant_until names an end exactly when decide allows by a grant or an
+              exception, and the same allow holds up to that end (a time-bound
+              credential handed out on it never outlives the allow)
+  ROUTEPREFIX route_prefix_allowed(p) only when decide allows a route to every
+              routable address in p
+  LOOPBACK    a port reached on a device's loopback (a listener bound only to
+              127.0.0.0/8 or ::1) is never allowed by the LAN rule: only a
+              service that device published on that port, by grant, or to a
+              subject that may open a shell there (rule 6: LAN-like reach
+              covers the overlay address and all interfaces, never localhost)
+  ENDED       ended_at names a time exactly when decide refuses for want of a
+              grant and an unrevoked grant matching the ask reached its own end
+              at or before now; the time is the latest such end (a refusal says
+              the access ended, not that there never was any). It never changes
+              a decision.
 """
 
 import hashlib
@@ -100,10 +116,17 @@ IFACE_ADDRS = {
 }
 LAN_NETS = {"pop": ("192.168.1.0/24", "172.17.0.0/16")}   # for subnet broadcasts
 NEVER_ROUTED = ("127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10", "224.0.0.0/4", "ff00::/8",
-                "255.255.255.255/32") + OVERLAYS
+                "255.255.255.255/32", "0.0.0.0/32", "::/128") + OVERLAYS
 ROUTE_DSTS = ("192.168.1.5", "8.8.8.8", "192.168.1.9", "100.64.0.3", "127.0.0.1", "172.17.0.1",
               "203.0.113.7", "169.254.1.1", "224.0.0.251", "255.255.255.255", "192.168.1.255",
               "fd7a:115c:a1e0::5", "2001:db8::1")
+
+
+# Prefixes a device may advertise as routes, and addresses probed inside them.
+ROUTE_PREFIXES = ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0", "8.8.8.0/24",
+                  "100.64.0.0/10")
+PREFIX_PROBES = ("192.168.1.5", "192.168.1.200", "192.168.7.7", "8.8.8.8", "1.1.1.1", "192.168.1.9",
+                 "100.64.0.3", "127.0.0.1", "0.0.0.0")
 
 
 def own_addr(t, addr):
@@ -112,7 +135,8 @@ def own_addr(t, addr):
 
 def unroutable(t, addr):
     """Never routed: our own interface addresses, the overlay (v4 and v6),
-    loopback, link-local, multicast, broadcast and our subnets' broadcasts."""
+    loopback, the unspecified address, link-local, multicast, broadcast and our
+    subnets' broadcasts."""
     if own_addr(t, addr) or any(in_prefix(addr, n) for n in NEVER_ROUTED):
         return True
     for net in LAN_NETS.get(t, ()):
@@ -279,12 +303,17 @@ class Engine:
     def mesh_until(self):
         return max([o[1] for o in self.of("mesh") if self.cred_ok(o[-1])], default=0)
 
+    def owner_enrolled_until(self, d):
+        """When d's enrolment with owner proof (not by key) ends; 0 if it has
+        none or is cut."""
+        if not self.device_ok(d):
+            return 0
+        e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        return min(max(e), self.mesh_until()) if e else 0
+
     def owner_enrolled(self, d):
         """Enrolled with owner proof (not by key), live, not cut."""
-        if not self.device_ok(d):
-            return False
-        e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
-        return bool(e) and min(max(e), self.mesh_until()) > self.now
+        return self.owner_enrolled_until(d) > self.now
 
     def key_join(self, d):
         """(until, groups) for a device admitted by an auth key, or None."""
@@ -306,11 +335,11 @@ class Engine:
                     continue
                 if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
                     continue
-                valid.append((at, dev))
+                valid.append((at, dev, rec))
             # settle uses by recorder time: a device is admitted when fewer than
             # `uses` distinct devices redeemed strictly earlier (ties both admitted)
             firsts = {}
-            for at, dev in sorted(valid):
+            for at, dev, _ in sorted(valid):
                 firsts.setdefault(dev, at)
             if d not in firsts:
                 continue
@@ -320,14 +349,20 @@ class Engine:
                     earlier = len([x for x in sorted(firsts) if x < d])
                 if earlier >= uses:
                     continue
+            # A redemption counts while its recorder stays owner-enrolled, so
+            # the admission lasts no longer than the first of d's recorders
+            # does (a lower bound: the earliest recorder lapsing can only move
+            # d's first redemption later, never admit it longer).
             until = FOREVER
+            if MUTANT != "any-recorder":
+                until = min(self.owner_enrolled_until(rec) for _, dev, rec in valid if dev == d)
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or after 30 minutes unheard by any
                 # owner-enrolled member; the member signs the departure
                 lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
                          and self.owner_enrolled(x[-1])]
                 if lefts:
-                    until = min(lefts)
+                    until = min(until, min(lefts))
             best = (until, set(groups))
         return best
 
@@ -393,6 +428,18 @@ class Engine:
             return ("lmember", s, "L") in self.set
         return False
 
+    def grantee_until(self, frm, s):
+        """How long s keeps matching the grantee `frm`: Everyone lasts while s's
+        enrolment with owner proof does, a group joined by an auth key while
+        that admission does; a device, a tag and a linked mesh do not end."""
+        if frm in (("all",), ("mesh", "M")):
+            return self.owner_enrolled_until(s)
+        if frm[0] == "group":
+            tagged = any(o[1] == s and o[2] == frm[1] and self.cred_ok(o[-1]) and GROUP_KIND[o[2]] == "devices"
+                         for o in self.of("tag"))
+            return FOREVER if tagged else self.member_until(s)
+        return FOREVER
+
     def to_matches(self, tgt, t, svc):
         if svc is None:
             return tgt in (("dev", t), ("all",)) or (tgt[0] == "group" and tgt[1] in self.groups(t))
@@ -428,7 +475,49 @@ class Engine:
             end = min(end, self.mesh_until())
         return end
 
+    def lo_service(self, t, arg):
+        """A connect to a port on t's LOOPBACK ("lo", port) reaches only a
+        service t published on that port: its name, else None."""
+        if isinstance(arg, tuple) and arg and arg[0] == "lo":
+            return next((n for n, p in sorted(SERVICES.get(t, {}).items())
+                         if p == arg[1] and ("publish", t, n, t) in self.set), None)
+        return arg
+
+    def lo_decide(self, t, s, arg):
+        """A connect to a port on t's loopback (rule 6 excludes localhost from
+        LAN-like reach): allowed when t published a service on that port and s
+        holds a connect grant to it, or when s may open a shell on t (a shell
+        already reaches every localhost port, so that adds no reach). Returns
+        the decision and the (verb, arg) it rests on."""
+        svc = self.lo_service(t, arg)
+        if svc is not None and self.granted(t, s, "connect", svc):
+            return (True, "GRANT"), ("connect", svc)
+        if svc is None and MUTANT == "grant-without-publish" and any(
+                g[2] == "connect" and g[3] == ("dev", t) and self.from_matches(g[1], s) and g[4] > self.now
+                and g not in self.revoked for g in self.of("grant")):
+            return (True, "GRANT"), ("connect", arg)
+        sh = self.decide(t, s, "shell", None)
+        if sh[0]:
+            return sh, ("shell", None)
+        if MUTANT == "loopback-without-shell-or-grant":
+            return (True, "GRANT"), ("connect", arg)
+        if sh[1] == "CASCADE":
+            # the shell it rested on ended: say so, not "not shared"
+            return sh, ("shell", None)
+        if svc is None:
+            return (False, "EXPOSE"), ("connect", arg)
+        return (False, self.refusal(t, s, "connect", svc)), ("connect", svc)
+
+    def basis(self, t, s, verb, arg):
+        """The (verb, arg) a decision rests on: a loopback connect rests on the
+        published service's grant or on shell; every other ask on itself."""
+        if verb == "connect" and isinstance(arg, tuple) and MUTANT != "lan-covers-loopback":
+            return self.lo_decide(t, s, arg)[1]
+        return verb, arg
+
     def matching(self, t, s, verb, arg):
+        if verb == "connect":
+            arg = self.lo_service(t, arg)
         svc = arg if verb == "connect" else None
         for g in self.of("grant"):
             if not self.verb_matches(g[2], verb, t, arg):
@@ -489,6 +578,10 @@ class Engine:
                 return False, "OUTSIDER"
         if verb == "route":
             return (True, "GRANT") if self.granted(t, s, "route", arg) else (False, self.refusal(t, s, "route", arg))
+        if verb == "connect" and isinstance(arg, tuple) and MUTANT != "lan-covers-loopback":
+            return self.lo_decide(t, s, arg)[0]
+        if verb == "connect" and isinstance(arg, tuple):
+            arg = arg[1]
         if verb == "connect":
             published = ("publish", t, arg, t) in self.set and arg in SERVICES.get(t, {})
             port = SERVICES[t][arg] if published else arg
@@ -507,6 +600,75 @@ class Engine:
                 and MUTANT not in ("owner-shell-open", "rules-beat-never"):
             return False, "OWNERSHELL"
         return (True, "GRANT") if self.granted(t, s, verb, None) else (False, self.refusal(t, s, verb, None))
+
+    def grant_until(self, t, s, verb, arg=None):
+        """When the allow `decide` gives ends: for an allow by grant, the latest
+        end among the live grants that allow it (cascade applied); for an allow
+        by exception, the latest live exception's end. None for a refusal and
+        for an allow that rests on neither (LAN). For a caller handing out
+        something time-bound (an ssh certificate)."""
+        allow, reason = self.decide(t, s, verb, arg)
+        if not allow:
+            return None
+        verb, arg = self.basis(t, s, verb, arg)
+        if MUTANT == "grant-until-raw":
+            ends = [g[4] for g in self.matching(t, s, verb, arg) if g not in self.revoked]
+            return max((e for e in ends if e > self.now), default=None) if reason == "GRANT" else None
+        if reason == "GRANT":
+            ends = [min(self.grant_end(g, t, s), self.grantee_until(g[1], s))
+                    for g in self.matching(t, s, verb, arg) if g not in self.revoked]
+            end = max((e for e in ends if e > self.now), default=None)
+        elif reason == "EXCEPTION" and MUTANT != "grant-until-no-exception":
+            end = max((o[4] for o in self.of("exception") if o[1:4] == (t, s, verb) and o[4] > self.now
+                       and self.cred_ok(o[-1]) and self.rank(o[-1]) == 2), default=None)
+        else:
+            return None
+        return None if end is None else min(end, self.inside_until(t, s))
+
+    def ended_at(self, t, s, verb, arg=None):
+        """When the access `decide` refuses for want of a grant ended: the
+        latest own end among the unrevoked grants that match the ask and whose
+        end has passed. None when decide allows, refuses for any other reason,
+        or no such grant exists. A reason-level answer for the person refused;
+        it changes no decision."""
+        allow, reason = self.decide(t, s, verb, arg)
+        if allow or (reason != "NO-GRANT" and MUTANT != "ended-any-refusal"):
+            return None
+        verb, arg = self.basis(t, s, verb, arg)
+        ends = [g[4] for g in self.matching(t, s, verb, arg)
+                if (g not in self.revoked or MUTANT == "ended-revoked") and g[4] <= self.now]
+        return max(ends, default=None)
+
+    def inside_until(self, t, s):
+        """How long t and s stay as they are to each other: both members of
+        the mesh, a linked mesh (no end), or t's own introduction of s."""
+        inside = self.shares_mesh(t, s)
+        if inside == "M":
+            return min(self.member_until(t), self.member_until(s))
+        return FOREVER if inside == "L" else self.intro_until(t, s)
+
+    def route_prefix_allowed(self, t, s, prefix):
+        """May s route all of `prefix` through t (asked before s installs a
+        route t advertised)? A live, unrevoked route grant on t from s whose
+        prefix holds all of it, and the two share a mesh."""
+        if not self.device_ok(t) or not self.device_ok(s) or not self.shares_mesh(t, s):
+            return False
+        p = ipaddress.ip_network(prefix)
+        for g in self.of("grant"):
+            if not g[2].startswith("route:"):
+                continue
+            gp = ipaddress.ip_network(g[2][len("route:"):])
+            if gp.version != p.version:
+                continue
+            if not (gp.overlaps(p) if MUTANT == "route-prefix-overlap" else p.subnet_of(gp)):
+                continue
+            if not self.from_matches(g[1], s) or not self.to_matches(g[3], t, None):
+                continue
+            if not self.signer_may(g[-1], t) or g in self.revoked:
+                continue
+            if self.grant_end(g, t, s) > self.now:
+                return True
+        return False
 
 
 # --- scenarios ------------------------------------------------------------------------
@@ -636,7 +798,9 @@ def apply_local(local, d, key, verb, now):
 QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb in VERBS if t != s] + \
           [(t, s, "route", dst) for t in ("pop", "dovm") for s in DEVICES if t != s for dst in ROUTE_DSTS[:4] + ("224.0.0.251", "fd7a:115c:a1e0::5")] + \
           [(t, s, "connect", svc) for t in ("pop", "dovm", "mac") for s in DEVICES if t != s
-           for svc in ("jellyfin", "ssh", "web", "dev", 9000, 5432, 3000, 22)]
+           for svc in ("jellyfin", "ssh", "web", "dev", 9000, 5432, 3000, 22)] + \
+          [(t, s, "connect", ("lo", port)) for t in ("pop", "dovm", "mac") for s in DEVICES if t != s
+           for port in (8096, 22, 9000, 8080, 5432, 3000)]
 
 
 # --- ground truth and invariants ---------------------------------------------------
@@ -720,6 +884,19 @@ def check_decision(e, objs, local, now, q, got, tr):
             return f"NOCHAIN violated: {t} allows outsider {s} without its own introduction"
         if e.in_mesh(t) and now - loc.get("last_heard", 0) > WINDOW:
             return f"FAILCLOSED violated: {t} admits outsider {s} after {now - loc.get('last_heard', 0)} h unheard"
+    if verb == "connect" and isinstance(arg, tuple):
+        if reason == "LAN":
+            return f"LOOPBACK violated: {s} reached a port bound only to {t}'s loopback ({arg[1]}) by the LAN rule"
+        svc = next((n for n, p in sorted(SERVICES.get(t, {}).items())
+                    if p == arg[1] and ("publish", t, n, t) in e.set), None)
+        shared = svc is not None and any(
+            g[2] == "connect" and e.from_matches(g[1], s) and e.to_matches(g[3], t, svc) and e.signer_may(g[-1], t)
+            and g not in e.revoked and e.grant_end(g, t, s) > now for g in e.of("grant"))
+        if not shared and not e.decide(t, s, "shell", None)[0]:
+            return f"LOOPBACK violated: {s} reached {t}'s loopback port {arg[1]} with neither a granted published service nor shell"
+        # The allow rests on the shared service's grant or on shell: check
+        # that basis like any other allow.
+        verb, arg = e.basis(t, s, verb, arg)
     if reason == "LAN":
         if loc.get("explicit_only", t in OWNER_DEVICES):
             return f"EXPOSE violated: explicit-only {t} reached on port {arg} without exposing it"
@@ -776,6 +953,49 @@ def check_decision(e, objs, local, now, q, got, tr):
     return None
 
 
+def shifted(local, dt):
+    """The same local settings `dt` hours later, each device still hearing from
+    its mesh as often as it did: only grants and introductions move."""
+    return {d: dict(x, last_heard=x.get("last_heard", 0) + dt) for d, x in local.items()}
+
+
+def check_until(e, objs, local, now, q, got, bound):
+    """GRANTUNTIL for one query. `bound`: also decide again at the end."""
+    t, s, verb, arg = q
+    gu = e.grant_until(*q)
+    if (gu is not None) != (got[0] and got[1] in ("GRANT", "EXCEPTION")):
+        return f"GRANTUNTIL violated: {t} {s} {verb} {arg or ''} decides {got} but grant_until says {gu}"
+    if gu is None or not bound:
+        return None
+    last = now + 100 if gu >= FOREVER else gu - 1    # FOREVER: no end, so it still holds well past now
+    if last > now and Engine(objs, shifted(local, last - now), last).decide(*q) != got:
+        return f"GRANTUNTIL violated: {t} {s} {verb} {arg or ''} names end {gu} but the allow ends before it"
+    return None
+
+
+def check_ended(e, q, got):
+    """ENDED for one query, from the grants the engine holds."""
+    t, s, verb, arg = q
+    ea = e.ended_at(*q)
+    lapsed = [g[4] for g in e.matching(t, s, verb, arg) if g not in e.revoked and g[4] <= e.now]
+    if ea is not None and (got[0] or got[1] != "NO-GRANT"):
+        return f"ENDED violated: {t} {s} {verb} {arg or ''} decides {got} but ended_at says {ea}"
+    if ea is not None and ea not in lapsed:
+        return f"ENDED violated: {t} {s} {verb} {arg or ''} names end {ea}, which no unrevoked lapsed grant has"
+    if not got[0] and got[1] == "NO-GRANT" and ea != max(lapsed, default=None):
+        return f"ENDED violated: {t} {s} {verb} {arg or ''} ended_at {ea}, but the lapsed grants end {lapsed}"
+    return None
+
+
+def check_route_prefix(e, t, s, prefix):
+    if not e.route_prefix_allowed(t, s, prefix):
+        return None
+    for a in PREFIX_PROBES:
+        if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
+            return f"ROUTEPREFIX violated: {s} may install {prefix} via {t} but a route to {a} is refused"
+    return None
+
+
 def fixed_cases():
     """Lifetimes, checked on fixed cases before the random ones, so a broken
     cascade cannot hide behind sampling."""
@@ -805,6 +1025,43 @@ def fixed_cases():
     e = Engine(objs + [key, red], local, 5)
     if e.member_until("ci1") <= 5:
         return "LIVE violated: an ephemeral device that has not left lost its enrolment"
+    # an end handed out is the cascade's end, not the grant's own
+    o = objs + [("enrol", "x1", 9, "pk1"), ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")]
+    e = Engine(o, local, 5)
+    err = check_until(e, o, local, 5, ("pop", "x1", "files", None), e.decide("pop", "x1", "files"), True)
+    if err:
+        return err
+    # an allow by a passkey exception names the exception's end
+    o = objs + [("never", "pop", "shell", "pk1"), ("exception", "pop", "dovm", "shell", 8, "pk1")]
+    e = Engine(o, local, 5)
+    err = check_until(e, o, local, 5, ("pop", "dovm", "shell", None), e.decide("pop", "dovm", "shell"), True)
+    if err:
+        return err
+    # a route grant for a /24 does not cover the /16 that holds it
+    e = Engine(objs + [("grant", ("dev", "dovm"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")], local, 5)
+    err = check_route_prefix(e, "pop", "dovm", "192.168.0.0/16")
+    if err:
+        return err
+    if not e.route_prefix_allowed("pop", "dovm", "192.168.1.128/25"):
+        return "LIVE violated: a route grant for a /24 does not cover a /25 inside it"
+    # the unspecified address is never routed, even under a default route
+    e = Engine(objs + [("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop")], local, 5)
+    if e.decide("pop", "dovm", "route", "0.0.0.0")[0] or not e.decide("pop", "dovm", "route", "8.8.8.8")[0]:
+        return "FILTER violated: a default route reaches the unspecified address, or nothing at all"
+    # a grant whose own end passed: refused for want of a grant, and the
+    # refusal names when it ended; revoked, it names nothing
+    lapsed = ("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 3, "pop")
+    e = Engine(objs + [lapsed], local, 5)
+    if e.decide("pop", "dovm", "folders") != (False, "NO-GRANT") or e.ended_at("pop", "dovm", "folders") != 3:
+        return f"ENDED violated: a lapsed grant reads {e.decide('pop', 'dovm', 'folders')} ended {e.ended_at('pop', 'dovm', 'folders')}"
+    e = Engine(objs + [lapsed, ("revoke", lapsed, "pop")], local, 5)
+    if e.ended_at("pop", "dovm", "folders") is not None:
+        return "ENDED violated: a revoked grant reads as one that ended"
+    e = Engine(objs + [lapsed, ("freeze", "dovm", "pk1")], local, 5)
+    if e.decide("pop", "dovm", "folders") != (False, "FREEZE"):
+        return "FREEZE violated: a frozen subject is not refused as frozen"
+    if e.ended_at("pop", "dovm", "folders") is not None:
+        return "ENDED violated: a frozen subject reads as an ended grant"
     return None
 
 
@@ -814,6 +1071,7 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
         return err
     rng = random.Random(seed)
     pick = random.Random(seed + 1)          # sampling for vectors never shifts the scenarios
+    pick2 = random.Random(seed + 2)         # nor does sampling the route-prefix rows
     for i in range(n):
         passkeys = i % 2 == 0
         objs, local = genesis(passkeys)
@@ -864,9 +1122,13 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                     return f"ESCALATE violated: {c} was removed by a rank-1 key [scenario {i} step {step}]"
             if passkeys and not {"pk1"} <= e.r2 | {o[1] for o in objs if o[0] == "cred_rm" and o[-1] in e.r2_ever}:
                 return f"ESCALATE violated: a passkey was removed by a key that may not [scenario {i} step {step}]"
-            for q in QUERIES:
+            for k, q in enumerate(QUERIES):
                 got = e.decide(*q)
                 err = check_decision(e, objs, loc, now, q, got, tr)
+                if not err and k % 3 == 0:
+                    err = check_until(e, objs, loc, now, q, got, k % 39 == 0)
+                if not err:
+                    err = check_ended(e, q, got)
                 if err:
                     return f"{err} [scenario {i} step {step}]"
                 if collect is not None:
@@ -874,7 +1136,23 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                     cap = 30 if got[0] or got[1] in ("NEVER", "CASCADE") else 12
                     if len(collect[got[1]]) < cap and pick.random() < 0.004:
                         collect[got[1]].append({"now": now, "objects": enc(objs), "local": enc_local(loc),
-                                                "query": list(q), "allow": got[0], "reason": got[1]})
+                                                "query": list(q), "allow": got[0], "reason": got[1],
+                                                "until": enc_until(e.grant_until(*q)),
+                                                "ended": e.ended_at(*q)})
+            for t in ("pop", "dovm"):
+                for s in DEVICES:
+                    if s == t:
+                        continue
+                    for prefix in ROUTE_PREFIXES:
+                        err = check_route_prefix(e, t, s, prefix)
+                        if err:
+                            return f"{err} [scenario {i} step {step}]"
+                        if collect is not None:
+                            ok = e.route_prefix_allowed(t, s, prefix)
+                            rp = collect.setdefault("route_prefix", {True: [], False: []})[ok]
+                            if len(rp) < 25 and pick2.random() < (0.02 if ok else 0.0005):
+                                rp.append({"now": now, "objects": enc(objs), "local": enc_local(loc),
+                                           "via": t, "subject": s, "prefix": prefix, "allowed": ok})
     return None
 
 
@@ -884,6 +1162,11 @@ def enc(x):
     if isinstance(x, (set, frozenset)):
         return sorted((enc(i) for i in x), key=repr)
     return x
+
+
+def enc_until(u):
+    """An end as the vectors record it: FOREVER and beyond read as FOREVER."""
+    return None if u is None else min(u, FOREVER)
 
 
 def enc_local(loc):
@@ -1181,6 +1464,22 @@ def history_check(mutant=None):
 #     an ICMP error whose embedded header is a flow we opened through P.
 
 PORT_NAME = {8096: "jellyfin", 8080: "web", 3000: "dev", 22: "ssh"}
+# Ports pop relays from its overlay address to a local target (`expose`). The
+# relay hands the connection to localhost, so it is the same question as a
+# packet to pop's loopback: 9000 relays to a port pop never published, 8096 to
+# the published jellyfin.
+RELAYED = {"pop": {9000, 8096}}
+
+
+def own_ask(dst, dport, me="pop"):
+    """The connect asked for a packet to one of our own addresses: a port on
+    our loopback reaches only a listener bound to localhost (rule 6), and so
+    does a port our overlay address relays there."""
+    if any(in_prefix(dst, n) for n in ("127.0.0.0/8", "::1/128")):
+        return ("lo", dport)
+    if dport in RELAYED.get(me, ()) and any(in_prefix(dst, n) for n in OVERLAYS):
+        return ("lo", dport)
+    return PORT_NAME.get(dport, dport)
 
 
 def peer_src(peer, src):
@@ -1197,7 +1496,12 @@ def packet_filter(eng, me, peer, src, dst, sport, dport, conntrack, icmp=None, m
             return (peer,) + icmp in conntrack or mutant == "filter-icmp-any"
         return (peer, src, sport, dst, dport) in conntrack
     if dst in ours:
-        return eng.decide(me, peer, "connect", PORT_NAME.get(dport, dport))[0]
+        # A packet to our loopback reaches only a listener bound to localhost:
+        # never by the LAN rule (rule 6), only a published service by grant.
+        # A port our overlay address relays to localhost is the same question.
+        if mutant == "filter-relay-lan" and dport in RELAYED.get(me, ()):
+            return eng.decide(me, peer, "connect", PORT_NAME.get(dport, dport))[0]
+        return eng.decide(me, peer, "connect", own_ask(dst, dport, me))[0]
     if any(in_prefix(dst, n) for n in OVERLAYS) and mutant != "filter-no-dst":
         return False
     return eng.decide(me, peer, "route", dst)[0] or mutant == "filter-no-dst"
@@ -1271,7 +1575,7 @@ def _filter_check(mutant=None, collect=None):
             if tracked:
                 return n, "FILTER violated: the return of our own flow (or its ICMP error) was dropped"
             if peer_src(peer, src) and dst in IFACE_ADDRS["pop"] and \
-                    eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
+                    eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]:
                 return n, "FILTER violated: allowed traffic was dropped"
             continue
         if not peer_src(peer, src):
@@ -1279,7 +1583,7 @@ def _filter_check(mutant=None, collect=None):
                 return n, f"FILTER violated: {peer} passed a foreign source {src} that is no flow of ours"
             continue
         if dst in IFACE_ADDRS["pop"]:
-            if not eng.decide("pop", peer, "connect", PORT_NAME.get(dport, dport))[0]:
+            if not eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]:
                 return n, f"FILTER violated: {peer} reached pop's own address {dst} on port {dport}"
             continue
         # routed: never special addresses, never for outsiders, only under a grant
@@ -1321,6 +1625,14 @@ ENGINE_MUTANTS = [
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
     ("any-recorder", "KEYJOIN", "a redemption recorded by any device counts"),
     ("key-no-expiry", "KEYJOIN", "a key redeemed after expiry or revocation still admits"),
+    ("grant-until-raw", "GRANTUNTIL", "the end handed out is a grant's own, not its cascade's"),
+    ("grant-until-no-exception", "GRANTUNTIL", "an allow by exception names no end"),
+    ("ended-revoked", "ENDED", "a revoked grant reads as one that ended"),
+    ("ended-any-refusal", "ENDED", "a refusal for another reason (freeze, never) reads as an end"),
+    ("route-prefix-overlap", "ROUTEPREFIX", "a route grant that only overlaps an advertised prefix installs it"),
+    ("lan-covers-loopback", "LOOPBACK", "a member reaches a listener bound only to another host's loopback by the LAN rule"),
+    ("loopback-without-shell-or-grant", "LOOPBACK", "a loopback port opens without a granted published service or shell"),
+    ("grant-without-publish", "LOOPBACK", "a connect grant alone, with nothing published, opens a loopback port"),
 ]
 ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
@@ -1347,6 +1659,7 @@ FILTER_MUTANTS = [
     ("filter-no-conntrack", "any foreign source to our address passes as 'return traffic'"),
     ("filter-no-dst", "packets for other addresses pass without a route grant"),
     ("filter-route-own", "a route grant reaches one of the router's own addresses, bypassing its port rules"),
+    ("filter-relay-lan", "a port the overlay address relays to localhost is asked by the LAN rule"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
@@ -1359,11 +1672,14 @@ def fixture_rows():
     the vectors whatever the sampling."""
     rows = []
 
-    def row(tag, objs, local, now, q):
+    def row(tag, objs, local, now, q, expect=None):
         e = Engine(objs, local, now)
         got = e.decide(*q)
+        # a named fixture states the answer it exists for
+        assert expect is None or got == expect, f"fixture {tag}: {got}, expected {expect}"
         rows.append({"fixture": tag, "now": now, "objects": enc(objs), "local": enc_local(local),
-                     "query": list(q), "allow": got[0], "reason": got[1]})
+                     "query": list(q), "allow": got[0], "reason": got[1],
+                     "until": enc_until(e.grant_until(*q)), "ended": e.ended_at(*q)})
     for passkeys in (True, False):
         objs, local = genesis(passkeys)
         g = "pk1" if passkeys else "phrase"
@@ -1390,7 +1706,59 @@ def fixture_rows():
         row("mutual-rank1", objs + [("freeze", "phone", "okmac"), ("freeze", "mac", "okphone")], local, 5,
             ("pop", "mac", "files", None))
         row("cascade", objs + [("enrol", "x1", 4, g)], local, 5, ("pop", "x1", "files", None))
+        row("until-cascade", objs + [("enrol", "x1", 9, g),
+                                     ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
+            local, 5, ("pop", "x1", "files", None))
+        row("until-grant", objs + [("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 7, "pop")],
+            local, 5, ("pop", "dovm", "folders", None))
+        lapsed = ("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 3, "pop")
+        row("ended-grant", objs + [lapsed], local, 5, ("pop", "dovm", "folders", None))
+        row("ended-revoked", objs + [lapsed, ("revoke", lapsed, "pop")], local, 5, ("pop", "dovm", "folders", None))
+        for dst in ("0.0.0.0", "8.8.8.8"):
+            row("route-unspecified-v4", objs + [("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER,
+                                                 "pop")], local, 5, ("pop", "dovm", "route", dst))
+        for dst in ("::", "2001:db8::1"):
+            row("route-unspecified-v6", objs + [("grant", ("dev", "dovm"), "route:::/0", ("dev", "pop"), FOREVER,
+                                                 "pop")], local, 5, ("pop", "dovm", "route", dst))
+        # Rule 6 excludes localhost: a listener bound only to dovm's loopback
+        # is not reached by the LAN rule; a published service on that port is
+        # reached by grant only. The same port on all interfaces is LAN.
+        pub = ("publish", "dovm", "web", "dovm")
+        cgrant = ("grant", ("dev", "mac"), "connect", ("svc", "dovm", "web"), FOREVER, "dovm")
+        row("lan-all-interfaces", objs, local, 5, ("dovm", "mac", "connect", 5432), expect=(True, "LAN"))
+        row("loopback-unshared", objs, local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        row("loopback-shared-no-grant", objs + [pub], local, 5, ("dovm", "mac", "connect", ("lo", 8080)))
+        row("loopback-shared-granted", objs + [pub, cgrant], local, 5, ("dovm", "mac", "connect", ("lo", 8080)), expect=(True, "GRANT"))
+        cgrant_dev = ("grant", ("dev", "mac"), "connect", ("dev", "dovm"), FOREVER, "dovm")
+        row("loopback-connect-grant-unpublished", objs + [cgrant_dev], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        sgrant = ("grant", ("dev", "mac"), "shell", ("dev", "dovm"), 8, "dovm")
+        row("loopback-by-shell", objs + [sgrant], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(True, "GRANT"))
+        row("loopback-shell-frozen", objs + [sgrant, ("freeze", "mac", g)], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "FREEZE"))
+        # dovm's own never switch is local state (a device-signed never counts
+        # for nothing): it shuts shell, so the shell grant opens no loopback.
+        never_shell = {d: dict(x, never=set(x["never"])) for d, x in local.items()}
+        never_shell["dovm"]["never"] = {"shell"}
+        row("loopback-shell-never", objs + [sgrant], never_shell, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        if passkeys:
+            row("loopback-by-exception", objs + [("never", "pop", "shell", "pk1"),
+                                                 ("exception", "pop", "dovm", "shell", 8, "pk1")],
+                local, 5, ("pop", "dovm", "connect", ("lo", 9000)))
+            row("until-exception", objs + [("never", "pop", "shell", "pk1"),
+                                           ("exception", "pop", "dovm", "shell", 8, "pk1")],
+                local, 5, ("pop", "dovm", "shell", None))
     return rows
+
+
+def fixture_prefix_rows():
+    """Hand-made route-prefix cases: containment, not overlap, decides."""
+    objs, local = genesis()
+    for d in local:
+        local[d]["last_heard"] = 5
+    o = objs + [("grant", ("dev", "dovm"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")]
+    e = Engine(o, local, 5)
+    return [{"fixture": "route-prefix", "now": 5, "objects": enc(o), "local": enc_local(local),
+             "via": "pop", "subject": "dovm", "prefix": p, "allowed": e.route_prefix_allowed("pop", "dovm", p)}
+            for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")]
 
 
 def filter_vectors_text():
@@ -1405,7 +1773,7 @@ def filter_vectors_text():
             states[f"{int(explicit)}{int(paired)}"] = {"objects": enc(o), "local": enc_local(loc), "now": 30}
     head = json.dumps({"conntrack": [["dovm"] + list(FLOW)], "fields": [
         "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"],
-        "me": "pop", "states": states})
+        "me": "pop", "relayed": sorted(RELAYED["pop"]), "states": states})
     return '"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (head, fbody)
 
 
@@ -1413,9 +1781,13 @@ def vectors():
     rows = {}
     err = run_scenarios(collect=rows)
     assert err is None, err
+    rp = rows.pop("route_prefix", {True: [], False: []})
     flat = [r for k in sorted(rows) for r in rows[k]] + fixture_rows()
     body = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in flat)
-    return '{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body + filter_vectors_text()
+    prows = rp[True] + rp[False] + fixture_prefix_rows()
+    pbody = ",\n".join("  " + json.dumps(r, sort_keys=True) for r in prows)
+    return ('{"model": "proofs/access_model.py", "rows": [\n%s\n],\n' % body +
+            '"route_prefix": [\n%s\n],\n' % pbody + filter_vectors_text())
 
 
 def _tup(x):
@@ -1427,13 +1799,25 @@ def replay_rows():
     it stands (with MUTANT applied). The fast tier's drift check, and a cheap
     detector for engine mutants."""
     with open(VECTORS, encoding="utf-8") as f:
-        rows = json.load(f)["rows"]
-    for r in rows:
-        local = {d: {k: (set(v) if k == "never" else v) for k, v in x.items()} for d, x in r["local"].items()}
-        q = r["query"]
-        got = Engine([_tup(o) for o in r["objects"]], local, r["now"]).decide(*q)
+        data = json.load(f)
+
+    def loc_of(r):
+        return {d: {k: (set(v) if k == "never" else v) for k, v in x.items()} for d, x in r["local"].items()}
+    for r in data["rows"]:
+        # A loopback connect's argument ["lo", port] reads back as a tuple.
+        q = [tuple(x) if isinstance(x, list) else x for x in r["query"]]
+        e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
+        got = e.decide(*q)
         if [got[0], got[1]] != [r["allow"], r["reason"]]:
             return f"VECTOR differs: {q} gives {got}, the file says {r['allow']}, {r['reason']}"
+        if enc_until(e.grant_until(*q)) != r["until"]:
+            return f"VECTOR differs: {q} ends {e.grant_until(*q)}, the file says {r['until']}"
+        if e.ended_at(*q) != r.get("ended"):
+            return f"VECTOR differs: {q} ended {e.ended_at(*q)}, the file says {r.get('ended')}"
+    for r in data["route_prefix"]:
+        e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
+        if e.route_prefix_allowed(r["via"], r["subject"], r["prefix"]) != r["allowed"]:
+            return f"VECTOR differs: route prefix {r['prefix']} via {r['via']} for {r['subject']}"
     return None
 
 

@@ -1,9 +1,7 @@
-//! Shell authority helpers and the daemon/service probes.
+//! Shell serving helpers and the daemon/service probes.
 //!
-//! The shell half decides who may be given a shell and under what terms: whether a
-//! shell may be served at all (any_shell_grant), the grant name lists, the argv the
-//! owner-equivalence gate builds, the root warning, and the acknowledgement that
-//! must be explicit before a shell-user PTY is allowed.
+//! The shell half is what an allowed shell runs as: the argv and the root
+//! warning. Who may open one is the access engine's decision.
 //!
 //! The probe half answers questions about this machine's daemon and its service
 //! manager: is it running, is it alive, and which manager owns a given pid/cgroup.
@@ -19,65 +17,10 @@ use crate::{platform, same_executable, settings};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-/// True if ANY known device has been granted the `shell` capability. The daemon
-/// uses this to switch L2/shell ON even for a plain `tunlion up`: otherwise
-/// `tunlion grant <dev> shell` writes a grant the running daemon never consults
-/// (l2_enabled was set only by --shell/--shell-only at startup), so the grant
-/// silently did nothing and `tunlion shell --ssh` timed out. With this, a grant alone is
-/// enough; the per-device cap gate (auto_allows || device_allows) still denies
-/// every non-granted device, so this does NOT broaden access, it only honors the
-/// grants that already exist.
-pub(crate) fn any_shell_grant() -> bool {
-    crate::devices_store::store().any_shell_grant()
-}
 
-pub(crate) fn any_shell_grant_at(path: &Path) -> bool {
-    !filament_peerloop::recv::store::shell_grant_names_at(path).is_empty()
-}
 
-/// `any_shell_grant`, re-read whenever devices.json changes.
-///
-/// The daemon used to evaluate `any_shell_grant()` ONCE, at startup, into its
-/// `l2_enabled` switch. So on a plain `up`, `tunlion grant <dev> shell` wrote a
-/// grant the running daemon could never act on: every open was refused with
-/// "shell serving is off there" (true of the stale switch, false of the
-/// config) until someone restarted the daemon, and nothing said a restart was
-/// needed. The receive loop now asks this on every iteration, so a grant (or
-/// the revoke of the last one) takes effect on the next open. Keyed on the
-/// file's mtime and length, the same cross-process invalidation the cap-store
-/// cache uses, so the hot loop pays one stat, not a parse.
-pub(crate) fn any_shell_grant_live() -> bool {
-    use std::sync::Mutex;
-    type Key = (PathBuf, Option<std::time::SystemTime>, u64);
-    static CACHE: Mutex<Option<(Key, bool)>> = Mutex::new(None);
-    let path = devices_path();
-    let meta = std::fs::metadata(&path).ok();
-    let key: Key = (
-        path.clone(),
-        meta.as_ref().and_then(|m| m.modified().ok()),
-        meta.as_ref().map(|m| m.len()).unwrap_or(0),
-    );
-    if let Ok(c) = CACHE.lock() {
-        if let Some((k, v)) = c.as_ref() {
-            if *k == key {
-                return *v;
-            }
-        }
-    }
-    let v = any_shell_grant_at(&path);
-    if let Ok(mut c) = CACHE.lock() {
-        *c = Some((key, v));
-    }
-    v
-}
 
-pub(crate) fn shell_grant_names() -> Vec<String> {
-    shell_grant_names_at(&devices_path())
-}
 
-pub(crate) fn shell_grant_names_at(path: &Path) -> Vec<String> {
-    filament_peerloop::recv::store::shell_grant_names_at(path)
-}
 
 /// True when an `up` daemon is currently running (drives the "takes effect on
 /// next up" hint after a settings change).
@@ -138,9 +81,8 @@ pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
 ///
 /// M-1 (owner-equivalence gate): when `--shell-user <name>` is set, drop the PTY
 /// to that account via `runuser -l <user>`. Without it, the PTY runs as the
-/// up-process user and is owner-equivalent at any uid. Startup requires the
-/// explicit `--i-know` acknowledgement in `require_shell_owner_ack`; root also
-/// makes the shell machine-wide. See docs/security/web-shell-review.md.
+/// up-process user and is owner-equivalent at any uid; root also makes the
+/// shell machine-wide. See docs/security/web-shell-review.md.
 pub(crate) fn shell_argv(
     shell_program: Option<&str>,
     shell_user: Option<&str>,
@@ -159,44 +101,7 @@ pub(crate) fn shell_root_note() -> &'static str {
     ""
 }
 
-pub(crate) fn require_shell_owner_ack(
-    shell_enabled: bool,
-    shell_user: Option<&str>,
-    can_use_user: bool,
-    i_know: bool,
-) -> Result<()> {
-    if shell_enabled && shell_user.is_some() && !can_use_user && !i_know {
-        bail!(
-            "--shell-user is unsupported on this platform; the PTY would run as this process's user and retain the owner's authority. Pass --i-know to deliberately serve an owner-equivalent shell."
-        );
-    }
-    if shell_enabled && shell_user.is_none() && !i_know {
-        bail!("{}", owner_shell_refusal(!shell_root_note().is_empty()));
-    }
-    Ok(())
-}
 
-/// The refusal for serving a shell as the owner without saying so. One plain
-/// sentence of risk, then `--i-know` as the explicit choice it is. The gate
-/// itself is unchanged; only the words are. For a non-root user `--i-know` is
-/// the only way to serve a shell at all (`--shell-user` needs root for
-/// runuser), so it is presented as the path, not buried as an override.
-pub(crate) fn owner_shell_refusal(is_root: bool) -> String {
-    let risk = "A shell served this way runs as you, so any device you let in gets the owner's authority: it can do anything you can, including use your tunlion keys to act as you.";
-    if is_root {
-        format!(
-            "{risk} This process is root, so that means the whole machine.\n\
-             To serve it anyway, say so explicitly:  tunlion up --shell --i-know\n\
-             Safer: drop shells to a separate account:  tunlion up --shell --shell-user <account>"
-        )
-    } else {
-        format!(
-            "{risk}\n\
-             If that is what you want, say so explicitly:  tunlion up --shell --i-know\n\
-             (or allow single devices instead of all of them:  tunlion grant <device> shell)"
-        )
-    }
-}
 
 pub(crate) fn service_manager_for_cgroup(cg: &str) -> Option<ServiceManager> {
     // The unit name is matched as a cgroup segment (`/tunlion.service`), never

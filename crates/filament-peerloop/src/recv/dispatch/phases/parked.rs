@@ -21,7 +21,6 @@ impl RecvLoop<'_> {
             ref mut parked_opens,
             run: RunArgs {
                 ref mut dir,
-                ref mut shell_policy,
                 ref mut shell_user,
                 stop,
                 ..
@@ -244,7 +243,6 @@ impl RecvLoop<'_> {
                                 &mut *conn,
                                 p.pid.clone(),
                                 &p.v,
-                                &shell_policy,
                                 &shell_user,
                                 &mut *l2_muxes,
                                 *l2_enabled,
@@ -258,7 +256,6 @@ impl RecvLoop<'_> {
                             &mut *conn,
                             p.pid.clone(),
                             &p.v,
-                            &shell_policy,
                             &shell_user,
                             &mut *l2_muxes,
                             &mut *pty_bindings,
@@ -275,7 +272,6 @@ impl RecvLoop<'_> {
                                 &p.pid,
                                 t.clone(),
                                 &p.v,
-                                &shell_policy,
                                 &mut *parked_opens,
                             )
                             .await;
@@ -318,7 +314,6 @@ impl RecvLoop<'_> {
                             &mut *conn,
                             p.pid.clone(),
                             &p.v,
-                            &shell_policy,
                             &mut *l2_muxes,
                             *l2_enabled,
                             &mut *parked_opens,
