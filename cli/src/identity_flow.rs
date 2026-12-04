@@ -641,7 +641,6 @@ pub(crate) async fn init_experience(
             Some(inbox.clone()),
             caps,
             None,
-            None,
             relay,
             false,
             None,

@@ -8,20 +8,18 @@
 //! command without making the key an argument: argv lands in `ps` output and in
 //! shell history, and env vars do not.
 //!
-//! Precedence: an explicit `--authkey-file` (or `-` for stdin) wins, then
-//! `TUNLION_AUTHKEY`, then `TUNLION_INVITE` (the name the CI workflow already
-//! uses). The value is trimmed and held in `Zeroizing` so it does not linger in
-//! a freed buffer.
+//! Precedence: an explicit `--auth-key-file` (or `-` for stdin) wins, then
+//! `TUNLION_AUTH_KEY`. The value is trimmed and held in `Zeroizing` so it does
+//! not linger in a freed buffer.
 
 use anyhow::{bail, Context, Result};
 use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// Environment variables checked when no file is named, in order. One name
-/// for every kind of key: `TUNLION_AUTH_KEY` (an auth key or an invitation);
-/// `TUNLION_AUTHKEY` and `TUNLION_INVITE` are older spellings of it.
-pub(crate) const ENV_VARS: [&str; 3] = ["TUNLION_AUTH_KEY", "TUNLION_AUTHKEY", "TUNLION_INVITE"];
+/// The one environment variable a key (an auth key or an invitation) is read
+/// from when no file is named.
+pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
 
 /// The material, if any, from the explicit path (or stdin for `-`), else from
 /// the environment. `Ok(None)` means "no key was offered", not an error.
@@ -39,14 +37,15 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
         };
         return Ok(Some(clean(raw)?));
     }
-    for var in ENV_VARS {
-        if let Ok(raw) = std::env::var(var) {
-            if !raw.trim().is_empty() {
-                return Ok(Some(clean(raw)?));
-            }
-        }
+    from_env_value(std::env::var(AUTH_KEY_ENV).ok())
+}
+
+/// The material in the environment variable's value, if any. Pure.
+pub(crate) fn from_env_value(raw: Option<String>) -> Result<Option<Zeroizing<String>>> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(clean(raw)?)),
+        _ => Ok(None),
     }
-    Ok(None)
 }
 
 /// Trim, refuse empties, and hold the result in `Zeroizing`. Pure so the shape
@@ -67,6 +66,19 @@ mod tests {
     fn a_key_is_trimmed_and_zeroized_on_drop() {
         let key = clean("  filament-invite:v2:abc\n".to_string()).unwrap();
         assert_eq!(&*key, "filament-invite:v2:abc");
+    }
+
+    #[test]
+    fn only_tunlion_auth_key_is_read_from_the_environment() {
+        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_AUTH_KEY");
+        // The source names no other variable: older spellings are not read.
+        let src = include_str!("authkey.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        for old in [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")] {
+            assert!(!code.contains(old), "{old} is still read");
+        }
+        assert!(super::from_env_value(None).unwrap().is_none());
+        assert!(super::from_env_value(Some("  ".into())).unwrap().is_none());
     }
 
     #[test]

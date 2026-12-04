@@ -1136,7 +1136,6 @@ pub(crate) async fn async_main() -> Result<()> {
             detach,
             userspace,
             dir,
-            authkey_file,
             auth_key,
             auth_key_file,
             shell,
@@ -1183,7 +1182,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 &daemon,
                 dir,
                 &ui_caps,
-                authkey_file,
                 crate::auth_keys::up_token(auth_key.as_deref(), auth_key_file.as_deref())?,
                 relay,
                 shell,
@@ -1551,7 +1549,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::identity_flow::join_guided(&ui_caps, &server, relay, name, to).await
             } else {
                 // No code, no file, nothing to prompt at: the key may be in the
-                // environment. `TUNLION_AUTHKEY=... tunlion join` is the
+                // environment. `TUNLION_AUTH_KEY=... tunlion join` is the
                 // scripted spelling, and it keeps the material out of argv.
                 let material = if invite_file.is_none() && invite_fd.is_none() {
                     crate::authkey::from_env_or_file(None)?

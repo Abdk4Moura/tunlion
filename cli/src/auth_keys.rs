@@ -275,35 +275,16 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
     Ok(())
 }
 
-/// The auth-key token `up` was given: `--auth-key`, else `--auth-key-file`
-/// (`-` for stdin), else a `tlk_` token in the environment (`TUNLION_AUTH_KEY`,
-/// or its older spellings; an invitation there is left to the join path).
-/// `Ok(None)` when none was.
+/// The key `up` was given: `--auth-key`, else `--auth-key-file` (`-` for
+/// stdin), else `TUNLION_AUTH_KEY`. A `tlk_` token joins the access mesh; any
+/// other material is an invitation. `Ok(None)` when none was given.
 pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option<Zeroizing<String>>> {
     if let Some(raw) = flag {
         // argv is readable by every local user for as long as `up` runs.
         ui::say(&ui::paint(ui::Tone::Warn, "  the token is visible in the process list while `up` runs; prefer TUNLION_AUTH_KEY or `--auth-key-file -`"));
         return crate::authkey::clean(raw.to_string()).map(Some);
     }
-    if let Some(path) = file {
-        let raw = if path == Path::new("-") {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-                .context("read the auth key from stdin")?;
-            s
-        } else {
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read the auth key from {}", path.display()))?
-        };
-        return crate::authkey::clean(raw).map(Some);
-    }
-    for var in crate::authkey::ENV_VARS {
-        match std::env::var(var) {
-            Ok(raw) if is_tlk(&raw) => return crate::authkey::clean(raw).map(Some),
-            _ => {}
-        }
-    }
-    Ok(None)
+    crate::authkey::from_env_or_file(file)
 }
 
 /// Whether this device is a member only through an ephemeral auth key, so
