@@ -901,6 +901,7 @@ mod tests {
             fn shell_argv(&self,_:&Option<String>)->Vec<String>{vec!["/bin/sh".into(),"-i".into()]}
             fn user_drop_available(&self,_:&Option<String>)->bool{false}
             async fn evict_detached(&self,_:&str,_:crate::recv::servers::shell::Eviction)->usize{0}
+            async fn end_device(&self,_:&[u8;32])->usize{0}
         }
 
         async fn until(mut ready:impl FnMut()->bool){tokio::time::timeout(Duration::from_secs(3),async{while !ready(){tokio::task::yield_now().await;}}).await.unwrap();}

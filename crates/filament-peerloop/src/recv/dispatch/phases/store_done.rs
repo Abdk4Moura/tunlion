@@ -1274,6 +1274,27 @@ async fn teardown_doomed_links(
     doomed.len()
 }
 
+/// End every shell of these devices, attached OR detached, before their links
+/// are torn down. The link teardown only DETACHES what is bound to the closing
+/// link, which left a cut device's shell (and any it had already left
+/// detached) running until the idle reaper (#927 review).
+#[cfg(feature = "pty-server")]
+async fn end_device_sessions<'a>(
+    ports: &RecvPorts,
+    devices: impl Iterator<Item = &'a [u8; 32]>,
+    log: &dyn LogSink,
+    why: &str,
+) {
+    for device in devices {
+        let ended = ports.pty.end_device(device).await;
+        if ended > 0 {
+            log.say(&format!(
+                "ended {ended} shell session(s) of a device whose access ended: {why}"
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
@@ -1304,6 +1325,8 @@ async fn retire_cut_devices(
             doomed.push((pid.clone(), l.shown().to_string(), f));
         }
     }
+    #[cfg(feature = "pty-server")]
+    end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;
     teardown_doomed_links(
         &doomed,
         "frozen or removed in access store",
@@ -1360,6 +1383,8 @@ async fn evict_lapsed_devices(
             doomed.push((pid.clone(), l.shown().to_string(), f));
         }
     }
+    #[cfg(feature = "pty-server")]
+    end_device_sessions(ports, lapsed.iter().map(|(k, _)| k), log, "auth key membership ended").await;
     teardown_doomed_links(
         &doomed,
         "auth key membership ended",

@@ -1014,6 +1014,9 @@ pub mod test_support {
         ) -> usize {
             0
         }
+        async fn end_device(&self, _: &[u8; 32]) -> usize {
+            0
+        }
     }
 
     impl RecvPrompt for NoPrompt {

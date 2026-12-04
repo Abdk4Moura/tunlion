@@ -193,6 +193,7 @@ impl PtyBackend for CliPty {
             spec.device_pub,
             spec.admitted_via_ceiling,
             spec.terminal_scope,
+            spec.access_cut,
         )
         .await?;
         Some(Arc::new(handle))
@@ -231,6 +232,9 @@ impl PtyBackend for CliPty {
         why: filament_peerloop::recv::servers::shell::Eviction,
     ) -> usize {
         self.sessions.evict_detached(session_id, why).await
+    }
+    async fn end_device(&self, device: &[u8; 32]) -> usize {
+        self.sessions.end_device(device).await
     }
 }
 

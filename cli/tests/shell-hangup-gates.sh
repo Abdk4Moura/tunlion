@@ -31,6 +31,12 @@
 #       client alive) keeps the SAME remote shell for the cold reattach
 #   H3  SIGHUP to a cold client (that reattached session) ends its shell
 #   H4  SIGTERM to a fresh cold client ends its remote shell
+#   K1  a NAMED session (TUNLION_SHELL_SESSION) is detached, not ended, when
+#       its client is closed (the owner's choice: naming asks to outlive it)
+#   F0  control: before a freeze the frozen device has a detached and an
+#       attached shell and the other device a detached one
+#   F1  freezing a device in the access store ends ALL its shells promptly
+#   F2  negative control: the device that was not frozen keeps its shell
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -45,12 +51,15 @@ MARK=92700
 CYCLES=10
 
 source "$HERE/lib/fixture.sh"
-trap 'pkill -f "^(/bin/)?sleep (${MARK}|$((MARK + 1)))$" 2>/dev/null; fixture_cleanup' EXIT
+trap 'pkill -f "^(/bin/)?sleep 927[0-9][0-9]$" 2>/dev/null; fixture_cleanup' EXIT
 
 start_backend
 init_owner "$DA"
 start_acceptor "$DA"
 enroll_delegate bravo --allow shell
+# A second device for the cut gates' control: it is never frozen.
+enroll_delegate charlie --allow shell
+DC="$WORK/charlie"
 env TUNLION_CONFIG_DIR="$DB" "$BIN" set verbosity debug >/dev/null 2>&1 \
   || fixture_die "setup: could not save verbosity debug for bravo"
 start_spoke "$DB" bravo
@@ -140,8 +149,8 @@ jq_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(ev
 opened() { [ "$(jq_get "$1" 'any(x.get("ok") for x in d["steps"] if x.get("wait") == "READY-42")')" = "True" ]; }
 # A plan: prove the remote shell answers, turn it into the idle marker, then
 # the steps in $1 (a JSON list).
-plan() {
-  python3 -c 'import json,sys; print(json.dumps([["sleep", 2], ["send", "echo READY-$((6*7))\r"], ["wait", "READY-42", 30], ["send", "exec sleep '"$MARK"'\r"], ["sleep", 1.5]] + json.loads(sys.argv[1])))' "$1"
+plan() {  # $1 = steps (JSON), $2 = marker (default $MARK)
+  python3 -c 'import json,sys; print(json.dumps([["sleep", 2], ["send", "echo READY-$((6*7))\r"], ["wait", "READY-42", 30], ["send", "exec sleep " + sys.argv[2] + "\r"], ["sleep", 1.5]] + json.loads(sys.argv[1])))' "$1" "${2:-$MARK}"
 }
 shell_client() {  # $1 = tag, $2 = plan steps (JSON)
   python3 "$WORK/drive.py" "$WORK/$1.tty" "$WORK/$1.json" "$(plan "$2")" \
@@ -319,6 +328,74 @@ else
   bad "H4: opened=$(opened "$WORK/h4.json" && echo yes || echo no), $left remote shell(s) left after SIGTERM"
   pkill -f "^sleep $MARK\$"
 fi
+
+# ==================================================================== K1 ==
+say "K1 a NAMED session only detaches when its client is closed"
+# Cold clients from here on (bravo's daemon is gone). The owner keeps this:
+# naming a session is how a user asks for it to outlive the terminal.
+named_client() {  # $1 = tag, $2 = config dir, $3 = session name, $4 = marker, $5 = steps
+  python3 "$WORK/drive.py" "$WORK/$1.tty" "$WORK/$1.json" "$(plan "$5" "$4")" \
+    env TUNLION_SHELL_SESSION="$3" TUNLION_CONFIG_DIR="$2" "$BIN" --server "$SERVER" shell alpha
+}
+named_client k1 "$DB" keep-b 92703 '[["signal", "SIGHUP"], ["exit", 10]]'
+sleep 4
+if opened "$WORK/k1.json" && [ "$(remote 92703)" = "1" ]; then
+  ok "K1: a named session survived its client's SIGHUP (detached, not ended)"
+else
+  bad "K1: opened=$(opened "$WORK/k1.json" && echo yes || echo no), named shells alive: $(remote 92703)"
+fi
+
+# ==================================================================== F0-F2 ==
+say "F0-F2 freezing a device ends its shells, attached and detached"
+# Control first: charlie's named shell, detached the same way.
+named_client f-charlie "$DC" keep-c 92704 '[["signal", "SIGHUP"], ["exit", 10]]'
+# An ATTACHED bravo shell, held open across the freeze.
+python3 "$WORK/drive.py" "$WORK/f-att.tty" "$WORK/f-att.json" \
+  "$(plan '[["sleep", 40], ["signal", "SIGHUP"], ["exit", 10]]' 92705)" \
+  env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" shell alpha &
+FDRV=$!
+for _ in $(seq 1 120); do [ "$(remote 92705)" -ge 1 ] && break; sleep 0.25; done
+# The owner sets up the access store on alpha, then freezes bravo there.
+BHEX=$(python3 - "$DA/devices.json" <<'PY2'
+import json, sys
+for d in json.load(open(sys.argv[1])):
+    if d.get("name") == "bravo":
+        print((d.get("deviceCert") or {}).get("devicePub", ""))
+        break
+PY2
+)
+pre="b:$(remote 92703)/$(remote 92705) c:$(remote 92704)"
+if [ "$pre" = "b:1/1 c:1" ] && [ -n "$BHEX" ]; then
+  ok "F0: before the freeze: bravo has a detached and an attached shell, charlie a detached one"
+else
+  bad "F0: before the freeze the shells were $pre (bravo key '${BHEX:0:16}'); F1/F2 test nothing"
+fi
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" setup --owner-device --posture shell \
+  --phrase-out "$WORK/owner-phrase.txt" --yes >"$WORK/setup.out" 2>&1 \
+  || echo "  setup: $(tail -2 "$WORK/setup.out" | tr '\n' ' ')"
+env TUNLION_CONFIG_DIR="$DA" "$BIN" pending add freeze "$BHEX" >"$WORK/freeze.out" 2>&1 \
+  || echo "  pending add: $(tail -2 "$WORK/freeze.out" | tr '\n' ' ')"
+t0=$(date +%s)
+env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" pending confirm --owner-device --yes \
+  >"$WORK/confirm.out" 2>&1 || echo "  pending confirm: $(tail -2 "$WORK/confirm.out" | tr '\n' ' ')"
+gone=""
+for _ in $(seq 1 40); do
+  if [ "$(remote 92703)" = "0" ] && [ "$(remote 92705)" = "0" ]; then gone=$(( $(date +%s) - t0 )); break; fi
+  sleep 0.25
+done
+if [ -n "$gone" ]; then
+  ok "F1: the frozen device's detached AND attached shells ended ${gone}s after the freeze"
+else
+  bad "F1: 10 s after the freeze bravo still had detached=$(remote 92703) attached=$(remote 92705) shells"
+  grep -aE "frozen|access|ended .* shell" "$WORK/up.log" | tail -5
+fi
+if [ "$(remote 92704)" = "1" ]; then
+  ok "F2: the device that was not frozen kept its detached shell"
+else
+  bad "F2: charlie's detached shell is gone ($(remote 92704)); the cut ended a device it did not name"
+fi
+kill "$FDRV" 2>/dev/null; wait "$FDRV" 2>/dev/null
+pkill -f "^sleep 9270[345]\$" 2>/dev/null
 
 echo
 echo "==========================================="

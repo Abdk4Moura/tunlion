@@ -747,3 +747,40 @@ jobs:
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
+
+  # #927 review: the warm PTY bridge decides "the client hung up" from a
+  # POLLHUP on its socket, and a scripted one-shot half-closes that socket at
+  # stdin EOF. A false positive would end such commands early, and macOS
+  # implements poll() over kqueue, so the Linux run of this test proves
+  # nothing about it. Runs the one test on macOS and fails unless exactly that
+  # test ran (a filter that matches nothing must not read as a pass).
+  hangup-probe-macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: hangup probe (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+      - name: POLLHUP is a hangup, a half-close is not
+        shell: bash
+        run: |
+          out=$(cargo test --profile ci-test --locked -p tunlion-peerloop --lib -- --exact \
+            daemon_ctl::warm_pty_end_tests::a_closed_client_is_a_hangup_and_a_half_close_is_not 2>&1)
+          echo "$out" | tail -20
+          echo "$out" | grep -q "test result: ok. 1 passed" \
+            || { echo "ERROR: the hangup probe test did not run and pass exactly once"; exit 1; }
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          CC: sccache cc
+          CXX: sccache c++

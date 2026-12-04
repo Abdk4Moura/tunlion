@@ -178,7 +178,18 @@ pub struct PtySessionHandle {
     /// Turns true once the task has finished and released its PTY slot, so an
     /// eviction can wait for the slot instead of guessing.
     done: tokio::sync::watch::Receiver<bool>,
+    /// Unique per spawned session. The store removes an entry only when it is
+    /// still THIS session: an ending session whose key was reused (a close and
+    /// an immediate reopen of the same named session, an evicted victim's
+    /// client coming back) must not delete its successor (#927 review).
+    generation: u64,
+    /// The peer's device key, so a cut (freeze/removal) can end every session
+    /// of that device at once, attached or detached.
+    device_pub: Option<[u8; 32]>,
 }
+
+/// Source of [`PtySessionHandle::generation`].
+static SESSION_GENERATION: AtomicUsize = AtomicUsize::new(1);
 
 impl PtySessionHandle {
     pub fn is_dead(&self) -> bool {
@@ -267,9 +278,39 @@ impl PtySessions {
         self.map.lock().await.insert(id, h);
     }
 
-    /// Remove a session by id (the reaper / shell-exit path calls this).
+    /// Forget a session by id NOW, whatever handle holds it (an explicit
+    /// close: a reopen with the same id must spawn fresh).
     pub async fn remove(&self, id: &str) {
         self.map.lock().await.remove(id);
+    }
+
+    /// Remove `id` only while it still names the session of `generation`. The
+    /// ending session's own cleanup uses this, so it can never delete a newer
+    /// session that reused its key.
+    pub async fn remove_if_current(&self, id: &str, generation: u64) {
+        let mut map = self.map.lock().await;
+        if map.get(id).is_some_and(|h| h.generation == generation) {
+            map.remove(id);
+        }
+    }
+
+    /// End every session of `device` (attached or detached) and forget them:
+    /// its access was cut (frozen or removed in the access store) or ended.
+    /// Returns how many ended. Does not wait for them to finish.
+    pub async fn end_device(&self, device: &[u8; 32]) -> usize {
+        let victims: Vec<PtySessionHandle> = {
+            let mut map = self.map.lock().await;
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, h)| h.device_pub.as_ref() == Some(device))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| map.remove(id)).collect()
+        };
+        for h in &victims {
+            h.end();
+        }
+        victims.len()
     }
 
     /// #927: bound the DETACHED sessions of `session_id`'s device scope before a
@@ -302,8 +343,13 @@ impl PtySessions {
         for (_, h) in &victims {
             h.end();
         }
+        // One bound for ALL of them, not one per victim: this runs on the
+        // receive loop's open path, so a victim slow to die must not stall it
+        // for victims x 3 s.
+        let deadline = tokio::time::Instant::now() + EVICTION_WAIT;
         for (id, h) in &victims {
-            let freed = h.wait_ended(Duration::from_secs(3)).await;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let freed = h.wait_ended(left).await;
             crate::ui::debug(&format!(
                 "pty: ended detached session {} to make room ({why:?}){}",
                 id.rsplit('\u{1}').next().unwrap_or(id),
@@ -318,6 +364,9 @@ impl PtySessions {
         self.map.lock().await.len()
     }
 }
+
+/// The total time an eviction waits for its victims' slots to free.
+pub const EVICTION_WAIT: Duration = Duration::from_secs(3);
 
 /// How many of a scope's `detached` sessions an eviction ends. Pure.
 pub(crate) fn evictions_due(detached: usize, why: Eviction) -> usize {
@@ -365,6 +414,11 @@ pub async fn spawn_pty_session(
     // ceiling (the grant authorizes); uncovered sessions never set this.
     admitted_via_ceiling: bool,
     terminal_scope: Option<filament_peerloop::shell_gate::TerminalSessionScope>,
+    // The receive loop's access-store cut set. A device frozen or removed there
+    // loses its live session on the next tick, attached or detached, exactly
+    // like a revocation (#927 review: it used to keep the shell until the
+    // detached reaper).
+    access_cut: Option<filament_peerloop::access_store::SharedAccessStore>,
 ) -> Option<PtySessionHandle> {
     use std::io::{Read as _, Write as _};
     // The backend (portable-pty, or the Windows token relay) is chosen in the
@@ -421,7 +475,10 @@ pub async fn spawn_pty_session(
         end_cleanup: end_cleanup.clone(),
         detached_since: detached_mark.clone(),
         done: done_rx,
+        generation: SESSION_GENERATION.fetch_add(1, Ordering::Relaxed) as u64,
+        device_pub: idev,
     };
+    let generation = handle.generation;
 
     // The long-lived session task: it owns the PTY output, the current binding,
     // the replay ring, and the lifetime/idle caps. It outlives every link.
@@ -529,9 +586,13 @@ pub async fn spawn_pty_session(
                     let grant_gone = terminal_scope.as_ref().is_some_and(|scope| {
                         scope.withdrawn(&crate::host_impl::CliHost)
                     });
-                    if cut.is_some() || ceiling_gone || lapsed || grant_gone {
+                    let store_cut = idev.as_ref().is_some_and(|dk| {
+                        access_cut.as_ref().is_some_and(|store| store.is_peer_cut(dk))
+                    });
+                    if cut.is_some() || ceiling_gone || lapsed || grant_gone || store_cut {
                         let reason = match cut {
                             Some(c) => c.reason_for(idev.as_ref()),
+                            None if store_cut => crate::capability::REVOKED_REASON.to_string(),
                             None if grant_gone => terminal_scope
                                 .as_ref()
                                 .map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
@@ -544,6 +605,8 @@ pub async fn spawn_pty_session(
                             crate::ui::critical("pty: the owner's grant for this peer ended, closing the live session");
                         } else if matches!(cut, Some(crate::identity_state::LiveCut::Forgotten)) {
                             crate::ui::critical("pty: peer forgotten, closing the live session");
+                        } else if cut.is_none() && store_cut {
+                            crate::ui::critical("pty: peer frozen or removed in the access store, closing the live session");
                         } else {
                             crate::ui::critical("pty: peer revoked, closing the live session");
                         }
@@ -599,7 +662,9 @@ pub async fn spawn_pty_session(
             };
             let _ = b.transport.send_control(&close).await;
         }
-        sessions_for_task.remove(&session_id_for_task).await;
+        sessions_for_task
+            .remove_if_current(&session_id_for_task, generation)
+            .await;
         // Free the global slot, then say so: an eviction waits on this.
         drop(guard);
         let _ = done_tx.send(true);

@@ -74,13 +74,15 @@ pub const PTY_DETACHED_IDLE: std::time::Duration = std::time::Duration::from_sec
 /// never evicts another peer's session.
 pub const MAX_DETACHED_PER_PEER: usize = 4;
 
-/// The device scope of a stable PTY session key: the verified device (or link
-/// id) the acceptor prefixed onto the client id at admission. A key without the
-/// separator (the per-sid fallback for a client that sent no id) is its own
-/// scope, so it never groups with another session. Pure.
+/// The device scope of a stable PTY session key: everything before its LAST
+/// separator. Admission keys are `<verified device | link id>\u{1}<client id>`
+/// (the client id may not contain the separator, and a client that sent none
+/// gets `<scope>\u{1}#<sid>`), so the scope is the device. An agreement key is
+/// `agreement\u{1}<id>\u{1}<sid>`, so its scope is that one agreement, never
+/// every agreement at once. A key without a separator is its own scope. Pure.
 pub fn pty_session_scope(session_id: &str) -> &str {
     session_id
-        .split_once('\u{1}')
+        .rsplit_once('\u{1}')
         .map(|(scope, _)| scope)
         .unwrap_or(session_id)
 }
@@ -120,8 +122,17 @@ mod no_answer_tests {
     fn a_session_scope_is_the_admitted_device_prefix() {
         assert_eq!(super::pty_session_scope("phone\u{1}client-1"), "phone");
         assert_eq!(super::pty_session_scope("pid-7\u{1}a"), "pid-7");
-        // The per-sid fallback never groups with anything.
-        assert_eq!(super::pty_session_scope("pid-7:0x80000009"), "pid-7:0x80000009");
+        // A client that sent no id is still scoped to its device (#927 review:
+        // per-sid scopes let it bypass the per-peer bound).
+        assert_eq!(super::pty_session_scope("phone\u{1}#0x80000009"), "phone");
+        // One agreement's sessions never share a scope with another's.
+        assert_eq!(super::pty_session_scope("agreement\u{1}a1\u{1}0x80000009"), "agreement\u{1}a1");
+        assert_ne!(
+            super::pty_session_scope("agreement\u{1}a1\u{1}0x80000009"),
+            super::pty_session_scope("agreement\u{1}b2\u{1}0x80000009")
+        );
+        // A key without a separator is its own scope.
+        assert_eq!(super::pty_session_scope("legacy"), "legacy");
     }
 
     #[test]

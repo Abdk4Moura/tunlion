@@ -121,6 +121,11 @@ pub struct PtySpawnSpec {
     pub argv: Vec<String>,
     pub device_pub: Option<[u8; 32]>,
     pub admitted_via_ceiling: bool,
+    /// The receive loop's access-store cut set, re-read by the live session
+    /// on every recheck: a device frozen or removed there loses its shell,
+    /// attached or detached. `None` where no store applies (an agreement
+    /// session has its own lifetime).
+    pub access_cut: Option<crate::access_store::SharedAccessStore>,
 }
 
 #[async_trait]
@@ -169,6 +174,11 @@ pub trait PtyBackend: Send + Sync {
     /// terminals piled up until the peer was refused). It never ends an
     /// attached session, nor any session of another scope.
     async fn evict_detached(&self, session_id: &str, why: Eviction) -> usize;
+    /// End every session of `device`, attached or detached, and forget them:
+    /// its access was cut (frozen or removed in the access store) or ended.
+    /// Returns how many. REQUIRED for the same reason as `evict_detached`: a
+    /// cut must not leave the device's shells running until the idle reaper.
+    async fn end_device(&self, device: &[u8; 32]) -> usize;
 }
 
 /// Why [`PtyBackend::evict_detached`] is asked to end detached sessions.
@@ -219,6 +229,9 @@ impl PtyBackend for UnavailablePty {
         false
     }
     async fn evict_detached(&self, _session_id: &str, _why: Eviction) -> usize {
+        0
+    }
+    async fn end_device(&self, _device: &[u8; 32]) -> usize {
         0
     }
 }
@@ -278,6 +291,7 @@ pub async fn attach_pty(
     device_pub: Option<[u8; 32]>,
     admitted_via_ceiling: bool,
     terminal_scope: Option<crate::shell_gate::TerminalSessionScope>,
+    access_cut: Option<crate::access_store::SharedAccessStore>,
     backend: &dyn PtyBackend,
     before_spawn: impl FnOnce() -> Result<(), String>,
 ) -> Result<Arc<dyn PtySession>, PtyAttachError> {
@@ -343,6 +357,7 @@ pub async fn attach_pty(
         argv,
         device_pub,
         admitted_via_ceiling,
+        access_cut,
     };
     match backend.spawn(spec, reservation).await {
         Some(sess) => {
@@ -698,7 +713,8 @@ pub async fn open_pty(
     let terminal_scope = crate::shell_gate::TerminalSessionScope::capture(conn, &pid, shell_policy);
     let _sess = match attach_pty(
         &mux, t.clone(), sid, session_id.clone(), cols, rows, term, argv,
-        device_pub, admitted_via_ceiling, Some(terminal_scope), backend, || Ok(()),
+        device_pub, admitted_via_ceiling, Some(terminal_scope),
+        Some(conn.access_cache().clone()), backend, || Ok(()),
     )
     .await
     {
@@ -1288,6 +1304,9 @@ mod tests {
                 self.c.reserve_ok.store(true, Ordering::SeqCst);
                 return 1;
             }
+            0
+        }
+        async fn end_device(&self, _device: &[u8; 32]) -> usize {
             0
         }
     }

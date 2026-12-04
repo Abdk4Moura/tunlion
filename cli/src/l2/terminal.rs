@@ -492,6 +492,11 @@ async fn send_frames_chunked(
 /// attachment up (warm bridge, mid-reconnect) the process exits at once: the
 /// warm bridge's daemon sees its client's socket hang up and ends the session
 /// itself, and a session mid-reconnect is left to the detached bounds.
+///
+/// Windows: there is no warm bridge (the control socket is unix-only), and
+/// `termination_signal` never fires there, so a closed console is seen by the
+/// peer as a dropped link: the shell is detached, not ended, and the detached
+/// bounds (10 minutes idle, `MAX_DETACHED_PER_PEER` per device) end it.
 #[derive(Clone)]
 struct Hangup {
     req: tokio::sync::watch::Receiver<bool>,

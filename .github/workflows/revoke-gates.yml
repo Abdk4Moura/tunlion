@@ -238,8 +238,11 @@ jobs:
             # a shell still opens, #927) + X1/X2 (exec releases its streams;
             # SIGHUP ends a warm exec) + N1 (a half-closed one-shot is not a
             # hangup) + N2 (a dropped link keeps the same shell) + H3/H4 (a cold
-            # client's SIGHUP / SIGTERM ends its shell).
-            [cli/tests/shell-hangup-gates.sh]=12
+            # client's SIGHUP / SIGTERM ends its shell). 16: K1 (a named
+            # session only detaches) + F0-F2 (freezing a device in the access
+            # store ends its attached and detached shells; another device's
+            # detached shell survives).
+            [cli/tests/shell-hangup-gates.sh]=16
             [cli/tests/mount-revoke-gates.sh]=4
             # 4: gate C (the revoked forward exits 4 and says why) joined A, A2, B.
             [cli/tests/l2-revoke-gates.sh]=4
