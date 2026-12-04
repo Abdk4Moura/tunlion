@@ -459,14 +459,9 @@ mod shell {
         Ok(parse_routes(&String::from_utf8_lossy(&out.stdout)))
     }
 
-    /// Does the kernel route `net` out of `dev`?
+    /// Does the routing table now hold exactly `net` on `dev`?
     fn routes_here(net: Prefix, dev: &str) -> bool {
-        let fam = if net.addr.is_ipv4() { "-inet" } else { "-inet6" };
-        crate::l3::command("/sbin/route")
-            .args(["-n", "get", fam, &net.to_string()])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == format!("interface: {dev}")))
-            .unwrap_or(false)
+        routing_table().is_ok_and(|t| t.iter().any(|(r, d)| *r == net && d == dev))
     }
 
     /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
@@ -741,6 +736,8 @@ ff00::/8                                ::1                                     
         let r = parse_routes(NETSTAT);
         let has = |d: &str, dev: &str| r.iter().any(|(q, i)| *q == p(d) && i == dev);
         assert!(has("10.20.0.0/16", "utun3"), "{r:?}");
+        // What the helper checks after `route add` to own the route.
+        assert!(has("10.99.0.0/24", "utun4"));
         assert!(has("192.168.1.0/24", "en0"));
         assert!(has("127.0.0.0/8", "lo0"));
         assert!(has("127.0.0.1/32", "lo0"));
