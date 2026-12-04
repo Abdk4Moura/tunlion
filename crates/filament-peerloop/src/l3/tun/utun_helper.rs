@@ -403,6 +403,17 @@ pub fn dns_script(label: Option<DnsLabel>) -> String {
     }
 }
 
+/// What scutil's stdout complains about, minus "No such key" (removing a key
+/// that is already gone). Pure.
+pub fn scutil_complaints(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "No such key").map(str::to_string).collect()
+}
+
+/// A reply on one line: the protocol is one reply per request. Pure.
+pub fn one_line(s: &str) -> String {
+    s.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ")
+}
+
 /// Only the uid the helper was installed for may connect. Not root either:
 /// a root daemon creates its own utun and never needs the helper.
 pub fn peer_allowed(peer_uid: Option<u32>, owner: u32) -> bool {
@@ -541,7 +552,8 @@ mod shell {
                 Ok(None) => s.write_all(b"ok\n"),
                 Err(e) => {
                     eprintln!("refused {line:?}: {e}");
-                    s.write_all(format!("err {e}\n").as_bytes())
+                    // One reply per request, whatever the error says.
+                    s.write_all(format!("err {}\n", one_line(&e)).as_bytes())
                 }
             };
             if reply.is_err() {
@@ -576,9 +588,10 @@ mod shell {
         let out = child.wait_with_output()?;
         wrote?;
         // scutil reports a failed command on stdout and still exits 0.
-        let said = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() || !said.trim().is_empty() {
-            bail!("scutil: {}{}", said.trim(), String::from_utf8_lossy(&out.stderr).trim());
+        // Removing a key that is already gone is not a failure.
+        let said = scutil_complaints(&String::from_utf8_lossy(&out.stdout));
+        if !out.status.success() || !said.is_empty() {
+            bail!("scutil: {} {}", said.join("; "), String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(())
     }
@@ -871,6 +884,15 @@ ff00::/8                                ::1                                     
         let unrelated: &'static [String] = Box::leak(vec!["local".to_string(), "flab".to_string()].into_boxed_slice());
         assert_eq!(validate(&req, true, &with(Upstream::Absent, unrelated)), Ok(()));
         assert_eq!(validate(&parse("dns clear").unwrap(), true, &base), Ok(()));
+    }
+
+    /// Every reply is one line, so a multi-line error never shifts the
+    /// replies to later requests; removing an absent key is not an error.
+    #[test]
+    fn replies_stay_one_line() {
+        assert_eq!(one_line("a\nb\r\n\nc"), "a; b; c");
+        assert_eq!(scutil_complaints("No such key\nNo such key\n"), Vec::<String>::new());
+        assert_eq!(scutil_complaints("No such key\nset: invalid\n"), vec!["set: invalid".to_string()]);
     }
 
     #[test]
