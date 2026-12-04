@@ -310,8 +310,6 @@ pub fn l3_blocker() -> Option<String> {
     None
 }
 
-/// MagicDNS writes /etc/hosts, which only a root daemon can. Nothing to grant.
-pub fn ensure_hosts_writable() {}
 
 fn ifconfig(args: &[&str]) -> Result<()> {
     let out = crate::l3::command("/sbin/ifconfig")

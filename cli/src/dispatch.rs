@@ -160,9 +160,12 @@ pub(crate) async fn async_main() -> Result<()> {
             // privilege, prompts, or mutates capability state. It only decides what
             // a bare token most likely means; the actual command enforces grants.
             let first = first.clone();
-            match classify_bare_token(&first, &|t| std::path::Path::new(t).exists(), &|t| {
-                devices_load().iter().any(|(n, _)| n == t)
-            }) {
+            match classify_bare_token(
+                &first,
+                &|t| std::path::Path::new(t).exists(),
+                &|t| devices_load().iter().any(|(n, _)| n == t),
+                crate::l3::mesh_name().as_deref(),
+            ) {
                 BareTarget::Help => {
                     // `help` / `help <sub>` as an alias for `--help`. clap's built-in
                     // `help` subcommand is not surfaced by `get_subcommands()` on the
@@ -223,8 +226,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     }
                 }
                 BareTarget::Reach(dev_port) => {
-                    // `tunlion device.mesh` or `tunlion device.mesh:port` ->
-                    // `tunlion reach <device>.mesh[:port]`.
+                    // `tunlion <device>.<mesh>[:port]` -> `tunlion reach ...`.
                     argv.remove(1);
                     argv.insert(1, "reach".into());
                     argv.insert(2, dev_port);
@@ -801,6 +803,28 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
+        } if key.as_deref() == Some("mesh-name") => {
+            if peer.is_some() || dry_run || reset || unset || hard || soft {
+                crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
+            }
+            let Some(name) = value else {
+                match crate::l3::mesh_name() {
+                    Some(m) => crate::outln!("{m}"),
+                    None => ui::say("no mesh name yet: `tunlion set mesh-name <name>` (devices answer as <device>.<name>)"),
+                }
+                return Ok(());
+            };
+            crate::mesh_name::set_cmd(&name, ui_caps.json || cli.json)
+        }
+        Cmd::Set {
+            key,
+            value,
+            peer,
+            dry_run,
+            reset,
+            unset,
+            hard,
+            soft,
         } => {
             settings::run_set(
                 key.as_deref(),
@@ -870,7 +894,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             "lastSeenLabel": last_seen_str,
                             "overlayV6": stored_v6,
                             "overlayV4": stored_v4,
-                            "mesh": format!("{name}.mesh"),
+                            "host": crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()),
                             "l3": l3_status,
                         }))?
                     );
@@ -884,7 +908,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             .map(|a| format!(" / {a}"))
                             .unwrap_or_default();
                         crate::outln!("  overlay:  {v6}{v4_str}");
-                        crate::outln!("  mesh:     {name}.mesh");
+                        crate::outln!("  host:     {}", crate::l3::device_host(&name, crate::l3::mesh_name().as_deref()));
                         if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
                             ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
                         }
@@ -912,7 +936,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             "name": mesh_name,
                             "overlayV6": id.addr().to_string(),
                             "overlayV4": id.addr_v4().to_string(),
-                            "mesh": format!("{mesh_name}.mesh"),
+                            "host": crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()),
                             // LIVE endpoint truth. `state:down` means the
                             // address above is identity-only: do not dial it.
                             "l3": l3_status,
@@ -934,7 +958,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 } else {
                     crate::outln!("  {}", ui::paint(ui::Tone::Bold, &mesh_name));
                     crate::outln!("  overlay:  {} (v4) / {} (v6)", id.addr_v4(), id.addr());
-                    crate::outln!("  mesh:     {mesh_name}.mesh");
+                    crate::outln!("  host:     {}", crate::l3::device_host(&mesh_name, crate::l3::mesh_name().as_deref()));
                     if let Some(note) = crate::l3_state::not_ready_note(&l3_status) {
                         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &note)));
                     }

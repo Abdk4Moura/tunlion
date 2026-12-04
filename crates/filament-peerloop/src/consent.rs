@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn a_name_is_quoted_only_when_it_needs_to_be() {
         assert_eq!(word("alpha"), "alpha");
-        assert_eq!(word("pop-os.mesh"), "pop-os.mesh");
+        assert_eq!(word("pop-os.home"), "pop-os.home");
         assert_eq!(word("two words"), "'two words'");
         assert_eq!(word_posix("Abdul's iPad"), r"'Abdul'\''s iPad'");
         assert_eq!(word_posix("it's"), r"'it'\''s'");

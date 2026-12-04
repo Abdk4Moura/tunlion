@@ -154,7 +154,7 @@ mod imp {
 
     /// Try to DIAL `peer`'s OVERLAY address:`port` through the daemon's L3 plane
     /// (an `expose`d overlay service, which an L2 loopback open cannot reach), and
-    /// on a userspace node the only way to reach `<peer>.mesh:port` at all. The
+    /// on a userspace node the only way to reach `<device>:port` at all. The
     /// daemon resolves `peer` to its verified overlay address itself (never client-
     /// asserted). Returns the bridged socket, or `None` if there is no daemon / the
     /// peer is unknown / L3 is down, so the caller can report a clean failure.

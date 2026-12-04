@@ -495,6 +495,8 @@ fn convert_object(
             group: group.clone(),
             signer,
         }),
+        // A name is never authority: the engine never sees it.
+        Object::MeshName { .. } => None,
         Object::Link { mesh, until, .. } => Some(AccessObject::Link {
             mesh: hash_id(mesh),
             until: to_time(*until),
@@ -1441,6 +1443,25 @@ pub fn handle_gossip_msg(
     step
 }
 
+/// The mesh name the owner set last: the newest `at` among owner-signed
+/// mesh-name objects, alone or in a batch (ties broken by the larger name, so
+/// every device picks the same one). Only verified objects reach a store.
+pub fn current_mesh_name(store: &Store) -> Option<String> {
+    let single = store.of_kind(Kind::MeshName).map(|(_, s)| &s.object);
+    let batched = store.of_kind(Kind::Batch).flat_map(|(_, s)| match &s.object {
+        Object::Batch { items } => items.iter().map(|i| &i.object).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    single
+        .chain(batched)
+        .filter_map(|o| match o {
+            Object::MeshName { name, at } => Some((*at, name.clone())),
+            _ => None,
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
 fn is_membership_object(obj: &Object) -> bool {
     match obj {
         Object::Genesis { .. }
@@ -1560,6 +1581,7 @@ fn is_phase1_gossip_object(obj: &Object) -> bool {
         obj,
         Object::Genesis { .. }
             | Object::Mesh { .. }
+            | Object::MeshName { .. }
             | Object::CredAdd { .. }
             | Object::CredRm { .. }
             | Object::Enrol { .. }

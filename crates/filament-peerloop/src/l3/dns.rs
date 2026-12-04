@@ -1,0 +1,889 @@
+//! Device names for native tools: an authoritative-only DNS responder for a
+//! device's bare name (`dovm`) and `<device>.<mesh name>` (`dovm.home`), where
+//! the mesh name is the owner's signed, local-only choice.
+//!
+//! WHERE IT LIVES. At a reserved overlay address, [`RESPONDER_V6`], inside the
+//! prefix the kernel already routes to the TUN. A query to it is read by the
+//! TUN loop like any other outbound packet and answered by writing the reply
+//! back into the TUN: no socket, no port-53 privilege, nothing listening on the
+//! host. The OS sends it only the mesh domain (split DNS) and adds the mesh
+//! name as a search domain, which is what makes a bare `ping dovm` work.
+//!
+//! WHAT IT ANSWERS, and nothing else:
+//!   - A / AAAA for a device name, bare or under the mesh name;
+//!   - a served name with no record of the asked type: NOERROR, no answer;
+//!   - any other name under the mesh name: NXDOMAIN with the zone's SOA;
+//!   - everything else: REFUSED. It never recurses and never forwards.
+//!
+//! NAMES NEVER WIN BY ORDER. A name two devices answer to resolves to nothing
+//! (NXDOMAIN). A BARE name the host already resolves elsewhere (the hosts
+//! file, the upstream DNS) is never served bare; `<name>.<mesh>` is ours and
+//! still is. Loopback names are never served in any form.
+//! Where names come from is the caller's rule: only proofs and petnames.
+//!
+//! The codec is hand-written and PURE (bytes in, bytes out), because it parses
+//! packets from any local process. Every read is bounds-checked, compression
+//! pointers must point strictly backwards and at most `MAX_JUMPS` are followed,
+//! and a name is capped at 255 wire bytes. Carried over from the earlier
+//! responder draft (#397), without its reverse zones and key-derived aliases.
+
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// The responder's reserved overlay address. Inside the overlay /48 and never
+/// a device address: those are `PREFIX || SHA256(key)[..10]`, and a key whose
+/// hash starts with 64 zero bits is a preimage search. `add_peer` refuses it.
+pub const RESPONDER_V6: Ipv6Addr = Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 0, 0, 0, 0, 0x53);
+pub const DNS_PORT: u16 = 53;
+
+pub const TYPE_A: u16 = 1;
+pub const TYPE_NS: u16 = 2;
+pub const TYPE_SOA: u16 = 6;
+pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_ANY: u16 = 255;
+const CLASS_IN: u16 = 1;
+const CLASS_ANY: u16 = 255;
+
+pub const NOERROR: u8 = 0;
+pub const FORMERR: u8 = 1;
+pub const NXDOMAIN: u8 = 3;
+pub const NOTIMP: u8 = 4;
+pub const REFUSED: u8 = 5;
+
+/// A name moves when a device is renamed or removed; resolvers must not hold it.
+const ANSWER_TTL: u32 = 60;
+/// The SOA minimum: a device that just joined resolves within seconds.
+const NEGATIVE_TTL: u32 = 5;
+const MAX_NAME: usize = 255;
+const MAX_JUMPS: usize = 16;
+
+/// Names the host itself owns, never served whatever a device is called.
+const HOST_NAMES: &[&str] = &["localhost", "localhost4", "localhost6", "localdomain", "broadcasthost", "ip6-localhost", "ip6-loopback"];
+
+/// Domains a mesh name may not take: special-use names (RFC 6761, 6762, 7686,
+/// 8375) whose resolution the OS already defines.
+const RESERVED_MESH: &[&str] = &["local", "localhost", "localdomain", "arpa", "invalid", "onion", "test", "example", "home"];
+
+// ------------------------------------------------------------------- names --
+
+/// A DNS label, lower-case: 1..=63 of [a-z0-9-], no leading or trailing hyphen.
+/// The same rule as `tunlion_access::names::label_ok`.
+pub fn label_ok(x: &str) -> bool {
+    !x.is_empty()
+        && x.len() <= 63
+        && x.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && !x.starts_with('-')
+        && !x.ends_with('-')
+}
+
+/// Canonical form: trimmed, no trailing dot, lower-case.
+pub fn canonical(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Why a mesh name cannot be used, or `None` when it can. Pure: the upstream
+/// check (a mesh name that is a real top-level domain) is the caller's.
+pub fn mesh_name_problem(name: &str) -> Option<String> {
+    let n = canonical(name);
+    if !label_ok(&n) {
+        return Some(format!("'{name}' is not a DNS label: use a-z, 0-9 and inner hyphens, 1 to 63 characters, no dots"));
+    }
+    if n.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(format!("'{name}' is all digits, which resolvers read as an address"));
+    }
+    if RESERVED_MESH.contains(&n.as_str()) || HOST_NAMES.contains(&n.as_str()) {
+        return Some(format!("'{n}' is a special-use name the system already resolves"));
+    }
+    None
+}
+
+/// Can `name` be served at all (before any host check)?
+pub fn servable(name: &str) -> bool {
+    let n = canonical(name);
+    label_ok(&n) && !n.bytes().all(|c| c.is_ascii_digit()) && !HOST_NAMES.contains(&n.as_str())
+}
+
+/// The names a hosts file gives, outside a block `skip_block` starts (the
+/// legacy tunlion block, which is ours and is being removed). Pure.
+pub fn hosts_file_names(text: &str, skip_block: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(skip_block) {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            in_block = !t.starts_with(LEGACY_HOSTS_END);
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("");
+        for name in t.split_whitespace().skip(1) {
+            out.insert(canonical(name));
+        }
+    }
+    out
+}
+
+/// The markers of the hosts-file block earlier versions wrote. Only ever read
+/// to remove it once: names are served by this responder now.
+pub const LEGACY_HOSTS_BEGIN: &str = "# BEGIN tunlion-mesh";
+pub const LEGACY_HOSTS_END: &str = "# END tunlion-mesh";
+
+/// `text` without the legacy tunlion block, or `None` when it has none. Every
+/// other line is kept byte for byte. An unterminated block is left alone: a
+/// missing end marker means the file is not what we wrote. Pure.
+pub fn strip_legacy_hosts_block(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let begin = lines.iter().position(|l| l.trim_start().starts_with(LEGACY_HOSTS_BEGIN))?;
+    let end = begin + lines[begin..].iter().position(|l| l.trim_start().starts_with(LEGACY_HOSTS_END))?;
+    let mut out = String::with_capacity(text.len());
+    for l in lines[..begin].iter().chain(&lines[end + 1..]) {
+        out.push_str(l);
+    }
+    Some(out)
+}
+
+/// One device in the zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub v6: Ipv6Addr,
+    pub v4: Option<Ipv4Addr>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup<'a> {
+    Found(&'a Entry),
+    /// More than one device answers to the name: it resolves to nothing.
+    Ambiguous,
+    /// A bare name the host resolves elsewhere: never served bare.
+    Shadowed,
+    Unknown,
+    /// Not under the mesh name and not a bare label: not ours.
+    NotOurs,
+}
+
+/// The names served, keyed by device (its v6 address is the hash of its key,
+/// so one device listed under several links is one entry).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Zone {
+    mesh: Option<String>,
+    entries: Vec<Entry>,
+    shadowed: BTreeSet<String>,
+}
+
+impl Zone {
+    /// `shadowed`: names the host already resolves (hosts file, upstream DNS)
+    /// or has not been able to check yet. They are never served bare.
+    pub fn new<I: IntoIterator<Item = Entry>>(mesh: Option<&str>, entries: I, shadowed: &BTreeSet<String>) -> Zone {
+        let mut out: Vec<Entry> = Vec::new();
+        for mut e in entries {
+            e.name = canonical(&e.name);
+            if !servable(&e.name) {
+                continue;
+            }
+            match out.iter_mut().find(|x| x.name == e.name && x.v6 == e.v6) {
+                Some(x) => x.v4 = x.v4.or(e.v4),
+                None => out.push(e),
+            }
+        }
+        out.sort_by(|a, b| (&a.name, a.v6).cmp(&(&b.name, b.v6)));
+        let mesh = mesh.map(canonical).filter(|m| mesh_name_problem(m).is_none());
+        Zone { mesh, entries: out, shadowed: shadowed.iter().map(|s| canonical(s)).collect() }
+    }
+
+    pub fn mesh(&self) -> Option<&str> {
+        self.mesh.as_deref()
+    }
+
+    /// The device label a query names: a bare label, or `<label>.<mesh>`.
+    fn device_label<'q>(&self, q: &'q str) -> Option<&'q str> {
+        match q.split_once('.') {
+            None => Some(q),
+            Some((label, rest)) if Some(rest) == self.mesh.as_deref() => Some(label),
+            _ => None,
+        }
+    }
+
+    /// Resolve `name` as typed: `dovm`, `dovm.<mesh>`, any case, trailing dot.
+    pub fn lookup(&self, name: &str) -> Lookup<'_> {
+        let q = canonical(name);
+        let Some(label) = self.device_label(&q) else { return Lookup::NotOurs };
+        // Only a bare name can shadow a real host: `<label>.<mesh>` is ours.
+        if label == q && self.shadowed.contains(label) {
+            return Lookup::Shadowed;
+        }
+        let mut hits = self.entries.iter().filter(|e| e.name == label);
+        match (hits.next(), hits.next()) {
+            (None, _) => Lookup::Unknown,
+            (Some(e), None) => Lookup::Found(e),
+            (Some(_), Some(_)) => Lookup::Ambiguous,
+        }
+    }
+
+    /// The one device `name` means, or nothing.
+    pub fn resolve(&self, name: &str) -> Option<&Entry> {
+        match self.lookup(name) {
+            Lookup::Found(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Every name and why it is not served (ambiguous or shadowed), for status.
+    pub fn unserved(&self) -> Vec<(String, &'static str)> {
+        let mut names: Vec<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|n| match self.lookup(n) {
+                Lookup::Ambiguous => Some((n.to_string(), "more than one device has this name")),
+                Lookup::Shadowed => Some((n.to_string(), "the bare name resolves elsewhere on this host (or is not checked yet); the mesh-qualified name still works")),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// -------------------------------------------------------------------- wire --
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireError {
+    Short,
+    BadLabel,
+    NameTooLong,
+    PointerLoop,
+}
+
+fn u16_at(msg: &[u8], at: usize) -> Result<u16, WireError> {
+    let b = msg.get(at..at.checked_add(2).ok_or(WireError::Short)?).ok_or(WireError::Short)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// Read a (possibly compressed) name at `start`: its labels and the offset just
+/// past it where it started. Pointers must point strictly backwards, at most
+/// `MAX_JUMPS` are followed, and the expanded name is at most `MAX_NAME` bytes.
+pub fn read_name(msg: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize), WireError> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut end: Option<usize> = None;
+    let mut jumps = 0usize;
+    let mut total = 0usize;
+    loop {
+        let len = *msg.get(pos).ok_or(WireError::Short)? as usize;
+        match len & 0xC0 {
+            0x00 if len == 0 => {
+                total += 1;
+                if total > MAX_NAME {
+                    return Err(WireError::NameTooLong);
+                }
+                return Ok((labels, end.unwrap_or(pos + 1)));
+            }
+            0x00 => {
+                let label = msg.get(pos + 1..pos + 1 + len).ok_or(WireError::Short)?;
+                total += 1 + len;
+                if total > MAX_NAME {
+                    return Err(WireError::NameTooLong);
+                }
+                labels.push(label.to_vec());
+                pos += 1 + len;
+            }
+            0xC0 => {
+                let lo = *msg.get(pos + 1).ok_or(WireError::Short)? as usize;
+                let target = ((len & 0x3F) << 8) | lo;
+                if end.is_none() {
+                    end = Some(pos + 2);
+                }
+                jumps += 1;
+                if jumps > MAX_JUMPS || target >= pos {
+                    return Err(WireError::PointerLoop);
+                }
+                pos = target;
+            }
+            _ => return Err(WireError::BadLabel),
+        }
+    }
+}
+
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    for l in name.split('.').filter(|l| !l.is_empty()) {
+        out.push(l.len() as u8);
+        out.extend_from_slice(l.as_bytes());
+    }
+    out.push(0);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rdata {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    /// The SOA of the zone named here (its apex).
+    Soa(String),
+    /// Any other record type, by number (only ever decoded, never served).
+    Other(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub rcode: u8,
+    pub authoritative: bool,
+    pub answers: Vec<Rdata>,
+    /// `Some(apex)`: that zone's SOA in the authority section (negative answers).
+    pub soa: Option<String>,
+}
+
+impl Answer {
+    fn refused() -> Answer {
+        Answer { rcode: REFUSED, authoritative: false, answers: Vec::new(), soa: None }
+    }
+    fn found(answers: Vec<Rdata>) -> Answer {
+        Answer { rcode: NOERROR, authoritative: true, answers, soa: None }
+    }
+    fn negative(rcode: u8, apex: Option<&str>) -> Answer {
+        Answer { rcode, authoritative: true, answers: Vec::new(), soa: apex.map(str::to_string) }
+    }
+}
+
+/// Decide the answer for one question. Pure.
+pub fn answer(labels: &[Vec<u8>], qtype: u16, qclass: u16, zone: &Zone) -> Answer {
+    if qclass != CLASS_IN && qclass != CLASS_ANY {
+        return Answer::refused();
+    }
+    if labels.is_empty() || labels.iter().any(|l| l.is_empty() || !l.is_ascii()) {
+        return Answer::refused();
+    }
+    let qname = labels.iter().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).collect::<Vec<_>>().join(".");
+    let apex = zone.mesh();
+    if Some(qname.as_str()) == apex {
+        return if matches!(qtype, TYPE_SOA | TYPE_ANY) {
+            Answer::found(vec![Rdata::Soa(qname)])
+        } else {
+            Answer::negative(NOERROR, apex)
+        };
+    }
+    match zone.lookup(&qname) {
+        Lookup::NotOurs => Answer::refused(),
+        Lookup::Found(e) => {
+            let mut out = Vec::new();
+            if matches!(qtype, TYPE_A | TYPE_ANY) {
+                out.extend(e.v4.map(Rdata::A));
+            }
+            if matches!(qtype, TYPE_AAAA | TYPE_ANY) {
+                out.push(Rdata::Aaaa(e.v6));
+            }
+            if out.is_empty() { Answer::negative(NOERROR, apex) } else { Answer::found(out) }
+        }
+        // A bare name we do not serve is not ours to deny: the host's other
+        // resolvers may know it. Under the mesh name we are the authority.
+        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown if !qname.contains('.') => Answer::refused(),
+        Lookup::Shadowed | Lookup::Ambiguous | Lookup::Unknown => Answer::negative(NXDOMAIN, apex),
+    }
+}
+
+fn header_only(id: u16, rd: u16, rcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(0x8000 | rd | rcode as u16).to_be_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out
+}
+
+fn soa_rdata(apex: &str) -> Vec<u8> {
+    let mut r = Vec::with_capacity(64);
+    push_name(&mut r, apex);
+    push_name(&mut r, &format!("hostmaster.{apex}"));
+    for v in [1u32, 3600, 600, 86400, NEGATIVE_TTL] {
+        r.extend_from_slice(&v.to_be_bytes());
+    }
+    r
+}
+
+fn record(out: &mut Vec<u8>, ty: u16, ttl: u32, rdata: &[u8]) {
+    out.extend_from_slice(&ty.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(rdata);
+}
+
+/// Answer one DNS message. `None` when there is nothing to answer: a message
+/// too short to carry an id, or a response (never answering one keeps two
+/// responders from looping).
+pub fn respond(msg: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([msg[0], msg[1]]);
+    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    if flags & 0x8000 != 0 {
+        return None;
+    }
+    let rd = flags & 0x0100;
+    if (flags >> 11) & 0xF != 0 {
+        return Some(header_only(id, rd, NOTIMP));
+    }
+    if u16_at(msg, 4).ok() != Some(1) {
+        return Some(header_only(id, rd, FORMERR));
+    }
+    let Ok((labels, after)) = read_name(msg, 12) else {
+        return Some(header_only(id, rd, FORMERR));
+    };
+    let (Ok(qtype), Ok(qclass)) = (u16_at(msg, after), u16_at(msg, after + 2)) else {
+        return Some(header_only(id, rd, FORMERR));
+    };
+    let a = answer(&labels, qtype, qclass, zone);
+
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&id.to_be_bytes());
+    let mut f: u16 = 0x8000 | rd | a.rcode as u16;
+    if a.authoritative {
+        f |= 0x0400;
+    }
+    out.extend_from_slice(&f.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(a.answers.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(a.soa.is_some() as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // The question as asked: case preserved for resolvers using 0x20 mixing.
+    for l in &labels {
+        out.push(l.len() as u8);
+        out.extend_from_slice(l);
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&qclass.to_be_bytes());
+    for r in &a.answers {
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        match r {
+            Rdata::A(v4) => record(&mut out, TYPE_A, ANSWER_TTL, &v4.octets()),
+            Rdata::Aaaa(v6) => record(&mut out, TYPE_AAAA, ANSWER_TTL, &v6.octets()),
+            Rdata::Soa(apex) => record(&mut out, TYPE_SOA, NEGATIVE_TTL, &soa_rdata(apex)),
+            Rdata::Other(_) => {}
+        }
+    }
+    if let Some(apex) = &a.soa {
+        push_name(&mut out, apex);
+        record(&mut out, TYPE_SOA, NEGATIVE_TTL, &soa_rdata(apex));
+    }
+    Some(out)
+}
+
+/// A query for `name`/`qtype` (RD set, as a stub resolver sends it).
+pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, WireError> {
+    let name = name.trim().trim_end_matches('.');
+    let mut out = Vec::with_capacity(32 + name.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    let mut total = 1usize;
+    if !name.is_empty() {
+        for l in name.split('.') {
+            if l.is_empty() || l.len() > 63 {
+                return Err(WireError::BadLabel);
+            }
+            total += 1 + l.len();
+            out.push(l.len() as u8);
+            out.extend_from_slice(l.as_bytes());
+        }
+    }
+    if total > MAX_NAME {
+        return Err(WireError::NameTooLong);
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub id: u16,
+    pub rcode: u8,
+    pub authoritative: bool,
+    pub answers: Vec<Rdata>,
+    pub soa: Option<String>,
+}
+
+fn dotted(labels: &[Vec<u8>]) -> String {
+    labels.iter().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).collect::<Vec<_>>().join(".")
+}
+
+/// Decode a response.
+pub fn parse_response(msg: &[u8]) -> Result<Response, WireError> {
+    let id = u16_at(msg, 0)?;
+    let flags = u16_at(msg, 2)?;
+    let qd = u16_at(msg, 4)?;
+    let an = u16_at(msg, 6)?;
+    let ns = u16_at(msg, 8)?;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        let (_, after) = read_name(msg, pos)?;
+        u16_at(msg, after + 2)?;
+        pos = after + 4;
+    }
+    let mut answers = Vec::new();
+    let mut soa = None;
+    for i in 0..(an as usize + ns as usize) {
+        let (owner, after) = read_name(msg, pos)?;
+        let ty = u16_at(msg, after)?;
+        let rdlen = u16_at(msg, after + 8)? as usize;
+        let start = after + 10;
+        let rdata = msg.get(start..start + rdlen).ok_or(WireError::Short)?;
+        pos = start + rdlen;
+        let rec = match (ty, rdlen) {
+            (TYPE_A, 4) => Rdata::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])),
+            (TYPE_AAAA, 16) => {
+                let mut o = [0u8; 16];
+                o.copy_from_slice(rdata);
+                Rdata::Aaaa(Ipv6Addr::from(o))
+            }
+            (TYPE_SOA, _) => Rdata::Soa(dotted(&owner)),
+            (t, _) => Rdata::Other(t),
+        };
+        match (i < an as usize, rec) {
+            (true, r) => answers.push(r),
+            (false, Rdata::Soa(apex)) => soa = Some(apex),
+            _ => {}
+        }
+    }
+    Ok(Response { id, rcode: (flags & 0xF) as u8, authoritative: flags & 0x0400 != 0, answers, soa })
+}
+
+// ----------------------------------------------------------------- packets --
+
+fn sum16(mut acc: u64, bytes: &[u8]) -> u64 {
+    let mut chunks = bytes.chunks_exact(2);
+    for c in &mut chunks {
+        acc += u16::from_be_bytes([c[0], c[1]]) as u64;
+    }
+    if let [last] = chunks.remainder() {
+        acc += (*last as u64) << 8;
+    }
+    acc
+}
+
+fn fold(mut acc: u64) -> u16 {
+    while acc >> 16 != 0 {
+        acc = (acc & 0xFFFF) + (acc >> 16);
+    }
+    acc as u16
+}
+
+fn udp6_checksum(src: &Ipv6Addr, dst: &Ipv6Addr, udp: &[u8]) -> u16 {
+    let mut acc = sum16(0, &src.octets());
+    acc = sum16(acc, &dst.octets());
+    acc = sum16(acc, &(udp.len() as u32).to_be_bytes());
+    acc = sum16(acc, &[0, 0, 0, 17]);
+    acc = sum16(acc, udp);
+    match !fold(acc) {
+        0 => 0xFFFF,
+        c => c,
+    }
+}
+
+/// If `pkt` is an IPv6 UDP datagram to the responder's port 53, the IPv6
+/// packet that answers it. `None` for anything else, extension headers and
+/// malformed UDP included: a stub resolver sends neither.
+pub fn udp6_reply(pkt: &[u8], zone: &Zone) -> Option<Vec<u8>> {
+    if pkt.len() < 48 || pkt[0] >> 4 != 6 || pkt[6] != 17 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    if pkt.len() < 40 + payload_len || payload_len < 8 {
+        return None;
+    }
+    let mut a = [0u8; 16];
+    a.copy_from_slice(&pkt[24..40]);
+    if Ipv6Addr::from(a) != RESPONDER_V6 {
+        return None;
+    }
+    a.copy_from_slice(&pkt[8..24]);
+    let client = Ipv6Addr::from(a);
+    let udp = &pkt[40..40 + payload_len];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if dport != DNS_PORT || ulen < 8 || ulen > payload_len {
+        return None;
+    }
+    let dns = respond(&udp[8..ulen], zone)?;
+    let ulen_out = 8 + dns.len();
+    let mut out_udp = Vec::with_capacity(ulen_out);
+    out_udp.extend_from_slice(&DNS_PORT.to_be_bytes());
+    out_udp.extend_from_slice(&sport.to_be_bytes());
+    out_udp.extend_from_slice(&(ulen_out as u16).to_be_bytes());
+    out_udp.extend_from_slice(&[0, 0]);
+    out_udp.extend_from_slice(&dns);
+    let ck = udp6_checksum(&RESPONDER_V6, &client, &out_udp);
+    out_udp[6..8].copy_from_slice(&ck.to_be_bytes());
+
+    let mut out = Vec::with_capacity(40 + ulen_out);
+    out.extend_from_slice(&[0x60, 0, 0, 0]);
+    out.extend_from_slice(&(ulen_out as u16).to_be_bytes());
+    out.push(17);
+    out.push(64);
+    out.extend_from_slice(&RESPONDER_V6.octets());
+    out.extend_from_slice(&client.octets());
+    out.extend_from_slice(&out_udp);
+    Some(out)
+}
+
+// --------------------------------------------------------- upstream checks --
+
+/// What an upstream lookup said about a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upstream {
+    /// It resolves (an address or a delegation): never serve it.
+    Resolves,
+    /// NXDOMAIN, or an answer with no records of the asked type.
+    Absent,
+    /// No usable answer (timeout, SERVFAIL, nothing configured).
+    Unknown,
+}
+
+/// Fold the responses to one name's queries: any record means it resolves;
+/// all answered and empty means absent; anything else is unknown. Pure.
+pub fn upstream_verdict(responses: &[Option<Response>]) -> Upstream {
+    if responses.iter().flatten().any(|r| r.rcode == NOERROR && !r.answers.is_empty()) {
+        return Upstream::Resolves;
+    }
+    if !responses.is_empty() && responses.iter().all(|r| matches!(r, Some(r) if r.rcode == NXDOMAIN || r.rcode == NOERROR)) {
+        return Upstream::Absent;
+    }
+    Upstream::Unknown
+}
+
+/// The nameservers and search domains of a resolv.conf. Pure.
+pub fn resolv_conf(text: &str) -> (Vec<std::net::IpAddr>, Vec<String>) {
+    let mut servers = Vec::new();
+    let mut search = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        match words.next() {
+            Some("nameserver") => {
+                if let Some(ip) = words.next().and_then(|w| w.split('%').next()?.parse().ok()) {
+                    servers.push(ip);
+                }
+            }
+            Some("search") | Some("domain") => search.extend(words.map(canonical).filter(|d| !d.is_empty())),
+            _ => {}
+        }
+    }
+    (servers, search)
+}
+
+/// The absolute names to check before serving `label`: the label itself and
+/// the label under each of the host's own search domains (not the mesh name),
+/// since a bare name a tool types is tried under those too. Pure.
+pub fn shadow_queries(label: &str, search: &[String], mesh: Option<&str>) -> Vec<String> {
+    let mut out = vec![canonical(label)];
+    for d in search {
+        if Some(d.as_str()) != mesh {
+            out.push(format!("{}.{d}", canonical(label)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v6(n: u16) -> Ipv6Addr {
+        Ipv6Addr::new(0xfdf1, 0x1af7, 0xc30d, 1, 0, 0, 0, n)
+    }
+
+    fn zone(mesh: Option<&str>, names: &[(&str, u16)], shadowed: &[&str]) -> Zone {
+        Zone::new(
+            mesh,
+            names.iter().map(|(n, a)| Entry { name: n.to_string(), v6: v6(*a), v4: Some(Ipv4Addr::new(198, 18, 0, *a as u8)) }),
+            &shadowed.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    fn ask(z: &Zone, name: &str, qtype: u16) -> Response {
+        let q = build_query(7, name, qtype).unwrap();
+        parse_response(&respond(&q, z).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn bare_and_mesh_names_resolve_to_the_one_device() {
+        let z = zone(Some("home"), &[("dovm", 1), ("pop-os", 2)], &[]);
+        for q in ["dovm", "DOVM", "dovm.home", "dovm.home.", "Dovm.Home"] {
+            assert_eq!(z.resolve(q).map(|e| e.v6), Some(v6(1)), "{q}");
+        }
+        assert_eq!(ask(&z, "dovm.home", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
+        assert_eq!(ask(&z, "dovm", TYPE_A).answers, vec![Rdata::A(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ask(&z, "pop-os.home", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
+    }
+
+    #[test]
+    fn other_suffixes_are_not_ours() {
+        let z = zone(Some("home"), &[("dovm", 1)], &[]);
+        assert_eq!(z.lookup("dovm.mesh"), Lookup::NotOurs);
+        assert_eq!(z.lookup("dovm.home.example"), Lookup::NotOurs);
+        assert_eq!(ask(&z, "dovm.mesh", TYPE_AAAA).rcode, REFUSED);
+        assert_eq!(ask(&z, "example.com", TYPE_A).rcode, REFUSED);
+        // With no mesh name only bare names are ours.
+        let z = zone(None, &[("dovm", 1)], &[]);
+        assert_eq!(z.resolve("dovm").map(|e| e.v6), Some(v6(1)));
+        assert_eq!(z.lookup("dovm.home"), Lookup::NotOurs);
+    }
+
+    #[test]
+    fn a_shared_name_resolves_to_nothing() {
+        let z = zone(Some("home"), &[("laptop", 1), ("laptop", 2), ("dovm", 3)], &[]);
+        assert_eq!(z.lookup("laptop"), Lookup::Ambiguous);
+        assert_eq!(z.lookup("laptop.home"), Lookup::Ambiguous);
+        let r = ask(&z, "laptop.home", TYPE_AAAA);
+        assert_eq!((r.rcode, r.answers.len()), (NXDOMAIN, 0));
+        // Bare: not ours to deny.
+        assert_eq!(ask(&z, "laptop", TYPE_AAAA).rcode, REFUSED);
+        // The same device under two links is one device.
+        let z = zone(Some("home"), &[("dovm", 1), ("dovm", 1)], &[]);
+        assert!(z.resolve("dovm").is_some());
+        assert_eq!(zone(Some("home"), &[("laptop", 1), ("laptop", 2)], &[]).unserved(), vec![("laptop".to_string(), "more than one device has this name")]);
+    }
+
+    #[test]
+    fn host_names_and_shadowed_names_are_never_served() {
+        let z = zone(Some("home"), &[("localhost", 1), ("printer", 2), ("dovm", 3), ("1234", 4)], &["printer"]);
+        assert_eq!(z.lookup("localhost"), Lookup::Unknown);
+        assert_eq!(z.lookup("localhost.home"), Lookup::Unknown);
+        assert_eq!(z.lookup("printer"), Lookup::Shadowed);
+        assert_eq!(z.lookup("PRINTER."), Lookup::Shadowed);
+        // The qualified form cannot shadow anything: it is ours.
+        assert_eq!(z.resolve("printer.home").map(|e| e.v6), Some(v6(2)));
+        assert_eq!(z.lookup("1234"), Lookup::Unknown);
+        assert_eq!(ask(&z, "printer", TYPE_A).rcode, REFUSED);
+        assert_eq!(ask(&z, "printer.home", TYPE_A).answers.len(), 1);
+        assert_eq!(ask(&z, "localhost", TYPE_A).rcode, REFUSED);
+        assert!(z.resolve("dovm").is_some());
+    }
+
+    #[test]
+    fn mesh_name_rules() {
+        assert_eq!(mesh_name_problem("home-lab"), None);
+        assert_eq!(mesh_name_problem("Abdul"), None);
+        for bad in ["", "a.b", "local", "localhost", "arpa", "onion", "-x", "x-", "123", "a b", "home"] {
+            assert!(mesh_name_problem(bad).is_some(), "{bad}");
+        }
+        // An unusable mesh name serves bare names only.
+        let z = zone(Some("local"), &[("dovm", 1)], &[]);
+        assert_eq!(z.mesh(), None);
+        assert!(z.resolve("dovm").is_some());
+        assert_eq!(z.lookup("dovm.local"), Lookup::NotOurs);
+    }
+
+    #[test]
+    fn apex_answers_soa_and_negatives_carry_it() {
+        let z = zone(Some("lab"), &[("dovm", 1)], &[]);
+        let r = ask(&z, "lab", TYPE_SOA);
+        assert_eq!(r.answers, vec![Rdata::Soa("lab".into())]);
+        let r = ask(&z, "nope.lab", TYPE_A);
+        assert_eq!((r.rcode, r.soa.as_deref()), (NXDOMAIN, Some("lab")));
+        // A v6-only device: NODATA for A, not NXDOMAIN.
+        let z = Zone::new(Some("lab"), [Entry { name: "v6only".into(), v6: v6(9), v4: None }], &BTreeSet::new());
+        let r = ask(&z, "v6only.lab", TYPE_A);
+        assert_eq!((r.rcode, r.answers.len(), r.soa.as_deref()), (NOERROR, 0, Some("lab")));
+    }
+
+    #[test]
+    fn hostile_messages_never_panic_and_never_answer_a_response() {
+        let z = zone(Some("home"), &[("dovm", 1)], &[]);
+        let q = build_query(1, "dovm.home", TYPE_AAAA).unwrap();
+        for cut in 0..q.len() {
+            if let Some(r) = respond(&q[..cut], &z) {
+                assert_eq!(parse_response(&r).unwrap().answers.len(), 0, "truncation {cut} answered");
+            }
+        }
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        for _ in 0..20_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng % 64) as usize;
+            let bytes: Vec<u8> = (0..len).map(|i| (rng >> (i % 8 * 8)) as u8).collect();
+            let _ = respond(&bytes, &z);
+            let mut m = q.clone();
+            let at = (rng as usize) % m.len();
+            m[at] = (rng >> 32) as u8;
+            let _ = respond(&m, &z);
+        }
+        // Pointer loops.
+        let mut looped = q[..12].to_vec();
+        looped.extend_from_slice(&[0xC0, 0x0C, 0, 28, 0, 1]);
+        assert_eq!(parse_response(&respond(&looped, &z).unwrap()).unwrap().rcode, FORMERR);
+        let mut resp = q.clone();
+        resp[2] |= 0x80;
+        assert_eq!(respond(&resp, &z), None);
+    }
+
+    #[test]
+    fn udp_reply_swaps_addresses_and_checksums() {
+        let z = zone(Some("home"), &[("dovm", 1)], &[]);
+        let dns = build_query(9, "dovm.home", TYPE_AAAA).unwrap();
+        let client = v6(77);
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&5353u16.to_be_bytes());
+        udp.extend_from_slice(&DNS_PORT.to_be_bytes());
+        udp.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(&dns);
+        let mut pkt = vec![0x60, 0, 0, 0];
+        pkt.extend_from_slice(&(udp.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&[17, 64]);
+        pkt.extend_from_slice(&client.octets());
+        pkt.extend_from_slice(&RESPONDER_V6.octets());
+        pkt.extend_from_slice(&udp);
+        let reply = udp6_reply(&pkt, &z).expect("a reply");
+        assert_eq!(&reply[8..24], &RESPONDER_V6.octets());
+        assert_eq!(&reply[24..40], &client.octets());
+        let rudp = &reply[40..];
+        assert_eq!(u16::from_be_bytes([rudp[2], rudp[3]]), 5353);
+        // A UDP checksum verifies when the sum over the pseudo-header and the
+        // datagram, checksum included, folds to all ones.
+        let mut acc = sum16(0, &RESPONDER_V6.octets());
+        acc = sum16(acc, &client.octets());
+        acc = sum16(acc, &(rudp.len() as u32).to_be_bytes());
+        acc = sum16(acc, &[0, 0, 0, 17]);
+        assert_eq!(fold(sum16(acc, rudp)), 0xFFFF);
+        assert_eq!(parse_response(&rudp[8..]).unwrap().answers, vec![Rdata::Aaaa(v6(1))]);
+        // Not to the responder: not ours.
+        let mut other = pkt.clone();
+        other[39] = 0x54;
+        assert_eq!(udp6_reply(&other, &z), None);
+    }
+
+    #[test]
+    fn hosts_file_and_legacy_block() {
+        let text = "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n# BEGIN tunlion-mesh (managed by tunlion; edits here are overwritten)\nfdf1:1af7:c30d::1 dovm.mesh\n# END tunlion-mesh\n::1 ip6-localhost\n";
+        let names = hosts_file_names(text, LEGACY_HOSTS_BEGIN);
+        assert!(names.contains("printer") && names.contains("printer.lan") && names.contains("localhost"));
+        assert!(!names.contains("dovm.mesh") && !names.contains("office"));
+        assert_eq!(
+            strip_legacy_hosts_block(text).unwrap(),
+            "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n::1 ip6-localhost\n"
+        );
+        assert_eq!(strip_legacy_hosts_block("127.0.0.1 localhost\n"), None);
+        // Unterminated: not what we wrote, left alone.
+        assert_eq!(strip_legacy_hosts_block("a\n# BEGIN tunlion-mesh x\nb\n"), None);
+    }
+
+    #[test]
+    fn upstream_checks() {
+        let resolves = Response { id: 1, rcode: NOERROR, authoritative: false, answers: vec![Rdata::A(Ipv4Addr::LOCALHOST)], soa: None };
+        let nx = Response { id: 1, rcode: NXDOMAIN, authoritative: false, answers: vec![], soa: None };
+        let fail = Response { id: 1, rcode: 2, authoritative: false, answers: vec![], soa: None };
+        assert_eq!(upstream_verdict(&[Some(nx.clone()), Some(resolves)]), Upstream::Resolves);
+        assert_eq!(upstream_verdict(&[Some(nx.clone()), Some(nx.clone())]), Upstream::Absent);
+        assert_eq!(upstream_verdict(&[Some(nx.clone()), None]), Upstream::Unknown);
+        assert_eq!(upstream_verdict(&[Some(fail)]), Upstream::Unknown);
+        assert_eq!(upstream_verdict(&[]), Upstream::Unknown);
+        let (servers, search) = resolv_conf("nameserver 1.1.1.1\nnameserver fe80::1%eth0\nsearch corp.example lab\n# x\n");
+        assert_eq!(servers.len(), 2);
+        assert_eq!(search, vec!["corp.example", "lab"]);
+        assert_eq!(shadow_queries("Printer", &search, Some("lab")), vec!["printer", "printer.corp.example"]);
+    }
+}

@@ -1,13 +1,39 @@
 //! CLI shim for the L3 overlay data plane.
 //!
 //! The implementation moved, whole, to `filament-peerloop::l3`: the same TUN and
-//! userspace-netstack paths, routes, exit-route plan and MagicDNS machinery the
+//! userspace-netstack paths, routes, exit-route plan and device-name responder the
 //! daemon used before. This module only supplies the two facts that are still
 //! the CLI's own — the `advertise-routes` setting and this machine's short name —
 //! and re-exports the library API (`L3::start`, `dial`, `bind`, `addr_of`,
 //! `is_verified_peer`, …). No implementation is duplicated here.
 
 pub use filament_peerloop::l3::*;
+
+/// This mesh's name for its devices (`<device>.<mesh name>`): the newest
+/// owner-signed one in this device's access store, if any.
+pub(crate) fn mesh_name() -> Option<String> {
+    use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return None;
+    }
+    current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store())
+}
+
+/// `host` without this mesh's suffix (`dovm.home` -> `dovm`). Pure.
+pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, mesh: Option<&str>) -> &'a str {
+    mesh.and_then(|m| host.strip_suffix(m)?.strip_suffix('.')).filter(|l| !l.is_empty()).unwrap_or(host)
+}
+
+/// How native tools spell a device here: `<name>.<mesh name>`, or the bare
+/// name while no mesh name is set. Pure.
+pub(crate) fn device_host(name: &str, mesh: Option<&str>) -> String {
+    let name = name.to_ascii_lowercase();
+    match mesh {
+        Some(m) => format!("{name}.{m}"),
+        None => name,
+    }
+}
 
 /// The prefixes this machine offers to carry, read from the CLI's setting.
 pub fn advertised_prefixes() -> Vec<String> {

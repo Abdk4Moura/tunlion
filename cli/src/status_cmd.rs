@@ -350,7 +350,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(serving_pid(pid_alive, responding));
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
-        ui::say(&ui::paint(ui::Tone::Dim, "  exposed on .mesh:"));
+        ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
             let scope = match &b.peers {
                 Some(p) if !p.is_empty() => p.join(","),
