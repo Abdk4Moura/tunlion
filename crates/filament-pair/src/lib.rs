@@ -1,23 +1,30 @@
-//! Tunlion PAKE core — the single SPAKE2 implementation shared by the CLI
+//! Tunlion PAKE core: the single pairing implementation shared by the CLI
 //! (native) and the browser (wasm32). See docs/L1-pake-protocol.md.
 //!
-//! Design (L1-a):
-//!   - `Spake2::<Ed25519Group>::start_symmetric` (either peer may initiate).
-//!     BOTH sides MUST pass the identical Password AND Identity (§3.1 footgun)
-//!     or they derive two valid-but-different K with no error.
-//!   - `start()` returns the 33-byte outbound element + opaque state.
-//!   - `finish()` consumes the peer's element and returns **K itself** (not
-//!     straight to the secret) — K is needed for BOTH the confirmation MAC and
-//!     the HKDF-to-pinned-secret.
-//!   - `confirm_mac(K, dir, fp_lo, fp_hi, caps)` is the §4 key-confirmation MAC,
-//!     folding the SORTED DTLS fingerprints AND the agreed capability set, so a
-//!     server that substitutes a DTLS cert OR rewrites caps breaks the MAC.
-//!   - `secret_from_k(K)` is the §5.1 HKDF to the 32-byte pinned secret (agreed,
-//!     never transmitted).
+//! A pairing [`Session`] runs symmetric SPAKE2 (`Spake2::<Ed25519Group>`,
+//! either peer may initiate) together with an ML-KEM-768 exchange, and
+//! derives one session key from both:
 //!
-//! Production RNG is OsRng (getrandom -> /dev/urandom on native,
-//! crypto.getRandomValues on wasm). The spike's seeded RNG and C-ABI handle
-//! table are GONE.
+//!   k = HKDF-SHA256(salt = H(transcript), ikm = K_spake2 || ss_mlkem)
+//!
+//! The transcript names the KEM and holds both SPAKE2 elements, the
+//! encapsulation key and the ciphertext. Everything downstream (the
+//! confirmation MAC, the pinned device secret, the enrolment seals) is keyed
+//! by `k`, never by `K_spake2` alone. This is a combiner, not a post-quantum
+//! PAKE; draft-vos-cfrg-pqpake (CPaceOQUAKE) is tracked, and nothing here
+//! builds on it.
+//!
+//! Flow: both sides send their element and an encapsulation key. The side
+//! whose element sorts lower decapsulates; the other encapsulates to it and
+//! sends the ciphertext with its confirmation. See [`kem_role`].
+//!
+//! `confirm_mac(k, dir, fp_lo, fp_hi, caps, scope)` folds the SORTED transport
+//! fingerprints, the agreed capability set and the scope, and
+//! `secret_from_k(k)` is the HKDF to the 32-byte pinned secret (agreed, never
+//! transmitted). Both take the SESSION key.
+//!
+//! Production RNG is the OS CSPRNG (getrandom: /dev/urandom on native,
+//! crypto.getRandomValues on wasm).
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -29,9 +36,6 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub mod words;
 
-/// The opaque SPAKE2 session type, re-exported so consumers (the CLI) can hold
-/// it between `start` and `finish` without depending on the `spake2` crate.
-pub type PakeState = Spake2<Ed25519Group>;
 
 /// The production OS CSPRNG, as an `RngCore + CryptoRng`.
 pub fn os_rng() -> impl RngCore + CryptoRng {
@@ -55,38 +59,242 @@ fn identity_bytes(nameplate: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Begin a symmetric SPAKE2 exchange using the OS CSPRNG.
-///
-/// `password` = the normalized adj-animal words (NEVER sent to the server).
-/// `nameplate` = the numeric routing suffix (the only thing the server sees).
-///
-/// Returns the opaque session state (consumed by `finish`) and the 33-byte
-/// outbound SPAKE2 element to relay to the peer.
-pub fn start(password: &[u8], nameplate: &[u8]) -> (Spake2<Ed25519Group>, Vec<u8>) {
-    start_with_rng(password, nameplate, OsRngCompat)
+/// The version on every PAKE frame. No compatibility: a frame of any other
+/// version is refused.
+pub const WIRE_VERSION: u64 = 3;
+
+/// The KEM in the session key schedule, named in the transcript.
+const KEM_NAME: &[u8] = b"ML-KEM-768";
+/// Domain label of the session key (transcript hash and HKDF info).
+const SESSION_LABEL: &[u8] = b"tunlion-pair-session-v2";
+/// ML-KEM-768 encapsulation key and ciphertext sizes.
+pub const KEM_KEY_LEN: usize = 1184;
+pub const KEM_CIPHERTEXT_LEN: usize = 1088;
+const KEM_DK_LEN: usize = 2400;
+
+/// Which half of the KEM exchange this side does, from the two elements both
+/// sides hold: the lower element decapsulates, the higher encapsulates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KemRole {
+    Decapsulate,
+    Encapsulate,
 }
 
-/// Test/interop seam: begin with a caller-supplied RNG. Production uses
-/// `start` (OsRng). Kept `pub` so deterministic interop harnesses can pin the
-/// scalar — NEVER used on the real pairing path.
-pub fn start_with_rng<R: RngCore + CryptoRng>(
-    password: &[u8],
-    nameplate: &[u8],
-    rng: R,
-) -> (Spake2<Ed25519Group>, Vec<u8>) {
-    Spake2::<Ed25519Group>::start_symmetric_with_rng(
-        &Password::new(password),
-        &Identity::new(&identity_bytes(nameplate)),
-        rng,
-    )
+/// The KEM role for `mine` against `theirs`; `None` when they are equal (our
+/// own element reflected back, never an honest peer).
+pub fn kem_role(mine: &[u8], theirs: &[u8]) -> Option<KemRole> {
+    match mine.cmp(theirs) {
+        std::cmp::Ordering::Less => Some(KemRole::Decapsulate),
+        std::cmp::Ordering::Greater => Some(KemRole::Encapsulate),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
-/// Finish the exchange: consume the peer's 33-byte element, return the shared
-/// key K (raw bytes). `None` if the element is malformed. NOTE: SPAKE2 alone
-/// does NOT prove the peer derived the same K — the caller MUST run key
-/// confirmation (`confirm_mac`) before trusting K.
-pub fn finish(state: Spake2<Ed25519Group>, peer_msg: &[u8]) -> Option<Vec<u8>> {
-    state.finish(peer_msg).ok()
+/// Why a session step could not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairError {
+    /// A malformed or reflected element, encapsulation key or ciphertext.
+    Malformed,
+    /// This side encapsulates and the peer's encapsulation key has not
+    /// arrived yet: nothing was consumed, call again when it has.
+    NeedKemKey,
+}
+
+/// One pairing session: a SPAKE2 run plus the ML-KEM-768 exchange.
+pub struct Session {
+    spake: Option<Spake2<Ed25519Group>>,
+    msg: Vec<u8>,
+    ek: Vec<u8>,
+    dk: Box<[u8; KEM_DK_LEN]>,
+    role: Option<KemRole>,
+    k_spake: Option<Vec<u8>>,
+    peer_msg: Option<Vec<u8>>,
+    /// The ciphertext: the one we sent (encapsulator) or received (decapsulator).
+    ct: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        wipe(&mut self.dk[..]);
+        if let Some(k) = self.k_spake.as_mut() {
+            wipe(k);
+        }
+        if let Some(k) = self.key.as_mut() {
+            wipe(k);
+        }
+    }
+}
+
+fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // Volatile so the store is not optimised away.
+        unsafe { std::ptr::write_volatile(x, 0) };
+    }
+}
+
+impl Session {
+    /// Begin a session with the OS CSPRNG.
+    ///
+    /// `password` = the normalized adj-animal words (NEVER sent to the server).
+    /// `nameplate` = the numeric routing suffix (the only thing the server sees).
+    pub fn start(password: &[u8], nameplate: &[u8]) -> Session {
+        Self::start_with_rng(password, nameplate, OsRngCompat)
+    }
+
+    /// Test/interop seam: begin with a caller-supplied RNG (it also seeds the
+    /// ML-KEM key pair). Production uses `start`. NEVER used on the real
+    /// pairing path.
+    pub fn start_with_rng<R: RngCore + CryptoRng>(password: &[u8], nameplate: &[u8], mut rng: R) -> Session {
+        let mut seed = [0u8; 64];
+        rng.fill_bytes(&mut seed);
+        let pair = libcrux_ml_kem::mlkem768::generate_key_pair(seed);
+        wipe(&mut seed);
+        let (dk, ek) = pair.into_parts();
+        let dk: [u8; KEM_DK_LEN] = dk.into();
+        let (spake, msg) = Spake2::<Ed25519Group>::start_symmetric_with_rng(
+            &Password::new(password),
+            &Identity::new(&identity_bytes(nameplate)),
+            rng,
+        );
+        Session {
+            spake: Some(spake),
+            msg,
+            ek: ek.as_slice().to_vec(),
+            dk: Box::new(dk),
+            role: None,
+            k_spake: None,
+            peer_msg: None,
+            ct: None,
+            key: None,
+        }
+    }
+
+    /// Our 33-byte SPAKE2 element, to relay to the peer.
+    pub fn message(&self) -> &[u8] {
+        &self.msg
+    }
+
+    /// Our ML-KEM-768 encapsulation key, sent with the element.
+    pub fn kem_key(&self) -> &[u8] {
+        &self.ek
+    }
+
+    /// Consume the peer's element (and, when this side encapsulates, its
+    /// encapsulation key). Later calls are no-ops: K comes from the FIRST
+    /// element only, so a copy or a different element never buys a guess.
+    /// SPAKE2 alone does not prove the peer derived the same K: the caller
+    /// MUST run key confirmation before trusting the session.
+    pub fn finish(&mut self, peer_msg: &[u8], peer_ek: Option<&[u8]>) -> Result<(), PairError> {
+        if self.spake.is_none() {
+            return Ok(());
+        }
+        let role = kem_role(&self.msg, peer_msg).ok_or(PairError::Malformed)?;
+        let encapsulated = match role {
+            KemRole::Decapsulate => None,
+            KemRole::Encapsulate => {
+                let ek = peer_ek.ok_or(PairError::NeedKemKey)?;
+                let ek = libcrux_ml_kem::mlkem768::MlKem768PublicKey::try_from(ek).map_err(|_| PairError::Malformed)?;
+                if !libcrux_ml_kem::mlkem768::validate_public_key(&ek) {
+                    return Err(PairError::Malformed);
+                }
+                let mut coins = [0u8; 32];
+                OsRngCompat.fill_bytes(&mut coins);
+                let (ct, ss) = libcrux_ml_kem::mlkem768::encapsulate(&ek, coins);
+                wipe(&mut coins);
+                Some((ek.as_slice().to_vec(), ct.as_slice().to_vec(), ss))
+            }
+        };
+        let spake = self.spake.take().expect("checked above");
+        let k = spake.finish(peer_msg).map_err(|_| PairError::Malformed)?;
+        self.role = Some(role);
+        self.peer_msg = Some(peer_msg.to_vec());
+        self.k_spake = Some(k);
+        if let Some((ek, ct, mut ss)) = encapsulated {
+            self.key = Some(self.derive(&ek, &ct, &ss));
+            wipe(&mut ss);
+            self.ct = Some(ct);
+        }
+        Ok(())
+    }
+
+    /// Whether the peer's element was consumed (SPAKE2 done; committed to
+    /// this peer). The session key may still be waiting for the ciphertext.
+    pub fn has_k(&self) -> bool {
+        self.k_spake.is_some()
+    }
+
+    /// Our KEM role, once the peer's element was consumed.
+    pub fn role(&self) -> Option<KemRole> {
+        self.role
+    }
+
+    /// The ciphertext to send with our confirmation: `Some` only on the
+    /// encapsulating side, after `finish`.
+    pub fn ciphertext(&self) -> Option<&[u8]> {
+        match self.role {
+            Some(KemRole::Encapsulate) => self.ct.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Decapsulating side: take the peer's ciphertext and derive the session
+    /// key. Only the first ciphertext counts; later calls are no-ops.
+    pub fn absorb_ciphertext(&mut self, ct: &[u8]) -> Result<(), PairError> {
+        if self.role != Some(KemRole::Decapsulate) || self.key.is_some() {
+            return Ok(());
+        }
+        let parsed = libcrux_ml_kem::mlkem768::MlKem768Ciphertext::try_from(ct).map_err(|_| PairError::Malformed)?;
+        let dk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(&*self.dk);
+        let mut ss = libcrux_ml_kem::mlkem768::decapsulate(&dk, &parsed);
+        let mut dk: [u8; KEM_DK_LEN] = dk.into();
+        wipe(&mut dk);
+        let ek = self.ek.clone();
+        self.key = Some(self.derive(&ek, ct, &ss));
+        wipe(&mut ss);
+        wipe(&mut self.dk[..]);
+        self.ct = Some(ct.to_vec());
+        Ok(())
+    }
+
+    /// The session key, once both the SPAKE2 and the KEM halves are in.
+    pub fn key(&self) -> Option<&Vec<u8>> {
+        self.key.as_ref()
+    }
+
+    fn derive(&self, ek: &[u8], ct: &[u8], ss: &[u8]) -> Vec<u8> {
+        session_key(
+            self.k_spake.as_deref().expect("SPAKE2 finished"),
+            ss,
+            &self.msg,
+            self.peer_msg.as_deref().expect("SPAKE2 finished"),
+            ek,
+            ct,
+        )
+    }
+}
+
+/// The session key schedule: HKDF-SHA256 with the transcript hash as salt
+/// and `K_spake2 || ss_mlkem` as input. The transcript is length-prefixed:
+/// label, KEM name, the two elements in sorted order, the decapsulator's
+/// encapsulation key, the ciphertext. Public as a test seam.
+pub fn session_key(k_spake: &[u8], ss: &[u8], msg_a: &[u8], msg_b: &[u8], ek: &[u8], ct: &[u8]) -> Vec<u8> {
+    use sha2_pake::Digest;
+    let (lo, hi) = if msg_a < msg_b { (msg_a, msg_b) } else { (msg_b, msg_a) };
+    let mut t = Sha256::new();
+    for field in [SESSION_LABEL, KEM_NAME, lo, hi, ek, ct] {
+        t.update((field.len() as u32).to_le_bytes());
+        t.update(field);
+    }
+    let salt = t.finalize();
+    let mut ikm = Vec::with_capacity(k_spake.len() + ss.len());
+    ikm.extend_from_slice(k_spake);
+    ikm.extend_from_slice(ss);
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    wipe(&mut ikm);
+    let mut out = vec![0u8; 32];
+    hk.expand(SESSION_LABEL, &mut out).expect("32 bytes is a valid HKDF length");
+    out
 }
 
 /// Introduction scope the browser binds into its confirmation MAC (the wasm
@@ -345,64 +553,91 @@ mod wasm {
     use super::*;
     use wasm_bindgen::prelude::*;
 
-    /// A live SPAKE2 session for the browser. Owns the secret scalar; consumed
-    /// by `finish`.
+    /// A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
+    /// the secret scalar and the decapsulation key.
     #[wasm_bindgen]
     pub struct PakeSession {
-        state: Option<Spake2<Ed25519Group>>,
-        msg: Vec<u8>,
-        k: Option<Vec<u8>>,
+        inner: Session,
     }
 
     #[wasm_bindgen]
     impl PakeSession {
-        /// Begin symmetric SPAKE2 with OsRng (crypto.getRandomValues).
+        /// Begin with the OS CSPRNG (crypto.getRandomValues).
         #[wasm_bindgen(constructor)]
         pub fn new(password: &[u8], nameplate: &[u8]) -> PakeSession {
-            let (state, msg) = start(password, nameplate);
-            PakeSession { state: Some(state), msg, k: None }
+            PakeSession { inner: Session::start(password, nameplate) }
         }
 
         /// The 33-byte outbound SPAKE2 element to relay to the peer.
         #[wasm_bindgen(js_name = message)]
         pub fn message(&self) -> Vec<u8> {
-            self.msg.clone()
+            self.inner.message().to_vec()
         }
 
-        /// Consume the peer's element; derive K (held internally). Returns true
-        /// on success. After this, `confirm_mac`/`secret` are available.
+        /// Our ML-KEM-768 encapsulation key, sent with the element.
+        #[wasm_bindgen(js_name = kemKey)]
+        pub fn kem_key(&self) -> Vec<u8> {
+            self.inner.kem_key().to_vec()
+        }
+
+        /// Consume the peer's element and encapsulation key (empty when the
+        /// payload had none). Returns "ok", "wait" (this side encapsulates and
+        /// has no key yet; nothing consumed) or "malformed".
         #[wasm_bindgen(js_name = finish)]
-        pub fn finish_js(&mut self, peer_msg: &[u8]) -> bool {
-            let Some(state) = self.state.take() else { return false };
-            match super::finish(state, peer_msg) {
-                Some(k) => {
-                    self.k = Some(k);
-                    true
-                }
-                None => false,
+        pub fn finish_js(&mut self, peer_msg: &[u8], peer_ek: &[u8]) -> String {
+            let ek = (!peer_ek.is_empty()).then_some(peer_ek);
+            match self.inner.finish(peer_msg, ek) {
+                Ok(()) => "ok",
+                Err(PairError::NeedKemKey) => "wait",
+                Err(PairError::Malformed) => "malformed",
             }
+            .to_string()
         }
 
-        /// §4 confirmation MAC THIS side sends. Handles fingerprint sorting +
-        /// symmetric role derivation so the browser can't get it wrong.
+        /// Whether the peer's element was consumed.
+        #[wasm_bindgen(js_name = hasK)]
+        pub fn has_k(&self) -> bool {
+            self.inner.has_k()
+        }
+
+        /// Whether the session key exists (both halves in).
+        #[wasm_bindgen(js_name = hasKey)]
+        pub fn has_key(&self) -> bool {
+            self.inner.key().is_some()
+        }
+
+        /// The ciphertext to send with our confirmation (encapsulating side).
+        #[wasm_bindgen(js_name = ciphertext)]
+        pub fn ciphertext_js(&self) -> Option<Vec<u8>> {
+            self.inner.ciphertext().map(<[u8]>::to_vec)
+        }
+
+        /// Decapsulating side: take the peer's ciphertext. false if malformed.
+        #[wasm_bindgen(js_name = absorbCiphertext)]
+        pub fn absorb_ciphertext_js(&mut self, ct: &[u8]) -> bool {
+            self.inner.absorb_ciphertext(ct).is_ok()
+        }
+
+        /// The confirmation MAC THIS side sends; None until the session key
+        /// exists. Handles fingerprint sorting + symmetric role derivation.
         #[wasm_bindgen(js_name = ourConfirm)]
         pub fn our_confirm_js(&self, my_fp: &str, their_fp: &str, caps: &str) -> Option<Vec<u8>> {
-            self.k.as_ref().map(|k| super::our_confirm(k, my_fp, their_fp, caps, BROWSER_SCOPE))
+            self.inner.key().map(|k| super::our_confirm(k, my_fp, their_fp, caps, BROWSER_SCOPE))
         }
 
-        /// Verify the peer's confirmation MAC under our K. true == confirmed.
+        /// Verify the peer's confirmation MAC under the session key.
         #[wasm_bindgen(js_name = verifyPeerConfirm)]
         pub fn verify_peer_confirm_js(&self, my_fp: &str, their_fp: &str, caps: &str, received: &[u8]) -> bool {
-            match self.k.as_ref() {
+            match self.inner.key() {
                 Some(k) => super::verify_peer_confirm(k, my_fp, their_fp, caps, BROWSER_SCOPE, received),
                 None => false,
             }
         }
 
-        /// §5.1 derived 64-hex pinned secret. None until `finish` succeeds.
+        /// The 64-hex pinned secret, from the session key.
         #[wasm_bindgen(js_name = secret)]
         pub fn secret_js(&self) -> Option<String> {
-            self.k.as_ref().map(|k| super::secret_from_k(k))
+            self.inner.key().map(|k| super::secret_from_k(k))
         }
     }
 
@@ -497,6 +732,21 @@ mod tests {
     }
     impl CryptoRng for SeedRng {}
 
+    /// Run the element + key + ciphertext exchange between two sessions,
+    /// in process, and return both with their session keys.
+    fn exchange(pw_a: &[u8], np: &[u8], seed_a: u8, pw_b: &[u8], seed_b: u8) -> (Session, Session) {
+        let mut a = Session::start_with_rng(pw_a, np, SeedRng::new([seed_a; 32]));
+        let mut b = Session::start_with_rng(pw_b, np, SeedRng::new([seed_b; 32]));
+        let (ma, ea) = (a.message().to_vec(), a.kem_key().to_vec());
+        let (mb, eb) = (b.message().to_vec(), b.kem_key().to_vec());
+        a.finish(&mb, Some(&eb)).unwrap();
+        b.finish(&ma, Some(&ea)).unwrap();
+        let (enc, dec) = if a.ciphertext().is_some() { (&a, &mut b) } else { (&b, &mut a) };
+        let ct = enc.ciphertext().unwrap().to_vec();
+        dec.absorb_ciphertext(&ct).unwrap();
+        (a, b)
+    }
+
     // Two honest sides with DISTINCT fingerprints, using the REAL role
     // derivation (no hardcoded A/B). fp_a and fp_b are each side's own fp.
     const FP_A: &str = "SHA-256 AA:BB:CC";
@@ -508,10 +758,8 @@ mod tests {
 
     #[test]
     fn mutual_key_same_password_same_secret() {
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"brave-otter", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         // Fixed convention for plain pair: Device-scoped (device-to-device).
         // Both sides derive scope from the authenticated token, so honest ends match.
@@ -525,10 +773,8 @@ mod tests {
 
     #[test]
     fn reflection_is_rejected() {
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"brave-otter", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let _kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let (ka, _kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         // Fixed convention for plain pair: Device-scoped.
         let a_sends = our_confirm(&ka, FP_A, FP_B, &caps, SCOPE_DEVICE);
@@ -537,10 +783,8 @@ mod tests {
 
     #[test]
     fn wrong_password_confirmation_fails() {
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"tidy-walrus", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"tidy-walrus", 2);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         let a_sends = our_confirm(&ka, FP_A, FP_B, &caps, SCOPE_DEVICE);
         assert!(!verify_peer_confirm(&kb, FP_B, FP_A, &caps, SCOPE_DEVICE, &a_sends));
@@ -548,10 +792,8 @@ mod tests {
 
     #[test]
     fn fingerprint_mismatch_confirmation_fails() {
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"brave-otter", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         let mitm_to_a = "SHA-256 99:MITM:A";
         let mitm_to_b = "SHA-256 99:MITM:B";
@@ -562,10 +804,8 @@ mod tests {
 
     #[test]
     fn caps_tamper_confirmation_fails() {
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"brave-otter", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let a_sends = our_confirm(&ka, FP_A, FP_B, &canonical_caps(&["transfer".into()]), SCOPE_DEVICE);
         let tampered_caps = canonical_caps(&["transfer".into(), "remote-exec".into()]);
         assert!(!verify_peer_confirm(&kb, FP_B, FP_A, &tampered_caps, SCOPE_DEVICE, &a_sends));
@@ -576,10 +816,8 @@ mod tests {
         // Confused-deputy: token scope is User on one side, Device on the other.
         // Both sides derived scope from the authenticated token; a tamper that
         // flips one side's view must break confirmation.
-        let (sa, ma) = start_with_rng(b"brave-otter", b"314", SeedRng::new([1u8; 32]));
-        let (sb, mb) = start_with_rng(b"brave-otter", b"314", SeedRng::new([2u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         // Scope byte is mandatory: User-scoped token (reach me, broad).
         let a_sends = our_confirm(&ka, FP_A, FP_B, &caps, SCOPE_USER);
@@ -643,14 +881,95 @@ mod tests {
         let (np_c, pw_c) = split_code(&norm_code(spoken)); // creator
         let (np_k, pw_k) = split_code(&norm_code(spoken)); // claimer (typed)
         assert_eq!((np_c.as_str(), pw_c.as_str()), (np_k.as_str(), pw_k.as_str()));
-        let (sa, ma) = start_with_rng(pw_c.as_bytes(), np_c.as_bytes(), SeedRng::new([7u8; 32]));
-        let (sb, mb) = start_with_rng(pw_k.as_bytes(), np_k.as_bytes(), SeedRng::new([8u8; 32]));
-        let ka = finish(sa, &mb).unwrap();
-        let kb = finish(sb, &ma).unwrap();
+        let (a, b) = exchange(pw_c.as_bytes(), np_c.as_bytes(), 7, pw_k.as_bytes(), 8);
+        let (ka, kb) = (a.key().unwrap().clone(), b.key().unwrap().clone());
         let caps = canonical_caps(&["transfer".into()]);
         // Plain pair convention: Device-scoped.
         assert!(verify_peer_confirm(&kb, FP_B, FP_A, &caps, SCOPE_DEVICE, &our_confirm(&ka, FP_A, FP_B, &caps, SCOPE_DEVICE)));
         assert_eq!(secret_from_k(&ka), secret_from_k(&kb));
+    }
+
+    /// A recording plus a discrete-log oracle. The test double is handed what
+    /// such an oracle yields: both SPAKE2 scalars, so it reruns both sides and
+    /// gets K exactly (here: by replaying the same seeded RNG). It also has the
+    /// whole transcript. Without the ML-KEM shared secret it still cannot
+    /// rebuild the session key, the pinned secret or a confirmation MAC, for
+    /// the right password or any other.
+    #[test]
+    fn a_discrete_log_oracle_does_not_yield_the_pinned_secret() {
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        let caps = canonical_caps(&["transfer".into()]);
+        let recorded_mac = our_confirm(a.key().unwrap(), FP_A, FP_B, &caps, SCOPE_DEVICE);
+        let pinned = secret_from_k(a.key().unwrap());
+        let (enc, dec) = if a.ciphertext().is_some() { (&a, &b) } else { (&b, &a) };
+        let (ek, ct) = (dec.kem_key().to_vec(), enc.ciphertext().unwrap().to_vec());
+
+        for guess in [&b"brave-otter"[..], b"tidy-walrus", b"calm-heron"] {
+            // The oracle's K for this guess: rerun SPAKE2 with the recovered
+            // scalars (same RNG stream) under the guessed password.
+            let mut a2 = Session::start_with_rng(guess, b"314", SeedRng::new([1; 32]));
+            let b2 = Session::start_with_rng(guess, b"314", SeedRng::new([2; 32]));
+            a2.finish(b2.message(), Some(b2.kem_key())).unwrap();
+            let k_guess = a2.k_spake.clone().unwrap();
+            // Every value of ss it could try is a guess at a 256-bit secret.
+            for ss in [[0u8; 32], [0xff; 32]] {
+                let k = session_key(&k_guess, &ss, a.message(), b.message(), &ek, &ct);
+                assert_ne!(secret_from_k(&k), pinned);
+                assert_ne!(our_confirm(&k, FP_A, FP_B, &caps, SCOPE_DEVICE), recorded_mac);
+            }
+            // The double does reproduce K itself, so the checks above are not
+            // passing for want of the right K.
+            if guess == b"brave-otter" {
+                assert_eq!(&k_guess, a.k_spake.as_ref().unwrap(), "the double reproduces K exactly");
+            }
+        }
+    }
+
+    #[test]
+    fn the_lower_element_decapsulates_and_both_keys_agree() {
+        let (a, b) = exchange(b"brave-otter", b"314", 1, b"brave-otter", 2);
+        assert_ne!(a.role(), b.role());
+        let dec = if a.role() == Some(KemRole::Decapsulate) { &a } else { &b };
+        let enc = if a.role() == Some(KemRole::Decapsulate) { &b } else { &a };
+        assert!(dec.message() < enc.message());
+        assert!(dec.ciphertext().is_none() && enc.ciphertext().unwrap().len() == KEM_CIPHERTEXT_LEN);
+        assert_eq!(a.key(), b.key());
+        assert_eq!(a.kem_key().len(), KEM_KEY_LEN);
+    }
+
+    #[test]
+    fn a_tampered_ciphertext_breaks_confirmation() {
+        let mut a = Session::start_with_rng(b"brave-otter", b"314", SeedRng::new([1; 32]));
+        let mut b = Session::start_with_rng(b"brave-otter", b"314", SeedRng::new([2; 32]));
+        let (ma, ea, mb, eb) = (a.message().to_vec(), a.kem_key().to_vec(), b.message().to_vec(), b.kem_key().to_vec());
+        a.finish(&mb, Some(&eb)).unwrap();
+        b.finish(&ma, Some(&ea)).unwrap();
+        let (enc, dec) = if a.ciphertext().is_some() { (&a, &mut b) } else { (&b, &mut a) };
+        let mut ct = enc.ciphertext().unwrap().to_vec();
+        ct[0] ^= 1;
+        dec.absorb_ciphertext(&ct).unwrap();
+        let caps = canonical_caps(&["transfer".into()]);
+        let sent = our_confirm(enc.key().unwrap(), FP_A, FP_B, &caps, SCOPE_DEVICE);
+        assert!(!verify_peer_confirm(dec.key().unwrap(), FP_B, FP_A, &caps, SCOPE_DEVICE, &sent));
+    }
+
+    #[test]
+    fn the_encapsulator_waits_for_the_key_and_refuses_a_bad_one() {
+        let mut a = Session::start_with_rng(b"brave-otter", b"314", SeedRng::new([1; 32]));
+        let mut b = Session::start_with_rng(b"brave-otter", b"314", SeedRng::new([2; 32]));
+        let (enc, dec) = if a.message() > b.message() { (&mut a, &mut b) } else { (&mut b, &mut a) };
+        let peer = dec.message().to_vec();
+        assert_eq!(enc.finish(&peer, None), Err(PairError::NeedKemKey));
+        assert!(!enc.has_k(), "nothing consumed while waiting");
+        assert_eq!(enc.finish(&peer, Some(&[0u8; 10])), Err(PairError::Malformed));
+        let mut unreduced = dec.kem_key().to_vec();
+        unreduced[..KEM_KEY_LEN - 32].fill(0xff);
+        assert_eq!(enc.finish(&peer, Some(&unreduced)), Err(PairError::Malformed));
+        assert_eq!(enc.finish(&peer, Some(dec.kem_key())), Ok(()));
+        // Our own element reflected back is refused.
+        let mut c = Session::start_with_rng(b"brave-otter", b"314", SeedRng::new([3; 32]));
+        let own = c.message().to_vec();
+        assert_eq!(c.finish(&own, Some(&[0u8; KEM_KEY_LEN])), Err(PairError::Malformed));
     }
 
     #[test]

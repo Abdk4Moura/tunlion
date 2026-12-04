@@ -1194,6 +1194,17 @@
       ]
     },
     {
+      "path": "proofs/pairing_key_schedule_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/pairing_key_schedule_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/identity_expose_v1_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/identity_expose_v1_model.py",
