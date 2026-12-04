@@ -230,7 +230,8 @@ impl DeviceCert {
     pub fn self_certify(keypair: &Ed25519KeyPair, issued: u64, ttl_secs: u64) -> Result<Self> {
         let key: [u8; 32] = keypair.public_key().as_ref().try_into().map_err(|_| anyhow!("bad key"))?;
         let mut cert = DeviceCert { device_pub: key, user_pub: key, expires: issued.saturating_add(ttl_secs), issued, sig: [0u8; 64] };
-        cert.sig.copy_from_slice(keypair.sign(&cert.canonical_for_signing()).as_ref());
+        let signed = keypair.sign(&cert.canonical_for_signing());
+        cert.sig.copy_from_slice(signed.as_ref());
         Ok(cert)
     }
 
