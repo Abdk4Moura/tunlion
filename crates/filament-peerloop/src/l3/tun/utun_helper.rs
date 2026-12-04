@@ -438,7 +438,7 @@ mod shell {
                 // `route add` reports success for a route that already exists
                 // ("File exists"). Own it only if the kernel now sends it here.
                 if add && !routes_here(net, name) {
-                    return Err(format!("{net} exists via another interface"));
+                    return Err(format!("{net} is not routed to {name} after `route add` (another route holds it, or {name} has no address of that family)"));
                 }
                 if add {
                     st.routes.insert(net);

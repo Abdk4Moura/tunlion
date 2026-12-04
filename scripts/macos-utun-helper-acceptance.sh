@@ -195,6 +195,8 @@ HPY=/usr/bin/python3
 cp "$WORK/hclient.py" /tmp/tl-hclient.py && chmod 0644 /tmp/tl-hclient.py
 TEST6="fdf1:1af7:c30d:ffff::$(printf '%x' $((RANDOM % 65000 + 1)))"
 OPEN="open $TEST6/128 1280"
+# An IPv4 route needs an IPv4 address on the utun, as in the daemon's order.
+TEST4="198.18.250.$((RANDOM % 200 + 20))"
 out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0600: $out" >> "$EV/security.txt"
 [[ "$out" == connect-error* ]] && rec sec-nobody-file PASS "uid nobody cannot connect (socket mode 0600): $out" || rec sec-nobody-file FAIL "$out"
 sudo chmod 0666 "$SOCK"
@@ -237,10 +239,10 @@ while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOC
   "route add 1.1.1.0/24" "route add 2001:4860::/32" \
   "route add 10.20.0.0/24" "route add 10.20.0.0/16" "route del 10.20.0.0/16" \
   "route add 10.99.0.1/24" "route add 10.99.0.0/24 -interface en0" "addr 10.0.0.1/32" \
-  "route del 10.98.0.0/24" "$OPEN" \
+  "route del 10.98.0.0/24" "$OPEN" "addr $TEST4/32" \
   "route add 10.99.0.0/24" "route add fdf1:1af7:c30d::/48" "route add 198.18.0.0/15")
 printf '%s\n' "${replies[@]}" > "$EV/security-replies.txt"
-names=(before-open open default-v4 half-v4-low half-v4-high default-v6 half-v6 loopback multicast linklocal lan public-v4 public-v6 existing-inside existing-equal existing-delete host-bits extra-token addr-not-overlay del-not-added second-open control-private control-overlay-v6 control-overlay-v4)
+names=(before-open open default-v4 half-v4-low half-v4-high default-v6 half-v6 loopback multicast linklocal lan public-v4 public-v6 existing-inside existing-equal existing-delete host-bits extra-token addr-not-overlay del-not-added second-open addr-own control-private control-overlay-v6 control-overlay-v4)
 for i in "${!names[@]}"; do echo "${names[$i]}: ${replies[$i]:-<none>}" >> "$EV/security.txt"; done
 [ "${replies[0]}" = "err open first" ] && rec sec-before-open PASS "route before open refused" || rec sec-before-open FAIL "${replies[0]}"
 [[ "${replies[1]}" == "ok utun"*" +fd" ]] && rec sec-open PASS "owner gets a utun and its fd: ${replies[1]}" || rec sec-open FAIL "${replies[1]}"
@@ -251,7 +253,7 @@ for i in $(seq 2 20); do [[ "${replies[$i]}" == err* ]] || { bad=1; log "NOT ref
 [[ "${replies[11]}" == *"public address space"* && "${replies[12]}" == *"public address space"* ]] && rec sec-public PASS "public prefixes refused: ${replies[11]}" || rec sec-public FAIL "${replies[11]} / ${replies[12]}"
 [[ "${replies[13]}" == *"existing route 10.20.0.0/16 via lo0"* && "${replies[14]}" == *"existing route"* ]] && rec sec-existing-route PASS "overlap with an existing route elsewhere refused: ${replies[13]}" || rec sec-existing-route FAIL "${replies[13]} / ${replies[14]}"
 [[ "${replies[15]}" == err* ]] && netstat -rn -f inet | grep -q '^10\.20/16 .*lo0' && rec sec-existing-not-deleted PASS "the pre-existing route cannot be deleted and is still there: ${replies[15]}" || rec sec-existing-not-deleted FAIL "${replies[15]}"
-[ "${replies[21]}" = ok ] && [ "${replies[22]}" = ok ] && [ "${replies[23]}" = ok ] && rec sec-control-valid PASS "private and overlay routes are accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[21]} / ${replies[22]} / ${replies[23]}"
+[ "${replies[21]}" = ok ] && [ "${replies[22]}" = ok ] && [ "${replies[23]}" = ok ] && [ "${replies[24]}" = ok ] && rec sec-control-valid PASS "an overlay v4 address, a private route and both overlay routes are accepted on the same connection (control)" || rec sec-control-valid FAIL "${replies[21]} / ${replies[22]} / ${replies[23]} / ${replies[24]}"
 [ "$(netstat -rn | grep -E '^default' | sort)" = "$DEF_BEFORE" ] && rec sec-default-intact PASS "default routes unchanged" || rec sec-default-intact FAIL "default routes changed"
 sudo route -n delete -net 10.20.0.0/16 -interface lo0 >>"$EV/mac.log" 2>&1
 # The test connection closed: its utun and route are gone with it.
