@@ -61,20 +61,39 @@ const EXPIRED_GRACE_SECS: u64 = 86_400;
 /// Outstanding challenges one member holds per key, and in all. Each costs a
 /// store pass; anyone holding a token could otherwise open links without limit.
 pub const MAX_CHALLENGES_PER_KEY: usize = 8;
+pub const MAX_CHALLENGES: usize = 64;
 /// What a member answers when its slots for a key are taken; a joiner treats
 /// it as temporary.
-/// Whether `store` holds this token's own `AuthKey` record (same key ID and
-/// the public key the token's secret derives): the store is the mesh the key
-/// belongs to. Pure.
+pub const BUSY_REASON: &str = "busy, try again shortly";
+
+/// Whether `store` holds this token's own `AuthKey` record: the token was
+/// minted in this mesh, and the record has its key ID and the public key its
+/// secret derives. Then the store is the mesh the key belongs to. Pure.
 pub fn store_holds_key(store: &Store, token: &AuthKeyToken) -> bool {
+    if !token.made_in(store.root()) {
+        return false;
+    }
     let Ok(public) = token.public_key() else { return false };
     store.of_kind(Kind::AuthKey).any(|(_, r)| {
         matches!(&r.object, Object::AuthKey { key_id, public: p, .. } if *key_id == token.key_id && p[..] == public[..])
     })
 }
 
-pub const BUSY_REASON: &str = "busy, try again shortly";
-pub const MAX_CHALLENGES: usize = 64;
+/// Whether `device` is a member now of the mesh in `store`, and the store is
+/// this token's mesh: `up` with the key has nothing left to do. A device that
+/// holds the store but whose membership ended (removed, cut, or its key
+/// lapsed) is not.
+pub fn already_member_of_key_mesh(
+    store: &Store,
+    device: &DeviceKey,
+    local_state: &LocalState,
+    token: &AuthKeyToken,
+    now: u64,
+) -> bool {
+    store_holds_key(store, token)
+        && crate::access_store::member_keys(store, Some(device), local_state, now).contains(device)
+}
+
 const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 // ---- Base58 & tlk_ token ---------------------------------------------------
@@ -1433,6 +1452,44 @@ mod tests {
         assert!(store_holds_key(ps.store(), &tok));
         // The key ID alone, with another secret, is not this key.
         assert!(!store_holds_key(ps.store(), &AuthKeyToken::from_parts(tok.key_id, [0x42; 16])));
+        // A record naming another mesh's key (its ID and public key, written
+        // here by this mesh's owner) does not make this the key's mesh.
+        let other = Mesh::new(&[adm]);
+        let foreign = AuthKeyToken::generate(&other.root).unwrap();
+        let copy = sign_phrase(
+            &mesh.phrase,
+            Object::AuthKey {
+                key_id: foreign.key_id,
+                public: foreign.public_key().unwrap(),
+                groups: vec!["ci".into()],
+                uses: None,
+                expires: 20_000,
+                ephemeral: false,
+            },
+        );
+        ps.insert_signed(&copy).unwrap();
+        assert!(!store_holds_key(ps.store(), &foreign));
+    }
+
+    #[test]
+    fn a_removed_device_is_not_already_a_member() {
+        let (_adm_kp, adm) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let mesh = Mesh::new(&[adm, gone]);
+        let d = TempDir::new("member");
+        let mut ps = mesh.store(&d.0);
+        let (tok, rec) = mesh.key(None, 20_000, false);
+        ps.insert_signed(&rec).unwrap();
+        // The owner device is a member of the key's mesh.
+        assert!(already_member_of_key_mesh(ps.store(), &adm, ps.local_state(), &tok, 1000));
+        // A device that holds the store but is not enrolled is not.
+        let (_, stranger) = gen_ed25519();
+        assert!(store_holds_key(ps.store(), &tok));
+        assert!(!already_member_of_key_mesh(ps.store(), &stranger, ps.local_state(), &tok, 1000));
+        // An enrolled device is, until it is removed.
+        assert!(already_member_of_key_mesh(ps.store(), &gone, ps.local_state(), &tok, 1000));
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Remove { device: gone })).unwrap();
+        assert!(!already_member_of_key_mesh(ps.store(), &gone, ps.local_state(), &tok, 1000));
     }
 
     #[test]

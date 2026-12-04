@@ -312,6 +312,7 @@ pub(crate) fn self_ephemeral() -> bool {
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
 pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_NOT_A_MEMBER: &str = "this device holds this key's mesh but is not a member of it, so the key was not used and nothing was joined; to join again, run `tunlion reset` here first";
 pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
 
 /// Whether some auth material is a `tlk_` token rather than an invitation.
@@ -321,19 +322,39 @@ pub(crate) fn is_tlk(material: &str) -> bool {
 
 /// Join the mesh with a `tlk_` token before `up` serves. A device that already
 /// has an access store ignores the token. Nothing about the token is printed.
+/// `up` with a key on a device that already holds a mesh store. Ok when this
+/// device is a current member of the key's own mesh (the key is not needed).
+/// Any other mesh, or no current membership, is an error that says so. A
+/// failure to read the store or this device's key is returned as itself:
+/// it says nothing about membership, so it never leads to advice to reset.
+pub(crate) fn existing_store_verdict(
+    ps: Result<PersistentAccessStore>,
+    self_key: Result<[u8; 32]>,
+    token: &AuthKeyToken,
+    now: u64,
+) -> Result<()> {
+    let ps = ps.context("read this device's mesh store")?;
+    if !filament_peerloop::authkey_access::store_holds_key(ps.store(), token) {
+        return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
+    }
+    let me = self_key.context("this device's key")?;
+    if !filament_peerloop::authkey_access::already_member_of_key_mesh(ps.store(), &me, ps.local_state(), token, now) {
+        return Err(err(ExitKind::Usage, KEY_NOT_USED_NOT_A_MEMBER));
+    }
+    Ok(())
+}
+
 pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let token = AuthKeyToken::parse(material)
         .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
     if PersistentAccessStore::exists(&config_dir) {
-        // Already in the key's own mesh: the key is simply not needed (a
-        // service that keeps it in its environment restarts cleanly).
-        // Any other mesh: the key would have mattered and was not used.
-        let same_mesh = PersistentAccessStore::open(&config_dir)
-            .is_ok_and(|ps| filament_peerloop::authkey_access::store_holds_key(ps.store(), &token));
-        if !same_mesh {
-            return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
-        }
+        existing_store_verdict(
+            PersistentAccessStore::open(&config_dir),
+            crate::overlay::overlay_pubkey_bytes(),
+            &token,
+            now_utc_secs(),
+        )?;
         if !json_output {
             ui::say("  already a member of this key's mesh; the auth key is not needed");
         }
@@ -376,6 +397,65 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_with_an_existing_store_reports_read_failures_as_themselves() {
+        use tunlion_objects::{owner_fingerprint, CredKind, Credential, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let mut b = [0u8; 8];
+        getrandom::getrandom(&mut b).unwrap();
+        let dir = std::env::temp_dir().join(format!("tunlion-cli-upkey-{}", u64::from_le_bytes(b)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let pk = sk.public_key();
+        let root = owner_fingerprint(&pk);
+        let sign = |obj: Object| Signed::sign(obj, pk.clone(), |m| sk.sign(m).to_vec());
+        let me = [7u8; 32];
+        let token = AuthKeyToken::generate(&root).unwrap();
+        {
+            let mut ps = PersistentAccessStore::open(&dir).unwrap();
+            ps.set_root(root).unwrap();
+            ps.insert_signed(&sign(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None },
+            }))
+            .unwrap();
+            ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
+            ps.insert_signed(&sign(Object::AuthKey {
+                key_id: token.key_id,
+                public: token.public_key().unwrap(),
+                groups: vec!["ci".into()],
+                uses: None,
+                expires: u64::MAX / 2,
+                ephemeral: false,
+            }))
+            .unwrap();
+        }
+        let open = || PersistentAccessStore::open(&dir);
+        let msg = |r: Result<()>| r.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        let now = 1000;
+        // A current member: the key is not needed.
+        assert!(existing_store_verdict(open(), Ok(me), &token, now).is_ok());
+        // Not a member of the key's mesh: said so, in words true for a
+        // removed device and for one never enrolled.
+        let m = msg(existing_store_verdict(open(), Ok([8u8; 32]), &token, now));
+        assert!(m.contains("is not a member of it"), "{m}");
+        assert!(!m.contains("no longer"), "{m}");
+        // This device's key cannot be read: that error, never reset advice.
+        let m = msg(existing_store_verdict(open(), Err(anyhow::anyhow!("key file unreadable")), &token, now));
+        assert!(m.contains("key file unreadable"), "{m}");
+        assert!(!m.contains("reset") && !m.contains("member"), "{m}");
+        // The store cannot be read: that error, not "another mesh".
+        let m = msg(existing_store_verdict(Err(anyhow::anyhow!("store unreadable")), Ok(me), &token, now));
+        assert!(m.contains("store unreadable"), "{m}");
+        assert!(!m.contains("reset") && !m.contains("mesh than"), "{m}");
+        // Another mesh's key: not used.
+        let other = AuthKeyToken::generate(&[9u8; 32]).unwrap();
+        let m = msg(existing_store_verdict(open(), Ok(me), &other, now));
+        assert!(m.contains("another mesh"), "{m}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn uses_default_to_one_and_refuse_contradictions() {
