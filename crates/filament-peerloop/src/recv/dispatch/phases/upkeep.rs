@@ -656,7 +656,7 @@ impl RecvLoop<'_> {
                 // the plan (StoreDone::LanDialPlanned).
                 if let Some(svc) = conn.lan.as_ref() {
                     *lan_round_planning = Some(Instant::now());
-                    let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None);
+                    let plan = lan_dial_plan(host.clone(), ports.store.clone(), l3.clone(), svc.store.clone(), None, ports.identity.fleet_rv());
                     store_lane.run(async move {
                         StoreDone::LanDialPlanned { beacon: None, offline, plan: plan.await }
                     });

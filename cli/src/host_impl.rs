@@ -609,8 +609,8 @@ impl HostServices for CliHost {
     fn signaling_snapshot(&self) -> serde_json::Value {
         crate::signaling_health::snapshot_json()
     }
-    fn report_signaling(&self, snapshot: serde_json::Value) {
-        crate::signaling_health::report(snapshot)
+    fn report_signaling(&self, health: &crate::signaling_health::Health) {
+        crate::signaling_health::report(health)
     }
     fn launch_report(
         &self,

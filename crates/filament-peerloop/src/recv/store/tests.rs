@@ -1305,6 +1305,22 @@ mod sibling_roster_revocation {
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
+    /// #932: local discovery dials exactly the siblings fleet-hello would
+    /// admit (one predicate), never a paired record and never a sibling the
+    /// owner delisted.
+    #[test]
+    fn the_dial_plan_names_only_siblings_the_admission_would_take() {
+        let j = joined("dialnames");
+        let mut records: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(j.store.devices_path()).unwrap()).unwrap();
+        records.push(json!({"name": "paired", "secret": "aa", "caps": []}));
+        std::fs::write(j.store.devices_path(), serde_json::to_string(&records).unwrap()).unwrap();
+        write_roster(&j, j.owner.public_key_bytes(), &[[1u8; 32], j.sib]);
+        assert_eq!(j.store.sibling_dial_names(), vec!["sib".to_string()]);
+        write_roster(&j, j.owner.public_key_bytes(), &[[1u8; 32]]);
+        assert!(j.store.sibling_dial_names().is_empty(), "a delisted sibling is not dialed");
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
     #[test]
     fn a_sibling_the_owner_delisted_is_refused_and_reads_revoked() {
         let j = joined("delisted");

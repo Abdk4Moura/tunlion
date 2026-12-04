@@ -464,10 +464,10 @@ pub(crate) async fn async_main() -> Result<()> {
     if cli.interactive && !std::io::stdin().is_terminal() {
         crate::bail_usage!("--interactive requires a terminal; remove it or provide every required option");
     }
-    if cli.interactive && (cli.no_interactive || cli.json) {
-        crate::bail_usage!("--interactive conflicts with --no-interactive and --json; pick one mode");
+    if cli.interactive && crate::opts_out_of_prompts(&cli) {
+        crate::bail_usage!("--interactive conflicts with --no-interactive, --json and join --yes; pick one mode");
     }
-    if cli.no_interactive || cli.json {
+    if crate::opts_out_of_prompts(&cli) {
         NO_INTERACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if cli.interactive {

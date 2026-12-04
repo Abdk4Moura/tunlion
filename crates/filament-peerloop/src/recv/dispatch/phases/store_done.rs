@@ -115,12 +115,18 @@ impl RecvLoop<'_> {
                             // the same device key, and not bound meanwhile: a
                             // link that changed since is not the one the
                             // certificate named.
-                            if let Some(l) = conn.link_mut(&pid).filter(|l| {
+                            let bound = if let Some(l) = conn.link_mut(&pid).filter(|l| {
                                 l.generation == generation
                                     && l.identity_device_pub == Some(device_pub)
                                     && l.verified_name.is_none()
                             }) {
                                 l.verified_name = Some(stored.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            if bound {
+                                crate::lan_glue::hello_if_proven(conn, &pid);
                             }
                             log.debug(&format!("fleet peer indexed as '{stored}'"));
                             format!("outcome=indexed why=indexed-new-record name={stored:?}")
@@ -145,7 +151,7 @@ impl RecvLoop<'_> {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
                     } else if learned {
-                        log.debug(&format!("lan: learned {name}'s addresses"));
+                        log.debug(&format!("lan: learned {name}'s addresses from {pid}"));
                     }
                 }
                 StoreDone::CertRenewed { pid, device_pub, outcome } => {
@@ -439,18 +445,24 @@ impl RecvLoop<'_> {
                         }
                         None => *lan_round_planning = None,
                     }
-                    // Dial only what the loop still holds as paired (a forget
-                    // processed since the plan was read is not dialed) and
-                    // has no link to now, judged against the plan's store
-                    // read (no store read here). The dials run as their own
-                    // tasks.
+                    // Dial only what the loop still holds (a forget processed
+                    // since the plan was read is not dialed; a sibling only
+                    // while the fleet secret it was planned with is still
+                    // ours) and has no link to now, judged against the plan's
+                    // store read (no store read here). The dials run as their
+                    // own tasks.
                     let mut missing = 0;
+                    let fleet_rv = ports.identity.fleet_rv();
                     for t in plan.targets {
-                        let held = devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
-                            && !revoked_secrets.contains(&t.secret);
+                        let held = if t.fleet {
+                            fleet_rv.as_deref() == Some(t.secret.as_str())
+                        } else {
+                            devices.iter().any(|(n, s)| *n == t.name && *s == t.secret)
+                                && !revoked_secrets.contains(&t.secret)
+                        };
                         if held && !conn.has_link_to_in(&t.name, &plan.devices, &plan.revoked_records) {
                             missing += 1;
-                            conn.lan_dial_to(&t.name, &t.secret, false, t.addrs);
+                            conn.lan_dial_to(&t.name, &t.secret, t.fleet, t.addrs);
                         }
                     }
                     if beacon.is_none() && offline && missing > 0 {

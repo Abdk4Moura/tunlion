@@ -403,6 +403,15 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                             ok.cert_expires,
                         );
+                        // Two siblings that dialed each other over local
+                        // discovery hold two links: keep the one the lower
+                        // device key dialed, on both ends (#932).
+                        if let Some(mine) = ports.identity.local_device_cert() {
+                            for dup in crate::lan_glue::lan_duplicates_for(conn, &mine.device_pub, &ok.device_pub) {
+                                log.debug(&format!("lan: closing duplicate link {dup} to the same sibling"));
+                                conn.drop_link(&dup);
+                            }
+                        }
                         // Overwritten below by the fresh-hello decision.
                         let mut fhello_outcome =
                             String::from("outcome=admitted why=repeat-hello-on-verified-link");
@@ -510,6 +519,15 @@ impl RecvLoop<'_> {
                                         .await;
                                 }
                             }
+                        }
+                        // Local discovery (#932): once the sibling's identity
+                        // is proven it gets our addresses, so it can find us
+                        // again with no server. Never before: the fleet-secret
+                        // MAC alone proved membership only. On first contact
+                        // the name comes with the index write instead
+                        // (StoreDone::FleetIndexed), which sends it then.
+                        if fresh {
+                            crate::lan_glue::hello_if_proven(conn, &pid);
                         }
                         if fresh {
                             // Proven petname when we have one; otherwise

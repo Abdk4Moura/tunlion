@@ -545,24 +545,27 @@ fn reflexive_local_candidate_resolves_by_its_base() {
     );
 }
 
-/// With no usable base, a reflexive candidate falls back to the source the
-/// OS routes to the remote from (loopback here, so no network is needed).
-/// A host candidate never takes the fallback.
+/// #926: the interface named is the one packets leave by, the routed source
+/// to the remote, whatever address the local candidate is bound to. A host
+/// candidate on a Docker bridge reaching another host's eth0 is "over eth0".
 #[test]
-fn reflexive_candidate_without_base_uses_the_routed_source() {
+fn the_carrying_interface_is_the_routed_one() {
+    let eth0: std::net::IpAddr = "10.1.0.4".parse().unwrap();
     assert_eq!(
-        selected_local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "", "127.0.0.1", 9),
-        "127.0.0.1"
+        carrying_iface_addr(RTCIceCandidateType::Host, "172.17.0.1", "", Some(eth0)),
+        "10.1.0.4",
+        "a bridge-bound host candidate is carried by the routed interface"
     );
     assert_eq!(
-        selected_local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4", "127.0.0.1", 9),
-        "10.0.0.4",
-        "a usable base wins over the routed source"
+        carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "172.17.0.1", Some(eth0)),
+        "10.1.0.4"
     );
-    assert_eq!(
-        selected_local_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", "127.0.0.1", 9),
-        "10.0.0.4"
-    );
+    // No routed source: the candidate's own interface address stands in.
+    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", None), "10.0.0.4");
+    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4", None), "10.0.0.4");
+    // The lookup itself, against loopback (no network needed).
+    assert_eq!(routed_source("127.0.0.1", 9), Some("127.0.0.1".parse().unwrap()));
+    assert_eq!(routed_source("host.local", 9), None);
 }
 
 #[test]

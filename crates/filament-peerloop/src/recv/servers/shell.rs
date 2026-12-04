@@ -1001,7 +1001,7 @@ mod tests {
             verified_name: Some(verified_name.into()),
             presence: Presence::Ready,
             direct: true,
-            direct_route: "direct-quic",
+            direct_route: "direct-quic".into(),
             established_at: None,
             peer_daemon: false,
             identity_device_pub: Some(DEVICE),
