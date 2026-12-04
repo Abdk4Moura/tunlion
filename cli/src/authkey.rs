@@ -8,18 +8,18 @@
 //! command without making the key an argument: argv lands in `ps` output and in
 //! shell history, and env vars do not.
 //!
-//! Precedence: an explicit `--authkey-file` (or `-` for stdin) wins, then
-//! `TUNLION_AUTHKEY`, then `TUNLION_INVITE` (the name the CI workflow already
-//! uses). The value is trimmed and held in `Zeroizing` so it does not linger in
-//! a freed buffer.
+//! Precedence: an explicit `--auth-key-file` (or `-` for stdin) wins, then
+//! `TUNLION_AUTH_KEY`. The value is trimmed and held in `Zeroizing` so it does
+//! not linger in a freed buffer.
 
 use anyhow::{bail, Context, Result};
 use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// Environment variables checked when no file is named, in order.
-pub(crate) const ENV_VARS: [&str; 2] = ["TUNLION_AUTHKEY", "TUNLION_INVITE"];
+/// The one environment variable a key (an auth key or an invitation) is read
+/// from when no file is named.
+pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
 
 /// The material, if any, from the explicit path (or stdin for `-`), else from
 /// the environment. `Ok(None)` means "no key was offered", not an error.
@@ -37,14 +37,35 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
         };
         return Ok(Some(clean(raw)?));
     }
-    for var in ENV_VARS {
-        if let Ok(raw) = std::env::var(var) {
-            if !raw.trim().is_empty() {
-                return Ok(Some(clean(raw)?));
-            }
-        }
+    let taken = TAKEN_FROM_ENV.get().cloned().flatten().map(|z| z.to_string());
+    from_env_value(taken.or_else(|| std::env::var(AUTH_KEY_ENV).ok()))
+}
+
+/// The key `main` took out of the environment, if any.
+static TAKEN_FROM_ENV: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
+
+/// Read `TUNLION_AUTH_KEY` once and remove it from this process's
+/// environment, so no daemon or child started from here inherits it
+/// (`/proc/<pid>/environ` of a detached daemon would hold it for its life).
+/// Called first thing in `main_inner`, before any runtime or other thread
+/// exists: changing the environment is only sound with no thread that could
+/// read it at the same time.
+pub(crate) fn take_from_env_before_threads() {
+    let v = std::env::var(AUTH_KEY_ENV).ok().map(Zeroizing::new);
+    if v.is_some() {
+        // SAFETY: called on the only running thread, before the runtime is
+        // built (on Windows, the spawning thread is parked in `join`).
+        unsafe { std::env::remove_var(AUTH_KEY_ENV) };
     }
-    Ok(None)
+    let _ = TAKEN_FROM_ENV.set(v);
+}
+
+/// The material in the environment variable's value, if any. Pure.
+pub(crate) fn from_env_value(raw: Option<String>) -> Result<Option<Zeroizing<String>>> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(clean(raw)?)),
+        _ => Ok(None),
+    }
 }
 
 /// Trim, refuse empties, and hold the result in `Zeroizing`. Pure so the shape
@@ -65,6 +86,50 @@ mod tests {
     fn a_key_is_trimmed_and_zeroized_on_drop() {
         let key = clean("  filament-invite:v2:abc\n".to_string()).unwrap();
         assert_eq!(&*key, "filament-invite:v2:abc");
+    }
+
+    #[test]
+    fn only_tunlion_auth_key_is_read_from_the_environment() {
+        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_AUTH_KEY");
+        assert!(super::from_env_value(None).unwrap().is_none());
+        assert!(super::from_env_value(Some("  ".into())).unwrap().is_none());
+        // No source file in the CLI or the peer loop names an older spelling
+        // outside its test module. The needles are built so this file does
+        // not match itself.
+        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut scanned = 0usize;
+        let mut hits = Vec::new();
+        for dir in [root.join("src"), root.join("../crates/filament-peerloop/src")] {
+            let mut stack = vec![dir];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        let src = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                        let code = &src[..src.find("#[cfg(test)]\nmod ").unwrap_or(src.len())];
+                        scanned += 1;
+                        for n in old {
+                            if code.contains(n) {
+                                hits.push(format!("{} names {n}", p.display()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(scanned > 100, "scanned only {scanned} files");
+        assert!(hits.is_empty(), "{hits:?}");
+        // The key is taken out of the environment in `main_inner` before the
+        // runtime is built, and nowhere later.
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        let take = main.find("crate::authkey::take_from_env_before_threads();").expect("main takes the key");
+        let rt = main.find("tokio::runtime::Builder::").unwrap();
+        let entry = main.find("fn main_inner()").unwrap();
+        assert!(entry < take && take < rt, "taken in main_inner before the runtime");
+        assert!(!include_str!("dispatch.rs").replace("\r\n", "\n").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
     }
 
     #[test]

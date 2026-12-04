@@ -645,6 +645,48 @@ pub fn decide(
     engine.decide(&device_id(local_device), &device_id(peer_device), ask)
 }
 
+/// The devices that are members of this mesh right now: enrolled with owner
+/// proof or admitted by an auth key, live and not cut.
+pub fn member_keys(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let mut keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+                keys.insert(*device);
+            }
+            Object::Batch { items } => {
+                for i in items {
+                    if let Object::Enrol { device, .. } = &i.object {
+                        keys.insert(*device);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    keys.into_iter().filter(|k| engine.in_mesh(&device_id(k))).collect()
+}
+
+/// The one member whose device key starts with `name` (20 to 64 hex
+/// characters); `None` for any other name, no match, or more than one.
+pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
+    let name = name.to_ascii_lowercase();
+    if !(20..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hits = members.iter().filter(|k| device_id(k).starts_with(&name));
+    let first = *hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,
@@ -937,6 +979,19 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
         || matches!(&g.target, Target::Device(d) | Target::Service(d, _) if d == peer)
 }
 
+/// A key-joined device sees the mesh objects it needs, but never history, and
+/// of the auth-key records only the ones it redeemed: a record's public key
+/// is what finds the members answering for that key.
+fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+    match &s.object {
+        Object::History { .. } => false,
+        Object::AuthKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
+            matches!(&r.object, Object::Redeem { device, .. } if device == peer)
+        }),
+        _ => true,
+    }
+}
+
 fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     let signer_is_peer = s.signer.device_key().as_ref() == Some(peer);
     match &s.object {
@@ -990,7 +1045,7 @@ fn object_visible_to_scope(
                 true
             }
         }
-        GossipPeerScope::KeyJoined(_) => s.object.kind() != Kind::History,
+        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
 }
@@ -3207,6 +3262,27 @@ pub fn mesh_join_device_signing_bytes(
     out
 }
 
+/// The joiner's acknowledgement that it opened the bundle `bundle_id`: a MAC
+/// under the code's MAC key, which only the owner run and the joiner hold
+/// (a relay or the signaling server cannot forge it), bound to the joiner's
+/// device key and nonce.
+pub fn mesh_join_ack_mac(
+    code: &MeshJoinCode,
+    joiner_nonce: &[u8; 32],
+    device_pub: &DeviceKey,
+    bundle_id: &str,
+) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &code.mac_key());
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"ack\0");
+    ctx.update(joiner_nonce);
+    ctx.update(device_pub);
+    ctx.update(bundle_id.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
+    out
+}
+
 pub fn mesh_join_proof_mac(
     code: &MeshJoinCode,
     owner_nonce: &[u8; 32],
@@ -3381,8 +3457,10 @@ pub fn activate_from_join_bundle(
     if mem.of_kind(Kind::Mesh).next().is_none() {
         bail!("mesh object missing from join bundle");
     }
-    if !store_has_enrol(&mem, self_key) {
-        bail!("self enrolment missing from join bundle");
+    // Not just an Enrol naming this device: one the engine counts (signed by
+    // a live credential of this mesh, within the mesh's lifetime, not cut).
+    if !is_owner_enrolled(&mem, Some(self_key), &LocalState::default(), self_key, now) {
+        bail!("the join bundle does not enrol this device with owner proof");
     }
 
     let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(OwnerVerifier::tunlion()))?;
@@ -5407,7 +5485,25 @@ mod tests {
         let err = activate_from_join_bundle(&dir.0, &self_dev, root, &partial, 200, &verifier)
             .err()
             .expect("missing self enrol must fail");
-        assert!(err.to_string().contains("self enrolment"), "{err}");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
+        assert!(!PersistentAccessStore::has_files(&dir.0));
+
+        // An Enrol that names this device but that the engine does not count
+        // is refused too: one already ended, or one for a device frozen in
+        // the same bundle.
+        let mut ended = partial.clone();
+        ended.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: Some(250) }).encode());
+        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &ended, 300, &verifier)
+            .err()
+            .expect("an ended enrolment must not activate");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
+        let mut frozen = partial.clone();
+        frozen.push(sign_phrase(&phrase, Object::Enrol { device: self_dev, until: None }).encode());
+        frozen.push(sign_phrase(&phrase, Object::Freeze { device: self_dev }).encode());
+        let err = activate_from_join_bundle(&dir.0, &self_dev, root, &frozen, 300, &verifier)
+            .err()
+            .expect("a frozen device must not activate");
+        assert!(err.to_string().contains("does not enrol this device"), "{err}");
         assert!(!PersistentAccessStore::has_files(&dir.0));
 
         let mut complete = partial;

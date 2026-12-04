@@ -237,6 +237,20 @@ impl RecvLoop<'_> {
                 self.on_authkey_proof(pid, v);
                 Step::Proceed
             }
+            Some(crate::authkey_access::AUTHKEY_DENY_TYPE)
+                if self.conn.links.contains_key(&pid) =>
+            {
+                // A member ended this device's membership: wait before
+                // adopting that member's presence again (doubling, capped).
+                if let Some(uid) = self.conn.link(&pid).and_then(|l| l.uid.clone()) {
+                    crate::recv::dispatch::note_mesh_backoff(
+                        &mut self.reads.mesh_backoff,
+                        &uid,
+                        Instant::now(),
+                    );
+                }
+                Step::Proceed
+            }
             Some(crate::authkey_access::AUTHKEY_DEPART_TYPE)
                 if self.conn.links.contains_key(&pid) =>
             {

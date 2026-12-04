@@ -25,9 +25,6 @@ use crate::owner_proof::{open_initialized_store, persist_counter_update, sign_wi
 use crate::policy::interactive_allowed;
 use crate::{bail_usage, ui};
 
-/// Environment variable `up` reads an auth-key token from when no flag names one.
-pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
-
 /// How long a key lives when `--expires` is not given.
 pub(crate) const DEFAULT_EXPIRES: &str = "90d";
 
@@ -94,6 +91,7 @@ fn summary_json(k: &AuthKeySummary) -> Value {
         "ephemeral": k.ephemeral,
         "revoked": k.revoked,
         "revoked_at": k.revoked_at,
+        "used_up_at": k.used_up_at,
         "expired": k.expired,
         "open": k.open_for_joins(),
         "signer_live": k.signer_live,
@@ -278,28 +276,16 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
     Ok(())
 }
 
-/// The auth-key token `up` was given: `--auth-key`, else `--auth-key-file`
-/// (`-` for stdin), else `TUNLION_AUTH_KEY`. `Ok(None)` when none was.
+/// The key `up` was given: `--auth-key`, else `--auth-key-file` (`-` for
+/// stdin), else `TUNLION_AUTH_KEY`. A `tlk_` token joins the access mesh; any
+/// other material is an invitation. `Ok(None)` when none was given.
 pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option<Zeroizing<String>>> {
     if let Some(raw) = flag {
+        // argv is readable by every local user for as long as `up` runs.
+        ui::say(&ui::paint(ui::Tone::Warn, "  the token is visible in the process list while `up` runs; prefer TUNLION_AUTH_KEY or `--auth-key-file -`"));
         return crate::authkey::clean(raw.to_string()).map(Some);
     }
-    if let Some(path) = file {
-        let raw = if path == Path::new("-") {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-                .context("read the auth key from stdin")?;
-            s
-        } else {
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read the auth key from {}", path.display()))?
-        };
-        return crate::authkey::clean(raw).map(Some);
-    }
-    match std::env::var(AUTH_KEY_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => crate::authkey::clean(raw).map(Some),
-        _ => Ok(None),
-    }
+    crate::authkey::from_env_or_file(file)
 }
 
 /// Whether this device is a member only through an ephemeral auth key, so
@@ -322,6 +308,12 @@ pub(crate) fn self_ephemeral() -> bool {
     )
 }
 
+/// `up` was given a key it could not use where it would have mattered: said,
+/// and a nonzero exit, rather than serving as if the key had done something.
+/// (A key for the mesh this device is already in is just not needed.)
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+
 /// Whether some auth material is a `tlk_` token rather than an invitation.
 pub(crate) fn is_tlk(material: &str) -> bool {
     material.trim_start().starts_with(TLK_PREFIX)
@@ -331,14 +323,22 @@ pub(crate) fn is_tlk(material: &str) -> bool {
 /// has an access store ignores the token. Nothing about the token is printed.
 pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
+    let token = AuthKeyToken::parse(material)
+        .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
     if PersistentAccessStore::exists(&config_dir) {
+        // Already in the key's own mesh: the key is simply not needed (a
+        // service that keeps it in its environment restarts cleanly).
+        // Any other mesh: the key would have mattered and was not used.
+        let same_mesh = PersistentAccessStore::open(&config_dir)
+            .is_ok_and(|ps| filament_peerloop::authkey_access::store_holds_key(ps.store(), &token));
+        if !same_mesh {
+            return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
+        }
         if !json_output {
-            ui::say("  this device already belongs to a mesh; the auth key was not used");
+            ui::say("  already a member of this key's mesh; the auth key is not needed");
         }
         return Ok(());
     }
-    let token = AuthKeyToken::parse(material)
-        .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     if !json_output {
         ui::say(&format!(

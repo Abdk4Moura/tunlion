@@ -435,25 +435,31 @@ impl RecvLoop<'_> {
                                 "  l3-announce replay for {pid} refused: cut in access store"
                             ));
                         } else if l3.accept_seq(&pending.pubkey, pending.seq).await {
-                            let who =
-                                conn.link(&pid).map(|l| l.shown()).unwrap_or_default();
+                            let l3_name = crate::mesh::l3_peer_name(
+                                conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                                &pending.pubkey,
+                            );
                             let relation = conn
                                 .link(&pid)
                                 .map(|l| l.l3_relation())
                                 .unwrap_or(crate::conn::PeerRelation::Paired);
                             let v4 = pending.addr_v4();
-                            l3.add_peer(&pid, &who, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
+                            l3.add_peer(&pid, &l3_name, ip.into(), Some(v4.into()), relation, Some(pending.pubkey), t.clone())
                                 .await;
                             l3_verified.insert(pid.clone(), pending.pubkey);
-                            // Store overlay addresses for `tunlion addr <device>`
-                            let store = ports.store.clone();
-                            let who_owned = who.to_string();
-                            tokio::spawn(async move {
-                                let _ = crate::sim_rt::run_blocking(move || {
-                                    store.devices_touch(&who_owned, Some(ip), Some(v4));
-                                })
-                                .await;
-                            });
+                            // Store overlay addresses for `tunlion addr <device>`,
+                            // only under a name the link proved.
+                            if let Some(record) = crate::petname::overlay_record_name(
+                                conn.link(&pid).and_then(|l| l.verified_name.as_deref()),
+                            ) {
+                                let store = ports.store.clone();
+                                tokio::spawn(async move {
+                                    let _ = crate::sim_rt::run_blocking(move || {
+                                        store.devices_touch(&record, Some(ip), Some(v4));
+                                    })
+                                    .await;
+                                });
+                            }
                         } else {
                             log.debug(&format!(
                                 "  l3-announce from {pid} ignored: stale sequence {}",

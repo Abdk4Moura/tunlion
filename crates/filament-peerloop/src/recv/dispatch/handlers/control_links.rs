@@ -555,6 +555,7 @@ impl RecvLoop<'_> {
             return;
         };
         let host = self.host.clone();
+        let log = self.log.clone();
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         self.reads.store_lane.write(move || {
@@ -577,6 +578,11 @@ impl RecvLoop<'_> {
                     |m| host.device_sign_bytes(m).map(|s| s.to_vec()).unwrap_or_default(),
                 );
                 let _ = ps.insert_signed(&signed)?;
+                log.say(&format!(
+                    "ephemeral device {} left (it said so); departure recorded by this device {}",
+                    &crate::access_store::device_id(&device)[..16],
+                    &crate::access_store::device_id(&self_key)[..16],
+                ));
                 let cuts = crate::access_store::all_cut_devices(
                     ps.store(),
                     Some(&self_key),

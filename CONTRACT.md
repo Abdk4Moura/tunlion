@@ -924,7 +924,7 @@ stream kinds are refused, never misinterpreted.
   from the password database. On Windows, `--shell-user` is refused because
   deriving another account's environment requires its token. Names are
   case-insensitive and de-duplicated on Windows.
-  Secrets the daemon was started with (`TUNLION_AUTHKEY`, proxy credentials,
+  Secrets the daemon was started with (`TUNLION_AUTH_KEY`, proxy credentials,
   `SSH_AUTH_SOCK`, tokens) cannot reach the child by construction: it reaches
   the child only if the account's own default environment defines it.
   `--env` is the explicit opt-in. Nothing from either side's environment

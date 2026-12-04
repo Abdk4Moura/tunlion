@@ -88,8 +88,8 @@ on both ends.
    `--timeout 0` waits without limit; it conflicts with `--keep-open`. This
    removes the `timeout(1)` wrapper from every caller.
 2. DONE: a key can be presented the way Tailscale presents one, without argv:
-   `TUNLION_AUTHKEY=... tunlion join` (or `tunlion up`, which joins first when
-   it has no identity). `--authkey-file -` reads stdin. No file has to be
+   `TUNLION_AUTH_KEY=... tunlion join` (or `tunlion up`, which joins first when
+   it has no identity). `--auth-key-file -` reads stdin. No file has to be
    written by the job.
 3. IMPLEMENTED: `receive --expect-sha256 <hex>` refuses an offer unless its
    whole-file digest matches; accepted bytes are still verified against that

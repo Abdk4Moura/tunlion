@@ -69,7 +69,6 @@ impl DaemonOpts {
             dir,
             // Deliberately not forwarded to the daemon: the join happens in
             // this process, before the daemon is spawned.
-            authkey_file: _,
             auth_key: _,
             auth_key_file: _,
             shell,
@@ -237,7 +236,6 @@ pub(crate) async fn up_cmd(
     daemon: &DaemonOpts,
     dir: Option<PathBuf>,
     caps: &crate::UiCapability,
-    authkey_file: Option<PathBuf>,
     auth_key: Option<zeroize::Zeroizing<String>>,
     relay: bool,
     shell: bool,
@@ -254,32 +252,22 @@ pub(crate) async fn up_cmd(
         install_system: install_system_flag,
     } = mode;
 
-    // TAILSCALE-SHAPED ONBOARDING. `up` with a key is one command: join if this
-    // machine has no identity yet, then serve. The key is read from a file (or
-    // stdin), or from the environment, never from argv. Without a key this is a
+    // TAILSCALE-SHAPED ONBOARDING. `up` with a key is one command: join, then
+    // serve. The key comes from `--auth-key`, `--auth-key-file` (or stdin) or
+    // TUNLION_AUTH_KEY. A tlk_ auth key joins the access mesh; an invitation
+    // joins when this machine has no identity yet. Without a key this is a
     // no-op and the existing "no identity" refusal below still fires (exit 9).
-    // An auth key (tlk_) joins the access mesh instead: from `--auth-key`,
-    // `--auth-key-file` or TUNLION_AUTH_KEY, or handed in where an invitation
-    // was expected.
-    if let Some(token) = auth_key {
-        crate::auth_keys::up_join(server, relay, &token, caps.json).await?;
-    } else if crate::identity_flow::up_needs_identity().is_some() {
-        if let Some(material) = crate::authkey::from_env_or_file(authkey_file.as_deref())? {
-            if crate::auth_keys::is_tlk(&material) {
-                crate::auth_keys::up_join(server, relay, &material, caps.json).await?;
-            } else {
-            crate::identity_flow::join_cmd(
-                caps,
-                server,
-                relay,
-                None,
-                None,
-                None,
-                None,
-                Some(material),
-            )
-            .await?;
-            }
+    if let Some(material) = auth_key {
+        if crate::auth_keys::is_tlk(&material) {
+            crate::auth_keys::up_join(server, relay, &material, caps.json).await?;
+        } else if crate::identity_flow::up_needs_identity().is_some() {
+            crate::identity_flow::join_cmd(caps, server, relay, None, None, None, None, Some(material))
+                .await?;
+        } else {
+            return Err(crate::exit_codes::err(
+                crate::exit_codes::ExitKind::Usage,
+                crate::auth_keys::KEY_NOT_USED_HAS_IDENTITY,
+            ));
         }
     }
     let daemon_argv = daemon.daemon_argv();
@@ -1493,7 +1481,6 @@ mod tests {
         // Read once, before the daemon is spawned: `up` joins with it, or does
         // not need it at all. Forwarding it would put the key (or its path) in
         // the daemon's argv for no reason.
-        "authkey_file",
         "auth_key",
         "auth_key_file",
     ];

@@ -76,6 +76,7 @@ impl RecvLoop<'_> {
                 ref access_cache,
                 ref mut authkey_channels,
                 ref mut mesh_root_channel,
+                ref mut mesh_backoff,
                 ..
             },
             mesh: MeshState {
@@ -221,6 +222,7 @@ impl RecvLoop<'_> {
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
                                 conn,
+                                mesh_backoff,
                                 ports,
                                 log.as_ref(),
                                 l2_muxes,
@@ -878,6 +880,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -928,6 +931,7 @@ impl RecvLoop<'_> {
                         evict_lapsed_devices(
                             &lapsed_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -972,6 +976,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -995,6 +1000,7 @@ impl RecvLoop<'_> {
                         closed += evict_lapsed_devices(
                             &lapsed_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1045,6 +1051,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1081,6 +1088,7 @@ impl RecvLoop<'_> {
                         retire_cut_devices(
                             &newly_cut_devices,
                             conn,
+                            mesh_backoff,
                             ports,
                             log.as_ref(),
                             l2_muxes,
@@ -1105,6 +1113,7 @@ impl RecvLoop<'_> {
                     evict_lapsed_devices(
                         &[(device, "ephemeral session ended")],
                         conn,
+                        mesh_backoff,
                         ports,
                         log.as_ref(),
                         l2_muxes,
@@ -1217,6 +1226,7 @@ async fn teardown_doomed_links(
     doomed: &[(String, String, Value)],
     reason_prefix: &str,
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1231,6 +1241,15 @@ async fn teardown_doomed_links(
     #[cfg(feature = "mesh")] l3: Option<&Arc<dyn MeshTunnel>>,
 ) -> usize {
     for (pid, label, frame) in doomed {
+        // A device whose membership ended keeps appearing on the access
+        // channels; wait before adopting it again (doubling, capped).
+        if let Some(uid) = conn.link(pid).and_then(|l| l.uid.clone()) {
+            crate::recv::dispatch::note_mesh_backoff(
+                mesh_backoff,
+                &uid,
+                Instant::now(),
+            );
+        }
         conn.drop_link_after_refusal(pid, frame.clone());
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
@@ -1259,6 +1278,7 @@ async fn teardown_doomed_links(
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1288,6 +1308,7 @@ async fn retire_cut_devices(
         &doomed,
         "frozen or removed in access store",
         conn,
+        mesh_backoff,
         ports,
         log,
         l2_muxes,
@@ -1312,6 +1333,7 @@ async fn retire_cut_devices(
 async fn evict_lapsed_devices(
     lapsed: &[([u8; 32], &'static str)],
     conn: &mut Conn,
+    mesh_backoff: &mut HashMap<String, (Instant, u32)>,
     #[cfg_attr(not(feature = "pty-server"), allow(unused_variables))] ports: &RecvPorts,
     log: &dyn LogSink,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
@@ -1342,6 +1364,7 @@ async fn evict_lapsed_devices(
         &doomed,
         "auth key membership ended",
         conn,
+        mesh_backoff,
         ports,
         log,
         l2_muxes,

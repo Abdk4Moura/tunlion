@@ -66,7 +66,7 @@ pub async fn join_with_authkey(
     if crate::access_store::PersistentAccessStore::exists(config_dir) {
         bail!("this device already belongs to an initialized access mesh");
     }
-    let ak_chan = authkey_channel(&token.key_id);
+    let ak_chan = authkey_channel(&token.key_id, &token.public_key()?);
     let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
     let signaling = connect_signaling_owned(&ctx, server, tx.clone())
         .await
@@ -110,6 +110,10 @@ pub async fn join_with_authkey(
     // only that link's ack, for that mesh, is applied.
     let mut answered: Option<(String, Hash)> = None;
     let mut refusal: Option<String> = None;
+    // Members that answered "busy": ask each again after a growing wait.
+    let mut busy_retry: std::collections::HashMap<String, (Instant, u32)> =
+        std::collections::HashMap::new();
+    let mut busy_tries: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     loop {
         conn.pump_builds();
@@ -118,10 +122,30 @@ pub async fn join_with_authkey(
             if let Some(r) = refusal {
                 bail!("{r}");
             }
+            if !busy_tries.is_empty() {
+                bail!(
+                    "the members that can admit this key stayed busy for {}s; try again shortly",
+                    timeout.as_secs()
+                );
+            }
             bail!(
-                "auth key join timed out after {}s (no reachable owner-enrolled member)",
+                "no member answered for this key within {}s: it may have been revoked, or no member that can admit is online",
                 timeout.as_secs()
             );
+        }
+        let now = Instant::now();
+        let due: Vec<String> = busy_retry
+            .iter()
+            .filter(|(_, (at, _))| now >= *at)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in due {
+            busy_retry.remove(&p);
+            if answered.is_none() {
+                if let Some(t) = conn.transport_of(&p) {
+                    let _ = t.send_control(&make_hello_msg(token, &self_key)?).await;
+                }
+            }
         }
         let slice = Duration::from_secs(2).min(timeout.saturating_sub(elapsed));
         let event = match tokio::time::timeout(slice, rx.recv()).await {
@@ -200,7 +224,7 @@ pub async fn join_with_authkey(
             Ev::ChannelReady(pid, transport) => {
                 conn.mark_ready(&pid, &transport, true);
                 if hello_sent_pids.insert(pid.clone()) {
-                    let hello = make_hello_msg(&token.key_id, &self_key);
+                    let hello = make_hello_msg(token, &self_key)?;
                     let _ = transport.send_control(&hello).await;
                 }
             }
@@ -252,9 +276,19 @@ pub async fn join_with_authkey(
                         .get("reason")
                         .and_then(|x| x.as_str())
                         .unwrap_or("auth key redemption refused");
-                    // Only devices enrolled with owner proof listen on a key's
-                    // channel, and they all decide from the same records, so
-                    // one refusal is the answer.
+                    // "Busy" is temporary: ask that member again after a
+                    // growing wait (2 s, doubling to 16 s), and keep listening
+                    // for others until the timeout.
+                    if reason == crate::authkey_access::BUSY_REASON && answered.is_none() {
+                        let n = busy_tries.entry(pid.clone()).or_insert(0);
+                        *n += 1;
+                        let wait = Duration::from_secs(2u64 << (*n - 1).min(3));
+                        busy_retry.insert(pid.clone(), (Instant::now() + wait, *n));
+                        continue;
+                    }
+                    // Otherwise: only devices enrolled with owner proof listen
+                    // on a key's channel, and they all decide from the same
+                    // records, so one refusal is the answer.
                     bail!("{reason}");
                 }
                 _ => {}
