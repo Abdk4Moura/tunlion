@@ -23,8 +23,10 @@ use super::dns::{self, Entry, Upstream, Zone};
 use super::gate::HostAccess;
 use crate::host::LogSink;
 
-/// How long a settled "absent elsewhere" is trusted before it is re-checked.
-const CHECKED_FOR: u64 = 600;
+/// How long a settled "absent elsewhere" is trusted before it is re-checked:
+/// the longest a host name that appears later can share a bare name with a
+/// device (both answer) before the device yields.
+const CHECKED_FOR: u64 = 120;
 /// How soon a name that resolved elsewhere is checked again, so a device
 /// takes its bare name back soon after the host's own one goes away.
 const RESOLVED_RECHECK: u64 = 60;
