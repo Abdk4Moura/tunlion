@@ -1129,11 +1129,6 @@ pub(crate) async fn async_main() -> Result<()> {
             install_system,
             no_proxy_fallback,
         } => {
-            // A device that left its mesh (an ephemeral `down`) does not
-            // serve again from this config directory, with or without a key.
-            if let Some(e) = crate::auth_keys::departed_refusal(crate::auth_keys::departed_at()) {
-                return Err(e);
-            }
             // `--userspace` forces the netstack backend; L3::start reads this env, so
             // set it before the daemon brings L3 up (same process). Safe: single
             // threaded at this point (the daemon's tasks are not spawned yet).
