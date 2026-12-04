@@ -405,8 +405,8 @@ Connect with Ana's laptop
       tunlion's own commands (the proxy, `tunlion ssh`), and `tunlion doctor`
       says why and how to get them system-wide.
     - **macOS** uses one volatile dynamic-store key, through the network
-      helper when not root. The helper takes one domain, so macOS registers
-      the label; the alias works there through tunlion's own commands.
+      helper when not root. The helper takes at most two domains (the label
+      and the alias), each checked as the helper checks any domain.
     - **Windows** adds one NRPT rule per domain (the label and the alias, to the stub) and sets
       `b.<mesh label>` as the adapter's connection-specific suffix. This needs
       administrator rights (the service). Stop and `tunlion uninstall` remove

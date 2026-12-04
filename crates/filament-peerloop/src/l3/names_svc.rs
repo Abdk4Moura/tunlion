@@ -850,11 +850,12 @@ polkit.addRule(function(action, subject) {{
 
 /// macOS: one volatile dynamic-store key naming the responder for the mesh
 /// domain (also a search domain), through the network helper when not root.
-/// The helper takes one domain, so macOS registers the label; the alias
-/// resolves there through tunlion's own commands.
+/// macOS: the label and the alias, through the network helper when not root
+/// (it takes at most two domains, each checked).
 #[cfg(target_os = "macos")]
 fn register(_dev: &str, domains: &[String]) -> Result<(), String> {
-    super::tun::set_mesh_dns(domains.first().map(String::as_str)).map_err(|e| format!("{e:#}"))
+    let d: Vec<&str> = domains.iter().map(String::as_str).collect();
+    super::tun::set_mesh_dns(&d).map_err(|e| format!("{e:#}"))
 }
 
 /// Windows: an NRPT rule sends `<mesh>` and everything under it to the

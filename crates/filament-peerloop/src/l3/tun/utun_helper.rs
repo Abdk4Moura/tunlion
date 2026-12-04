@@ -19,15 +19,15 @@
 //! anything refused              ->  err <why>
 //! ```
 //!
-//! `dns set` points the system resolver at the device-name responder
-//! ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for ONE
-//! domain, the mesh name: one volatile dynamic-store key ([`DNS_KEY`]) with
-//! the responder as its only server and the mesh name as its only match
-//! domain, which macOS also adds to the search list (bare names). It writes no
-//! file, survives no reboot, and is removed when the connection closes. The
-//! name must be a single private label: never a public domain the upstream DNS
-//! answers for, a special-use name, or a domain another resolver (a VPN)
-//! already claims.
+//! `dns set <label> [<alias>]` points the system resolver at the device-name
+//! responder ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for
+//! AT MOST TWO domains, the mesh label and the owner's alias: one volatile
+//! dynamic-store key ([`DNS_KEY`]) with the responder as its only server and
+//! those domains as its only match domains, and one ([`DNS_KEY_BARE`]) that
+//! searches `b.<label>` (bare names). It writes no file, survives no reboot,
+//! and is removed when the connection closes. Each domain must be a single
+//! private label: never a public domain the upstream DNS answers for, a
+//! special-use name, or a domain another resolver (a VPN) already claims.
 //!
 //! `open` comes first and once per connection; everything after it applies to
 //! the utun that connection created, so a request cannot name an interface.
@@ -99,14 +99,44 @@ impl std::fmt::Debug for DnsLabel {
     }
 }
 
+/// The domains one `dns set` names: the mesh label, and at most one more
+/// (the alias), different from it. Fixed-size so a request stays `Copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsDomains {
+    first: DnsLabel,
+    second: Option<DnsLabel>,
+}
+
+impl DnsDomains {
+    /// One or two labels, each valid, the two different.
+    pub fn new(labels: &[&str]) -> Result<DnsDomains, String> {
+        match labels {
+            [a] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: None }),
+            [a, b] if a == b => Err("the two domains must differ".into()),
+            [a, b] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: Some(DnsLabel::new(b)?) }),
+            _ => Err("dns set takes one or two domains".into()),
+        }
+    }
+
+    /// The label first, then the alias.
+    pub fn labels(&self) -> Vec<DnsLabel> {
+        std::iter::once(self.first).chain(self.second).collect()
+    }
+
+    /// The label, whose `b.<label>` is searched.
+    pub fn first(&self) -> DnsLabel {
+        self.first
+    }
+}
+
 /// One parsed request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Open { addr: Ipv6Addr, mtu: u32 },
     Addr(Ipv4Addr),
     Route { add: bool, net: Prefix },
-    /// `Some`: route the mesh name to the responder; `None`: withdraw it.
-    Dns(Option<DnsLabel>),
+    /// `Some`: route the domains to the responder; `None`: withdraw them.
+    Dns(Option<DnsDomains>),
 }
 
 /// Parse one request line (without its newline). Strict: exact token count,
@@ -142,7 +172,7 @@ pub fn parse(line: &str) -> Result<Request, String> {
             }
             Ok(Request::Route { add: *verb == "add", net })
         }
-        ["dns", "set", label] => Ok(Request::Dns(Some(DnsLabel::new(label)?))),
+        ["dns", "set", rest @ ..] if !rest.is_empty() => Ok(Request::Dns(Some(DnsDomains::new(rest)?))),
         ["dns", "clear"] => Ok(Request::Dns(None)),
         _ => Err("unknown request".into()),
     }
@@ -202,10 +232,10 @@ pub struct Host<'a> {
     /// Public prefixes the installer allowed (root-owned, from the plist).
     pub allow: &'a [Prefix],
     /// For `dns set`: the domains other resolvers already handle
-    /// ([`parse_resolver_domains`]), and what the upstream DNS says about the
-    /// label as a domain.
+    /// ([`parse_resolver_domains`]), and what the upstream DNS says about
+    /// each requested domain, in request order.
     pub resolver_domains: &'a [String],
-    pub upstream: crate::l3::dns::Upstream,
+    pub upstream: [crate::l3::dns::Upstream; 2],
 }
 
 impl Host<'_> {
@@ -349,16 +379,18 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
             }
         }
         Request::Dns(None) => {}
-        Request::Dns(Some(label)) => {
-            let l = label.as_str();
-            // Fail closed: only a name the upstream DNS says does not exist.
-            match host.upstream {
-                crate::l3::dns::Upstream::Absent => {}
-                crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
-                crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
-            }
-            if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
-                return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
+        Request::Dns(Some(domains)) => {
+            for (label, upstream) in domains.labels().iter().zip(host.upstream) {
+                let l = label.as_str();
+                // Fail closed: only a name the upstream DNS says does not exist.
+                match upstream {
+                    crate::l3::dns::Upstream::Absent => {}
+                    crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
+                    crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
+                }
+                if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
+                    return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
+                }
             }
         }
     }
@@ -406,16 +438,17 @@ pub fn parse_resolver_domains(scutil_dns: &str) -> Vec<String> {
 pub const SEARCH_ORDER: u32 = 2_000_000;
 
 /// The `scutil` script for a `dns` request: write [`DNS_KEY`] with the
-/// responder as the only server, `label` as the only match domain, and the
-/// search order last; or remove it. Pure.
-pub fn dns_script(label: Option<DnsLabel>) -> String {
-    match label {
-        Some(l) => format!(
+/// responder as the only server and the requested domains as the only match
+/// domains, and [`DNS_KEY_BARE`] searching `b.<label>`, last; or remove both.
+/// Pure.
+pub fn dns_script(domains: Option<DnsDomains>) -> String {
+    match domains {
+        Some(d) => format!(
             "d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {m}\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\n\
              d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {b}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY_BARE}\nquit\n",
             r = crate::l3::dns::RESPONDER_V6,
-            m = l.as_str(),
-            b = crate::l3::dns::bare_domain(l.as_str())
+            m = d.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>().join(" "),
+            b = crate::l3::dns::bare_domain(d.first().as_str())
         ),
         None => format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"),
     }
@@ -588,8 +621,8 @@ mod shell {
     }
 
     /// A root daemon (no helper) registers the mesh name itself.
-    pub fn apply_dns(label: Option<DnsLabel>) -> Result<()> {
-        scutil(&dns_script(label))
+    pub fn apply_dns(domains: Option<DnsDomains>) -> Result<()> {
+        scutil(&dns_script(domains))
     }
 
     /// Run one `scutil` script (stdin). Absolute path, fixed arguments.
@@ -634,12 +667,16 @@ mod shell {
         };
         // Our own registration (any resolver at the responder) is not
         // "another resolver": `parse_resolver_domains` leaves it out.
+        let unknown = crate::l3::dns::Upstream::Unknown;
         let (resolver_domains, upstream) = match req {
-            Request::Dns(Some(l)) => (
-                resolver_domains().map_err(|e| format!("{e:#}"))?,
-                crate::l3::public_domain_check(l.as_str()),
-            ),
-            _ => (Vec::new(), crate::l3::dns::Upstream::Unknown),
+            Request::Dns(Some(d)) => {
+                let mut up = [unknown; 2];
+                for (slot, l) in up.iter_mut().zip(d.labels()) {
+                    *slot = crate::l3::public_domain_check(l.as_str());
+                }
+                (resolver_domains().map_err(|e| format!("{e:#}"))?, up)
+            }
+            _ => (Vec::new(), [unknown; 2]),
         };
         let host = Host {
             addrs: &addrs,
@@ -686,8 +723,8 @@ mod shell {
                 }
                 Ok(None)
             }
-            Request::Dns(label) => {
-                scutil(&dns_script(label)).map_err(e)?;
+            Request::Dns(domains) => {
+                scutil(&dns_script(domains)).map_err(e)?;
                 Ok(None)
             }
         }
@@ -866,7 +903,7 @@ ff00::/8                                ::1                                     
             own_if: Some("utun4"),
             allow: &[],
             resolver_domains: &[],
-            upstream: crate::l3::dns::Upstream::Unknown,
+            upstream: [crate::l3::dns::Upstream::Unknown; 2],
         }
     }
 
@@ -876,15 +913,20 @@ ff00::/8                                ::1                                     
         use crate::l3::dns::Upstream;
         assert_eq!(parse("dns clear"), Ok(Request::Dns(None)));
         let Ok(Request::Dns(Some(l))) = parse("dns set home-lab") else { panic!("parses") };
-        assert_eq!(l.as_str(), "home-lab");
-        for bad in ["dns set", "dns set a.b", "dns set local", "dns set HOME", "dns set home.", "dns set home extra", "dns off", "dns set -x"] {
+        assert_eq!(l.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>(), ["home-lab"]);
+        let Ok(Request::Dns(Some(two))) = parse("dns set aerukz4jvp lion") else { panic!("two parse") };
+        assert_eq!(two.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>(), ["aerukz4jvp", "lion"]);
+        for bad in [
+            "dns set", "dns set a.b", "dns set local", "dns set HOME", "dns set home.", "dns off", "dns set -x",
+            "dns set home home", "dns set a b c", "dns set lab local", "dns set lab Lion", "dns set lab b.c",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
         let (addrs, subnets) = lan();
         let own = [a(ME6)];
         let base = host(&own, &addrs, &subnets);
         let req = parse("dns set lab").unwrap();
-        let with = |up: Upstream, doms: &'static [String]| Host { upstream: up, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        let with = |up: Upstream, doms: &'static [String]| Host { upstream: [up, Upstream::Unknown], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
         assert_eq!(validate(&req, false, &with(Upstream::Absent, &[])), Err("open first".into()));
         assert_eq!(validate(&req, true, &with(Upstream::Absent, &[])), Ok(()));
         // Fail closed: a public domain, or an unanswered check, is refused.
@@ -898,6 +940,15 @@ ff00::/8                                ::1                                     
         let unrelated: &'static [String] = Box::leak(vec!["local".to_string(), "flab".to_string()].into_boxed_slice());
         assert_eq!(validate(&req, true, &with(Upstream::Absent, unrelated)), Ok(()));
         assert_eq!(validate(&parse("dns clear").unwrap(), true, &base), Ok(()));
+        // Two domains: each is checked on its own; one bad one refuses both.
+        let two = parse("dns set lab lion").unwrap();
+        let both = |a: Upstream, b: Upstream, doms: &'static [String]| Host { upstream: [a, b], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        assert_eq!(validate(&two, true, &both(Upstream::Absent, Upstream::Absent, &[])), Ok(()));
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Resolves, &[])).unwrap_err().contains("lion is a public domain"));
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Unknown, &[])).unwrap_err().contains("could not check that lion"));
+        let vpn_lion: &'static [String] = Box::leak(vec!["corp.lion".to_string()].into_boxed_slice());
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Absent, vpn_lion)).unwrap_err().contains("corp.lion"));
+        assert_eq!(validate(&two, false, &both(Upstream::Absent, Upstream::Absent, &[])), Err("open first".into()));
     }
 
     /// Our own resolvers (at the responder), and their domain on the search
@@ -928,6 +979,11 @@ ff00::/8                                ::1                                     
             format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\nd.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * b.lab\nd.add SearchOrder # 2000000\nset {DNS_KEY_BARE}\nquit\n")
         );
         assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"));
+        // Two domains share the match key; only the label is searched.
+        let Ok(Request::Dns(two)) = parse("dns set aerukz4jvp lion") else { panic!() };
+        let s = dns_script(two);
+        assert!(s.contains("d.add SupplementalMatchDomains * aerukz4jvp lion\n"), "{s}");
+        assert!(s.contains("d.add SupplementalMatchDomains * b.aerukz4jvp\n") && !s.contains("b.lion"), "{s}");
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";
         assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "home".to_string(), "local".to_string()]);
         // The host's own search domain `lan` is taken: `dns set lan` is refused.
@@ -936,7 +992,7 @@ ff00::/8                                ::1                                     
         assert_eq!(doms, ["lan".to_string(), "office.corp".to_string()]);
         let (addrs, subnets) = lan();
         let own = [a(ME6)];
-        let h = Host { upstream: crate::l3::dns::Upstream::Absent, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        let h = Host { upstream: [crate::l3::dns::Upstream::Absent; 2], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
         assert!(validate(&parse("dns set lan").unwrap(), true, &h).unwrap_err().contains("already resolves lan"));
         assert!(validate(&parse("dns set corp").unwrap(), true, &h).unwrap_err().contains("office.corp"));
         assert_eq!(validate(&parse("dns set meshlab").unwrap(), true, &h), Ok(()));

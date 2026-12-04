@@ -218,17 +218,21 @@ pub fn add_route(cidr: &str, dev: &str) -> Result<()> {
     route(true, cidr, dev)
 }
 
-/// Route the mesh name to the device-name responder, or withdraw it. Without
-/// root the network helper does it (`dns set|clear`), bound to its session.
-pub fn set_mesh_dns(mesh: Option<&str>) -> Result<()> {
-    let label = mesh.map(utun_helper::DnsLabel::new).transpose().map_err(|e| anyhow::anyhow!(e))?;
+/// Route the mesh label and the alias (at most two domains; empty
+/// withdraws) to the device-name responder, through the network helper when
+/// not root.
+pub fn set_mesh_dns(domains: &[&str]) -> Result<()> {
+    let d = (!domains.is_empty())
+        .then(|| utun_helper::DnsDomains::new(domains))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
     if !is_root() {
-        return utun_helper::client_request(&match label {
-            Some(l) => format!("dns set {}", l.as_str()),
+        return utun_helper::client_request(&match d {
+            Some(_) => format!("dns set {}", domains.join(" ")),
             None => "dns clear".to_string(),
         });
     }
-    utun_helper::apply_dns(label)
+    utun_helper::apply_dns(d)
 }
 
 /// Withdraw a route previously installed by `add_route`.
