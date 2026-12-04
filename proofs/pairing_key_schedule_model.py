@@ -47,6 +47,11 @@ Properties:
      injected element carried that side's password (one guess, one run).
   P4 correctness: an untouched run ends with both sides accepting the same k.
 
+Known limit (issue #1011): the KEM roles are fixed here (D always sends the
+encapsulation key); an attacker steering the roles through element order, an
+encapsulating side absorbing a ciphertext, and a decapsulating side confirming
+before it verifies are not explored.
+
 Out of scope, stated plainly: an ACTIVE attacker with a discrete-log oracle
 during a live pairing. SPAKE2 gives no protection against that, so neither
 does this schedule; it needs a post-quantum PAKE (draft-vos-cfrg-pqpake,

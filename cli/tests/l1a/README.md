@@ -9,7 +9,6 @@ backend), independent of the main `gates.sh` suite (which pins 8077).
 ```sh
 # build the CLI
 ( cd ../.. && cargo build --release )
-( cd ../../../pake && cargo build --release --bins )
 # regenerate + commit the browser WASM if pake/src changed
 ( cd ../../../pake && ./build-wasm.sh )
 # start the fixture backend on 8093 (eventlet, claim-limit pinned)

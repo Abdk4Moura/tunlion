@@ -132,7 +132,8 @@ export class PakeCeremony {
     }
     // The peer's confirmation check failed: end a ceremony that has not settled.
     if (data?.type === 'pake-refused') {
-      if (!this.secret) this.aborted = PEER_REFUSED
+      // Only before we settle, and only from a peer that took part (we hold K).
+      if (!this.secret && this.haveK) this.aborted = PEER_REFUSED
       return true
     }
     if (data?.type === 'pake-msg') {

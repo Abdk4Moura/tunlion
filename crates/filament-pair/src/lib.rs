@@ -762,8 +762,7 @@ mod wasm {
 /// Known-answer vectors (vectors/pair_session_v1.json): a whole session from
 /// fixed seeds and coins. Shared with the browser test
 /// (frontend/src/net/app/__tests__/pakeVectors.test.mjs, through the wasm
-/// module) and an independent key schedule check
-/// (proofs/pair_session_vectors.py).
+/// module).
 #[cfg(test)]
 mod session_vectors {
     use super::*;

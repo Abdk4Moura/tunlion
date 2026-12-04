@@ -43,5 +43,19 @@ check('confirm_b matches', hex(ourConfirm(b, V.fp_b, V.fp_a)) === V.confirm_b)
 const secret = (s) => (s.secret ?? s.secret_js).call(s)
 check('the pinned secret matches', secret(a) === V.pinned_secret && secret(b) === V.pinned_secret)
 
+// The vector seams exist only for this test: no app code may call them.
+{
+  const { readdirSync, statSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const root = here('../../../')
+  const files = (d) => readdirSync(d).flatMap((n) => {
+    const p = join(d, n)
+    if (statSync(p).isDirectory()) return n === '__tests__' || n === 'pake' ? [] : files(p)
+    return /\.(js|jsx|mjs)$/.test(n) ? [p] : []
+  })
+  const uses = files(root).filter((f) => /\b(fromSeed|finishWithCoins)\s*\(/.test(readFileSync(f, 'utf8')))
+  check('no app code uses the vector seams', uses.length === 0, uses.join(', '))
+}
+
 if (!ok) { console.log('FAIL'); process.exit(1) }
 console.log('pairing session vectors (browser): all checks pass')

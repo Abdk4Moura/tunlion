@@ -247,6 +247,13 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
   check('relink: a wrong code is still refused', !wrong.a.secret && !wrong.b.secret && (!!wrong.a.aborted || !!wrong.b.aborted))
 }
 
+// --- a refusal before K changes nothing (no peer could have checked yet) -----
+{
+  const r = rig({})
+  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  check('early: a refusal before K is ignored', !r.a.aborted)
+}
+
 // --- a settled ceremony ignores a late refusal ----------------------------------
 {
   const r = rig({})

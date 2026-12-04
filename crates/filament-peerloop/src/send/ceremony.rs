@@ -37,12 +37,12 @@ use filament_transport::clock::Instant;
 
 use crate::retry::Resend;
 
-/// Why a pairing with a build that predates the ML-KEM exchange is refused.
 /// What a person sees when the other side reports that the code did not match
 /// (its confirmation check failed). Unauthenticated: it only ends a ceremony
 /// that has not settled, which dropping frames could do anyway.
 pub(crate) const PEER_REFUSED: &str = "the other device could not confirm the code: wrong code, or the connection is being tampered with";
 
+/// Why a pairing with a build that predates the ML-KEM exchange is refused.
 const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
 key exchange; update both devices, then pair again";
 
@@ -728,7 +728,10 @@ impl Ceremony {
             // The peer's confirmation check failed. Ends only a ceremony that
             // has not settled (a confirmed one keeps its outcome).
             Some("pake-refused") => {
-                if self.secret.is_some() {
+                // Only a peer that took part (it holds our element, we hold
+                // its K) can have checked a confirmation: before K, or after
+                // we settled, the frame changes nothing.
+                if self.secret.is_some() || !self.has_k() {
                     return Inbound::Consumed;
                 }
                 self.aborted = Some(PEER_REFUSED.to_string());
@@ -1026,6 +1029,17 @@ mod tests {
         let old = json!({ "type": "pake-confirm", "v": 2, "np": "314", "mac": "x" });
         assert!(matches!(a.on_signal(&old, None), Inbound::Consumed));
         assert!(a.aborted().is_none() && a.secret().is_some());
+    }
+
+    /// A refusal before this side holds K can come from anyone (no peer could
+    /// have checked a confirmation yet): it changes nothing.
+    #[test]
+    fn a_refusal_before_k_changes_nothing() {
+        let scope = filament_id::IntroScope::Device.to_byte();
+        let (mut a, _b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
+        let early = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&early, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && !a.has_k());
     }
 
     #[test]
