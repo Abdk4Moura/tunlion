@@ -629,16 +629,6 @@ pub fn restrict_open_file(file: &std::fs::File) -> std::io::Result<()> {
     fs_at::set_mode_via_handle(file, 0o600)
 }
 
-/// The mode a freshly received file takes once it is complete: what a plain
-/// create would have given it (0644 masked by the process umask). A partial is
-/// assembled owner-only; this restores the ordinary mode through the handle
-/// just before the partial is renamed into place, so a finished download is
-/// readable exactly as it was before partials became private.
-/// Windows: nothing to set.
-pub fn publish_received_file(file: &std::fs::File) -> std::io::Result<()> {
-    fs_at::set_mode_via_handle(file, 0o644 & !process_umask())
-}
-
 /// The same received-file mode for something auto-extract just created at
 /// `path` (never a symlink: extraction skips links and never overwrites):
 /// 0644 under the umask, or 0755 for a directory or an executable. Windows:
@@ -651,43 +641,13 @@ pub fn publish_received_path(path: &Path, executable: bool) -> std::io::Result<(
             return Ok(());
         }
         let base = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(base & !process_umask()))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(base & !filament_peerloop::recv::process_umask()))
     }
     #[cfg(not(unix))]
     {
         let _ = (path, executable);
         Ok(())
     }
-}
-
-/// The process umask. Linux reads it from /proc/self/status (no side effect);
-/// other unix learns it once by the set-and-restore dance, cached so the brief
-/// swap happens at most once per process. Non-unix: 0 (unused).
-pub(super) fn process_umask() -> u32 {
-    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *UMASK.get_or_init(|| {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
-                if let Some(v) = s.lines().find_map(|l| l.strip_prefix("Umask:")) {
-                    if let Ok(m) = u32::from_str_radix(v.trim(), 8) {
-                        return m & 0o777;
-                    }
-                }
-            }
-            0o022
-        }
-        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-        {
-            let old = unsafe { libc::umask(0o077) };
-            unsafe { libc::umask(old) };
-            (old as u32) & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
-    })
 }
 
 /// Permission bits of the file at `path` (the link itself, never its target),

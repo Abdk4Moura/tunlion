@@ -865,8 +865,61 @@ pub async fn verify_incoming(inc: &IncomingFile) -> VerifyResult {
     decide_verify(recvd, inc.size, Some(got.as_deref() == Some(want.as_str())))
 }
 
-/// Create a FRESH .part file. Uses RESOLVE_BENEATH on Linux (TOCTOU-safe,
-/// protects symlinked parents too), O_NOFOLLOW on other Unix, create_new
+/// The process umask. Linux and Android read it from /proc/self/status (no
+/// side effect); other Unix learns it once by the set-and-restore dance,
+/// cached so the brief swap happens at most once per process. Non-Unix: 0.
+pub fn process_umask() -> u32 {
+    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UMASK.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(v) = s.lines().find_map(|l| l.strip_prefix("Umask:")) {
+                    if let Ok(m) = u32::from_str_radix(v.trim(), 8) {
+                        return m & 0o777;
+                    }
+                }
+            }
+            0o022
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        {
+            // SAFETY: umask has no memory arguments; the old value is put
+            // straight back.
+            let old = unsafe { libc::umask(0o077) };
+            unsafe { libc::umask(old) };
+            (old as u32) & 0o777
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    })
+}
+
+/// Give a finished receive the mode an ordinary create would have given it,
+/// 0644 under the umask, through the handle (never a path someone could swap
+/// for a symlink), before it is renamed into place. The partial was assembled
+/// owner-only (0600, `safe_create_part`); without this the delivered file
+/// stayed 0600, so a receiver run by another user than the one reading the
+/// inbox (a root service, the core-receive gate) left a file only it could
+/// read. Every host gets this: it is the receive contract, not a CLI choice.
+pub fn publish_received_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644 & !process_umask()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+/// Create a FRESH .part file. Uses RESOLVE_BENEATH on Linux for the final
+/// component only (the download directory itself is opened by path and
+/// trusted), O_NOFOLLOW on other Unix, create_new
 /// (O_EXCL) on non-Unix. O_EXCL means "fail if exists" — correct for fresh,
 /// WRONG for resume (use safe_resume_part for that).
 ///
@@ -949,35 +1002,67 @@ pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::
                 ),
             ));
         }
+        clear_nonblock(&file)?;
         // A partial left by an older build may be group/world readable.
         let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
-    // Non-Linux Unix: open with O_NOFOLLOW, then fstat the opened fd
-    // (not stat the path before open — that races a swap)
+    // Other Unix (macOS, the BSDs): no RESOLVE_BENEATH, so O_NOFOLLOW, and
+    // the same non-blocking open and fstat of the opened fd.
     #[cfg(not(target_os = "linux"))]
     {
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .await?;
-
-        // fstat on the opened fd — no TOCTOU
-        let meta = file.metadata().await?;
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to resume: .part is not a regular file (type: {:?})",
-                    meta.file_type()
-                ),
-            ));
-        }
-        let file = file.into_std().await;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true);
+        let file = open_regular_nonblocking(path, opts).await?;
         let _ = crate::fs_at::set_mode_via_handle(&file, 0o600);
         Ok(tokio::fs::File::from_std(file))
     }
+}
+
+/// Clear O_NONBLOCK on a file opened with it only so that open(2) could not
+/// block. Every Unix resume path calls it, so they all hand back the same fd.
+#[cfg(unix)]
+fn clear_nonblock(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on an fd the caller owns; no memory is passed.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Open `path` with `opts` plus O_NOFOLLOW | O_NONBLOCK, refuse anything that
+/// is not a regular file (checked on the opened fd, not the path, so a swap
+/// cannot race it), then clear O_NONBLOCK for the writes that follow.
+///
+/// O_NONBLOCK is what makes the refusal reachable: a FIFO planted at the
+/// `.part` path, opened for writing WITHOUT it, blocks in open(2) until a
+/// reader appears, so the fstat after it never runs and the receive's worker
+/// thread is held for good. Only the Linux path had it; macOS hung there.
+#[cfg(all(unix, any(not(target_os = "linux"), not(feature = "mount-server"))))]
+async fn open_regular_nonblocking(
+    path: &std::path::Path,
+    mut opts: tokio::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
+    // O_NOCTTY: a daemon with no controlling terminal must not acquire one
+    // by opening a tty device planted at the path.
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = opts.open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to resume: .part is not a regular file (type: {:?})",
+                meta.file_type()
+            ),
+        ));
+    }
+    let file = file.into_std().await;
+    clear_nonblock(&file)?;
+    Ok(file)
 }
 
 /// Windows: create a FRESH .part file, refusing to follow symlinks/junctions.
@@ -1615,25 +1700,116 @@ mod tests {
     }
 }
 
-// A reduced profile omits the mount server's confined (`*at`) open. The
-// receive loop still compiles and still stores files: the fallback opens the
-// same `.part` with ordinary create/append semantics. The hardened
-// beneath-root traversal is a mount-server property, not a receive one.
+// A reduced profile omits the mount server's confined (`*at`) open; the
+// beneath-root traversal is a mount-server property. The rest of the
+// contract holds here too: create is O_EXCL with mode 0600 and never follows
+// a final-component symlink (a planted `.part` -> some file used to be
+// followed and truncated), and resume opens the existing file for positioned
+// writes, never in append mode (pwrite on an O_APPEND fd appends on Linux,
+// so out-of-order multi-stream chunks landed in arrival order).
+//
+// Windows: no reduced build ships; this arm does not set
+// FILE_FLAG_OPEN_REPARSE_POINT, so a junction at the path would be followed.
 #[cfg(not(feature = "mount-server"))]
 pub async fn safe_create_part(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .await
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    opts.open(path).await
 }
 
 #[cfg(not(feature = "mount-server"))]
 pub async fn safe_resume_part(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true);
+    // Without the confined open there is still no reason to block on, or
+    // write through, something that is not a regular file.
+    #[cfg(unix)]
+    return open_regular_nonblocking(path, opts).await.map(tokio::fs::File::from_std);
+    #[cfg(not(unix))]
+    opts.open(path).await
+}
+
+/// The delivered-file mode is the library's, so every host gets it: a host
+/// that does not override `publish_received_file` (the Core receiver, the
+/// default `NoHost`) used to leave a finished receive owner-only, readable by
+/// nobody but the receiving user (core-receive-relay-nat R2, run 47261620106).
+#[cfg(all(test, unix))]
+mod published_mode_tests {
+    use crate::host::HostServices as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn a_finished_receive_gets_the_ordinary_mode_on_every_host() {
+        let d = std::env::temp_dir().join(format!("recv-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("f.part");
+        let f = super::safe_create_part(&p).await.unwrap().into_std().await;
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "a partial is owner-only");
+        crate::host::NoHost.publish_received_file(&f).unwrap();
+        let want = 0o644 & !super::process_umask();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(all(test, unix, not(feature = "mount-server")))]
+mod reduced_part_tests {
+    use super::{safe_create_part, safe_resume_part};
+    use std::os::unix::fs::FileExt as _;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("recv-reduced-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Multi-stream resume writes chunks at their offsets. In append mode
+    /// they landed at the end, in arrival order.
+    #[tokio::test]
+    async fn reduced_resume_writes_at_offsets() {
+        let d = dir("offsets");
+        let p = d.join("f.part");
+        std::fs::write(&p, b"aaaaaaaa").unwrap();
+        let f = safe_resume_part(&p).await.unwrap().into_std().await;
+        f.write_all_at(b"BB", 2).unwrap();
+        f.write_all_at(b"C", 7).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), b"aaBBaaaC");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A planted `.part` symlink is refused at create, and its target is
+    /// left as it was (it used to be followed and truncated).
+    #[tokio::test]
+    async fn reduced_create_refuses_a_planted_symlink() {
+        let d = dir("symlink");
+        let target = d.join("precious");
+        std::fs::write(&target, b"keep me").unwrap();
+        let p = d.join("f.part");
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        assert!(safe_create_part(&p).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        // A fresh path is created owner-only.
+        let q = d.join("g.part");
+        drop(safe_create_part(&q).await.unwrap());
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&q).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A FIFO at the `.part` path is refused without blocking.
+    #[tokio::test]
+    async fn reduced_resume_refuses_a_fifo() {
+        let d = dir("fifo");
+        let p = d.join("f.part");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), safe_resume_part(&p)).await;
+        assert!(matches!(r, Ok(Err(_))), "must refuse at once, got {r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
