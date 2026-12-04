@@ -241,6 +241,14 @@ pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
     identity_or_announced(identity, link.identity_device_pub, link.announced_device_pub)
 }
 
+/// Every device key a link names: its identity key, resolved or not, and the
+/// key its overlay announce proved. For teardown sweeps only (a cut or a
+/// lapsed membership closes a link that names the key in any way); a
+/// decision uses [`peer_device_key`].
+pub fn link_named_keys(link: &Link) -> impl Iterator<Item = DeviceKey> {
+    link.identity_device_pub.into_iter().chain(link.announced_device_pub.filter(|a| link.identity_device_pub != Some(*a)))
+}
+
 /// The rule behind the announce fallback in [`peer_device_key`]: the
 /// authenticated identity when there is one; else the announced key, but only
 /// when the link carries no other device key at all (an unresolved identity
@@ -610,6 +618,28 @@ mod tests {
         assert_eq!(identity_or_announced(None, Some(b), Some(a)), None);
         assert_eq!(identity_or_announced(None, Some(a), Some(a)), Some(a));
         assert_eq!(identity_or_announced(None, None, None), None);
+    }
+
+    /// A teardown sweep sees every key a link names; a decision only the one
+    /// it authenticated. A conflict is no key for a decision, and both keys
+    /// for a sweep.
+    #[test]
+    fn a_sweep_sees_every_key_a_link_names_and_a_decision_only_the_proved_one() {
+        use crate::shell_gate::link_fixture::link;
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut l = link(host, Some(a), None);
+        l.identity_state = filament_cap::capability::IdentityState::Pending;
+        l.identity_binding = filament_cap::capability::BindingStrength::None;
+        l.verified_name = None;
+        l.announced_device_pub = Some(b);
+        assert_eq!(peer_device_key(&l), None, "an unresolved identity naming another key: no key");
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![a, b]);
+        l.identity_device_pub = None;
+        assert_eq!(peer_device_key(&l), Some(b));
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b]);
+        l.identity_device_pub = Some(b);
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b], "one key named twice is one key");
     }
 
     struct Mesh {

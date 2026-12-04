@@ -243,7 +243,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
                 "ok": code == 0,
-                "error": status_error(code, pid),
+                "error": departed_error(status_error(code, pid), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
                 "pid": pid,
                 // false: a process holds the pidfile but does not answer on its
@@ -309,11 +309,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         };
     }
     if !crate::identity_flow::has_identity() && membership.is_none() {
-        ui::say(&format!(
-            "  {} {}",
-            ui::paint(ui::Tone::Dim, "·"),
+        let why = if crate::auth_keys::departed_at().is_some() {
+            crate::auth_keys::KEY_DEVICE_LEFT
+        } else {
             crate::identity_flow::NO_IDENTITY_MSG
-        ));
+        };
+        ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
     }
     match pid_alive {
         Some(pid) if responding == Some(false) && suspended => ui::say(&format!(
@@ -482,6 +483,20 @@ pub(crate) fn status_error(code: i32, pid: Option<u32>) -> Value {
     }
 }
 
+/// What this device should hear when it has no membership because it LEFT
+/// its mesh (an ephemeral `down`): `departed`, not "run init". Pure.
+pub(crate) fn departed_error(error: Value, departed_at: Option<u64>) -> Value {
+    match departed_at {
+        Some(at) if error["code"] == json!("no_identity") => json!({
+            "code": "departed",
+            "exit": error["exit"].clone(),
+            "message": crate::auth_keys::KEY_DEVICE_LEFT,
+            "departedAt": at,
+        }),
+        _ => error,
+    }
+}
+
 /// `status` exits 0 only when a daemon serves this config dir and answers.
 /// Otherwise a script branches on the code instead of parsing prose (it exited
 /// 0 for both of these):
@@ -540,6 +555,12 @@ mod status_exit_tests {
         let e = super::status_error(9, Some(1));
         assert_eq!(e["code"], serde_json::json!("no_identity"));
         assert_eq!(e["exit"], serde_json::json!(9));
+        // A device that left its mesh is told so, not to run init.
+        let d = super::departed_error(e.clone(), Some(5));
+        assert_eq!(d["code"], serde_json::json!("departed"));
+        assert_eq!(d["exit"], serde_json::json!(9));
+        assert_eq!(super::departed_error(e.clone(), None), e);
+        assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
     }
 
     /// A device that joined with an auth key is a member: status says by

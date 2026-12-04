@@ -178,15 +178,11 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// The device key the peer on `pid` authenticated: the one rule
+    /// (`access_gate::peer_device_key`) every decision, gossip and placement
+    /// uses.
     pub(in crate::recv::dispatch) fn peer_device_key(&self, pid: &str) -> Option<[u8; 32]> {
-        #[cfg(feature = "mesh")]
-        let verified = self.mesh.l3_verified.get(pid).copied();
-        #[cfg(not(feature = "mesh"))]
-        let verified = None;
-        resolve_peer_device_key(
-            self.conn.link(pid).and_then(|l| l.identity_device_pub),
-            verified,
-        )
+        self.conn.link(pid).and_then(crate::access_gate::peer_device_key)
     }
 
     pub(in crate::recv::dispatch) fn connected_device_peers(&self) -> Vec<(String, [u8; 32])> {
@@ -805,22 +801,3 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     });
 }
 
-pub(crate) fn resolve_peer_device_key(
-    identity_pub: Option<[u8; 32]>,
-    l3_verified_pub: Option<[u8; 32]>,
-) -> Option<[u8; 32]> {
-    identity_pub.or(l3_verified_pub)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_peer_device_key;
-
-    #[test]
-    fn peer_key_comes_from_verified_announce() {
-        let member_key = [0x11u8; 32];
-        assert_eq!(resolve_peer_device_key(None, None), None);
-        assert_eq!(resolve_peer_device_key(Some(member_key), None), Some(member_key));
-        assert_eq!(resolve_peer_device_key(None, Some(member_key)), Some(member_key));
-    }
-}

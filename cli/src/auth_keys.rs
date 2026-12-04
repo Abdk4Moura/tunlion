@@ -323,6 +323,23 @@ pub(crate) fn record_own_departure() -> Result<()> {
 /// `up` with a key on a device that already left that key's mesh.
 pub(crate) const KEY_DEVICE_LEFT: &str = "this device left this key's mesh (it joined with an ephemeral key and ran `tunlion down`), and an ephemeral device does not come back: start it with a fresh config directory to join again";
 
+/// `up` on a config directory whose device left its mesh: refused, with or
+/// without a key. Serving would link it to members again and keep a mesh
+/// that never got its departure hearing it. Pure.
+pub(crate) fn departed_refusal(departed_at: Option<u64>) -> Option<anyhow::Error> {
+    departed_at.map(|_| err(ExitKind::Denied, KEY_DEVICE_LEFT))
+}
+
+/// When this device left its mesh, from its own store; `None` when it has
+/// not, or holds no store.
+pub(crate) fn departed_at() -> Option<u64> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return None;
+    }
+    PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
+}
+
 /// This device as a member of its mesh, with the mesh's ID (the 16 hex `up`
 /// prints when it joins). `None`: no access store, no readable device key,
 /// or not a member now (removed, frozen, lapsed, departed).
@@ -486,6 +503,14 @@ mod tests {
         let other = AuthKeyToken::generate(&[9u8; 32]).unwrap();
         let m = msg(existing_store_verdict(open(), Ok(me), &other, now));
         assert!(m.contains("another mesh"), "{m}");
+        // This device left (an ephemeral `down`): refused, denied, whatever
+        // its membership still reads.
+        open().unwrap().update_local_settings(|l| l.departed_at = Some(999)).unwrap();
+        let e = existing_store_verdict(open(), Ok(me), &token, now).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+        assert!(format!("{e:#}").contains(KEY_DEVICE_LEFT), "{e:#}");
+        assert_eq!(crate::exit_codes::classify(&departed_refusal(Some(999)).unwrap()), ExitKind::Denied);
+        assert!(departed_refusal(None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

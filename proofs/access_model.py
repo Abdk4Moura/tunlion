@@ -366,9 +366,11 @@ class Engine:
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
                 # the device's own record of its departure (`tunlion down`):
                 # its own engine ends the membership then, before any member's
-                # signed record of it can reach it, and for good
+                # signed record of it can reach it, and for good. Its clock is
+                # not the recorder's, so no comparison with the redemption
+                # time: a store that holds a departure is done.
                 left = self.local.get(d, {}).get("left")
-                if left is not None and left >= firsts[d]:
+                if left is not None:
                     until = min(until, left)
             best = (until, set(groups))
         return best
@@ -1043,11 +1045,12 @@ def fixed_cases():
     e = Engine(objs + [key, red, gci], local, 5)
     if not e.decide("ci1", "dovm", "shell")[0]:
         return "LIVE violated: a group grant does not reach a key-joined device that has not left"
-    # a departure recorded before the device's redemption is not its departure
+    # the device's clock may be behind its recorder's: a departure it
+    # recorded "before" its redemption still ends the membership
     early = {d: dict(x) for d, x in local.items()}
     early["ci1"] = dict(early["ci1"], left=0)
-    if Engine(objs + [key, red], early, 5).member_until("ci1") <= 5:
-        return "LIVE violated: a departure from before the redemption ended it"
+    if Engine(objs + [key, red], early, 5).member_until("ci1") > 5:
+        return "KEYJOIN violated: a departure stamped by a slow clock left the device a member"
     # an end handed out is the cascade's end, not the grant's own
     o = objs + [("enrol", "x1", 9, "pk1"), ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")]
     e = Engine(o, local, 5)

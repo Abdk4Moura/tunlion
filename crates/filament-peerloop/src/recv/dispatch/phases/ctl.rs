@@ -111,9 +111,7 @@ impl RecvLoop<'_> {
                         if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
                             continue;
                         }
-                        let dk = l.identity_device_pub;
-                        #[cfg(feature = "mesh")]
-                        let dk = dk.or_else(|| l3_verified.get(pid).copied());
+                        let dk = crate::access_gate::peer_device_key(l);
                         if let Some(dk) = dk {
                             connected.push((pid.clone(), dk));
                         }

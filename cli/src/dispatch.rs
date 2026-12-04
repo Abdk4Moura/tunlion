@@ -1129,6 +1129,11 @@ pub(crate) async fn async_main() -> Result<()> {
             install_system,
             no_proxy_fallback,
         } => {
+            // A device that left its mesh (an ephemeral `down`) does not
+            // serve again from this config directory, with or without a key.
+            if let Some(e) = crate::auth_keys::departed_refusal(crate::auth_keys::departed_at()) {
+                return Err(e);
+            }
             // `--userspace` forces the netstack backend; L3::start reads this env, so
             // set it before the daemon brings L3 up (same process). Safe: single
             // threaded at this point (the daemon's tasks are not spawned yet).
@@ -1204,7 +1209,11 @@ pub(crate) async fn async_main() -> Result<()> {
             // Gone for good in its own view too, told or not: a daemon started
             // again on this config directory serves nobody under that key.
             if key_ephemeral {
-                crate::auth_keys::record_own_departure()?;
+                // Best effort: a store that cannot be written must not leave
+                // the daemon running. Said, and the stop goes ahead.
+                if let Err(e) = crate::auth_keys::record_own_departure() {
+                    crate::ui::critical(&format!("  could not record this device's departure in its store: {e:#}"));
+                }
             }
             down_cmd()
         }
