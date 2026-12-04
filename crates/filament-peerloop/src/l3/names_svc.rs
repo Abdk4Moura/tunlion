@@ -1109,6 +1109,79 @@ mod tests {
         assert_eq!(public_verdict(Unknown, true, &[]), Unknown);
     }
 
+    /// The real rebuild, offline: a daemon restarted with no live link (no
+    /// server, no peer) and its state files from an earlier run. The member
+    /// it remembered keeps `<device>.<label>`, and its bare name from the
+    /// settled verdict; a device the store no longer lists as a member is not
+    /// served from memory (denied arm); and with no remembered file the same
+    /// restart serves nothing (control: the names came from memory).
+    #[test]
+    fn a_restart_with_no_server_keeps_remembered_members() {
+        use crate::access_store::PersistentAccessStore;
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let dir = std::env::temp_dir().join(format!("names-offline-{}-{}", std::process::id(), now_secs()));
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (sk, pk) = (phrase.signing_key(), phrase.signing_key().public_key());
+        let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+        let (me, mem, gone) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let now = now_secs();
+        let mut ps = PersistentAccessStore::open(&cfg).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        ps.insert_signed(&sign(Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None },
+        }))
+        .unwrap();
+        ps.insert_signed(&sign(Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [me, mem, gone] {
+            ps.insert_signed(&sign(Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.insert_signed(&sign(Object::Remove { device: gone })).unwrap();
+        ps.record_heard(now).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+        let label = crate::access_store::mesh_label_of(ps.store()).unwrap();
+        let (store, local) = (ps.store_arc(), ps.local_state().clone());
+        let access: Arc<dyn Fn() -> HostAccess + Send + Sync> = Arc::new(move || HostAccess {
+            self_key: Some(me),
+            store: Some(store.clone()),
+            local: local.clone(),
+            now_utc: now,
+            ..HostAccess::default()
+        });
+        // What an earlier run left: both devices remembered, `memdev`
+        // settled absent upstream.
+        let cache = dir.join("names-checked.json");
+        let mut known = BTreeMap::new();
+        known.insert(mem, entry("memdev", 2));
+        known.insert(gone, entry("gonedev", 3));
+        save_known(&known_path(&cache), &known);
+        let mut checked = BTreeMap::new();
+        checked.insert("memdev".to_string(), (Upstream::Absent, now));
+        checked.insert("gonedev".to_string(), (Upstream::Absent, now));
+        save_checked(&cache, &checked);
+
+        let svc = NameService::new(None, access.clone(), Arc::new(crate::host::NoLog), Some(cache.clone()));
+        svc.rebuild();
+        let z = svc.zone();
+        assert_eq!(z.mesh(), Some(label.as_str()));
+        assert_eq!(z.resolve(&format!("memdev.{label}")).map(|e| e.v6), Some(entry("memdev", 2).v6));
+        assert_eq!(z.resolve("memdev").map(|e| e.v6), Some(entry("memdev", 2).v6), "settled bare name");
+        assert_eq!(z.resolve(&format!("gonedev.{label}")), None, "a removed device is not served from memory");
+        assert_eq!(z.resolve("gonedev"), None);
+        // `dial` agrees with what the zone serves.
+        assert!(svc.with_known(vec![]).iter().any(|e| e.name == "memdev"));
+        assert!(!svc.with_known(vec![]).iter().any(|e| e.name == "gonedev"));
+
+        // Control: the same restart without the remembered file serves nothing.
+        std::fs::remove_file(known_path(&cache)).unwrap();
+        let bare = NameService::new(None, access, Arc::new(crate::host::NoLog), Some(cache));
+        bare.rebuild();
+        assert_eq!(bare.zone().resolve(&format!("memdev.{label}")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A remembered file can only add overlay addresses and servable names.
     #[test]
     fn the_known_file_holds_only_overlay_entries() {

@@ -44,50 +44,8 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     // name crate::platform::SYSTEMD_UNIT (`tunlion`).
     let unit_path = "/etc/systemd/system/tunlion.service";
     let am_root = unsafe { libc::geteuid() } == 0;
-    // Run a privileged command, using sudo only when not already root.
-    let run_priv = |args: &[&str]| -> bool {
-        let mut cmd = if am_root {
-            crate::platform::command(args[0])
-        } else {
-            let mut c = crate::platform::command("sudo");
-            c.arg(args[0]);
-            c
-        };
-        cmd.args(&args[1..])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-
-    // Write a root-owned file by PIPING it to `tee` under the privileged
-    // runner. Deliberately NO on-disk staging: a predictable, world-writable
-    // temp file (e.g. /tmp/tunlion.service.tmp) is a TOCTOU - another local
-    // user could swap or symlink it between our write and the privileged copy,
-    // yielding an attacker-controlled ROOT-owned file (for the unit, root code
-    // execution). Piping to `tee` has no intermediary to race; sudo still reads
-    // its password from the tty, not our stdin, so the content flows to tee
-    // uncontended.
-    let write_priv = |path: &str, content: &str| -> bool {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut cmd = if am_root {
-            crate::platform::command("tee")
-        } else {
-            let mut c = crate::platform::command("sudo");
-            c.arg("tee");
-            c
-        };
-        match cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
-            Ok(mut child) => {
-                if let Some(mut si) = child.stdin.take() {
-                    let _ = si.write_all(content.as_bytes());
-                    // si drops here, closing stdin so tee finalizes the file.
-                }
-                child.wait().map(|s| s.success()).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
-    };
+    let run_priv = |args: &[&str]| run_priv(am_root, args);
+    let write_priv = |path: &str, content: &str| write_priv(am_root, path, content);
 
     ui::say(&format!(
         "tunlion: installing system service at {unit_path}"
@@ -116,24 +74,8 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
         .args(["--user", "disable", "--now", crate::platform::SYSTEMD_UNIT])
         .status();
     // Device names, before the service starts: systemd-resolved takes link
-    // DNS settings only from root or through polkit, so a narrow rule lets this user set them on tunlion0
-    // and on no other link. Root needs none.
-    if user != "root" {
-        match polkit_rule_plan(&user, std::path::Path::new(POLKIT_RULES_DIR).is_dir()) {
-            Ok(rule) => {
-                if write_priv(POLKIT_RULE_PATH, &rule) && run_priv(&["chmod", "644", POLKIT_RULE_PATH]) {
-                    ui::say(&format!(
-                        "  {} device names: {user} may set DNS on {} only ({POLKIT_RULE_PATH})",
-                        ui::paint(ui::Tone::Ok, ui::glyph_ok()),
-                        filament_peerloop::mesh::IFNAME
-                    ));
-                } else {
-                    ui::say(&format!("  (device names are not registered system-wide: could not write {POLKIT_RULE_PATH})"));
-                }
-            }
-            Err(why) => ui::say(&format!("  (device names are not registered system-wide: {why})")),
-        }
-    }
+    // DNS settings only from root or through polkit.
+    install_names_grant(&user, am_root);
     let enabled = run_priv(&["systemctl", "daemon-reload"])
         && run_priv(&["systemctl", "enable", "--now", crate::platform::SYSTEMD_UNIT]);
     if enabled {
@@ -183,6 +125,81 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Run a privileged command, using sudo only when not already root.
+#[cfg(target_os = "linux")]
+fn run_priv(am_root: bool, args: &[&str]) -> bool {
+    let mut cmd = if am_root {
+        crate::platform::command(args[0])
+    } else {
+        let mut c = crate::platform::command("sudo");
+        c.arg(args[0]);
+        c
+    };
+    cmd.args(&args[1..]).status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Write a root-owned file by PIPING it to `tee` under the privileged
+/// runner. Deliberately NO on-disk staging: a predictable, world-writable
+/// temp file (e.g. /tmp/tunlion.service.tmp) is a TOCTOU - another local user
+/// could swap or symlink it between our write and the privileged copy,
+/// yielding an attacker-controlled ROOT-owned file (for the unit, root code
+/// execution). Piping to `tee` has no intermediary to race; sudo still reads
+/// its password from the tty, not our stdin, so the content flows to tee
+/// uncontended.
+#[cfg(target_os = "linux")]
+fn write_priv(am_root: bool, path: &str, content: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = if am_root {
+        crate::platform::command("tee")
+    } else {
+        let mut c = crate::platform::command("sudo");
+        c.arg("tee");
+        c
+    };
+    match cmd.arg(path).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(content.as_bytes());
+                // si drops here, closing stdin so tee finalizes the file.
+            }
+            child.wait().map(|s| s.success()).unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Device names for a daemon running as `user` (the system service's user,
+/// or the user service's): a polkit rule letting `user` set DNS on tunlion0
+/// and no other link. Root needs none, and a rule already in place is kept.
+/// One sudo prompt when not root.
+#[cfg(target_os = "linux")]
+pub(crate) fn install_names_grant(user: &str, am_root: bool) {
+    if user == "root" {
+        return;
+    }
+    let rule = match polkit_rule_plan(user, std::path::Path::new(POLKIT_RULES_DIR).is_dir()) {
+        Ok(r) => r,
+        Err(why) => return ui::say(&format!("  (device names are not registered system-wide: {why})")),
+    };
+    if std::fs::read_to_string(POLKIT_RULE_PATH).ok().as_deref() == Some(rule.as_str()) {
+        return;
+    }
+    if !am_root {
+        ui::say("  (one sudo to let this daemon set DNS on tunlion0 only, for device names)");
+    }
+    if write_priv(am_root, POLKIT_RULE_PATH, &rule) && run_priv(am_root, &["chmod", "644", POLKIT_RULE_PATH]) {
+        ui::say(&format!(
+            "  {} device names: {user} may set DNS on {} only ({POLKIT_RULE_PATH})",
+            ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+            filament_peerloop::mesh::IFNAME
+        ));
+    } else {
+        ui::say(&format!("  device names are not registered system-wide: could not write {POLKIT_RULE_PATH}. By hand:"));
+        ui::say(&format!("  sudo tee {POLKIT_RULE_PATH} >/dev/null <<'RULE'\n{rule}RULE"));
+    }
 }
 
 /// Where the device-names polkit rule lives (polkit 0.106 and later read

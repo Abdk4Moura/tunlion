@@ -402,8 +402,9 @@ Connect with Ana's laptop
     `printer.b.<mesh label>`. No device may be named `b`.
     Nothing is written to `/etc/hosts` or `resolv.conf`, on any system.
     - **Linux** registers through systemd-resolved, per link. A root daemon
-      may; the system service (`tunlion up --install`) runs as the user, and
-      install adds a polkit rule granting that user four
+      may; a service runs as the user (`tunlion up --install`, or
+      `--install --system`), and both installs add a polkit rule granting
+      that user four
       `org.freedesktop.resolve1` actions (set-default-route,
       set-dns-servers, set-domains, revert) on the link `tunlion0` and no
       other. `tunlion uninstall` removes the rule.
