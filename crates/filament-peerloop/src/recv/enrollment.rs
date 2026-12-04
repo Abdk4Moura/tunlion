@@ -662,7 +662,10 @@ pub fn persist_join_ack(
         // The introduction, in the access store, as a pairing records it: a
         // `Pair` for the inviter's device key and, under it, the default grant
         // (files), ending with the invitation's access. Signed with this
-        // device's key, which must be the one the certificate names.
+        // device's key, which must be the one the certificate names. A join
+        // adds only locally signed objects, and this grant toward the inviter
+        // is a fixed default, never taken from anything the inviter or owner
+        // signed (the invitation's capabilities are not read here).
         let key = crate::recv::store::OverlayKey::new(store.root().join("overlay.ed25519"));
         if key.path().exists() && key.public_key_bytes().ok() == Some(*overlay_pub) {
             crate::access_gate::introduce_as(store.root(), &key, owner_cert.device_pub, expires, &[tunlion_access::Verb::Files])
@@ -796,6 +799,10 @@ mod tests {
     }
 
     fn join_fixture(label: &str) -> ([u8; 32], Invitation, Value, Value, [u8; 32], std::path::PathBuf) {
+        join_fixture_caps(label, &["transfer", "mount"])
+    }
+
+    fn join_fixture_caps(label: &str, caps: &[&str]) -> ([u8; 32], Invitation, Value, Value, [u8; 32], std::path::PathBuf) {
         use ring::rand::{SecureRandom, SystemRandom};
         use ring::signature::{Ed25519KeyPair, KeyPair};
         let owner_root = temp_root(&format!("{label}-owner"));
@@ -805,7 +812,7 @@ mod tests {
         let invitation = Invitation::mint(
             owner.keypair(),
             [9u8; 32],
-            vec!["transfer".into(), "mount".into()],
+            caps.iter().map(|c| c.to_string()).collect(),
             now + 3600,
             600,
             filament_cap::ephemeral::Reuse::Once,
@@ -937,6 +944,29 @@ mod tests {
         assert!(persist_join_ack(&store, &joiner_pub, &invitation, &ack).is_err());
         assert!(!store.local_device_cert_path().exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The joiner's grant toward the inviter is a fixed default (files, until
+    /// the invitation's end), never taken from anything the inviter or owner
+    /// signed: an owner-signed invitation that carries shell, folders or
+    /// anything else makes the joiner grant files and nothing more.
+    #[test]
+    fn the_joiner_grants_a_fixed_default_whatever_the_invitation_carries() {
+        for (label, caps) in [("j-shell", &["shell"][..]), ("j-extra", &["shell", "mount", "transfer"][..])] {
+            let (joiner_pub, invitation, ack, owner_cert, _owner_pub, root) = join_fixture_caps(label, caps);
+            let store = DeviceStore::open(&root);
+            persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
+            let inviter = DeviceCert::from_json(&owner_cert).unwrap().device_pub;
+            let ps = crate::access_store::PersistentAccessStore::open(&root).unwrap();
+            let ask = |v| crate::access_gate::decide_in(ps.store(), ps.local_state(), &joiner_pub, &inviter, &crate::access_gate::use_ask(v), now_secs());
+            let files = ask(tunlion_access::Verb::Files);
+            assert!(files.allowed && files.until == Some(invitation.expires), "{label}: files, until the invitation's end: {files:?}");
+            for v in [tunlion_access::Verb::Shell, tunlion_access::Verb::Folders] {
+                assert!(!ask(v).allowed, "{label}: the joiner granted {v:?} because the invitation carried it");
+            }
+            assert_eq!(ps.store().of_kind(tunlion_objects::Kind::Grant).count(), 1, "{label}: one grant, files");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// The inviter's side of a join: the joiner gets exactly the invitation's
