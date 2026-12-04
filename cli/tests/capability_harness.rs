@@ -10,7 +10,7 @@
 //!
 //! ACCESS: every daemon decision is the access engine's (docs/design-access.md).
 //! A cell that opens a shell on a peer grants it there first through the
-//! owner-proof CLI (`setup`, `pending add enrol/grant`, `pending confirm`), in
+//! owner-proof CLI (`setup`, `enrol`, `grant`, `pending confirm`), in
 //! `access_allow` below; a cell that cuts a device freezes it the same way.
 
 #![cfg(feature = "test-hooks")]
@@ -857,17 +857,13 @@ fn access_confirm(bin: &Path, config_dir: &Path, phrase: &Path) {
 /// `config_dir`'s device, with owner proof.
 fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str]) {
     let phrase = access_root(bin, config_dir);
-    let me = format!("device:{}", device_key_hex(config_dir));
+    let me = device_key_hex(config_dir);
     let subject = device_key_hex(subject_dir);
-    access_cli(bin, config_dir, &["pending", "add", "enrol", &subject, "--json"], None);
-    let from = format!("device:{subject}");
+    // Queued for owner proof (no prompt here).
+    access_cli(bin, config_dir, &["enrol", &subject, "--json"], None);
+    // A grant on this device is this device's own to sign.
     for verb in verbs {
-        access_cli(
-            bin,
-            config_dir,
-            &["pending", "add", "grant", "--from", &from, "--verb", verb, "--target", &me, "--json"],
-            None,
-        );
+        access_cli(bin, config_dir, &["grant", &subject, verb, "--on", &me, "--json"], None);
     }
     access_confirm(bin, config_dir, &phrase);
 }
@@ -876,7 +872,7 @@ fn access_allow(bin: &Path, config_dir: &Path, subject_dir: &Path, verbs: &[&str
 fn access_freeze(bin: &Path, config_dir: &Path, subject_dir: &Path) {
     let phrase = access_root(bin, config_dir);
     let subject = device_key_hex(subject_dir);
-    access_cli(bin, config_dir, &["pending", "add", "freeze", &subject, "--json"], None);
+    access_cli(bin, config_dir, &["freeze", &subject, "--json"], None);
     access_confirm(bin, config_dir, &phrase);
 }
 

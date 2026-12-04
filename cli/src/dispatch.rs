@@ -2123,6 +2123,9 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Freeze { device, keep_keys, auth } => {
             crate::freeze_cmd::freeze_cmd(device, keep_keys, auth, ui_caps.json || cli.json, cli.yes).await
         }
+        Cmd::Enrol { device, until, auth } => {
+            crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
+        }
         Cmd::Unfreeze { device, auth } => {
             crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
         }

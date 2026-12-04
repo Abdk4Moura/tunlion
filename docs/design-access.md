@@ -597,7 +597,7 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - `tl skill install` writes an agent skill generated from the same source, so
   it never drifts.
 - Every error names the next command to run.
-- Owner actions: an agent queues them (`tl pending add …`, or any owner command
+- Owner actions: an agent queues them (any owner command
   with `--queue`), and the human confirms with one passkey tap. Agents never
   hold owner proof.
 

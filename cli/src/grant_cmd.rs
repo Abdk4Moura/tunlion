@@ -28,6 +28,13 @@ pub(crate) fn grant_until(raw: Option<&str>, now: u64) -> Result<Option<u64>> {
     if t == "never" || t == "revoked" {
         return Ok(None);
     }
+    // An absolute time in Unix seconds (scripts).
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+        return match t.parse::<u64>() {
+            Ok(end) if end > now => Ok(Some(end)),
+            _ => bail_usage!("--until {raw}: that time has already passed"),
+        };
+    }
     if let Some(secs) = crate::ask_window::duration_secs(&t) {
         return Ok(Some(now.saturating_add(secs)));
     }
@@ -348,6 +355,8 @@ mod tests {
         assert_eq!(grant_until(Some("2027-03-15"), now).unwrap(), Some(1_805_068_800));
         assert!(grant_until(Some("2020-01-01"), now).is_err());
         assert!(grant_until(Some("soon"), now).is_err());
+        assert_eq!(grant_until(Some("1800000600"), now).unwrap(), Some(1_800_000_600));
+        assert!(grant_until(Some("1700000000"), now).is_err());
     }
 
     #[test]

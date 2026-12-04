@@ -92,7 +92,7 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
 /// both keys filled in, so it can be copied and run on the owner's device.
 pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        "tunlion grant {} shell --on {}",
         own_key_hex(),
         known_key_hex(peer)
     )
@@ -102,7 +102,7 @@ pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
 /// shell on THIS device.
 pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
+        "tunlion grant {} shell --on {}",
         known_key_hex(subject),
         own_key_hex()
     )
@@ -112,7 +112,7 @@ pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
 /// `peer` (the service name is the one `peer` publishes).
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb connect --target service:{}:<service>",
+        "tunlion grant {} connect --on {}/<service>",
         own_key_hex(),
         known_key_hex(peer)
     )
@@ -158,8 +158,8 @@ pub(crate) fn remedy_with(
             None,
         ),
         // A grant is a signed object now: on that device, or with owner
-        // proof (`tunlion pending add grant`); the command that names it for
-        // one device lands with the grant verbs.
+        // A grant is a signed object: on that device (`tunlion grant <device>
+        // shell` there), or with owner proof for a member of the mesh.
         Code::ShellOff | Code::NotGranted if peer_in_my_mesh(peer) => (
             format!(
                 "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."

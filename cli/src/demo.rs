@@ -130,7 +130,7 @@ pub(crate) static STEPS: &[Step] = &[
         title: "Open a shell on your server",
         acts: &[
             Say("Remote shell is off until you allow it. With owner proof, let your laptops in:"),
-            Run { on: "laptop", cmd: "tunlion pending add grant --from group:laptops --verb shell --target all" },
+            Run { on: "laptop", cmd: "tunlion grant group:laptops shell --on all" },
             Out("queued: allow group:laptops -> shell on all (until revoked)"),
             Run { on: "laptop", cmd: "tunlion pending confirm" },
             Out("confirmed 1 change with owner proof"),

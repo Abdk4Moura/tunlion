@@ -865,7 +865,7 @@ pub fn say_pin_outcome(rec: &ExposeRecord, petname: &str, log: &dyn LogSink) {
     match &rec.pinned {
         None => {}
         Some(Ok(())) => log.say(&format!(
-            "  {} first identity for '{}' pinned; a freeze with owner proof (`tunlion pending add freeze`) can now reach it",
+            "  {} first identity for '{}' pinned; a freeze with owner proof (`tunlion freeze`) can now reach it",
             log.paint(Tone::Ok, log.glyph_ok()),
             petname,
         )),

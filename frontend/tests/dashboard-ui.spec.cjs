@@ -286,7 +286,7 @@ function startServer() {
     if (await p.getByRole('button', { name }).count()) fail(`the device page offers a write control (${name})`);
   }
   const proof = p.getByTestId('owner-proof');
-  for (const cmd of ['tunlion pending add grant', 'tunlion pending add freeze', 'tunlion pending confirm']) {
+  for (const cmd of ['tunlion grant', 'tunlion freeze', 'tunlion pending confirm']) {
     if (!(await proof.getByText(cmd, { exact: true }).count())) fail(`the device page does not name ${cmd}`);
   }
   await caps.click();
