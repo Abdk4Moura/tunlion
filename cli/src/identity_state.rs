@@ -64,6 +64,15 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
             known.push(n);
         }
     }
+    // Members through an auth key, by petname or key name: reached over the
+    // link the daemon holds with them (what they may do is the engine's call).
+    let records = crate::devices_store::store().devices_records();
+    for m in crate::device_names::key_members_here() {
+        let n = crate::device_names::key_member_name(&m.device, &records);
+        if !known.iter().any(|k| k == &n) {
+            known.push(n);
+        }
+    }
     if known.iter().any(|n| n == name) {
         return Ok(());
     }

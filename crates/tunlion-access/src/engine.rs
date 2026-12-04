@@ -109,7 +109,7 @@ pub struct Engine<'a> {
 }
 
 static NO_LOCAL: Local =
-    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, admin_shell_open: false, local_only: false };
+    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, admin_shell_open: false, local_only: false, left: None };
 
 fn cred(s: &Signer) -> Option<&Id> {
     match s {
@@ -518,6 +518,11 @@ impl<'a> Engine<'a> {
                     })
                     .min()
                 {
+                    until = until.min(left);
+                }
+                // The device's own record of its departure: in its own view
+                // the membership ends then, and for good.
+                if let Some(left) = self.local(d).left.filter(|l| *l >= mine) {
                     until = until.min(left);
                 }
             }

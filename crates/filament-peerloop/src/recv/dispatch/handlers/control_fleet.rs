@@ -1042,7 +1042,7 @@ impl RecvLoop<'_> {
                                 }
                                 let who = conn
                                     .link(&pid)
-                                    .map(|l| l.shown())
+                                    .map(|l| l.shown().to_string())
                                     .unwrap_or_default();
                                 // The overlay name (served to native tools and dial) is
                                 // proved, or key-derived: never the name a
@@ -1140,7 +1140,9 @@ impl RecvLoop<'_> {
                                     t.clone(),
                                 )
                                 .await;
-                                record_verified_announce_if(l3_verified, &pid, &ann, &cb, true);
+                                if record_verified_announce_if(l3_verified, &pid, &ann, &cb, true) {
+                                    conn.note_announced_key(&pid, ann.pubkey);
+                                }
                                 log.say_folded(&format!(
                                     "  {} L3 peer {l3_name} ({ip} / {v4})",
                                     log.paint(Tone::Ok, log.glyph_ok())

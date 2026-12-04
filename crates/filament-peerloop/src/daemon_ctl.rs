@@ -370,14 +370,14 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
-            let name = link.verified_name.as_deref()?;
+            let key = crate::access_gate::peer_device_key(link);
+            let name = listed_link_name(link.verified_name.as_deref(), link.trusted, key.as_ref())?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
             // only while its peer is demonstrably there (peer_present): a relay
             // link to a stopped or wiped peer stays `is_alive()` and kept being
             // shown "online, last seen just now".
-            if !link.trusted
-                || !peer_present(
+            if !peer_present(
                     transport.is_alive(),
                     link.direct,
                     transport.heard_ms(),
@@ -387,12 +387,14 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 return None;
             }
             Some(json!({
-                "name": name,
+                "name": &name,
                 "warm": true,
                 "direct": link.direct,
                 "remote_addr": transport.remote_addr().map(|a| a.to_string()),
                 "rtt_ms": transport.rtt_ms(),
-                "verified": name,
+                "verified": &name,
+                // The device key the link authenticated (64 hex), or null.
+                "key": key.map(hex::encode),
                 "path": Value::Null,
                 "pid": pid,
                 // Overwritten by the read below; kept if that read fails.
@@ -418,6 +420,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         }
         req.reply(&json!({ "ok": true, "links": links })).await;
     });
+}
+
+/// The name `list-warm` lists a link under: the petname a trusted link
+/// proved; else, for a link that proved no name, the key name of the device
+/// key it authenticated (a key-joined device met on an access channel). A
+/// link with neither is not listed. Pure.
+pub fn listed_link_name(verified: Option<&str>, trusted: bool, key: Option<&[u8; 32]>) -> Option<String> {
+    match (verified, key) {
+        (Some(n), _) if trusted => Some(n.to_string()),
+        (None, Some(k)) => Some(crate::petname::key_name(k)),
+        _ => None,
+    }
 }
 
 /// Deferred ssh-bootstrap replies, keyed by the peer's link pid. A `Bootstrap`
@@ -1299,5 +1313,23 @@ mod warm_pty_end_tests {
         record_warm_pty_exit("s-exited");
         assert_eq!(take_warm_pty_end("s-exited").as_deref(), Some(WARM_PTY_EXITED));
         assert_eq!(take_warm_pty_end("s-exited"), None, "the query consumes it");
+    }
+}
+
+#[cfg(test)]
+mod listed_name_tests {
+    use super::listed_link_name;
+
+    /// A key-joined device's link proves no name; it is listed under the key
+    /// name of the key it authenticated, never under its presence name.
+    #[test]
+    fn a_link_is_listed_by_its_proved_name_else_its_key_name() {
+        let k = [0xcd; 32];
+        assert_eq!(listed_link_name(Some("pop-os"), true, Some(&k)).as_deref(), Some("pop-os"));
+        assert_eq!(listed_link_name(None, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        assert_eq!(listed_link_name(None, true, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        // An untrusted link with a name and no key, or nothing at all: not listed.
+        assert_eq!(listed_link_name(Some("pop-os"), false, None), None);
+        assert_eq!(listed_link_name(None, false, None), None);
     }
 }
