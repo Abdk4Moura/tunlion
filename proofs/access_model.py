@@ -491,13 +491,13 @@ class Engine:
         if MUTANT == "no-cascade":
             return until
         inside = self.shares_mesh(t, s)
-        if MUTANT == "grant-any-intro":
+        if self.any_intro(g):
             intro_end = self.intro_until(t, s)
         else:
             intro_end = max(self.link_until(s), self.pair_until(intro, t, s))
         base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
         end = min(until, base)
-        if intro is not None and MUTANT != "grant-any-intro":
+        if intro is not None and not self.any_intro(g):
             end = min(end, self.pair_until(intro, t, s))   # it ends with the pair it was made under
         if sg != t:
             end = min(end, self.mesh_until())
@@ -543,6 +543,11 @@ class Engine:
             return self.lo_decide(t, s, arg)[1]
         return verb, arg
 
+    def any_intro(self, g):
+        """Mutants only: a grant counts under any introduction of its subject
+        (for every verb, or for shell grants only)."""
+        return MUTANT == "grant-any-intro" or (MUTANT == "intro-shell-only" and g[2] == "shell")
+
     def intro_held(self, g):
         """A grant naming an introduction counts only if that pair is held and
         signed by the device it names as target (on the wire the target IS the
@@ -556,7 +561,7 @@ class Engine:
             arg = self.lo_service(t, arg)
         svc = arg if verb == "connect" else None
         for g in self.of("grant"):
-            if not self.intro_held(g) and MUTANT != "grant-any-intro":
+            if not self.intro_held(g) and not self.any_intro(g):
                 continue
             if not self.verb_matches(g[2], verb, t, arg):
                 continue
@@ -926,8 +931,19 @@ def check_decision(e, objs, local, now, q, got, tr):
         if e.in_mesh(t) and now - loc.get("last_heard", 0) > WINDOW:
             return f"FAILCLOSED violated: {t} admits outsider {s} after {now - loc.get('last_heard', 0)} h unheard"
         if reason == "GRANT" and not link:
-            under = [g for g in e.of("grant") if g not in e.revoked and g[4] > now and intro_of(g) in objs
-                     and intro_of(g)[1:3] == (t, s) and intro_of(g)[-1] == t and intro_of(g)[3] > now]
+            # the grant that allows it: this verb (a loopback connect rests on
+            # its basis), this subject, this target, under a live pair of it by t
+            vb, ab = e.basis(t, s, verb, arg) if verb == "connect" and isinstance(arg, tuple) else (verb, arg)
+
+            def allows_this(g):
+                if vb == "route":
+                    ok = g[2].startswith("route:") and in_prefix(ab, g[2][6:])
+                else:
+                    ok = g[2] == vb
+                return ok and e.from_matches(g[1], s) and e.to_matches(g[3], t, ab if vb == "connect" else None)
+            under = [g for g in e.of("grant") if g not in e.revoked and g[4] > now and allows_this(g)
+                     and intro_of(g) in objs and intro_of(g)[1:3] == (t, s) and intro_of(g)[-1] == t
+                     and intro_of(g)[3] > now]
             if not under:
                 return f"INTRO violated: {t} allows outsider {s} {verb} on no grant made under a live introduction"
     if verb == "connect" and isinstance(arg, tuple):
@@ -1042,28 +1058,60 @@ def check_route_prefix(e, t, s, prefix):
     return None
 
 
-def intro_cases(objs):
-    """A browser (or any outsider) `ana` paired with pop by code, its grant,
-    and what a new introduction must not revive: (name, objects, subject).
-    Only "named" allows."""
+INTRO_VERBS = ("files", "folders", "shell", "connect")
+
+
+def intro_grant(verb, intro, until=FOREVER):
+    """pop's grant to ana of `verb` (connect: to its published jellyfin), made
+    under `intro` (None: under nothing)."""
+    tgt = ("svc", "pop", "jellyfin") if verb == "connect" else ("dev", "pop")
+    if intro is None:
+        return ("grant", ("dev", "ana"), verb, tgt, until, "pop")
+    return ("grant", ("dev", "ana"), verb, tgt, until, intro, "pop")
+
+
+def introduce(objs, t, s, until, verbs, mutant=None):
+    """A pairing by code, as the product signs it: t pairs s until `until` and
+    grants it `verbs` under that pair, and revokes every grant it made under an
+    EARLIER pair of s, so a new introduction starts with only what it grants
+    (an earlier live pairing of the same key does not keep its wider grants)."""
+    pair = ("pair", t, s, until, None, t)
+    tgt = lambda v: ("svc", t, "jellyfin") if v == "connect" else ("dev", t)
+    out = list(objs) + [pair] + [("grant", ("dev", s), v, tgt(v), until, pair, t) for v in verbs]
+    if mutant != "repair-keeps-old":
+        for g in objs:
+            p = intro_of(g) if g[0] == "grant" else None
+            if p is not None and p[1:3] == (t, s) and p[-1] == t and p != pair and g[-1] == t:
+                out.append(("revoke", g, t))
+    return out
+
+
+def intro_cases(objs, verb):
+    """ana (a browser, or any outsider) paired with pop by code, its grant of
+    `verb`, and what a new introduction must not revive: (name, objects,
+    query). Only "named" allows."""
     p1 = ("pair", "pop", "ana", 4, None, "pop")              # ended at 4
     p2 = ("pair", "pop", "ana", 9, None, "pop")              # the same key, paired again
-    old = ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p1, "pop")
+    forged = ("pair", "pop", "ana", 9, None, "dovm")         # another device's pair, named as pop's
+    old = intro_grant(verb, p1)
+    q = ("pop", "ana", verb, "jellyfin" if verb == "connect" else None)
+    live = ("pair", "pop", "ana", 8, None, "pop")            # a live pairing, paired again below
+    other = [v for v in INTRO_VERBS if v != verb][0]
     return [
-        ("revived", objs + [p1, old, p2], "ana"),
-        ("unnamed", objs + [p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, "pop")], "ana"),
+        ("revived", objs + [p1, old, p2], q),
+        ("unnamed", objs + [p2, intro_grant(verb, None)], q),
         ("other-pair", objs + [p2, ("pair", "pop", "bob", 9, None, "pop"),
-                               ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
-                                ("pair", "pop", "bob", 9, None, "pop"), "pop")], "ana"),
-        ("forged-pair", objs + [p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
-                                     ("pair", "pop", "ana", 9, None, "dovm"), "pop")], "ana"),
+                               intro_grant(verb, ("pair", "pop", "bob", 9, None, "pop"))], q),
+        ("forged-pair", objs + [p2, intro_grant(verb, forged)], q),
         # another of my devices introduced ana; pop did not: no chaining
-        ("chained", objs + [("pair", "pop", "ana", 9, None, "dovm"),
-                            ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER,
-                             ("pair", "pop", "ana", 9, None, "dovm"), "pop")], "ana"),
-        ("named", objs + [p1, old, p2, ("grant", ("dev", "ana"), "files", ("dev", "pop"), FOREVER, p2, "pop")], "ana"),
+        ("chained", objs + [forged, intro_grant(verb, forged)], q),
+        ("named", objs + [p1, old, p2, intro_grant(verb, p2)], q),
         # a new key (site data cleared) is a new device: nothing names it
-        ("new-key", objs + [p1, old, ("pair", "pop", "eve", 9, None, "pop")], "eve"),
+        ("new-key", objs + [p1, old, ("pair", "pop", "eve", 9, None, "pop")], ("pop", "eve") + q[2:]),
+        # paired again while the first pairing lives, granting something else:
+        # only the new pairing's grants count
+        ("repair-live", introduce(objs + [live, intro_grant(verb, live)], "pop", "ana", 9, [other],
+                                  MUTANT if MUTANT == "repair-keeps-old" else None), q),
     ]
 
 
@@ -1081,10 +1129,11 @@ def fixed_cases():
     # a grant belongs to the introduction it was made under: pairing again
     # (the same key, a new pair) starts with nothing, and so does a grant made
     # under no pair, or under another device's pair
-    for name, o, subj in intro_cases(objs):
-        allow = Engine(o, local, 5).decide("pop", subj, "files")[0]
-        if allow != (name == "named"):
-            return f"INTRO violated: {name}: pop {'allows' if allow else 'refuses'} {subj} files"
+    for verb in INTRO_VERBS:
+        for name, o, q in intro_cases(objs, verb):
+            allow = Engine(o, local, 5).decide(*q)[0]
+            if allow != (name == "named"):
+                return f"INTRO violated: {name}: pop {'allows' if allow else 'refuses'} {q[1]} {verb}"
     e = Engine(objs + [("enrol", "x1", 4, "pk1")], local, 5)
     if e.decide("pop", "x1", "files")[0]:
         return "CASCADE violated: a grant outlived the enrolment it rests on"
@@ -1687,6 +1736,8 @@ ENGINE_MUTANTS = [
     ("chain-allowed", "NOCHAIN|INTRO", "another of my devices' introduction lets an outsider reach this one"),
     ("no-cascade", "CASCADE|KEYJOIN", "an introduction or enrolment outlives its end"),
     ("grant-any-intro", "INTRO", "a grant counts under any introduction of its subject, so pairing again revives it"),
+    ("intro-shell-only", "INTRO", "a shell grant counts under any introduction of its subject (other verbs are right)"),
+    ("repair-keeps-old", "INTRO", "pairing again keeps what the earlier live pairing granted"),
     ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),
     ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
     ("no-exception", "LIVE", "a passkey exception is not honoured"),
@@ -1789,8 +1840,9 @@ def fixture_rows():
         row("mutual-rank1", objs + [("freeze", "phone", "okmac"), ("freeze", "mac", "okphone")], local, 5,
             ("pop", "mac", "files", None))
         row("cascade", objs + [("enrol", "x1", 4, g)], local, 5, ("pop", "x1", "files", None))
-        for name, o, subj in intro_cases(objs):
-            row("intro-" + name, o, local, 5, ("pop", subj, "files", None))
+        for verb in INTRO_VERBS:
+            for name, o, q in intro_cases(objs, verb):
+                row(f"intro-{name}-{verb}", o, local, 5, q)
         row("until-cascade", objs + [("enrol", "x1", 9, g),
                                      ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
             local, 5, ("pop", "x1", "files", None))

@@ -75,8 +75,9 @@ def build():
     cert = {"devicePub": pub.hex(), "userPub": pub.hex(), "expires": expires, "issued": issued,
             "sig": sk.sign(canon).hex()}
     nonce = bytes(range(32))
-    fp_daemon = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"
-    fp_browser = "10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE"
+    # the form both ends bind: the SDP value, algorithm prefix included
+    fp_daemon = "SHA-256 AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"
+    fp_browser = "SHA-256 10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE:10:32:54:76:98:BA:DC:FE"
     binding = link_binding(fp_browser.lower(), fp_daemon, nonce)
     msg = possession(0x03, binding, hashlib.sha256(canon).digest(), pub, receiver)
     pkcs8 = sk.private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())

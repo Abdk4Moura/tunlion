@@ -789,10 +789,17 @@ export class PeerLink {
 
   /// Both DTLS fingerprints of THIS link, parsed like the CLI does
   /// (a=fingerprint: value, trimmed, uppercased), the proof binds to them.
+  /// A description carrying more than one distinct fingerprint names no single
+  /// certificate (a browser may accept any of them), so it binds nothing:
+  /// null, and every proof bound to the link is refused. The device's end,
+  /// which takes exactly one fingerprint and checks the DTLS certificate
+  /// against it, anchors the binding.
   fingerprints() {
     const grab = (desc) => {
-      const line = (desc?.sdp || '').split(/\r?\n/).find((l) => l.startsWith('a=fingerprint:'))
-      return line ? line.slice('a=fingerprint:'.length).trim().toUpperCase() : null
+      const fps = new Set((desc?.sdp || '').split(/\r?\n/)
+        .filter((l) => l.startsWith('a=fingerprint:'))
+        .map((l) => l.slice('a=fingerprint:'.length).trim().toUpperCase()))
+      return fps.size === 1 ? [...fps][0] : null
     }
     const mine = grab(this.pc.localDescription)
     const theirs = grab(this.pc.remoteDescription)

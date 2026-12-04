@@ -1479,9 +1479,6 @@ impl DeviceStore {
         .unwrap_or(0)
     }
 
-    /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
-    /// stamp it seen now: it exists while it is present and is removed, not
-    /// kept, once its lease or offline budget ends or it departs.
     /// Mark `name`'s record as a key that proves itself: on every link the
     /// peer proves possession of it, and the record's certificate never
     /// stands in for that proof (a browser's device key, whose pair secret is
@@ -1503,6 +1500,9 @@ impl DeviceStore {
             .any(|d| d["name"].as_str() == Some(name) && d["provesKey"].as_bool() == Some(true))
     }
 
+    /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
+    /// stamp it seen now: it exists while it is present and is removed, not
+    /// kept, once its lease or offline budget ends or it departs.
     pub fn devices_mark_ephemeral(&self, name: &str, now: u64) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {

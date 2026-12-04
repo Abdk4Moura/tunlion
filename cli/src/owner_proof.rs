@@ -674,6 +674,46 @@ fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
 }
 
+/// An owner-proof grant names its subject's key and no introduction, so it
+/// counts only for a member of the mesh (enrolled, or joined by key). Refuse
+/// one for any other device before it is queued, with the paths that do work:
+/// the device asks and the request is approved here (which grants under its
+/// pairing), or it is paired again with what it may do. An enrolment queued
+/// in the same batch makes it a member.
+fn refuse_grant_to_outsider(config_dir: &Path, subject: &[u8; 32]) -> Result<()> {
+    let enrolled_pending = load_pending_entries(config_dir)?.iter().any(|e| {
+        e.kind == "enrol"
+            && hex::decode(&e.body_cbor_hex)
+                .ok()
+                .and_then(|raw| cbor::decode(&raw).ok())
+                .and_then(|v| Object::from_body(Kind::Enrol, &v).ok())
+                .is_some_and(|o| matches!(o, Object::Enrol { device, .. } if device == *subject))
+    });
+    if enrolled_pending {
+        return Ok(());
+    }
+    let member = PersistentAccessStore::has_files(config_dir)
+        && PersistentAccessStore::open(config_dir).is_ok_and(|ps| {
+            let me = crate::overlay::overlay_pubkey_bytes().ok();
+            filament_peerloop::access_store::member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
+                .contains(subject)
+        });
+    if member {
+        return Ok(());
+    }
+    Err(err(
+        ExitKind::Denied,
+        format!(
+            "device:{} is not a member of this mesh, so an owner-proof grant to it would rest on no introduction and allow nothing. \
+             For a device paired with this one (a browser, or someone else's device), have it ask and approve the request here \
+             (`tunlion requests approve <id>`), or pair it again with what it may do (`tunlion add --allow transfer,shell`). \
+             To make it one of your devices, queue `tunlion pending add enrol {}` first.",
+            hex::encode(subject),
+            hex::encode(subject)
+        ),
+    ))
+}
+
 fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     let path = pending_path(config_dir);
     match std::fs::read_to_string(&path) {
@@ -1693,7 +1733,13 @@ fn migrate_legacy_config_into_store(
         match &binding.peers {
             Some(peers) if !peers.is_empty() => {
                 for peer in peers {
-                    if let Some(pk) = resolve_peer(peer) {
+                    // An owner-proof grant counts only for a member of the
+                    // mesh; a peer that is not enrolled (paired only) would get
+                    // a grant that rests on nothing, so it is skipped and said.
+                    let member = |pk: &[u8; 32]| {
+                        ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if device == pk))
+                    };
+                    if let Some(pk) = resolve_peer(peer).filter(|pk| member(pk)) {
                         record_signed_object(
                             ps,
                             owner_pk,
@@ -2157,7 +2203,7 @@ pub(crate) async fn setup_cmd(
         }
         for (port, peer) in &migration.skipped_expose_peers {
             ui::say(&format!(
-                "  warning:  skipped unresolved expose peer '{peer}' for port {port}"
+                "  warning:  skipped expose peer '{peer}' for port {port}: not one of your enrolled devices"
             ));
         }
         ui::say("  next: tunlion owner list");
@@ -3615,7 +3661,13 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => queue_pending(&config_dir, &build_pending_object(&action)?, json_output),
+        PendingAction::Add { action } => {
+            let obj = build_pending_object(&action)?;
+            if let Object::Grant(Grant { from: Grantee::Device(subject), .. }) = &obj {
+                refuse_grant_to_outsider(&config_dir, subject)?;
+            }
+            queue_pending(&config_dir, &obj, json_output)
+        }
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {

@@ -611,7 +611,10 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
   Service), otherwise owner-only files. The phrase is never stored. History is
   metadata only. No telemetry. Disk encryption is the OS's job.
 - **Browser:** a device with a key (a non-extractable WebCrypto key, proven on
-  every link; CONTRACT.md "Browser device keys"). It pairs, sends and receives
+  every link; CONTRACT.md "Browser device keys"). Non-extractable means the key
+  cannot be copied out, not that it cannot be used: any script running on the
+  app's origin can sign with it while a tab is open, so that origin serves no
+  user content and no third-party scripts. It pairs, sends and receives
   files, opens a shell into devices that allow it, approves requests, performs owner actions with a passkey, and opens
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
