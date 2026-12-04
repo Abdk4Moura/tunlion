@@ -196,12 +196,17 @@ pub async fn admit_pty_open(
     // persistent PTY. DEVICE-SCOPED by the AUTHENTICATED key (hex) the engine
     // admitted, never by a petname: a client id from device A can never
     // address device B's session, and a second device a petname now names
-    // cannot inherit it (no key: the link). The random per-invocation client
-    // id then only needs to be unique per device. Absent/invalid client id ->
-    // a per-sid id that never reattaches, still in the SAME scope, so a client
-    // that omits its id cannot sidestep the per-device bound on detached
-    // shells (#927). See `pty_session_id`.
-    let scope = gate.device_pub.map(hex::encode).unwrap_or_else(|| pid.to_string());
+    // cannot inherit it. The random per-invocation client id then only needs
+    // to be unique per device. Absent/invalid client id -> a per-sid id that
+    // never reattaches, still in the SAME scope, so a client that omits its id
+    // cannot sidestep the per-device bound on detached shells (#927). See
+    // `pty_session_id`. The engine admits only a proven key; were a gate
+    // change ever to admit none, nothing opens (no link id enters the scope).
+    let Some(device_key) = gate.device_pub else {
+        conn.log.say("l2: pty refused: admitted without a device key");
+        return ShellAdmission::Ignored;
+    };
+    let scope = hex::encode(device_key);
     let session = pty_session_id(&scope, v["session"].as_str(), sid);
     let fields = parse_pty_open_fields(v);
     let plan = PtyOpen {
