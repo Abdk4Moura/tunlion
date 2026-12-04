@@ -324,4 +324,15 @@ server is; the hello is exchanged only after that verifies
 (`lan_glue::hello_identity`), so a sibling's addresses come only from a link
 that proved a current certificate of the same owner. The model's REACH,
 ADMIT and HELLO cover the sibling case (`relation=sibling`, and a stranger
-holding the fleet secret with a revoked certificate).
+holding the fleet secret with a revoked certificate, inbound links, and
+B's standing: current, revoked or removed).
+
+Limits and guards. A revocation reaches a sibling over the LAN only if
+something carries the owner's roster or revocation to it: if the owner cuts a
+device while a sibling is off the server and away from the owner, that
+sibling keeps admitting the cut device over the LAN until it next hears from
+the owner. A link only the fleet secret opened must verify its fleet-hello
+within 30 s or it is closed, and at most 4 such unverified links are held
+per address. Two siblings that dial each other at once keep the link the
+lower device key dialed, on both ends. The remembered-address file is
+written under one lock per process with a unique temporary name per write.

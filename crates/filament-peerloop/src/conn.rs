@@ -843,6 +843,11 @@ pub struct Conn {
     /// and is dropped there; the answer to the other side's later hello
     /// carries it again. Cleared with the link.
     pub lan_hello_answered: SimHashSet<String>,
+    /// LAN links this end dialed (the rest it accepted). Two siblings that
+    /// dial each other at once get two links; the tie-break keeps the one the
+    /// lower device key dialed (`lan_glue::lan_duplicates`). Cleared with the
+    /// link.
+    pub lan_dialed: SimHashSet<String>,
     pub active: Option<String>, // the transfer-target sid (send side)
     /// A code-claimed receive is bound to the peer that completed PAKE. The sid
     /// may change on signaling reconnect, so retain its install uid as well.
@@ -1244,6 +1249,7 @@ impl Conn {
             direct: DirectRaceState::default(),
             lan: None,
             lan_hello_answered: SimHashSet::default(),
+            lan_dialed: SimHashSet::default(),
             promote: PromotionController::default(),
             resil: ResilienceState {
                 stall_repairs: SimHashMap::default(),
@@ -2076,6 +2082,7 @@ impl Conn {
         // path's end is counted (early loss, proof, or nothing).
         self.note_direct_link_end(pid);
         self.lan_hello_answered.remove(pid);
+        self.lan_dialed.remove(pid);
         // A drop is an invalidation: a candidate still building for this peer
         // must not publish after the link it was replacing is gone.
         self.cancel_build(pid);

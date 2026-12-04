@@ -1433,6 +1433,27 @@ impl DeviceStore {
         self.owner_roster_lists(device_pub, &owner)
     }
 
+    /// The siblings local discovery may dial (#932): a record that carries an
+    /// owner certificate for the device and no pair secret (the index entry a
+    /// verified fleet-hello writes), is not revoked, and whose device key
+    /// `sibling_admissible` admits and `device_cert_revoked` does not deny.
+    /// The same predicate the fleet-hello admission applies, read from the
+    /// same store, so the dial plan and the admission cannot disagree about
+    /// who is a sibling.
+    pub fn sibling_dial_names(&self) -> Vec<String> {
+        self.devices_records()
+            .iter()
+            .filter(|d| d["secret"].as_str().is_none_or(str::is_empty) && !record_is_revoked(d))
+            .filter_map(|d| {
+                let name = d["name"].as_str()?;
+                let pub_hex = d["deviceCert"]["devicePub"].as_str()?;
+                let device_pub: [u8; 32] = hex::decode(pub_hex).ok()?.try_into().ok()?;
+                (self.sibling_admissible(&device_pub) && !self.device_cert_revoked(&device_pub))
+                    .then(|| name.to_string())
+            })
+            .collect()
+    }
+
     /// Is `device_pub` a sibling this device recognizes for a possession proof:
     /// a device record carries it, OR, on a JOINED device only, the owner's
     /// signed roster lists it. On a joined device the roster is the
@@ -2217,6 +2238,9 @@ mod port_impl {
 
         fn devices_overlay(&self, name: &str) -> (Option<String>, Option<String>) {
             self.devices_info(name).map(|(_, v6, v4)| (v6, v4)).unwrap_or((None, None))
+        }
+        fn sibling_dial_names(&self) -> Vec<String> {
+            DeviceStore::sibling_dial_names(self)
         }
 
         fn devices_touch(

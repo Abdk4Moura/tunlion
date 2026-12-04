@@ -125,7 +125,7 @@ impl RecvLoop<'_> {
                                 false
                             };
                             if bound {
-                                crate::lan_glue::hello_if_proven(conn, &pid).await;
+                                crate::lan_glue::hello_if_proven(conn, &pid);
                             }
                             log.debug(&format!("fleet peer indexed as '{stored}'"));
                             format!("outcome=indexed why=indexed-new-record name={stored:?}")
@@ -150,7 +150,7 @@ impl RecvLoop<'_> {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
                     } else if learned {
-                        log.debug(&format!("lan: learned {name}'s addresses"));
+                        log.debug(&format!("lan: learned {name}'s addresses from {pid}"));
                     }
                 }
                 StoreDone::CertRenewed { pid, device_pub, outcome } => {
