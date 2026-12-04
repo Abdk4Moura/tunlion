@@ -1636,7 +1636,26 @@ pub(crate) fn share_port_in_store(
         // An object's hash leaves out the signature, so the same grant made
         // again (expose, unexpose, expose) is the one its revoke names. The
         // new one gets a distinct end, a century out.
-        let mut grant = Grant { from: who.clone(), verb: GrantVerb::Connect, target: target.clone(), until: None };
+        // A device this one only paired is reached under that pairing (its
+        // newest live pair), and no longer than it; a member through its
+        // enrolment.
+        let now = now_utc_secs();
+        let under = match who {
+            Grantee::Device(d)
+                if !filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now)
+                    .contains(d) =>
+            {
+                filament_peerloop::access_gate::live_pair_of(ps.store(), ps.local_state(), self_dev, *d, now)
+            }
+            _ => None,
+        };
+        let mut grant = Grant {
+            from: who.clone(),
+            verb: GrantVerb::Connect,
+            target: target.clone(),
+            until: under.and_then(|(_, until)| until),
+            intro: under.map(|(pair, _)| pair),
+        };
         let hash_of = |g: &Grant| Signed::sign(Object::Grant(g.clone()), self_pk.clone(), |_| Vec::new()).hash();
         let mut end = now_utc_secs().saturating_add(100 * 365 * 86_400);
         while revoked.contains(&hash_of(&grant)) {
