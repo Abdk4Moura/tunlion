@@ -650,40 +650,39 @@ pub(crate) async fn async_main() -> Result<()> {
                 .await
             };
             if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
-                let answered = crate::shared_defs::REMEMBER_ANSWERED.load(std::sync::atomic::Ordering::Relaxed);
-                let mut stored = crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed);
-                // Fail closed: kept by both, but the receiver never proved its
-                // device key, so no introduction was recorded. Undo our half.
-                if stored && answered && !crate::shared_defs::REMEMBER_INTRODUCED.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Some(as_name) = crate::shared_defs::REMEMBER_STORED_AS.lock().ok().and_then(|g| g.clone()) {
-                        let _ = crate::devices_store::store().devices_remove(&as_name);
-                    }
-                    ui::caution(
-                        "not remembered: the receiver did not prove its device key, so this device recorded no introduction and kept nothing",
-                        None,
-                        &[],
-                    );
-                    stored = false;
-                    let _ = stored;
-                }
+                use crate::shared_defs::RememberEnd;
+                use std::sync::atomic::Ordering::Relaxed;
+                let end = crate::shared_defs::remember_end(
+                    crate::shared_defs::REMEMBER_STORED.load(Relaxed),
+                    crate::shared_defs::REMEMBER_ANSWERED.load(Relaxed),
+                    crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed),
+                );
+                let stored_as = || crate::shared_defs::REMEMBER_STORED_AS.lock().ok().and_then(|g| g.clone());
                 // The true final outcome only. "remembered this device as"
                 // is no longer printed before the receiver answers, so a
                 // decline ("declined to be remembered, nothing stored") is
                 // never contradicted; this adds only what to do about it.
-                if !stored {
-                    ui::caution(
+                match end {
+                    RememberEnd::Kept => {}
+                    RememberEnd::Undo => {
+                        if let Some(as_name) = stored_as() {
+                            let _ = crate::devices_store::store().devices_remove(&as_name);
+                        }
+                        ui::caution(
+                            "not remembered: the receiver did not prove its device key on this link, so this device recorded no introduction and kept nothing",
+                            None,
+                            &[],
+                        );
+                    }
+                    RememberEnd::NotStored => ui::caution(
                         &crate::shared_defs::remember_not_stored_msg(r, true, crate::identity_flow::has_identity()),
                         None,
                         &[],
-                    );
-                } else if stored && !answered {
+                    ),
                     // Kept our half; the receiver never said either way.
-                    let as_name = crate::shared_defs::REMEMBER_STORED_AS
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .unwrap_or_else(|| r.to_string());
-                    ui::say(&crate::shared_defs::remember_stored_msg(&as_name));
+                    RememberEnd::KeptUnanswered => {
+                        ui::say(&crate::shared_defs::remember_stored_msg(&stored_as().unwrap_or_else(|| r.to_string())))
+                    }
                 }
             }
             // Both ends keep a structured history; this is the sender's half.

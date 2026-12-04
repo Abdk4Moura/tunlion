@@ -120,9 +120,20 @@ fn remember_introduce(accepted: bool, key: Option<[u8; 32]>, name: Option<&str>)
     if crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed) {
         return;
     }
-    match crate::pair_cmd::introduce_paired(&key, &[], false, None) {
-        Ok(_) => crate::shared_defs::REMEMBER_INTRODUCED.store(true, Relaxed),
-        Err(e) => ui::debug(&format!("send: could not record the introduction of '{name}': {e:#}")),
+    // A key already paired here keeps its pairing as it is (a remember is not
+    // pairing again); otherwise a `Pair` with no grants (the receiving side
+    // grants files).
+    let dir = crate::settings::config_dir();
+    let overlay = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path());
+    let until = filament_peerloop::access_store::now_utc_secs() + filament_peerloop::recv::remember::REMEMBER_LIFETIME_SECS;
+    match filament_peerloop::access_gate::introduce_as(&dir, &overlay, key, until, &[]) {
+        Ok(done) => {
+            crate::shared_defs::REMEMBER_INTRODUCED.store(true, Relaxed);
+            if matches!(done, filament_peerloop::access_gate::Introduced::Kept(_)) {
+                ui::debug(&format!("send: '{name}' was already paired with this device; that pairing is kept as it is"));
+            }
+        }
+        Err(e) => ui::debug(&format!("send: could not record the introduction of '{name}': {e}")),
     }
 }
 
@@ -3076,6 +3087,7 @@ pub(crate) async fn send_cmd(
                                             "type": "identity-nonce-challenge",
                                             "nonce": hex::encode(nonce),
                                             "receiver_device_pub": hex::encode(own),
+                                            "binding_type": 0x03,
                                         }))
                                         .await;
                                     remember_nonce = Some((pid.clone(), nonce));

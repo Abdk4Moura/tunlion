@@ -414,16 +414,8 @@ impl EnrollmentService {
                         return;
                     }
                 }
-                // The introduction, in the access store, as a pairing records
-                // it: a `Pair` for the joiner's key and, under it, a grant for
-                // each capability the invitation carries that names one,
-                // ending with the access it gives. Without it the engine
-                // counts nothing for the joiner (fail closed: no join).
-                let verbs: Vec<tunlion_access::Verb> =
-                    ak.caps.iter().filter_map(|c| crate::access_gate::verb_of_request(c)).collect();
-                if let Err(error) = crate::access_gate::introduce_as(self.store.root(), &self.overlay, device_pub, access_end, &verbs) {
+                if let Err(error) = introduce_joiner(&self.store, &self.overlay, &stored_name, device_pub, access_end, &ak.caps) {
                     self.log.debug(&format!("enroll response: could not record the introduction: {error}"));
-                    let _ = self.store.devices_remove(&stored_name);
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
@@ -524,6 +516,30 @@ pub fn build_enrolment(
         "persistent": persistent,
     });
     Ok((cert, payload))
+}
+
+/// The inviter's side of an invitation join: the introduction, in the access
+/// store, as a pairing records it. A `Pair` for the joiner's key and, under it,
+/// a grant for each capability the invitation carries that names one (route
+/// and port capabilities name none), ending at `access_end` (the invitation's
+/// end, or an ephemeral device's lease). A key already paired here keeps its
+/// pairing as it is. Without it the engine counts nothing for the joiner, so a
+/// failure removes the joiner's record and the join is refused (fail closed).
+/// What a failure leaves (a written Pair, Revokes of grants an earlier pairing
+/// made, the counted invitation use) grants nothing.
+pub fn introduce_joiner(
+    store: &DeviceStore,
+    overlay: &OverlayKey,
+    stored_name: &str,
+    joiner: [u8; 32],
+    access_end: u64,
+    caps: &[String],
+) -> std::result::Result<crate::access_gate::Introduced, String> {
+    let verbs: Vec<tunlion_access::Verb> =
+        caps.iter().filter_map(|c| crate::access_gate::verb_of_request(c)).collect();
+    crate::access_gate::introduce_as(store.root(), overlay, joiner, access_end, &verbs).inspect_err(|_| {
+        let _ = store.devices_remove(stored_name);
+    })
 }
 
 /// Persist the certificates and policy a join acknowledgement carried, and
@@ -820,6 +836,7 @@ mod tests {
     #[test]
     fn a_join_ack_stores_the_signed_ceiling_and_writes_the_cert_last() {
         let (joiner_pub, invitation, ack, owner_cert, _owner_pub, root) = join_fixture("good");
+        let key_before = std::fs::read(root.join("overlay.ed25519")).unwrap();
         let store = DeviceStore::open(&root);
         let name = persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
         assert_eq!(name, "beta");
@@ -843,6 +860,7 @@ mod tests {
         assert!(files.allowed, "{files:?}");
         assert_eq!(files.until, Some(invitation.expires));
         assert!(!ask(tunlion_access::Verb::Shell).allowed);
+        assert_eq!(std::fs::read(root.join("overlay.ed25519")).unwrap(), key_before, "the join keeps this device's key");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -918,6 +936,56 @@ mod tests {
         let store = DeviceStore::open(&root);
         assert!(persist_join_ack(&store, &joiner_pub, &invitation, &ack).is_err());
         assert!(!store.local_device_cert_path().exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The inviter's side of a join: the joiner gets exactly the invitation's
+    /// verbs (route and port capabilities name none), ending at the access end
+    /// it was given, and nothing else; a key already paired keeps its pairing;
+    /// a failure removes the joiner's record.
+    #[test]
+    fn the_inviter_grants_exactly_the_invitation_s_verbs_until_its_end() {
+        use crate::access_gate::{decide_in, use_ask, Introduced};
+        use crate::access_store::{now_utc_secs, PersistentAccessStore};
+        use tunlion_access::Verb;
+        let root = temp_root("inviter");
+        let store = DeviceStore::open(&root);
+        let overlay = OverlayKey::new(root.join("overlay.ed25519"));
+        let me = overlay.public_key_bytes().unwrap();
+        let joiner = [4u8; 32];
+        let end = now_utc_secs() + 3600;
+        let caps: Vec<String> = ["transfer", "shell", "route:10.0.0.0/8", "port:22"].iter().map(|s| s.to_string()).collect();
+        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        let done = introduce_joiner(&store, &overlay, "beta", joiner, end, &caps).unwrap();
+        assert!(matches!(done, Introduced::New(_)));
+        let ps = PersistentAccessStore::open(&root).unwrap();
+        let ask = |v| decide_in(ps.store(), ps.local_state(), &me, &joiner, &use_ask(v), now_utc_secs());
+        for v in [Verb::Files, Verb::Shell] {
+            let d = ask(v);
+            assert!(d.allowed, "{v:?}: {d:?}");
+            assert_eq!(d.until, Some(end), "{v:?} ends with the invitation's access");
+        }
+        assert!(!ask(Verb::Folders).allowed, "nothing the invitation does not carry");
+        assert_eq!(
+            ps.store().of_kind(tunlion_objects::Kind::Grant).count(),
+            2,
+            "route and port capabilities write no grant"
+        );
+        drop(ps);
+        // Joining again under a live pairing keeps it as it is.
+        let again = introduce_joiner(&store, &overlay, "beta", joiner, end + 60, &["transfer".to_string()]).unwrap();
+        assert!(matches!(again, Introduced::Kept(_)));
+        let ps = PersistentAccessStore::open(&root).unwrap();
+        assert!(decide_in(ps.store(), ps.local_state(), &me, &joiner, &use_ask(Verb::Shell), now_utc_secs()).allowed);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // No device key to sign with: refused, and the record goes.
+        let root = temp_root("inviter-fail");
+        let store = DeviceStore::open(&root);
+        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        let unsigned = OverlayKey::new(root.join("overlay.ed25519"));
+        assert!(introduce_joiner(&store, &unsigned, "beta", joiner, end, &caps).is_err());
+        assert!(store.devices_records().is_empty(), "the joiner's record is removed");
         let _ = std::fs::remove_dir_all(&root);
     }
 

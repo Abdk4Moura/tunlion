@@ -63,6 +63,49 @@ pub(crate) static REMEMBER_STORED_AS: std::sync::Mutex<Option<String>> =
 pub(crate) static REMEMBER_INTRODUCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// How a sending `--remember` ends, from what this run stored, whether the
+/// receiver answered the offer, and whether the introduction was recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RememberEnd {
+    /// Nothing was stored (or the receiver declined and it was removed).
+    NotStored,
+    /// The receiver accepted and proved its key: kept, with its introduction.
+    Kept,
+    /// The receiver accepted but never proved its device key on the link:
+    /// the record is removed (fail closed: it would name a key this device
+    /// was never shown).
+    Undo,
+    /// Kept; the receiver never answered either way.
+    KeptUnanswered,
+}
+
+/// The rule behind [`RememberEnd`]. Pure.
+pub(crate) fn remember_end(stored: bool, answered: bool, introduced: bool) -> RememberEnd {
+    match (stored, answered, introduced) {
+        (false, _, _) => RememberEnd::NotStored,
+        (true, true, true) => RememberEnd::Kept,
+        (true, true, false) => RememberEnd::Undo,
+        (true, false, _) => RememberEnd::KeptUnanswered,
+    }
+}
+
+#[cfg(test)]
+mod remember_end_tests {
+    use super::{remember_end, RememberEnd};
+
+    /// A sending `--remember` the receiver accepted keeps its record only with
+    /// the introduction its proof recorded; accepted without a proof, the
+    /// record goes. Unanswered, it is kept (the receiver may still answer).
+    #[test]
+    fn an_accepted_remember_without_a_proof_is_undone() {
+        assert_eq!(remember_end(true, true, true), RememberEnd::Kept);
+        assert_eq!(remember_end(true, true, false), RememberEnd::Undo);
+        assert_eq!(remember_end(true, false, false), RememberEnd::KeptUnanswered);
+        assert_eq!(remember_end(false, true, false), RememberEnd::NotStored);
+        assert_eq!(remember_end(false, false, false), RememberEnd::NotStored);
+    }
+}
+
 /// Set once the receiver answered the remember offer (yes or no), so the
 /// outcome has been said.
 pub(crate) static REMEMBER_ANSWERED: std::sync::atomic::AtomicBool =

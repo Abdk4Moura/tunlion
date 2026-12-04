@@ -5409,4 +5409,20 @@ fn ml_kem_calls_are_the_portable_instantiation() {
     }
     assert!(bad.is_empty(), "ML-KEM must be called through mlkem768::portable: {bad:?}");
     assert!(portable >= 4, "the check found the portable calls it pins ({portable})");
+
+/// `tunlion init` certifies the device key this device already holds: it never
+/// replaces `overlay.ed25519`, so every Pair and grant naming that key holds.
+#[test]
+fn init_keeps_the_device_key_its_pairings_name() {
+    let _g = lock_test_config();
+    let dir = td("init-keeps-key");
+    let key = crate::overlay::overlay_pubkey_bytes().unwrap();
+    let bytes = std::fs::read(crate::overlay::key_path()).unwrap();
+    let store = filament_peerloop::recv::store::DeviceStore::open(&dir);
+    let owner = identity::UserKey::generate(&store.keystore()).unwrap();
+    let cert = crate::identity_state::certify_local_device(&owner, "me").unwrap();
+    assert_eq!(cert.device_pub, key, "the certificate names the key this device held");
+    assert_eq!(std::fs::read(crate::overlay::key_path()).unwrap(), bytes, "the key file is untouched");
+    assert_eq!(crate::overlay::overlay_pubkey_bytes().unwrap(), key);
+    let _ = std::fs::remove_dir_all(&dir);
 }
