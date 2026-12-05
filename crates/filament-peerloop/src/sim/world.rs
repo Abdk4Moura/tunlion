@@ -378,7 +378,6 @@ impl SimIdentity {
                 principal_kind: filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
                 deadline: 0,
                 recognized: false,
-                pinned: None,
             };
         };
         let recorded = self.store.name_for_pub(&cert.device_pub).is_some();
@@ -399,7 +398,7 @@ impl SimIdentity {
         // `DeviceStore::sibling_recognized`: a record, or (on a joined
         // device, not the owner's) the owner's roster.
         let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
-        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized, pinned: None }
+        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
 
@@ -508,7 +507,6 @@ impl RecvIdentity for SimIdentity {
 
     fn record_exposed_identity(
         &self,
-        _: &str,
         _: &str,
         cert: &filament_id::DeviceCert,
     ) -> crate::recv::identity::ExposeRecord {
