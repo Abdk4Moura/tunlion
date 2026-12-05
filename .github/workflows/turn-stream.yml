@@ -41,7 +41,7 @@ jobs:
   turn-stream:
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -66,29 +66,42 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
-
-      # The bridge unit tests include a real webrtc-rs TURN client and server
-      # allocating and relaying through the TCP bridge.
-      - name: Bridge unit tests
-        run: cargo test -p tunlion-transport --lib turn_bridge
-
-      - name: Build the CLI
-        run: cargo build --release -p tunlion --bin tunlion
-
-      # The browser cells run this tree's frontend (served under the
-      # production origin by the gate's browser driver), not the deployed one.
-      - name: Build the frontend
-        working-directory: frontend
+      # DIAGNOSTIC (diag/relay-restart-gate, never merged): C8/C9 ten times on
+      # this branch (CLI + frontend) and three times on main (CLI + frontend).
+      - name: Build fix and main
         run: |
-          npm ci --no-audit --no-fund
-          npx vite build
+          set -e
+          mkdir -p "$RUNNER_TEMP/bins"
+          cargo build --release -p tunlion --bin tunlion
+          cp target/release/tunlion "$RUNNER_TEMP/bins/fix"
+          (cd frontend && npm ci --no-audit --no-fund && npx vite build && cp -r dist "$RUNNER_TEMP/dist-fix")
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          git worktree add "$RUNNER_TEMP/main" origin/main
+          (cd "$RUNNER_TEMP/main" && cargo build --release -p tunlion --bin tunlion && cp target/release/tunlion "$RUNNER_TEMP/bins/main")
+          (cd "$RUNNER_TEMP/main/frontend" && npm ci --no-audit --no-fund && npx vite build && cp -r dist "$RUNNER_TEMP/dist-main")
+          git rev-parse HEAD > "$RUNNER_TEMP/bins/fix.sha"; git -C "$RUNNER_TEMP/main" rev-parse HEAD > "$RUNNER_TEMP/bins/main.sha"
+          sha256sum "$RUNNER_TEMP"/bins/fix "$RUNNER_TEMP"/bins/main; cat "$RUNNER_TEMP"/bins/*.sha
 
-      - name: TURN TCP/TLS gates
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-          TURN_GATE_APP_DIST: ${{ github.workspace }}/frontend/dist
-          TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
-        run: bash cli/tests/turn-stream-gates.sh
+      - name: Forced-restart cells, fix x10 and main x3
+        run: |
+          set +e
+          T="$RUNNER_TEMP/turn-stream-evidence"; mkdir -p "$T"
+          (sha256sum "$RUNNER_TEMP"/bins/fix "$RUNNER_TEMP"/bins/main; cat "$RUNNER_TEMP"/bins/*.sha) > "$T/binaries.txt"
+          run() { # arm round
+            local arm=$1 i=$2 E="$T/$1-$2"
+            TUNLION_BIN="$RUNNER_TEMP/bins/$arm" TURN_GATE_APP_DIST="$RUNNER_TEMP/dist-$arm" TURN_GATE_CELLS="C8 C9" \
+              TURN_GATE_EVIDENCE="$E" timeout 1200 bash cli/tests/turn-stream-gates.sh > "$E.log" 2>&1
+            for c in C8 C9; do
+              f=$(grep -c "^FAIL: $c" "$E.log"); p=$(grep -c "^PASS: $c" "$E.log")
+              if [ "$f" -eq 0 ] && [ "$p" -gt 0 ]; then r=pass; else r=FAIL; fi
+              echo "TALLY arm=$arm round=$i cell=$c $r pass_checks=$p fail_checks=$f $(grep -h 'forced restarts=' "$E/summary.txt" | grep -o 'forced.*' | sed -n "$([ $c = C8 ] && echo 1 || echo 2)p")" | tee -a "$T/tally.txt"
+            done
+          }
+          for i in 1 2 3; do run main $i; done
+          for i in $(seq 1 10); do run fix $i; done
+          echo "== totals"; for a in fix main; do for c in C8 C9; do
+            echo "$a $c pass=$(grep -c "TALLY arm=$a .* cell=$c pass" "$T/tally.txt") fail=$(grep -c "TALLY arm=$a .* cell=$c FAIL" "$T/tally.txt")"; done; done | tee -a "$T/tally.txt"
+
 
       - name: Upload evidence
         if: always()
