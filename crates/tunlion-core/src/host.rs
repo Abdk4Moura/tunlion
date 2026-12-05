@@ -925,7 +925,7 @@ impl RecvDaemon for CoreDaemon {
     fn wg_peer_configured(&self, _peer_overlay: &str) -> bool {
         false
     }
-    fn wg_withdraw_stale(&self, _live_direct: &[String]) -> Vec<String> {
+    fn wg_withdraw_stale(&self) -> Vec<String> {
         Vec::new()
     }
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {

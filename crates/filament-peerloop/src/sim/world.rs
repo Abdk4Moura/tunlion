@@ -912,7 +912,7 @@ impl RecvDaemon for SimDaemon {
         false
     }
 
-    fn wg_withdraw_stale(&self, _live_direct: &[String]) -> Vec<String> {
+    fn wg_withdraw_stale(&self) -> Vec<String> {
         Vec::new()
     }
 

@@ -235,11 +235,11 @@ impl RecvLoop<'_> {
             if let Some(l3) = l3.as_ref() {
                 if ports.daemon.wg_usable() {
                     let Some(ours) = l3.my_addr().map(std::net::IpAddr::V6) else { return };
-                    let mut live_direct = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
                     for (who, addr, t) in l3.peers_with_transport().await {
                         // One entry per peer: a peer with several links is
                         // listed once per link, all on the same route.
-                        if live_direct.contains(&addr.to_string()) {
+                        if !seen.insert(addr) {
                             continue;
                         }
                         // The one gate (wg_exchange::wg_link): a direct QUIC
@@ -247,7 +247,6 @@ impl RecvLoop<'_> {
                         // exporter for the preshared key and no UDP endpoint
                         // for WireGuard, so it never reaches the exchange.
                         let Some((qc, _)) = crate::wg_exchange::wg_link(&*t) else { continue };
-                        live_direct.push(addr.to_string());
                         // One initiator per pair; the other end only answers.
                         if !crate::wg_exchange::initiator(ours, addr) {
                             continue;
@@ -280,10 +279,11 @@ impl RecvLoop<'_> {
                             .await;
                         log.debug(&format!("  wg: offered our key to {who} (seq {seq})"));
                     }
-                    // A WireGuard peer whose direct link is gone and whose
-                    // handshake is stale carries nothing: take its route out of
-                    // the tunnel so its traffic goes back to the QUIC plane.
-                    for gone in ports.daemon.wg_withdraw_stale(&live_direct) {
+                    // A WireGuard peer whose path is dead carries nothing, even
+                    // while QUIC is up: take its route out of the tunnel so its
+                    // traffic goes back to the QUIC plane. The initiator then
+                    // offers again (proofs/wg_psk_model.py P6, P7).
+                    for gone in ports.daemon.wg_withdraw_stale() {
                         if let Ok(a) = gone.parse() {
                             wg.forget(a);
                         }

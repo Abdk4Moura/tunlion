@@ -183,16 +183,16 @@ pub fn configure_peer(
         .context("spawn `wg set peer`")?;
     {
         use base64::Engine as _;
-        let mut key = base64::engine::general_purpose::STANDARD.encode(psk.bytes());
-        key.push('\n');
-        let written = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("wg set peer: no stdin"))?
-            .write_all(key.as_bytes());
-        // Not a secret-free string: clear it before anything can fail.
-        key.clear();
-        key.shrink_to_fit();
+        let mut key = base64::engine::general_purpose::STANDARD.encode(psk.bytes()).into_bytes();
+        key.push(b'\n');
+        let written = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(&key),
+            None => Err(std::io::Error::other("wg set peer: no stdin")),
+        };
+        // The encoded key is as secret as the key: overwrite this buffer
+        // (the only copy this code made) before it is freed.
+        key.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&key);
         written.context("hand the preshared key to `wg set peer`")?;
     }
     let out = child.wait_with_output().context("wg set peer")?;
@@ -260,12 +260,15 @@ pub async fn adopt_peer(
 
     // A peer that restarted has a new WireGuard key. Its old entry would keep
     // nothing (the kernel moves the allowed-ips to the new one) and linger
-    // for the life of the interface, so drop it first.
+    // for the life of the interface, so drop it first, WITH its route: the
+    // new key must not inherit a route into the tunnel before its own
+    // handshake (proofs/wg_psk_model.py P5, mutant route-survives).
     if let Some(d) = dump() {
-        for old in superseded(&peers(&d), peer_overlay, peer_pub) {
-            let _ = remove_peer(&old.key);
+        for plan in supersede_plan(&peers(&d), peer_overlay, peer_pub) {
+            let _ = run_removal(&plan, peer_overlay);
         }
     }
+    let generation = mark_adopted(peer_overlay);
 
     // DIRECT FIRST: kernel to kernel, no userspace in the data path at all.
     //
@@ -302,10 +305,15 @@ pub async fn adopt_peer(
         let mut up = false;
         for _ in 0..HANDSHAKE_WAIT_SECS {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if handshook(&peer_pub_owned) {
+            if handshake_fresh(&peer_pub_owned) {
                 up = true;
                 break;
             }
+        }
+        // A newer adopt for this peer owns it now; this watcher's verdict is
+        // about a configuration that no longer exists.
+        if !is_current_adoption(&peer_overlay_owned, generation) {
+            return;
         }
         if up {
             let _ = ip(&["route", "replace", &allowed, "dev", WG_DEV]);
@@ -324,7 +332,7 @@ pub async fn adopt_peer(
             // initiator offers again to a peer that is not configured. A peer
             // can become reachable after the fact (a port-forward appears, a
             // NAT mapping opens).
-            let _ = remove_peer(&peer_pub_owned);
+            let _ = run_removal(&timeout_plan(&peer_pub_owned, &peer_overlay_owned), &peer_overlay_owned);
             crate::ui::debug(&format!(
                 "  wg: {peer_overlay_owned} is not reachable for a direct tunnel; staying on the QUIC plane, will retry"
             ));
@@ -333,16 +341,47 @@ pub async fn adopt_peer(
     Ok(())
 }
 
-/// Drop a peer whose direct path never handshook, so a dead entry cannot keep a
-/// route pointed into a tunnel that carries nothing.
-fn remove_peer(peer_pub: &str) -> Result<()> {
-    let out = crate::platform::command("wg")
-        .args(["set", WG_DEV, "peer", peer_pub, "remove"])
-        .output()
-        .context("wg set peer remove")?;
+/// A command line: program, then arguments.
+type Cmd = Vec<String>;
+
+/// The two commands that take a peer out: its WireGuard entry, and the route
+/// that pointed its overlay address into the tunnel. Always together: a
+/// route left behind sends the peer's traffic into an entry that is gone (a
+/// blackhole while QUIC is healthy), or into a new entry before its
+/// handshake.
+fn removal(key: &str, overlay: &str) -> [Cmd; 2] {
+    let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Cmd>();
+    [
+        v(&["wg", "set", WG_DEV, "peer", key, "remove"]),
+        v(&["ip", "route", "del", &format!("{overlay}/128"), "dev", WG_DEV]),
+    ]
+}
+
+/// Removal of the entries a restarted peer's new key supersedes.
+fn supersede_plan(peers: &[Peer], overlay: &str, key: &str) -> Vec<[Cmd; 2]> {
+    superseded(peers, overlay, key).iter().map(|p| removal(&p.key, &p.overlay)).collect()
+}
+
+/// Removal of a peer that did not handshake in its window.
+fn timeout_plan(key: &str, overlay: &str) -> [Cmd; 2] {
+    removal(key, overlay)
+}
+
+/// Removal of a dead peer (see `dead`).
+fn withdraw_plan(p: &Peer) -> [Cmd; 2] {
+    removal(&p.key, &p.overlay)
+}
+
+/// Run a removal. The entry must go; the route may already be gone (it is set
+/// only after a handshake), so its failure is not one.
+fn run_removal(plan: &[Cmd; 2], overlay: &str) -> Result<()> {
+    let [entry, route] = plan;
+    let out = crate::platform::command(&entry[0]).args(&entry[1..]).output().context("wg set peer remove")?;
     if !out.status.success() {
         bail!("wg set peer remove: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
+    let _ = crate::platform::command(&route[0]).args(&route[1..]).output();
+    forget_adoption(overlay);
     Ok(())
 }
 
@@ -354,21 +393,59 @@ fn wrap_v6(ip: std::net::IpAddr) -> String {
     }
 }
 
-/// Has this peer completed a handshake?
+/// Has this peer completed a handshake recently enough to carry traffic?
 ///
 /// The only honest test of a WireGuard path. An endpoint can be configured, look
 /// perfectly correct, and carry nothing, which is exactly what a NAT with no
-/// inbound mapping produces.
-fn handshook(peer_pub: &str) -> bool {
+/// inbound mapping produces. A handshake older than WireGuard's reject limit
+/// does not count: on a re-adopt the kernel still reports the old one.
+fn handshake_fresh(peer_pub: &str) -> bool {
     let Ok(out) = crate::platform::command("wg").args(["show", WG_DEV, "latest-handshakes"]).output() else {
         return false;
     };
+    let now = now_secs();
     String::from_utf8_lossy(&out.stdout).lines().any(|l| {
         let mut f = l.split_whitespace();
-        f.next() == Some(peer_pub) && f.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) > 0
+        f.next() == Some(peer_pub) && fresh(f.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0), now)
     })
 }
 
+fn fresh(latest_handshake: u64, now: u64) -> bool {
+    latest_handshake > 0 && now.saturating_sub(latest_handshake) <= STALE_AFTER_SECS
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Adoptions by overlay address: a generation (so an older handshake watcher
+/// cannot remove what a newer adopt configured) and when it happened (the
+/// grace before a peer with no handshake counts as dead).
+static ADOPTED: std::sync::OnceLock<std::sync::Mutex<(u64, std::collections::HashMap<String, (u64, u64)>)>> =
+    std::sync::OnceLock::new();
+
+fn adopted() -> std::sync::MutexGuard<'static, (u64, std::collections::HashMap<String, (u64, u64)>)> {
+    ADOPTED
+        .get_or_init(|| std::sync::Mutex::new((0, std::collections::HashMap::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn mark_adopted(overlay: &str) -> u64 {
+    let mut a = adopted();
+    a.0 += 1;
+    let generation = a.0;
+    a.1.insert(overlay.to_string(), (generation, now_secs()));
+    generation
+}
+
+fn is_current_adoption(overlay: &str, generation: u64) -> bool {
+    adopted().1.get(overlay).map(|(g, _)| *g) == Some(generation)
+}
+
+fn forget_adoption(overlay: &str) {
+    adopted().1.remove(overlay);
+}
 
 /// This interface's keypair, generated once per process.
 ///
@@ -426,20 +503,20 @@ pub fn peer_configured(peer_overlay: &str) -> bool {
     peers(&dump).iter().any(|p| p.overlay == peer_overlay)
 }
 
-/// Remove every peer, and its route, that has no live direct link and whose
-/// last handshake is stale. Returns the overlay addresses removed.
-pub fn withdraw_stale(live_direct: &[String]) -> Vec<String> {
+/// Remove every dead peer with its route (see `dead`), whether or not a
+/// direct QUIC link is up: a dead WireGuard path must not keep the route,
+/// and the QUIC plane carries the traffic meanwhile. The initiator offers
+/// again for a peer that is no longer configured. Returns the overlay
+/// addresses removed.
+pub fn withdraw_stale() -> Vec<String> {
     let Some(dump) = dump() else { return Vec::new() };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let since: std::collections::HashMap<String, u64> =
+        adopted().1.iter().map(|(k, (_, t))| (k.clone(), *t)).collect();
     let mut removed = Vec::new();
-    for p in stale(&peers(&dump), now, live_direct) {
-        if remove_peer(&p.key).is_ok() {
-            let _ = ip(&["route", "del", &format!("{}/128", p.overlay), "dev", WG_DEV]);
+    for p in stale(&peers(&dump), now_secs(), &since) {
+        if run_removal(&withdraw_plan(p), &p.overlay).is_ok() {
             crate::ui::debug(&format!(
-                "  wg: withdrew {} (no direct link, last handshake stale)",
+                "  wg: withdrew {} (no handshake in its window, or the last one is older than {STALE_AFTER_SECS} s)",
                 p.overlay
             ));
             removed.push(p.overlay.clone());
@@ -482,14 +559,23 @@ fn superseded<'a>(peers: &'a [Peer], overlay: &str, key: &str) -> Vec<&'a Peer> 
     peers.iter().filter(|p| p.overlay == overlay && p.key != key).collect()
 }
 
-/// The peers to withdraw: no live direct link, and no handshake for longer
-/// than WireGuard keeps session keys (or never).
-fn stale<'a>(peers: &'a [Peer], now: u64, live_direct: &[String]) -> Vec<&'a Peer> {
-    peers
-        .iter()
-        .filter(|p| !live_direct.contains(&p.overlay))
-        .filter(|p| p.latest_handshake == 0 || now.saturating_sub(p.latest_handshake) > STALE_AFTER_SECS)
-        .collect()
+/// Is this peer's WireGuard path dead? Its last handshake is older than
+/// WireGuard keeps session keys, or it has none and its handshake window
+/// (counted from when it was adopted) has passed. A peer this process did
+/// not adopt has no window to wait for.
+fn dead(p: &Peer, now: u64, adopted_at: Option<u64>) -> bool {
+    if p.latest_handshake == 0 {
+        return adopted_at.is_none_or(|t| now.saturating_sub(t) >= HANDSHAKE_WAIT_SECS);
+    }
+    now.saturating_sub(p.latest_handshake) > STALE_AFTER_SECS
+}
+
+fn stale<'a>(
+    peers: &'a [Peer],
+    now: u64,
+    adopted_at: &std::collections::HashMap<String, u64>,
+) -> Vec<&'a Peer> {
+    peers.iter().filter(|p| dead(p, now, adopted_at.get(&p.overlay).copied())).collect()
 }
 
 #[cfg(test)]
@@ -535,20 +621,70 @@ mod tests {
         assert!(!format!("{p:?}").contains("PSK"));
     }
 
-    /// Withdraw only a peer with no live direct link AND a stale (or absent)
-    /// handshake.
+    /// Withdraw a dead path whether or not QUIC is up (the rule takes no
+    /// link state at all); a just-adopted peer with no handshake yet gets
+    /// its window first.
     #[test]
-    fn only_a_peer_without_a_direct_link_and_with_a_stale_handshake_is_withdrawn() {
+    fn a_dead_peer_is_withdrawn_and_a_new_one_gets_its_window() {
         let p = peers(DUMP);
         let now = 1200;
-        let pick = |live: &[&str]| -> Vec<String> {
-            let live: Vec<String> = live.iter().map(|s| s.to_string()).collect();
-            stale(&p, now, &live).iter().map(|x| x.overlay.clone()).collect()
+        let pick = |adopted: &[(&str, u64)]| -> Vec<String> {
+            let a = adopted.iter().map(|(k, t)| (k.to_string(), *t)).collect();
+            stale(&p, now, &a).iter().map(|x| x.overlay.clone()).collect()
         };
-        // ::2 handshook 200 s ago (stale), ::3 never, ::4 30 s ago (fresh).
-        assert_eq!(pick(&[]), vec!["fd00::2", "fd00::3"]);
-        assert_eq!(pick(&["fd00::2", "fd00::3"]), Vec::<String>::new(), "a live direct link keeps it");
-        assert_eq!(pick(&["fd00::3"]), vec!["fd00::2"]);
+        // ::2 handshook 200 s ago (dead), ::3 never, ::4 30 s ago (fresh).
+        assert_eq!(pick(&[]), vec!["fd00::2", "fd00::3"], "no adoption on record: no window");
+        assert_eq!(pick(&[("fd00::3", 1190)]), vec!["fd00::2"], "adopted 10 s ago: inside its window");
+        assert_eq!(pick(&[("fd00::3", 1185)]), vec!["fd00::2", "fd00::3"], "15 s: the window is over");
+        assert_eq!(pick(&[("fd00::2", 1199)]), vec!["fd00::2", "fd00::3"], "a recent adopt does not revive an old handshake");
+    }
+
+    #[test]
+    fn a_handshake_counts_only_while_fresh() {
+        assert!(!fresh(0, 1000));
+        assert!(fresh(1000 - STALE_AFTER_SECS, 1000));
+        assert!(!fresh(1000 - STALE_AFTER_SECS - 1, 1000), "the kernel's old handshake after a re-adopt");
+    }
+
+    fn has_route_del(plan: &[Cmd; 2], overlay: &str) -> bool {
+        plan.iter().any(|c| {
+            c.iter().map(String::as_str).collect::<Vec<_>>()
+                == ["ip", "route", "del", &format!("{overlay}/128"), "dev", WG_DEV]
+        })
+    }
+
+    /// Every way a peer entry is removed also removes its route.
+    #[test]
+    fn a_superseded_entry_goes_with_its_route() {
+        let p = peers(DUMP);
+        let plans = supersede_plan(&p, "fd00::2", "KA2=");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0][0], ["wg", "set", WG_DEV, "peer", "KA=", "remove"]);
+        assert!(has_route_del(&plans[0], "fd00::2"), "{plans:?}");
+    }
+
+    #[test]
+    fn a_peer_that_missed_its_handshake_goes_with_its_route() {
+        let plan = timeout_plan("KB=", "fd00::3");
+        assert_eq!(plan[0], ["wg", "set", WG_DEV, "peer", "KB=", "remove"]);
+        assert!(has_route_del(&plan, "fd00::3"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_withdrawn_peer_goes_with_its_route() {
+        let p = peers(DUMP);
+        let plan = withdraw_plan(&p[0]);
+        assert!(has_route_del(&plan, "fd00::2"), "{plan:?}");
+    }
+
+    #[test]
+    fn an_older_watcher_does_not_own_a_newer_adoption() {
+        let g1 = mark_adopted("fd00::77");
+        let g2 = mark_adopted("fd00::77");
+        assert!(!is_current_adoption("fd00::77", g1));
+        assert!(is_current_adoption("fd00::77", g2));
+        forget_adoption("fd00::77");
+        assert!(!is_current_adoption("fd00::77", g2));
     }
 
     #[test]

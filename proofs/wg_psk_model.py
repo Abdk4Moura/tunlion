@@ -41,7 +41,37 @@ CHECKED, over every reachable state
       live connection, every order of delivering what is in flight, followed
       by at most ONE more offer round trip, leaves both ends on that
       connection's PSK. Ends never disagree for longer than one exchange on a
-      live link, which is inside one WireGuard handshake retry (5 s).
+      live link. In wall time that is at most one 10 s reconcile tick (the
+      re-offer interval) plus a round trip.
+
+THE ROUTE LIFECYCLE (second model, timed)
+-----------------------------------------
+The exchange model above has no clock, and its `up` never goes down. The
+route's life is about time (a 15 s handshake window, WireGuard's 120 s rekey
+and 180 s reject limit, a 10 s withdraw tick), so it is checked by a second,
+discretely timed model of one pair, in 5 s steps (ages capped where the
+rules stop caring, so there is no horizon), whose rules are the code's
+(cli/src/wg.rs):
+
+  exchange   the initiator offers when its peer is not configured (or, once,
+             for a new connection: a rotation keeps the WG keys and the last
+             handshake; a restart of one end brings a new WG key, so its old
+             entry is removed WITH its route and the last handshake is none).
+             Both ends install within the step; `adopted` is that time.
+  handshake  WireGuard completes one within a step whenever both ends hold the
+             same key and the UDP path works, and none is younger than 120 s.
+  route on   only when the end's latest handshake is younger than 180 s.
+  dead       a peer is dead when its last handshake is older than 180 s, or
+             it has none and was adopted at least 15 s ago (the grace).
+             A dead peer is removed with its route within one 10 s tick,
+             whether or not a direct QUIC link is up.
+  wg dies    the UDP path WireGuard uses can stop working at any time while
+             QUIC stays up.
+
+  P5  route implies peer, and a handshake younger than 180 s.
+  P6  a dead WireGuard path is withdrawn: 180 s + 15 s after it stopped, no
+      end routes into WireGuard (traffic is back on the QUIC plane).
+  P7  no flap: while the UDP path works, no peer is ever removed.
 
 `--self-test` runs each mutant and requires the model to catch it:
   early-install     I installs at offer time, before R answers
@@ -52,6 +82,10 @@ CHECKED, over every reachable state
   current-conn      R derives from its own current connection, not the named one
   no-reoffer        I stops offering once its PSK matches its connection,
                     even with an offer unanswered
+and, in the route model:
+  route-survives    removing a peer (restart, timeout, withdraw) leaves its route
+  needs-no-quic     withdraw only when no direct link is up (QUIC stays up here)
+  no-grace          a peer with no handshake counts as dead at once
 
 The default tier (two connections, five offers) runs in about a second and
 is what CI runs. `--full` uses three connections (about 10 million states,
@@ -266,6 +300,92 @@ def trace(parent, s):
     return list(reversed(steps))
 
 
+# ---------------------------------------------------------------- route model
+# Clock state is kept as ages capped where the rules stop caring, so the state
+# space is finite with no horizon: every run, however long, is covered.
+STEP = 5
+WAIT, REKEY, REJECT = 15, 120, 180
+AD_CAP, HS_CAP, DIED_CAP = WAIT, REJECT + STEP, REJECT + WAIT
+
+
+def r_dead(peer, ad_age, hs_age, m):
+    if peer is None:
+        return False
+    if hs_age is None:
+        return bool(m.get("no-grace")) or ad_age >= WAIT
+    return hs_age > REJECT
+
+
+def r_successors(s, m):
+    # s = (wg_ok, died_age, peer_I, peer_R, adopted_age, hs_age, route_I, route_R, rotated, flap)
+    wg_ok, died, pI, pR, ad, hs, rI, rR, rot, flap = s
+    out = []
+    keep = bool(m.get("route-survives"))
+    possible = pI is not None and pI == pR and wg_ok
+    hs_due = possible and (hs is None or hs >= REKEY)
+    if hs_due:
+        out.append(("handshake", (wg_ok, died, pI, pR, ad, 0, rI, rR, rot, flap)))
+    fresh = hs is not None and hs <= REJECT
+    if pI is not None and not rI and fresh:
+        out.append(("route-on-I", (wg_ok, died, pI, pR, ad, hs, True, rR, rot, flap)))
+    if pR is not None and not rR and fresh:
+        out.append(("route-on-R", (wg_ok, died, pI, pR, ad, hs, rI, True, rot, flap)))
+    # withdraw (dead, or the handshake window ran out): peer and route go.
+    # Removing the entry clears its handshake; a re-add starts at none.
+    dead = r_dead(pI, ad, hs, m) and not m.get("needs-no-quic")  # QUIC is up throughout
+    if dead:
+        out.append(("withdraw", (wg_ok, died, None, None, ad, None, rI and keep, rR and keep, rot, flap or wg_ok)))
+    # the initiator offers again for a peer that is not configured
+    if pI is None:
+        out.append(("exchange", (wg_ok, died, 1, 1, 0, hs, rI, rR, rot, flap)))
+    # one rotation (same WG keys: the kernel keeps the handshake and the route)
+    # and one restart of R (new WG key: old entry removed with its route)
+    if pI is not None and rot == 0:
+        out.append(("rotate", (wg_ok, died, pI + 1, pI + 1, 0, hs, rI, rR, 1, flap)))
+        out.append(("restart-R", (wg_ok, died, pI + 1, pI + 1, 0, None, rI and keep, rR and keep, 1, flap)))
+    if wg_ok:
+        out.append(("wg-dies", (False, 0, pI, pR, ad, hs, rI, rR, rot, flap)))
+    # time passes only when nothing is due now: WireGuard retries within a
+    # step, and the withdraw tick (10 s) removes a dead peer within two steps
+    # (modelled as: before the next step)
+    if not hs_due and not dead:
+        age = lambda v, cap: None if v is None else min(v + STEP, cap)
+        out.append(("time", (wg_ok, age(died, DIED_CAP), pI, pR, age(ad, AD_CAP), age(hs, HS_CAP), rI, rR, rot, flap)))
+    return out
+
+
+def r_check(s, m):
+    wg_ok, died, pI, pR, ad, hs, rI, rR, rot, flap = s
+    for e, p, r in (("I", pI, rI), ("R", pR, rR)):
+        if r and (p is None or hs is None or hs > REJECT + STEP):
+            return f"P5: {e} routes into WireGuard with peer={p} handshake age={hs}"
+    if died is not None and died >= DIED_CAP and (rI or rR):
+        return f"P6: WireGuard dead for {died} s, still routed"
+    if flap:
+        return "P7: a peer was removed while the WireGuard path worked"
+    return None
+
+
+def r_explore(m):
+    s0 = (True, None, None, None, 0, None, False, False, 0, False)
+    parent = {s0: None}
+    q = deque([s0])
+    routed = False
+    while q:
+        s = q.popleft()
+        err = r_check(s, m)
+        if err:
+            return err, trace(parent, s), len(parent), routed
+        routed = routed or s[6]
+        for lbl, t in r_successors(s, m):
+            if t not in parent:
+                parent[t] = (s, lbl)
+                q.append(t)
+    return None, None, len(parent), routed
+
+
+ROUTE_MUTANTS = ["route-survives", "needs-no-quic", "no-grace"]
+
 MUTANTS = ["early-install", "early-route", "skip-rotate-R", "skip-rotate-I",
            "no-seq", "current-conn", "no-reoffer"]
 
@@ -281,7 +401,21 @@ def main():
         print("FAIL the WireGuard handshake is never reached (vacuous model)")
         sys.exit(1)
     print("PROVEN P1 P2 P3 P4")
+    err, tr, n, routed = r_explore({})
+    print(f"route model step={STEP}s (no horizon): {n} states, routed={routed}")
+    if err or not routed:
+        print(f"FAIL {err or 'never routed (vacuous)'}\n  trace: {' '.join(tr or [])}")
+        sys.exit(1)
+    print("PROVEN P5 P6 P7")
     if "--self-test" in sys.argv:
+        for mut in ROUTE_MUTANTS:
+            err, tr, n, _ = r_explore({mut: True})
+            if err:
+                print(f"mutant {mut:14s} CAUGHT ({n} states): {err}\n  trace: {' '.join(tr)}")
+            else:
+                print(f"mutant {mut:14s} MISSED ({n} states)")
+                print(f"FAIL mutant not caught: {mut}")
+                sys.exit(1)
         missed = []
         for mut in MUTANTS:
             err, tr, n, _ = explore(K, S, {mut: True})
@@ -293,7 +427,7 @@ def main():
         if missed:
             print(f"FAIL mutants not caught: {missed}")
             sys.exit(1)
-        print(f"all {len(MUTANTS)} mutants caught")
+        print(f"all {len(MUTANTS) + len(ROUTE_MUTANTS)} mutants caught")
 
 
 if __name__ == "__main__":

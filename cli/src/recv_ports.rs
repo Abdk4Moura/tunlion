@@ -749,8 +749,8 @@ impl RecvDaemon for CliRecv {
     fn wg_peer_configured(&self, peer_overlay: &str) -> bool {
         crate::wg::peer_configured(peer_overlay)
     }
-    fn wg_withdraw_stale(&self, live_direct: &[String]) -> Vec<String> {
-        crate::wg::withdraw_stale(live_direct)
+    fn wg_withdraw_stale(&self) -> Vec<String> {
+        crate::wg::withdraw_stale()
     }
     fn wg_local_offer(&self) -> Result<(String, u16)> {
         crate::wg::local_offer()

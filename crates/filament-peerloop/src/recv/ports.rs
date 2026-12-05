@@ -465,10 +465,10 @@ pub trait RecvDaemon: Send + Sync {
     fn wg_usable(&self) -> bool;
     /// Is a WireGuard peer for this overlay address configured right now?
     fn wg_peer_configured(&self, peer_overlay: &str) -> bool;
-    /// Remove every WireGuard peer (and its route) whose overlay address has
-    /// no live direct link in `live_direct` and whose last handshake is stale.
-    /// Returns the overlay addresses removed.
-    fn wg_withdraw_stale(&self, live_direct: &[String]) -> Vec<String>;
+    /// Remove every WireGuard peer whose path is dead (no handshake in its
+    /// window, or the last one older than WireGuard's reject limit), with its
+    /// route, whatever the link state. Returns the overlay addresses removed.
+    fn wg_withdraw_stale(&self) -> Vec<String>;
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)>;
     /// Configure the WireGuard peer. The preshared key can only come from a
     /// direct QUIC connection (`WgPsk::export`).
@@ -904,7 +904,7 @@ pub mod test_support {
         fn wg_peer_configured(&self, _: &str) -> bool {
             false
         }
-        fn wg_withdraw_stale(&self, _: &[String]) -> Vec<String> {
+        fn wg_withdraw_stale(&self) -> Vec<String> {
             Vec::new()
         }
         fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {
