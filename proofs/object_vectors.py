@@ -417,6 +417,7 @@ X1, X1_PUB = key(13)
 CI1, CI1_PUB = key(14)
 ANA, ANA_PUB = key(20)
 _, BOB_OWNER_PUB = key(30)
+_, SPARE_PUB = key(40)     # named only by the second batch
 KEY_ID = bytes.fromhex("0102030405060708")
 KEY_SECRET = bytes(range(16))
 AK, AK_PUB = None, None
@@ -481,6 +482,19 @@ def samples():
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
                                      ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
+    # A second batch by the same signer. It carries the first batch's grant
+    # again (the same signed value, so the same name), and a grant and a
+    # freeze for a device nothing else uses, which its revoke and unfreeze
+    # name by item name. No other vector's outcome changes.
+    bgrant = {"from": ["group", "laptops"], "verb": ["files"], "target": ["device", POP_PUB]}
+    sgrant = {"from": ["device", SPARE_PUB], "verb": ["files"], "target": ["device", POP_PUB]}
+    sfreeze = {"device": SPARE_PUB}
+    add("batch-names-items", "batch", {"items": [
+        ["grant", POP_PUB, bgrant],
+        ["grant", MAC_PUB, sgrant],
+        ["revoke", MAC_PUB, {"grant": obj_hash("grant", sgrant, ed(P[1]))}],
+        ["freeze", MAC_PUB, sfreeze],
+        ["unfreeze", MAC_PUB, {"freeze": obj_hash("freeze", sfreeze, ed(P[1]))}]]}, P)
     rq = add("request", "request", {"grant": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                               "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 4 * DAY},
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))

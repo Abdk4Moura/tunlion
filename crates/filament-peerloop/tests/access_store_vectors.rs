@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 37);
+    assert_eq!(objs.len(), 38);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -70,7 +70,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     local_pop.last_heard = now + 100;
     local_pop.explicit_only = Some(false);
 
-    // Base 36-vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
+    // Base vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
     let base_bridge = bridge_store(
         &base_store,
         Some(&pop),

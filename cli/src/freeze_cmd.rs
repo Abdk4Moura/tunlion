@@ -22,7 +22,7 @@ use tunlion_access::Engine;
 use tunlion_objects::{DeviceKey, Kind, Object, Store};
 use tunlion_owner_proof::OwnerVerifier;
 
-use crate::access_target::{label, resolve_device};
+use crate::access_target::{label, resolve_device_as};
 use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{confirm_yes_no, describe_object, open_initialized_store};
@@ -70,13 +70,13 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let dev = resolve_device(&device, ps.store())?;
+    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     other_device(&dev, &me, "freeze")?;
     let now = now_utc_secs();
     let all_keys = list_auth_keys(ps.store(), Some(&me), ps.local_state(), now);
     let keys = keys_created_on(&all_keys, &dev);
     let name = label(&dev);
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
     let mut revoke_keys = true;
     if mode == Mode::Sign {
         ui::say(&format!("Freeze {name}? ({})", device_id(&dev)));
@@ -201,7 +201,8 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let dev = resolve_device(&device, ps.store())?;
+    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
     let (frozen, rank2, _) = cut_state(&ps, &me, &dev);
@@ -216,7 +217,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     }
     let objects: Vec<Object> =
         freezes_of(ps.store(), &dev).into_iter().map(|(h, _)| Object::Unfreeze { freeze: h }).collect();
-    match owner_sign::mode_here(json_out, yes, &auth)? {
+    match mode {
         Mode::Challenge => owner_sign::challenge(&ps, &objects, me, &auth, json_out),
         Mode::Queue => {
             let (added, count, review) = owner_sign::queue(&objects, me)?;
@@ -363,13 +364,13 @@ pub(crate) async fn remove_cmd(
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let dev = resolve_device(&device, ps.store())?;
+    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
+    let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     other_device(&dev, &me, "remove")?;
     let name = label(&dev);
     let items: Vec<AddedItem> =
         added_by_device(ps.store(), &dev).into_iter().filter(|it| !undone(ps.store(), it)).collect();
     let protected = protected_devices(&ps, &me);
-    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
     let mut keeps = plan_keep(&items, &keep, &protected, mode == Mode::Sign);
     if mode == Mode::Sign {
         ui::say(&format!("Remove {name} ({})", device_id(&dev)));

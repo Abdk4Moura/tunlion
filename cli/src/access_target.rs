@@ -51,11 +51,14 @@ pub(crate) fn store_devices(store: &Store) -> BTreeSet<DeviceKey> {
 }
 
 /// Resolve a device argument against the store's keys and local petnames.
+/// A key prefix is taken only when `prefix_ok`: the store's content decides
+/// which keys a prefix can reach, so a run nobody watches names the full key.
 /// Pure: `petname` is the local lookup.
 pub(crate) fn resolve_device_in(
     input: &str,
     known: &BTreeSet<DeviceKey>,
     petname: impl Fn(&str) -> Option<DeviceKey>,
+    prefix_ok: bool,
 ) -> Result<DeviceKey> {
     let t = input.trim();
     if t.is_empty() {
@@ -68,6 +71,10 @@ pub(crate) fn resolve_device_in(
         return Ok(dk);
     }
     let lower = t.to_ascii_lowercase();
+    let hex = lower.chars().all(|c| c.is_ascii_hexdigit());
+    if !prefix_ok && hex && lower.len() >= MIN_PREFIX {
+        bail_usage!("'{t}' is part of a key: without a person at the prompt, give the device's full key or a name you gave it");
+    }
     if lower.len() >= MIN_PREFIX && lower.chars().all(|c| c.is_ascii_hexdigit()) {
         let hits: Vec<&DeviceKey> = known.iter().filter(|k| device_id(k).starts_with(&lower)).collect();
         match hits.as_slice() {
@@ -82,12 +89,23 @@ pub(crate) fn resolve_device_in(
 /// Resolve a device argument against the store and this device's petnames.
 /// This device's own name means this device.
 pub(crate) fn resolve_device(input: &str, store: &Store) -> Result<DeviceKey> {
-    resolve_device_in(input, &store_devices(store), |n| {
-        if n == crate::display_name() {
-            return crate::overlay::overlay_pubkey_bytes().ok();
-        }
-        crate::owner_proof::resolve_expose_peer_device_key(n)
-    })
+    resolve_device_as(input, store, true)
+}
+
+/// `resolve_device` for freeze, unfreeze and remove: a key prefix only when a
+/// person is at the prompt (`at_prompt`), who then sees the full key.
+pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> Result<DeviceKey> {
+    resolve_device_in(
+        input,
+        &store_devices(store),
+        |n| {
+            if n == crate::display_name() {
+                return crate::overlay::overlay_pubkey_bytes().ok();
+            }
+            crate::owner_proof::resolve_expose_peer_device_key(n)
+        },
+        at_prompt,
+    )
 }
 
 /// The name this device gave `dk`, else its short key.
@@ -182,13 +200,13 @@ mod tests {
         let b = [0xac; 32];
         let known: BTreeSet<DeviceKey> = [a, b].into();
         let pet = |n: &str| (n == "laptop").then_some(b);
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet).unwrap(), b);
-        assert_eq!(resolve_device_in("abababab", &known, pet).unwrap(), a);
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, true).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, true).unwrap(), b);
+        assert_eq!(resolve_device_in("abababab", &known, pet, true).unwrap(), a);
         // too short, unknown, or empty
-        assert!(resolve_device_in("abab", &known, pet).is_err());
-        assert!(resolve_device_in("ffffffff", &known, pet).is_err());
-        assert!(resolve_device_in("  ", &known, pet).is_err());
+        assert!(resolve_device_in("abab", &known, pet, true).is_err());
+        assert!(resolve_device_in("ffffffff", &known, pet, true).is_err());
+        assert!(resolve_device_in("  ", &known, pet, true).is_err());
         // a prefix shared by two keys is refused, not guessed
         let c = {
             let mut c = a;
@@ -196,7 +214,13 @@ mod tests {
             c
         };
         let known2: BTreeSet<DeviceKey> = [a, c].into();
-        assert!(resolve_device_in("abababab", &known2, |_| None).is_err());
+        assert!(resolve_device_in("abababab", &known2, |_| None, true).is_err());
+        // with nobody at the prompt a prefix is refused; the full key and a
+        // local name still resolve
+        let e = resolve_device_in("abababab", &known, pet, false).unwrap_err().to_string();
+        assert!(e.contains("full key"), "{e}");
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, false).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, false).unwrap(), b);
     }
 
     #[test]

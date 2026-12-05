@@ -131,6 +131,8 @@ A change on this device (a grant on it, a revoke of one, its own never) is
 signed by the device at once. Anything else needs owner proof: with `--json`,
 `--yes` or no terminal it is only queued, and you must tell the user to run
 `tunlion pending confirm`. Never pass a phrase or assertion to get around that.
+`freeze`, `unfreeze` and `remove` without a terminal take a device's full key
+or a name the user gave it, not a key prefix.
 Do not add grants to bypass a denial; tell the user. A never switch wins over
 every grant.
 

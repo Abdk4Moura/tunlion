@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 37);
+    assert_eq!(objs.len(), 38);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -190,7 +190,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 37);
+    assert_eq!(st.len(), 38);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -218,7 +218,7 @@ fn every_refusal_gives_its_reason() {
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 37);
+    assert_eq!(st.len(), 38);
 }
 
 #[test]
@@ -266,7 +266,34 @@ fn batch_items_are_found_by_their_names() {
         assert_eq!(st.named(&name), Some((item, &bs.signer)));
         // the item is not an object of its own
         assert!(st.get(&name).is_none());
+        // a revoke or an unfreeze item names another batch item, which the
+        // store finds by that name with the kind it should have
+        let named = match item {
+            Object::Revoke { grant } => Some((grant, Kind::Grant)),
+            Object::Unfreeze { freeze } => Some((freeze, Kind::Freeze)),
+            _ => None,
+        };
+        if let Some((target, kind)) = named {
+            let (o, _) = st.named(target).expect("the named item is held");
+            assert_eq!(o.kind(), kind);
+            assert!(st.get(target).is_none(), "it names an item, not an object");
+        }
     }
+    let kinds: Vec<&str> = names.iter().map(|n| n["kind"].as_str().unwrap()).collect();
+    for k in ["revoke", "unfreeze"] {
+        assert!(kinds.contains(&k), "an item-name row for {k}");
+    }
+    // the same object in two batches by the same signer has one name
+    let mut seen = std::collections::BTreeMap::new();
+    let mut shared = 0;
+    for n in names {
+        let batch = n["batch"].as_str().unwrap();
+        if let Some(b) = seen.insert(n["name"].as_str().unwrap(), batch) {
+            assert_ne!(b, batch);
+            shared += 1;
+        }
+    }
+    assert_eq!(shared, 1, "one object carried by two batches");
     // a held object is named by its own hash
     let (_, _, h) = objects(&d).remove(0);
     let s = st.get(&unhex(&h)).unwrap();
