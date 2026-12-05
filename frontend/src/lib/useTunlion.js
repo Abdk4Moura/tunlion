@@ -25,6 +25,7 @@ import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
 import { pakePartnerFor } from '../net/app/pakePartner.js'
+import { TemporaryGuest, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
@@ -296,6 +297,8 @@ export function useTunlion() {
   const pakeReadyRef = useRef(false)
   const pendingPakeRef = useRef(null) // { nameplate, password } awaiting a peer
   const pakeRef = useRef(null) // active PakePairing for the current peer
+  const startTemporaryRef = useRef(() => {})
+  const temporaryTickRef = useRef(null)
   const pakePeerRef = useRef(null) // peer sid we run the PAKE with
   // The ceremony's partner left mid-ceremony: {id, uid, at, timer}. A prompt
   // rejoin of the same peer cancels the timer; otherwise it fails the pairing.
@@ -319,6 +322,10 @@ export function useTunlion() {
   // incoming transfer. Distinct from a remembered (stored) device.
   const ephemeralAuthRef = useRef(new Set())
   const [pairStatus, setPairStatus] = useState(null) // 'pairing' | 'paired' | 'refused' | error string
+  // Temporary access redeemed by code: { peerId, name, phase, reason, scope,
+  // shell, lifetime } from the TemporaryGuest on that link, or null.
+  const [temporaryAccess, setTemporaryAccess] = useState(null)
+  const temporaryRef = useRef(null) // the live TemporaryGuest
   // L1-a consent (mirrors C27 pendingKeeps for v2): when a PAKE completes, K is
   // agreed but remembering is a separate TRUST GRANT the human decides. Queue
   // {peerId, name, secret, caps} here and prompt before any local store.
@@ -934,6 +941,10 @@ export function useTunlion() {
           ensurePakePairing(from)
           if (pakeRef.current && pakePeerRef.current === from) {
             pakeRef.current.onSignal(data)
+            // The host's element made this temporary access: from now on the
+            // link speaks only that session's vocabulary.
+            const l = pakeRef.current.temporary && linksRef.current.get(from)
+            if (l) l.temporaryMode = true
             drivePake()
           }
           return
@@ -1128,6 +1139,17 @@ export function useTunlion() {
       const peerId = pakePeerRef.current
       pakeDoneRef.current = { peerId, pairing: p }
       const name = (peerId && linksRef.current.get(peerId)?.name) || 'device'
+      // Temporary access: nothing is remembered. The secret only binds the
+      // proofs of this session; the agreement runs on this link and ends
+      // with it, at its time limit, or when either side ends it.
+      if (p.temporary) {
+        startTemporaryRef.current(peerId, name, p)
+        tel('pake-temporary', { peer: String(peerId).slice(-6) })
+        setPairStatus('temporary')
+        pakeRef.current = null
+        pendingPakeRef.current = null
+        return
+      }
       // L1-a EPHEMERAL transfer-auth (receiveWithCode): the SAME ceremony runs,
       // but the agreed secret is DISCARDED, it only authenticated the link
       // (mutual auth, MITM-detectable). NO device is remembered. The peer is now
@@ -1170,6 +1192,49 @@ export function useTunlion() {
     }
   }, [subscribeKnown])
 
+  // Start the guest side of temporary access on the confirmed link.
+  const startTemporary = useCallback(async (peerId, name, p) => {
+    const link = peerId && linksRef.current.get(peerId)
+    const fail = (reason) => setTemporaryAccess({ peerId, name, phase: 'ended', reason, scope: [], shell: false, lifetime: null })
+    if (!link) return fail('the other device left')
+    link.temporaryMode = true
+    let rec
+    try { rec = await deviceKey() } catch { return fail('this browser cannot hold a device key, so it cannot prove itself') }
+    const guest = new TemporaryGuest({
+      binding: p.temporary.binding,
+      secret: p.secret,
+      localPeer: unhexBytes(rec.cert.devicePub),
+      send: (m) => link.sendAccess(m),
+      sign: async (bytes) => new Uint8Array(await crypto.subtle.sign('Ed25519', rec.privateKey, bytes)),
+      verify: async (pub, msg, sig) => {
+        const key = await crypto.subtle.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify'])
+        return crypto.subtle.verify('Ed25519', key, sig, msg)
+      },
+      onChange: (view) => {
+        setTemporaryAccess({ peerId, name, ...view })
+        updatePeer(peerId, { temporary: view.phase, shell: view.phase === 'active' && view.shell })
+        if (view.phase === 'ended') {
+          // Close the terminal stream and stop the clock. The host closes
+          // the link when its side of the end exchange finishes.
+          link.closePty()
+          clearInterval(temporaryTickRef.current)
+          temporaryTickRef.current = null
+        }
+      },
+    })
+    link.temporary = guest
+    temporaryRef.current = guest
+    setTemporaryAccess({ peerId, name, ...guest.view() })
+    clearInterval(temporaryTickRef.current)
+    temporaryTickRef.current = setInterval(() => guest.tick(), 1000)
+    try { await guest.start() } catch (e) { guest.end(String(e?.message || e)) }
+  }, [updatePeer])
+  startTemporaryRef.current = startTemporary
+
+  const acceptTemporary = useCallback(() => { temporaryRef.current?.accept() }, [])
+  const declineTemporary = useCallback(() => { temporaryRef.current?.decline() }, [])
+  const endTemporary = useCallback(() => { temporaryRef.current?.leave() }, [])
+
   // L1-a: lazily create the PakePairing for `peerId` from the pending config
   // (set by generateCode/pairWithCode). Binds the SPAKE2 session to THIS peer.
   const ensurePakePairing = useCallback((peerId) => {
@@ -1182,6 +1247,9 @@ export function useTunlion() {
       nameplate: cfg.nameplate,
       password: cfg.password,
       caps: PAIR_V2_CAPS,
+      // A code this browser entered: the host's first element may make it
+      // temporary access (pakePairing.js), never the other way round.
+      claimer: !!cfg.claim,
       // Read the bound sid at call time: a partner that rejoined under a
       // fresh sid is rebound in peer-joined, and the ceremony follows it.
       sendSignal: (payload) => sigRef.current?.signal(pakePeerRef.current || peerId, payload),
@@ -1288,7 +1356,7 @@ export function useTunlion() {
       setPairStatus('that does not look like a full code. Type the whole thing, e.g. brave-otter-3141')
       return
     }
-    pendingPakeRef.current = { nameplate, password }
+    pendingPakeRef.current = { nameplate, password, claim: true }
     setPairStatus('pairing')
     armPairTimeout(60000)
     sigRef.current?.pairClaimV2(nameplate)
@@ -1321,7 +1389,7 @@ export function useTunlion() {
     }
     // `ephemeral:true` is the only difference from pairWithCode: the agreed
     // secret authenticates this transfer and is then discarded (never stored).
-    pendingPakeRef.current = { nameplate, password, ephemeral: true }
+    pendingPakeRef.current = { nameplate, password, ephemeral: true, claim: true }
     setPairStatus('pairing')
     armPairTimeout(60000)
     sigRef.current?.pairClaimV2(nameplate)
@@ -1825,7 +1893,11 @@ export function useTunlion() {
     declineTransfer,
     saveTransfer,
     clearTransfer,
-    pairStatus, // null | 'pairing' | 'paired' | a user-facing error/refusal string
+    pairStatus, // null | 'pairing' | 'paired' | 'temporary' | a user-facing error/refusal string
+    temporaryAccess, // temporary access redeemed by code (see startTemporary), or null
+    acceptTemporary, // accept the scope under review (signs the acceptance)
+    declineTemporary, // decline it; nothing is opened
+    endTemporary, // end it now, for both sides
     pairWithCode, // join a code room to pair across networks
     receiveWithCode, // L1-a: claim a code, ephemeral-PAKE auth, then RECEIVE a file (secret discarded)
     generateCode, // mint a fresh code and switch to it; returns the code

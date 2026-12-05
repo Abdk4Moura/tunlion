@@ -38,7 +38,7 @@ the exit codes that command can return.
 | 1 | `error` | other error | report the message; do not retry |
 | 2 | `usage`, `corrupt_state` | bad flags, local file problem, corrupt state file | fix the command; for `corrupt_state` report the named file, do not delete it |
 | 3 | `unknown_device` | no paired device by that name | run `tunlion devices --json`, pick an exact name or ask the user |
-| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant on that device (`tunlion grant <this device> <verb>` there, or with owner proof `--on` it) |
+| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant on that device (`tunlion grant <device> <verb>` run there, naming this device; or with owner proof, `--on` that device) |
 | 5 | `still_relayed` | `reach --until-direct` timed out on a relay | the link works; report that it is relayed |
 | 6 | `unreachable` | peer offline or did not answer in time | retry once after `tunlion reach <device> --json`; if still 6, tell the user the device looks offline |
 | 7 | `network` | cannot reach the tunlion server | check this machine's internet; stop |
@@ -76,7 +76,7 @@ stdin). `TUNLION_AUTH_KEY` is the one environment name for every kind of key
 file over `--auth-key <key>`: argv is visible in `ps` and in shell history.
 Without an identity and without a key, `up` still exits 9.
 
-To mint the key on the owner, see `tunlion add --for runner --reuse N --out`.
+To mint the key on the owner, see `tunlion add --for runner --reuse 5 --out ci.key`.
 Every invitation that can still be claimed is listed by `tunlion devices --json`
 under `data.invitations` (name, kind, allow, uses, usesLeft, maxUses, expires,
 id). `tunlion add --withdraw <name> -y` takes one back: from then on the owner

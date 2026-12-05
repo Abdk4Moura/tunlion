@@ -1241,6 +1241,25 @@ pub(crate) async fn async_main() -> Result<()> {
             // device is it, or is this temporary access. Each answer goes
             // straight to its code; HOW (file vs code) is a hint on the code
             // screen, not another question.
+            // The README's line: a scope and a time limit, and nothing about
+            // who or how, is temporary access, the same thing the picker's
+            // third choice builds. `<who>` only labels the guest.
+            //
+            // Here `add <name>` is no longer `--for <name>`: with --allow and
+            // no other answer, the name only labels the temporary guest.
+            let args = crate::add_for::AddArgs {
+                who: who.as_deref(), for_: for_.as_deref(), name: name.as_deref(), word: word.as_deref(),
+                allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
+                via: via.as_deref(), nearby,
+            };
+            if let crate::add_for::AddPlan::Temporary(spec, lifetime) =
+                crate::add_for::add_plan(args, crate::identity::now_secs())?
+            {
+                for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
+                    crate::ui::say(&format!("  {line}"));
+                }
+                return crate::pair_cmd::temporary_cmd(&server, spec, lifetime, relay).await;
+            }
             let mut for_ = for_;
             if ui_caps.interactive && who.is_none() && name.is_none() && word.is_none()
                 && for_.is_none() && allow.is_empty() && expires.is_none()
@@ -1266,7 +1285,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     Some(1) => for_ = Some("person".to_string()),
                     Some(_) => {
                         let spec = crate::access_ui::temporary_access()?;
-                        return crate::pair_cmd::temporary_cmd(&server, spec, relay).await;
+                        let lifetime = filament_peerloop::access::Lifetime::UntilEnded;
+                        return crate::pair_cmd::temporary_cmd(&server, spec, lifetime, relay).await;
                     }
                     None => return Err(cancelled()),
                 }
