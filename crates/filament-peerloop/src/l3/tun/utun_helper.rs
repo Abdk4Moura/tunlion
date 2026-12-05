@@ -622,7 +622,7 @@ mod shell {
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
         let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
         while let Some(line) = read_line(&mut s) {
-            let reply = match line.and_then(|l| handle(&mut st, &l)) {
+            let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
                     let _ = s.set_read_timeout(None);
                     send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd)
