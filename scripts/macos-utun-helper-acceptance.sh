@@ -363,7 +363,7 @@ ALIAS="al$MESH"
 replies=()
 while IFS= read -r l; do replies+=("$l"); done < <($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN" \
   "dns set $FREE dev" "!dns $FREE" "dns set $FREE local" "!dns $FREE" "dns set $FREE $ALIAS x$MESH" "dns set $FREE $FREE" \
-  "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS" "dns set $(printf 'a%.0s' $(seq 150))" "!dns $FREE")
+  "dns set $FREE $ALIAS" "!dns $FREE" "!dns $ALIAS" "dns set $(printf 'a%.0s' $(seq 200))" "!dns $FREE")
 sleep 1
 after2=$(scutil --dns | grep -Ec "domain.*: (b\.)?($FREE|$ALIAS)\$")
 anames=(open second-public after-public second-special after-special three same both label-present alias-present too-long still-present)
@@ -372,7 +372,7 @@ for i in "${!anames[@]}"; do echo "dns2 ${anames[$i]}: ${replies[$i]:-<none>}" >
   && rec sec-dns2-second-checked PASS "a bad second domain refuses the request and registers nothing: ${replies[1]}" || rec sec-dns2-second-checked FAIL "${replies[1]} / ${replies[2]} / ${replies[3]} / ${replies[4]}"
 [[ "${replies[5]}" == err* && "${replies[6]}" == err* ]] && rec sec-dns2-at-most-two PASS "three domains, or one twice, refused: ${replies[5]} / ${replies[6]}" || rec sec-dns2-at-most-two FAIL "${replies[5]} / ${replies[6]}"
 [ "${replies[7]}" = ok ] && [ "${replies[8]}" = present ] && [ "${replies[9]}" = present ] && rec sec-dns2-both PASS "the label and the local mesh name both reach the responder" || rec sec-dns2-both FAIL "${replies[7]} / ${replies[8]} / ${replies[9]}"
-[[ "${replies[10]}" == *"longer than"* ]] && [ "${replies[11]}" = present ] && rec sec-dns2-long-line PASS "an over-long line gets an error and the session lives on" || rec sec-dns2-long-line FAIL "${replies[10]} / ${replies[11]}"
+[[ "${replies[10]}" == "err request longer than 160 bytes" ]] && [ "${replies[11]}" = present ] && rec sec-dns2-long-line PASS "an over-long line gets an error and the session lives on" || rec sec-dns2-long-line FAIL "${replies[10]} / ${replies[11]}"
 [ "$after2" = 0 ] && rec sec-dns2-session-cleanup PASS "both domains went with the connection" || rec sec-dns2-session-cleanup FAIL "still listed: $after2"
 
 # ---- uninstall ----------------------------------------------------------------------
