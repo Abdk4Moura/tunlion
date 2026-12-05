@@ -607,7 +607,7 @@ impl RecvLoop<'_> {
                 }
             }
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
+        if let Some(dk) = self.cut_key(&pid) {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return Ok(());
             }

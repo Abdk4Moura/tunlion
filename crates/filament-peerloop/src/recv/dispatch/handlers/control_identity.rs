@@ -430,7 +430,7 @@ impl RecvLoop<'_> {
                 .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
                 .await;
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
+        if let Some(dk) = self.cut_key(&pid) {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return;
             }

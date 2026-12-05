@@ -48,15 +48,13 @@ impl RecvLoop<'_> {
                 crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
-            if self.reads.access_cache.is_peer_cut(&dk) {
-                if let Some(t) = self.conn.transport_of(&pid) {
-                    let f = cut_control_refusal_frame(&v);
-                    let _ = t.send_control(&f).await;
-                }
-                let _ = self.enforce_peer_not_cut(&pid, &dk).await;
-                return Ok(Step::NextPass);
+        if let Some(dk) = self.cut_key(&pid) {
+            if let Some(t) = self.conn.transport_of(&pid) {
+                let f = cut_control_refusal_frame(&v);
+                let _ = t.send_control(&f).await;
             }
+            let _ = self.enforce_peer_not_cut(&pid, &dk).await;
+            return Ok(Step::NextPass);
         }
         Ok(match {
             // A sender reads these link-wide frames too: copy them to any
