@@ -50,6 +50,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8192
@@ -125,10 +127,12 @@ stop_daemon() {
 # $1 = phase dir: two paired config dirs under it.
 pair_dirs() {
   mkdir -p "$1/A" "$1/B" "$1/Adrop" "$1/Bdrop"
-  local secret
-  secret=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  printf '[{"name":"boxb","secret":"%s"}]\n' "$secret" > "$1/A/devices.json"
-  printf '[{"name":"boxa","secret":"%s"}]\n' "$secret" > "$1/B/devices.json"
+  # Paired with a code, and each enrolled in the other's access store (a
+  # known device on both ends; no grant is needed for the link itself).
+  access_pair "$1/A" boxa "$1/B" boxb >"$1/pair.log" 2>&1 \
+    && access_allow "$1/A" "$1/B" >>"$1/pair.log" 2>&1 \
+    && access_allow "$1/B" "$1/A" >>"$1/pair.log" 2>&1 \
+    || { echo "setup: pairing in $1 failed"; tail -5 "$1/pair.log"; exit 2; }
   env TUNLION_CONFIG_DIR="$1/A" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
   env TUNLION_CONFIG_DIR="$1/B" "$BIN" set auto-warm on >>"$WORK/set.log" 2>&1 || true
 }

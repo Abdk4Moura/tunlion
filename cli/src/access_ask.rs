@@ -162,10 +162,10 @@ pub(crate) fn not_asked_text(r: &Refused, ask_cmd: &str) -> String {
         return format!("{}\n  {}", r.head, queued_text(&r.peer, a.id));
     }
     format!(
-        "{}\n  No shell access on '{peer}'. To ask its owner for it, run:\n    {ask_cmd}\n  (or its owner can grant it directly, on '{peer}':  tunlion grant {me} shell)",
+        "{}\n  No shell access on '{peer}'. To ask its owner for it, run:\n    {ask_cmd}\n  (or its owner can grant it with owner proof: {grant})",
         r.head,
         peer = r.peer,
-        me = crate::refusal::word(&r.me),
+        grant = crate::refusal::owner_grant_shell_on(&r.peer),
     )
 }
 
@@ -338,10 +338,10 @@ where
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{}\n  '{peer}' did not record an access request (it may run an older tunlion). Its owner can grant it directly, on '{peer}':  tunlion grant {me} shell",
+                "{}\n  '{peer}' did not record an access request (it may run an older tunlion). Its owner can grant it with owner proof ({grant})",
                 refused.head,
                 peer = refused.peer,
-                me = crate::refusal::word(&refused.me),
+                grant = crate::refusal::owner_grant_shell_on(&refused.peer),
             ),
         ));
     };

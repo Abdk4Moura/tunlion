@@ -825,6 +825,12 @@ async fn pty_attach_once(
             .await;
     }
     pump.abort();
+    // A link the peer cut ends every stream on it: that is a refusal with the
+    // peer's reason, never a clean exit or a drop to reattach.
+    let close_reason = close_reason.or_else(|| {
+        mux.link_revoked()
+            .map(|v| v["reason"].as_str().unwrap_or("this device was cut off").to_string())
+    });
     match close_reason {
         // A resume that finds no session is the shell having exited: the
         // common case is `exit` in a shell opened over the warm link, which
@@ -1192,11 +1198,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         }
                     }
                     None => format!(
-                        "if this device should have a shell there, on '{peer}' run: {}",
-                        crate::ui::paint(
-                            crate::ui::Tone::Brand,
-                            &format!("tunlion grant {} shell", crate::display_name())
-                        )
+                        "if this device should have a shell there: {}",
+                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::shell_remedy_command(peer))
                     ),
                 };
                 // A capacity refusal is not a missing grant: its reason already
@@ -1273,13 +1276,17 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                         &format!("tunlion shell {} --request", crate::refusal::word(peer))
                                     )
                                 ),
-                                format!(
-                                    "or on {peer}, grant it outright: {}",
-                                    crate::ui::paint(
-                                        crate::ui::Tone::Brand,
-                                        "tunlion grant <this device> shell"
+                                if crate::refusal::peer_in_my_mesh(peer) {
+                                    format!(
+                                        "or its owner grants it outright, with owner proof: {}",
+                                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
                                     )
-                                ),
+                                } else {
+                                    format!(
+                                        "or '{peer}' pairs this device again, with shell: {}",
+                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --allow transfer,shell")
+                                    )
+                                },
                             ],
                         );
                         std::process::exit(1);

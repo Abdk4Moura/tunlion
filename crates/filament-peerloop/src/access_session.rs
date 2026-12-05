@@ -604,7 +604,7 @@ impl AccessDispatch {
                     kind=>{
                         let folder=kind=="folder";
                         let resource=payload["resource"].as_str().filter(|id|id.len()<=128).ok_or(AccessError::InvalidSpec)?.to_string();
-                        self.tasks.spawn(async move{let result=if folder{engine.serve_folder(&id,revision,peer,&resource,sid,mux.clone(),host).await}else{engine.serve_forward(&id,revision,peer,&resource,sid,mux.clone(),host.now_secs()).await};if let Err(error)=result{let _=mux.transport().send_control(&json!({"type":"l2-close","sid":sid,"err":error.to_string()})).await;}});
+                        self.tasks.spawn(async move{let result=if folder{engine.serve_folder(&id,revision,peer,&resource,sid,mux.clone(),host).await}else{engine.serve_forward(&id,revision,peer,&resource,sid,mux.clone(),host).await};if let Err(error)=result{let _=mux.transport().send_control(&json!({"type":"l2-close","sid":sid,"err":error.to_string()})).await;}});
                     }
                 }
             },

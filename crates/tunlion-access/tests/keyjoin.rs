@@ -31,6 +31,7 @@ fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("pk1") });
     }
     objs.push(Object::Grant(Grant {
+        intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),
         target: Target::All,
@@ -169,6 +170,7 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     objs.push(authkey("k2", None, FOREVER, false));
     objs.push(redeem("k2", &("ci1", 1, 1, true, "dovm")));
     objs.push(Object::Grant(Grant {
+        intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Connect,
         target: Target::Service("pop".into(), "web".into()),

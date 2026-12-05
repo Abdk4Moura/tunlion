@@ -136,7 +136,6 @@ class DevicePolicyFfiTest {
                 assertTrue(receipt.localOnly)
                 assertTrue(receipt.recordRemoved)
                 assertFalse(receipt.keyBlockWritten)
-                assertEquals(0L, receipt.grantsRevoked.toLong())
                 assertEquals(SessionsSummary.ENDS_ON_RECHECK, receipt.sessions)
                 assertTrue(core.devices().isEmpty())
                 val mapped = mapRemovalReceipt(receipt)

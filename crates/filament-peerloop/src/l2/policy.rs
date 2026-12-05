@@ -1,8 +1,8 @@
 //! The `l2-open` (forward) policy that needs no live link.
 //!
-//! Whether an incoming open may proceed at all, and which non-loopback
-//! `host:port` the operator's per-device allowlist permits. The receive handler
-//! still owns the live inputs (link trust, the peer's verified name and grants,
+//! Which non-loopback `host:port` the operator's per-device allowlist
+//! permits. Whether the open may proceed at all is the access engine's.
+//! The receive handler still owns the live inputs (link trust, the peer's verified name and grants,
 //! the expose bound, parking and the wire refusal). This module is pure: it
 //! takes the already-resolved booleans and the already-loaded allowlist
 //! document, and reads no file, environment or clock.
@@ -11,18 +11,6 @@
 //! a second copy is how loopback-only and the per-device grant drift apart.
 
 use serde_json::Value;
-
-/// Whether to serve an `l2-open` (TCP tunnel / ssh data link) from a peer.
-/// Blanket modes (`--shell` / `--shell-only` / `TUNLION_L2`) keep their existing
-/// trusted-gated behavior. But when L2 is on ONLY because some device was
-/// `grant`ed shell, the OPENING peer must itself hold that grant: otherwise a
-/// grant for ONE device would let EVERY trusted device open loopback tunnels.
-/// `trusted` is still required upstream; this is the additional per-device gate.
-/// An explicit deny outranks both blanket mode and the peer's own grant:
-/// a shell-denied device opens no tunnels, period (#244 class).
-pub fn l2_open_allowed(blanket: bool, peer_has_shell: bool, denied: bool) -> bool {
-    !denied && (blanket || peer_has_shell)
-}
 
 /// True if `allow` lists `host:port` (or `host:*`) for `device` or for "*".
 /// Pure, so the matching logic is unit-testable without the filesystem. Host
@@ -65,46 +53,8 @@ pub fn l2_target_allowed_in(allow: &Value, device: &str, host: &str, port: u16) 
 
 #[cfg(test)]
 mod tests {
-    use super::{l2_open_allowed, l2_target_allowed_in};
+    use super::l2_target_allowed_in;
     use serde_json::{Value, json};
-
-    #[test]
-    fn l2_open_gate_scopes_grant_mode() {
-        // Blanket mode (--shell / --shell-only / TUNLION_L2): any trusted peer
-        // may open, regardless of its own per-device grant (unchanged behavior).
-        assert!(l2_open_allowed(true, false, false));
-        assert!(l2_open_allowed(true, true, false));
-        // Grant-only mode (L2 on solely because SOME device has a shell grant):
-        // the opening peer must itself hold the grant.
-        assert!(
-            l2_open_allowed(false, true, false),
-            "granted device may open"
-        );
-        assert!(
-            !l2_open_allowed(false, false, false),
-            "ungranted device denied in grant mode"
-        );
-        // Explicit deny outranks everything, including blanket mode.
-        assert!(
-            !l2_open_allowed(true, true, true),
-            "denied device opens nothing, even blanketed and granted"
-        );
-    }
-
-    #[test]
-    fn l2_open_gate_is_exactly_deny_and_blanket_or_grant() {
-        for blanket in [false, true] {
-            for peer_has_shell in [false, true] {
-                for denied in [false, true] {
-                    assert_eq!(
-                        l2_open_allowed(blanket, peer_has_shell, denied),
-                        !denied && (blanket || peer_has_shell),
-                        "gate changed: blanket={blanket} shell={peer_has_shell} denied={denied}"
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn l2_target_allowlist_matches() {

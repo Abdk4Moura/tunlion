@@ -408,11 +408,8 @@ pub async fn spawn_pty_session(
     // The peer's device key, for the live session's revocation re-check. `None`
     // (no resolved identity) is treated as not-revoked by `cert_revoked_for`.
     idev: Option<[u8; 32]>,
-    // True when this session was admitted via its enrolment ceiling rather
-    // than an explicit grant: a narrowed ceiling must end it on the next
-    // tick, exactly like a revocation. Grant-admitted sessions ignore the
-    // ceiling (the grant authorizes); uncovered sessions never set this.
-    admitted_via_ceiling: bool,
+    // The grant (or agreement) this session rests on: once it is withdrawn,
+    // the live session ends on the next tick, like a revocation.
     terminal_scope: Option<filament_peerloop::shell_gate::TerminalSessionScope>,
     // The receive loop's access-store cut set. A device frozen or removed there
     // loses its live session on the next tick, attached or detached, exactly
@@ -572,13 +569,6 @@ pub async fn spawn_pty_session(
                     // Re-ask the gate. A revoked peer loses the live shell: tell
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).
-                    // A ceiling narrowed under a ceiling-admitted session ends
-                    // it the same way (re-read fresh; never cached at open).
-                    let ceiling_gone = admitted_via_ceiling
-                        && !crate::identity_state::ceiling_covers_action(
-                            idev.as_ref(),
-                            crate::capability::CAP_SHELL,
-                        );
                     // A lapsed deadline ends it too; unresolvable is no opinion.
                     let lapsed =
                         matches!(crate::identity_state::peer_liveness_alive(idev.as_ref()), Some(false));
@@ -589,7 +579,7 @@ pub async fn spawn_pty_session(
                     let store_cut = idev.as_ref().is_some_and(|dk| {
                         access_cut.as_ref().is_some_and(|store| store.is_peer_cut(dk))
                     });
-                    if cut.is_some() || ceiling_gone || lapsed || grant_gone || store_cut {
+                    if cut.is_some() || lapsed || grant_gone || store_cut {
                         let reason = match cut {
                             Some(c) => c.reason_for(idev.as_ref()),
                             None if store_cut => crate::capability::REVOKED_REASON.to_string(),

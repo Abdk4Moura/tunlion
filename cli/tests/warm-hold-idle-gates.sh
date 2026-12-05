@@ -69,9 +69,10 @@ trap fixture_cleanup EXIT
 start_backend
 
 mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+# Paired with a code; boxb sends to boxa's daemon on an owner grant of files
+# in boxa's access store.
+access_pair "$DA" boxa "$DB" boxb || fixture_die "setup: pairing boxa and boxb failed"
+access_allow "$DA" "$DB" files >"$WORK/grant.log" 2>&1 || fixture_die "setup: files grant failed: $(tail -3 "$WORK/grant.log")"
 
 # Display names deliberately differ from the petnames each side stores.
 env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME="user@boxa-host" TUNLION_LOG=debug \

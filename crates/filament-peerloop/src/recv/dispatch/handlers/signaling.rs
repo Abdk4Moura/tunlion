@@ -857,6 +857,7 @@ impl RecvLoop<'_> {
             fleet: FleetLinks {
                 ref mut fleet_pending,
                 ref mut fleet_arm_at,
+                ref mut fleet_arm_owed,
                 ..
             },
             revoke: Revocation {
@@ -980,6 +981,12 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "fleet: re-arm for {from} skipped, armed recently"
                         ));
+                        // Owed, not dropped: the offer is buffered below and
+                        // nothing else would arm for it once the cooldown
+                        // ends (link_manager_model R3).
+                        if !conn.direct_pending.contains_key(&from) {
+                            fleet_arm_owed.insert(from.clone(), OwedArm::Pair { name: name.clone(), secret: secret.clone() });
+                        }
                     }
                 }
                 // A one-shot dialer on our FLEET channel (`tunlion
@@ -1092,6 +1099,11 @@ impl RecvLoop<'_> {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, armed recently"
                                 ));
+                                if !conn.direct_pending.contains_key(&from) {
+                                    fleet_arm_owed
+                                        .entry(from.clone())
+                                        .or_insert_with(|| OwedArm::Fleet { rv: rv.clone() });
+                                }
                             }
                         }
                     }

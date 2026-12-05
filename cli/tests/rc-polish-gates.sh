@@ -148,6 +148,41 @@ else
   bad "R code receive with a known device online (pair $rpair, rc $rr)"; tail -n 5 "$WORK/r-add.log" "$WORK/k-join.log"
 fi
 
+# ---------------------------------------------------------------------- O --
+say "O: add enrolling a device with no owner records the certificate it issued, and --expires its end"
+# The owner certifies the device (add --for device, an explicit owner decision). The
+# device shows a self-certificate in the pairing exchange; the record must hold
+# the certificate the owner ISSUED (userPub = the owner key), and with
+# --expires the delegated end. Read from devices.json, not from output.
+DO="$WORK/o-owner"; mkdir -p "$DO"
+env TUNLION_CONFIG_DIR="$DO" "$BIN" init --name owner --recovery-file "$WORK/o.rec" --yes --no-background >/dev/null 2>&1
+OPUB=$(env TUNLION_CONFIG_DIR="$DO" "$BIN" id --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("fingerprint",""))')
+enrol() { # NAME WORD [ADD ARGS...] -> prints the record's userPub, devicePub, principalExpires
+  local name=$1 word=$2; shift 2
+  local dd="$WORK/o-$name"; mkdir -p "$dd"
+  timeout 90 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --name "$name" --word "$word" "$@" </dev/null >"$WORK/o-add-$name.log" 2>&1 &
+  local ap=$! code=""
+  for _ in $(seq 1 60); do code=$(grep -oiE "$word-[0-9]{3,5}" "$WORK/o-add-$name.log" | head -1); [ -n "$code" ] && break; sleep 0.3; done
+  [ -n "$code" ] && timeout 90 env TUNLION_CONFIG_DIR="$dd" "$BIN" --server "$SERVER" join "$code" --name owner </dev/null >"$WORK/o-join-$name.log" 2>&1
+  wait $ap
+  python3 - "$DO/devices.json" "$name" <<'PY'
+import json,sys
+recs=[r for r in json.load(open(sys.argv[1])) if r.get("name")==sys.argv[2]]
+c=(recs[0].get("deviceCert") or {}) if recs else {}
+print(c.get("userPub",""), c.get("devicePub",""), recs[0].get("principalExpires") if recs else None)
+PY
+}
+read -r U1 D1 E1 <<<"$(enrol odev plain-harbor)"
+read -r U2 D2 E2 <<<"$(enrol odev2 still-harbor --expires 1h)"
+echo "## owner=${OPUB} plain: user=${U1:0:16} dev=${D1:0:16} end=$E1; --expires: user=${U2:0:16} dev=${D2:0:16} end=$E2"
+if [ -n "$U1" ] && [ "$U1" != "$D1" ] && [ -n "$U2" ] && [ "$U2" != "$D2" ] \
+   && [ -n "$OPUB" ] && [ "${U1:0:8}" = "$OPUB" ] && [ "${U2:0:8}" = "$OPUB" ] \
+   && [ "$E1" = "None" ] && [ "$E2" != "None" ] && [ -n "$E2" ]; then
+  ok "O: the owner's records hold the certificates it issued (not self-certificates), and --expires recorded its end"
+else
+  bad "O enrolment record (plain: $U1/$D1/$E1, --expires: $U2/$D2/$E2)"; tail -n 4 "$WORK/o-add-odev.log" "$WORK/o-join-odev.log"
+fi
+
 # ---------------------------------------------------------------------- S --
 say "S: the default signaling server"
 env -u TUNLION_SERVER "$BIN" --help >"$WORK/help.txt" 2>&1

@@ -244,17 +244,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Unpack received .tar/.tar.gz archives into the drop dir (off by default)",
         },
         Setting {
-            key: "shell",
-            aliases: &[],
-            store: "shell",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOrPeer,
-            env: None,
-            daemon: true,
-            help: "Accept seamless `tunlion shell` from paired devices (per-peer with --peer)",
-        },
-        Setting {
             key: "shell-user",
             aliases: &[],
             store: "shell-user",
@@ -360,24 +349,6 @@ pub fn registry() -> &'static [Setting] {
             env: Some("TUNLION_LOG"),
             daemon: false,
             help: "Default verbosity level: quiet (errors only), info (progress + results), debug (-v equivalent, route/tunnel), trace (-vv equivalent, ICE/per-frame). CLI flags override.",
-        },
-        // Per-device cap on what the OWNER may grant here from elsewhere
-        // (`tunlion grant <sibling> <cap> --on <this device>`). Local only: it is
-        // read from this file at every use, and no message from any peer, the
-        // owner included, writes it. Default `files`: a stolen owner key can then
-        // grant file transfer and mount, which it could already reach by
-        // enrolling a device of its own, and shell only where this device's own
-        // owner chose `all`.
-        Setting {
-            key: filament_cap::fleet_grants::OwnerGrantPolicy::SETTING,
-            aliases: &["owner-grants"],
-            store: filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY,
-            kind: Kind::Enum(filament_cap::fleet_grants::OwnerGrantPolicy::VALUES),
-            default: "files",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "What your owner device may grant on THIS device with `tunlion grant ... --on`: off (nothing; your other devices can only send files to the inbox), files (transfer and mount, the default), all (also shell). Set here only; never changed over the network.",
         },
         // Local discovery (docs/protocol/local-discovery.md). `lan` is a
         // member of the transport set the carriers design names; `auto` is
@@ -696,21 +667,6 @@ pub(crate) fn get_str_at(root: &Path, key: &str, peer: Option<&str>) -> Option<S
     }
 }
 
-/// Devices that have a per-peer override of `key` set to a truthy/eq value.
-/// For Bool keys, `want` is "on"; used to fold per-peer shell into shell-only.
-pub fn peers_with(key: &str, want: &str) -> Vec<String> {
-    let Some(s) = find(key) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (dev, kv) in peer_load() {
-        if let Some(v) = kv.get(s.store).and_then(|v| v.as_str()) {
-            if v == want {
-                out.push(dev);
-            }
-        }
-    }
-    out.sort();
-    out
-}
 
 fn truthy(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")
@@ -1572,28 +1528,6 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
-    #[test]
-    fn fleet_owner_grants_is_a_local_enum_that_the_store_reads_from_the_same_line() {
-        let s = find("fleet.owner_grants").expect("registered");
-        assert!(find("owner-grants").is_some_and(|a| a.key == s.key));
-        assert!(s.scope == ScopeKind::GlobalOnly, "one value per device, never per peer");
-        assert!(s.env.is_none(), "no ambient override");
-        assert_eq!(s.default, filament_cap::fleet_grants::OwnerGrantPolicy::default().as_str());
-        assert_eq!(s.store, filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY);
-        assert!(canonicalize(s, "ALL").is_ok_and(|v| v == "all"));
-        assert!(canonicalize(s, "shell").is_err());
-        with_tmp_cfg(|| {
-            let store = crate::devices_store::store();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-            for v in ["off", "all", "files"] {
-                set("fleet.owner_grants", v, None).unwrap();
-                assert_eq!(store.owner_grant_policy().as_str(), v, "the store reads what set wrote");
-            }
-            set("fleet.owner_grants", "all", None).unwrap();
-            unset("fleet.owner_grants", None).unwrap();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-        });
-    }
 
     #[test]
     fn find_resolves_aliases_and_did_you_mean() {
@@ -1644,12 +1578,12 @@ mod tests {
     #[test]
     fn precedence_env_over_peer_over_global_over_default() {
         with_tmp_cfg(|| {
-            let s = find("shell").unwrap();
+            let s = find("auto-extract").unwrap();
             // default
             assert!(matches!(resolve(s, None).1, Origin::Default));
             assert_eq!(resolve(s, None).0, "off");
             // global wins over default
-            global_put("shell", "on").unwrap();
+            global_put("auto-extract", "on").unwrap();
             assert!(matches!(resolve(s, None).1, Origin::Global));
             assert_eq!(resolve(s, None).0, "on");
         });
@@ -1666,7 +1600,6 @@ mod tests {
             assert!(get_bool("auto-extract", Some("laptop")));
             assert!(!get_bool("auto-extract", Some("phone"))); // falls to global off
             assert!(!get_bool("auto-extract", None));
-            assert_eq!(peers_with("auto-extract", "on"), vec!["laptop".to_string()]);
         });
     }
 

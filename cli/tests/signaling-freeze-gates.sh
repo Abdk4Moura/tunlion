@@ -41,6 +41,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8133
@@ -115,6 +117,8 @@ env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
+# boxa sends to boxb's daemon on a files grant in boxb's access store.
+access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$WORK/Bdrop" >"$WORK/B-up.log" 2>&1 &
 BPID=$!; pids+=($BPID)
 sleep 5

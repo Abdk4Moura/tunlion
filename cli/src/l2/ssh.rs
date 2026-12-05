@@ -83,6 +83,7 @@ async fn shell_bootstrap(
     // mux), so the link being usable IS the end of this span. Record `up`; the
     // ssh data link is a SEPARATE netcat span instrumented in its own right.
     diag.up("tunnel", "datachannel-or-direct");
+    let link_fps = guard.proof_fps(&t).await;
     t.send_control(&json!({
         "type": "shell-bootstrap",
         "v": 1,
@@ -105,7 +106,7 @@ async fn shell_bootstrap(
         if remaining.is_zero() {
             break Err(anyhow!(
                 "shell bootstrap timed out with no answer from '{peer}'. If it is running \
-                 `tunlion up`, the shell acceptor may be off there (`tunlion up --shell`)."
+                 `tunlion up`, this device may hold no shell grant there."
             ));
         }
         match tokio::time::timeout(remaining, recv_selected_event(&mut rx, t.source_id())).await {
@@ -115,7 +116,7 @@ async fn shell_bootstrap(
                 // so our binding is upgraded to Proven; otherwise the acceptor
                 // refuses the bootstrap on Inferred ("identity not proven").
                 Some("identity-nonce-challenge") => {
-                    crate::respond_to_identity_challenge(&identity, &t, &v).await;
+                    crate::respond_to_identity_challenge(&identity, &t, &v, link_fps.clone()).await;
                     continue;
                 }
                 // The acceptor SAYS why it refused, in an l2-close `err`. This
@@ -168,12 +169,8 @@ async fn shell_bootstrap(
                     // Same trap as the non-ssh path: a grant cannot widen an
                     // enrolment ceiling, so do not prescribe one when the
                     // ceiling is the reason.
-                    // One reason, one remedy. Appending a grant hint to every
-                    // refusal produced "shell serving is off there; run
-                    // `tunlion up --shell` on that device. Run `tunlion grant
-                    // <this-device> shell`" — two instructions, the second
-                    // irrelevant to the stated cause. A reason that already
-                    // carries its own fix gets no second one bolted on.
+                    // One reason, one remedy. A reason that already carries its
+                    // own fix gets no second one bolted on.
                     let fix = if why == crate::capability::CEILING_REASON {
                         format!(
                             " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
@@ -187,7 +184,7 @@ async fn shell_bootstrap(
                     } else if why == crate::capability::SHELL_OFF_REASON {
                         String::new()
                     } else {
-                        format!(" Run `tunlion grant <this-device> shell` on '{peer}'.")
+                        format!(" For a shell on '{peer}': {}.", crate::refusal::shell_remedy_command(peer))
                     };
                     break Err(anyhow!("shell refused by '{peer}': {why}.{fix}"));
                 }
@@ -553,7 +550,7 @@ pub(crate) async fn ensure_peer_bootstrap(
     peer: &str,
     relay: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let _host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -572,7 +569,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
     relay: bool,
     rport: u16,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
 
     let cached = if crate::sshkeys::host_pinned(&host) {
@@ -603,7 +600,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
 
 /// Invalidate bootstrap cache and re-bootstrap a peer (for retry after exit 255).
 pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -691,7 +688,7 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
 }
 
 pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) -> Result<()> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
 
     // The bootstrap fetches host keys + sshd status only and installs NOTHING
     // on the peer; ssh authenticates with the user's own keys.

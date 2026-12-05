@@ -5,7 +5,7 @@
 
 use super::{
     fleet_arm_allowed, fleet_arm_skips_pair_link, fleet_standing_after_rotation,
-    linked_fleet_offer_action as decide, refuse_forgotten_dial, LinkedFleetOffer,
+    linked_fleet_offer_action as decide, owed_arm_step, refuse_forgotten_dial, LinkedFleetOffer, OwedStep,
 };
 use filament_transport::clock::Instant;
 use std::time::Duration;
@@ -372,4 +372,45 @@ fn no_installed_link_owes_no_hello() {
     let standing = super::fleet_bind::Standing::default();
     assert!(!standing.hello_owed("sib", None));
     assert!(standing.hello_owed("sib", Some(epoch(1))));
+}
+
+/// The restart deadlock (link_manager_model R3): a sibling's re-dial offer
+/// arrived while this side was inside its own arm cooldown, with its attempt
+/// already gone. The offer was buffered and the arm dropped, the sibling
+/// stopped re-offering before the cooldown ended, and nothing ever answered.
+/// The arm is owed instead and fires on the first tick after the cooldown.
+#[test]
+fn an_arm_the_cooldown_refused_is_owed_and_fires_when_it_ends() {
+    let cd = Duration::from_secs(5);
+    let armed = Instant::now();
+    let inside = armed + Duration::from_secs(2);
+    let after = armed + Duration::from_secs(6);
+    // Inside the cooldown: kept, not fired, not dropped.
+    assert_eq!(owed_arm_step(Some(armed), inside, cd, false, true, false), OwedStep::Wait);
+    // After it, with the offer still buffered and nothing pending: fired,
+    // whether or not the sibling is still re-offering.
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, false), OwedStep::Fire);
+    // Nothing owed any more: an attempt is pending, no offer waits, or a live
+    // link carries the device.
+    assert_eq!(owed_arm_step(Some(armed), after, cd, true, true, false), OwedStep::Drop);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, false, false), OwedStep::Drop);
+    assert_eq!(owed_arm_step(Some(armed), after, cd, false, true, true), OwedStep::Drop);
+}
+
+/// Both cooldown refusals in the offer handler record the arm as owed, and
+/// the upkeep loop fires owed arms. Before, both only logged "armed
+/// recently" and the buffered offer was stranded.
+#[test]
+fn the_cooldown_refusals_owe_their_arm_and_upkeep_fires_it() {
+    let signaling = include_str!("../handlers/signaling.rs");
+    for skipped in ["\"fleet: re-arm for {from} skipped, armed recently\"", "\"fleet: arm for {from} skipped, armed recently\""] {
+        let at = signaling.rfind(skipped).unwrap_or_else(|| panic!("{skipped} is gone"));
+        let rest = &signaling[at..];
+        let close = rest.find("buffering re-dial transport-offer").expect("the offer is buffered after the arm sites");
+        assert!(rest[..close].contains("fleet_arm_owed"), "{skipped}: the refused arm is not owed");
+    }
+    let upkeep = include_str!("../phases/upkeep.rs");
+    assert!(upkeep.contains("OwedStep::Fire =>"), "upkeep does not fire owed arms");
+    let recv_loop = include_str!("../recv_loop.rs");
+    assert!(recv_loop.contains("self.owed_fleet_arms().await;"), "the owed arms phase does not run");
 }

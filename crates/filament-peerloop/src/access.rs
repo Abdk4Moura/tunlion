@@ -200,6 +200,10 @@ impl AuthenticatedReview {
 pub enum AccessError {
     NotFound, InvalidSpec, Capacity, StaleRevision, NotAccepted, Ended,
     Expired, WrongPeer, InvalidProof, Unsupported, Unavailable, Poisoned,
+    /// The access engine refuses this peer or verb here: the peer (or this
+    /// device) is frozen or removed, or this device's never switch is on.
+    /// Those win over every agreement.
+    Refused,
 }
 impl fmt::Display for AccessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "access: {self:?}") }
@@ -334,7 +338,79 @@ impl Drop for State {
 
 /// One foreground owner. There is no ambient policy, persistent device insertion,
 /// label-based identity or authorization callback while the mutex is held.
-pub struct AgreementEngine { state: Arc<Mutex<State>>, local_peer: [u8; 32] }
+pub struct AgreementEngine {
+    state: Arc<Mutex<State>>,
+    local_peer: [u8; 32],
+    /// This device's access store, asked for freezes and never switches.
+    access: crate::access_store::SharedAccessStore,
+}
+
+/// What the access engine still says about serving an agreement. The
+/// agreement is the authority for what it names, but a freeze or removal of
+/// the peer or of this device, and this device's never switch for the verb,
+/// win over it (design rule 5). `verb` is `None` for a port, which no never
+/// switch covers. No access store: no freeze or never can exist, nothing to
+/// refuse. A store that exists but cannot be read, or a store without a
+/// device key to ask it with: refused.
+pub(crate) fn agreement_veto(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: &[u8; 32],
+    verb: Option<tunlion_access::Verb>,
+) -> Option<tunlion_access::Reason> {
+    use crate::access_gate::{decide_in, use_ask};
+    use crate::access_store::PersistentAccessStore;
+    use tunlion_access::{Reason, Verb};
+    // A key this device forgot or revoked in place refuses before the store.
+    if host.cert_revoked_for(Some(peer)) {
+        return Some(Reason::Freeze);
+    }
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return None;
+    }
+    let Some(me) = host.device_pubkey_bytes() else { return Some(Reason::NoChain) };
+    let now = host.now_secs();
+    access
+        .with_store(&dir, |ps| {
+            // A freeze or removal of either side is the engine's first answer
+            // to any ask between them.
+            let ask = use_ask(verb.unwrap_or(Verb::Files));
+            // With no trusted time the engine refuses first (FailClosed),
+            // which would hide a freeze: fail closed here too.
+            match decide_in(ps.store(), ps.local_state(), &me, peer, &ask, now).reason {
+                r @ (Reason::Freeze | Reason::FailClosed) => return Ok(Some(r)),
+                _ => {}
+            }
+            // This device's never switch, asked of the device itself: the
+            // engine reaches it for any member of the mesh, and it does not
+            // depend on the peer being one.
+            if let Some(verb) = verb {
+                if decide_in(ps.store(), ps.local_state(), &me, &me, &use_ask(verb), now).reason == Reason::Never {
+                    return Ok(Some(Reason::Never));
+                }
+            }
+            Ok(None)
+        })
+        .unwrap_or(Some(Reason::NoChain))
+}
+
+/// Resolves when [`agreement_veto`] refuses, re-asked on the host's revoke
+/// recheck cadence. Never resolves while the engine has nothing against it.
+async fn vetoed_later(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: [u8; 32],
+    verb: Option<tunlion_access::Verb>,
+) {
+    let every = host.revoke_recheck_interval().max(std::time::Duration::from_millis(50));
+    loop {
+        tokio::time::sleep(every).await;
+        if agreement_veto(host, access, &peer, verb).is_some() {
+            return;
+        }
+    }
+}
 
 /// Identity obtained from the existing verified link, never a display-name or
 /// caller supplied key. Obtaining a snapshot alone cannot manufacture this.
@@ -361,7 +437,20 @@ impl AgreementEngine {
     pub fn new(local_peer: [u8; 32], remembered_names: impl IntoIterator<Item = String>) -> Self {
         let mut state = State::default();
         state.names = remembered_names.into_iter().map(|s| dns_label(&s)).collect();
-        Self { state: Arc::new(Mutex::new(state)), local_peer }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            local_peer,
+            access: crate::access_store::SharedAccessStore::new(),
+        }
+    }
+
+    /// Refuse before admission when the engine refuses the peer or verb.
+    fn check_veto(&self, host: &dyn HostServices, peer: &ProvenPeer, verb: Option<tunlion_access::Verb>)
+        -> Result<(), AccessError> {
+        match agreement_veto(host, &self.access, &peer.0, verb) {
+            Some(_) => Err(AccessError::Refused),
+            None => Ok(()),
+        }
     }
 
     /// `peer` must come from an authenticated PAKE/proven-link result, not a label.
@@ -602,6 +691,7 @@ impl AgreementEngine {
                 return Err(AccessError::InvalidSpec);
             }
             let now = host.now_secs();
+            self.check_veto(host.as_ref(), &peer, Some(tunlion_access::Verb::Shell))?;
             let (cancel, lifetime) = self.admit_shell(id, revision, peer, now)?;
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
@@ -635,14 +725,13 @@ impl AgreementEngine {
                 terminal_scope: None,
                 dev_name: None,
                 idev: None,
-                policy_allows: false,
-                admitted_via_ceiling: false,
+                ends: None,
             };
             let serving = crate::shell::exec_server::serve_exec(
                 mux.transport(), mux.clone(), sid, request, stdout, exec_ctl,
                 authority,
                 // Never an account switch, never a daemon fallback.
-                None, process, host, log,
+                None, process, host.clone(), log,
             );
             let deadline = async {
                 match lifetime {
@@ -653,6 +742,10 @@ impl AgreementEngine {
             let result = tokio::select! {
                 biased;
                 _ = deadline => Err(AccessError::Expired),
+                _ = vetoed_later(host.as_ref(), &self.access, peer.0, Some(tunlion_access::Verb::Shell)) => {
+                    cancel.cancel();
+                    Err(AccessError::Refused)
+                }
                 outcome = cancel.run(serving) => match outcome {
                     DriverOutcome::Cancelled => Err(AccessError::Ended),
                     DriverOutcome::Returned(()) => Ok(()),
@@ -704,6 +797,7 @@ impl AgreementEngine {
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now = host.now_secs();
+            self.check_veto(host.as_ref(), &peer, Some(tunlion_access::Verb::Shell))?;
             let (cancel, lifetime) = self.admit_shell(id, revision, peer, now)?;
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
@@ -724,7 +818,7 @@ impl AgreementEngine {
             let session_id = format!("agreement\u{1}{id}\u{1}{sid:#x}");
             let session = match attach_pty(
                 &mux, mux.transport(), sid, session_id.clone(), request.cols, request.rows,
-                request.term, argv, None, false, None, None, backend.as_ref(),
+                request.term, argv, None, None, None, backend.as_ref(),
                 || account.revalidate().map_err(|error| error.to_string()),
             ).await {
                 Ok(session) => session,
@@ -743,9 +837,19 @@ impl AgreementEngine {
             };
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             tick.tick().await;
+            let veto = vetoed_later(host.as_ref(), &self.access, peer.0, Some(tunlion_access::Verb::Shell));
+            tokio::pin!(veto);
             loop {
                 tokio::select! {
                     biased;
+                    _ = &mut veto => {
+                        teardown_pty(&session, backend.as_ref(), &session_id, &mux, sid).await;
+                        guard.armed = false;
+                        let _ = mux.transport().send_control(
+                            &serde_json::json!({"type":"l2-close","sid":sid,"err":AccessError::Refused.to_string()}),
+                        ).await;
+                        return Err(AccessError::Refused);
+                    }
                     _ = async {
                         match expires {
                             Some(at) => tokio::time::sleep_until(at).await,
@@ -800,6 +904,7 @@ impl AgreementEngine {
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now=host.now_secs();
+            self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
@@ -843,7 +948,7 @@ impl AgreementEngine {
             if read_only { caps.max_write_size=0; }
             let task=crate::mount_proto::spawn_mount_server_with_admission(crate::mount_proto::MountServerConfig {
                 root:pinned_path,transport:mux.transport(),sid,stream:rx,protocol_version:caps.protocol_version,
-                read_only,device_pub:None,host,log:Arc::new(crate::host::NoLog),
+                read_only,device_pub:None,access:None,host:host.clone(),log:Arc::new(crate::host::NoLog),
             },Some(gate));
             struct OwnedTask(tokio::task::JoinHandle<()>);
             impl Drop for OwnedTask { fn drop(&mut self) { self.0.abort(); } }
@@ -865,6 +970,10 @@ impl AgreementEngine {
             let result=tokio::select! {
                 biased;
                 _=deadline=>Err(AccessError::Expired),
+                _=vetoed_later(host.as_ref(),&self.access,peer.0,Some(tunlion_access::Verb::Folders))=>{
+                    cancel.cancel();
+                    Err(AccessError::Refused)
+                }
                 outcome=cancel.run(serving)=>match outcome {
                     DriverOutcome::Cancelled=>Err(AccessError::Ended),
                     DriverOutcome::Returned(result)=>result,
@@ -882,6 +991,7 @@ impl AgreementEngine {
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now=host.now_secs();
+            self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
@@ -931,7 +1041,7 @@ impl AgreementEngine {
             if read_only { caps.max_write_size=0; }
             let task=crate::mount_proto::spawn_mount_server_windows_pinned(crate::mount_proto::MountServerConfig {
                 root:folder.path.clone(),transport:mux.transport(),sid,stream:rx,protocol_version:caps.protocol_version,
-                read_only,device_pub:None,host,log:Arc::new(crate::host::NoLog),
+                read_only,device_pub:None,access:None,host:host.clone(),log:Arc::new(crate::host::NoLog),
             },root,Some(gate));
             struct OwnedTask(tokio::task::JoinHandle<()>);
             impl Drop for OwnedTask { fn drop(&mut self) { self.0.abort(); } }
@@ -953,6 +1063,10 @@ impl AgreementEngine {
             let result=tokio::select! {
                 biased;
                 _=deadline=>Err(AccessError::Expired),
+                _=vetoed_later(host.as_ref(),&self.access,peer.0,Some(tunlion_access::Verb::Folders))=>{
+                    cancel.cancel();
+                    Err(AccessError::Refused)
+                }
                 outcome=cancel.run(serving)=>match outcome {
                     DriverOutcome::Cancelled=>Err(AccessError::Ended),
                     DriverOutcome::Returned(result)=>result,
@@ -971,13 +1085,15 @@ impl AgreementEngine {
     /// and SID come from the peer; the target is read from accepted scope. The
     /// same per-peer Mux must receive subsequent L2 frames/close messages.
     pub async fn serve_forward(&self, id: &str, revision: u64, peer: ProvenPeer,
-        resource: &str, sid: u32, mux: Arc<crate::l2::Mux>, now: u64) -> Result<(), AccessError> {
+        resource: &str, sid: u32, mux: Arc<crate::l2::Mux>, host: Arc<dyn HostServices>) -> Result<(), AccessError> {
         #[cfg(not(feature = "forward-server"))]
-        { let _ = (id, revision, peer, resource, sid, mux, now); Err(AccessError::Unsupported) }
+        { let _ = (id, revision, peer, resource, sid, mux, host); Err(AccessError::Unsupported) }
         #[cfg(feature = "forward-server")]
         {
             if mux.access_delegated_principal(&peer.0){return Err(AccessError::Unsupported);}
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            let now = host.now_secs();
+            self.check_veto(host.as_ref(), &peer, None)?;
             let (service, cancel, lifetime) = self.admit_tcp(id, revision, peer, resource, now)?;
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
@@ -993,7 +1109,11 @@ impl AgreementEngine {
             let result = tokio::select! {
                 biased;
                 _ = deadline => Err(AccessError::Expired),
-                outcome = cancel.run(mux.clone().dial_and_serve(sid, service.target.ip().to_string(), service.target.port(), rx, Some(peer.0))) => match outcome {
+                _ = vetoed_later(host.as_ref(), &self.access, peer.0, None) => {
+                    cancel.cancel();
+                    Err(AccessError::Refused)
+                }
+                outcome = cancel.run(mux.clone().dial_and_serve(sid, service.target.ip().to_string(), service.target.port(), rx, Some(peer.0), None)) => match outcome {
                     DriverOutcome::Cancelled => Err(AccessError::Ended),
                     // Dial success/failure is reported by the existing mux's
                     // l2-open-ack/l2-close, never invented as an endpoint here.
@@ -1021,6 +1141,7 @@ impl AgreementEngine {
         #[cfg(feature = "forward-server")]
         {
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
+            self.check_veto(host, &peer, None)?;
             let (service, cancel, lifetime) = self.admit_tcp(id, revision, peer, resource, host.now_secs())?;
             // Cleanup cancellation also reclaims a completed operation's bounded slot.
             struct Finish(Cancellation);
@@ -1040,6 +1161,7 @@ impl AgreementEngine {
             tokio::select! {
                 biased;
                 _ = deadline => { cancel.cancel(); Err(AccessError::Expired) },
+                _ = vetoed_later(host, &self.access, peer.0, None) => { cancel.cancel(); Err(AccessError::Refused) },
                 outcome = cancel.run(transfer) => match outcome {
                     DriverOutcome::Cancelled => Err(AccessError::Ended),
                     DriverOutcome::Returned(result) => result,
@@ -1542,7 +1664,7 @@ mod tests {
             let (tx,rx)=mpsc::channel(4);
             let task=crate::mount_proto::spawn_mount_server_with_admission(crate::mount_proto::MountServerConfig{
                 root:fixture.0.clone(),transport:t,sid:crate::l2::L2_SID_BASE|44,stream:rx,protocol_version:1,
-                read_only:false,device_pub:None,host:Arc::new(crate::host::NoHost),log:Arc::new(crate::host::NoLog),
+                read_only:false,device_pub:None,access:None,host:Arc::new(crate::host::NoHost),log:Arc::new(crate::host::NoLog),
             },Some(Arc::new(move||if cancel.is_cancelled(){Err("agreement ended".into())}else{Ok(())})));
             let first=MountRequest{id:1,bin:None,op:wire_op(MountOp::GetAttr{path:"keep".into()})};
             let second=MountRequest{id:2,bin:None,op:wire_op(MountOp::Truncate{path:"keep".into(),size:0})};
@@ -1871,7 +1993,7 @@ mod tests {
         let mux = crate::l2::Mux::new(Arc::new(Capture(controls,frames)),Arc::new(TcpHost));
         let sid = crate::l2::L2_SID_BASE | 9;
         let serving = { let e=e.clone(); let id=s.id.clone(); let mux=mux.clone();
-            tokio::spawn(async move { e.serve_forward(&id,1,proven,"echo",sid,mux,10).await }) };
+            tokio::spawn(async move { e.serve_forward(&id,1,proven,"echo",sid,mux,Arc::new(TcpHost)).await }) };
         let (mut socket,_) = listener.accept().await.unwrap();
         let ack = control_rx.recv().await.unwrap(); assert_eq!(ack["type"],"l2-open-ack");
         mux.on_frame(sid,bytes::Bytes::from_static(b"mux bytes")).await;
@@ -1890,7 +2012,7 @@ mod tests {
         let next = e.offer(peer(&k),"echo",s.spec.clone(),Lifetime::UntilEnded,50,10).unwrap(); accept(&e,&next,&k,10);
         let aborted_sid = crate::l2::L2_SID_BASE | 11;
         let serving = { let e=e.clone(); let id=next.id.clone(); let mux=mux.clone();
-            tokio::spawn(async move { e.serve_forward(&id,1,proven,"echo",aborted_sid,mux,10).await }) };
+            tokio::spawn(async move { e.serve_forward(&id,1,proven,"echo",aborted_sid,mux,Arc::new(TcpHost)).await }) };
         let (mut socket,_) = listener.accept().await.unwrap();
         assert_eq!(control_rx.recv().await.unwrap()["type"],"l2-open-ack");
         serving.abort(); assert!(serving.await.unwrap_err().is_cancelled());
@@ -1898,5 +2020,134 @@ mod tests {
         assert!(!mux.has_stream(aborted_sid).await);
         assert!(mux.has_stream(unrelated_sid).await);
         mux.drop_stream(unrelated_sid).await;
+    }
+
+    /// A host whose access store is a real one on disk, with a real clock and
+    /// a short recheck cadence.
+    struct StoreHost { dir: PathBuf, me: [u8; 32] }
+    #[async_trait::async_trait]
+    impl HostServices for StoreHost {
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
+        fn settings_get_str(&self, _: &str) -> Option<String> { None }
+        fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+        fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
+        fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
+        fn relay_banner(&self) -> String { String::new() }
+        fn relay_forbidden(&self) -> bool { false }
+        fn channel_of(&self, _: &str) -> String { String::new() }
+        fn roster_snapshot_json(&self) -> Option<String> { None }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> PathBuf { self.dir.clone() }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.me) }
+        fn revoke_recheck_interval(&self) -> std::time::Duration { std::time::Duration::from_millis(20) }
+    }
+
+    fn store_host(me: [u8; 32], members: &[[u8; 32]]) -> (crate::access_gate::test_store::TestMesh, StoreHost) {
+        let mesh = crate::access_gate::test_store::TestMesh::new(me, members);
+        let host = StoreHost { dir: mesh.dir.clone(), me };
+        (mesh, host)
+    }
+
+    #[test]
+    fn veto_is_empty_without_a_store_and_closed_on_a_store_without_a_key() {
+        let access = crate::access_store::SharedAccessStore::new();
+        let peer = [9; 32];
+        // No store: nothing can be frozen or switched off; the agreement decides.
+        assert_eq!(agreement_veto(&crate::host::NoHost, &access, &peer, Some(tunlion_access::Verb::Shell)), None);
+        // A store this host cannot ask (no device key): refused, never allowed.
+        let (_mesh, host) = store_host([1; 32], &[]);
+        struct Keyless(StoreHost);
+        #[async_trait::async_trait]
+        impl HostServices for Keyless {
+            fn settings_get_str(&self, _: &str) -> Option<String> { None }
+            fn devices_load(&self) -> Vec<(String, String)> { vec![] }
+            fn is_self_uid(&self, _: &str, _: Option<&str>) -> bool { false }
+            fn rejoin_unwarned(&self) -> std::time::Duration { std::time::Duration::ZERO }
+            fn relay_banner(&self) -> String { String::new() }
+            fn relay_forbidden(&self) -> bool { false }
+            fn channel_of(&self, _: &str) -> String { String::new() }
+            fn roster_snapshot_json(&self) -> Option<String> { None }
+            fn fleet_rv_present(&self) -> bool { false }
+            fn config_dir(&self) -> PathBuf { self.0.dir.clone() }
+        }
+        assert_eq!(
+            agreement_veto(&Keyless(host), &access, &peer, None),
+            Some(tunlion_access::Reason::NoChain)
+        );
+    }
+
+    #[test]
+    fn a_freeze_vetoes_every_resource_and_never_vetoes_its_verb() {
+        use tunlion_access::{Reason, Verb};
+        use tunlion_objects::{Object, Verb as ObjVerb};
+        let me = [1; 32];
+        let them = [2; 32];
+        let (mesh, host) = store_host(me, &[them]);
+        let access = crate::access_store::SharedAccessStore::new();
+        // Nothing against an agreement yet, for any resource.
+        for verb in [Some(Verb::Shell), Some(Verb::Folders), None] {
+            assert_eq!(agreement_veto(&host, &access, &them, verb), None, "{verb:?}");
+        }
+        // The never switch for shell on this device wins over a shell agreement,
+        // and only over shell.
+        mesh.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), Some(Reason::Never));
+        assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Folders)), None);
+        assert_eq!(agreement_veto(&host, &access, &them, None), None);
+        // A freeze of the peer wins over every resource.
+        mesh.owner(Object::Freeze { device: them });
+        for verb in [Some(Verb::Shell), Some(Verb::Folders), None] {
+            assert_eq!(agreement_veto(&host, &access, &them, verb), Some(Reason::Freeze), "{verb:?}");
+        }
+    }
+
+    /// A served agreement is refused at admission when the peer is frozen, and
+    /// the same serve without the freeze gets past the veto (the inert host
+    /// then has no local stream: Unsupported).
+    #[cfg(feature = "forward-server")]
+    #[tokio::test]
+    async fn serving_an_agreement_to_a_frozen_peer_is_refused_before_any_dial() {
+        use tunlion_objects::Object;
+        let host_key = key(); let me = peer(&host_key).public_key();
+        let k = key(); let them = peer(&k).public_key();
+        let (mesh, host) = store_host(me, &[them]);
+        let e = AgreementEngine::new(me, Vec::new());
+        let now = host.now_secs();
+        let scope = AccessSpec {
+            services: vec![ServiceAccess { id: "echo".into(), target: "127.0.0.1:9".parse().unwrap(), protocol: ServiceProtocol::Tcp }],
+            ..AccessSpec::default()
+        };
+        let s = e.offer(peer(&k), "echo", scope, Lifetime::UntilEnded, now + 60, now).unwrap();
+        accept(&e, &s, &k, now);
+        let (_, mut stream) = tokio::io::duplex(64);
+        let control = e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await;
+        assert_ne!(control, Err(AccessError::Refused), "nothing is frozen yet: {control:?}");
+        mesh.owner(Object::Freeze { device: them });
+        let (_, mut stream) = tokio::io::duplex(64);
+        assert_eq!(
+            e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await,
+            Err(AccessError::Refused)
+        );
+    }
+
+    /// The recheck: a live serve re-asks on the host's cadence and ends when a
+    /// freeze arrives after it started.
+    #[tokio::test]
+    async fn the_recheck_ends_a_live_agreement_when_a_freeze_arrives() {
+        use tunlion_objects::Object;
+        let me = [1; 32];
+        let them = [2; 32];
+        let (mesh, host) = store_host(me, &[them]);
+        let access = crate::access_store::SharedAccessStore::new();
+        let watch = vetoed_later(&host, &access, them, Some(tunlion_access::Verb::Folders));
+        tokio::pin!(watch);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut watch).await.is_err(),
+            "nothing is frozen: the recheck must keep the agreement"
+        );
+        mesh.owner(Object::Freeze { device: them });
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut watch)
+            .await
+            .expect("the recheck must see the freeze within its cadence");
     }
 }

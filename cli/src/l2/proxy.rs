@@ -478,9 +478,10 @@ async fn handle_http(
         // proxy (which they can, via the Basic prompt) comes first.
         // Bare names and `<device>.<mesh name>` go to the proxy, which dials
         // anything that is not a device directly.
-        let mesh_clause = crate::l3::mesh_name()
+        let mesh_clause: String = crate::l3::mesh_names()
+            .iter()
             .map(|m| format!(" || dnsDomainIs(host, \".{m}\")"))
-            .unwrap_or_default();
+            .collect();
         let pac = format!(
             r#"function FindProxyForURL(url, host) {{
     if (isPlainHostName(host){mesh_clause}) {{
@@ -680,9 +681,9 @@ fn access_member_for(peer: &str) -> Option<[u8; 32]> {
 /// The device label a proxied host names, when it is one: `<label>.<mesh>`,
 /// or a bare label. Pure. Whether a bare label is a device, and not a real
 /// host, is the caller's question.
-pub(crate) fn device_label(host: &str, mesh: Option<&str>) -> Option<(String, bool)> {
+pub(crate) fn device_label(host: &str, meshes: &[String]) -> Option<(String, bool)> {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if let Some(label) = mesh.and_then(|m| host.strip_suffix(&format!(".{m}"))) {
+    if let Some(label) = meshes.iter().find_map(|m| host.strip_suffix(&format!(".{m}"))) {
         return (!label.is_empty() && !label.contains('.')).then(|| (label.to_string(), false));
     }
     (!host.is_empty() && !host.contains('.') && host.parse::<std::net::IpAddr>().is_err()).then_some((host, true))
@@ -702,7 +703,7 @@ pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
 /// `<label>.<mesh name>` host is always a device name; a bare label is one only
 /// when it names a known device and resolves nowhere outside the overlay.
 async fn mesh_peer_for(host: &str) -> Option<String> {
-    let (label, bare) = device_label(host, crate::l3::mesh_name().as_deref())?;
+    let (label, bare) = device_label(host, &crate::l3::mesh_names())?;
     if !bare {
         return Some(label);
     }
@@ -887,7 +888,7 @@ async fn serve_mesh_connect(
     match open_stream_verified_reason(&mux, dport, left).await {
         WarmOpen::Opened(sid, first, pipe) => {
             proto.ok(&mut sock).await?;
-            serve_stream(mux, sid, sock, pipe, true, Some(first), None).await;
+            serve_stream(mux, sid, sock, pipe, true, Some(first), None, None).await;
         }
         WarmOpen::Refused(reason) => proto.fail(&mut sock, mesh_fail_for_refusal(&reason)).await?,
         // No answer at all on a link we held: a zombie to a peer that is gone
@@ -933,7 +934,7 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
             WarmOpen::Opened(sid, first, rx_pipe) => {
                 activity.reachable();
                 activity.answered();
-                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None).await;
+                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None, None).await;
                 // The acceptor's `l2-close{err}` landed in `close_err` before the
                 // pipe was dropped (on_close orders it that way deliberately), so
                 // by the time serve_stream returns the reason is already there if
@@ -1064,6 +1065,24 @@ pub(super) async fn manage_cold_link(
             if tx.is_closed() {
                 return;
             }
+            // The peer cut this device (frozen, removed): final, like exec.
+            // A forward stops with the refusal; nothing reconnects to a peer
+            // that will refuse every link.
+            if let Some(v) = mux.link_revoked() {
+                let reason = v["reason"].as_str().unwrap_or("device revoked").to_string();
+                let _ = tx.send(None);
+                match &fwd {
+                    #[cfg(feature = "forward-server")]
+                    Some((a, _)) => {
+                        a.handle().denied_by_policy(&reason);
+                        return;
+                    }
+                    _ => {
+                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}"));
+                        return;
+                    }
+                }
+            }
             if !mux.transport().is_alive() {
                 match &fwd {
                     #[cfg(feature = "forward-server")]
@@ -1086,16 +1105,16 @@ mod proxy_auth_tests {
     #[test]
     fn proxied_hosts_that_name_devices() {
         use super::{bare_name_is_ours, device_label};
-        assert_eq!(device_label("dovm.home", Some("home")), Some(("dovm".into(), false)));
-        assert_eq!(device_label("DOVM.Home.", Some("home")), Some(("dovm".into(), false)));
-        assert_eq!(device_label("dovm", Some("home")), Some(("dovm".into(), true)));
-        assert_eq!(device_label("dovm", None), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dovm.home", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("DOVM.Home.", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("dovm", &["home".to_string()]), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dovm", &[]), Some(("dovm".into(), true)));
         // Other suffixes, the retired fixed suffix, and addresses are not devices.
-        assert_eq!(device_label("dovm.mesh", Some("home")), None);
-        assert_eq!(device_label("example.com", Some("home")), None);
-        assert_eq!(device_label("a.dovm.home", Some("home")), None);
-        assert_eq!(device_label("10.0.0.1", None), None);
-        assert_eq!(device_label(".home", Some("home")), None);
+        assert_eq!(device_label("dovm.mesh", &["home".to_string()]), None);
+        assert_eq!(device_label("example.com", &["home".to_string()]), None);
+        assert_eq!(device_label("a.dovm.home", &["home".to_string()]), None);
+        assert_eq!(device_label("10.0.0.1", &[]), None);
+        assert_eq!(device_label(".home", &["home".to_string()]), None);
         // A bare name is ours only when it resolves to nothing, or to overlay
         // addresses alone (the responder answering for the device).
         let overlay: std::net::IpAddr = "fdf1:1af7:c30d:1::5".parse().unwrap();

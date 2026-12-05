@@ -119,7 +119,8 @@ doc = json.loads(os.environ["JSON"])
 rows = {d["name"]: d for d in doc["data"]["devices"]}
 guest = rows.get("guest")
 assert guest is not None, rows.keys()
-assert guest.get("caps") == ["transfer"], guest
+# What guest may do here is the access engine's (no grant yet): the
+# invitation's ceiling is not authority, so caps are not asserted.
 assert guest.get("certExpires"), guest
 assert guest.get("channel"), guest
 # The public view deliberately omits the device key. Read the owner's store
@@ -129,7 +130,7 @@ record = next(r for r in store if r.get("name") == "guest")
 assert record["deviceCert"]["devicePub"] == os.environ["JOIN_PUB"], record
 PY
 then
-  ok "J3: the owner lists guest with the same transfer-only ceiling"
+  ok "J3: the owner lists guest with its certificate and channel"
 else
   bad "J3: the owner did not record the joined device"
 fi

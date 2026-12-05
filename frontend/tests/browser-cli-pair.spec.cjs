@@ -7,9 +7,9 @@
 // Then it watches the tab's Devices row for the CLI device and the CLI's
 // `devices` view, and reports every offline sample after first online.
 //
-// The CLI asked for "Another device I own", but a browser has no device key:
-// the pairing must EXIT 0 and say plainly that it is paired for files and shell
-// and cannot join the fleet. The native enrolment failure paths are covered by
+// The CLI asked for "Another device I own", but a browser cannot join a fleet:
+// the pairing must EXIT 0 and say plainly that it reaches this device through
+// what the pairing granted it and cannot join the fleet. The native enrolment failure paths are covered by
 // the pair_cmd Rust tests, not by this browser spec.
 //
 //   TUNLION_BIN=... node frontend/tests/browser-cli-pair.spec.cjs
@@ -122,8 +122,8 @@ async function rows(page) {
   if (addExit !== 0) fail('tunlion add exited ' + addExit + ' after a successful browser pairing, expected 0\n' + addText.slice(-2000));
   if (/did NOT become one of your devices/.test(addText))
     fail('the browser pairing still printed the native enrolment failure\n' + addText.slice(-2000));
-  if (!/browsers pair for files and shell/.test(addText) || !/cannot join your fleet/.test(addText))
-    fail('the browser pairing did not explain files/shell vs the fleet\n' + addText.slice(-2000));
+  if (!/reaches this device through what this pairing granted it/.test(addText) || !/cannot join your fleet/.test(addText))
+    fail('the browser pairing did not explain its grants vs the fleet\n' + addText.slice(-2000));
   note('OK: browser pairing exits 0 and explains it cannot join the fleet');
   note('CLI devices after add:\n' + cli(['devices']));
 

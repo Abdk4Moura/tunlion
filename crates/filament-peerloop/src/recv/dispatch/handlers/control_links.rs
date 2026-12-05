@@ -69,28 +69,6 @@ impl RecvLoop<'_> {
         let _ = conn.on_promote_control(&pid, &v).await;
     }
 
-    /// `Some("fleet-policy")`.
-    pub(in crate::recv::dispatch) fn on_fleet_policy(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref mut ports,
-            reads: StoreReads {
-                ref store_lane,
-                ..
-            },
-            ..
-        } = *self;
-        if let Some(ops) = v["ops"].as_array().filter(|ops| !ops.is_empty()) {
-            let (store, ops, pid) = (ports.store.clone(), ops.clone(), pid.clone());
-            store_lane.write(move || StoreDone::PolicyMerged {
-                new_ops: store.merge_owner_cap_ops(&ops),
-                pid,
-            });
-        }
-    }
 
     /// `Some("reach-ping")`.
     pub(in crate::recv::dispatch) async fn on_reach_ping(
@@ -641,9 +619,12 @@ pub(in crate::recv::dispatch) fn drop_cut_link_on_bind(
     let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
     let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
     refusal.annotate(&mut f);
-    conn.drop_link_after_refusal(pid, f);
+    let shown = conn.link(pid).map(|l| l.shown().to_string()).unwrap_or_else(|| pid.to_string());
+    if conn.drop_link_after_refusal(pid, f) {
+        conn.cut_senders.push((pid.to_string(), shown));
+    }
     log.say(&format!(
-        "closed the link to '{pid}': frozen or removed in access store"
+        "closed the link to '{pid}': frozen or removed in access store (device revoked)"
     ));
 }
 

@@ -89,7 +89,7 @@ pub(crate) fn tour_cmd() -> Result<()> {
         act("tunlion shell <device>", "open an authorized terminal");
     }
     act("tunlion receive", "receive once");
-    act("tunlion up", "serve: receive, mount (shell with --shell)");
+    act("tunlion up", "serve: receive, mount, shell (each as its grants allow)");
     act("tunlion up --install", "the same, always-on");
     ui::say(&ui::paint_when(
         color,
@@ -202,6 +202,10 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // One line, like every other `--json` answer (ui::json_out): a script
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
+        let names_json = {
+            let (n, r) = crate::names_doctor::status_inputs();
+            crate::names_doctor::status_names_json(&n, r)
+        };
         ui::json_out(&json!({
                 "verb": "status",
                 // `ok` is the exit code's answer: true only when a daemon
@@ -232,6 +236,8 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // or its record does not name the live pid.
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
+                // The local names this device answers to, or when they start.
+                "names": names_json,
                 // A running daemon's inbox that is missing or not a directory
                 // (null when fine, or when no daemon runs).
                 "inbox_problem": pid
@@ -334,6 +340,8 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
+    let (names, registered) = crate::names_doctor::status_inputs();
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &names, registered)));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,
@@ -737,7 +745,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                             // The earliest end applies: an invitation's
                             // deadline or an owner grant's end before this
                             // one ends the access sooner. Say so.
-                            let held = crate::device_caps::existing_cap_end(peer, cap, crate::capability::now_secs());
+                            let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
                             if let Some(line) = clamped_line(peer, granted_expires, held) {
                                 ui::say(&format!("  {line}"));
                             }
@@ -748,7 +756,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                         _ => {
                             return Err(anyhow!(
                                 "the daemon accepted request {id} but its reply is missing {}; \
-                                 check `tunlion devices --caps` for what was granted",
+                                 check `tunlion devices --json` for what was granted",
                                 [("peer", peer.is_none()), ("capability", cap.is_none()), ("expiry", granted.is_none())]
                                     .iter()
                                     .filter(|(_, missing)| *missing)

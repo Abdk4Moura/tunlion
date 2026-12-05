@@ -123,15 +123,29 @@ impl<P: Eq + Hash + Clone> Conntrack<P> {
 }
 
 /// Our side of the filter: every interface address (enumerated live, both
-/// families) and the overlay ranges.
+/// families), the overlay ranges, and the ports our overlay address relays to
+/// a local target (`expose`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
     pub addrs: Vec<IpAddr>,
     pub overlays: Vec<Prefix>,
+    pub relayed: Vec<u16>,
+}
+
+impl Own {
+    /// Does a connection to `dst:port`, one of our addresses, reach a listener
+    /// on localhost? It does for our loopback, and for a port our overlay
+    /// address relays there. Rule 6 keeps both out of LAN-like reach.
+    pub fn localhost(&self, dst: IpAddr, port: u16) -> bool {
+        crate::engine::is_loopback(dst)
+            || (self.relayed.contains(&port) && self.overlays.iter().any(|p| p.contains(dst)))
+    }
 }
 
 /// Decide one packet from `peer`, whose overlay addresses are `peer_addrs`.
-/// `port_ok` and `route_ok` are the engine's answers for this peer.
+/// `port_ok` and `route_ok` are the engine's answers for this peer;
+/// `port_ok` also gets whether the port is on localhost ([`Own::localhost`]),
+/// a different question (rule 6 excludes localhost).
 #[allow(clippy::too_many_arguments)]
 pub fn check<P: Eq + Hash + Clone>(
     peer: &P,
@@ -140,7 +154,7 @@ pub fn check<P: Eq + Hash + Clone>(
     ct: &Conntrack<P>,
     own: &Own,
     now: u64,
-    port_ok: impl FnOnce(u16) -> bool,
+    port_ok: impl FnOnce(u16, bool) -> bool,
     route_ok: impl FnOnce(IpAddr) -> bool,
 ) -> Result<(), Drop> {
     let from_peer = peer_addrs.contains(&pkt.src);
@@ -164,7 +178,7 @@ pub fn check<P: Eq + Hash + Clone>(
     }
     if own.addrs.contains(&pkt.dst) {
         return match pkt.body {
-            Body::Ports { dport, .. } if port_ok(dport) => Ok(()),
+            Body::Ports { dport, .. } if port_ok(dport, own.localhost(pkt.dst, dport)) => Ok(()),
             // A ping tells a peer no more than its live link already does.
             Body::Echo { request: true, .. } => Ok(()),
             // A later fragment's first fragment was decided on its port.
@@ -192,7 +206,29 @@ mod tests {
     }
 
     fn own() -> Own {
-        Own { addrs: vec![a("198.18.0.2"), a("192.168.1.9")], overlays: vec!["198.18.0.0/15".parse().unwrap()] }
+        Own {
+            addrs: vec![a("198.18.0.2"), a("192.168.1.9"), a("127.0.0.1")],
+            overlays: vec!["198.18.0.0/15".parse().unwrap()],
+            relayed: vec![8080],
+        }
+    }
+
+    #[test]
+    fn a_port_the_overlay_relays_to_localhost_is_a_localhost_port() {
+        let own = own();
+        let ask = |dst: &str, port| {
+            let p = parse(&build::tcp(a("198.18.0.7"), 40000, a(dst), port)).unwrap();
+            let mut seen = None;
+            let _ = check(&"pop", &[a("198.18.0.7")], &p, &Conntrack::default(), &own, 1, |_, l| {
+                seen = Some(l);
+                true
+            }, |_| false);
+            seen
+        };
+        assert_eq!(ask("198.18.0.2", 8080), Some(true), "the overlay address relays 8080");
+        assert_eq!(ask("198.18.0.2", 8081), Some(false), "8081 is not relayed");
+        assert_eq!(ask("192.168.1.9", 8080), Some(false), "only the overlay address relays");
+        assert_eq!(ask("127.0.0.1", 9), Some(true), "loopback is always localhost");
     }
 
     #[test]
@@ -202,7 +238,7 @@ mod tests {
         let out = parse(&build::tcp(a("198.18.0.2"), 51000, a("198.18.0.7"), 22)).unwrap();
         ct.outbound(&peer, &out, 10);
         let reply = parse(&build::tcp(a("198.18.0.7"), 22, a("198.18.0.2"), 51000)).unwrap();
-        let deny = |_| false;
+        let deny = |_, _| false;
         assert_eq!(check(&peer, &[a("198.18.0.7")], &reply, &ct, &own(), 11, deny, |_| false), Ok(()));
         // a new connection from the peer to the same port is still judged
         let fresh = parse(&build::tcp(a("198.18.0.7"), 22, a("198.18.0.2"), 51001)).unwrap();
@@ -217,8 +253,8 @@ mod tests {
         let out = parse(&build::udp(a("198.18.0.2"), 5000, a("8.8.8.8"), 53, b"q")).unwrap();
         ct.outbound(&"exit", &out, 0);
         let back = parse(&build::udp(a("8.8.8.8"), 53, a("198.18.0.2"), 5000, b"r")).unwrap();
-        assert_eq!(check(&"exit", &[a("198.18.0.9")], &back, &ct, &own(), 1, |_| true, |_| true), Ok(()));
-        assert_eq!(check(&"other", &[a("198.18.0.8")], &back, &ct, &own(), 1, |_| true, |_| true), Err(Drop::Source));
+        assert_eq!(check(&"exit", &[a("198.18.0.9")], &back, &ct, &own(), 1, |_, _| true, |_| true), Ok(()));
+        assert_eq!(check(&"other", &[a("198.18.0.8")], &back, &ct, &own(), 1, |_, _| true, |_| true), Err(Drop::Source));
     }
 
     #[test]

@@ -4,10 +4,6 @@
 # WHY THEY ARE WIRED HERE RATHER THAN MARKED DIAGNOSTIC. Every script below was
 # measured green against the exact commit that wires it, and each one asserts a
 # user-visible property rather than describing one:
-#   cap-verbs-gates.sh         a delegated device's authority is its enrolment
-#                              ceiling, so grant/revoke cannot bind for it
-#   devices-write-race-gates.sh a revoke that reports success must persist
-#                              (the sidecar-lock race, #238)
 #   roster-gates.sh            a spoke can SEE the mesh from the owner-signed
 #                              roster, and roster presence never authorises
 #   shell-gates.sh             a shell refusal reaches the initiator as a
@@ -36,8 +32,6 @@
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
-#   reenrol-advice-gates.sh    the advice for widening a joined device's ceiling
-#                              is run exactly as printed, and it works
 #   daemon-stop-gates.sh       `down` on a suspended daemon returns only once
 #                              it is gone, the next `up` starts one instead of
 #                              "already running (starting)", a suspended lock
@@ -165,8 +159,6 @@ on:
       - 'cli/tests/fixture-cleanup-gates.sh'
       - 'cli/tests/reach-until-direct-gates.sh'
       - 'cli/tests/exec-stream-gates.sh'
-      - 'cli/tests/cap-verbs-gates.sh'
-      - 'cli/tests/devices-write-race-gates.sh'
       - 'cli/tests/roster-gates.sh'
       - 'cli/tests/shell-gates.sh'
       - 'cli/tests/whoami-candidate-gates.sh'
@@ -174,7 +166,6 @@ on:
       - 'cli/tests/lan-discovery-gates.sh'
       - 'cli/tests/doctor_shape.py'
       - 'cli/tests/hostile-env-gates.sh'
-      - 'cli/tests/reenrol-advice-gates.sh'
       - 'cli/tests/daemon-stop-gates.sh'
       - 'cli/tests/signaling-freeze-gates.sh'
       - 'cli/tests/config-scope-gates.sh'

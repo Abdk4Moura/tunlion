@@ -17,8 +17,6 @@ use crate::conn::Conn;
 use crate::l2::Mux;
 #[cfg(feature = "exec-server")]
 use crate::recv::dispatch::ParkedOpen;
-#[cfg(feature = "exec-server")]
-use crate::shell_gate::ShellPolicy;
 use serde_json::{json, Value};
 #[cfg(feature = "exec-server")]
 use std::collections::HashMap;
@@ -62,7 +60,6 @@ pub async fn open_exec(
     conn: &mut Conn,
     pid: &str,
     v: &Value,
-    policy: &ShellPolicy,
     shell_user: &Option<String>,
     muxes: &mut HashMap<String, Arc<Mux>>,
     l2_enabled: bool,
@@ -70,7 +67,7 @@ pub async fn open_exec(
     process: Arc<dyn crate::shell::exec::ExecProcess>,
 ) -> bool {
     crate::shell::exec_server::handle_exec_open(
-        conn, pid, v, policy, shell_user, muxes, l2_enabled, parked, process,
+        conn, pid, v, shell_user, muxes, l2_enabled, parked, process,
     )
     .await
 }

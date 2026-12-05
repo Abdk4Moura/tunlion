@@ -15,13 +15,10 @@
 #      sudo useradd) is refused 403 before anything is read.
 #   A  the API answers only with the session cookie, and reports this device.
 #   W  actions take only stored devices and shaped values: an unknown device,
-#      a flag in the device slot, and an unknown verb are refused 400.
+#      a flag in the device slot, an unknown verb and the removed grant verb
+#      are refused 400.
 #   I  an invitation made through the dashboard comes back once and leaves no
 #      file behind; the person who joins with it appears as a device.
-#   G  grant and revoke through the dashboard change what the gate allows,
-#      exactly as `tunlion grant`/`revoke` do; a grant past an invitation's
-#      ceiling, and a revoke of a cap that came with it, are refused with the
-#      CLI's own advice.
 #   C  a pairing code shown by the dashboard (with its QR) pairs whoever types
 #      it, and the dashboard sees the pairing finish.
 #   C2 a claimer that holds its own identity leaves the owner holding its
@@ -133,11 +130,12 @@ act() { code -X POST -H "$ORIGIN" -H "$CK" -H 'Content-Type: application/json' -
 
 # ---------------------------------------------------------------------- W --
 say "W: actions take only stored devices and shaped values"
-w1=$(act '{"verb":"grant","device":"nobody","cap":"shell"}')
-w2=$(act '{"verb":"grant","device":"--all","cap":"shell"}')
+w1=$(act '{"verb":"forget","device":"nobody"}')
+w2=$(act '{"verb":"forget","device":"--all"}')
 w3=$(act '{"verb":"reset"}')
-echo "## unknown device -> $w1, flag as device -> $w2, unknown verb -> $w3"
-if [ "$w1" = 400 ] && [ "$w2" = 400 ] && [ "$w3" = 400 ]; then ok "W: unknown device, a flag in the device slot and an unknown verb are refused"; else bad "W whitelist ($w1/$w2/$w3)"; fi
+w4=$(act '{"verb":"grant","device":"nobody","cap":"shell"}')
+echo "## unknown device -> $w1, flag as device -> $w2, unknown verb -> $w3, removed grant verb -> $w4"
+if [ "$w1" = 400 ] && [ "$w2" = 400 ] && [ "$w3" = 400 ] && [ "$w4" = 400 ]; then ok "W: unknown device, a flag in the device slot, an unknown verb and the removed grant verb are refused"; else bad "W whitelist ($w1/$w2/$w3/$w4)"; fi
 
 # ---------------------------------------------------------------------- I --
 say "I: an invitation comes back once, leaves no file, and the joiner appears"
@@ -156,36 +154,6 @@ if [ "$i1" = 200 ] && grep -q ok "$WORK/i.out" && [ -s "$WORK/dana.invite" ] && 
   ok "I: the invitation came back once, no file was left, and dana joined and is listed"
 else
   bad "I invitation ($i1, left $left, join $jr, listed $has)"; cat "$WORK/join.log"
-fi
-
-# ---------------------------------------------------------------------- G --
-say "G: grant and revoke through the dashboard change what the gate allows; a ceiling holds"
-# kim pairs by code (no invitation, so no ceiling): grant and revoke are plain
-# cap-store writes, exactly as `tunlion grant`/`revoke` make them.
-DK="$WORK/k"; mkdir -p "$DK"
-timeout 120 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --name kim --word gigantic-element </dev/null >"$WORK/k-add.log" 2>&1 &
-KA=$!; FIX_PIDS+=($KA)
-KC=""
-for _ in $(seq 1 60); do KC=$(grep -oiE 'gigantic-element-[0-9]{3,5}' "$WORK/k-add.log" | head -1); [ -n "$KC" ] && break; sleep 0.3; done
-[ -n "$KC" ] && timeout 90 env TUNLION_CONFIG_DIR="$DK" "$BIN" --server "$SERVER" join "$KC" --name alpha </dev/null >"$WORK/k-join.log" 2>&1
-wait $KA; kpair=$?
-capsof() { env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(next((d["caps"] for d in json.load(sys.stdin)["data"]["devices"] if d["name"]==sys.argv[1]), ["absent"])))' "$1"; }
-okf() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ok"])' "$WORK/body"; }
-msgf() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("message",""))' "$WORK/body"; }
-k0=$(capsof kim)
-act '{"verb":"grant","device":"kim","cap":"shell"}' >/dev/null; k1b=$(okf); k1=$(capsof kim)
-act '{"verb":"revoke-cap","device":"kim","cap":"shell"}' >/dev/null; k2b=$(okf); k2=$(capsof kim)
-# dana joined with an invitation whose ceiling is transfer and shell.
-act '{"verb":"grant","device":"dana","cap":"mount"}' >/dev/null; d1b=$(okf); d1m=$(msgf)
-act '{"verb":"revoke-cap","device":"dana","cap":"shell"}' >/dev/null; d2b=$(okf); d2m=$(msgf)
-echo "## kim pair rc=$kpair caps '$k0' -> grant $k1b '$k1' -> revoke $k2b '$k2'"
-echo "## dana grant mount (past its ceiling) ok=$d1b; revoke shell (from its ceiling) ok=$d2b"
-if [ "$kpair" = 0 ] && [ "$k1b" = True ] && echo " $k1 " | grep -q ' shell ' && [ "$k2b" = True ] && ! echo " $k2 " | grep -q ' shell ' \
-   && [ "$d1b" = False ] && echo "$d1m" | grep -q "cannot widen a ceiling" \
-   && [ "$d2b" = False ] && echo "$d2m" | grep -q -- "demote .* --to cut"; then
-  ok "G: grant and revoke changed kim's caps; a grant past dana's ceiling and a revoke of a ceiling cap were refused with the CLI's own advice"
-else
-  bad "G grant/revoke"; echo "$d1m"; echo "$d2m"; tail -n 5 "$WORK/k-add.log" "$WORK/k-join.log"
 fi
 
 # ---------------------------------------------------------------------- C --

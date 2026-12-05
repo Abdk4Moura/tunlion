@@ -172,8 +172,9 @@ effective everywhere. Do not silently restart services as a workaround.
   withdrawal, expiry, and mixed versions.
 - At integration head `9144ee749`, the exec (29/29), SSH (8/8) and terminal
   withdrawal (19/19) suites were green. That run covers those suites only.
-- `proofs/fleet_automesh_model.py` and `proofs/fleet_trust_model.py`: modeled
-  admission and grant invariants, with mutation controls. Models are not proof
+- `proofs/fleet_automesh_model.py` and `proofs/access_model.py`: modeled
+  admission and access decisions, with mutation controls (the fleet grant set
+  model retired with the grant sets). Models are not proof
   of every runtime path or network topology.
 - `design-fleet-automesh.md`: implementation history, including superseded
   behavior. Use this guide for present usage, not its historical command tables.

@@ -27,7 +27,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only"]),
     (
         "Shell",
-        &["shell", "shell-user", "shell-program", "gate.settle_ms", "fleet.owner_grants"],
+        &["shell-user", "shell-program", "gate.settle_ms"],
     ),
     ("Connections", &["relay", "server", "prefer", "avoid", "only", "auto-warm", "warm-max", "warm-peers"]),
     (
