@@ -294,15 +294,16 @@ kill "$PID_mallory" 2>/dev/null
 # fleet standing; a fresh hello on the direct transport earns it back, and the
 # sibling stays usable. Evidence: in bravo's log, a sibling link whose direct
 # adoption (DIRECT-CONNECT ok) is followed by a verified or admitted hello on
-# that same link; then a file from charlie still lands at bravo.
+# that same link; then bravo's file still lands at its sibling charlie (the
+# direction T1 grants).
 re_hello=$(awk '
   /DIRECT-CONNECT ok/ { for (i = 1; i <= NF; i++) if ($i ~ /^peer=/) { p = substr($i, 6); adopted[p] = 1 } }
   /fleet pid=.* step=(verified|admitted)/ { for (i = 1; i <= NF; i++) if ($i ~ /^pid=/) { q = substr($i, 5); if (adopted[q]) { print q; exit } } }
 ' "$WORK/up-bravo.log")
 echo "t5-$$" > "$WORK/t5.txt"
-fs_cli 90 as_node charlie send "$WORK/t5.txt" --to bravo; rc=$(fs_rc)
+fs_cli 90 as_node bravo send "$WORK/t5.txt" --to charlie; rc=$(fs_rc)
 sleep 2
-if [ -n "$re_hello" ] && [ "$rc" = 0 ] && landed bravo t5.txt; then
+if [ -n "$re_hello" ] && [ "$rc" = 0 ] && landed charlie t5.txt; then
   ok "gateT5: after its direct adoption a sibling earned its fleet standing again with a new hello ($re_hello), and stays usable"
 else
   bad "gateT5: no re-earned fleet standing after a direct adoption (link '${re_hello:-none}', send rc=$rc)"
