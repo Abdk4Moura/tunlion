@@ -11,7 +11,7 @@
 // (the CLI is older than the page: (b) must stop, say "older tunlion", and
 // send that CLI no identity proof at all). Every wait is bounded.
 //
-// Evidence for #(this PR) ran the released 0.9.4 binary against this
+// Evidence for #1033 ran the released 0.9.4 binary against this
 // branch's build; see the PR body.
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');

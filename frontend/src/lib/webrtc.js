@@ -397,7 +397,7 @@ export class PeerLink {
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
     // The peer runs another tunlion version ('older' | 'newer'): its identity
-    // challenge asked for a proof this page does not make. The link is closed.
+    // challenge asked for a proof this page does not make. Nothing was sent.
     this.onVersion = onVersion || (() => {})
     this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
@@ -902,8 +902,9 @@ export class PeerLink {
         // as an anonymous code transfer peer instead of waiting for a proof.
         answerChallenge(msg, this.fingerprints())
           .then((reply) => {
-            // Another version: send nothing, end this link, say why.
-            if (reply.type === 'version-mismatch') { this.onVersion(reply.which); this.close(); return }
+            // Another version: send nothing; the hook decides whether this
+            // link is the code partner to stop (pakePartner versionMismatchAction).
+            if (reply.type === 'version-mismatch') { this.onVersion(reply.which); return }
             this._control(reply)
           })
           .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))

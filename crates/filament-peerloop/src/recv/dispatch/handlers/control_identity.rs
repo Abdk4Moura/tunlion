@@ -165,9 +165,10 @@ impl RecvLoop<'_> {
         // Another version's proof: no proof of ours can come from it. A
         // one-shot receive ends with this as a refusal (prelude).
         if let Some(why) = crate::recv::identity::proof_version_mismatch(&v) {
-            if identity_nonces.contains_key(&pid) && !conn.version_refusals.iter().any(|(p, _)| *p == pid) {
-                log.say(&format!("  {pid}: {why}"));
-                conn.version_refusals.push((pid.clone(), why));
+            if identity_nonces.contains_key(&pid) && !conn.version_refusals.iter().any(|(p, _, _)| *p == pid) {
+                let shown = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_else(|| pid.clone());
+                log.say(&format!("  {shown}: {why}"));
+                conn.version_refusals.push((pid.clone(), shown, why));
             }
             return Ok(Step::Proceed);
         }

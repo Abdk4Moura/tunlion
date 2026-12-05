@@ -30,7 +30,7 @@ import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, linkIsLi
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
-import { pakePartnerFor } from '../net/app/pakePartner.js'
+import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js'
 import { TemporaryGuest, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
@@ -1333,6 +1333,11 @@ export function useTunlion() {
   failPairingRef.current = failPairing
 
   versionStopRef.current = (peerId, which) => {
+    // Nothing was sent to it either way; only the code partner is stopped.
+    if (versionMismatchAction({ peerId, ceremonyPeer: pakePeerRef.current, finishedPeer: pakeDoneRef.current?.peerId }) !== 'stop') {
+      tel('peer-version-ignored', { which })
+      return
+    }
     clearPairTimeout()
     tel('peer-version', { which })
     pakeRef.current = null

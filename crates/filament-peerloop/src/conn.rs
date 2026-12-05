@@ -924,7 +924,8 @@ pub struct Conn {
     /// Links whose identity proof is of another tunlion version, as (pid,
     /// the line saying which side to update). A one-shot receive ends with
     /// it as a refusal instead of waiting for a proof that cannot come.
-    pub version_refusals: Vec<(String, &'static str)>,
+    /// (pid, the name the link is shown under, the line).
+    pub version_refusals: Vec<(String, String, &'static str)>,
     /// rung-1 (TUNLION_DIRECT): in-flight direct-QUIC attempts, keyed by peer
     /// sid. While an attempt is pending we do NOT establish WebRTC for that peer
     /// (sequential, per the design review, avoids two transports racing to
