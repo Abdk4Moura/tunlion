@@ -2843,14 +2843,16 @@ pub(crate) async fn send_cmd(
                     // Taken only on the code ceremony's confirmed link (its
                     // fingerprints are the ones the code confirmation bound),
                     // and the proof is bound to them.
-                    if !conn.holds_code_authority(&pid).await {
-                        ui::debug("send: the receiver's key proof for the remember came on a link the code did not confirm");
-                        continue;
-                    }
                     let fps = conn.proof_fps(&pid).await;
                     let (_, nonce) = remember_nonce.clone().expect("checked");
                     let own = crate::overlay::overlay_pubkey_bytes().ok();
-                    match filament_peerloop::recv::identity::check_expose(&v, &nonce, own, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                    match filament_peerloop::recv::identity::check_remember_expose(
+                        conn.holds_code_authority(&pid).await,
+                        &v,
+                        &nonce,
+                        own,
+                        fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                    ) {
                         Ok(cert) => {
                             remember_cert = Some(cert);
                             remember_introduce(remember_accepted, remember_cert.as_ref(), remembered_as.as_deref(), remember_offer.as_ref().map(|(_, s)| s.as_str()));
@@ -4200,5 +4202,26 @@ mod daemon_link_name_tests {
         assert_eq!(daemon_link_name("laptop", &devices, fleet).as_deref(), Some("Laptop"), "the stored name");
         assert_eq!(daemon_link_name("charlie", &devices, fleet).as_deref(), Some("charlie"));
         assert_eq!(daemon_link_name("stranger", &devices, fleet), None);
+    }
+}
+
+/// The sender's `--remember` capture asks the link's code authority itself:
+/// the receiver's key proof is checked by `check_remember_expose` with
+/// `Conn::holds_code_authority` for that very link (the pure check is tested
+/// in filament-peerloop's recv::identity).
+#[cfg(test)]
+mod remember_capture_pin {
+    #[test]
+    fn the_remember_proof_is_checked_with_the_links_code_authority() {
+        let src = include_str!("send_cmd.rs");
+        let src: String = src.split("mod remember_capture_pin").next().unwrap().split_whitespace().collect();
+        let start = src.find("Some(\"identity-expose\")ifremember_nonce").expect("the remember arm");
+        let arm = &src[start..];
+        let arm = &arm[..arm.find("Some(\"identity-expose\"|\"identity-unavailable\")").expect("the next arm")];
+        assert!(
+            arm.contains("check_remember_expose(conn.holds_code_authority(&pid).await,"),
+            "the remember arm must pass this link's code authority to the check"
+        );
+        assert!(!arm.contains("check_expose("), "the remember arm checks only through check_remember_expose");
     }
 }

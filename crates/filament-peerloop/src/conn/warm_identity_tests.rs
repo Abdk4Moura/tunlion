@@ -8876,6 +8876,99 @@ fn an_unverified_lan_fleet_link_has_a_deadline() {
     assert!(!lan_fleet_overdue(&server_met, later));
 }
 
+/// An unverified fleet LAN link from `ip`, Proven as its own key `key` by a
+/// link-bound possession proof and nothing else: no fleet-hello admitted it.
+/// `principal` is what the proof left (an unrecorded key's, or the same
+/// owner's with no record).
+fn lan_proof_only(pid: &str, ip: &str, key: [u8; 32], principal: PrincipalKind) -> Link {
+    let at: Arc<dyn Transport> = Arc::new(AtAddr(format!("{ip}:4000").parse().unwrap(), true));
+    let mut l = direct_link(pid, "sib", "sib", at);
+    l.trusted = false;
+    l.expected_secret = None;
+    l.verified_name = None;
+    l.direct_route = filament_transport::lan::ROUTE_LAN.into();
+    l.lan_binding = Some(crate::conn::LanBinding { name: "sib".into(), device: None });
+    l.identity_device_pub = Some(key);
+    l.identity_user_pub = Some(key);
+    l.identity_binding = BindingStrength::Proven;
+    l.identity_state = IdentityState::Resolved;
+    l.identity_proven_fps = Some(("EXPORTER aa".into(), "EXPORTER aa".into()));
+    l.principal_kind = principal;
+    l
+}
+
+/// A fleet LAN link that proved a key by possession alone (its own, a
+/// self-certificate or any certificate it holds) is still unverified: it is
+/// closed at the deadline and counts toward the per-address and total caps.
+/// One a fleet-hello admitted is not.
+#[tokio::test]
+async fn a_lan_fleet_link_proven_only_by_possession_stays_unverified() {
+    use crate::lan_glue::{
+        admit_unverified, is_unverified_lan_fleet, lan_fleet_overdue, unverified_lan_fleet_held, UnverifiedAdmit,
+        LAN_FLEET_VERIFY_DEADLINE, LAN_UNVERIFIED_PER_ADDR,
+    };
+    for principal in [PrincipalKind::OwnerDevice, PrincipalKind::Delegated { caps: Vec::new() }] {
+        let l = lan_proof_only("lan-x", "192.168.1.9", [5; 32], principal.clone());
+        let later = l.established_at.expect("up") + LAN_FLEET_VERIFY_DEADLINE;
+        assert!(is_unverified_lan_fleet(&l), "{principal:?}");
+        assert!(lan_fleet_overdue(&l, later), "closed at the deadline: {principal:?}");
+
+        let (mut conn, _far, _rx) = test_conn().await;
+        for i in 0..LAN_UNVERIFIED_PER_ADDR {
+            let pid = format!("lan-{i}");
+            conn.links.insert(pid.clone(), lan_proof_only(&pid, "192.168.1.9", [i as u8 + 1; 32], principal.clone()));
+        }
+        assert_eq!(unverified_lan_fleet_held(&conn).len(), LAN_UNVERIFIED_PER_ADDR, "each one counts");
+        let ip: std::net::IpAddr = "192.168.1.9".parse().unwrap();
+        assert_eq!(admit_unverified(&unverified_lan_fleet_held(&conn), ip), UnverifiedAdmit::Refuse);
+    }
+
+    // Allowed arm: the same link once a fleet-hello admitted it.
+    let mut admitted = lan_proof_only("lan-ok", "192.168.1.9", [5; 32], PrincipalKind::OwnerDevice);
+    admitted.admit_fleet([1; 32], [5; 32], u64::MAX);
+    let later = admitted.established_at.expect("up") + LAN_FLEET_VERIFY_DEADLINE;
+    assert!(!is_unverified_lan_fleet(&admitted));
+    assert!(!lan_fleet_overdue(&admitted, later));
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("lan-ok".into(), admitted);
+    assert!(unverified_lan_fleet_held(&conn).is_empty());
+}
+
+/// A link that proved a sibling's key by possession alone never takes part in
+/// the duplicate-link tie-break: whichever side dialed it and however the
+/// links sort, the admitted sibling link is never dropped for it. Two
+/// admitted links still reduce to one.
+#[tokio::test]
+async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
+    let sib = [9u8; 32];
+    for (proof_pid, real_pid) in [("lan-a", "lan-z"), ("lan-z", "lan-a")] {
+        for ours_lower in [true, false] {
+            let our_pub = if ours_lower { [0u8; 32] } else { [0xffu8; 32] };
+            let (mut conn, _far, _rx) = test_conn().await;
+            let proof = lan_proof_only(proof_pid, "192.168.1.9", sib, PrincipalKind::OwnerDevice);
+            let mut real = lan_proof_only(real_pid, "192.168.1.7", sib, PrincipalKind::OwnerDevice);
+            real.identity_proven_fps = None;
+            real.admit_fleet([1; 32], sib, u64::MAX);
+            conn.links.insert(proof_pid.into(), proof);
+            conn.links.insert(real_pid.into(), real);
+            // The tie-break keeps a link we dialed when our key is lower,
+            // else one the sibling dialed: make the proof-only link that one.
+            if ours_lower {
+                conn.lan_dialed.insert(proof_pid.into());
+            } else {
+                conn.lan_dialed.insert(real_pid.into());
+            }
+            assert!(
+                crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib).is_empty(),
+                "proof-only {proof_pid}, admitted {real_pid}, ours lower: {ours_lower}"
+            );
+            // Allowed arm: once a fleet-hello admits it too, one is dropped.
+            conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
+            assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib), vec![real_pid.to_string()]);
+        }
+    }
+}
+
 /// #965 review: the duplicate-link tie-break counts only LAN links on which
 /// the sibling's key is PROVEN. A second link that merely carries the key,
 /// unproven, is neither kept nor dropped by it.
