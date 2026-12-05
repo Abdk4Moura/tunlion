@@ -114,7 +114,7 @@ def main() -> int:
         "leaves an existing `tl` in its bin directory in place; npm writes both "
         "shims into its global prefix and can replace an existing `tl` there. "
         "Only the curl/PowerShell installers check your `PATH` and leave a "
-        "pre-existing `tl` untouched. Cargo and winget expose only `tunlion`: "
+        "pre-existing `tl` untouched. winget exposes only `tunlion`: "
         "winget can carry several portable aliases, but a `.cmd` cannot be a "
         "portable nested file, so `tl` comes from the Windows release ZIP or "
         "PowerShell installer instead."

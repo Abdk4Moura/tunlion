@@ -4,7 +4,7 @@
 // unpacks it into ./vendor. Mirrors scripts/install.sh. Zero runtime deps.
 //
 // The npm package version === the CLI release version (set at publish time), so
-// `npm i -g filament-cli@X.Y.Z` fetches the `cli-vX.Y.Z` assets.
+// `npm i -g tunlion@X.Y.Z` fetches the `cli-vX.Y.Z` assets.
 
 const https = require('https')
 const fs = require('fs')
@@ -34,7 +34,7 @@ function target() {
 function get(url) {
   return new Promise((resolve, reject) => {
     https
-      .get(url, { headers: { 'User-Agent': 'filament-cli-npm' } }, (res) => {
+      .get(url, { headers: { 'User-Agent': 'tunlion-npm' } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume()
           return resolve(get(res.headers.location))
@@ -65,7 +65,7 @@ async function main() {
   const tgt = target()
   if (!tgt) {
     console.error(`tunlion: no prebuilt binary for ${process.platform}/${process.arch}.`)
-    console.error('Install another way: https://tunlion.autumated.com  or  cargo install --locked tunlion')
+    console.error('Install another way: https://tunlion.autumated.com')
     process.exit(1)
   }
   const asset = `tunlion-${tgt.t}.${tgt.ext}`
@@ -96,7 +96,7 @@ async function main() {
     console.log(`tunlion: installed ${TAG} for ${tgt.t}`)
   } catch (e) {
     console.error(`tunlion: install failed: ${e.message}`)
-    console.error('Install another way: https://tunlion.autumated.com  or  cargo install --locked tunlion')
+    console.error('Install another way: https://tunlion.autumated.com')
     process.exit(1)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

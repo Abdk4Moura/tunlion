@@ -639,6 +639,16 @@ impl Link {
         matches!(&self.principal_kind, PrincipalKind::FleetSibling) && !self.trusted
     }
 
+    /// Admitted as a same-owner sibling by a verified fleet-hello
+    /// (`admit_fleet`), with or without a record name yet. An identity proof
+    /// alone never makes a link admitted: it keeps an admitted sibling one,
+    /// and never makes one ([`crate::identity::principal_after_proof`]).
+    pub fn fleet_admitted(&self) -> bool {
+        matches!(&self.principal_kind, PrincipalKind::FleetSibling)
+            && self.identity_binding == BindingStrength::Proven
+            && self.identity_device_pub.is_some()
+    }
+
     pub fn fleet_proven(&self) -> bool {
         // The rule lives in the crate (written once, shared with
         // `shell_gate::fleet_link_proven`); this is only the field extraction.

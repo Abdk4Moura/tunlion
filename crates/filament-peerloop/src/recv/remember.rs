@@ -169,6 +169,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The link the remember's proof was made on, Proven as `key` on the
+    /// binding `LINK`.
+    fn proven_link(key: [u8; 32]) -> Link {
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let mut l = crate::shell_gate::link_fixture::link(host, Some(key), None);
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_proven_fps = Some((LINK.0.into(), LINK.1.into()));
+        l
+    }
+
+    const LINK: (&str, &str) = ("SHA-256 AA:01", "SHA-256 BB:02");
+
+    fn fps(f: (&str, &str)) -> Option<(String, String)> {
+        Some((f.0.into(), f.1.into()))
+    }
+
+    /// The receiver's capture point: the certificate a remember records is the
+    /// one the proof on THIS link proved, on the binding the link has now, and
+    /// only while it verifies.
+    #[test]
+    fn a_remember_records_only_the_certificate_proven_on_this_link() {
+        let now = now_utc_secs();
+        let cert = sender(9);
+        let l = proven_link(cert.device_pub);
+        // Allowed: proven here, on this binding (either order), still valid.
+        assert_eq!(
+            link_bound_cert(&l, fps((LINK.1, LINK.0)).as_ref(), Some(cert.clone()), now).map(|c| c.device_pub),
+            Some(cert.device_pub),
+        );
+        // Another key's provisional certificate: not the key proven here.
+        assert!(link_bound_cert(&l, fps(LINK).as_ref(), Some(sender(10)), now).is_none(), "another key");
+        // The link's fingerprints are no longer the proven ones.
+        assert!(
+            link_bound_cert(&l, fps((LINK.0, "SHA-256 CC:03")).as_ref(), Some(cert.clone()), now).is_none(),
+            "a rebuilt transport"
+        );
+        assert!(link_bound_cert(&l, None, Some(cert.clone()), now).is_none(), "fingerprints unknown");
+        // An expired certificate, for the very key proven here.
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let expired = DeviceCert::self_certify(&kp, now - 7200, 3600).unwrap();
+        assert_eq!(expired.device_pub, cert.device_pub);
+        assert!(link_bound_cert(&l, fps(LINK).as_ref(), Some(expired), now).is_none(), "expired");
+        // Not Proven, or no proof recorded: nothing.
+        let mut inferred = proven_link(cert.device_pub);
+        inferred.identity_binding = BindingStrength::Inferred;
+        assert!(link_bound_cert(&inferred, fps(LINK).as_ref(), Some(cert.clone()), now).is_none(), "inferred");
+        assert!(link_bound_cert(&l, fps(LINK).as_ref(), None, now).is_none(), "no provisional record");
+    }
+
     /// A remember never re-keys a device: the ceremony's record takes only
     /// the key that ceremony proved, and a record already holding another key
     /// (or another ceremony's record) is refused, with nothing introduced.
