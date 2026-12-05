@@ -202,6 +202,8 @@ impl RecvLoop<'_> {
             },
             fleet: FleetLinks {
                 ref mut brokered_pids,
+                ref mut fleet_verified,
+                ref mut fleet_standing,
                 ..
             },
             reads: StoreReads {
@@ -218,6 +220,9 @@ impl RecvLoop<'_> {
             crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
             _ => return Ok(Step::NextPass),
         };
+        // The adoption started the link's identity over: its fleet standing
+        // ends too, and only a fresh hello on this transport earns it back.
+        crate::recv::fleet::end_standing_on_adoption(fleet_verified, fleet_standing, &pid);
         // A direct link to a REMEMBERED device was authenticated by its
         // pair secret (the QUIC keying-material MAC), the proof a
         // WebRTC link gets from `pair-proof`. Only the pair-proof path

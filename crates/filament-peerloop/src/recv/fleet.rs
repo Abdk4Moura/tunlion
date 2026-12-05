@@ -73,6 +73,18 @@ where
         .collect()
 }
 
+/// A link adopted onto another transport starts its identity over (no
+/// certificate end, no proof): any fleet standing a hello gave it ends with
+/// that, and it is earned again only by a fresh hello on the new transport.
+pub fn end_standing_on_adoption(
+    verified: &mut std::collections::HashSet<String>,
+    standing: &mut crate::recv::fleet_bind::Standing,
+    pid: &str,
+) {
+    verified.remove(pid);
+    standing.forget(pid);
+}
+
 /// Must L3 wait for `fleet-hello` on this link?
 pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -> bool {
     if !pending || verified {
@@ -146,5 +158,24 @@ mod standing_expiry_tests {
         let verified: std::collections::HashSet<String> = ["p".to_string(), "f".to_string()].into_iter().collect();
         assert_eq!(fleet_standing_expired(&links, &verified, 500), vec!["p".to_string()]);
         assert!(fleet_standing_expired(&links, &verified, 50).is_empty(), "nothing has ended yet");
+    }
+
+    /// An adopted link has no fleet standing until a new hello: the adoption
+    /// clears it (its certificate end is cleared with its identity, so the
+    /// expiry sweep could never end it), and the DirectReady handler does so
+    /// right after a successful adoption.
+    #[test]
+    fn an_adopted_link_has_no_standing_without_a_new_hello() {
+        let mut verified: std::collections::HashSet<String> = ["p".to_string(), "q".to_string()].into_iter().collect();
+        let mut standing = crate::recv::fleet_bind::Standing::default();
+        end_standing_on_adoption(&mut verified, &mut standing, "p");
+        assert!(!verified.contains("p") && verified.contains("q"));
+        let src = include_str!("dispatch/handlers/links.rs");
+        let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
+        let after = &src[adopted..adopted + 600];
+        assert!(
+            after.contains("end_standing_on_adoption(fleet_verified, fleet_standing, &pid)"),
+            "links.rs: an adopted link keeps the fleet standing its old transport earned"
+        );
     }
 }
