@@ -168,6 +168,13 @@ class Pool:
             f.write(json.dumps(rec) + "\n")
         log(kind, json.dumps(kw)[:300])
 
+    def pinned(self):
+        """Workers listed one per line in <dir>/pinned."""
+        try:
+            return {w.strip() for w in (self.dir / "pinned").read_text().split() if w.strip()}
+        except OSError:
+            return set()
+
     def live_leases(self):
         return {k: v for k, v in self.s["leases"].items() if v["state"] in LIVE}
 
@@ -481,6 +488,10 @@ class Pool:
                 if l["state"] != "retiring" or l.get("job"):
                     continue
                 late = l.get("expires", 0) - now < self.a.drain_margin_min * 60
+                # A pinned worker is in use outside the pool (a long direct
+                # exec): keep it until its own deadline, never retire it early.
+                if l.get("worker") in self.pinned() and not late:
+                    continue
                 if late or len(serving) >= self.a.size:
                     self.release(name, "retired")
             if self.s["mode"] == "drain":
