@@ -8,10 +8,14 @@
 // host.route + fires host.onRoute. Mirrors the Rust judge_upgrade_standby.
 import { log } from '../../lib/log.js'
 import * as linkdiag from '../../lib/linkdiag.js'
-import { decideProbeResult, decideUpgradeVerifyTick, nextUpgradeDelay } from './upgrade.js'
+import { decideProbeGate, decideProbeResult, decideUpgradeVerifyTick, nextUpgradeDelay } from './upgrade.js'
 
 const rlog = log.scope('rtc')
 const VERIFY_TICK = 500
+// How often a deferred probe re-checks for idle (see decideProbeGate).
+const IDLE_RECHECK_MS = 2000
+// Transfer states that keep the link busy: offered (about to move) or moving.
+const BUSY = new Set(['offered', 'transferring'])
 
 export class UpgradeProber {
   constructor(host, { firstMs, steadyMs, verifyMs }) {
@@ -23,6 +27,7 @@ export class UpgradeProber {
     this.delay = firstMs
     this.verify = null // in-progress verify latch {route, bytesAt, lastBytes, lastSeen}
     this.upgrading = false // re-entrancy guard while a probe/verify is mid-flight
+    this.bytesAt = null // _bytesMoved at the last idle check
   }
 
   // Begin probing while on relay. Idempotent. First probe is eager (firstMs),
@@ -42,6 +47,7 @@ export class UpgradeProber {
     this.verify = null
     this.upgrading = false
     this.delay = this.firstMs
+    this.bytesAt = null
   }
 
   _schedule(delay) {
@@ -79,6 +85,17 @@ export class UpgradeProber {
     if (h.pc.connectionState !== 'connected' || h._stall.episode) {
       rlog.debug('upgrade probe skipped (not connected or stall episode open)', h.id.slice(-6))
       return this._backoff()
+    }
+    // Wait for idle: never restart ICE under a transfer or an open shell.
+    const gate = decideProbeGate({
+      busyTransfers: [...h.transfers.values()].filter((t) => BUSY.has(t.status)).length,
+      ptyOpen: h._ptySid != null,
+      bytesMoved: this.bytesAt !== null && h._bytesMoved !== this.bytesAt,
+    })
+    this.bytesAt = h._bytesMoved
+    if (gate.action === 'defer') {
+      rlog.debug('upgrade probe deferred (link busy, waiting for idle)', h.id.slice(-6))
+      return this._schedule(IDLE_RECHECK_MS)
     }
     // Only the IMPOLITE side drives restartIce (restarting from both glares).
     this.upgrading = true
