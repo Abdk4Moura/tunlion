@@ -289,7 +289,9 @@ async function rawShellOpen(page) {
     const genv = { ...process.env, HOME: path.join(W, 'guest-home'), TUNLION_CONFIG_DIR: path.join(W, 'guest-cfg') };
     delete genv.TUNLION_NONINTERACTIVE;
     fs.mkdirSync(genv.HOME, { recursive: true });
-    const steps = [['Accept', '1'], ['SHELL', '1'], ['[$#%] *$', `echo ta-$((6*7)) > ${marker}\r`]];
+    // Typed once the terminal is attached; the shell reads it when ready
+    // (its prompt may arrive after shell-integration escapes, so not waited on).
+    const steps = [['Accept', '1'], ['SHELL', '1'], ['Ctrl-\\] detaches', `echo ta-$((6*7)) > ${marker}\r`]];
     const g = spawn(PY, [path.join(__dirname, 'ptydrive.py'), glog, path.join(W, 'join-code'), '--', BIN, '--server', BASE, 'join', host.code],
       { env: { ...genv, PTY_STEPS: JSON.stringify(steps) }, stdio: 'ignore' });
     procs.push(g);
