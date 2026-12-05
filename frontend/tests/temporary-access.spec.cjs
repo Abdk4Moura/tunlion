@@ -12,6 +12,8 @@
 //       the same, and the host labels the guest
 //   A3  the time limit: a command runs before it (control), the session
 //       ends at it on both sides, and nothing runs after it
+//   C1  a CLI guest: `tunlion join <code>` in a pty reviews the same scope,
+//       accepts, opens the shared terminal and runs a command on the host
 // Denied arms:
 //   D1  a picker-made code that shares only a port: the review shows no
 //       shell, no Open shell button, and a raw shell open sent past the UI is
@@ -275,6 +277,27 @@ async function rawShellOpen(page) {
       /Service 127\.0\.0\.1:3000/.test(review) && !/Shell/.test(review) && button === 0 && !!raw.closed && /access/i.test(raw.err || '') && !!a1Raw?.opened,
       `review ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}; button ${button}; raw ${JSON.stringify(raw)}; control ${JSON.stringify(a1Raw)}`);
     await ctx.close();
+    host.kill();
+    await host.done(15000);
+  }
+
+  // ---- C1: a CLI guest redeems the same kind of code.
+  {
+    const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
+    const marker = path.join(PROOF, 'c1-cli-guest');
+    const glog = path.join(W, 'add-join.log');
+    const genv = { ...process.env, HOME: path.join(W, 'guest-home'), TUNLION_CONFIG_DIR: path.join(W, 'guest-cfg') };
+    delete genv.TUNLION_NONINTERACTIVE;
+    fs.mkdirSync(genv.HOME, { recursive: true });
+    const steps = [['Accept', '1'], ['SHELL', '1'], ['[$#%] *$', `echo ta-$((6*7)) > ${marker}\r`]];
+    const g = spawn(PY, [path.join(__dirname, 'ptydrive.py'), glog, path.join(W, 'join-code'), '--', BIN, '--server', BASE, 'join', host.code],
+      { env: { ...genv, PTY_STEPS: JSON.stringify(steps) }, stdio: 'ignore' });
+    procs.push(g);
+    const ran = await waitFor(() => readOr(marker).trim() === 'ta-42', 60000, 300);
+    const glogText = readOr(glog).replace(/\r/g, '');
+    record('C1 CLI guest: review, accept, shared terminal runs on the host', !!ran && /Shell on this device|shell/i.test(glogText),
+      `marker ${!!ran}; guest tail ${JSON.stringify(glogText.slice(-300))}`);
+    try { g.kill('SIGTERM'); } catch {}
     host.kill();
     await host.done(15000);
   }

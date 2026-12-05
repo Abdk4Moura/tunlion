@@ -33,6 +33,7 @@ const NAMES_JSX: &str = "{/*names*/}";
 const NAMES: &[(&str, usize)] = &[
     ("cli/skills/tunlion/SKILL.md", 2),
     ("frontend/src/dashboard/Dashboard.jsx", 2),
+    ("frontend/public/about.html", 5),
 ];
 
 /// Lines whose documented meaning is temporary access with a shell.
@@ -113,13 +114,24 @@ fn argv(shown: &str) -> Option<Vec<String>> {
     }
     if quote.is_some() { return None; }
     if !word.is_empty() { words.push(word); }
-    // Placeholders become a plausible value of their kind.
-    let words = words.into_iter().map(|w| match w.as_str() {
-        "<file>" | "<path>" => "inv.txt".to_string(),
-        "<code>" => "brave-otter-3141".to_string(),
-        w if w.starts_with('<') && w.ends_with('>') => "laptop".to_string(),
-        w if w.contains('<') || w.contains('>') => w.replace(['<', '>'], ""),
-        w => w.to_string(),
+    // Each `<placeholder>` inside a word becomes a plausible value of its kind.
+    let sample = |name: &str| match name {
+        "file" | "path" => "inv.txt",
+        "code" => "brave-otter-3141",
+        "port" | "n" | "count" | "lport" => "8080",
+        _ => "laptop",
+    };
+    let words = words.into_iter().map(|w| {
+        let mut out = String::new();
+        let mut rest = w.as_str();
+        while let (Some(open), Some(close)) = (rest.find('<'), rest.find('>')) {
+            if close < open { break; }
+            out.push_str(&rest[..open]);
+            out.push_str(sample(&rest[open + 1..close]));
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        out
     }).collect::<Vec<_>>();
     (words.len() >= 2).then_some(words)
 }
@@ -184,4 +196,7 @@ fn extraction_finds_fenced_inline_and_markup_commands() {
     let got: Vec<_> = candidates(jsx, false).iter().filter_map(|c| argv(c)).map(|a| a.join(" ")).collect();
     assert_eq!(got, ["tunlion add --for person --allow transfer,shell", "tunlion add --for runner"]);
     assert_eq!(argv("tunlion add <name> --out <file> --json").unwrap().join(" "), "tunlion add laptop --out inv.txt --json");
+    assert_eq!(argv("tunlion forward <device>:<port> --lport <n>  # note").unwrap().join(" "), "tunlion forward laptop:8080 --lport 8080");
+    let marked = "<code>tunlion forward</code><!--names--> and `tunlion shell`<!--names-->";
+    assert!(candidates(marked, false).is_empty() && candidates(marked, true).is_empty());
 }
