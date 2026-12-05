@@ -426,8 +426,9 @@ jobs:
           g=cli/tests/fleet-automesh-gates.sh
           # 36: U5 now asserts a code pairing's scope (U5 lands, U5b exec
           # refused, U5c refused after the pairing's end); U6 an impostor
-          # holding the fleet secret is refused and dropped.
-          want=36
+          # holding the fleet secret is refused and dropped; T5 a sibling
+          # adopted onto direct earns its fleet standing back with a new hello.
+          want=37
           echo "gate tree: $(git rev-parse HEAD) ($g)"
           code=0
           out="$(timeout 600 bash "$g" 2>&1)" || code=$?

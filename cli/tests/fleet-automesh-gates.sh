@@ -290,6 +290,25 @@ if wait_log "$WORK/up-bravo.log" "fleet-hello from .* rejected: device cert chai
 else bad "gateU6: no sibling evaluated the impostor's hello"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
 kill "$PID_mallory" 2>/dev/null
 
+# A sibling link adopted onto direct starts its identity over and loses its
+# fleet standing; a fresh hello on the direct transport earns it back, and the
+# sibling stays usable. Evidence: in bravo's log, a sibling link whose direct
+# adoption (DIRECT-CONNECT ok) is followed by a verified or admitted hello on
+# that same link; then a file from charlie still lands at bravo.
+re_hello=$(awk '
+  /DIRECT-CONNECT ok/ { for (i = 1; i <= NF; i++) if ($i ~ /^peer=/) { p = substr($i, 6); adopted[p] = 1 } }
+  /fleet pid=.* step=(verified|admitted)/ { for (i = 1; i <= NF; i++) if ($i ~ /^pid=/) { q = substr($i, 5); if (adopted[q]) { print q; exit } } }
+' "$WORK/up-bravo.log")
+echo "t5-$$" > "$WORK/t5.txt"
+fs_cli 90 as_node charlie send "$WORK/t5.txt" --to bravo; rc=$(fs_rc)
+sleep 2
+if [ -n "$re_hello" ] && [ "$rc" = 0 ] && landed bravo t5.txt; then
+  ok "gateT5: after its direct adoption a sibling earned its fleet standing again with a new hello ($re_hello), and stays usable"
+else
+  bad "gateT5: no re-earned fleet standing after a direct adoption (link '${re_hello:-none}', send rc=$rc)"
+  grep -E "DIRECT-CONNECT ok|step=(verified|admitted)" "$WORK/up-bravo.log" | tail -8
+fi
+
 say "V: a freeze of charlie in bravo's access store cuts charlie off at bravo"
 # echo's files on bravo: the positive control below is a granted sibling.
 # charlie's shell on bravo: V2 shows the freeze wins over a held grant.
