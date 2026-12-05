@@ -3196,7 +3196,7 @@ fn internal_subcommand_invocations_name_real_verbs() {
     let crate_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/filament-peerloop/src");
     let mut sources = product_sources();
-    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs", "ssh_ca.rs"] {
+    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs"] {
         let path = crate_src.join(rel);
         if let Ok(text) = std::fs::read_to_string(&path) {
             sources.push((format!("peerloop/{rel}"), text));
@@ -5279,7 +5279,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
 // `grant --for`, driven through the command against real stores on disk.
 // The peer is certified by ANOTHER owner key, so `mount` is an ordinary
 // granted capability here (not a scoped default of my own devices), and no
-// test below touches `shell` (which would arm the ssh CA).
+// test below touches `shell`.
 
 
 

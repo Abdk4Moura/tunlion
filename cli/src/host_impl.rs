@@ -271,14 +271,13 @@ impl HostServices for CliHost {
         relay: bool,
         port: u16,
     ) -> Result<filament_peerloop::host::MountTransport, String> {
-        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port, true)
+        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port)
             .await
             .map_err(|e| e.to_string())?;
         Ok(filament_peerloop::host::MountTransport {
             login: info.login.clone(),
             host: info.host.clone(),
             rport: info.rport,
-            key_path: info.key_path.clone(),
             known_hosts_path: info.known_hosts_path.clone(),
             direct_dest: crate::l2::l3_dest(&info),
         })

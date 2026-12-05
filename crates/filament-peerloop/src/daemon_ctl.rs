@@ -447,8 +447,8 @@ pub fn log_warm_miss(conn: &Conn, peer: &str) {
     }
 }
 
-/// Warm-reuse the ssh `shell-bootstrap`: install the client's managed `pubkey` on
-/// `peer` over the daemon's EXISTING link instead of a fresh cold establish, the
+/// Warm-reuse the ssh `shell-bootstrap`: fetch `peer`'s ssh host keys over the
+/// daemon's EXISTING link instead of a fresh cold establish, the
 /// big win for `tunlion shell --ssh` (pty already rode the warm link; the bootstrap was
 /// the last cold-establish left). Sends `shell-bootstrap` and STASHES the reply
 /// socket; the ack/deny handler completes it. A miss falls the client back to the

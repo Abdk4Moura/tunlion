@@ -62,7 +62,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'cli/tests/*revoke-gates.sh'
-      - 'cli/tests/ssh-ca-gates.sh'
       - 'cli/tests/pty-resume-gates.sh'
       - 'cli/tests/term-restore-gates.sh'
       - 'cli/tests/shell-exit-gates.sh'
@@ -99,16 +98,17 @@ jobs:
   changes:
     uses: ./.github/workflows/changes.yml
 
-  revoke-gates:
+  # BUILD ONCE. Each shard used to run its own `cargo build --profile ci-test`
+  # of the same tree with the same flags. This job builds target/ci-test/tunlion
+  # once and uploads it; the shards download it and never run cargo. Every gate
+  # script here reads TUNLION_BIN and refuses (exit 2) when it is absent; none
+  # falls back to a build.
+  build:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    name: revoke gates (ubuntu, ${{ matrix.shard }})
+    name: revoke gates (build)
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core-a, core-b, fleet]
     steps:
       - uses: actions/checkout@v4
 
@@ -132,19 +132,10 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install Python deps
-        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-
-      # The mount arm mounts a real FUSE filesystem and unmounts it in its trap,
-      # and mold+clang accelerate linking the test binary.
-      - name: Install FUSE and fast linker (mold)
+      # mold+clang accelerate linking the binary.
+      - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 mold clang tmux
+          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry
@@ -173,6 +164,66 @@ jobs:
         working-directory: cli
         run: cargo build --profile ci-test --locked
 
+      - name: Stage
+        run: |
+          mkdir -p gate-bins
+          cp target/ci-test/tunlion gate-bins/tunlion
+          sha256sum gate-bins/tunlion
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: revoke-gates-bins
+          path: gate-bins/
+          if-no-files-found: error
+          retention-days: 3
+
+  revoke-gates:
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    name: revoke gates (ubuntu, ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-a, core-b, fleet]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the prebuilt tunlion
+        uses: actions/download-artifact@v4
+        with:
+          name: revoke-gates-bins
+          path: target/ci-test
+
+      # The shard does not build: fail here, loudly, if the download did not
+      # deliver an executable, rather than in every gate's own refusal.
+      - name: Prebuilt tunlion present
+        run: |
+          set -euo pipefail
+          f=target/ci-test/tunlion
+          if [ ! -f "$f" ]; then
+            echo "::error::$f was not in the revoke-gates-bins artifact; the shard does not build, so it cannot run"
+            exit 1
+          fi
+          chmod +x "$f"
+          sha256sum "$f"
+          "$f" --version
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python deps
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+
+      # The mount arm mounts a real FUSE filesystem and unmounts it in its
+      # trap; ask-tty drives a real terminal in tmux. (mold+clang moved to the
+      # build job with the build.)
+      - name: Install FUSE and tmux
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 tmux
+
       # Every script is named explicitly and its gate count asserted. An exit
       # code alone is not enough: `bad` only increments a counter, so a script
       # that dies before reaching its gates, or one whose gates are skipped by a
@@ -191,7 +242,6 @@ jobs:
           # gates while leaving them indistinguishable from unwired ones. Wiring
           # that a machine cannot see is the thing #249 exists to catch.
           declare -A EXPECT=(
-            [cli/tests/ssh-ca-gates.sh]=7
             # 28: W1-W6 (real two-process warm reuse, explicit cold fallback,
             # -q silence, frozen-peer silence bound, no replay when the daemon
             # dies, and the PTY wait-line timing/erase) joined the 22 that
@@ -285,7 +335,6 @@ jobs:
           case "${{ matrix.shard }}" in
             core-a)
               SHARD_GATES=(
-                cli/tests/ssh-ca-gates.sh
                 cli/tests/exec-gates.sh
                 cli/tests/sync-gates.sh
                 cli/tests/fleet-cert-gates.sh

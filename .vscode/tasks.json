@@ -64,7 +64,6 @@
         "tunlion-signal",
         "tunlion-transfer",
         "tunlion-transport",
-        "authkeys-managed",
         "secret-write"
       ],
       "default": "tunlion-access"

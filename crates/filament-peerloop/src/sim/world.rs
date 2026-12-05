@@ -936,10 +936,6 @@ impl RecvDaemon for SimDaemon {
         Ok(())
     }
 
-    fn configure_sshd_overlay(&mut self, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-
     async fn start_overlay_servers(&mut self, _: &dyn HostServices) -> Vec<String> {
         Vec::new()
     }

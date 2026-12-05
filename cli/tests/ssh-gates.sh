@@ -1,29 +1,25 @@
 #!/usr/bin/env bash
-# Seamless-ssh bootstrap gates (docs/design-seamless-ssh.md). Standalone,
-# hermetic, fixture port 8098 ONLY. Proves the zero-setup `tunlion shell --ssh`
-# bootstrap is certificate-only: nothing that outlives a grant is installed.
+# `tunlion shell --ssh` gates. Standalone, hermetic, fixture port 8098 ONLY.
+# tunlion writes NOTHING into the system ssh setup: ssh authenticates with the
+# user's own key (here: a key in the initiator's own ssh-agent, authorized in
+# the throwaway sshd by the fixture, the way a user would set it up).
 #
 #   TUNLION_BIN=/path/to/tunlion ./ssh-gates.sh
 #
 # Gates:
-#   A  POSITIVE zero-setup login: the client has NO ssh keypair and NO ~/.ssh;
-#      boxb's owner granted boxa shell; `tunlion shell --ssh boxb -- hostname`
-#      returns boxb's hostname. Host-key pin + a short-lived certificate, zero
-#      prompts. The throwaway sshd trusts ONLY what boxb's daemon wrote to its
-#      authorized_keys (the CA trust line), so the login is the certificate.
 #   B  NEGATIVE no grant: a paired device (boxc) WITHOUT a shell grant is
 #      refused at the bootstrap; ssh never runs.
-#   C  NOTHING INSTALLED: after A, boxb's authorized_keys holds the CA trust
-#      block and no per-device `tunlion-managed` key block; and a device block
-#      an older build wrote before `up` was removed when `up` started.
-#   D  host-key pin is REAL: the pinned known_hosts entry is the sshd's real
-#      host key, and a strict (StrictHostKeyChecking=yes, no accept-new)
-#      connect against it succeeds.
+#   A  POSITIVE: boxb's owner granted boxa shell; `tunlion shell --ssh boxb --
+#      hostname` returns boxb's hostname, authenticating with the user's own key.
+#   C  nothing written: the sshd's authorized_keys is byte-identical after the
+#      grant and the ssh session (tunlion installed no key).
+#   D  host-key pin is REAL: a connection with StrictHostKeyChecking=yes (no
+#      accept-new) against the pinned known_hosts succeeds.
 #
-# Topology: side B = acceptor (`tunlion up`, access store, HOME sandboxed so
-# its authorized_keys write lands in the work dir), side A and side C =
-# initiators paired with B. A throwaway sshd reads B's sandboxed
-# authorized_keys and serves a hostkey B reports via TUNLION_SSH_HOSTKEY.
+# Topology: side B = acceptor (`tunlion up`, access store, HOME sandboxed),
+# side A and side C = initiators paired with B. A throwaway sshd reads B's
+# sandboxed authorized_keys and serves a hostkey B reports via
+# TUNLION_SSH_HOSTKEY.
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,7 +28,7 @@ CLI_DIR="$(dirname "$HERE")"
 source "$HERE/lib/backend.sh"
 # shellcheck source=cli/tests/lib/access.sh
 source "$HERE/lib/access.sh"
-BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
+BIN="${TUNLION_BIN:-$CLI_DIR/../target/release/tunlion}"
 PORT=8098
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
@@ -46,6 +42,7 @@ bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED $1"; }
 pids=()
 OWN_BACKEND=""
 cleanup() {
+  [ -n "${SSH_AGENT_PID:-}" ] && kill "$SSH_AGENT_PID" 2>/dev/null
   backend_stop "${BACKEND_PID:-}"
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
   [ -n "$OWN_BACKEND" ] && kill "$OWN_BACKEND" 2>/dev/null
@@ -68,14 +65,16 @@ SSHD="$WORK/sshd"; mkdir -p "$SSHD"; mkdir -p /run/sshd 2>/dev/null
 SSHD_PORT=9133
 ssh-keygen -q -t ed25519 -f "$SSHD/hostkey" -N ""
 USERNAME=$(id -un)
-# Acceptor's HOME sandbox: sshd reads THIS authorized_keys, where B's daemon
-# writes its CA trust line. It starts with a per-device key block of the shape
-# older builds installed, which `up` must remove (gate C).
+# Acceptor's HOME sandbox. sshd reads THIS authorized_keys; the fixture puts the
+# user's own key there (tunlion never writes it).
 BHOME="$WORK/Bhome"; mkdir -p "$BHOME/.ssh"; chmod 700 "$BHOME/.ssh"
 AK="$BHOME/.ssh/authorized_keys"
-ssh-keygen -q -t ed25519 -f "$WORK/oldkey" -N ""
-printf '# BEGIN tunlion-managed oldbox\n%s\n# END tunlion-managed oldbox\n' "$(cat "$WORK/oldkey.pub")" > "$AK"
-chmod 600 "$AK"
+# The user's own key, served by the user's own agent.
+ssh-keygen -q -t ed25519 -f "$WORK/userkey" -N "" -C "the-users-own-key"
+eval "$(ssh-agent -s)" >/dev/null
+ssh-add -q "$WORK/userkey" 2>/dev/null
+{ echo "# a line the user wrote"; cat "$WORK/userkey.pub"; } > "$AK"; chmod 600 "$AK"
+cp "$AK" "$WORK/ak.before"
 cat > "$SSHD/sshd_config" <<CFG
 Port $SSHD_PORT
 ListenAddress 127.0.0.1
@@ -97,8 +96,7 @@ ss -tlnp 2>/dev/null | grep -q ":$SSHD_PORT " || { echo "## sshd FAILED"; cat "$
 DA="$WORK/A"; DB="$WORK/B"; DC="$WORK/C"; mkdir -p "$DA" "$DB" "$DC"
 access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
 access_pair "$DC" boxc "$DB" boxb || { echo "setup: pairing boxc and boxb failed"; exit 2; }
-# The grant exists before B starts: a daemon whose store holds a shell grant
-# naming it arms the CA trust at start. boxc holds nothing.
+# The grant exists before B starts. boxc holds nothing.
 access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 || { echo "setup: shell grant failed"; cat "$WORK/grant.log"; exit 2; }
 # boxc is enrolled in boxb's mesh but holds no grant: gate B then meets the
 # engine's no-grant refusal, not an identity that is still being proven.
@@ -106,30 +104,22 @@ access_allow "$DB" "$DC" >"$WORK/enrol-c.log" 2>&1 || { echo "setup: enrolling b
 
 # Acceptor (side B): HOME sandboxed; reports the throwaway hostkey; TUNLION_L2=1.
 B_DROP="$WORK/Bdrop"; mkdir -p "$B_DROP"
-# The system-wide fallback paths point into the work dir, so arming can never
-# touch the runner's /etc/ssh even if the per-user write failed.
 start_acceptor() {
   env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" TUNLION_L2=1 TUNLION_NAME=boxb \
       TUNLION_SSH_HOSTKEY="$SSHD/hostkey.pub" USER="$USERNAME" \
-      TUNLION_SSH_SSHD_CONFIG="$WORK/hooked-sshd-config" TUNLION_SSH_PRINCIPALS_DIR="$WORK/hooked-principals" \
-      TUNLION_SSH_CA_PUB_ANCHOR="$WORK/hooked-ca.pub" \
       "$BIN" up --dir "$B_DROP" --server "$SERVER" >"$WORK/up.log" 2>&1 &
   pids+=($!)
 }
 start_acceptor
-for _ in $(seq 1 30); do grep -q '^# BEGIN tunlion-ca-trust' "$AK" 2>/dev/null && break; sleep 0.5; done
+sleep 3
 
-# Initiator envs. NO ssh keypair anywhere: HOME is an empty dir with no ~/.ssh,
-# proving zero pre-existing setup. TUNLION_NO_L3_SSH keeps ssh on the tunnel.
+# Initiator envs: the user's agent carries the key.
 AHOME="$WORK/Ahome"; mkdir -p "$AHOME"
-A_ENV=(env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa TUNLION_NO_L3_SSH=1 \
+A_ENV=(env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
        TUNLION_SSH_PORT="$SSHD_PORT" TUNLION_SSH_USER="$USERNAME")
 CHOME="$WORK/Chome"; mkdir -p "$CHOME"
-C_ENV=(env HOME="$CHOME" TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc TUNLION_NO_L3_SSH=1 \
+C_ENV=(env HOME="$CHOME" TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
        TUNLION_SSH_PORT="$SSHD_PORT" TUNLION_SSH_USER="$USERNAME")
-
-# Sanity: the client truly has no ssh key/known_hosts at the start.
-[ ! -e "$AHOME/.ssh" ] && [ ! -e "$DA/ssh" ] || echo "## NOTE: pre-existing ssh material (unexpected)"
 
 # ===================================================================== GATE B ==
 # NEGATIVE: boxc is enrolled in boxb's mesh but holds no shell grant there.
@@ -150,57 +140,43 @@ else
 fi
 
 # ===================================================================== GATE A ==
-# POSITIVE: granted, NO pre-existing ssh setup on the client: `tunlion shell
-# --ssh boxb -- hostname` lands and returns the acceptor's hostname, and sshd
-# accepted a CERTIFICATE (the only thing it can trust here).
+# POSITIVE: granted: `tunlion shell --ssh boxb -- hostname` lands and returns
+# the acceptor's hostname, authenticating with the user's own key.
 say A
 ACCEPTOR_HOST=$(hostname)
 OUTA=$(timeout 90 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb -- hostname 2>"$WORK/sshA.err" </dev/null)
 rcA=$?
 echo "## (granted) rc=$rcA out='$OUTA' expect-host='$ACCEPTOR_HOST'"
-if [ "$rcA" = "0" ] && echo "$OUTA" | grep -qx "$ACCEPTOR_HOST" \
-   && grep -qE "Accepted publickey for $USERNAME .*-CERT " "$SSHD/sshd.log"; then
-  ok "gateA: zero-setup bootstrap and certificate login returned the peer's hostname (rc=0)"
+if [ "$rcA" = "0" ] && echo "$OUTA" | grep -qx "$ACCEPTOR_HOST"; then
+  ok "gateA: shell --ssh returned the peer's hostname with the user's own key (rc=0)"
 else
   echo "-- sshA.err --"; tail -25 "$WORK/sshA.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
-  echo "-- sshd accept lines --"; grep -E "Accepted|Failed|denied" "$SSHD/sshd.log" | tail -3
-  bad "gateA: zero-setup certificate login FAILED (rc=$rcA)"
+  bad "gateA: shell --ssh FAILED (rc=$rcA)"
 fi
 
 # ===================================================================== GATE C ==
-# NOTHING INSTALLED: the bootstrap and the login wrote no per-device key; the
-# only tunlion lines are the CA trust block; and the block an older build left
-# (oldbox) was removed when `up` started.
+# Nothing written: the authorized_keys sshd reads is byte-identical after the
+# grant and the session. tunlion installs no key.
 say C
-if [ "$rcA" != "0" ]; then
-  bad "gateC: gate A did not log in, so the absence of a key block proves nothing"
-elif ! grep -q "tunlion-managed" "$AK" \
-   && grep -qx '# BEGIN tunlion-ca-trust' "$AK" \
-   && [ "$(grep -c '^cert-authority' "$AK")" = "1" ] \
-   && ! grep -qF "$(awk '{print $2}' "$WORK/oldkey.pub")" "$AK" \
-   && grep -q "removed 1 ssh key block(s) that an older build wrote: oldbox" "$WORK/up.log"; then
-  ok "gateC: no per-device key was installed, and the old block was removed at up"
+if cmp -s "$WORK/ak.before" "$AK"; then
+  ok "gateC: authorized_keys byte-identical after grant + ssh (no key installed)"
 else
-  echo "-- authorized_keys --"; cat "$AK"; echo "-- up.log (ssh) --"; grep -i "ssh\|key block" "$WORK/up.log" | head -8
-  bad "gateC: authorized_keys holds a per-device key, or the old block survived up"
+  echo "-- diff --"; diff "$WORK/ak.before" "$AK" | head -10
+  bad "gateC: authorized_keys CHANGED"
 fi
 
 # ===================================================================== GATE D ==
 # Host-key pin is REAL: the entry tunlion pinned for boxb is the sshd's own
 # host key, and a strict connect (StrictHostKeyChecking=yes, no accept-new)
-# against that known_hosts succeeds. The connect authenticates with a key this
-# gate installs for itself (test-owned, removed after), since only the HOST key
-# is under test here.
+# against that known_hosts succeeds, with the user's own key.
 say D
 KH="$DA/ssh/known_hosts"
 HOST="tunlion-boxb"
 WANT_HK=$(awk '{print $1" "$2}' "$SSHD/hostkey.pub")
 if [ -f "$KH" ] && grep "^$HOST " "$KH" | awk '{print $2" "$3}' | grep -qxF "$WANT_HK"; then
-  ssh-keygen -q -t ed25519 -f "$WORK/pinkey" -N ""
   cp "$AK" "$WORK/ak.before-d"
-  cat "$WORK/pinkey.pub" >> "$AK"
   OUTD=$(timeout 20 ssh \
-      -o IdentityFile="$WORK/pinkey" -o IdentitiesOnly=yes \
+      -o IdentityFile="$WORK/userkey" -o IdentitiesOnly=yes \
       -o UserKnownHostsFile="$KH" -o GlobalKnownHostsFile=/dev/null \
       -o HostKeyAlias="$HOST" \
       -o StrictHostKeyChecking=yes -o BatchMode=yes \

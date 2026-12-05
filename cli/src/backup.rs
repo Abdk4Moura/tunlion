@@ -51,9 +51,10 @@ pub async fn backup_cmd(
     // Build the ssh command for rsync -e.
     let peer_name = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
     let mut ssh_cmd = crate::platform::command("ssh");
+    for opt in crate::l2::NO_PROMPT_SSH_OPTS {
+        ssh_cmd.arg("-o").arg(opt);
+    }
     ssh_cmd
-        .arg("-o").arg(format!("IdentityFile={}", info.key_path.display()))
-        .arg("-o").arg("IdentitiesOnly=yes")
         .arg("-o").arg(format!("UserKnownHostsFile={}", info.known_hosts_path.display()))
         .arg("-o").arg("GlobalKnownHostsFile=/dev/null")
         .arg("-o").arg("StrictHostKeyChecking=accept-new")
@@ -96,18 +97,18 @@ pub async fn backup_cmd(
     cmd.arg(format!("{dest_token}:{dest}"));
 
     crate::ui::say(&format!("backing up {source} -> {peer}:{dest}"));
-    let status = cmd.status();
+    let status = crate::l2::status_watching_auth(&mut cmd);
     match status {
-        Ok(s) if s.success() => {
+        Ok(s) if s.code == 0 => {
             crate::ui::say("backup complete");
             Ok(())
         }
         Ok(s) => {
-            let code = s.code().unwrap_or(1);
-            if code == 255 && info.took_fast_path {
+            let code = s.code;
+            if code == 255 && info.took_fast_path && !s.auth_refused {
                 // Retry with fresh bootstrap.
                 crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
-                let retry = crate::l2::rebootstrap_peer(server, peer, relay, true).await?;
+                let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                 let mut cmd = crate::platform::command("rsync");
                 cmd.arg("-avz");
                 if dry_run { cmd.arg("--dry-run"); }
@@ -116,9 +117,10 @@ pub async fn backup_cmd(
                     cmd.arg("--exclude").arg(pattern);
                 }
                 let mut ssh_cmd = crate::platform::command("ssh");
+                for opt in crate::l2::NO_PROMPT_SSH_OPTS {
+                    ssh_cmd.arg("-o").arg(opt);
+                }
                 ssh_cmd
-                    .arg("-o").arg(format!("IdentityFile={}", retry.key_path.display()))
-                    .arg("-o").arg("IdentitiesOnly=yes")
                     .arg("-o").arg(format!("UserKnownHostsFile={}", retry.known_hosts_path.display()))
                     .arg("-o").arg("GlobalKnownHostsFile=/dev/null")
                     .arg("-o").arg("StrictHostKeyChecking=accept-new")
@@ -143,8 +145,14 @@ pub async fn backup_cmd(
                     for opt in opts.split_whitespace() { cmd.arg(opt); }
                 }
                 cmd.arg(source).arg(format!("{dest_token}:{dest}"));
-                let s = cmd.status()?;
-                std::process::exit(s.code().unwrap_or(1));
+                let s = crate::l2::status_watching_auth(&mut cmd)?;
+                if s.auth_refused {
+                    crate::ui::say(&crate::l2::own_key_refusal(peer));
+                }
+                std::process::exit(s.code);
+            }
+            if s.auth_refused {
+                crate::ui::say(&crate::l2::own_key_refusal(peer));
             }
             bail!("rsync exited with code {code}");
         }

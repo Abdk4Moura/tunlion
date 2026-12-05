@@ -27,7 +27,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only"]),
     (
         "Shell",
-        &["shell-user", "shell-program", "sshd-overlay", "ssh.cert_ttl", "gate.settle_ms"],
+        &["shell-user", "shell-program", "gate.settle_ms"],
     ),
     ("Connections", &["relay", "server", "prefer", "avoid", "only", "auto-warm", "warm-max", "warm-peers"]),
     (
@@ -878,9 +878,9 @@ mod tests {
             assert_eq!(judge_line(addr, ok, "x").0, Tone::Ok, "{ok}");
         }
         assert_eq!(judge_line(addr, "10.9.0.1", "auto").0, Tone::Warn);
-        let ttl = settings::find("ssh.cert_ttl").unwrap();
-        assert_eq!(judge_line(ttl, "30m", "1h").0, Tone::Ok);
-        assert_eq!(judge_line(ttl, "soon", "1h").0, Tone::Warn);
+        let settle = settings::find("gate.settle_ms").unwrap();
+        assert_eq!(judge_line(settle, "1500", "2000").0, Tone::Ok);
+        assert_eq!(judge_line(settle, "soon", "2000").0, Tone::Warn);
     }
 
     #[test]

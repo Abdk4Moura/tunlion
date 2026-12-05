@@ -527,26 +527,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 no_background,
             )
             .await;
-            // Mint the SSH CA key idempotently. Warn-only: init must not
-            // fail for an SSH-CA nicety, and signing fails closed later
-            // with a clear error until ssh-keygen succeeds.
-            if out.is_ok() {
-                if let Err(e) = crate::ssh_ca::ensure_ca_key(&crate::settings::config_dir()).await
-                {
-                    // The CA is an optional nicety. A non-interactive init (a
-                    // script, a CI box, a phone) must not print a cosmetic
-                    // "ssh-keygen program not found" warning after succeeding;
-                    // keep it as a debug line and let `shell --ssh` fail closed
-                    // with the real reason if anyone asks for a certificate.
-                    if ui_caps.interactive {
-                        crate::ui::say(&format!(
-                            "ssh CA not provisioned ({e}); `shell --ssh` signing will refuse until ssh-keygen succeeds (re-run init)"
-                        ));
-                    } else {
-                        crate::ui::debug(&format!("ssh CA not provisioned ({e})"));
-                    }
-                }
-            }
             out
         }
         Cmd::Setup {
@@ -1180,28 +1160,6 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             // Flags win; otherwise fall back to persistent settings.
             let shell_user = shell_user.or_else(|| settings::get_str("shell-user", None));
-            // No build installs a per-device ssh key: login is by a certificate
-            // the engine bounds. Any block an older build wrote is a login no
-            // grant bounds, so it goes before this daemon serves anything.
-            match crate::sshkeys::remove_device_blocks() {
-                Ok(gone) if !gone.is_empty() => crate::ui::say(&format!(
-                    "  removed {} ssh key block(s) that an older build wrote: {}",
-                    gone.len(),
-                    gone.join(", ")
-                )),
-                Ok(_) => {}
-                Err(e) => crate::ui::critical(&format!("  could not remove old ssh key blocks: {e}")),
-            }
-            // Arm SSH-CA sshd trust (best-effort, loud) when this device's
-            // store holds a shell grant on it: a device the engine allows a
-            // shell needs the CA lines + principals entry before cert logins
-            // can land. Never fails the command.
-            #[cfg(feature = "ssh-server")]
-            if crate::overlay::overlay_pubkey_bytes().is_ok_and(|me| {
-                filament_peerloop::access_gate::may_serve_shells(&settings::config_dir(), me)
-            }) {
-                crate::sshd::arm_ssh_ca_for_serving().await;
-            }
             let daemon = up_daemon.unwrap_or_default();
             // The environment no longer holds the key: main_inner took it
             // before the runtime started (authkey::take_from_env_before_threads).

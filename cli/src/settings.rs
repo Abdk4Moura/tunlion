@@ -255,17 +255,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
         },
         Setting {
-            key: "sshd-overlay",
-            aliases: &[],
-            store: "sshd-overlay",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "Add L3 overlay addresses to sshd ListenAddress for L3 mounts",
-        },
-        Setting {
             key: "tun-addr",
             aliases: &["overlay"],
             store: "tun-addr",
@@ -400,17 +389,6 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
         },
-        Setting {
-            key: "ssh.cert_ttl",
-            aliases: &[],
-            store: "ssh_cert_ttl",
-            kind: Kind::Str,
-            default: "1h",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_SSH_CERT_TTL"),
-            daemon: false,
-            help: "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
-        },
     ];
     R
 }
@@ -493,7 +471,7 @@ fn global_put(store: &str, value: &str) -> Result<()> {
     // not have it: this used a FIXED temp name (`config.tmp`, no pid) and never
     // fsynced, where SecretFile::write_raw suffixes the pid, fsyncs the file and
     // then the parent directory. The fixed name is what made
-    // `ssh_cert_ttl_resolves_then_clamps` fail on Windows and only on Windows,
+    // the (since removed) ssh.cert_ttl test fail on Windows and only on Windows,
     // at its SECOND `set` -- the first rename has no destination to replace, the
     // second does, and on Windows a rename onto an existing path fails outright
     // if anything still holds a handle to it (#349). Same write, one
@@ -785,7 +763,7 @@ pub(crate) fn validate_transports(raw: &str) -> Result<String> {
 
 /// The text settings whose readers only understand one shape. Each check is
 /// the reader's own grammar, so `set` refuses what the reader would silently
-/// replace with its default (or, for ssh.cert_ttl, refuse at signing time).
+/// replace with its default.
 fn check_text(key: &str, raw: &str) -> Result<()> {
     match key {
         "server" if !(raw.starts_with("http://") || raw.starts_with("https://")) => {
@@ -793,10 +771,6 @@ fn check_text(key: &str, raw: &str) -> Result<()> {
         }
         "warm-max" | "gate.settle_ms" if !raw.parse::<u64>().is_ok_and(|n| n > 0) => {
             bail!("'{key}' expects a whole number above 0")
-        }
-        "ssh.cert_ttl" => {
-            filament_peerloop::ssh_ca::parse_ttl_secs(raw)
-                .map_err(|_| anyhow::anyhow!("'ssh.cert_ttl' expects seconds or a duration like 30m, 1h, 1d"))?;
         }
         // The words ui.rs reads; anything else silently meant `info`.
         "verbosity" if !VERBOSITY_WORDS.contains(&raw.to_ascii_lowercase().as_str()) => {
@@ -1581,9 +1555,9 @@ mod tests {
     #[test]
     fn repeated_set_is_visible_to_the_next_read() {
         with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            for want in ["30m", "2h", "45m", "1h", "90m"] {
-                set("ssh.cert_ttl", want, None).unwrap();
+            let s = find("gate.settle_ms").expect("registered");
+            for want in ["1500", "2500", "1800", "2000", "900"] {
+                set("gate.settle_ms", want, None).unwrap();
                 let (got, _) = resolve(s, None);
                 assert_eq!(
                     got, want,
@@ -1591,24 +1565,6 @@ mod tests {
                      wrote {want}, read back {got}"
                 );
             }
-        });
-    }
-
-    #[test]
-    fn ssh_cert_ttl_resolves_then_clamps() {
-        // Registry level: the key exists with a 1h default; the clamp lives
-        // in ssh_ca::parse_ttl_secs (unit-covered there). This pins the
-        // handoff: what resolve() yields must parse, and 48h must clamp.
-        with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            assert_eq!(resolve(s, None).0, "1h");
-            set("ssh.cert_ttl", "48h", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(raw, "48h");
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 86_400);
-            set("ssh.cert_ttl", "30m", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 1800);
         });
     }
 

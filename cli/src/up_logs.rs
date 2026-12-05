@@ -15,7 +15,7 @@
 use crate::{
     ServiceManager, daemon_alive, detach_up, direct, dlog, drop_dir,
     install_system_service, platform, recv_cmd,
-    service_manager_for_pid, settings, shell_root_note, sshkeys, subnet_forward,
+    service_manager_for_pid, settings, shell_root_note, subnet_forward,
     ui, write_pidfile,
 };
 use anyhow::{Result, bail};

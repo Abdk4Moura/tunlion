@@ -307,8 +307,9 @@ pub async fn mount_cmd(
     // Build the sshfs command.
     let build_sshfs = |info: &crate::l2::PeerSshInfo, use_l3: bool| -> std::process::Command {
         let mut cmd = crate::platform::command("sshfs");
-        cmd.arg("-o").arg(format!("IdentityFile={}", info.key_path.display()));
-        cmd.arg("-o").arg("IdentitiesOnly=yes");
+        for opt in crate::l2::NO_PROMPT_SSH_OPTS {
+            cmd.arg("-o").arg(opt);
+        }
         cmd.arg("-o").arg(format!("UserKnownHostsFile={}", info.known_hosts_path.display()));
         cmd.arg("-o").arg("GlobalKnownHostsFile=/dev/null");
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
@@ -350,27 +351,33 @@ pub async fn mount_cmd(
 
     // In foreground mode, run sshfs and wait. In background mode, spawn and track.
     if foreground {
-        let status = cmd.status();
+        let status = crate::l2::status_watching_auth(&mut cmd);
         match status {
-            Ok(s) if s.success() => {
+            Ok(s) if s.code == 0 => {
                 if let Some(g) = mp_guard.as_mut() { g.disarm(); }
                 crate::ui::say(&format!("mounted {peer}:{remote_path} at {local_path}"));
                 crate::ui::say(&format!("  unmount with: tunlion mount --off {local_path}"));
                 Ok(())
             }
             Ok(s) => {
-                let code = s.code().unwrap_or(1);
-                if code == 255 && info.took_fast_path {
+                let code = s.code;
+                if code == 255 && info.took_fast_path && !s.auth_refused {
                     crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
-                    let retry = crate::l2::rebootstrap_peer(server, peer, relay, true).await?;
+                    let retry = crate::l2::rebootstrap_peer(server, peer, relay).await?;
                     let mut cmd = build_sshfs(&retry, true);
                     cmd.arg(&local_path);
                     if read_only { cmd.arg("-o").arg("ro"); }
                     if let Some(opts) = &extra_opts {
                         for opt in opts.split(',') { cmd.arg("-o").arg(opt.trim()); }
                     }
-                    let s = cmd.status()?;
-                    std::process::exit(s.code().unwrap_or(1));
+                    let s = crate::l2::status_watching_auth(&mut cmd)?;
+                    if s.auth_refused {
+                        crate::ui::say(&crate::l2::own_key_refusal(peer));
+                    }
+                    std::process::exit(s.code);
+                }
+                if s.auth_refused {
+                    crate::ui::say(&crate::l2::own_key_refusal(peer));
                 }
                 bail!("sshfs exited with code {code}");
             }

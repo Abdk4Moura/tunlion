@@ -1615,7 +1615,6 @@ fn set_with_piped_streams_keeps_the_scripted_contract() {
             "TUNLION_AUTO_PROXY",
             "TUNLION_LOG",
             "TUNLION_GATE_SETTLE_MS",
-            "TUNLION_SSH_CERT_TTL",
             "TUNLION_NONINTERACTIVE",
         ] {
             cmd.env_remove(var);

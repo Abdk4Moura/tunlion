@@ -47,31 +47,14 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     // 2. Confirm (destructive). ui_caps.confirm honors the global -y/--yes and
     //    REFUSES from a non-TTY without it, exactly the required behavior.
     ui_caps.confirm(
-        "wipe ALL local tunlion state (identity, devices, caps, managed ssh keys) on this machine",
+        "wipe ALL local tunlion state (identity, devices, caps, ssh host-key pins) on this machine",
     )?;
 
     let cfg = crate::settings::config_dir();
     let mut wiped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    // 3. Strip every per-device authorized_keys block an older build wrote.
-    //    Only the delimited `# BEGIN/END tunlion-managed <device>` blocks are
-    //    removed; everything else in authorized_keys is preserved verbatim.
-    let ak_path = crate::sshkeys::authorized_keys_path();
-    match crate::sshkeys::remove_device_blocks() {
-        Ok(stripped) if !stripped.is_empty() => wiped.push(format!(
-            "managed authorized_keys blocks: {}  ({})",
-            stripped.join(", "),
-            ak_path.display()
-        )),
-        Ok(_) => {}
-        Err(e) => failed.push(format!(
-            "managed authorized_keys blocks ({}): could not rewrite the file: {e}",
-            ak_path.display()
-        )),
-    }
-
-    // 4. Remove tunlion's own state files (RESET_STATE). Every failure is
+    // 3. Remove tunlion's own state files (RESET_STATE). Every failure is
     //    collected and reported: a reset that silently leaves state behind
     //    must not call itself a clean slate.
     let outcome = reset_state_in(&cfg, &reset_remove);
@@ -175,9 +158,9 @@ pub(crate) const RESET_STATE: &[(&str, &str)] = &[
     ("down.marker", "last `tunlion down` marker"),
     ("control.sock", "daemon control socket"),
     ("mount-profiles", "saved mount profiles"),
-    // Managed ssh material (private key, known_hosts pins, bootstrap cache, the
-    // ssh CA key) lives under {config}/ssh, distinct from the user's ~/.ssh.
-    ("ssh", "managed ssh material (key, known_hosts, cache, CA)"),
+    // tunlion's ssh material (known_hosts pins, bootstrap cache) lives under
+    // {config}/ssh, distinct from the user's ~/.ssh.
+    ("ssh", "ssh host-key pins and bootstrap cache"),
     ("permissions-migration", "permissions migration stamp"),
     ("identity.lock", "identity lock file"),
     ("devices.json.lock", "device store lock file"),

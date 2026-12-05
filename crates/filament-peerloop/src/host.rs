@@ -232,15 +232,15 @@ pub enum StorageFailure {
     Permission,
 }
 
-/// How to reach a peer with sshfs, as the host resolved it: managed key paths,
-/// the bootstrap result and the optional L3 destination. The mount handler owns
+/// How to reach a peer with sshfs, as the host resolved it: the pinned host
+/// keys, the bootstrap result and the optional L3 destination. sshfs
+/// authenticates with the user's own ssh keys; tunlion installs none. The mount handler owns
 /// the argv; this is only the machine's answer about where the peer is.
 #[derive(Clone, Debug)]
 pub struct MountTransport {
     pub login: String,
     pub host: String,
     pub rport: u16,
-    pub key_path: PathBuf,
     pub known_hosts_path: PathBuf,
     /// `login@<device>.<mesh>` when an L3 path is proven reachable; `None` falls back
     /// to the L2 ProxyCommand.
@@ -493,7 +493,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn remove_mount(&self, _local: &str) -> Result<(), String> {
         Err("this host does not support mounts".to_string())
     }
-    /// Resolve everything sshfs needs to reach `peer` (managed key, pinned host
+    /// Resolve everything sshfs needs to reach `peer` (pinned host
     /// key, bootstrap/cache, optional L3 destination).
     ///
     /// HOST-BOUND: this establishes/uses a peer link and reads the key store.
