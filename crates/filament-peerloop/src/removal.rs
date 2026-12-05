@@ -15,7 +15,7 @@
 //!   under the name still holds the planned key before touching it, so a reused
 //!   petname cannot be used to remove a different device.
 //! * **revocation first.** Forget writes the `revoked-keys.json` block before
-//!   it revokes grants, removes the SSH key hook or removes the record. If the
+//!   it removes the record. If the
 //!   process stops halfway, the refusal is already durable and the remaining
 //!   state is still there to retry.
 //! * **fail closed.** A missing store is empty, but an existing store that
@@ -32,10 +32,8 @@
 //! be told *why* on its next open. Restore lifts the key block and the
 //! `certRevoked` marker; it does not restore a record that a forget removed.
 //!
-//! The host-specific SSH key hook is injected by the caller: this crate does not
-//! know where a client keeps its `authorized_keys`. A client that has no such
-//! hook passes a no-op closure, which is honest: this service then claims only
-//! the stores it wrote.
+//! tunlion keeps no ssh keys on any machine, so a removal has nothing in the
+//! system ssh setup to take back: it claims only the stores it wrote.
 
 use crate::recv::store::{keep_backup, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
 use anyhow::{bail, Context, Result};
@@ -49,10 +47,10 @@ pub use crate::recv::store::KEY_REVOCATIONS_FILE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovalMode {
     /// Drop the record and keep the device's key refused until its certificate
-    /// could no longer pass anyway. Revokes grants and the managed SSH key too.
+    /// could no longer pass anyway.
     Forget,
-    /// Revoke the certificate in place: keep the record, its grants and the
-    /// managed SSH key. Live links stay up to carry the refusal.
+    /// Revoke the certificate in place: keep the record and its grants. Live
+    /// links stay up to carry the refusal.
     CutOff,
     /// Lift the local refusal: clear `certRevoked` and the key block.
     Restore,
@@ -553,35 +551,21 @@ impl DeviceStore {
     /// 1. preflight every store the plan touches (damage is refused before any
     ///    write);
     /// 2. Forget: write the key block;
-    /// 3. Forget: call the injected SSH-key hook;
-    /// 4. the record step LAST (remove for Forget, mark/clear `certRevoked`
+    /// 3. the record step LAST (remove for Forget, mark/clear `certRevoked`
     ///    for CutOff/Restore).
-    ///
-    /// `remove_ssh_key` is host policy: the
-    /// caller supplies the hook, and a client with no managed `authorized_keys`
-    /// passes a no-op.
-    pub fn apply_removal<F>(
-        &self,
-        plan: &RemovalPlan,
-        remove_ssh_key: F,
-    ) -> Result<RemovalReceipt>
-    where
-        F: FnOnce(&str) -> Result<()>,
-    {
-        self.apply_removal_with(plan, remove_ssh_key, remove_record_last)
+    pub fn apply_removal(&self, plan: &RemovalPlan) -> Result<RemovalReceipt> {
+        self.apply_removal_with(plan, remove_record_last)
     }
 
     /// [`apply_removal`] with the record-writing step injectable, so the
     /// crash-order test can fail the LAST write and prove the refusal is
     /// already durable. Production always passes [`remove_record_last`].
-    fn apply_removal_with<F, W>(
+    fn apply_removal_with<W>(
         &self,
         plan: &RemovalPlan,
-        remove_ssh_key: F,
         mut record_writer: W,
     ) -> Result<RemovalReceipt>
     where
-        F: FnOnce(&str) -> Result<()>,
         W: FnMut(&DeviceStore, &RemovalPlan) -> Result<bool>,
     {
         if plan.mode != RemovalMode::Restore && plan.name.is_empty() {
@@ -635,13 +619,6 @@ impl DeviceStore {
         } else {
             Vec::new()
         };
-
-        if plan.mode == RemovalMode::Forget {
-            // The hook is host policy, but its POSITION is the service's: the
-            // key that a managed shell key represents is already refused by
-            // the block above, and the record is still present if this fails.
-            remove_ssh_key(&plan.name)?;
-        }
 
         let record_removed = match plan.mode {
             RemovalMode::Forget => record_writer(self, plan)?,
@@ -770,7 +747,6 @@ mod tests {
         let receipt = store
             .apply_removal_with(
                 &plan,
-                |_| Ok(()),
                 |store, plan| {
                     // The LAST step must see the refusal already on disk.
                     let entries = key_entries(root.path());
@@ -808,7 +784,7 @@ mod tests {
         );
 
         let error = store
-            .apply_removal_with(&plan, |_| Ok(()), |_, _| {
+            .apply_removal_with(&plan, |_, _| {
                 anyhow::bail!("simulated record-write crash")
             })
             .unwrap_err();
@@ -824,7 +800,7 @@ mod tests {
         );
 
         // The same plan retried after the writer is healthy completes.
-        let receipt = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert!(receipt.record_removed);
         assert!(read_devices(root.path()).is_empty());
     }
@@ -843,9 +819,9 @@ mod tests {
             RemovalMode::Forget,
             100,
         );
-        let first = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let first = store.apply_removal(&plan).unwrap();
         assert!(first.record_removed);
-        let second = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let second = store.apply_removal(&plan).unwrap();
         assert!(!second.record_removed, "the record step is a no-op");
         assert!(second.key_block_written, "the refusal is still written");
         assert!(key_revocation_in_force(
@@ -872,7 +848,7 @@ mod tests {
             100,
         );
         let receipt = store
-            .apply_removal(&plan, |_| Ok(()))
+            .apply_removal(&plan)
             .unwrap();
 
         assert!(!receipt.record_removed);
@@ -910,7 +886,7 @@ mod tests {
             RemovalMode::Restore,
             100,
         );
-        let first = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let first = store.apply_removal(&plan).unwrap();
         assert_eq!(first.mode, RemovalMode::Restore);
         assert_eq!(first.key_blocks_lifted.len(), 1);
         assert_eq!(first.key_blocks_lifted[0].name, "beta");
@@ -922,7 +898,7 @@ mod tests {
         assert!(records[0]["principalState"].is_null());
 
         // Second apply: no block, already unrevoked, still a success.
-        let second = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let second = store.apply_removal(&plan).unwrap();
         assert!(second.key_blocks_lifted.is_empty());
         assert_eq!(second.sessions, SessionsSummary::NotTouched);
         assert!(!second.record_removed);
@@ -947,7 +923,7 @@ mod tests {
 
         // The petname is freed and taken by a different device key.
         write_devices(root.path(), &[record("beta", &new_cert, false)]);
-        let error = store.apply_removal(&plan, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("no longer holds the planned key"), "{error}");
         let records = read_devices(root.path());
         assert_eq!(records.len(), 1);
@@ -979,7 +955,7 @@ mod tests {
             RemovalMode::Forget,
             100,
         );
-        let error = store.apply_removal(&plan, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("devices.json"), "{error}");
         assert_eq!(
             std::fs::read_to_string(root.path().join("devices.json")).unwrap(),
@@ -998,7 +974,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
-        let error = store.apply_removal(&plan, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("revoked-keys.json"), "{error}");
         assert_eq!(read_devices(root.path()).len(), 1);
     }
@@ -1020,7 +996,7 @@ mod tests {
             100,
         );
         assert!(!plan.write_key_block);
-        let receipt = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert!(receipt.record_removed);
         assert!(!receipt.key_block_written);
         assert_eq!(receipt.refused_until, None);
@@ -1045,11 +1021,11 @@ mod tests {
         )
         .unwrap();
         let plan = plan_restore_by_name("beta", 100);
-        let receipt = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert_eq!(receipt.key_blocks_lifted.len(), 1);
         assert!(key_entries(root.path()).is_empty());
         // Idempotent: a second lift is a successful no-op.
-        let again = store.apply_removal(&plan, |_| Ok(())).unwrap();
+        let again = store.apply_removal(&plan).unwrap();
         assert!(again.key_blocks_lifted.is_empty());
     }
 

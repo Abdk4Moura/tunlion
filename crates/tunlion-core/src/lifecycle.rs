@@ -191,7 +191,7 @@ impl Core {
             None => plan_restore_by_name(name, now),
         };
         let receipt = store
-            .apply_removal(&plan, |_| Ok(()))
+            .apply_removal(&plan)
             .map_err(crate::store_err)?;
         Ok(receipt.into())
     }

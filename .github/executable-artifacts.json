@@ -633,7 +633,6 @@
         "cli/tests/scripting-contract-gates.sh",
         "cli/tests/send-warm-gates.sh",
         "cli/tests/shell-gates.sh",
-        "cli/tests/ssh-ca-gates.sh",
         "cli/tests/ssh-gates.sh",
         "cli/tests/state-ux-gates.sh",
         "cli/tests/transport-gates.sh"
