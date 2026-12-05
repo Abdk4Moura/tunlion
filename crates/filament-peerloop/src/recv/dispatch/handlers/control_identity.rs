@@ -305,7 +305,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (link.identity_binding == cap::BindingStrength::Proven)
+            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
                 .then_some(link.identity_device_pub)
                 .flatten();
             match proven {

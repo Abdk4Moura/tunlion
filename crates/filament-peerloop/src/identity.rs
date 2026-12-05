@@ -145,14 +145,29 @@ pub fn name_paired_link(link: &mut Link, name: &str, view: Option<&crate::conn::
     link.principal_kind = PrincipalKind::OwnerDevice;
 }
 
+/// The pair proof for the record `name` (secret `secret`) verified on
+/// `link`: mark it pair-trusted, name it (see [`name_paired_link`]) and
+/// resolve its identity from the record. What `on_pair_proof` does with a
+/// verified proof.
+pub fn admit_pair_proof(
+    link: &mut Link,
+    name: &str,
+    secret: &str,
+    view: Option<&crate::conn::StoreView>,
+) {
+    link.trusted = true;
+    name_paired_link(link, name, view);
+    link.expected_secret = Some((name.to_string(), secret.to_string()));
+    resolve_peer_identity_in(link, view);
+}
+
 /// The binding a gate may decide on for `link`. A possession proof binds a
-/// key to a link, but on a link nothing else authenticates (no pair proof, no
-/// verified name, no fleet admission) the proof alone does not stand for a
-/// device of this owner: it is reported as Inferred, so it never feeds the
-/// same-owner defaults. The key still binds revocation and cuts. Pure.
+/// key to a link, but on a link that is neither named by a record nor
+/// fleet-admitted the proof alone does not stand for a device of this owner:
+/// it is reported as Inferred, so it never feeds the same-owner defaults. The
+/// key still binds revocation and cuts. Pure.
 pub fn gate_binding(link: &Link) -> BindingStrength {
-    let authenticated = link.trusted
-        || link.verified_name.is_some()
+    let authenticated = link.verified_name.is_some()
         || matches!(link.principal_kind, PrincipalKind::FleetSibling);
     match link.identity_binding {
         BindingStrength::Proven if !authenticated => BindingStrength::Inferred,

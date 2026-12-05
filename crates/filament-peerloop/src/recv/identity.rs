@@ -868,13 +868,11 @@ mod tests {
             (conn, far)
         }
 
-        /// The pair proof for `NAME` verified on link `PID`: what
-        /// `on_pair_proof` does with it.
+        /// The pair proof for `NAME` verified on link `PID`, through the
+        /// function `on_pair_proof` calls.
         fn pair_proof(conn: &mut Conn) {
             let l = conn.link_mut(PID).unwrap();
-            l.trusted = true;
-            crate::identity::name_paired_link(l, NAME, None);
-            crate::identity::resolve_peer_identity(l);
+            crate::identity::admit_pair_proof(l, NAME, &"ab".repeat(32), None);
         }
 
         /// Handle `dev`'s answer to a fresh challenge on link `PID`.
