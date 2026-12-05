@@ -510,6 +510,10 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   - Only a device enrolled with owner proof, and not cut, may record a
     redemption. Its membership is checked, not assumed. Records from a recorder
     that is later cut stop counting.
+  - So freezing or removing a device that recorded redemptions cuts every
+    device whose redemption it recorded, for example the device that records
+    the CI leases' redemptions. Recovery is enrolling those devices again with
+    a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
 - **Use counts** are settled by recorder time, never by an order an attacker
