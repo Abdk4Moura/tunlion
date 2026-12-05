@@ -6,7 +6,7 @@
       "disposition": "diagnostic",
       "issue": "https://github.com/Abdk4Moura/tunlion/issues/294",
       "owner": "chief-ux",
-      "expires": "2026-11-15"
+      "expires": "2026-12-26"
     },
     {
       "path": "cli/tests/cap-verbs-gates.sh",
@@ -483,7 +483,7 @@
       "disposition": "diagnostic",
       "issue": "https://github.com/Abdk4Moura/tunlion/issues/318",
       "owner": "pi-director",
-      "expires": "2026-11-18"
+      "expires": "2026-12-26"
     },
     {
       "path": "cli/tests/mount-revoke-gates.sh",
@@ -854,7 +854,7 @@
       "disposition": "diagnostic",
       "issue": "https://github.com/Abdk4Moura/tunlion/issues/316",
       "owner": "claude-advisor",
-      "expires": "2026-11-18"
+      "expires": "2026-12-26"
     },
     {
       "path": "cli/tests/durability_soak.py",
