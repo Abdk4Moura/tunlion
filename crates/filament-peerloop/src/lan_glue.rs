@@ -306,14 +306,15 @@ pub fn admit_unverified(held: &[(String, IpAddr, Instant)], from: IpAddr) -> Unv
 }
 
 /// A LAN link that only the fleet secret opened and whose fleet-hello has not
-/// verified: no pair-device binding, not pair-proven, and no certificate
-/// proven on it (`admit_fleet` never ran). A verified sibling whose record
-/// could not be written has no name, and is still verified. Pure.
+/// verified: no pair-device binding, not pair-proven, and not admitted as a
+/// sibling (`admit_fleet` never ran). A key proven on it by possession alone
+/// does not verify it. A verified sibling whose record could not be written
+/// has no name, and is still verified. Pure.
 pub fn is_unverified_lan_fleet(link: &crate::conn::Link) -> bool {
     link.direct_route == lan::ROUTE_LAN
         && link.lan_binding.as_ref().is_some_and(|b| b.device.is_none())
         && !link.trusted
-        && link.identity_binding != filament_cap::capability::BindingStrength::Proven
+        && !link.fleet_admitted()
 }
 
 /// Such a link that has had `LAN_FLEET_VERIFY_DEADLINE` to verify. Pure.
@@ -325,7 +326,7 @@ pub fn lan_fleet_overdue(link: &crate::conn::Link, now: Instant) -> bool {
 }
 
 /// The unverified fleet-keyed LAN links held now, for [`admit_unverified`].
-fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
+pub(crate) fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
     conn.links
         .iter()
         .filter(|(_, l)| is_unverified_lan_fleet(l))
