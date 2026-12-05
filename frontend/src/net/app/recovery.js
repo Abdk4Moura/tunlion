@@ -45,15 +45,35 @@ export function decideStuckRecovery({ attempts, visible, secondWindUsed, maxRetr
 // tag). An ANSWER from a different tag than the one this link negotiated with
 // means the far end rebuilt its peer connection: its DTLS endpoint is new, so
 // no renegotiation of this one can reach it. Rebuild a fresh link instead.
-//   recorded  the tag this link last accepted (null before the first)
-//   incoming  the description's tag (non-numbers are untagged peers)
-//   type      'offer' | 'answer'
+// Only an answer to an offer this link has outstanding counts: a stray answer
+// on a stable link is not evidence of anything.
+// An OFFER under a new tag (the peer rebuilt and is the offerer) is recorded
+// and applied as usual: a new DTLS fingerprint in a renegotiation makes the
+// browser set up a new DTLS transport on this connection, and if that fails
+// the link fails into the ordinary stuck/rebuild path.
+//   recorded        the tag this link last accepted (null before the first)
+//   incoming        the description's tag (non-numbers are untagged peers)
+//   type            'offer' | 'answer'
+//   signalingState  this connection's RTCPeerConnection.signalingState
 // Returns { action }: 'record' (accept, remember incoming), 'keep' (accept,
 // nothing to remember), or 'rotated' (drop this link, build a fresh one).
-export function decideRemotePc({ recorded, incoming, type }) {
+export function decideRemotePc({ recorded, incoming, type, signalingState }) {
   if (typeof incoming !== 'number') return { action: 'keep' }
-  if (type === 'answer' && recorded !== null && incoming !== recorded) return { action: 'rotated' }
+  if (type === 'answer' && signalingState === 'have-local-offer' && recorded !== null && incoming !== recorded) {
+    return { action: 'rotated' }
+  }
   return { action: 'record' }
+}
+
+// Rotation rebuilds are budgeted: a peer that keeps answering from a new
+// connection (a bug on its side) must not drive an endless rebuild loop.
+// More than `max` rotations inside `windowMs` falls into the stuck path, which
+// has its own retry budget and terminal failure.
+//   recent  timestamps (ms) of this peer's earlier rotations
+// Returns { action: 'rebuild' | 'stuck', recent } (recent pruned, now added).
+export function decideRotation({ recent, now, windowMs = 60000, max = 2 }) {
+  const kept = recent.filter((t) => now - t < windowMs).concat(now)
+  return { action: kept.length > max ? 'stuck' : 'rebuild', recent: kept }
 }
 
 // M3/#13: on a "we may be on a new network now" recovery pass, which links to

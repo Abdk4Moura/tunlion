@@ -3,7 +3,7 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -13,11 +13,19 @@ const eq = (label, got, want) => {
 }
 
 // --- decideRemotePc: an answer from a rebuilt remote connection rebuilds the link ---
-eq('first tagged answer → record', decideRemotePc({ recorded: null, incoming: 7, type: 'answer' }), { action: 'record' })
-eq('same tag answer (ICE restart) → record', decideRemotePc({ recorded: 7, incoming: 7, type: 'answer' }), { action: 'record' })
-eq('new tag answer → rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer' }), { action: 'rotated' })
-eq('new tag offer → record (the glare/offer path owns offers)', decideRemotePc({ recorded: 7, incoming: 8, type: 'offer' }), { action: 'record' })
-eq('untagged peer → keep', decideRemotePc({ recorded: 7, incoming: undefined, type: 'answer' }), { action: 'keep' })
+const HLO = 'have-local-offer'
+eq('first tagged answer → record', decideRemotePc({ recorded: null, incoming: 7, type: 'answer', signalingState: HLO }), { action: 'record' })
+eq('same tag answer (ICE restart) → record', decideRemotePc({ recorded: 7, incoming: 7, type: 'answer', signalingState: HLO }), { action: 'record' })
+eq('new tag answer to our offer → rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer', signalingState: HLO }), { action: 'rotated' })
+eq('new tag answer on a stable link (stray) → not rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer', signalingState: 'stable' }), { action: 'record' })
+eq('new tag offer → record (applied as a renegotiation)', decideRemotePc({ recorded: 7, incoming: 8, type: 'offer', signalingState: 'stable' }), { action: 'record' })
+eq('untagged peer → keep', decideRemotePc({ recorded: 7, incoming: undefined, type: 'answer', signalingState: HLO }), { action: 'keep' })
+
+// --- decideRotation: a budget on rotation rebuilds ---
+eq('first rotation → rebuild', decideRotation({ recent: [], now: 1000 }), { action: 'rebuild', recent: [1000] })
+eq('second inside the window → rebuild', decideRotation({ recent: [1000], now: 5000 }), { action: 'rebuild', recent: [1000, 5000] })
+eq('third inside the window → stuck', decideRotation({ recent: [1000, 5000], now: 9000 }).action, 'stuck')
+eq('old rotations age out → rebuild', decideRotation({ recent: [1000, 5000], now: 70000 }), { action: 'rebuild', recent: [70000] })
 
 // --- decideStallEscalation: bounded at-most-once relay escalation ---
 eq('non-persistent → ignore',

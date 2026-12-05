@@ -608,7 +608,12 @@ export class PeerLink {
         description.type === 'offer' && (this._makingOffer || this.pc.signalingState !== 'stable')
       this._ignoreOffer = !this.polite && collision
       if (this._ignoreOffer) return // impolite peer keeps its own offer
-      const origin = decideRemotePc({ recorded: this._remotePc, incoming: data.pc, type: description.type })
+      const origin = decideRemotePc({
+        recorded: this._remotePc,
+        incoming: data.pc,
+        type: description.type,
+        signalingState: this.pc.signalingState,
+      })
       if (origin.action === 'rotated') {
         rlog.info('peer answered from a rebuilt connection, rebuilding this link', this.id.slice(-6))
         linkdiag.record('action', { what: 'rebuild', reason: 'remote-pc-rotated' }, this._diagMeta())

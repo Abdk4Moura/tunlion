@@ -34,6 +34,17 @@
 # asserts the bytes, that the prober never restarted ICE under the transfer
 # (it waits for idle), and that a forced restart reached the CLI (a second ICE
 # gathering round after connect): a restart that happens is survived.
+#   C10 tcp     browser shell on a CLI `up` (desktop width)   ICE restarts, shell open
+#   C11 tcp     the same at phone width (Pixel 7 emulation)
+#
+# C10/C11: the CLI (in the ns) mints a pairing code through the interactive
+# `tunlion add` picker (driven in a pty), the browser redeems it as a
+# remembered device, the CLI grants it the shell and runs `tunlion up`, and the
+# browser opens a web shell over the TURN/TCP relay. With the prober due at
+# 1.5 s, the browser restarts ICE twice with the shell open; after each, a
+# command must answer from the SAME shell session (a variable set before the
+# restarts), the prober must not have restarted ICE, and the CLI must not have
+# rebuilt the link.
 #
 # Requires: passwordless sudo, ip, iptables, python3, getent, node with
 # playwright + chromium (cli/tests: npm ci && npx playwright install chromium).
@@ -50,7 +61,7 @@ BIN="${TUNLION_BIN:?set TUNLION_BIN to the tunlion binary under test}"
 SERVER="${TUNLION_SERVER:-https://api.tunlion.autumated.com}"
 APP="${TUNLION_APP:-https://tunlion.autumated.com}"
 K="${TURN_GATE_K:-3}"
-CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9}"
+CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11}"
 APP_DIST="${TURN_GATE_APP_DIST:-}"
 RESTART_MIB="${RESTART_MIB:-80}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/turn-stream.XXXXXX")"
@@ -72,8 +83,17 @@ NS="tsg${SUF}"
 H_IF="tsh${SUF}"
 N_IF="tsn${SUF}"
 PIDS=()
+# Everything still running in the namespace (a `sudo -u` wrapper's pid is not
+# the process it started).
+ns_kill_all() {
+  local p
+  for p in $(run_root ip netns pids "$NS" 2>/dev/null); do run_root kill "$p" 2>/dev/null || true; done
+  sleep 1
+  for p in $(run_root ip netns pids "$NS" 2>/dev/null); do run_root kill -9 "$p" 2>/dev/null || true; done
+}
 cleanup() {
   local p
+  ns_kill_all
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
   run_root iptables -D FORWARD -i "$H_IF" -j ACCEPT 2>/dev/null || true
   run_root iptables -D FORWARD -o "$H_IF" -j ACCEPT 2>/dev/null || true
@@ -180,6 +200,33 @@ counter() {
 }
 counters_dump() { nsx iptables -L OUTPUT -v -n -x >"$1"; }
 
+
+# A pty driver for the interactive `tunlion add` picker (C10/C11): PTY_KEYS is
+# a '|'-separated list of TEXT=>KEY steps, each sent once TEXT is on screen.
+cat >"$WORK/ptydrive.py" <<'PY'
+import os, pty, re, select, sys, time
+log = open(sys.argv[1], 'wb'); cmd = sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+steps = [x.split('=>', 1) for x in os.environ.get('PTY_KEYS', '').split('|') if x]
+strip = lambda b: re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', b)
+screen, t0, i = b'', time.time(), 0
+while time.time() - t0 < float(os.environ.get('PTY_BOUND', '120')):
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            b = os.read(fd, 65536)
+        except OSError:
+            break
+        if not b:
+            break
+        log.write(b); log.flush(); screen += b
+    if i < len(steps) and steps[i][0].encode() in strip(screen):
+        time.sleep(0.5); os.write(fd, steps[i][1].encode()); screen = b''; i += 1
+PY
+
+want_cell() { case " $CELLS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 want_any() { local c; for c in "$@"; do want_cell "$c" && return 0; done; return 1; }
 
 # ----------------------------------------------------------------- identities
@@ -293,7 +340,6 @@ browser_cell() {
   else bad "$cell: sender route '$route' does not match /$want/" "$cell"; fi
 }
 
-want_cell() { case " $CELLS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 assert_blocked_udp_tcp() { # cell: UDP was tried and dropped; TCP TURN carried it; TLS never dialled
   local c="$1"
@@ -351,8 +397,72 @@ restart_cell() {
   if [ "$regather" -gt 0 ]; then ok "$cell: a restart reached the CLI's ICE agent ($regather gathering round(s)) and the transfer survived it"
   else bad "$cell: no restart reached the CLI's ICE agent, the restart path was not exercised" "$cell"; fi
 }
+# shell_cell CELL FORM: see C10/C11 above.
+shell_cell() {
+  local cell="$1" form="$2"
+  say "$cell: browser shell ($form) on a CLI \`up\` (ns, tcp), ICE restarts with the shell open"
+  firewall tcp
+  local P="$WORK/home-shell-$cell" D="$WORK/rdv-$cell"
+  rm -rf "$D"; mkdir -p "$D"
+  mkid "$P" "turn-gate-shell-$cell"
+  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_BROWSER_TRACE=1 \
+      node turn-stream-shell.cjs "$APP/?test=1&upgradefirstms=1500" "$D" "$form" ) >"$EVID/$cell-browser.log" 2>&1 &
+  local bpid=$!; PIDS+=("$bpid")
+  # `add` in a pty: 2 = someone else's device (a standing pairing); after the
+  # pairing, 2 = do not install a background service.
+  nsx sudo -n -u "$ME" env HOME="$P" TUNLION_CONFIG_DIR="$P" TERM=xterm-256color \
+    PTY_KEYS='1-3 pick=>2|1-2 pick=>2' PTY_BOUND=150 \
+    python3 "$WORK/ptydrive.py" "$EVID/$cell-add.raw" "$BIN" --server "$SERVER" add &
+  local apid=$!; PIDS+=("$apid")
+  local code="" i
+  for i in $(seq 1 120); do
+    code=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$EVID/$cell-add.raw" 2>/dev/null | grep -oiE '\b[a-z]+-[a-z]+-[0-9]{2,}\b' | head -1)
+    [ -n "$code" ] && break; sleep 0.5
+  done
+  printf '%s' "$code" >"$D/code"
+  note "pairing code minted: ${code:-none}"
+  for i in $(seq 1 240); do [ -f "$D/paired" ] && break; kill -0 "$bpid" 2>/dev/null || break; sleep 0.5; done
+  wait_bounded "$apid" 60 >/dev/null
+  local dev
+  dev=$(env HOME="$P" TUNLION_CONFIG_DIR="$P" "$BIN" devices --json 2>/dev/null \
+    | python3 -c 'import json,sys; L=json.load(sys.stdin)["data"]["devices"]; print(L[0]["name"] if L else "")' 2>/dev/null)
+  note "paired browser device: ${dev:-none}"
+  if [ -n "$dev" ]; then
+    env HOME="$P" TUNLION_CONFIG_DIR="$P" "$BIN" grant "$dev" shell >"$EVID/$cell-grant.log" 2>&1
+    nsx sudo -n -u "$ME" env HOME="$P" TUNLION_CONFIG_DIR="$P" TUNLION_NONINTERACTIVE=1 \
+      "$BIN" --server "$SERVER" up -vv </dev/null >"$EVID/$cell-up.out" 2>"$EVID/$cell-up.err" &
+    PIDS+=("$!"); local upid=$!
+  fi
+  wait_bounded "$bpid" 300; local brc=$?
+  # Read the CLI's log before stopping it: the link drops when the browser goes.
+  cp "$EVID/$cell-up.err" "$EVID/$cell-up.at-end.err" 2>/dev/null
+  ns_kill_all
+  counters_dump "$EVID/$cell-counters.txt"
+  local res; res="$(grep -h '^RESULT ' "$EVID/$cell-browser.log" | tail -1)"
+  local probed builds route
+  # Prober restarts once the shell is open (before it, an idle link may probe).
+  probed=$(sed -n '/^\[pw\] shell opened/,$p' "$EVID/$cell-browser.log" | grep -c 'upgrade probe: restartIce')
+  builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-up.at-end.err" 2>/dev/null)
+  route=$(route_of "$EVID/$cell-up.at-end.err")
+  note "browser rc=$brc ${res:-none}"
+  note "CLI: $route, link builds=$builds; prober restarts=$probed; counters: udpdrop=$(counter udpdrop) tcp=$(counter tcp:)"
+  if printf '%s' "$res" | grep -q 'shell=ok restarts=2 survived=2 same_session=true'; then
+    ok "$cell: the web shell kept answering, same session, across 2 forced ICE restarts"
+  else bad "$cell: the web shell did not survive the forced restarts (${res:-no result})" "$cell"; fi
+  if printf '%s' "$res" | grep -q 'relay_badge=true' && printf '%s' "$route" | grep -q 'relay (TURN over tcp)'; then
+    ok "$cell: the shell rode the TURN/TCP relay ($route)"
+  else bad "$cell: the shell was not on the TURN/TCP relay ($route, ${res:-no result})" "$cell"; fi
+  if [ "$probed" -eq 0 ] && grep -q 'upgrade probe deferred' "$EVID/$cell-browser.log"; then
+    ok "$cell: the upgrade prober came due and deferred: no ICE restart with the shell open"
+  else bad "$cell: the upgrade prober restarted ICE $probed time(s) with the shell open" "$cell"; fi
+  if [ "$builds" -eq 1 ]; then ok "$cell: the CLI never rebuilt the shell's link"
+  else bad "$cell: the CLI built the shell's link $builds times" "$cell"; fi
+}
+
 if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)'; fi
 if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)'; fi
+if want_cell C10; then shell_cell C10 desktop; fi
+if want_cell C11; then shell_cell C11 phone; fi
 
 if want_cell C5; then cli_cell C5 open '^route: direct'; assert_no_stream C5; fi
 if want_cell C6; then

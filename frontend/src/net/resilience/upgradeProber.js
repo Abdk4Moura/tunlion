@@ -14,8 +14,10 @@ const rlog = log.scope('rtc')
 const VERIFY_TICK = 500
 // How often a deferred probe re-checks for idle (see decideProbeGate).
 const IDLE_RECHECK_MS = 2000
-// Transfer states that keep the link busy: offered (about to move) or moving.
-const BUSY = new Set(['offered', 'transferring'])
+// A transfer keeps the link busy while it moves, or while OUR offer waits for
+// the peer (it starts moving on their accept). An incoming offer waiting for
+// this person's click does not: it may wait indefinitely.
+const busy = (t) => t.status === 'transferring' || (t.status === 'offered' && t.direction === 'send')
 
 export class UpgradeProber {
   constructor(host, { firstMs, steadyMs, verifyMs }) {
@@ -88,7 +90,7 @@ export class UpgradeProber {
     }
     // Wait for idle: never restart ICE under a transfer or an open shell.
     const gate = decideProbeGate({
-      busyTransfers: [...h.transfers.values()].filter((t) => BUSY.has(t.status)).length,
+      busyTransfers: [...h.transfers.values()].filter(busy).length,
       ptyOpen: h._ptySid != null,
       bytesMoved: this.bytesAt !== null && h._bytesMoved !== this.bytesAt,
     })

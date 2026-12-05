@@ -44,11 +44,22 @@ const stop = (p) => { p.h._closed = true; p.disarm() }
 }
 {
   const h = host()
-  h.transfers.set('t1', { status: 'offered' })
+  h.transfers.set('t1', { status: 'offered', direction: 'send' })
   const p = prober(h)
   await p._probe()
-  check('transfer offered: no restartIce', h.restarts === 0)
+  check('our offer awaiting the peer: no restartIce', h.restarts === 0)
   stop(p)
+}
+{
+  // An incoming offer waits for this person's click, maybe forever: it does
+  // not hold the link on the relay.
+  const h = host()
+  h.transfers.set('t1', { status: 'offered', direction: 'receive' })
+  const p = prober(h)
+  const probing = p._probe()
+  check('incoming offer awaiting a click: restartIce fired', h.restarts === 1)
+  stop(p)
+  await probing
 }
 {
   const h = host()

@@ -24,7 +24,9 @@ export function decideProbeResult(measuredRoute) {
 // open shell rides through a gap it may not survive. So, like the CLI (whose
 // probe dials a standby alongside and never touches the serving path), the
 // probe waits for idle: no transfer offered or moving, no shell open, and no
-// file bytes moved since the previous check.
+// file bytes moved since the previous check. So a link that keeps a shell open
+// stays on the relay for as long as the shell is open; it upgrades once the
+// shell closes and the link is idle.
 //   busyTransfers  transfers offered or in flight on this link
 //   ptyOpen        a web shell is open on this link
 //   bytesMoved     file bytes moved since the previous check
