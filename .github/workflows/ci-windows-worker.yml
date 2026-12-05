@@ -10,7 +10,7 @@
 # printed (artifact lease-identity-win-<run id>), and the caller takes the one
 # device in `tunlion keys --json` redeemed into `ci` whose key starts with it:
 #
-#   TUNLION_NO_WARM_REUSE=1 tunlion exec <device key> -- powershell -NoProfile -Command '...'
+#   tunlion exec <device key> -- powershell -NoProfile -Command '...'
 #
 # The worker's own daemon runs the USERSPACE overlay with its own config dir, so
 # the kernel adapter (tunlion0) and the default config stay free for whatever is
