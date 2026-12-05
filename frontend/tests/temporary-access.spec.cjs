@@ -262,7 +262,9 @@ async function rawShellOpen(page) {
       ['CONNECT', '3'],
       ['TEMPORARY ACCESS', '2'],
       ['port to share', '3000\r'],
-      ['Services\\s+\\S+\\s+port 3000', '4'],
+      // The composer shows the selected row only; after a port it selects
+      // Create code.
+      ['4 Create code', '4'],
     ]);
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     const review = await redeem(page, host.code);
