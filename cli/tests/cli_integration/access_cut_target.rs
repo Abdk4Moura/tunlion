@@ -3,7 +3,8 @@
 //! decides which keys a prefix reaches. Runs the real binary on an isolated
 //! store, so the wiring from each command to the resolver is what is tested.
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Store(PathBuf);
@@ -21,18 +22,26 @@ impl Store {
     fn cfg(&self) -> PathBuf {
         self.0.join("cfg")
     }
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tunlion"))
+    fn run(&self, args: &[&str], stdin: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tunlion"))
             .args(args)
             .env("TUNLION_CONFIG_DIR", self.cfg())
             .env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
             .env("TUNLION_NONINTERACTIVE", "1")
-            .output()
-            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
     }
     fn ok(&self, args: &[&str], code: i32) -> String {
-        let out = self.run(args);
+        self.ok_in(args, b"", code)
+    }
+    fn ok_in(&self, args: &[&str], stdin: &[u8], code: i32) -> String {
+        let out = self.run(args, stdin);
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.status.code(), Some(code), "`tunlion {}`: {text}", args.join(" "));
         text
@@ -54,7 +63,8 @@ fn unattended_cut_commands_refuse_a_key_prefix() {
     // Another device in the store: enrolled with owner proof.
     let other = "ab".repeat(32);
     store.ok(&["enrol", &other, "--json"], 17);
-    store.ok(&["pending", "confirm", "--phrase-file", phrase, "--yes", "--json"], 0);
+    let words = std::fs::read(phrase).unwrap();
+    store.ok_in(&["pending", "confirm", "--phrase-file", "-", "--yes", "--json"], &words, 0);
     let prefix = &other[..8];
     for verb in ["freeze", "unfreeze", "remove"] {
         let text = store.ok(&[verb, prefix, "--json"], 2);
