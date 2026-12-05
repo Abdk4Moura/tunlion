@@ -163,6 +163,14 @@ export async function answerChallenge(challenge, fps) {
   // `reason` says why, for the device to word its refusal: this browser
   // holds no key, or this link names no single certificate to bind to.
   const unavailable = (reason) => ({ type: 'identity-unavailable', nonce: challenge?.nonce, reason })
+  // A challenge that does not ask for a link-bound (0x03) proof comes from
+  // another tunlion version: none (older) or another type (newer). Nothing is
+  // sent back, no weaker answer and no proof it cannot verify: the caller
+  // stops this link and says which side to update (fail closed, so a
+  // challenge altered on the way can only stop a transfer, never downgrade
+  // the proof a current device gets).
+  if (challenge?.binding_type === undefined) return { type: 'version-mismatch', which: 'older' }
+  if (challenge.binding_type !== 3) return { type: 'version-mismatch', which: 'newer' }
   const nonce = unhex(challenge?.nonce)
   const receiver = unhex(challenge?.receiver_device_pub)
   if (!nonce || nonce.length !== 32 || !receiver || receiver.length !== 32) return unavailable('malformed')

@@ -19,6 +19,12 @@ import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
 import { answerChallenge, deviceKey } from './deviceKey.js'
+
+/// The status line for a peer on another tunlion version (Tunlion.jsx
+/// codeFeedback words it). Never a wrong-code message.
+export const versionStatus = (which) => (which === 'newer'
+  ? 'the other side runs a newer tunlion; update this one'
+  : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
 import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
@@ -297,6 +303,9 @@ export function useTunlion() {
   const pakeReadyRef = useRef(false)
   const pendingPakeRef = useRef(null) // { nameplate, password } awaiting a peer
   const pakeRef = useRef(null) // active PakePairing for the current peer
+  // A peer on another tunlion version: stop (fail closed) and say which side
+  // to update. Nothing is kept and nothing more is sent to it.
+  const versionStopRef = useRef(() => {})
   const startTemporaryRef = useRef(() => {})
   const temporaryTickRef = useRef(null)
   const pakePeerRef = useRef(null) // peer sid we run the PAKE with
@@ -479,6 +488,8 @@ export function useTunlion() {
         // web-shell: the peer announced whether it offers a terminal, surfaces
         // the per-device shell button only for shell-enabled devices.
         onCaps: (caps) => updatePeer(id, { shell: !!caps.shell }),
+        // Said once per link, in place of a wrong-code message or a wait.
+        onVersion: (which) => versionStopRef.current(id, which),
         onClose: (fps) => rememberClosedLink(closedLinksRef.current, [id, uid], fps),
         // Resume: once the channel is open, re-offer any paused sends that were
         // headed to this same device (matched by its stable uid).
@@ -959,7 +970,10 @@ export function useTunlion() {
           if (partner) {
             // Without a single fingerprint pair this says so (`link`), and
             // the pairing fails with that reason rather than waiting.
-            answerChallenge(data, fps).then((reply) => sigRef.current?.signal(from, reply))
+            answerChallenge(data, fps).then((reply) => {
+              if (reply.type === 'version-mismatch') { versionStopRef.current(from, reply.which); return }
+              sigRef.current?.signal(from, reply)
+            })
           }
           return
         }
@@ -1317,6 +1331,21 @@ export function useTunlion() {
   }, [clearPairTimeout])
 
   failPairingRef.current = failPairing
+
+  versionStopRef.current = (peerId, which) => {
+    clearPairTimeout()
+    tel('peer-version', { which })
+    pakeRef.current = null
+    pakePeerRef.current = null
+    pendingPakeRef.current = null
+    pakeDoneRef.current = null
+    ephemeralAuthRef.current.delete(peerId)
+    setPendingPakeKeep((prev) => prev.filter((k) => k.peerId !== peerId))
+    const link = linksRef.current.get(peerId)
+    if (link) { try { link.close() } catch {} linksRef.current.delete(peerId) }
+    removePeer(peerId)
+    setPairStatus(versionStatus(which))
+  }
 
   const armPairTimeout = useCallback((ms) => {
     if (pairTimerRef.current) clearTimeout(pairTimerRef.current)

@@ -117,6 +117,12 @@ impl RecvLoop<'_> {
         // the receive with it, instead of waiting for a sender that was told
         // no and left.
         // Its offers that were waiting on the link are gone with it.
+        for (pid, why) in std::mem::take(&mut conn.version_refusals) {
+            st.recv_pending_offers.remove(&pid);
+            if !daemon {
+                report.note_refused(&pid, 0, "peer-version", why, crate::recv::report::RefusalClass::Denied);
+            }
+        }
         for (pid, sender) in std::mem::take(&mut conn.cut_senders) {
             st.recv_pending_offers.remove(&pid);
             if !daemon {
