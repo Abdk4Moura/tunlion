@@ -91,7 +91,7 @@ function link({ offererApi = api, answererApi = api, fpsO, fpsA, now } = {}) {
 
 // ---- refusals ---------------------------------------------------------------
 const refusalLine = api.channelRefusalLine()
-check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) && /both ends must run/.test(refusalLine))
+check('the refusal sentence names the exchange', /ML-KEM-768/.test(refusalLine) && /update both devices/.test(refusalLine))
 {
   // A classical peer's first message is a control (text) or a plain frame.
   for (const [label, first] of [['text control', '{"type":"announce"}'], ['plain frame', new Uint8Array([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 5]).buffer]]) {

@@ -75,8 +75,8 @@ const TAG: usize = 16;
 pub const SEAL_OVERHEAD: usize = COUNTER + 1 + TAG;
 
 /// What a person sees when a link is refused because the exchange did not run.
-pub const REFUSAL_LINE: &str = "the other device did not run the ML-KEM-768 link key exchange; \
-both ends must run a tunlion build with hybrid key exchange";
+pub const REFUSAL_LINE: &str =
+    "the other device runs a tunlion version without the ML-KEM-768 link key exchange; update both devices";
 
 /// Why the exchange or a sealed message was refused. Every one ends the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

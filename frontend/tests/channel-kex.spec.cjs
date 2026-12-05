@@ -31,7 +31,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const W = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-'));
 const OUT = process.env.CK_OUT || W;
 fs.mkdirSync(OUT, { recursive: true });
-const REFUSAL = /did not run the ML-KEM-768 link key exchange/;
+const REFUSAL = /without the ML-KEM-768 link key exchange; update both devices/;
 
 const procs = [];
 let backendLog = '';
