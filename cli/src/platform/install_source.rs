@@ -107,9 +107,12 @@ impl InstallSource {
             InstallSource::Winget => "winget upgrade Abdk4Moura.Tunlion",
             InstallSource::Scoop => "scoop update tunlion",
             // Installs come from the release binaries, not crates.io, so a
-            // cargo copy moves to the installer.
-            InstallSource::Cargo if cfg!(windows) => "irm https://tunlion.autumated.com/install.ps1 | iex",
-            InstallSource::Cargo => "curl -fsSL https://tunlion.autumated.com/install | sh",
+            // cargo copy moves to the installer. The cargo copy is removed
+            // first: ~/.cargo/bin often comes earlier on PATH.
+            InstallSource::Cargo if cfg!(windows) => {
+                "cargo uninstall tunlion; irm https://tunlion.autumated.com/install.ps1 | iex"
+            }
+            InstallSource::Cargo => "cargo uninstall tunlion && curl -fsSL https://tunlion.autumated.com/install | sh",
             InstallSource::Apt => "sudo apt update && sudo apt install --only-upgrade tunlion",
             InstallSource::Rpm => "sudo dnf upgrade tunlion",
             InstallSource::Aur => "yay -S tunlion-bin",

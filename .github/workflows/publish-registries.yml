@@ -55,13 +55,14 @@ permissions:
 
 jobs:
   crates-io:
-    # PAUSED. Installs point at the release binaries. The workspace's path
-    # dependencies cannot be packaged for crates.io, and the release binaries
-    # will carry a patched webrtc stack pinned through [patch.crates-io] once
-    # the relay fix lands, which a crates.io package cannot carry either (its
-    # packaged lock resolves the upstream webrtc crates). The npm job below
-    # does not depend on this one: the npm package downloads the release
-    # binaries.
+    # PAUSED. Installs point at the release binaries. The CLI depends on
+    # crates that are not on crates.io (tunlion-access, tunlion-objects,
+    # tunlion-owner-proof, which have no publish tag here), so it cannot be
+    # published as it stands. The release binaries will also carry a patched
+    # webrtc stack pinned through [patch.crates-io] once the relay fix lands,
+    # which a crates.io package cannot carry either (its packaged lock
+    # resolves the upstream webrtc crates). The npm job below does not depend
+    # on this one: the npm package downloads the release binaries.
     if: false
     runs-on: ubuntu-latest
     permissions:
