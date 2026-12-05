@@ -2856,15 +2856,17 @@ fn added_objects(config_dir: &Path, before: &std::collections::BTreeSet<tunlion_
 }
 
 /// The #210 rule over what a join added on one side: every object is signed by
-/// `local`, and is a `Pair` for `peer`, a grant naming such a pair with a verb
-/// in `allowed`, or a revoke by `local`.
+/// `local`, and is a `Pair` for `peer`, a grant from `peer` on `local` naming
+/// such a pair with a verb in `allowed`, or a revoke by `local` of a grant
+/// `local` made to `peer` (an earlier pairing's). `all` is the whole store.
 fn join_objects_ok(
     added: &[(tunlion_objects::Hash, tunlion_objects::Signed)],
+    all: &[(tunlion_objects::Hash, tunlion_objects::Signed)],
     local: [u8; 32],
     peer: [u8; 32],
     allowed: &[&str],
 ) -> Result<(), String> {
-    use tunlion_objects::{GrantVerb, Grantee, Object, PublicKey};
+    use tunlion_objects::{GrantVerb, Grantee, Object, PublicKey, Target};
     let me = PublicKey::ed25519(local);
     let pairs: Vec<_> = added
         .iter()
@@ -2887,6 +2889,9 @@ fn join_objects_ok(
                 if !matches!(&g.from, Grantee::Device(d) if *d == peer) {
                     return Err("a grant to someone other than the other side".into());
                 }
+                if !matches!(&g.target, Target::Device(d) if *d == local) {
+                    return Err("a grant on something other than this device".into());
+                }
                 let verb = match &g.verb {
                     GrantVerb::Use(v) => format!("{v:?}").to_lowercase(),
                     other => format!("{other:?}"),
@@ -2895,7 +2900,15 @@ fn join_objects_ok(
                     return Err(format!("a grant of {verb}, beyond {allowed:?}"));
                 }
             }
-            Object::Revoke { .. } => {}
+            Object::Revoke { grant } => {
+                let revoked = all.iter().find(|(h, _)| h == grant).map(|(_, s)| s);
+                let ok = revoked.is_some_and(|r| {
+                    r.signer == me && matches!(&r.object, Object::Grant(g) if matches!(&g.from, Grantee::Device(d) if *d == peer))
+                });
+                if !ok {
+                    return Err("a revoke of something other than this device's own grant to the other side".into());
+                }
+            }
             other => return Err(format!("a {:?} object", other.kind())),
         }
     }
@@ -2924,19 +2937,45 @@ fn the_join_check_refuses_peer_signed_and_foreign_objects() {
         )
     };
     let ok = vec![(ph, pair.clone()), (grant(tunlion_objects::Verb::Files, local).hash(), grant(tunlion_objects::Verb::Files, local))];
-    assert!(join_objects_ok(&ok, local, peer, &["files"]).is_ok());
+    assert!(join_objects_ok(&ok, &ok, local, peer, &["files"]).is_ok());
     let mut peer_signed = ok.clone();
     let g = grant(tunlion_objects::Verb::Files, peer);
     peer_signed.push((g.hash(), g));
-    assert!(join_objects_ok(&peer_signed, local, peer, &["files"]).is_err(), "a peer-signed grant");
+    assert!(join_objects_ok(&peer_signed, &peer_signed, local, peer, &["files"]).is_err(), "a peer-signed grant");
     let mut wider = ok.clone();
     let g = grant(tunlion_objects::Verb::Shell, local);
     wider.push((g.hash(), g));
-    assert!(join_objects_ok(&wider, local, peer, &["files"]).is_err(), "a grant beyond the allowed verbs");
+    assert!(join_objects_ok(&wider, &wider, local, peer, &["files"]).is_err(), "a grant beyond the allowed verbs");
     let mut foreign = ok.clone();
     let e = sign(Object::Enrol { device: peer, until: Some(10) }, local);
     foreign.push((e.hash(), e));
-    assert!(join_objects_ok(&foreign, local, peer, &["files"]).is_err(), "an enrol");
+    assert!(join_objects_ok(&foreign, &foreign, local, peer, &["files"]).is_err(), "an enrol");
+    // A revoke is only of this device's own earlier grant to the other side.
+    let earlier = grant(tunlion_objects::Verb::Shell, local);
+    let mut revoking = ok.clone();
+    let r = sign(Object::Revoke { grant: earlier.hash() }, local);
+    revoking.push((r.hash(), r));
+    let mut store = revoking.clone();
+    store.push((earlier.hash(), earlier));
+    assert!(join_objects_ok(&revoking, &store, local, peer, &["files"]).is_ok(), "revoking its own earlier grant");
+    let stray = sign(Object::Revoke { grant: [7u8; 32] }, local);
+    let mut bad = ok.clone();
+    bad.push((stray.hash(), stray));
+    assert!(join_objects_ok(&bad, &bad, local, peer, &["files"]).is_err(), "a revoke of anything else");
+    // A grant on something other than this device.
+    let elsewhere = sign(
+        Object::Grant(Grant {
+            intro: Some(ph),
+            from: Grantee::Device(peer),
+            verb: GrantVerb::Use(tunlion_objects::Verb::Files),
+            target: Target::Device([9u8; 32]),
+            until: Some(10),
+        }),
+        local,
+    );
+    let mut off = ok.clone();
+    off.push((elsewhere.hash(), elsewhere));
+    assert!(join_objects_ok(&off, &off, local, peer, &["files"]).is_err(), "a grant on another device");
 }
 
 /// #210/advisor invariant, restated. It was: "a full join writes nothing into
@@ -3060,12 +3099,13 @@ fn join_does_not_change_the_access_store() {
     // ISSUER: only its own introduction of the joiner, within the invitation
     // (`add --for device` carries transfer only: files).
     let added = added_objects(&h.a_dir, &issuer_hashes_before);
-    if let Err(why) = join_objects_ok(&added, issuer_key, joiner_key, &["files"]) {
+    let all = added_objects(&h.a_dir, &Default::default());
+    if let Err(why) = join_objects_ok(&added, &all, issuer_key, joiner_key, &["files"]) {
         panic!("the join added to the issuer's store something other than its own introduction: {why}");
     }
     // JOINER: only its own introduction of the inviter, files and nothing else.
     let added = added_objects(&joiner, &Default::default());
-    if let Err(why) = join_objects_ok(&added, joiner_key, issuer_key, &["files"]) {
+    if let Err(why) = join_objects_ok(&added, &added, joiner_key, issuer_key, &["files"]) {
         panic!("the join added to the joiner's store something other than its own introduction: {why}");
     }
     // Denied arm: nothing either side signed is in the other's store.
