@@ -26,7 +26,7 @@ On any phone or laptop browser:
 
 1. Open [tunlion.autumated.com](https://tunlion.autumated.com) (no signup, nothing to install).
 2. Enter the code `clever-lynx-63`.
-3. Open a live shell or send files directly peer to peer. When the 10-minute timer ends, access closes.
+3. Accept the shared scope and use the live shell, peer to peer. When the 10-minute timer ends, access closes.
 
 ## Install
 
@@ -62,7 +62,7 @@ Prebuilt binaries for `cli-v0.9.4` (`tunlion-x86_64-unknown-linux-musl.tar.gz`, 
 ```sh
 # Pair and grant scoped, expiring access
 tunlion add --name phone
-tunlion add guest --allow transfer,shell --expires 10m
+tunlion add guest --allow shell --expires 10m
 
 # Reach your paired machines (no inbound ports)
 tunlion shell my-box                # interactive shell (or: tunlion my-box)

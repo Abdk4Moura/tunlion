@@ -171,7 +171,7 @@ pub(crate) fn remedy_with(
         // or pairing again with shell allowed.
         Code::ShellOff | Code::NotGranted => (
             format!(
-                "this device holds no shell grant on '{peer}'. Ask for one ({}), or have '{peer}' pair this device again with `tunlion add --allow transfer,shell`."
+                "this device holds no shell grant on '{peer}'. Ask for one ({}), or have '{peer}' pair this device again with `tunlion add --for person --allow transfer,shell`."
             , shell_remedy_command(peer)),
             None,
         ),
@@ -387,7 +387,7 @@ mod tests {
         // ask its owner approves, or pairing again, never an owner-proof grant
         // that would rest on no introduction there.
         assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
-        assert!(msg.contains("tunlion add --allow transfer,shell"), "{msg}");
+        assert!(msg.contains("tunlion add --for person --allow transfer,shell"), "{msg}");
         assert!(!msg.contains("pending add grant"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
     }

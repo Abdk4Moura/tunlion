@@ -18,6 +18,7 @@
 #[cfg(test)]
 #[path = "../build_profile.rs"]
 mod build_profile;
+mod doc_commands;
 mod codeentry;
 mod armed;
 mod ask_window;
@@ -354,6 +355,11 @@ fn rejoin_unwarned() -> Duration {
 /// EXACTLY as if the hook were absent. See cli/Cargo.toml [features].test-hooks.
 #[cfg(feature = "test-hooks")]
 mod test_hooks {
+    /// Temporary-access browser gate: a shorter claim window, so the time
+    /// limit that counts from its end can be reached inside a CI step.
+    pub fn claim_window_secs() -> Option<u64> {
+        std::env::var("TUNLION_TEST_CLAIM_WINDOW_SECS").ok().and_then(|v| v.parse().ok())
+    }
     /// gate 17b: connect but never send our SPAKE2 element so the ceremony budget fires.
     pub fn pair_stall() -> bool {
         std::env::var("TUNLION_TEST_PAIR_STALL").is_ok()
@@ -514,6 +520,7 @@ mod test_hooks {
 /// logic is byte-for-byte the shipped behavior when `test-hooks` is off.
 #[cfg(not(feature = "test-hooks"))]
 mod test_hooks {
+    #[inline] pub fn claim_window_secs() -> Option<u64> { None }
     #[inline] pub fn pair_stall() -> bool { false }
     #[inline] pub fn drop_identity_expose() -> bool { false }
     /// No stall in a build without test hooks: the send loop is untouched.

@@ -737,6 +737,23 @@ pub fn check_expose(
     Ok(cert)
 }
 
+/// The sender's `--remember` capture: the receiver's key proof `v` is taken
+/// only on the link the code ceremony confirmed (`authority_holds`,
+/// `Conn::holds_code_authority`), and only when it verifies over that link's
+/// binding ([`check_expose`]). Pure.
+pub fn check_remember_expose(
+    authority_holds: bool,
+    v: &Value,
+    held_nonce: &[u8; 32],
+    own_dpub: Option<[u8; 32]>,
+    link_fps: Option<(&str, &str)>,
+) -> std::result::Result<DeviceCert, &'static str> {
+    if !authority_holds {
+        return Err("the proof came on a link the code did not confirm");
+    }
+    check_expose(v, held_nonce, own_dpub, link_fps)
+}
+
 /// Why a proof of `cert` on link `pid` names a different device than the one
 /// the link already is, or None when it does not. One link cannot be two
 /// devices: a fleet-admitted sibling link is the key it was admitted on, and
@@ -1086,6 +1103,26 @@ mod tests {
             "carried onto another link"
         );
         assert_eq!(answer(&svc, None).await["type"], "identity-unavailable", "no link binding, no proof");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The sender's remember capture takes a proof only from the link the
+    /// code ceremony confirmed: the same valid answer on a link without code
+    /// authority is refused, and on that link it is still checked against
+    /// the link's binding.
+    #[tokio::test]
+    async fn a_remember_takes_a_proof_only_from_the_code_confirmed_link() {
+        let root = tmp("remember-authority");
+        let svc = service(&root, Arc::new(VecLog::new()));
+        let me = OverlayKey::new(root.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let v = answer(&svc, Some(LINK)).await;
+        let cert = check_remember_expose(true, &v, &NONCE, Some(CHALLENGER), Some(LINK)).expect("the confirmed link");
+        assert_eq!(cert.device_pub, me);
+        assert_eq!(
+            check_remember_expose(false, &v, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap_err(),
+            "the proof came on a link the code did not confirm",
+        );
+        assert!(check_remember_expose(true, &v, &NONCE, Some(CHALLENGER), Some(OTHER_LINK)).is_err(), "another binding");
         let _ = std::fs::remove_dir_all(&root);
     }
 

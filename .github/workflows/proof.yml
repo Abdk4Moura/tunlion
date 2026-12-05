@@ -77,6 +77,8 @@ jobs:
         run: python3 proofs/object_vectors.py --check
       - name: Browser device key vectors (the CLI and the web app reproduce them)
         run: python3 proofs/browser_key_vectors.py --check
+      - name: Temporary access vectors (the CLI and the web app reproduce them)
+        run: python3 proofs/temporary_access_vectors.py --check
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
