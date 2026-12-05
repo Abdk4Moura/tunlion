@@ -610,6 +610,8 @@ impl RecvLoop<'_> {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return Ok(());
             }
+        }
+        if let Some(dk) = self.gossip_peer_key(&pid) {
             self.queue_gossip_hello(&pid, dk);
         }
         Ok(())

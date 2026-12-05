@@ -189,13 +189,23 @@ impl RecvLoop<'_> {
         )
     }
 
+    /// The key access-object gossip with `pid` is scoped by
+    /// ([`gossip_peer_key`]).
+    pub(in crate::recv::dispatch) fn gossip_peer_key(&self, pid: &str) -> Option<[u8; 32]> {
+        #[cfg(feature = "mesh")]
+        let verified = self.mesh.l3_verified.get(pid).copied();
+        #[cfg(not(feature = "mesh"))]
+        let verified = None;
+        gossip_peer_key(self.conn.link(pid), verified)
+    }
+
     pub(in crate::recv::dispatch) fn connected_device_peers(&self) -> Vec<(String, [u8; 32])> {
         let mut out = Vec::new();
         for (pid, l) in &self.conn.links {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
                 continue;
             }
-            if let Some(dk) = self.peer_device_key(pid) {
+            if let Some(dk) = self.gossip_peer_key(pid) {
                 out.push((pid.clone(), dk));
             }
         }
@@ -216,7 +226,7 @@ impl RecvLoop<'_> {
 
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
-        let Some(peer_key) = self.peer_device_key(&pid) else {
+        let Some(peer_key) = self.gossip_peer_key(&pid) else {
             return;
         };
         let Some(mut msg) = crate::access_store::GossipMsg::from_json(&v) else {
@@ -805,6 +815,15 @@ pub(in crate::recv::dispatch) fn record_access_history_with(
     });
 }
 
+/// The key access-object gossip with a link is scoped by: the key the link
+/// authenticated ([`crate::access_gate::peer_device_key`], the access
+/// decisions' own reading, so a proof counts only while it holds on this
+/// link and a record's key only on its trusted, named link), else the key
+/// its L3 announce verified. Pure.
+pub(crate) fn gossip_peer_key(link: Option<&crate::conn::Link>, l3_verified_pub: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    resolve_peer_device_key(link.and_then(crate::access_gate::peer_device_key), l3_verified_pub)
+}
+
 pub(crate) fn resolve_peer_device_key(
     identity_pub: Option<[u8; 32]>,
     l3_verified_pub: Option<[u8; 32]>,
@@ -815,6 +834,44 @@ pub(crate) fn resolve_peer_device_key(
 #[cfg(test)]
 mod tests {
     use super::resolve_peer_device_key;
+
+    /// Gossip is scoped by the key the link authenticated: an admitted
+    /// sibling's and a live proof's key, never a proof that no longer holds
+    /// on this link or a key carried without authentication.
+    #[test]
+    fn gossip_is_scoped_only_by_an_authenticated_key() {
+        use super::gossip_peer_key;
+        use crate::shell_gate::link_fixture::link;
+        use filament_cap::capability::{BindingStrength, IdentityState};
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let k = [0x22u8; 32];
+        // As a verified fleet-hello leaves it: Proven, with no proof binding.
+        let mut sibling = link(host.clone(), Some(k), Some([1; 32]));
+        sibling.verified_name = None;
+        sibling.principal_kind = filament_cap::capability::PrincipalKind::FleetSibling;
+        assert_eq!(gossip_peer_key(Some(&sibling), None), Some(k), "an admitted sibling");
+
+        // A proof made on another transport (an exporter this link does not
+        // have) holds nothing here, on an untrusted link or a named one.
+        let mut moved = link(host.clone(), Some(k), None);
+        moved.verified_name = None;
+        moved.identity_proven_fps = Some(("EXPORTER aa".into(), "EXPORTER aa".into()));
+        assert_eq!(gossip_peer_key(Some(&moved), None), None, "a proof that no longer holds");
+        moved.verified_name = Some("phone".into());
+        assert_eq!(gossip_peer_key(Some(&moved), None), None, "named, but not trusted");
+
+        // A key carried without authentication.
+        let mut carried = link(host.clone(), Some(k), None);
+        carried.identity_binding = BindingStrength::Inferred;
+        assert_eq!(gossip_peer_key(Some(&carried), None), None, "inferred on an untrusted link");
+        carried.identity_binding = BindingStrength::Proven;
+        carried.identity_state = IdentityState::Pending;
+        assert_eq!(gossip_peer_key(Some(&carried), None), None, "unresolved");
+
+        // An L3 announce the mesh verified still scopes the link.
+        assert_eq!(gossip_peer_key(Some(&carried), Some(k)), Some(k));
+        assert_eq!(gossip_peer_key(None, Some(k)), Some(k));
+    }
 
     #[test]
     fn peer_key_comes_from_verified_announce() {
