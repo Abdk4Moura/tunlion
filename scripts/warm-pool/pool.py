@@ -291,6 +291,9 @@ class Pool:
             # A retiring lease still serves until its drain margin.
             free += [k for k, v in self.s["leases"].items() if v["state"] == "retiring" and not v.get("job")
                      and v.get("expires", 0) - time.time() > self.a.drain_margin_min * 60]
+            # A pinned worker is busy outside the pool: give it no fast-lane jobs.
+            pinned = self.pinned()
+            free = [k for k in free if self.s["leases"][k].get("worker") not in pinned]
             while self.s["queue"] and free:
                 job = self.s["queue"].pop(0)
                 name = self.pick(job, free)
