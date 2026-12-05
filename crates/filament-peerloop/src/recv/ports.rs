@@ -337,7 +337,6 @@ pub trait RecvServers: Send + Sync {
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     ) -> bool;
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn ssh_sign(
         &mut self,
         conn: &mut Conn,
