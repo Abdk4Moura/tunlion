@@ -1,12 +1,32 @@
-# Android builds of the CLI, for the Android app to wrap (docs/android-app-spec.md).
-# Not a required check, so a trigger path filter is fine: a browser-only change
-# never starts this workflow.
+# Android: the reduced Android CLI, the shared core library the app loads, its
+# Kotlin bindings, the native app, and the emulator acceptance runs for each
+# (docs/android-app-spec.md). Not a required check, so a trigger path filter is
+# fine: a browser-only change never starts this workflow.
+#
+# BUILD ONCE. This file used to be two workflows (android.yml and
+# android-app.yml) that each built the per-ABI core, the Kotlin bindings and the
+# host reference peer, and the host peer was built a third time. Now each is
+# built by exactly one job and handed to the jobs that use it as an artifact:
+#   android library (<target>)  libtunlion_core.so per ABI (tunlion-core-<target>)
+#   kotlin bindings             generated Kotlin (tunlion-core-kotlin)
+#   host reference peer         the Linux tunlion the emulator runs talk to
+#                               (tunlion-host-linux)
+#
+# JOB-LEVEL GATING keeps the old split: the trigger is the union of both old
+# path lists, and the `android paths` job decides which half a change needs.
+#   cli  the reduced CLI and Core FFI lab paths: cli/, crates/, lab/android/,
+#        lab/android-core-smoke/, scripts/check_core_tooling_graph.py
+#   app  the native app paths: android/, cli/, crates/
+# An android/-only change skips the CLI and lab jobs, and a lab/-only change
+# skips the app build. A change to this file runs everything. Every path in the
+# trigger lands in at least one half, so the shared builds always run.
 name: Android
 
 on:
   workflow_dispatch: {}
   pull_request:
     paths:
+      - "android/**"
       - "cli/**"
       - "crates/**"
       - "lab/android/**"
@@ -16,6 +36,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "android/**"
       - "cli/**"
       - "crates/**"
       - "lab/android/**"
@@ -30,10 +51,69 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  CARGO_NDK_VERSION: "4.1.2"
 
 jobs:
+  # Which half of the workflow this change needs. Fails open: any doubt (an
+  # unknown event, a missing commit, a git error, an empty diff) runs both.
+  paths:
+    name: android paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cli: ${{ steps.p.outputs.cli }}
+      app: ${{ steps.p.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: p
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -uo pipefail
+          cli=true; app=true
+          files=""
+          have() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+          case "$EVENT" in
+            pull_request)
+              if have "$PR_BASE" && have "$PR_HEAD"; then
+                files=$(git diff --name-only --no-renames "$PR_BASE...$PR_HEAD") || files=""
+              fi
+              ;;
+            push)
+              if have "$PUSH_BEFORE" && have "$PUSH_AFTER"; then
+                files=$(git diff --name-only --no-renames "$PUSH_BEFORE" "$PUSH_AFTER") || files=""
+              fi
+              ;;
+          esac
+          if [ -n "$files" ]; then
+            cli=false; app=false
+            while IFS= read -r f; do
+              case "$f" in
+                .github/workflows/android.yml|cli/*|crates/*) cli=true; app=true ;;
+                lab/android/*|lab/android-core-smoke/*|scripts/check_core_tooling_graph.py) cli=true ;;
+                android/*) app=true ;;
+              esac
+            done <<<"$files"
+            # A diff that matched nothing cannot have started this workflow;
+            # treat it as doubt and run both.
+            if [ "$cli" = false ] && [ "$app" = false ]; then cli=true; app=true; fi
+          else
+            echo "no usable diff for event '$EVENT': running both halves"
+          fi
+          echo "cli=$cli app=$app"
+          echo "cli=$cli" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
   peerloop-mount-server-boundary:
     name: peerloop sector feature boundaries
+    needs: paths
+    if: ${{ needs.paths.outputs.cli != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -47,10 +127,19 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cargo-ndk
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          cargo install cargo-ndk --locked --version 4.1.2
+          if [ "${{ steps.ndk.outputs.cache-hit }}" != true ]; then
+            cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
+          fi
+          command -v cargo-ndk
       - name: Compile isolated reduced peerloop root
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
@@ -76,11 +165,15 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk --platform 26 -t ${{ matrix.abi }} check --locked -p tunlion \
             --no-default-features --features mesh,mount-server
-      - name: Compile default compatibility profile
-        run: cargo test --locked -p tunlion-peerloop
+      # The host `cargo test --locked -p tunlion-peerloop` (the default
+      # compatibility profile) used to run here on BOTH ABI legs, though it is
+      # a host test that never touches the ABI. It now runs once, as the full
+      # `cargo test` of the "peerloop (default)" job in peerloop-mesh.yml.
 
   core-tooling-graph:
     name: core tooling dependency split
+    needs: paths
+    if: ${{ needs.paths.outputs.cli != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -94,6 +187,8 @@ jobs:
 
   build:
     name: android build (${{ matrix.target }})
+    needs: paths
+    if: ${{ needs.paths.outputs.cli != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -106,10 +201,19 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cargo-ndk
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          cargo install cargo-ndk --locked --version 4.1.2
+          if [ "${{ steps.ndk.outputs.cache-hit }}" != true ]; then
+            cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
+          fi
+          command -v cargo-ndk
       - uses: actions/cache@v4
         with:
           path: |
@@ -177,8 +281,9 @@ jobs:
           path: out/tunlion
           if-no-files-found: error
 
-  # The library the app calls. The core-emulator job below loads this artifact
-  # in an APK through the generated Kotlin bindings, without an Android CLI.
+  # The library the app calls, built ONCE per ABI for every consumer: the Core
+  # FFI acceptance APK (x86_64) and the native app (both ABIs). Both halves need
+  # it, so it is not gated and starts at once.
   core:
     name: android library (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -193,10 +298,19 @@ jobs:
             abi: x86_64
     steps:
       - uses: actions/checkout@v4
+      - name: Restore cargo-ndk
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
       - name: Toolchain
         run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          cargo install cargo-ndk --locked --version 4.1.2
+          if [ "${{ steps.ndk.outputs.cache-hit }}" != true ]; then
+            cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
+          fi
+          command -v cargo-ndk
       - uses: actions/cache@v4
         with:
           path: |
@@ -207,6 +321,9 @@ jobs:
           restore-keys: android-core-${{ matrix.target }}-
       - name: Build the library
         working-directory: crates/tunlion-core
+        env:
+          # Native artifacts and generated bindings must come from this checkout.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           # cargo-ndk looks for Cargo.toml in the working directory, so the job
@@ -239,7 +356,7 @@ jobs:
 
   # The Kotlin bindings, generated from the same metadata the .so carries so the
   # two cannot drift. This machine is too small to run the bindgen tree; CI is
-  # where it happens.
+  # where it happens. Built once for both the Core FFI APK and the app.
   bindings:
     name: kotlin bindings
     runs-on: ubuntu-latest
@@ -265,12 +382,12 @@ jobs:
         # table. The workspace release profile strips symbols (as the CLI
         # release always did), which removes them, so this host build that
         # exists only to feed bindgen turns strip off. The shipped Android .so
-        # below stays stripped.
-        run: cargo build --release --lib --config 'profile.release.strip=false'
+        # stays stripped.
+        run: cargo build --release --locked --lib --config 'profile.release.strip=false'
       - name: Generate the Kotlin bindings
         working-directory: crates/tunlion-core
         run: |
-          cargo run --features cli --bin uniffi-bindgen -- \
+          cargo run --locked --features cli --bin uniffi-bindgen -- \
             generate --library ../../target/release/libtunlion_core.so \
             --language kotlin --out-dir kotlin
           find kotlin -type f | sort
@@ -280,9 +397,41 @@ jobs:
           path: crates/tunlion-core/kotlin
           if-no-files-found: error
 
+  # The desktop (Linux) tunlion every emulator run pairs with or sends from. It
+  # is never installed on Android. Built once and started at t=0, so the
+  # emulator jobs no longer each spend a release build on it.
+  host-peer:
+    name: host reference peer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-core-host-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-core-host-
+      - name: Build host tunlion (not installed on Android)
+        run: |
+          cargo build --release --locked -p tunlion --bin tunlion
+          mkdir -p host-out
+          cp target/release/tunlion host-out/tunlion
+          host-out/tunlion --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-host-linux
+          path: host-out/tunlion
+          if-no-files-found: error
+
   core-emulator:
     name: android Core FFI acceptance
-    needs: [core, bindings]
+    needs: [paths, core, bindings, host-peer]
+    if: ${{ needs.paths.outputs.cli != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -295,6 +444,14 @@ jobs:
         with:
           name: tunlion-core-kotlin
           path: lab/android-core-smoke/app/src/main/java
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-host-linux
+          path: target/release
+      - name: Host sender from the host reference peer job (not installed on Android)
+        run: |
+          chmod +x target/release/tunlion
+          target/release/tunlion --version
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -307,16 +464,6 @@ jobs:
           python-version: '3.11'
       - name: Install fixture dependencies
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: android-core-host-${{ hashFiles('Cargo.lock') }}
-          restore-keys: android-core-host-
-      - name: Build host sender (not installed on Android)
-        run: cargo build --release --locked -p tunlion --bin tunlion
       - name: Assemble APKs with the downloaded library and bindings
         run: gradle -p lab/android-core-smoke --console plain assembleDebug assembleDebugAndroidTest
       - name: Enable KVM
@@ -342,7 +489,8 @@ jobs:
   # This separate compatibility job still drives the Android CLI binary.
   emulator:
     name: android emulator acceptance
-    needs: build
+    needs: [paths, build, host-peer]
+    if: ${{ needs.paths.outputs.cli != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -351,11 +499,14 @@ jobs:
         with:
           name: tunlion-x86_64-linux-android
           path: android-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-host-linux
+          path: host-bin
       - name: Host tunlion (Linux)
         run: |
-          rustup toolchain install stable --profile minimal
-          cargo build --release --locked --manifest-path cli/Cargo.toml --bin tunlion
-          cp target/release/tunlion /usr/local/bin/tunlion 2>/dev/null || sudo cp target/release/tunlion /usr/local/bin/tunlion
+          chmod +x host-bin/tunlion
+          cp host-bin/tunlion /usr/local/bin/tunlion 2>/dev/null || sudo cp host-bin/tunlion /usr/local/bin/tunlion
           tunlion --version
       - name: Enable KVM
         run: |
@@ -387,7 +538,7 @@ jobs:
           sleep 5
           D status --json > st.json; python3 -c "import json;d=json.load(open('st.json'));assert d['ok'] is True" && pass "status --json valid" || { cat st.json; bad "status --json"; }
 
-          
+
           D add host --out /data/local/tmp/inv.txt -y && pass "add (invitation) on Android" || bad "add on Android"
           adb pull /data/local/tmp/inv.txt "$RUNNER_TEMP/inv.txt" >/dev/null && chmod 600 "$RUNNER_TEMP/inv.txt"
           H join "$RUNNER_TEMP/inv.txt" -y && pass "host joined the phone's invitation" || bad "host join"
@@ -427,3 +578,132 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: bash "$RUNNER_TEMP/emu.sh"
+
+  # The native app (android/): both ABIs of the shared core and the bindings
+  # from the jobs above, packaged into the debug and instrumentation APKs.
+  app-build:
+    name: build
+    needs: [paths, core, bindings]
+    if: ${{ needs.paths.outputs.app != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-core-aarch64-linux-android
+          path: android/app/src/main/jniLibs/arm64-v8a
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-core-x86_64-linux-android
+          path: android/app/src/main/jniLibs/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-core-kotlin
+          path: android/app/src/main/java
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Reuse preview signing key
+        uses: actions/cache@v4
+        with:
+          path: android/.signing/preview.keystore
+          key: android-preview-signing-v2
+      - name: Prepare preview signing key
+        run: |
+          mkdir -p android/.signing
+          if [ ! -f android/.signing/preview.keystore ]; then
+            keytool -genkeypair -keystore android/.signing/preview.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+      - name: Build debug APK
+        working-directory: android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Assert the APK packages only the shared native core
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          entries="$(unzip -Z1 "$apk")"
+          if printf '%s\n' "$entries" | grep -Eq '(^|/)libtunlion_cli\.so$'; then
+            echo "The APK must not package a CLI executable." >&2
+            exit 1
+          fi
+          if printf '%s\n' "$entries" | grep -q '^assets/'; then
+            echo "The APK must not package executable assets." >&2
+            exit 1
+          fi
+          printf '%s\n' "$entries" | grep -Eq '(^|/)lib/(arm64-v8a|x86_64)/libtunlion_core\.so$'
+      - name: Record exact source and artifact checksums
+        run: |
+          git rev-parse HEAD > android/app/build/outputs/apk/SOURCE_HEAD
+          sha256sum android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > android/app/build/outputs/apk/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-android-provenance
+          path: |
+            android/app/build/outputs/apk/SOURCE_HEAD
+            android/app/build/outputs/apk/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-android-acceptance
+          path: android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+
+  app-emulator:
+    name: Native Compose client acceptance
+    needs: [paths, app-build, host-peer]
+    if: ${{ needs.paths.outputs.app != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-android-debug
+          path: app-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-android-acceptance
+          path: test-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunlion-host-linux
+          path: target/release
+      - name: Desktop reference peer from the host reference peer job
+        run: |
+          chmod +x target/release/tunlion
+          target/release/tunlion --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install signaling fixture dependencies
+        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash android/acceptance/native_app.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-native-client-acceptance-results
+          path: android/acceptance/results
+          if-no-files-found: warn
