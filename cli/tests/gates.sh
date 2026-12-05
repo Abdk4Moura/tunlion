@@ -289,7 +289,7 @@ PYV="$PYV0"
 if [ -x "$PYV" ]; then
   if ( cd "$CLI_DIR/.." && "$PYV" -m unittest backend.tests.test_pair_codes ) >"$WORK/g0b.log" 2>&1; then
     ok "pair-code variance/security tests"
-  else bad "pair-code tests"; tail -n 5 "$WORK/g0b.log"; fi
+  else bad "pair-code tests"; cat "$WORK/g0b.log"; fi
 fi
 fi  # want 0
 
