@@ -106,7 +106,10 @@ impl InstallSource {
             InstallSource::Homebrew => "brew upgrade tunlion",
             InstallSource::Winget => "winget upgrade Abdk4Moura.Tunlion",
             InstallSource::Scoop => "scoop update tunlion",
-            InstallSource::Cargo => "cargo install --locked tunlion",
+            // Installs come from the release binaries (they carry the patched
+            // webrtc stack), so a cargo copy moves to the installer.
+            InstallSource::Cargo if cfg!(windows) => "irm https://tunlion.autumated.com/install.ps1 | iex",
+            InstallSource::Cargo => "curl -fsSL https://tunlion.autumated.com/install | sh",
             InstallSource::Apt => "sudo apt update && sudo apt install --only-upgrade tunlion",
             InstallSource::Rpm => "sudo dnf upgrade tunlion",
             InstallSource::Aur => "yay -S tunlion-bin",

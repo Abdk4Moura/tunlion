@@ -60,9 +60,8 @@ curl -fsSL https://tunlion.autumated.com/install | sh
 # Windows
 winget install Abdk4Moura.Tunlion
 
-# Homebrew / Cargo / npm
+# Homebrew / npm
 brew install abdk4moura/tap/tunlion
-cargo install --locked tunlion
 npm i -g @abdk4moura/filament-cli
 ```
 
