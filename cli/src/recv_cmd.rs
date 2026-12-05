@@ -178,6 +178,11 @@ pub(crate) async fn recv_cmd(
                     log.paint(Tone::Dim, "·")
                 ));
                 crate::file_io::remove_pidfile();
+                // The process exits without dropping the overlay, so what it
+                // registered with the OS that outlives it goes now.
+                if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
+                    log.say(&format!("  device names are still registered with the system: {e}"));
+                }
             } else {
                 log.say(&format!(
                     "  {} interrupted, partials kept; run the same command to resume",

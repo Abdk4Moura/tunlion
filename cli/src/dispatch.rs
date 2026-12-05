@@ -787,9 +787,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
             }
             let Some(name) = value else {
-                match crate::l3::mesh_name() {
-                    Some(m) => crate::outln!("{m}"),
-                    None => ui::say("no mesh name yet: `tunlion set mesh-name <name>` (devices answer as <device>.<name>)"),
+                match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
+                    (Some(m), _) => crate::outln!("{m}"),
+                    (None, Some(label)) => ui::say(&format!(
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
+                    )),
+                    (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
                 return Ok(());
             };
@@ -1215,6 +1218,10 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
             crate::platform::network_helper_remove(&ui_caps)?;
+            // Device names: what outlives the daemon goes with the autostart.
+            if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
+                crate::ui::say(&format!("  device names are still registered with the system: {e}"));
+            }
             crate::ui::say("  autostart removed");
             Ok(())
         }
