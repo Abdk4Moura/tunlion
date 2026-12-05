@@ -19,7 +19,7 @@ import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, decideRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -624,20 +624,21 @@ export function useTunlion() {
         // tag): this one can never reach the new DTLS endpoint. Replace it; the
         // hook-owned stores resume any unfinished transfer, and the PTY
         // reattaches by its session id, on the fresh link.
-        // Budgeted (decideRotation): past it, the stuck path's own retry
-        // budget and terminal failure take over.
+        // Budgeted (decideRotation): past it the peer fails.
         onRotated: () => {
           if (linksRef.current.get(id) !== link) return
-          const d = decideRotation({ recent: rotationsRef.current.get(id) || [], now: Date.now() })
-          rotationsRef.current.set(id, d.recent)
-          if (d.action === 'stuck') {
-            log.warn('rtc: peer keeps answering from rebuilt connections, treating the link as stuck', id.slice(-6))
-            link.onStuck?.()
-            return
-          }
           linksRef.current.delete(id)
           link.close()
-          makeLinkRef.current?.({ id, name, uid, relayOnly })
+          applyRotation({
+            store: rotationsRef.current,
+            id,
+            now: Date.now(),
+            rebuild: () => makeLinkRef.current?.({ id, name, uid, relayOnly }),
+            fail: () => {
+              log.warn('rtc: peer keeps answering from rebuilt connections, giving up on it', id.slice(-6))
+              updatePeer(id, { status: 'failed' })
+            },
+          })
         },
         onStuck: () => {
           linksRef.current.delete(id)

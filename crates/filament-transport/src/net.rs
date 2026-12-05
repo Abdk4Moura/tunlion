@@ -1724,24 +1724,13 @@ impl Peer {
         // Latched on the first Connected: the C3 watchdog below judges
         // establishment, not a later ICE restart that is re-converging.
         let established = Arc::new(EstablishLatch::default());
-        {
-            let tx = tx.clone();
-            let closed = closed.clone();
-            let pid = peer_id.clone();
-            let established = established.clone();
-            pc.on_peer_connection_state_change(Box::new(move |s| {
-                crate::hooks::trace(&format!("[pc-state] {} -> {}", pid, s));
-                established.observe(s);
-                if !closed.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send(Ev::Sourced {
-                        pid: pid.clone(),
-                        source,
-                        inner: Box::new(Ev::PcState(pid.clone(), s.to_string())),
-                    });
-                }
-                Box::pin(async {})
-            }));
-        }
+        pc.on_peer_connection_state_change(pc_state_handler(
+            peer_id.clone(),
+            source,
+            tx.clone(),
+            closed.clone(),
+            established.clone(),
+        ));
 
         let state = Arc::new(Mutex::new(PeerSignalState {
             pending_candidates: Vec::new(),
@@ -2332,6 +2321,29 @@ impl PcWorker {
         }
         Ok(SignalOutcome::Handled)
     }
+}
+
+/// The peer connection's state callback: trace it, feed the C3 latch, and
+/// report it to the link's consumer unless the link is closed.
+fn pc_state_handler(
+    pid: String,
+    source: SourceId,
+    tx: EvSink,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    established: Arc<EstablishLatch>,
+) -> webrtc::peer_connection::OnPeerConnectionStateChangeHdlrFn {
+    Box::new(move |s| {
+        crate::hooks::trace(&format!("[pc-state] {} -> {}", pid, s));
+        established.observe(s);
+        if !closed.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.send(Ev::Sourced {
+                pid: pid.clone(),
+                source,
+                inner: Box::new(Ev::PcState(pid.clone(), s.to_string())),
+            });
+        }
+        Box::pin(async {})
+    })
 }
 
 /// What the C3 watchdog knows about one peer connection: whether it ever

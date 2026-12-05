@@ -498,21 +498,30 @@ fn c3_defers_once_for_ice_to_pc_handoff_only() {
 
 /// C3 judges establishment only: a PC that connected once and is
 /// re-converging through an ICE restart at the deadline is not stuck. Driven
-/// through the latch the state-change callback feeds.
-#[test]
-fn c3_never_drops_an_established_link_mid_restart() {
+/// through the peer connection's real state callback, which feeds the latch.
+#[tokio::test]
+async fn c3_never_drops_an_established_link_mid_restart() {
     use RTCPeerConnectionState::*;
-    let never = EstablishLatch::default();
-    for s in [New, Connecting] {
-        never.observe(s);
-    }
+    let drive = |states: &[RTCPeerConnectionState]| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let latch = Arc::new(EstablishLatch::default());
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut on_state = pc_state_handler("p".into(), SourceId::next(), tx.into(), closed, latch.clone());
+        for s in states {
+            let _ = on_state(*s);
+        }
+        let mut reported = 0;
+        while rx.try_recv().is_ok() {
+            reported += 1;
+        }
+        assert_eq!(reported, states.len(), "every state change reaches the consumer");
+        latch
+    };
+    let never = drive(&[New, Connecting]);
     assert!(never.stuck(Connecting), "never connected: stuck at the deadline");
     assert!(!never.stuck(Connected));
 
-    let restarted = EstablishLatch::default();
-    for s in [New, Connecting, Connected, Connecting] {
-        restarted.observe(s);
-    }
+    let restarted = drive(&[New, Connecting, Connected, Connecting]);
     assert!(!restarted.stuck(Connecting), "connected once, re-converging: not stuck");
     assert!(!restarted.stuck(Disconnected));
 }

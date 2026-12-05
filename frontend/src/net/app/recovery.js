@@ -67,13 +67,25 @@ export function decideRemotePc({ recorded, incoming, type, signalingState }) {
 
 // Rotation rebuilds are budgeted: a peer that keeps answering from a new
 // connection (a bug on its side) must not drive an endless rebuild loop.
-// More than `max` rotations inside `windowMs` falls into the stuck path, which
-// has its own retry budget and terminal failure.
+// More than `max` rotations inside `windowMs` FAILS the peer, terminally for
+// this episode. (Not the stuck path: its retry count resets whenever a channel
+// opens, and every rotation follows an open channel, so it never ends.) The
+// count lives with the caller and survives the rebuilds it causes.
 //   recent  timestamps (ms) of this peer's earlier rotations
-// Returns { action: 'rebuild' | 'stuck', recent } (recent pruned, now added).
+// Returns { action: 'rebuild' | 'fail', recent } (recent pruned, now added).
 export function decideRotation({ recent, now, windowMs = 60000, max = 2 }) {
   const kept = recent.filter((t) => now - t < windowMs).concat(now)
-  return { action: kept.length > max ? 'stuck' : 'rebuild', recent: kept }
+  return { action: kept.length > max ? 'fail' : 'rebuild', recent: kept }
+}
+
+// The effect of one rotation, given the caller's per-peer store and effects:
+// rebuild the link, or fail the peer once the budget is spent.
+export function applyRotation({ store, id, now, rebuild, fail }) {
+  const d = decideRotation({ recent: store.get(id) || [], now })
+  store.set(id, d.recent)
+  if (d.action === 'fail') fail()
+  else rebuild()
+  return d.action
 }
 
 // M3/#13: on a "we may be on a new network now" recovery pass, which links to
