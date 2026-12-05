@@ -1,36 +1,16 @@
-# TURN over TCP and TLS for the CLI (crates/filament-transport/src/turn_bridge.rs).
-#
-# Runs cli/tests/turn-stream-gates.sh: a real CLI inside a network namespace
-# whose UDP egress is dropped (and, in the strict cells, every TCP port but
-# 443) delivers a file to a CLI and to a headless Chromium on the unblocked
-# host, through the production signaling server and the TURN servers its
-# /api/config hands out. The CLI fetches its own short-lived TURN credentials;
-# no secret is configured here. It also proves UDP still wins when UDP works
-# and that the bridge costs no time to deliver, and (C8/C9) that ICE restarts
-# in the middle of a relayed browser transfer are survived.
-#
-# The path filter is the bridge, the peer-connection code that installs it, the
-# gate, and this file: a browser-only change never starts it (no `changes`
-# gate needed, see scripts/check_ci_paths.py policy (a)).
+# DIAGNOSTIC (diag/relay-restart-evidence, never merged): the forced-restart
+# and shell cells from clean checkouts of exact SHAs, three arms:
+#   fix    CLI + frontend at FIX_SHA                x10
+#   main   CLI + frontend at MAIN_SHA               x3
+#   mixed  frontend at FIX_SHA, CLI at MAIN_SHA     x3 (the CLI fix alone is load-bearing)
+# The gate script always comes from FIX_SHA (main has no C8-C11).
 name: TURN stream gates
 
 on:
-  pull_request:
-    paths:
-      - 'crates/filament-transport/src/turn_bridge.rs'
-      - 'crates/filament-transport/src/turn_bridge_tests.rs'
-      - 'crates/filament-transport/src/net.rs'
-      - 'crates/filament-transport/src/net/**'
-      - 'crates/filament-transport/src/http.rs'
-      - 'crates/filament-transport/Cargo.toml'
-      - 'cli/tests/turn-stream-gates.sh'
-      - 'cli/tests/turn-stream-browser.cjs'
-      - '.github/workflows/turn-stream.yml'
-  workflow_dispatch: {}
-
-concurrency:
-  group: turn-stream-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_dispatch:
+    inputs:
+      fix_sha: { required: true }
+      main_sha: { required: true }
 
 env:
   RUSTC_WRAPPER: sccache
@@ -38,62 +18,61 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  turn-stream:
-    name: turn stream gates (ubuntu, netns)
+  arm:
+    name: arm ${{ matrix.arm }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arm: fix, cli: fix, web: fix, rounds: 10 }
+          - { arm: main, cli: main, web: main, rounds: 3 }
+          - { arm: mixed, cli: main, web: fix, rounds: 3 }
     steps:
       - uses: actions/checkout@v4
-
-      - name: Run sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Fall back to uncached builds if the cache backend is down
-        shell: bash
+        with: { fetch-depth: 0 }
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Clean checkouts
         run: |
-          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
-            echo "::warning::sccache unavailable; building without it"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-          fi
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: cli/tests/package-lock.json
-      - name: Install Playwright and Chromium
-        working-directory: cli/tests
+          set -e
+          git worktree add "$RUNNER_TEMP/src-fix" "${{ inputs.fix_sha }}"
+          git worktree add "$RUNNER_TEMP/src-main" "${{ inputs.main_sha }}"
+          git -C "$RUNNER_TEMP/src-fix" rev-parse HEAD; git -C "$RUNNER_TEMP/src-main" rev-parse HEAD
+      - name: Build CLI (${{ matrix.cli }}) and frontend (${{ matrix.web }})
         run: |
-          npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium
-
-      # The bridge unit tests include a real webrtc-rs TURN client and server
-      # allocating and relaying through the TCP bridge.
-      - name: Bridge unit tests
-        run: cargo test -p tunlion-transport --lib turn_bridge
-
-      - name: Build the CLI
-        run: cargo build --release -p tunlion --bin tunlion
-
-      # The browser cells run this tree's frontend (served under the
-      # production origin by the gate's browser driver), not the deployed one.
-      - name: Build the frontend
-        working-directory: frontend
+          set -e
+          (cd "$RUNNER_TEMP/src-${{ matrix.cli }}" && cargo build --locked --release -p tunlion --bin tunlion)
+          cp "$RUNNER_TEMP/src-${{ matrix.cli }}/target/release/tunlion" "$RUNNER_TEMP/tunlion"
+          (cd "$RUNNER_TEMP/src-${{ matrix.web }}/frontend" && npm ci --no-audit --no-fund && npx vite build)
+          (cd "$RUNNER_TEMP/src-fix/cli/tests" && npm ci --no-audit --no-fund && npx playwright install --with-deps chromium)
+      - name: Cells C8-C11, ${{ matrix.rounds }} rounds
         run: |
-          npm ci --no-audit --no-fund
-          npx vite build
-
-      - name: TURN TCP/TLS gates
-        env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-          TURN_GATE_APP_DIST: ${{ github.workspace }}/frontend/dist
-          TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
-        run: bash cli/tests/turn-stream-gates.sh
-
+          set +e
+          T="$RUNNER_TEMP/turn-stream-evidence"; mkdir -p "$T"
+          { echo "arm=${{ matrix.arm }} cli=${{ matrix.cli }} web=${{ matrix.web }}"
+            echo "fix_sha=$(git -C "$RUNNER_TEMP/src-fix" rev-parse HEAD) main_sha=$(git -C "$RUNNER_TEMP/src-main" rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/tunlion"; "$RUNNER_TEMP/tunlion" --version; } | tee "$T/binary.txt"
+          for i in $(seq 1 ${{ matrix.rounds }}); do
+            E="$T/round-$i"
+            TUNLION_BIN="$RUNNER_TEMP/tunlion" TURN_GATE_APP_DIST="$RUNNER_TEMP/src-${{ matrix.web }}/frontend/dist" \
+              TURN_GATE_CELLS="C8 C9 C10 C11" TURN_GATE_EVIDENCE="$E" \
+              timeout 1500 bash "$RUNNER_TEMP/src-fix/cli/tests/turn-stream-gates.sh" > "$E.log" 2>&1
+            for c in C8 C9 C10 C11; do
+              f=$(grep -c "^FAIL: $c:" "$E.log"); p=$(grep -c "^PASS: $c:" "$E.log")
+              if [ "$f" -eq 0 ] && [ "$p" -gt 0 ]; then r=pass; else r=FAIL; fi
+              rot=$(grep -c "rebuilt connection, rebuilding this link" "$E/$c-browser.log" 2>/dev/null)
+              echo "TALLY arm=${{ matrix.arm }} round=$i cell=$c $r pass_checks=$p fail_checks=$f browser_rotation_rebuilds=$rot" | tee -a "$T/tally.txt"
+              grep "^FAIL: $c:" "$E.log" | sed 's/^/    /' | tee -a "$T/tally.txt"
+            done
+          done
+          echo "== totals ${{ matrix.arm }}"; for c in C8 C9 C10 C11; do
+            echo "${{ matrix.arm }} $c pass=$(grep -c "cell=$c pass" "$T/tally.txt") fail=$(grep -c "cell=$c FAIL" "$T/tally.txt")"; done | tee -a "$T/tally.txt"
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: turn-stream-evidence
+          name: evidence-${{ matrix.arm }}
           path: ${{ runner.temp }}/turn-stream-evidence
-          if-no-files-found: warn
