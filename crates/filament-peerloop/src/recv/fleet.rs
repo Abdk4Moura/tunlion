@@ -31,18 +31,25 @@ pub enum RejectedHello {
     /// device of another owner answers every nonce with its own hello; that
     /// admits nothing here and ends nothing. Only a note is written.
     Ignore,
+    /// A hello of this owner that fails (an expired certificate, a bad
+    /// binding) on a paired link: any fleet standing an earlier hello gave the
+    /// link ends; the link and its pairing stay.
+    Unadmit,
     /// The link was met on the fleet channel and claims fleet standing it
     /// cannot prove: refused and dropped.
     Drop,
 }
 
-/// The rule behind [`RejectedHello`]: only a fleet-shaped (sibling) link,
-/// [`shaped_link`], is dropped. Pure.
-pub fn rejected_hello_action(sibling_link: bool) -> RejectedHello {
-    if sibling_link {
-        RejectedHello::Drop
-    } else {
-        RejectedHello::Ignore
+/// The rule behind [`RejectedHello`]: a fleet-shaped (sibling) link,
+/// [`shaped_link`], is dropped; on a paired link only another owner's hello is
+/// ignored, and this owner's failing one ends the link's fleet standing.
+/// `cross_owner`: the hello's certificate names an owner other than this one.
+/// Pure.
+pub fn rejected_hello_action(sibling_link: bool, cross_owner: bool) -> RejectedHello {
+    match (sibling_link, cross_owner) {
+        (true, _) => RejectedHello::Drop,
+        (false, true) => RejectedHello::Ignore,
+        (false, false) => RejectedHello::Unadmit,
     }
 }
 
@@ -65,12 +72,18 @@ mod rejected_hello_tests {
     /// nothing else (no record, principal, proven key, standing or link role).
     #[test]
     fn a_rejected_hello_drops_only_a_sibling_link() {
-        assert_eq!(rejected_hello_action(true), RejectedHello::Drop, "an impostor on the fleet channel is dropped");
-        assert_eq!(rejected_hello_action(false), RejectedHello::Ignore, "a paired link is left alone");
+        assert_eq!(rejected_hello_action(true, true), RejectedHello::Drop, "an impostor on the fleet channel is dropped");
+        assert_eq!(rejected_hello_action(true, false), RejectedHello::Drop, "a failing sibling is dropped");
+        assert_eq!(rejected_hello_action(false, true), RejectedHello::Ignore, "another owner's hello on a paired link");
+        assert_eq!(
+            rejected_hello_action(false, false),
+            RejectedHello::Unadmit,
+            "this owner's failing hello ends the paired link's fleet standing"
+        );
         let src = include_str!("dispatch/handlers/control_fleet.rs");
         let start = src.find("== crate::recv::fleet::RejectedHello::Ignore =>").expect("the ignore arm");
         let arm = &src[start..];
-        let end = arm.find("\n                    Err(e) => {").expect("the drop arm follows");
+        let end = arm.find("\n                    Err(e) if").expect("the unadmit arm follows");
         let arm = &arm[..end];
         for effect in [
             "drop_link", "link_mut", "admit", "insert(", "remove(", "fleet_standing", "fleet_verified",
@@ -79,5 +92,10 @@ mod rejected_hello_tests {
             assert!(!arm.contains(effect), "the ignore arm changes state ({effect}): {arm}");
         }
         assert!(arm.contains("fleet_hello_note"), "the ignore arm still notes the hello");
+        let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");
+        let arm = &src[start..];
+        let arm = &arm[..arm.find("\n                    Err(e) => {").expect("the drop arm follows")];
+        assert!(arm.contains("fleet_verified.remove(&pid)") && arm.contains("fleet_standing.forget(&pid)"), "the unadmit arm ends fleet standing: {arm}");
+        assert!(!arm.contains("drop_link"), "the unadmit arm keeps the paired link: {arm}");
     }
 }
