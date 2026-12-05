@@ -45,8 +45,10 @@ on:
       - "cli/tests/known-device*"
 
 jobs:
-  # DIAGNOSTIC (diag/webkit-pair-identity, never merged): pair-identity on
-  # webkit-ipad, 5 rounds alternating main, #999 and #1005 on one runner.
+  # DIAGNOSTIC (diag/temporary-access-pid, never merged): pair-identity on
+  # webkit-ipad, 5 rounds alternating #1018 after the main update (3ff9caa52),
+  # #1018 before it (f998230e) and main (5942eba84), plus a chromium control at
+  # 3ff9caa52, all on one runner.
   webkit-pair-identity:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -65,30 +67,31 @@ jobs:
       - name: Prepare the three trees
         run: |
           set -e
-          for t in main:61b74501a1eeb7c24509193d0426d1aa1a98fe3c p999:61eb6750673d45732616670b0de31d8e42ded397 p1005:7930c8d88535505d598b813c67d9d36dba3371a5; do
+          for t in after:3ff9caa5291da4729fbba7b39c86f9ac4458ff30 before:f998230e23404f53b99feeb8493984d5658bcc83 main:5942eba841d8ccfbe2dd02cd7c0b39bd7ec4723c; do
             n=${t%%:*}; sha=${t#*:}
-            git fetch --no-tags origin "$sha" || git fetch --no-tags origin work/pq-pairing work/pq-data-gate
+            git fetch --no-tags origin "$sha" || git fetch --no-tags origin work/temporary-access main
             git worktree add "$RUNNER_TEMP/$n" "$sha"
             (cd "$RUNNER_TEMP/$n/frontend" && npm ci --no-audit --no-fund >/dev/null && VITE_TUNLION_API= npm run build >/dev/null)
             echo "$n $(git -C "$RUNNER_TEMP/$n" rev-parse HEAD)"
           done
           cd "$RUNNER_TEMP/main/frontend" && npx playwright install --with-deps chromium webkit
-      - name: pair-identity on webkit-ipad, 5 rounds alternating
+      - name: pair-identity, 5 rounds alternating
         run: |
           set +e
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
           for i in 1 2 3 4 5; do
-            for n in main p999 p1005; do
+            for c in after:webkit-ipad before:webkit-ipad main:webkit-ipad after:chromium; do
+              n=${c%%:*}; e=${c#*:}; k="$n-$e"
               s=$(date +%s.%N)
-              (cd "$RUNNER_TEMP/$n" && TUNLION_TEST_VENV=python3 PID_ENGINES=webkit-ipad timeout 600 node frontend/tests/pair-identity.spec.cjs) > "$O/$n-$i.log" 2>&1
+              (cd "$RUNNER_TEMP/$n" && TUNLION_TEST_VENV=python3 PID_ENGINES=$e timeout 600 node frontend/tests/pair-identity.spec.cjs) > "$O/$k-$i.log" 2>&1
               rc=$?; t=$(awk "BEGIN{printf \"%.1f\", $(date +%s.%N) - $s}")
-              echo "TALLY $n round=$i rc=$rc ${t}s" | tee -a "$O/tally.txt"
-              [ $rc -eq 0 ] || grep -E "FAIL|Timeout" "$O/$n-$i.log" | head -3
+              echo "TALLY $k round=$i rc=$rc ${t}s" | tee -a "$O/tally.txt"
+              [ $rc -eq 0 ] || grep -E "FAIL|Timeout" "$O/$k-$i.log" | head -3
             done
           done
-          echo "== totals"; for n in main p999 p1005; do echo "$n fail=$(grep -c "TALLY $n .* rc=[1-9]" "$O/tally.txt")/5"; done | tee -a "$O/tally.txt"
+          echo "== totals"; for k in after-webkit-ipad before-webkit-ipad main-webkit-ipad after-chromium; do echo "$k fail=$(grep -c "TALLY $k .* rc=[1-9]" "$O/tally.txt")/5"; done | tee -a "$O/tally.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: webkit-pair-identity
+          name: temporary-access-pid
           path: ${{ runner.temp }}/out
