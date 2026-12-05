@@ -1,68 +1,46 @@
 #!/usr/bin/env bash
 # Drive one ci-dogfood run from this machine.
 #
-#   scripts/ci-dogfood.sh [--runner NAME] [--host NAME] [--ref BRANCH] [--keep-secret]
+#   scripts/ci-dogfood.sh [--runner NAME] [--ref BRANCH]
 #
 # What it does, in order:
-#   1. mints a bounded, expiring invitation for one CI box
-#   2. puts it in the repo secret TUNLION_INVITE (never on a command line)
-#   3. dispatches .github/workflows/ci-dogfood.yml on `--ref`
-#   4. waits until the box is online, then sends the payload over tunlion
-#   5. waits for the bundle in the inbox, verifies its sha256, prints the result
-#   6. forgets the device and removes the secret
+#   1. dispatches .github/workflows/ci-dogfood.yml on `--ref`; the box joins
+#      with the standing TUNLION_CI_AUTH_KEY secret into the group `ci`
+#   2. finds the box by the device ID its own run uploads (artifact
+#      lease-identity-NAME), as the one device redeemed into `ci` with that ID;
+#      a name is never trusted, the box chose it
+#   3. sends the payload to that device key, then pulls the bundle back over
+#      exec and verifies its sha256
 #
-# Requires: tunlion (this machine's daemon up), gh (authenticated), tar, sha256sum.
+# Requires: tunlion (this machine's daemon up, in the key's mesh), gh
+# (authenticated), python3, tar, sha256sum, and the owner's grants from this
+# machine to group:ci: shell and files.
 set -euo pipefail
 
 RUNNER="ci-$(date +%Y%m%d-%H%M%S)"
-# This machine's tunlion petname, not its hostname: the box sends the bundle to
-# a tunlion device name. Override with --host.
-HOST_NAME="dovm"
 REF="$(git rev-parse --abbrev-ref HEAD)"
-KEEP_SECRET=0
-INV_DIR=""
-INV=""
 PAYLOAD_DIR=""
+OUT=""
+WORK_REMOTE=/home/runner/work/_temp/tunlion-work
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --runner) RUNNER="$2"; shift 2 ;;
-    --host) HOST_NAME="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
-    --keep-secret) KEEP_SECRET=1; shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 cleanup() {
-  [ -n "$INV_DIR" ] && rm -rf "$INV_DIR"
   [ -n "$PAYLOAD_DIR" ] && rm -rf "$PAYLOAD_DIR"
-  if [ "$KEEP_SECRET" = "0" ]; then
-    gh secret delete TUNLION_INVITE -R "$(repo)" >/dev/null 2>&1 || true
-  fi
+  [ -n "$OUT" ] && rm -rf "$OUT"
 }
 trap cleanup EXIT
 
 repo() { gh repo view --json nameWithOwner -q .nameWithOwner; }
 
 say() { printf '\n== %s\n' "$*"; }
-
-# `--out` writes a NEW file and refuses to clobber, so hand it a name that does
-# not exist yet rather than mktemp's pre-created file.
-INV_DIR="$(mktemp -d)"
-INV="$INV_DIR/invitation"
-# A RUNNER invitation: the box is an ephemeral device. The owner records it
-# under the name minted here so it can be addressed (`send --to`, `exec`), but
-# it gets no fleet membership, siblings never list it, its access ends with the
-# job's lease (TUNLION_LEASE in ci-dogfood.yml), and it is removed here when it
-# departs (`down` on the box) or after a short offline budget.
-say "minting a runner invitation for $RUNNER (transfer only, 45m)"
-tunlion add --for runner --name "$RUNNER" --allow transfer --expires 45m \
-  --out "$INV" -y --no-interactive >/dev/null
-
-say "setting TUNLION_INVITE on $(repo)"
-gh secret set TUNLION_INVITE -R "$(repo)" < "$INV"
 
 say "building the payload"
 PAYLOAD_DIR="$(mktemp -d)"
@@ -85,66 +63,89 @@ SH
 tar -cf "$PAYLOAD_DIR/payload-$RUNNER.tar" -C "$PAYLOAD_DIR" job.json build.sh
 
 say "dispatching ci-dogfood.yml on $REF"
-gh workflow run ci-dogfood.yml -R "$(repo)" --ref "$REF" \
-  -f runner_name="$RUNNER" -f host_name="$HOST_NAME"
+gh workflow run ci-dogfood.yml -R "$(repo)" --ref "$REF" -f runner_name="$RUNNER"
 
-# The run id is the one thing a human needs when this stalls, and it takes a
-# moment to appear. Print it now rather than only on failure.
-RUN_URL=""
-for i in $(seq 1 10); do
+# The run whose job is named for this runner: the one that will upload its
+# device ID.
+RUN_ID=""
+for i in $(seq 1 30); do
   sleep 2
-  RUN_URL=$(gh run list -R "$(repo)" --workflow ci-dogfood.yml --limit 1 --json url --jq '.[0].url' 2>/dev/null || true)
-  [ -n "$RUN_URL" ] && break
+  for id in $(gh run list -R "$(repo)" --workflow ci-dogfood.yml --limit 5 --json databaseId --jq '.[].databaseId'); do
+    if gh api "repos/$(repo)/actions/runs/$id/jobs" --jq '.jobs[].name' 2>/dev/null | grep -qx "job on $RUNNER"; then
+      RUN_ID=$id
+      break 2
+    fi
+  done
 done
-say "run: ${RUN_URL:-<could not resolve the run url>}"
+[ -n "$RUN_ID" ] || { echo "could not find the run for $RUNNER" >&2; exit 6; }
+say "run: https://github.com/$(repo)/actions/runs/$RUN_ID"
 
-# `devices --json` answering `online: false` is NOT "cannot send to it": a
-# connected daemon that is not mid-transfer reports `status: idle`. The question
-# a caller has is "can I reach it", which is exactly what `reach` answers.
-# (docs/ci-ux.md keeps this as the case for a `wait <device>` verb.)
-online() {
-  tunlion reach "$RUNNER" --timeout 15 --json >/dev/null 2>&1
+# The box's device key: the ID its run uploaded, matched against the devices
+# redeemed under a live key into `ci` on this machine. Exactly one, or none.
+device_key() {
+  local art blob
+  art=$(gh api "repos/$(repo)/actions/runs/$RUN_ID/artifacts" \
+    --jq ".artifacts[] | select(.name == \"lease-identity-$RUNNER\") | .id" 2>/dev/null | head -n1)
+  [ -n "$art" ] || return 1
+  blob="$OUT/identity.zip"
+  gh api "repos/$(repo)/actions/artifacts/$art/zip" > "$blob" 2>/dev/null || return 1
+  tunlion keys --json | python3 -c '
+import json, re, sys, time, zipfile
+dev = zipfile.ZipFile(sys.argv[1]).read("device-id").decode().strip().lower()
+if not re.fullmatch(r"[0-9a-f]{16,64}", dev):
+    sys.exit(1)
+hits = set()
+for k in json.load(sys.stdin).get("keys", []):
+    if "ci" not in k.get("groups", []) or k.get("revoked") or k.get("expired"):
+        continue
+    if k.get("expires") and k["expires"] <= time.time():
+        continue
+    hits.update(d for d in k.get("devices", []) if d.startswith(dev))
+if len(hits) != 1:
+    sys.exit(1)
+print(hits.pop())
+' "$blob"
 }
 
-say "waiting for $RUNNER to come online (up to 15 min)"
+OUT="$(mktemp -d)"
+say "waiting for $RUNNER to join and serve (up to 15 min)"
+KEY=""
 deadline=$(( $(date +%s) + 900 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  if online; then
-    say "$RUNNER is online"
+  if [ -z "$KEY" ]; then KEY=$(device_key || true); fi
+  if [ -n "$KEY" ] && TUNLION_NO_WARM_REUSE=1 tunlion exec "$KEY" -- true >/dev/null 2>&1; then
     break
   fi
   sleep 5
 done
-if [ "$(date +%s)" -ge "$deadline" ]; then
-  echo "the box never came online; check ${RUN_URL:-the workflow run}" >&2
+if [ -z "$KEY" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+  echo "the box never served; check run $RUN_ID" >&2
   exit 6
 fi
+say "$RUNNER is device ${KEY:0:16}"
 
 say "sending the payload"
-tunlion send "$PAYLOAD_DIR/payload-$RUNNER.tar" --to "$RUNNER" --timeout 300 --json >/dev/null
+tunlion send "$PAYLOAD_DIR/payload-$RUNNER.tar" --to "$KEY" --timeout 300 --json >/dev/null
 
-say "waiting for the bundle in the inbox"
-INBOX="${TUNLION_INBOX:-$HOME/Tunlion}"
+say "waiting for the bundle"
+REMOTE=""
 deadline=$(( $(date +%s) + 900 ))
-BUNDLE=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  BUNDLE=$(find "$INBOX" -maxdepth 2 -type f -name 'bundle*.tar' -newermt '-20 minutes' -print -quit 2>/dev/null || true)
-  [ -n "$BUNDLE" ] && break
+  REMOTE=$(tunlion exec "$KEY" -- cat "$WORK_REMOTE/bundle.ready" 2>/dev/null || true)
+  [ -n "$REMOTE" ] && break
   sleep 5
 done
-if [ -z "$BUNDLE" ]; then
-  echo "no bundle arrived in $INBOX; check the workflow run" >&2
+if [ -z "$REMOTE" ]; then
+  echo "no bundle was ready; check run $RUN_ID" >&2
   exit 6
 fi
 
-say "verifying $BUNDLE"
-OUT="$(mktemp -d)"
-tar -xf "$BUNDLE" -C "$OUT"
-( cd "$OUT" && sha256sum -c out.sha256 )
+say "pulling and verifying the bundle"
+tunlion exec "$KEY" -- cat "$REMOTE" > "$OUT/bundle.tar"
+tunlion exec "$KEY" -- touch "$WORK_REMOTE/bundle.pulled"
+mkdir -p "$OUT/b"
+tar -xf "$OUT/bundle.tar" -C "$OUT/b"
+( cd "$OUT/b" && sha256sum -c out.sha256 )
 echo
-cat "$OUT/build-info.txt"
-say "verified: $BUNDLE"
-
-say "cleaning up"
-tunlion devices forget "$RUNNER" -y >/dev/null 2>&1 || true
+cat "$OUT/b/build-info.txt"
 echo "done: $RUNNER"

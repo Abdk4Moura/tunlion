@@ -36,8 +36,8 @@ found by the health probe like any idle runner.
 Safety:
 - HARD CAP: never more than --max-leases leases alive at once (every state but
   released counts, including ones being requested or released), and never
-  more than --max-leases-per-day requested in 24 h (each lease spends one use
-  of the TUNLION_CI_WORKER_INVITE invitation).
+  more than --max-leases-per-day requested in 24 h (each lease joins with
+  the reusable TUNLION_CI_AUTH_KEY auth key into the group `ci`).
 - Provisioning failures back off exponentially (1, 2, 4 ... 60 min); after
   --breaker consecutive failures the pool stops leasing until `undrain`, so an
   enrollment problem never turns into a retry storm against the owner daemon.
