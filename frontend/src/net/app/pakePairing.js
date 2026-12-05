@@ -22,6 +22,8 @@
 // wait for the copy made for this link (the peer's re-send binds its current
 // link). Only a confirmation that matches no link of ours refuses the code.
 
+import { bindingFrom, sameBinding, temporaryCaps, confirmCanon, PURPOSE } from './temporaryAccess.js'
+
 export const RESEND_FIRST_MS = 250
 export const RESEND_CAP_MS = 2000
 
@@ -42,8 +44,13 @@ export function resendDelay(step) {
 /// is exchanged (or null). `getStaleFingerprints()` returns the {mine, theirs}
 /// of earlier, closed links to the same peer (newest first).
 export class PakeCeremony {
-  constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, getStaleFingerprints = () => [], now = () => Date.now() }) {
+  constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, getStaleFingerprints = () => [], now = () => Date.now(), claimer = false }) {
     this.nameplate = nameplate
+    // A claimer (this browser entered the code) follows the host's purpose:
+    // when the host's first element names temporary access, this ceremony
+    // becomes that one (see temporaryAccess.js), with no way back.
+    this.claimer = claimer
+    this.temporary = null // { binding } once the host's element named it
     this.caps = caps
     this.capsCanon = capsCanon
     this.session = session
@@ -111,6 +118,7 @@ export class PakeCeremony {
   /// Handle an inbound opaque signal. Returns true if it was a PAKE message
   /// (and thus consumed); false if it should fall through to WebRTC.
   onSignal(data) {
+    if ((data?.type === 'pake-msg' || data?.type === 'pake-confirm') && !this._purposeMatches(data)) return true
     if (data?.type === 'pake-msg') {
       if (!this.haveK) this._absorb(data.msg)
       return true
@@ -138,6 +146,48 @@ export class PakeCeremony {
     return false
   }
 
+  // The purpose every PAKE payload must carry. An ordinary ceremony accepts
+  // none; a temporary one only the host's role and the exact binding. The
+  // host's first element may turn a claimer's ceremony temporary (before K,
+  // and only then); our element is then re-sent with the purpose, the SAME
+  // element, so it is never a second password guess.
+  _purposeMatches(data) {
+    if (this.aborted) return false
+    if (!this.temporary && this.claimer && !this.haveK && data.type === 'pake-msg') {
+      let binding = null
+      try { binding = bindingFrom(data) } catch (e) {
+        this.aborted = String(e?.message || e)
+        return false
+      }
+      if (binding) {
+        this.temporary = { binding }
+        this.caps = [temporaryCaps(binding)]
+        this.capsCanon = this.caps[0]
+        if (this.sentMsg) {
+          this.sendSignal(this._msgPayload())
+          this._arm()
+        }
+        return true
+      }
+    }
+    const ok = this.temporary
+      ? data.purpose === PURPOSE && data.access_role === 'host' && sameBinding(safeBinding(data), this.temporary.binding)
+      : data.purpose === undefined && data.access_binding === undefined
+    if (!ok) this.aborted = 'pairing purpose/binding mismatch; temporary access cannot fall back to an ordinary pairing'
+    return ok
+  }
+
+  // The canon the confirmation MAC binds: the caps, and for temporary access
+  // also which fingerprint is the host's (theirs) and which is ours.
+  _canon(fps) {
+    return this.temporary ? confirmCanon(this.capsCanon, fps.theirs, fps.mine) : this.capsCanon
+  }
+
+  _decorate(payload) {
+    if (!this.temporary) return payload
+    return { ...payload, purpose: PURPOSE, access_binding: this.temporary.binding, access_role: 'recipient' }
+  }
+
   _absorb(msgB64) {
     if (!this.session.finish(b64d(msgB64))) {
       this.aborted = 'malformed key-exchange message'
@@ -154,7 +204,7 @@ export class PakeCeremony {
       this._pendingConfirmMac = mac
       return
     }
-    if (this.session.verifyPeerConfirm(fps.mine, fps.theirs, this.capsCanon, mac)) {
+    if (this.session.verifyPeerConfirm(fps.mine, fps.theirs, this._canon(fps), mac)) {
       // CONFIRMED. Derive the pinned secret from K (agreed, never transmitted).
       this.secret = this.session.secret()
       // Ours may not have gone out yet (the fingerprints arrived with theirs).
@@ -172,7 +222,7 @@ export class PakeCeremony {
     let stale = []
     try { stale = this.getStaleFingerprints() || [] } catch {}
     return stale.some((fps) => fps?.mine && fps?.theirs
-      && this.session.verifyPeerConfirm(fps.mine, fps.theirs, this.capsCanon, mac))
+      && this.session.verifyPeerConfirm(fps.mine, fps.theirs, this._canon(fps), mac))
   }
 
   // Already confirmed, and the peer re-sent its confirmation: it has not heard
@@ -182,7 +232,7 @@ export class PakeCeremony {
   // nothing and is never a second attempt.
   _answerDuplicate(mac) {
     const fps = this.getFingerprints()
-    if (!fps || !this.session.verifyPeerConfirm(fps.mine, fps.theirs, this.capsCanon, mac)) return
+    if (!fps || !this.session.verifyPeerConfirm(fps.mine, fps.theirs, this._canon(fps), mac)) return
     const payload = this._confirmPayload()
     if (!payload) return
     this.sendSignal({ ...payload, answer: true })
@@ -195,7 +245,7 @@ export class PakeCeremony {
   }
 
   _msgPayload() {
-    return { type: 'pake-msg', v: 2, msg: b64(this.msg), np: this.nameplate }
+    return this._decorate({ type: 'pake-msg', v: 2, msg: b64(this.msg), np: this.nameplate })
   }
 
   // Deterministic in K, the fingerprints and the caps, so every copy is the
@@ -204,10 +254,14 @@ export class PakeCeremony {
   _confirmPayload() {
     const fps = this.getFingerprints()
     if (!fps) return null
-    const mac = this.session.ourConfirm(fps.mine, fps.theirs, this.capsCanon)
+    const mac = this.session.ourConfirm(fps.mine, fps.theirs, this._canon(fps))
     if (!mac) return null
-    return { type: 'pake-confirm', v: 2, mac: b64(mac), msg: b64(this.msg), caps: this.caps, np: this.nameplate }
+    return this._decorate({ type: 'pake-confirm', v: 2, mac: b64(mac), msg: b64(this.msg), caps: this.caps, np: this.nameplate })
   }
+}
+
+function safeBinding(data) {
+  try { return bindingFrom(data) } catch { return null }
 }
 
 // Minimal base64 helpers for the opaque 33-byte element / 32-byte MAC payloads.

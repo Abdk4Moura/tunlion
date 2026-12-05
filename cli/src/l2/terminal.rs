@@ -1284,7 +1284,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                 } else {
                                     format!(
                                         "or '{peer}' pairs this device again, with shell: {}",
-                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --allow transfer,shell")
+                                        crate::ui::paint(crate::ui::Tone::Brand, "tunlion add --for person --allow transfer,shell")
                                     )
                                 },
                             ],
