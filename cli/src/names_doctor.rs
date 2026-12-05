@@ -82,7 +82,7 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
     if !r.registered {
         let how = match os {
             "linux" => "a daemon running as root registers them",
-            "windows" => "the tunlion service registers them (`tunlion up --install --system`, as administrator)",
+            "windows" => "the system service registers them (`tunlion up --install --system`, as administrator)",
             "macos" => "the network helper registers them (`tunlion up --install`)",
             _ => "this system has no registration yet",
         };
