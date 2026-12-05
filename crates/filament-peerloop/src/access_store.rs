@@ -769,14 +769,17 @@ pub fn cut_devices(
         .collect()
 }
 
-/// Every device whose links must close: each device a `Freeze` or `Remove`
-/// names that the engine cuts, and each device an `Enrol` or a `Redeem`
-/// names that is no longer a member (its enrolments, or the auth key it
-/// joined with, were signed by keys that no longer count, such as an owner
-/// key on a frozen device, or they ended) and that this device holds no live
-/// introduction of (an outsider with a live pair stays: the engine still
-/// counts its pair grants). The local
-/// device is listed only when a freeze or removal cuts it.
+/// Every device whose links must close as cut: each device a `Freeze` or
+/// `Remove` names that the engine cuts, and each device an `Enrol` or a
+/// `Redeem` names of which no membership counts any more (its enrolments, or
+/// the auth key it joined with, were signed or recorded by keys that no longer
+/// count, such as an owner key on a frozen device) and that this device holds
+/// no live introduction of (an outsider with a live pair stays: the engine
+/// still counts its pair grants). A membership that only ended in time (an
+/// enrolment or an invitation that expired, an ephemeral departure, the mesh's
+/// end) is not a cut: the engine refuses it as expired, and live sessions end
+/// on the expiry path with that reason. The local device is listed only when
+/// a freeze or removal cuts it.
 pub fn all_cut_devices(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -820,7 +823,7 @@ pub fn all_cut_devices(
     out.extend(
         enrolled
             .into_iter()
-            .filter(|d| Some(d) != local_device && !engine.in_mesh(&device_id(d)) && !introduced(d)),
+            .filter(|d| Some(d) != local_device && engine.member_until(&device_id(d)) == 0 && !introduced(d)),
     );
     out.into_iter().collect()
 }
@@ -4953,6 +4956,61 @@ mod tests {
         // the owner keeps x1 by re-signing its enrolment: it is a member again
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
         assert!(!cuts(&ps).contains(&x1));
+    }
+
+    /// Expiry is not a cut. A device whose enrolment only ended in time is not
+    /// swept as frozen or removed; the engine still refuses it, not as frozen.
+    /// A frozen member, and a runner whose redemption a frozen device
+    /// recorded, are still cut.
+    #[test]
+    fn an_expired_membership_is_refused_as_expired_not_cut() {
+        let dir = TempDir::new("sweep-expiry-not-cut");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (_, guest) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (_, runner) = gen_ed25519();
+        let key_id: KeyId = [0x33; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: laptop, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            // the guest's enrolment ends at 60; the clock below is 100
+            sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60) }),
+            sign_phrase(&phrase, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: 1, at: 50, proof })).unwrap();
+        let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        let use_ask = Ask::Use(AccessVerb::Files);
+
+        let got = cuts(&ps);
+        assert!(!got.contains(&guest), "an expired enrolment is not a cut: {got:?}");
+        let (allowed, reason) = decide(ps.store(), &srv, ps.local_state(), &guest, &use_ask, 100);
+        assert!(!allowed, "the expired guest is still refused");
+        assert_ne!(reason, Reason::Freeze, "and not as frozen or removed");
+        assert!(!got.contains(&runner), "a runner recorded by a live member stays");
+
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: rec })).unwrap();
+        let got = cuts(&ps);
+        assert!(got.contains(&laptop), "a frozen member is cut");
+        assert!(got.contains(&runner), "a runner whose recorder is frozen is cut");
+        assert!(!got.contains(&guest), "the expired guest is still not reported as cut");
     }
 
     /// Grants and freezes confirmed in a batch (every `pending confirm`, and
