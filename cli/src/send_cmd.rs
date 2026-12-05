@@ -110,14 +110,26 @@ async fn offer_pair_keep(conn: &Conn, pid: &str, secret: &str) -> bool {
     handed
 }
 
-/// A sending `--remember` the receiver accepted, with its proven device key:
-/// record the introduction (a `Pair` for that key; this side grants nothing
-/// by default, the receiving side grants files). Once. A failure is said; the
-/// end of the send then undoes the record (fail closed).
-fn remember_introduce(accepted: bool, key: Option<[u8; 32]>, name: Option<&str>) {
+/// A sending `--remember` the receiver accepted, with the certificate it
+/// proved on the ceremony's link: record that certificate on the remembered
+/// record (stored with `secret`), so a later link named by it is keyed by the
+/// record, and the introduction (a `Pair` for its key; this side grants
+/// nothing by default, the receiving side grants files). Once. A failure is
+/// said; the end of the send then undoes the record (fail closed).
+fn remember_introduce(
+    accepted: bool,
+    cert: Option<&identity::DeviceCert>,
+    name: Option<&str>,
+    secret: Option<&str>,
+) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (true, Some(key), Some(name)) = (accepted, key, name) else { return };
+    let (true, Some(cert), Some(name), Some(secret)) = (accepted, cert, name, secret) else { return };
     if crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed) {
+        return;
+    }
+    let key = cert.device_pub;
+    if let Err(e) = crate::devices_store::store().devices_set_remembered_cert(name, secret, cert) {
+        ui::debug(&format!("send: could not record the device key of '{name}': {e}"));
         return;
     }
     // A key already paired here keeps its pairing as it is (a remember is not
@@ -982,7 +994,7 @@ pub(crate) async fn send_cmd(
     // The receiver proves its device key for the remember (our challenge, sent
     // with the offer): the nonce, then the key, then the introduction.
     let mut remember_nonce: Option<(String, [u8; 32])> = None;
-    let mut remember_key: Option<[u8; 32]> = None;
+    let mut remember_cert: Option<identity::DeviceCert> = None;
     let mut remember_accepted = false;
     let mut remember_retry_at: Option<Instant> = None;
     let mut remember_retries = 0u8;
@@ -2823,13 +2835,20 @@ pub(crate) async fn send_cmd(
                 // The receiver's proof for the remember: its device key, to
                 // record the introduction under once it accepted.
                 Some("identity-expose") if remember_nonce.as_ref().is_some_and(|(p, _)| *p == pid) => {
+                    // Taken only on the code ceremony's confirmed link (its
+                    // fingerprints are the ones the code confirmation bound),
+                    // and the proof is bound to them.
+                    if !conn.holds_code_authority(&pid).await {
+                        ui::debug("send: the receiver's key proof for the remember came on a link the code did not confirm");
+                        continue;
+                    }
                     let fps = conn.proof_fps(&pid).await;
                     let (_, nonce) = remember_nonce.clone().expect("checked");
                     let own = crate::overlay::overlay_pubkey_bytes().ok();
                     match filament_peerloop::recv::identity::check_expose(&v, &nonce, own, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         Ok(cert) => {
-                            remember_key = Some(cert.device_pub);
-                            remember_introduce(remember_accepted, remember_key, remembered_as.as_deref());
+                            remember_cert = Some(cert);
+                            remember_introduce(remember_accepted, remember_cert.as_ref(), remembered_as.as_deref(), remember_offer.as_ref().map(|(_, s)| s.as_str()));
                         }
                         Err(why) => ui::debug(&format!("send: the receiver's key proof for the remember refused: {why}")),
                     }
@@ -3020,7 +3039,7 @@ pub(crate) async fn send_cmd(
                             ));
                         } else {
                             remember_accepted = true;
-                            remember_introduce(remember_accepted, remember_key, remembered_as.as_deref());
+                            remember_introduce(remember_accepted, remember_cert.as_ref(), remembered_as.as_deref(), remember_offer.as_ref().map(|(_, s)| s.as_str()));
                             ui::say(&conn.roster(
                                 &pid,
                                 ui::glyph_ok(),

@@ -450,6 +450,9 @@ impl RecvStore for CliRecv {
     fn devices_store(&self, name: &str, secret: &str) -> Result<String> {
         crate::device_view::devices_store(name, secret)
     }
+    fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &identity::DeviceCert) -> Result<()> {
+        crate::devices_store::store().devices_set_remembered_cert(name, secret, cert)
+    }
     fn devices_store_new(
         &self,
         name: &str,

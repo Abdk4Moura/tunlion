@@ -1043,12 +1043,6 @@ from a cut snapshot refreshed on the overlay input cadence (seconds); a hello
 inside that window is admitted to the link only, and every open on it still
 asks the engine, which already counts the freeze.
 
-`shell --ssh` installs nothing on the peer. The bootstrap returns host keys
-only; every ssh login (`shell --ssh`, sshfs mounts, rsync backups) presents a
-short-lived certificate the peer signs after asking the engine, bounded by the
-grant's end. A per-device `tunlion-managed` block an older build wrote to
-authorized_keys is removed when `up` starts.
-
 An access request is filed under the asker's authenticated device key, and an
 approval grants exactly that key; the name the owner is shown is never
 resolved again.

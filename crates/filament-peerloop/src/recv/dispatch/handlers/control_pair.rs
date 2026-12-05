@@ -41,17 +41,26 @@ impl RecvLoop<'_> {
             // The sender's device key, proven on this link by a proof bound
             // to it (the challenge at the code ceremony's confirm): what the
             // remember introduces. Without one nothing is remembered.
+            // The certificate is the one that proof recorded (its key is
+            // the link-bound one), so the remembered record is keyed by
+            // what the ceremony proved and nothing later.
             let current = conn.proof_fps(&pid).await;
-            let link_key = conn
-                .link(&pid)
-                .and_then(|l| crate::recv::remember::link_bound_key(l, current.as_ref()));
+            let proven = ports.identity.load_provisional_identity(&format!("peer-{pid}"));
+            let link_cert = conn.link(&pid).and_then(|l| {
+                crate::recv::remember::link_bound_cert(
+                    l,
+                    current.as_ref(),
+                    proven,
+                    crate::access_store::now_utc_secs(),
+                )
+            });
             let kept = match (&remember, ceremony_peer) {
                 (Some(name), true) => match crate::recv::remember::remember_received(
                     ports.store.as_ref(),
                     &conn.host.config_dir(),
                     name,
                     &sec,
-                    link_key,
+                    link_cert.as_ref(),
                     crate::access_store::now_utc_secs(),
                 ) {
                     Ok((stored, done)) => {

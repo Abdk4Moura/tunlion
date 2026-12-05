@@ -1266,6 +1266,8 @@ mod tests {
             svc: IdentityService,
             me: [u8; 32],
             mesh: crate::access_gate::test_store::TestMesh,
+            /// The access store the gate decides from.
+            access: std::path::PathBuf,
         }
 
         impl Rig {
@@ -1287,7 +1289,33 @@ mod tests {
                 }
                 let me = svc.overlay.public_key_bytes().unwrap();
                 let mesh = crate::access_gate::test_store::TestMesh::new(me, &[]);
-                Rig { root, svc, me, mesh }
+                let access = mesh.dir.clone();
+                Rig { root, svc, me, mesh, access }
+            }
+
+            /// An instance whose record `NAME` a `receive --remember`
+            /// ceremony stored, with the certificate that ceremony proved
+            /// (`remember_received`), and whose access store holds the
+            /// introduction it made.
+            fn remembered(tag: u32, ceremony: &DeviceCert) -> Self {
+                let root = std::env::temp_dir().join(format!("fil-id-rem-{}-{}", std::process::id(), tag));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                let svc = service(&root, Arc::new(VecLog::new()));
+                let me = svc.overlay.public_key_bytes().unwrap();
+                let (stored, _) = crate::recv::remember::remember_received(
+                    svc.store(),
+                    &root,
+                    NAME,
+                    &"ab".repeat(32),
+                    Some(ceremony),
+                    crate::access_store::now_utc_secs(),
+                )
+                .unwrap();
+                assert_eq!(stored, NAME);
+                let mesh = crate::access_gate::test_store::TestMesh::new(me, &[]);
+                let access = root.clone();
+                Rig { root, svc, me, mesh, access }
             }
 
             /// A fresh link `PID` on this instance: no pair proof yet, no
@@ -1295,7 +1323,7 @@ mod tests {
             async fn link(&self) -> (Conn, tokio::net::TcpStream) {
                 let host: Arc<dyn HostServices> = Arc::new(RecordHost {
                     records: DeviceStore::open(&self.root),
-                    access: self.mesh.dir.clone(),
+                    access: self.access.clone(),
                     me: self.me,
                 });
                 let mut l = link(host.clone(), None, None);
@@ -1454,6 +1482,50 @@ mod tests {
             rig.mesh.grant(peer.1.device_pub, tunlion_objects::Verb::Files);
             assert!(files(&conn).allowed, "an enrolled, granted key on a proven link");
             let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// A `--remember` record holds the key its ceremony proved. On a
+        /// later link named by that record, the same key is keyed from the
+        /// record, proves, and its file is admitted; a valid proof of another
+        /// key on that link is refused and admits nothing.
+        #[tokio::test]
+        async fn a_remembered_record_keys_its_next_link_and_refuses_another_key() {
+            let ceremony = device(20, &UserKey::from_seed(&[2u8; 32]).unwrap());
+            let impostor = device(21, &UserKey::from_seed(&[2u8; 32]).unwrap());
+            let rig = Rig::remembered(line!(), &ceremony.1);
+            let files = |conn: &Conn| {
+                crate::access_gate::decide_for(
+                    conn.host.as_ref(),
+                    conn.access_cache(),
+                    conn.authenticated_device_key(PID),
+                    &crate::access_gate::use_ask(tunlion_access::Verb::Files),
+                )
+            };
+
+            // Allowed: the next link, named by the record, is keyed from it
+            // before any proof, proves the same key, and the file is admitted.
+            let (mut conn, _far) = rig.link().await;
+            Rig::pair_proof(&mut conn);
+            assert_eq!(conn.link(PID).unwrap().identity_device_pub, Some(ceremony.1.device_pub), "keyed from the record");
+            assert!(files(&conn).allowed, "the remembered key's file, inferred from the record");
+            assert!(rig.prove(&mut conn, &ceremony), "the ceremony's key proves");
+            assert_eq!(proven_as(&conn), Some(ceremony.1.device_pub));
+            let v = files(&conn);
+            assert!(v.allowed, "the remembered key's file: {:?}", v.reason);
+
+            // Denied: another key, validly proven on such a link.
+            let (mut conn, _far) = rig.link().await;
+            Rig::pair_proof(&mut conn);
+            assert!(!rig.prove(&mut conn, &impostor), "another key on a remembered link");
+            assert_ne!(proven_as(&conn), Some(impostor.1.device_pub));
+            assert_ne!(conn.authenticated_device_key(PID), Some(impostor.1.device_pub));
+            assert!(!crate::access_gate::decide_for(
+                conn.host.as_ref(),
+                conn.access_cache(),
+                Some(impostor.1.device_pub),
+                &crate::access_gate::use_ask(tunlion_access::Verb::Files),
+            )
+            .allowed, "the impostor's key holds nothing here");
         }
 
         /// A proof never writes a key into a paired device's record: a

@@ -281,6 +281,12 @@ pub trait RecvStore: Send + Sync {
     fn devices_store_remembered(&self, name: &str, secret: &str) -> anyhow::Result<String> {
         self.devices_store(name, secret)
     }
+    /// Record on the remembered device `name` (stored with `secret`) the
+    /// certificate its remember ceremony proved. The default refuses (fail
+    /// closed: a store that cannot hold the key remembers nothing).
+    fn devices_set_remembered_cert(&self, name: &str, _secret: &str, _cert: &DeviceCert) -> anyhow::Result<()> {
+        anyhow::bail!("this store cannot record a key for '{name}'")
+    }
     fn devices_store_new(
         &self,
         name: &str,
