@@ -653,8 +653,9 @@ class Pool:
         key = redeemed_device(json.loads(out), self.a.ci_group, dev_id, time.time())
         if not key or key in taken:
             return None
-        env = dict(os.environ, TUNLION_NO_WARM_REUSE="1")
-        rc, out, err = run(["tunlion", "exec", key, "--", "sh", "-c", READY], timeout=25, env=env)
+        # A key member is reached only over this daemon's link, so the warm path
+        # stays on (no TUNLION_NO_WARM_REUSE); the key is unique to this lease.
+        rc, out, err = run(["tunlion", "exec", key, "--", "sh", "-c", READY], timeout=25)
         return key if rc == 0 else None
 
     def ship(self, worker):
