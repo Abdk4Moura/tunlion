@@ -18,6 +18,7 @@
 #[cfg(test)]
 #[path = "../build_profile.rs"]
 mod build_profile;
+mod doc_commands;
 mod codeentry;
 mod armed;
 mod ask_window;

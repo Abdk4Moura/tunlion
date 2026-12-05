@@ -1241,6 +1241,21 @@ pub(crate) async fn async_main() -> Result<()> {
             // device is it, or is this temporary access. Each answer goes
             // straight to its code; HOW (file vs code) is a hint on the code
             // screen, not another question.
+            // The README's line: a scope and a time limit, and nothing about
+            // who or how, is temporary access, the same thing the picker's
+            // third choice builds. `<who>` only labels the guest.
+            let flags = crate::add_for::AddFlags {
+                allow: !allow.is_empty(), for_: for_.is_some(), name: name.is_some(), word: word.is_some(),
+                reuse: reuse.is_some(), out: out.is_some(), via: via.is_some(), nearby,
+            };
+            if let crate::add_for::AddPlan::Temporary(spec, lifetime) = crate::add_for::add_plan(
+                flags, &allow, expires.as_deref(), crate::identity::now_secs())?
+            {
+                for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
+                    crate::ui::say(&format!("  {line}"));
+                }
+                return crate::pair_cmd::temporary_cmd(&server, spec, lifetime, relay).await;
+            }
             let mut for_ = for_;
             if ui_caps.interactive && who.is_none() && name.is_none() && word.is_none()
                 && for_.is_none() && allow.is_empty() && expires.is_none()
@@ -1266,7 +1281,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     Some(1) => for_ = Some("person".to_string()),
                     Some(_) => {
                         let spec = crate::access_ui::temporary_access()?;
-                        return crate::pair_cmd::temporary_cmd(&server, spec, relay).await;
+                        let lifetime = filament_peerloop::access::Lifetime::UntilEnded;
+                        return crate::pair_cmd::temporary_cmd(&server, spec, lifetime, relay).await;
                     }
                     None => return Err(cancelled()),
                 }

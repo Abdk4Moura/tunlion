@@ -20,6 +20,7 @@ import { randomDeviceName } from '../lib/identity.js'
 import { mintNameplate } from '../lib/words.js'
 import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
+import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
 
 // Relay honesty (transport-resilience P1, §3.5). Relay (TURN) is still
 // end-to-end encrypted but is NOT a direct link; the "no middleman on the wire"
@@ -69,6 +70,7 @@ function codeFeedback(ps) {
   if (ps === 'pairing') return { tone: 'wait', text: 'Checking the code…' }
   if (ps === 'paired') return { tone: 'ok', text: 'Code accepted. Both sides proved they hold the same code.' }
   if (ps === 'connected') return { tone: 'ok', text: 'Code accepted. Waiting for the file.' }
+  if (ps === 'temporary') return { tone: 'ok', text: 'Code accepted. This code gives temporary access, shown below.' }
   if (ps === 'received') return { tone: 'ok', text: 'Received. Save the file from the list below.' }
   const s = String(ps)
   if (/key confirmation failed/i.test(s)) return { tone: 'bad', text: "That code didn't match. Check the words and try again.", action: 'Try again' }
@@ -79,6 +81,65 @@ function codeFeedback(ps) {
   if (/missing its number|full code|not valid/i.test(s)) return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-3141.', action: 'Try again' }
   if (/older version/i.test(s)) return { tone: 'bad', text: 'The other device runs an older tunlion and cannot connect securely. Update it. Nothing was kept.' }
   return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) }
+}
+
+// Temporary access redeemed by code: what the other device offers, for how
+// long, and the one decision (accept or decline) before anything opens. Then
+// the shell, the time left, and a way to end it now.
+function TemporaryAccessCard({ access, peer, onAccept, onDecline, onEnd, onOpenShell, T, narrow }) {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
+  useEffect(() => {
+    if (access.phase === 'ended') return undefined
+    const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
+    return () => clearInterval(t)
+  }, [access.phase])
+  const left = secondsLeft(access.lifetime || 'UntilEnded', now)
+  const until = left == null ? 'until they end it' : `for ${durationLabel(left)} more`
+  const who = access.name || 'the other device'
+  const box = { display: 'grid', gap: 10, padding: '14px 16px', borderRadius: 10, border: '1.5px solid ' + T.ink, background: T.soft }
+  if (access.phase === 'ended') {
+    return (
+      <div role="status" data-testid="temporary-access" data-phase="ended" style={{ ...box, border: '1px solid ' + T.rule }}>
+        <b style={{ fontSize: 15 }}>Temporary access ended</b>
+        <span data-testid="temporary-access-reason" style={{ fontSize: 14, color: T.sub }}>{access.reason ? access.reason.charAt(0).toUpperCase() + access.reason.slice(1) + '.' : ''} Nothing was remembered.</span>
+      </div>
+    )
+  }
+  const scope = (
+    <ul data-testid="temporary-access-scope" style={{ margin: 0, paddingLeft: 18, fontSize: 14.5, lineHeight: 1.5 }}>
+      {access.scope.map((line) => <li key={line}>{line}</li>)}
+    </ul>
+  )
+  if (access.phase === 'proving' || access.phase === 'accepting') {
+    return (
+      <div role="status" data-testid="temporary-access" data-phase={access.phase} style={box}>
+        <span style={{ fontSize: 14.5 }}>{access.phase === 'proving' ? `Checking that ${who} made this code…` : `Waiting for ${who} to open access…`}</span>
+      </div>
+    )
+  }
+  if (access.phase === 'review') {
+    return (
+      <div role="region" aria-label="Temporary access offered" data-testid="temporary-access" data-phase="review" style={box}>
+        <b style={{ fontSize: 15 }}>{who} offers temporary access {until}</b>
+        {scope}
+        <span style={{ fontSize: 13.5, color: T.sub }}>Nothing opens until you accept. Nothing is remembered afterwards.</span>
+        <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <Btn kind="pri" small T={T} narrow={narrow} onClick={onAccept} testid="temporary-accept">Accept</Btn>
+          <Btn small T={T} narrow={narrow} onClick={onDecline} testid="temporary-decline">Decline</Btn>
+        </span>
+      </div>
+    )
+  }
+  return (
+    <div role="region" aria-label="Temporary access" data-testid="temporary-access" data-phase="active" style={box}>
+      <b style={{ fontSize: 15 }}>Connected to {who} <span data-testid="temporary-access-left" style={{ fontWeight: 400, color: T.sub }}>{until}</span></b>
+      {scope}
+      <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {access.shell && peer && <Btn kind="pri" small T={T} narrow={narrow} onClick={() => onOpenShell(peer)} testid="temporary-open-shell">Open shell</Btn>}
+        <Btn small T={T} narrow={narrow} onClick={onEnd} testid="temporary-end">End access</Btn>
+      </span>
+    </div>
+  )
 }
 
 function useCopied() {
@@ -1107,8 +1168,16 @@ export default function Tunlion(props) {
     }
   }, [readyPeers.length, state.pairStatus])
 
+  const temporaryCard = state.temporaryAccess ? (
+    <TemporaryAccessCard access={state.temporaryAccess}
+      peer={peers.find((p) => p.id === state.temporaryAccess.peerId) || null}
+      onAccept={() => state.acceptTemporary?.()} onDecline={() => state.declineTemporary?.()}
+      onEnd={() => state.endTemporary?.()} onOpenShell={openSession} T={T} narrow={narrow} />
+  ) : null
+
   const codeEntryBlock = (
     <div style={{ display: 'grid', gap: 12 }}>
+      {temporaryCard}
       {scope === 'code' && state.roomCode
         ? <CodeCard code={state.roomCode} onDone={onUseAutoRoom || (() => {})} T={T} narrow={narrow} toast={showToast} />
         : <CodeBox state={state} onPairWithCode={onPairWithCode || (() => {})} onReceiveWithCode={onReceiveWithCode || (() => {})}

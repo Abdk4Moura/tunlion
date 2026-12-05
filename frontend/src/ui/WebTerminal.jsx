@@ -758,7 +758,7 @@ export default function WebTerminal({ link, peerName, route, relation, relayExpl
         // A browser is paired with that device, never one of its owner's
         // devices: what works is an approved ask (made under the pairing), or
         // pairing this browser again with shell allowed.
-        if (grant) term.write(`\x1b[90mask for it here (the request waits for approval on ${where}), or on ${where} pair this browser again:\x1b[0m\r\n  tunlion add --allow transfer,shell\r\n`)
+        if (grant) term.write(`\x1b[90mask for it here (the request waits for approval on ${where}), or on ${where} pair this browser again:\x1b[0m\r\n  tunlion add --for person --allow transfer,shell\r\n`)
       }
       l.onPtyReady = () => {
         if (linkRef.current !== l) return

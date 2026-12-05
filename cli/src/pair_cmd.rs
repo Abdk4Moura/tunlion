@@ -943,7 +943,7 @@ pub(crate) fn shell_not_granted_hint(
             allow.push("shell".to_string());
             let allow = allow.join(",");
             Some(format!(
-                "shell was not granted, and a grant cannot widen this device's ceiling; to allow a terminal later, re-add it with shell:  tunlion add {} --allow {allow}",
+                "shell was not granted, and a grant cannot widen this device's ceiling; to allow a terminal later, re-add it with shell:  tunlion add --for {} --allow {allow}",
                 crate::refusal::word(name)
             ))
         }
@@ -1047,9 +1047,14 @@ pub(crate) async fn pair_cmd(
     pair_with_purpose(server, code, name, word, relay, internal, posture, enrol_ttl, quick, None, nearby).await
 }
 
-pub(crate) async fn temporary_cmd(server: &str, spec: filament_peerloop::access::AccessSpec, relay: bool) -> Result<()> {
+pub(crate) async fn temporary_cmd(
+    server: &str,
+    spec: filament_peerloop::access::AccessSpec,
+    lifetime: filament_peerloop::access::Lifetime,
+    relay: bool,
+) -> Result<()> {
     spec.validate()?;
-    pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some(spec), false).await
+    pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1063,7 +1068,7 @@ async fn pair_with_purpose(
     posture: Vec<String>,
     enrol_ttl: Option<u64>,
     quick: bool,
-    temporary_spec: Option<filament_peerloop::access::AccessSpec>,
+    temporary_spec: Option<(filament_peerloop::access::AccessSpec, filament_peerloop::access::Lifetime)>,
     nearby: bool,
 ) -> Result<()> {
     // What a pairing allows is what it grants: a value that names no grant is
@@ -1437,7 +1442,7 @@ async fn pair_with_purpose(
     // words. Both sides MUST pass identical password AND nameplate (spec §3.1).
     // Fixed convention for plain pair: Device-scoped (device-to-device). Scope byte is derived from the authenticated introduction token, not a local guess. Both sides must pass same scope or confirmation fails.
     let scope = crate::identity::IntroScope::Device.to_byte();
-    let mut temporary = temporary_spec.map(crate::temporary_session::Session::host).transpose()?;
+    let mut temporary = temporary_spec.map(|(spec, lifetime)| crate::temporary_session::Session::host(spec, lifetime)).transpose()?;
     let mut cer = match temporary.as_ref() {
         Some(session) => session.ceremony(&my_words, &my_nameplate),
         None => Ceremony::new(&my_words, &my_nameplate, caps.clone(), scope),
@@ -2139,14 +2144,22 @@ async fn pair_with_purpose(
                 // What the other device will BECOME, before anyone types the
                 // code: the wrong outcome must not be the easy one to miss.
                 let caps = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
-                ui::say(&code_screen_promise(
-                    petname.as_deref(),
-                    internal && load_owner_key().is_some(),
-                    FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
-                    load_owner_key().is_some() && interactive_allowed(),
-                    &caps,
-                ));
-                ui::say("  On the other device: tunlion join");
+                if temporary.is_some() && creator {
+                    // Temporary access pairs nothing: the guest gets the scope
+                    // reviewed above, and a browser can redeem the code too.
+                    ui::say("  Whoever enters this code gets only what is listed above.");
+                    ui::say(&format!("  On the other device: tunlion join, or enter it at {}",
+                        crate::access_ui::terminal_label(server.trim_start_matches("https://").trim_end_matches('/'))));
+                } else {
+                    ui::say(&code_screen_promise(
+                        petname.as_deref(),
+                        internal && load_owner_key().is_some(),
+                        FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
+                        load_owner_key().is_some() && interactive_allowed(),
+                        &caps,
+                    ));
+                    ui::say("  On the other device: tunlion join");
+                }
                 ui::say("  Enter this code there. Keep this window open.");
                 if interactive_allowed() {
                     ui::say(&ui::qr_or_text(&full, 6));
@@ -2156,7 +2169,9 @@ async fn pair_with_purpose(
                 // reachable only by a flag nobody was told about.
                 ui::say(&ui::paint(
                     ui::Tone::Dim,
-                    if quick {
+                    if temporary.is_some() {
+                        "  works once \u{b7} 10 min"
+                    } else if quick {
                         "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file"
                     } else {
                         "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app"

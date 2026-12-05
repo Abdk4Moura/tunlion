@@ -479,9 +479,78 @@ pub(crate) fn temporary_access() -> Result<AccessSpec> {
     bail!("this build cannot share those resources, so no code was created and nothing was shared");
 }
 
+/// The flag form's time limit when `--expires` is not given: temporary access
+/// ends by itself, and also when the host window closes, whichever is first.
+pub(crate) const FLAG_DEFAULT_SECS: u64 = 3600;
+
+/// `add [<who>] --allow shell [--expires <d>]`: the scope and time limit the
+/// picker's "Temporary access" builds, from flags. Pure: `now` is passed in.
+///
+/// Only the shell can be named here. Folders need paths and ports need
+/// targets, which no flag carries, and files are not part of temporary
+/// access, so those are refused with the way to reach them instead of being
+/// dropped or guessed.
+pub(crate) fn temporary_from_flags(allow: &[String], expires: Option<&str>, now: u64) -> Result<(AccessSpec, Lifetime)> {
+    let mut spec = AccessSpec::default();
+    for cap in allow.iter().map(|cap| cap.trim().to_ascii_lowercase()).filter(|cap| !cap.is_empty()) {
+        match cap.as_str() {
+            "shell" => spec.shell = true,
+            "transfer" | "mount" => crate::bail_usage!(
+                "`--allow {cap}` is not part of temporary access from flags: only `--allow shell` is. To share folders or ports for a while, run `tunlion add` in a terminal and choose Temporary access; to send files, pair with `tunlion add --for person`."
+            ),
+            other => crate::bail_usage!(
+                "unknown --allow value '{}': temporary access from flags allows `shell`", terminal_label(other)
+            ),
+        }
+    }
+    if !spec.shell {
+        crate::bail_usage!("say what to share: `tunlion add --allow shell --expires 10m`");
+    }
+    let secs = match expires {
+        None => FLAG_DEFAULT_SECS,
+        Some(raw) => crate::file_io::parse_mint_ttl(raw).map_err(|_| crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Usage,
+            format!("--expires takes a duration such as 10m or 2h, not '{}'", terminal_label(raw)),
+        ))?,
+    };
+    if secs == 0 {
+        crate::bail_usage!("--expires must be longer than zero, such as 10m");
+    }
+    Ok((spec, Lifetime::ExpiresAt(now.saturating_add(secs))))
+}
+
+/// The host's review of a flag-made scope, the same lines the picker shows.
+pub(crate) fn flag_review(spec: &AccessSpec, lifetime: Lifetime, guest: Option<&str>) -> Result<Vec<String>> {
+    let mut lines = Draft { spec: spec.clone(), next_id: 0 }.review_with_lifetime(lifetime)?;
+    if let Some(guest) = guest {
+        lines.insert(0, format!("Temporary access for {}", terminal_label(guest)));
+    }
+    Ok(lines.into_iter().map(|line| terminal_label(&line)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_form_builds_a_shell_scope_that_always_ends() {
+        let allow = |caps: &[&str]| caps.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let (spec, lifetime) = temporary_from_flags(&allow(&["shell"]), Some("10m"), 1_000).unwrap();
+        assert!(spec.shell && spec.folders.is_empty() && spec.services.is_empty());
+        assert_eq!(lifetime, Lifetime::ExpiresAt(1_600));
+        // No --expires: one hour, never until-ended.
+        assert_eq!(temporary_from_flags(&allow(&["shell"]), None, 1_000).unwrap().1, Lifetime::ExpiresAt(1_000 + 3_600));
+        for refused in [&["transfer", "shell"][..], &["mount"], &["transfer"], &["route"], &[""]] {
+            let error = temporary_from_flags(&allow(refused), Some("10m"), 1_000).unwrap_err();
+            assert_eq!(crate::exit_codes::classify(&error), crate::exit_codes::ExitKind::Usage, "{refused:?}: {error}");
+        }
+        for bad in ["0", "0m", "ten", "10y", ""] {
+            assert!(temporary_from_flags(&allow(&["shell"]), Some(bad), 1_000).is_err(), "{bad}");
+        }
+        let review = flag_review(&spec, lifetime, Some("guest\x1b[2J")).unwrap();
+        assert!(review[0].starts_with("Temporary access for guest") && !review[0].contains('\x1b'), "{review:?}");
+        assert!(review.iter().any(|line| line.contains("Shell on this device")));
+    }
 
     #[test]
     fn service_input_requires_an_exact_endpoint() {

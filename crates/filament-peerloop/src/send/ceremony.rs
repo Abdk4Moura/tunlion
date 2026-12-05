@@ -68,6 +68,16 @@ impl TemporaryBinding {
     }
 }
 
+/// See [`Ceremony::temporary_session_value`]. `secret` is the 64-hex pinned
+/// secret; anything else is refused. Pure.
+pub fn temporary_session_value(secret: &str) -> Result<[u8; 32], crate::access::AccessError> {
+    let raw = hex::decode(secret).ok().filter(|raw| raw.len() == 32).ok_or(crate::access::AccessError::NotAccepted)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"tunlion/temporary-session/v1\0");
+    ctx.update(&raw);
+    Ok(ctx.finish().as_ref().try_into().expect("SHA256 length"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporaryRole { Host, Recipient }
 impl TemporaryRole {
@@ -403,17 +413,26 @@ impl Ceremony {
         }
     }
 
+    /// The per-session value a possession proof is bound to:
+    /// SHA-256("tunlion/temporary-session/v1\0" || pinned secret). The pinned
+    /// secret is HKDF(K), exists only after mutual confirmation, and is the
+    /// value both the CLI and the browser's PAKE session expose, so one
+    /// definition serves both ends (pinned by proofs/temporary_access_vectors.json).
+    fn temporary_session_value(&self) -> Result<[u8; 32], crate::access::AccessError> {
+        let secret = self.secret.as_deref().ok_or(crate::access::AccessError::NotAccepted)?;
+        temporary_session_value(secret)
+    }
+
     /// Sign only after mutual PAKE confirmation. This challenge binds possession
     /// to this PAKE session, purpose, role and both device keys; it reveals no K.
     pub fn temporary_possession_message(&self, sender: [u8;32], receiver: [u8;32]) -> Result<Vec<u8>, crate::access::AccessError> {
         let Some((binding, role)) = &self.temporary else { return Err(crate::access::AccessError::Unsupported); };
         if self.secret.is_none() || self.aborted.is_some() { return Err(crate::access::AccessError::NotAccepted); }
         if sender == receiver { return Err(crate::access::AccessError::InvalidProof); }
-        let k = self.k.as_ref().ok_or(crate::access::AccessError::NotAccepted)?;
-        let session = ring::digest::digest(&ring::digest::SHA256, k);
+        let session = self.temporary_session_value()?;
         let host = match role { TemporaryRole::Host => sender, TemporaryRole::Recipient => receiver };
         if binding.host_peer != host { return Err(crate::access::AccessError::WrongPeer); }
-        serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session.as_ref(), role.wire(), sender, receiver))
+        serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session, role.wire(), sender, receiver))
             .map_err(|_| crate::access::AccessError::InvalidSpec)
     }
 
@@ -424,8 +443,8 @@ impl Ceremony {
         if local == peer { return Err(crate::access::AccessError::InvalidProof); }
         let host = match role { TemporaryRole::Host => local, TemporaryRole::Recipient => peer };
         if binding.host_peer != host { return Err(crate::access::AccessError::WrongPeer); }
-        let session = ring::digest::digest(&ring::digest::SHA256, self.k.as_ref().ok_or(crate::access::AccessError::NotAccepted)?);
-        let bytes = serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session.as_ref(), role.opposite().wire(), peer, local))
+        let session = self.temporary_session_value()?;
+        let bytes = serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session, role.opposite().wire(), peer, local))
             .map_err(|_| crate::access::AccessError::InvalidSpec)?;
         filament_id::verify_possession_sig(&peer, &bytes, &signature).map_err(|_| crate::access::AccessError::InvalidProof)?;
         Ok(crate::access::ProvenPeer::from_temporary_proof(peer, binding.offer_digest))
@@ -642,6 +661,18 @@ impl Ceremony {
     /// fingerprints). On a verified confirm the secret is derived.
     pub fn on_signal(&mut self, data: &Value, fps: Option<(&str, &str)>) -> Inbound {
         if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm")) {
+            // A claimer that opens before hearing the host (a browser does, so
+            // a file sender that waits for it can answer) sends an ordinary
+            // element first. The host neither consumes it nor fails on it: the
+            // claimer re-sends the SAME element with this purpose once it
+            // hears ours. Nothing is derived from an ordinary element, so
+            // there is still no fallback to a standing pairing.
+            if self.temporary.as_ref().is_some_and(|(_, role)| *role == TemporaryRole::Host)
+                && data["type"].as_str() == Some("pake-msg") && self.k.is_none()
+                && data.get("purpose").is_none() && data.get("access_binding").is_none()
+            {
+                return Inbound::Consumed;
+            }
             let matches = match &self.temporary {
                 None => data.get("purpose").is_none() && data.get("access_binding").is_none(),
                 Some((binding, role)) => data["purpose"].as_str() == Some("temporary-access-v1")
@@ -785,13 +816,102 @@ mod tests {
         (a,b)
     }
 
+    /// proofs/temporary_access_vectors.json, made by an independent Python
+    /// implementation and replayed by the web app: every byte a guest (CLI or
+    /// browser) must reproduce to redeem a temporary-access code.
+    #[cfg(feature = "dispatch")]
+    #[test]
+    fn temporary_access_vectors_match_the_independent_implementation() {
+        use crate::access::{AccessError, AgreementSnapshot, AuthenticatedReview, Lifetime};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let v: Value = serde_json::from_str(include_str!("../../../../proofs/temporary_access_vectors.json")).unwrap();
+        let hexv = |field: &str| hex::decode(v[field].as_str().unwrap()).unwrap();
+        let arr32 = |field: &str| -> [u8; 32] { hexv(field).try_into().unwrap() };
+        let arr64 = |field: &str| -> [u8; 64] { hexv(field).try_into().unwrap() };
+        let host = Ed25519KeyPair::from_seed_unchecked(&arr32("host_seed")).unwrap();
+        let guest = Ed25519KeyPair::from_seed_unchecked(&arr32("guest_seed")).unwrap();
+        let (hp, gp): ([u8; 32], [u8; 32]) = (host.public_key().as_ref().try_into().unwrap(), guest.public_key().as_ref().try_into().unwrap());
+        assert_eq!((hp, gp), (arr32("host_pub"), arr32("guest_pub")));
+        // The binding, its JSON and the digest over the offer.
+        let binding: TemporaryBinding = serde_json::from_value(v["binding"].clone()).unwrap();
+        assert_eq!(serde_json::to_string(&binding).unwrap(), v["binding_json"].as_str().unwrap());
+        let spec: crate::access::AccessSpec = serde_json::from_value(v["spec"].clone()).unwrap();
+        let lifetime: Lifetime = serde_json::from_value(v["lifetime"].clone()).unwrap();
+        let claim = v["claim_expires_at"].as_u64().unwrap();
+        assert_eq!(binding.digest_for(&spec, lifetime, claim).unwrap().to_vec(), hexv("offer_digest"));
+        assert_eq!(binding.host_peer, hp);
+        // The PAKE caps and the role-bound confirmation canon.
+        let (host_fp, guest_fp) = (v["host_fp"].as_str().unwrap(), v["guest_fp"].as_str().unwrap());
+        let mut c = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Recipient);
+        assert_eq!(c.caps_canon(), v["caps"].as_str().unwrap());
+        assert_eq!(c.confirm_canon(guest_fp, host_fp), v["confirm_canon"].as_str().unwrap());
+        let h = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        assert_eq!(h.confirm_canon(host_fp, guest_fp), v["confirm_canon"].as_str().unwrap());
+        // The session value and both possession messages.
+        assert_eq!(temporary_session_value(v["secret"].as_str().unwrap()).unwrap().to_vec(), hexv("session_value"));
+        c.secret = Some(v["secret"].as_str().unwrap().to_string());
+        assert_eq!(c.temporary_possession_message(gp, hp).unwrap(), hexv("guest_possession"));
+        let mut h = h;
+        h.secret = Some(v["secret"].as_str().unwrap().to_string());
+        assert_eq!(h.temporary_possession_message(hp, gp).unwrap(), hexv("host_possession"));
+        assert_eq!(guest.sign(&hexv("guest_possession")).as_ref(), hexv("guest_possession_sig"));
+        assert!(h.authenticate_temporary_peer(hp, gp, arr64("guest_possession_sig")).is_ok());
+        assert!(c.authenticate_temporary_peer(gp, hp, arr64("host_possession_sig")).is_ok());
+        // Denied arm: a proof made over another session's secret is refused,
+        // and a ceremony holding that other secret refuses this session's proof.
+        assert_eq!(h.authenticate_temporary_peer(hp, gp, arr64("other_session_possession_sig")).err(), Some(AccessError::InvalidProof));
+        let mut other = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        other.secret = Some(v["other_secret"].as_str().unwrap().to_string());
+        assert_eq!(other.authenticate_temporary_peer(hp, gp, arr64("guest_possession_sig")).err(), Some(AccessError::InvalidProof));
+        assert!(other.authenticate_temporary_peer(hp, gp, arr64("other_session_possession_sig")).is_ok());
+        // The host-signed review and the guest's acceptance.
+        let snapshot: AgreementSnapshot = serde_json::from_value(v["snapshot"].clone()).unwrap();
+        let mut review_bytes = b"tunlion/access-review/v1\0".to_vec();
+        review_bytes.extend(serde_json::to_vec(&snapshot).unwrap());
+        assert_eq!(review_bytes, hexv("review"));
+        let now = v["now"].as_u64().unwrap();
+        let review = AuthenticatedReview::verify(&binding, snapshot.clone(), arr64("review_sig"), gp, now).unwrap();
+        assert_eq!(review.acceptance_message().unwrap(), hexv("acceptance"));
+        assert_eq!(guest.sign(&hexv("acceptance")).as_ref(), hexv("acceptance_sig"));
+        // The review is refused once the time limit has passed.
+        assert!(AuthenticatedReview::verify(&binding, snapshot, arr64("review_sig"), gp, now + 600).is_err());
+    }
+
     #[test]
     fn temporary_purpose_cannot_downgrade_or_swap_binding_or_roles() {
         let binding = TemporaryBinding::new([1;32], &crate::access::AccessSpec::default(), crate::access::Lifetime::UntilEnded, 100).unwrap();
         let mut temp = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         let mut legacy = Ceremony::new("pw", "1234", pair_v2_caps(), 1);
         assert!(matches!(legacy.on_signal(&temp.msg_payload(), None), Inbound::Abort(_)));
-        assert!(matches!(temp.on_signal(&legacy.msg_payload(), None), Inbound::Abort(_)));
+        // The host derives nothing from an ordinary element and keeps waiting
+        // for the same element with its purpose; any ordinary confirmation is
+        // refused. A recipient never accepts an ordinary host element.
+        assert!(matches!(temp.on_signal(&legacy.msg_payload(), None), Inbound::Consumed));
+        assert!(!temp.has_k() && temp.secret().is_none() && temp.aborted.is_none());
+        let mut legacy_k = Ceremony::new("pw", "1234", pair_v2_caps(), 1);
+        let mut temp_k = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        let mut plain_host = temp_k.msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { plain_host.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(legacy_k.on_signal(&plain_host, None), Inbound::Consumed));
+        let legacy_confirm = legacy_k.take_confirm_payload("b", "a").unwrap();
+        assert!(matches!(temp_k.on_signal(&legacy_confirm, Some(("a", "b"))), Inbound::Abort(_)));
+        let mut recipient_only = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Recipient);
+        assert!(matches!(recipient_only.on_signal(&legacy.msg_payload(), None), Inbound::Abort(_)));
+        // A claimer that opened with an ordinary element, then re-sent the SAME
+        // element with the purpose: one SPAKE2 session, and it completes.
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        let mut guest = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Recipient);
+        let mut plain = guest.msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { plain.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(!host.has_k());
+        assert!(matches!(guest.on_signal(&host.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        let hc = host.take_confirm_payload("host-fp", "guest-fp").unwrap();
+        let gc = guest.take_confirm_payload("guest-fp", "host-fp").unwrap();
+        assert!(matches!(host.on_signal(&gc, Some(("host-fp", "guest-fp"))), Inbound::Consumed));
+        assert!(matches!(guest.on_signal(&hc, Some(("guest-fp", "host-fp"))), Inbound::Consumed));
+        assert!(host.secret().is_some() && host.secret() == guest.secret());
         let mut other = binding.clone(); other.revision += 1;
         let mut host = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         let recipient = Ceremony::new_temporary("pw", "1234", other, TemporaryRole::Recipient);

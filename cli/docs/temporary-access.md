@@ -20,6 +20,17 @@ validated. The historical `81919a30` result does not validate those later edits.
 
 ## Implemented code paths
 
+The short form is flags: `tunlion add --allow shell --expires 10m` (or `tunlion
+add guest --allow shell --expires 10m`, where `guest` only labels the guest)
+prints the review and a one-time code. It is the same scope the picker builds,
+with a time limit bound into the code: the shell ends at the limit (1 hour when
+`--expires` is omitted) or when this window closes, whichever is first. Only
+`shell` can be named this way; folders and ports need the picker, and files are
+not part of temporary access. The guest is a terminal (`tunlion join <code>`) or
+a browser that enters the code on the web app: it reviews the same signed scope
+and the time left, accepts, and gets the shell. The bytes both guests reproduce
+are pinned by `proofs/temporary_access_vectors.json`.
+
 Run `tunlion add` in a terminal and choose **Temporary access**:
 
 - Add multiple existing folders, initially read-only, with explicit read/write
