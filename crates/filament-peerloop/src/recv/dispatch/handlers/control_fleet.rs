@@ -752,8 +752,10 @@ impl RecvLoop<'_> {
                     // hello that is not this owner's (a device of another
                     // owner, paired by code, answers every nonce) admits
                     // nothing and ends nothing there.
-                    Err(e) if !sibling_link => {
-                        log.debug(&format!("fleet-hello from {pid} not admitted on a paired link: {e}"));
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link)
+                        == crate::recv::fleet::RejectedHello::Ignore =>
+                    {
+                        log.debug(&format!("fleet-hello from {pid} ignored on a paired link: {e}"));
                         fleet_hello_note(
                             log.as_ref(),
                             fleet_trace.as_deref(),
