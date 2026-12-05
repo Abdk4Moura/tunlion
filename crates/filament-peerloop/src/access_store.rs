@@ -850,11 +850,13 @@ pub struct GrantRow {
     pub revoked: bool,
     /// Its `until` has passed.
     pub ended: bool,
+    /// It names one device, and that device is cut (frozen or removed).
+    pub subject_cut: bool,
 }
 
 impl GrantRow {
     pub fn counts(&self) -> bool {
-        self.signer_live && !self.revoked && !self.ended
+        self.signer_live && !self.revoked && !self.ended && !self.subject_cut
     }
 }
 
@@ -906,7 +908,8 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
             });
             let (signer_live, revoked) = converted.unwrap_or((false, false));
             let ended = grant.until.is_some_and(|u| u <= now);
-            GrantRow { name, grant, signer, signer_live, revoked, ended }
+            let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
+            GrantRow { name, grant, signer, signer_live, revoked, ended, subject_cut }
         })
         .collect()
 }
@@ -5032,6 +5035,49 @@ mod tests {
         let fname = Signed::item_name(&Object::Freeze { device: mac }, &fb.signer);
         ps.insert_signed(&sign_phrase(&phrase, Object::Unfreeze { freeze: fname })).unwrap();
         assert!(ok(&ps), "an unfreeze naming the batch item undoes it");
+    }
+
+    /// A grant to a device that is then frozen is listed as not counting,
+    /// although its signer is live and nothing revoked it.
+    #[test]
+    fn a_grant_to_a_cut_device_does_not_count_in_the_list() {
+        let dir = TempDir::new("grant-rows-cut-subject");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, laptop] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        let shell = Grant {
+            intro: None,
+            from: Grantee::Device(laptop),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        };
+        ps.insert_signed(&sign_phrase(&phrase, Object::Grant(shell))).unwrap();
+        let row = |ps: &PersistentAccessStore| {
+            let rows = grant_rows(ps.store(), Some(&srv), ps.local_state(), 100);
+            assert_eq!(rows.len(), 1);
+            rows[0].clone()
+        };
+        let before = row(&ps);
+        assert!(before.counts() && !before.subject_cut, "{before:?}");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        let after = row(&ps);
+        assert!(after.signer_live && !after.revoked && !after.ended, "{after:?}");
+        assert!(after.subject_cut && !after.counts(), "{after:?}");
     }
 
     #[test]

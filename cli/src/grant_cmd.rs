@@ -244,6 +244,8 @@ fn report_queued(action: &str, text: &str, added: usize, count: usize, review: b
 fn row_state(r: &GrantRow) -> &'static str {
     if !r.signer_live {
         "signer cut"
+    } else if r.subject_cut {
+        "device cut"
     } else if r.revoked {
         "revoked"
     } else if r.ended {
@@ -417,6 +419,7 @@ mod tests {
             signer_live: true,
             revoked: false,
             ended: false,
+            subject_cut: false,
         }
     }
 

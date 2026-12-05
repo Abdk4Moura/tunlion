@@ -155,7 +155,6 @@ pub(crate) fn remedy_with(
             ),
             None,
         ),
-        // A grant is a signed object now: on that device, or with owner
         // A grant is a signed object: on that device (`tunlion grant <device>
         // shell` there), or with owner proof for a member of the mesh.
         Code::ShellOff | Code::NotGranted if peer_in_my_mesh(peer) => (
