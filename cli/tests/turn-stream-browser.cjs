@@ -7,10 +7,11 @@
 // TSG_APP_DIST=<dir>   serve this frontend build under the room URL's origin
 //                      (the branch under test, not the deployed site); the
 //                      API and signaling still go to the production server.
-// TSG_FORCE_RESTARTS=<fractions>, e.g. "0.4,0.8": restartIce() the link when
-//                      the transfer passes each fraction (needs ?test=1 in the
-//                      room URL, which exposes the live links). Each is logged
-//                      as "[pw] forced restartIce at <pct>%".
+// TSG_FORCE_RESTARTS=<marks>, e.g. "0.4,0.8" or "t2,t16": restartIce() the
+//                      link when the transfer passes each fraction, or N s
+//                      after it started moving (needs ?test=1 in the room URL,
+//                      which exposes the live links). Each is logged as
+//                      "[pw] forced restartIce at <pct>%".
 // TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
 const { chromium } = require('playwright');
 const crypto = require('crypto');
@@ -67,11 +68,21 @@ async function serveDist(context, origin, dist) {
   await accept.click();
 
   // Forced ICE restarts mid-transfer, on the live link, at the given progress.
-  const marks = (process.env.TSG_FORCE_RESTARTS || '').split(',').map(Number).filter((x) => x > 0 && x < 1);
+  const marks = (process.env.TSG_FORCE_RESTARTS || '').split(',').filter(Boolean)
+    .map((m) => (m.startsWith('t') ? { secs: Number(m.slice(1)) } : { frac: Number(m) }));
   let forcing = Promise.resolve();
   if (marks.length) {
     forcing = (async () => {
+      const moving = () => page.waitForFunction(() => {
+        for (const l of window.__tunlionTestLinks?.values() || []) {
+          for (const t of l.transfers.values()) if (t.status === 'transferring') return true;
+        }
+        return false;
+      }, null, { timeout: 300000, polling: 100 });
+      await moving();
+      const since = Date.now();
       for (const mark of marks) {
+        if (mark.secs) await new Promise((r) => setTimeout(r, Math.max(0, since + mark.secs * 1000 - Date.now())));
         const pct = await page.waitForFunction((m) => {
           for (const l of window.__tunlionTestLinks?.values() || []) {
             for (const t of l.transfers.values()) {
@@ -82,7 +93,7 @@ async function serveDist(context, origin, dist) {
             }
           }
           return false;
-        }, mark, { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
+        }, mark.frac || 0, { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
         console.log(`[pw] forced restartIce at ${pct}%`);
       }
     })().catch((e) => console.log('[pw] forced restart not reached:', String(e).slice(0, 160)));

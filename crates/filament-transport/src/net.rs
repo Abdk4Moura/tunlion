@@ -41,6 +41,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
+use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -2267,6 +2268,25 @@ impl PcWorker {
                     let fps = self.fps.lock().await;
                     next_remote_fingerprint(fps.1.as_deref(), sdp_fingerprint(&desc.sdp))?
                 };
+                // webrtc-ice refuses an ICE restart while it is still gathering,
+                // and a refused restart is never answered: the offerer stays in
+                // have-local-offer and can restart ICE no more. Hold a
+                // renegotiation offer until our gathering is done (this is the
+                // peer's negotiation task, off the event loop; bounded).
+                let renegotiation = self.state.lock().await.has_remote;
+                if hold_offer_for_gathering(desc.sdp_type, renegotiation, self.pc.ice_gathering_state()) {
+                    let t0 = std::time::Instant::now();
+                    while self.pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                        && t0.elapsed() < OFFER_GATHER_HOLD
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    crate::hooks::trace(&format!(
+                        "tunlion: held a renegotiation offer from {} {} ms until local ICE gathering finished",
+                        self.id,
+                        t0.elapsed().as_millis()
+                    ));
+                }
                 self.pc.set_remote_description(desc).await?;
                 // Recorded only once the description is in force.
                 self.fps.lock().await.1 = remote_fp;
@@ -2344,6 +2364,16 @@ fn pc_state_handler(
         }
         Box::pin(async {})
     })
+}
+
+/// The longest a renegotiation offer waits for local ICE gathering to finish
+/// (the TURN stream dials bound gathering well inside it).
+const OFFER_GATHER_HOLD: Duration = Duration::from_secs(30);
+
+/// Whether a remote description must wait for local gathering: only a
+/// renegotiation offer (which may restart ICE) that arrives mid-gathering.
+fn hold_offer_for_gathering(kind: RTCSdpType, renegotiation: bool, gathering: RTCIceGatheringState) -> bool {
+    kind == RTCSdpType::Offer && renegotiation && gathering == RTCIceGatheringState::Gathering
 }
 
 /// What the C3 watchdog knows about one peer connection: whether it ever

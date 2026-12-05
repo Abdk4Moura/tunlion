@@ -28,9 +28,13 @@
 #   C8 tcp      CLI->browser  UDP dropped              ICE restarts mid-transfer
 #   C9 tls443   CLI->browser  UDP dropped, TCP!=443    ICE restarts mid-transfer
 #
-# C8/C9 send RESTART_MIB (default 80) MiB with the browser's upgrade prober due
-# 1.5 s after the relay route (?upgradefirstms=1500), and the browser itself
-# calls restartIce() on the live link at 40% and 80% of the transfer. Each
+# C8/C9 send a big file with the browser's upgrade prober due 1.5 s after the
+# relay route (?upgradefirstms=1500), and the browser itself calls restartIce()
+# on the live link twice mid-transfer. C8 (RESTART_MIB, default 80 MiB)
+# restarts at 40% and 80%. In C9 the CLI is still gathering for ~10 s (its
+# blocked TCP/TLS dials time out), so it sends RESTART_MIB_TLS (default 240)
+# MiB and restarts 2 s into the transfer (held by the CLI until its gathering
+# ends) and again 16 s in (after it). Each
 # asserts the bytes, that the prober never restarted ICE under the transfer
 # (it waits for idle), and that a forced restart reached the CLI (a second ICE
 # gathering round after connect): a restart that happens is survived.
@@ -64,6 +68,7 @@ K="${TURN_GATE_K:-3}"
 CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11}"
 APP_DIST="${TURN_GATE_APP_DIST:-}"
 RESTART_MIB="${RESTART_MIB:-80}"
+RESTART_MIB_TLS="${RESTART_MIB_TLS:-240}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/turn-stream.XXXXXX")"
 EVID="${TURN_GATE_EVIDENCE:-$WORK/evidence}"
 mkdir -p "$EVID"
@@ -244,10 +249,15 @@ mkid "$R" turn-gate-receiver
 PAY="$WORK/payload.bin"
 head -c $((4 * 1024 * 1024 + 77)) /dev/urandom >"$PAY"
 PAYHASH="$(sha256sum "$PAY" | cut -d' ' -f1)"
-if want_any C8 C9; then
-  BIG_PAY="$WORK/big/payload.bin"; mkdir -p "$WORK/big"
-  head -c $((RESTART_MIB * 1024 * 1024 + 77)) /dev/urandom >"$BIG_PAY"
-  BIG_HASH="$(sha256sum "$BIG_PAY" | cut -d' ' -f1)"
+if want_cell C8; then
+  BIG_PAY_C8="$WORK/big-c8/payload.bin"; mkdir -p "$WORK/big-c8"
+  head -c $((RESTART_MIB * 1024 * 1024 + 77)) /dev/urandom >"$BIG_PAY_C8"
+  BIG_HASH_C8="$(sha256sum "$BIG_PAY_C8" | cut -d' ' -f1)"
+fi
+if want_cell C9; then
+  BIG_PAY_C9="$WORK/big-c9/payload.bin"; mkdir -p "$WORK/big-c9"
+  head -c $((RESTART_MIB_TLS * 1024 * 1024 + 77)) /dev/urandom >"$BIG_PAY_C9"
+  BIG_HASH_C9="$(sha256sum "$BIG_PAY_C9" | cut -d' ' -f1)"
 fi
 
 wait_bounded() {
@@ -376,10 +386,10 @@ if want_cell C4; then browser_cell C4 tls443 'relay \(TURN over tls\)'; assert_b
 # A restart cell: the big payload, the prober due at 1.5 s, two forced
 # restarts. browser_cell checks the bytes, the badge and the route.
 restart_cell() {
-  local cell="$1" mode="$2" want="$3"
-  local pay="$PAY" hash="$PAYHASH"
-  PAY="$BIG_PAY"; PAYHASH="$BIG_HASH"
-  browser_cell "$cell" "$mode" "$want" '?test=1&upgradefirstms=1500' 0.4,0.8
+  local cell="$1" mode="$2" want="$3" marks="$4"
+  local pay="$PAY" hash="$PAYHASH" bp="BIG_PAY_$1" bh="BIG_HASH_$1"
+  PAY="${!bp}"; PAYHASH="${!bh}"
+  browser_cell "$cell" "$mode" "$want" '?test=1&upgradefirstms=1500' "$marks"
   PAY="$pay"; PAYHASH="$hash"
   local forced probed regather builds
   forced=$(grep -c '^\[pw\] forced restartIce at' "$EVID/$cell-browser.log")
@@ -387,10 +397,11 @@ restart_cell() {
   # Connected once, then a gathering round: the CLI's agent took a restart.
   regather=$(sed -n '/\[pc-state\] .* -> connected/,$p' "$EVID/$cell-send.err" | grep -c '\[ice-gathering\] state=gathering')
   builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
+  note "restart offers the CLI held until its gathering finished: $(grep -c 'held a renegotiation offer' "$EVID/$cell-send.err")"
   note "forced restarts=$forced prober restarts=$probed CLI gathering rounds after connect=$regather link builds=$builds"
   if [ "$builds" -eq 1 ]; then ok "$cell: the restarts were absorbed in place (one link build, no rebuild)"
   else bad "$cell: the CLI built the link $builds times: a restart cost the link" "$cell"; fi
-  if [ "$forced" -eq 2 ]; then ok "$cell: the browser restarted ICE twice mid-transfer (40%, 80%)"
+  if [ "$forced" -eq 2 ]; then ok "$cell: the browser restarted ICE twice mid-transfer ($marks)"
   else bad "$cell: forced restarts did not both happen ($forced of 2)" "$cell"; fi
   if [ "$probed" -eq 0 ]; then ok "$cell: the upgrade prober never restarted ICE under the transfer"
   else bad "$cell: the upgrade prober restarted ICE $probed time(s) under the transfer" "$cell"; fi
@@ -459,8 +470,8 @@ shell_cell() {
   else bad "$cell: the CLI built the shell's link $builds times" "$cell"; fi
 }
 
-if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)'; fi
-if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)'; fi
+if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)' 0.4,0.8; fi
+if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)' t2,t16; fi
 if want_cell C10; then shell_cell C10 desktop; fi
 if want_cell C11; then shell_cell C11 phone; fi
 

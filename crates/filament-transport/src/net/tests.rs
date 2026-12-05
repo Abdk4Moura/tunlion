@@ -496,6 +496,17 @@ fn c3_defers_once_for_ice_to_pc_handoff_only() {
     ));
 }
 
+/// A restart offer that lands while we still gather is held, not refused:
+/// webrtc-ice rejects a restart mid-gathering and the offerer never hears back.
+#[test]
+fn a_renegotiation_offer_waits_for_local_gathering() {
+    use RTCIceGatheringState::*;
+    assert!(hold_offer_for_gathering(RTCSdpType::Offer, true, Gathering));
+    assert!(!hold_offer_for_gathering(RTCSdpType::Offer, true, Complete));
+    assert!(!hold_offer_for_gathering(RTCSdpType::Offer, false, Gathering), "the first offer never waits");
+    assert!(!hold_offer_for_gathering(RTCSdpType::Answer, true, Gathering));
+}
+
 /// C3 judges establishment only: a PC that connected once and is
 /// re-converging through an ICE restart at the deadline is not stuck. Driven
 /// through the peer connection's real state callback, which feeds the latch.
