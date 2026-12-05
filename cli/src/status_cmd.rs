@@ -341,7 +341,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         if n == 1 { "" } else { "s" }
     ));
     let (names, registered) = crate::names_doctor::status_inputs();
-    ui::say(&format!("  {}", crate::names_doctor::status_names_line(&names, registered)));
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &names, registered)));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,

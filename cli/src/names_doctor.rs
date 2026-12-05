@@ -9,21 +9,33 @@ use crate::ui::Tone;
 /// Said by `status` (and `set mesh-name`) before the device has a mesh root.
 pub(crate) const BEFORE_SETUP: &str = "device names start after `tunlion setup` (or `tunlion join <code>` on another device of yours)";
 
-/// Said when the system resolver does not hold the names (a non-root Linux
-/// daemon, no service, no helper, or no daemon at all).
-pub(crate) const TOOLS_ONLY: &str = "only tunlion's own commands resolve them here (`tunlion shell`, the proxy); system-wide names come from a daemon running as root, `tunlion doctor` says more";
+/// What registers names with the system resolver on `os`. Pure.
+pub(crate) fn registers_how(os: &str) -> &'static str {
+    match os {
+        "linux" => "a daemon running as root registers them",
+        "windows" => "the system service registers them (`tunlion up --install --system`, as administrator)",
+        "macos" => "the network helper registers them (`tunlion up --install`)",
+        _ => "this system has no registration yet",
+    }
+}
+
+/// Said when the system resolver does not hold the names (no daemon, a
+/// non-root Linux daemon, no service, no helper), in this OS's terms. Pure.
+pub(crate) fn tools_only(os: &str) -> String {
+    format!("only tunlion's own commands resolve them here (`tunlion shell`, the proxy); {}, `tunlion doctor` says more", registers_how(os))
+}
 
 /// `status`'s names line: the local names, or when they start; and, when the
 /// OS does not hold them, that only tunlion's own commands resolve them.
 /// `meshes` is `l3::mesh_names()` (the label, then the local mesh name). Pure.
-pub(crate) fn status_names_line(meshes: &[String], registered: bool) -> String {
+pub(crate) fn status_names_line(os: &str, meshes: &[String], registered: bool) -> String {
     if meshes.is_empty() {
         return BEFORE_SETUP.to_string();
     }
     let names = meshes.iter().map(|m| format!("<device>.{m}")).collect::<Vec<_>>().join(", ");
     match registered {
         true => format!("local names: <device>, {names}"),
-        false => format!("local names: <device>, {names}; {TOOLS_ONLY}"),
+        false => format!("local names: <device>, {names}; {}", tools_only(os)),
     }
 }
 
@@ -80,13 +92,7 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
         ));
     }
     if !r.registered {
-        let how = match os {
-            "linux" => "a daemon running as root registers them",
-            "windows" => "the system service registers them (`tunlion up --install --system`, as administrator)",
-            "macos" => "the network helper registers them (`tunlion up --install`)",
-            _ => "this system has no registration yet",
-        };
-        return Some((Tone::Warn, "NOT REGISTERED", format!("{TOOLS}: {how}"), None));
+        return Some((Tone::Warn, "NOT REGISTERED", format!("{TOOLS}: {}", registers_how(os)), None));
     }
     Some((Tone::Ok, "system-wide", format!("local names <device> and <device>.{m}"), None))
 }
@@ -119,17 +125,20 @@ mod tests {
     /// and one sentence when only tunlion's own commands resolve them.
     #[test]
     fn status_says_names_start_after_setup() {
-        let line = status_names_line(&[], false);
+        let line = status_names_line("linux", &[], false);
         assert_eq!(line, BEFORE_SETUP);
         assert!(line.contains("device names start after `tunlion setup`") && !line.contains("mesh-name"));
         assert_eq!(status_names_json(&[], false)["started"], false);
         let after = vec!["aerukz4jvp".to_string(), "lion".to_string()];
-        assert_eq!(status_names_line(&after, true), "local names: <device>, <device>.aerukz4jvp, <device>.lion");
+        assert_eq!(status_names_line("linux", &after, true), "local names: <device>, <device>.aerukz4jvp, <device>.lion");
         assert_eq!(status_names_json(&after, true)["label"], "aerukz4jvp");
         assert_eq!(status_names_json(&after, true)["local_name"], "lion");
-        assert!(!status_names_line(&after, true).contains("tunlion.net"));
-        let tools = status_names_line(&after, false);
-        assert!(tools.ends_with(TOOLS_ONLY) && tools.contains("running as root"), "{tools}");
+        assert!(!status_names_line("linux", &after, true).contains("tunlion.net"));
+        // The sentence names what registers names on THIS system.
+        for (os, how, not) in [("linux", "running as root", "--install"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
+            let tools = status_names_line(os, &after, false);
+            assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
+        }
         assert_eq!(status_names_json(&after, false)["system_wide"], false);
     }
 

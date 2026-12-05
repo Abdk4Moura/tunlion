@@ -102,7 +102,10 @@ pub(crate) fn needs_call(reg: &Reg, want: &[String], link_scoped: bool) -> bool 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Applied {
     pub domains: Vec<String>,
-    pub refused: Option<(String, String)>,
+    /// A domain refused while the rest went in: (domain, why, permanent).
+    /// Permanent means the OS side does not know the request at all (an
+    /// older helper), so retrying cannot help.
+    pub refused: Option<(String, String, bool)>,
 }
 
 impl Applied {
@@ -117,9 +120,8 @@ impl Applied {
 /// permanent (an older helper that does not know the request). Pure.
 pub(crate) fn record_partial(want: &[String], applied: &Applied) -> (Vec<String>, bool) {
     match &applied.refused {
-        None => (want.to_vec(), false),
-        Some((_, why)) if why.contains("unknown request") => (want.to_vec(), false),
-        Some(_) => (applied.domains.clone(), true),
+        None | Some((_, _, true)) => (want.to_vec(), false),
+        Some((_, _, false)) => (applied.domains.clone(), true),
     }
 }
 
@@ -411,7 +413,7 @@ impl NameService {
                     ),
                     (false, true) => format!("  device names: `<device>` and {} resolve on this host", forms.join(", ")),
                 };
-                if let Some((d, why)) = applied.refused {
+                if let Some((d, why, _)) = applied.refused {
                     line.push_str(&format!("; the local mesh name {d} was refused: {why}"));
                 }
                 line
@@ -852,7 +854,12 @@ fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
     match super::tun::set_mesh_dns(&d) {
         Ok(()) => Ok(Applied::all(domains)),
         Err(e) if d.len() == 2 => match super::tun::set_mesh_dns(&d[..1]) {
-            Ok(()) => Ok(Applied { domains: domains[..1].to_vec(), refused: Some((domains[1].clone(), format!("{e:#}"))) }),
+            Ok(()) => {
+                let permanent = e
+                    .downcast_ref::<super::tun::utun_helper::Refused>()
+                    .is_some_and(super::tun::utun_helper::Refused::unknown_request);
+                Ok(Applied { domains: domains[..1].to_vec(), refused: Some((domains[1].clone(), format!("{e:#}"), permanent)) })
+            }
             Err(_) => Err(format!("{e:#}")),
         },
         Err(e) => Err(format!("{e:#}")),
@@ -1242,9 +1249,9 @@ mod tests {
         let want = vec!["aerukz4jvp".to_string(), "lion".to_string()];
         let all = Applied::all(&want);
         assert_eq!(record_partial(&want, &all), (want.clone(), false));
-        let timeout = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "could not check that lion is not a public domain".into())) };
+        let timeout = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "could not check that lion is not a public domain".into(), false)) };
         assert_eq!(record_partial(&want, &timeout), (want[..1].to_vec(), true));
-        let old = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "err unknown request".into())) };
+        let old = Applied { domains: want[..1].to_vec(), refused: Some(("lion".into(), "refused".into(), true)) };
         assert_eq!(record_partial(&want, &old), (want.clone(), false));
         // Recorded as the label alone, the pair is due again after the backoff.
         let reg = Reg { applied: Some(want[..1].to_vec()), failed: Some((100, 1)), failed_want: Some(want.clone()), said: None };

@@ -60,6 +60,33 @@ pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.pl
 /// alone.
 pub const PROTOCOL: u32 = 2;
 
+/// The helper's reply reason for a request form it does not know. Every
+/// protocol so far has sent exactly this, so a newer request to an older
+/// helper is told apart from a refusal of its contents.
+pub const UNKNOWN_REQUEST: &str = "unknown request";
+
+/// A request the helper refused, with its reason as the helper sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub request: String,
+    pub reason: String,
+}
+
+impl Refused {
+    /// The helper does not know this request form (an older protocol).
+    pub fn unknown_request(&self) -> bool {
+        self.reason == UNKNOWN_REQUEST
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the network helper refused `{}`: {}", self.request, self.reason)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Longest request line accepted: longer than the longest valid request
 /// (`dns set` with two 63-byte labels,
 /// 135 bytes); a longer line gets an error reply, never the end of the session.
@@ -186,7 +213,7 @@ pub fn parse(line: &str) -> Result<Request, String> {
         }
         ["dns", "set", rest @ ..] if !rest.is_empty() => Ok(Request::Dns(Some(DnsDomains::new(rest)?))),
         ["dns", "clear"] => Ok(Request::Dns(None)),
-        _ => Err("unknown request".into()),
+        _ => Err(UNKNOWN_REQUEST.into()),
     }
 }
 
@@ -856,7 +883,7 @@ mod shell {
             .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
         match reply.as_str() {
             "ok" => Ok(()),
-            r => bail!("the network helper refused `{req}`: {}", r.trim_start_matches("err ")),
+            r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
         }
     }
 
@@ -1008,6 +1035,13 @@ ff00::/8                                ::1                                     
         for bad in ["dns set a b c", "dns add lab", "dns set", "names on", "route add", "open"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        // An unknown form is refused with the reason every protocol sends, and
+        // only that reason marks a refusal as "this helper is older".
+        assert_eq!(parse("names on"), Err(UNKNOWN_REQUEST.to_string()));
+        let old = Refused { request: "dns set a b".into(), reason: UNKNOWN_REQUEST.into() };
+        assert!(old.unknown_request());
+        let content = Refused { request: "dns set a b".into(), reason: "b is a public domain".into() };
+        assert!(!content.unknown_request());
     }
 
     /// Every reply is one line, so a multi-line error never shifts the

@@ -212,6 +212,62 @@ for n in "$PEER_NAME.$LABEL" "$PEER_NAME.$MESH" "$PEER_NAME"; do
     bash -c "ping6 -c1 -i1 '$n' 2>&1 | tee -a '$EV/names-ping.txt' | grep -q 'from $PEER_V6'"
 done
 
+# ---- security: the helper's socket check and request validation -----------------
+cat > "$WORK/hclient.py" <<'PY'
+# hclient.py LINE...: connect to the helper, send each line, print each reply.
+import array, socket, subprocess, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(sys.argv[1])
+except OSError as e:
+    print(f"connect-error {e.errno}"); sys.exit(0)
+f = s.makefile("rb")
+for line in sys.argv[2:]:
+    if line == "@hold":
+        # Keep the session (and what it set) open while the harness acts.
+        import time; sys.stdout.flush(); time.sleep(30); continue
+    if line.startswith("!dns "):
+        # A local check, never sent: is this domain in the system resolver
+        # configuration right now?
+        out = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout
+        dom = line.split()[1]
+        # Either key counts: the mesh domain, or b.<mesh> as a match or
+        # search domain (the one that reaches every user's search list).
+        doms = {dom, "b." + dom}
+        print("present" if any(l.split(":")[-1].strip() in doms for l in out.splitlines() if "domain" in l) else "absent")
+        continue
+    try:
+        s.sendall(line.encode() + b"\n")
+    except OSError:
+        pass  # a refused peer may be closed already; its reply is still readable
+    if line.startswith("open "):
+        msg, anc, _, _ = s.recvmsg(256, socket.CMSG_SPACE(4))
+        fds = [c for c in anc if c[0] == socket.SOL_SOCKET and c[1] == socket.SCM_RIGHTS]
+        print(msg.decode().strip() + (" +fd" if fds else ""))
+    else:
+        r = f.readline().decode().strip()
+        print(r if r else "eof")
+PY
+# The system python, readable by every uid (nobody included).
+HPY=/usr/bin/python3
+cp "$WORK/hclient.py" /tmp/tl-hclient.py && chmod 0644 /tmp/tl-hclient.py
+TEST6="fdf1:1af7:c30d:ffff::$(printf '%x' $((RANDOM % 65000 + 1)))"
+OPEN="open $TEST6/128 1280"
+# An IPv4 route needs an IPv4 address on the utun, as in the daemon's order.
+TEST4="198.18.250.$((RANDOM % 200 + 20))"
+out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0600: $out" >> "$EV/security.txt"
+[[ "$out" == connect-error* ]] && rec sec-nobody-file PASS "uid nobody cannot connect (socket mode 0600): $out" || rec sec-nobody-file FAIL "$out"
+sudo chmod 0666 "$SOCK"
+out=$(sudo -u nobody $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "nobody, 0666: $out" >> "$EV/security.txt"
+[ "$out" = "err not permitted" ] && rec sec-nobody-peercred PASS "uid nobody refused by the peer-uid check with the socket opened to all" || rec sec-nobody-peercred FAIL "$out"
+sudo chmod 0600 "$SOCK"
+out=$(sudo $HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "root: $out" >> "$EV/security.txt"
+[ "$out" = "err not permitted" ] && rec sec-root PASS "root refused by the peer-uid check" || rec sec-root FAIL "$out"
+# One session at a time: the daemon holds it, so the owner's second is refused.
+out=$($HPY /tmp/tl-hclient.py "$SOCK" "$OPEN"); echo "second session: $out" >> "$EV/security.txt"
+[[ "$out" == "err busy"* ]] && rec sec-second-session PASS "a second session is refused while the daemon holds one: $out" || rec sec-second-session FAIL "$out"
+
+# The overlay is still up: tell the peer every arm that needs it is done.
 curl -fsS --max-time 10 -g "http://[$PEER_V6]:8766/done" >/dev/null 2>&1 || log "could not reach /done"
 
 # ---- teardown of the daemon ---------------------------------------------------------
@@ -223,6 +279,10 @@ check teardown-dns "down removes $LABEL, $MESH and b.$LABEL from the resolver" b
 
 # ---- security: route policy, on the session the daemon gave back -------------------
 # An idle connection that never opens is closed (10 s), and frees the slot.
+# The helper client must exist by now: without it every arm below reads an
+# empty reply (the cause of an earlier "FAIL after 0s").
+: "${HPY:?the helper client (HPY, /tmp/tl-hclient.py) is set up in the socket-check section}"
+[ -r /tmp/tl-hclient.py ] || { rec sec-client-present FAIL "/tmp/tl-hclient.py missing"; }
 t0=$(date +%s)
 out=$($HPY -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print(repr(s.recv(64)))' "$SOCK" 2>&1)
 el=$(( $(date +%s) - t0 ))

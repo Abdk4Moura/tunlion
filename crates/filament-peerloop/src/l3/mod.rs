@@ -40,7 +40,7 @@ pub use crate::dns;
 pub mod exit_route;
 mod names_svc;
 pub use crate::access_store::mesh_label_of;
-pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, PUBLIC_RESOLVERS};
+pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
 
