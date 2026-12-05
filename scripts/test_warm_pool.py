@@ -463,12 +463,14 @@ class PoolFindWorkerTests(unittest.TestCase):
              "devices": ["ee" * 32]},
         ]}
         self.execs = []
+        self.exec_envs = []
 
         def fake_run(argv, timeout=30, input=None, env=None):
             if argv[:3] == ["tunlion", "keys", "--json"]:
                 return 0, json.dumps(self.keys), ""
             if argv[:2] == ["tunlion", "exec"]:
                 self.execs.append(argv[2])
+                self.exec_envs.append(env)
                 return 0, "", ""
             if argv[:2] == ["tunlion", "devices"]:
                 raise AssertionError("names must not be consulted")
@@ -483,6 +485,14 @@ class PoolFindWorkerTests(unittest.TestCase):
     def test_takes_the_device_its_run_names_by_key(self):
         self.assertEqual(self.p.find_worker("L1", "7"), R1)
         self.assertEqual(self.execs, [R1])
+
+    def test_the_readiness_probe_keeps_the_daemon_link(self):
+        # A key member is reached only over the daemon's link: the probe must
+        # not turn the warm path off.
+        self.assertEqual(self.p.find_worker("L1", "7"), R1)
+        self.assertEqual(len(self.exec_envs), 1)
+        env = self.exec_envs[0]
+        self.assertTrue(env is None or "TUNLION_NO_WARM_REUSE" not in env, env and env.get("TUNLION_NO_WARM_REUSE"))
 
     def test_no_artifact_yet_means_not_serving_and_nothing_is_probed(self):
         self.assertIsNone(self.p.find_worker("L2", "8"))
