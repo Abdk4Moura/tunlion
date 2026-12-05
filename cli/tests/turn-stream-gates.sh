@@ -25,12 +25,23 @@
 #   C5 open     CLI->CLI      nothing blocked          direct; no TURN stream dialled
 #   C6 open     CLI->CLI      nothing blocked, --relay relay over UDP; no TURN stream dialled
 #   C7 timing   open --relay, bridge on vs TUNLION_TURN_STREAM=0, K runs each
+#   C8 tcp      CLI->browser  UDP dropped              ICE restarts mid-transfer
+#   C9 tls443   CLI->browser  UDP dropped, TCP!=443    ICE restarts mid-transfer
+#
+# C8/C9 send RESTART_MIB (default 80) MiB with the browser's upgrade prober due
+# 1.5 s after the relay route (?upgradefirstms=1500), and the browser itself
+# calls restartIce() on the live link at 40% and 80% of the transfer. Each
+# asserts the bytes, that the prober never restarted ICE under the transfer
+# (it waits for idle), and that a forced restart reached the CLI (a second ICE
+# gathering round after connect): a restart that happens is survived.
 #
 # Requires: passwordless sudo, ip, iptables, python3, getent, node with
 # playwright + chromium (cli/tests: npm ci && npx playwright install chromium).
 # Refuses (exit 2) when one is missing; never skips a cell silently.
 # Honors TUNLION_BIN, TUNLION_SERVER, TUNLION_APP, TURN_GATE_EVIDENCE, TURN_GATE_K,
-# TURN_GATE_CELLS (space-separated subset, e.g. "C1 C3").
+# TURN_GATE_CELLS (space-separated subset, e.g. "C1 C3"), TURN_GATE_APP_DIST (a
+# frontend build served under TUNLION_APP's origin, so the browser cells test
+# this tree's frontend), RESTART_MIB.
 
 set -uo pipefail
 exec 3>&- 2>/dev/null || true
@@ -39,7 +50,9 @@ BIN="${TUNLION_BIN:?set TUNLION_BIN to the tunlion binary under test}"
 SERVER="${TUNLION_SERVER:-https://api.tunlion.autumated.com}"
 APP="${TUNLION_APP:-https://tunlion.autumated.com}"
 K="${TURN_GATE_K:-3}"
-CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7}"
+CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9}"
+APP_DIST="${TURN_GATE_APP_DIST:-}"
+RESTART_MIB="${RESTART_MIB:-80}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/turn-stream.XXXXXX")"
 EVID="${TURN_GATE_EVIDENCE:-$WORK/evidence}"
 mkdir -p "$EVID"
@@ -167,6 +180,8 @@ counter() {
 }
 counters_dump() { nsx iptables -L OUTPUT -v -n -x >"$1"; }
 
+want_any() { local c; for c in "$@"; do want_cell "$c" && return 0; done; return 1; }
+
 # ----------------------------------------------------------------- identities
 mkid() {
   local dir="$1" name="$2"
@@ -182,6 +197,11 @@ mkid "$R" turn-gate-receiver
 PAY="$WORK/payload.bin"
 head -c $((4 * 1024 * 1024 + 77)) /dev/urandom >"$PAY"
 PAYHASH="$(sha256sum "$PAY" | cut -d' ' -f1)"
+if want_any C8 C9; then
+  BIG_PAY="$WORK/big/payload.bin"; mkdir -p "$WORK/big"
+  head -c $((RESTART_MIB * 1024 * 1024 + 77)) /dev/urandom >"$BIG_PAY"
+  BIG_HASH="$(sha256sum "$BIG_PAY" | cut -d' ' -f1)"
+fi
 
 wait_bounded() {
   local pid="$1" secs="$2" i
@@ -245,11 +265,12 @@ cli_cell() {
 }
 
 browser_cell() {
-  local cell="$1" mode="$2" want="$3"; shift 3
+  local cell="$1" mode="$2" want="$3" query="${4:-}" force="${5:-}"
   say "$cell: CLI (ns, $mode) -> Chromium (host)"
   firewall "$mode"
   local room="tsg-$cell-$RANDOM$RANDOM"
-  ( cd "$HERE" && node turn-stream-browser.cjs "$APP/rooms/$room" "$WORK/dl-$cell" ) \
+  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_BROWSER_TRACE="${force:+1}" \
+      node turn-stream-browser.cjs "$APP/rooms/$room$query" "$WORK/dl-$cell" ) \
     >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
   sleep 8
@@ -306,6 +327,33 @@ if want_cell C1; then cli_cell C1 tcp 'relay \(TURN over tcp\)'; assert_blocked_
 if want_cell C2; then browser_cell C2 tcp 'relay \(TURN over tcp\)'; assert_blocked_udp_tcp C2; fi
 if want_cell C3; then cli_cell C3 tls443 'relay \(TURN over tls\)'; assert_blocked_tls C3; fi
 if want_cell C4; then browser_cell C4 tls443 'relay \(TURN over tls\)'; assert_blocked_tls C4; fi
+# A restart cell: the big payload, the prober due at 1.5 s, two forced
+# restarts. browser_cell checks the bytes, the badge and the route.
+restart_cell() {
+  local cell="$1" mode="$2" want="$3"
+  local pay="$PAY" hash="$PAYHASH"
+  PAY="$BIG_PAY"; PAYHASH="$BIG_HASH"
+  browser_cell "$cell" "$mode" "$want" '?test=1&upgradefirstms=1500' 0.4,0.8
+  PAY="$pay"; PAYHASH="$hash"
+  local forced probed regather builds
+  forced=$(grep -c '^\[pw\] forced restartIce at' "$EVID/$cell-browser.log")
+  probed=$(grep -c 'upgrade probe: restartIce' "$EVID/$cell-browser.log")
+  # Connected once, then a gathering round: the CLI's agent took a restart.
+  regather=$(sed -n '/\[pc-state\] .* -> connected/,$p' "$EVID/$cell-send.err" | grep -c '\[ice-gathering\] state=gathering')
+  builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
+  note "forced restarts=$forced prober restarts=$probed CLI gathering rounds after connect=$regather link builds=$builds"
+  if [ "$builds" -eq 1 ]; then ok "$cell: the restarts were absorbed in place (one link build, no rebuild)"
+  else bad "$cell: the CLI built the link $builds times: a restart cost the link" "$cell"; fi
+  if [ "$forced" -eq 2 ]; then ok "$cell: the browser restarted ICE twice mid-transfer (40%, 80%)"
+  else bad "$cell: forced restarts did not both happen ($forced of 2)" "$cell"; fi
+  if [ "$probed" -eq 0 ]; then ok "$cell: the upgrade prober never restarted ICE under the transfer"
+  else bad "$cell: the upgrade prober restarted ICE $probed time(s) under the transfer" "$cell"; fi
+  if [ "$regather" -gt 0 ]; then ok "$cell: a restart reached the CLI's ICE agent ($regather gathering round(s)) and the transfer survived it"
+  else bad "$cell: no restart reached the CLI's ICE agent, the restart path was not exercised" "$cell"; fi
+}
+if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)'; fi
+if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)'; fi
+
 if want_cell C5; then cli_cell C5 open '^route: direct'; assert_no_stream C5; fi
 if want_cell C6; then
   cli_cell C6 open 'relay \(TURN over udp\)' --relay
