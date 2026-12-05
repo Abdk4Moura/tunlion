@@ -496,6 +496,17 @@ fn c3_defers_once_for_ice_to_pc_handoff_only() {
     ));
 }
 
+/// C3 judges establishment only: a PC that connected once and is
+/// re-converging through an ICE restart at the deadline is not stuck.
+#[test]
+fn c3_never_drops_an_established_link_mid_restart() {
+    assert!(c3_stuck(RTCPeerConnectionState::New, false));
+    assert!(c3_stuck(RTCPeerConnectionState::Connecting, false));
+    assert!(!c3_stuck(RTCPeerConnectionState::Connected, false));
+    assert!(!c3_stuck(RTCPeerConnectionState::Connecting, true));
+    assert!(!c3_stuck(RTCPeerConnectionState::Disconnected, true));
+}
+
 /// The establish timer keeps a connection whose ICE has heard the far end
 /// and abandons one that has not.
 #[test]

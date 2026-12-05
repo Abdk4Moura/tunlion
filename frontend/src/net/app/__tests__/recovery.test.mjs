@@ -3,7 +3,7 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -11,6 +11,13 @@ const eq = (label, got, want) => {
   if (g !== w) { console.log(`  !! ${label}: got ${g} want ${w}`); ok = false }
   else console.log(`  ${label}: OK`)
 }
+
+// --- decideRemotePc: an answer from a rebuilt remote connection rebuilds the link ---
+eq('first tagged answer → record', decideRemotePc({ recorded: null, incoming: 7, type: 'answer' }), { action: 'record' })
+eq('same tag answer (ICE restart) → record', decideRemotePc({ recorded: 7, incoming: 7, type: 'answer' }), { action: 'record' })
+eq('new tag answer → rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer' }), { action: 'rotated' })
+eq('new tag offer → record (the glare/offer path owns offers)', decideRemotePc({ recorded: 7, incoming: 8, type: 'offer' }), { action: 'record' })
+eq('untagged peer → keep', decideRemotePc({ recorded: 7, incoming: undefined, type: 'answer' }), { action: 'keep' })
 
 // --- decideStallEscalation: bounded at-most-once relay escalation ---
 eq('non-persistent → ignore',

@@ -619,6 +619,16 @@ export function useTunlion() {
           link.close()
           makeLinkRef.current?.({ id, name, uid, relayOnly: true })
         },
+        // The peer rebuilt its peer connection (its answer carries a new pc
+        // tag): this one can never reach the new DTLS endpoint. Replace it; the
+        // hook-owned stores resume any unfinished transfer, and the PTY
+        // reattaches by its session id, on the fresh link.
+        onRotated: () => {
+          if (linksRef.current.get(id) !== link) return
+          linksRef.current.delete(id)
+          link.close()
+          makeLinkRef.current?.({ id, name, uid, relayOnly })
+        },
         onStuck: () => {
           linksRef.current.delete(id)
           link.close()

@@ -1721,12 +1721,19 @@ impl Peer {
             }));
         }
 
+        // Latched on the first Connected: the C3 watchdog below judges
+        // establishment, not a later ICE restart that is re-converging.
+        let established = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let tx = tx.clone();
             let closed = closed.clone();
             let pid = peer_id.clone();
+            let established = established.clone();
             pc.on_peer_connection_state_change(Box::new(move |s| {
                 crate::hooks::trace(&format!("[pc-state] {} -> {}", pid, s));
+                if s == RTCPeerConnectionState::Connected {
+                    established.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = tx.send(Ev::Sourced {
                         pid: pid.clone(),
@@ -1780,21 +1787,26 @@ impl Peer {
         // handoff: 31 transfer-link samples in the remapping-NAT lab at 100ms
         // delay and 3% loss measured 403-1611ms, so 2s leaves 389ms headroom.
         // Recheck after that one grace; a watchdog must still fire for a PC
-        // whose data-channel handshake never completes.
+        // whose data-channel handshake never completes. A PC that connected
+        // once is out of its scope: a remote ICE restart in progress at the
+        // deadline reads Connecting, and dropping it killed a healthy link.
         {
             let pc = pc.clone();
             let tx = tx.clone();
             let pid = peer_id.clone();
             let closed = closed.clone();
+            let established = established.clone();
             tokio::spawn(async move {
+                let ever = || established.load(std::sync::atomic::Ordering::Relaxed);
                 tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
+                    && !ever()
                     && c3_needs_handoff_grace(pc.connection_state(), pc.ice_connection_state())
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
-                    && pc.connection_state() != RTCPeerConnectionState::Connected
+                    && c3_stuck(pc.connection_state(), ever())
                 {
                     let _ = tx.send(Ev::Stuck(pid, generation));
                 }
@@ -2323,6 +2335,13 @@ impl PcWorker {
         }
         Ok(SignalOutcome::Handled)
     }
+}
+
+/// The C3 watchdog's verdict at its deadline: stuck only if the PC never
+/// reached Connected. `ever_connected` is latched on the first Connected, so a
+/// restart re-converging at the deadline (Connecting again) is not stuck.
+fn c3_stuck(pc_state: RTCPeerConnectionState, ever_connected: bool) -> bool {
+    !ever_connected && pc_state != RTCPeerConnectionState::Connected
 }
 
 fn c3_needs_handoff_grace(

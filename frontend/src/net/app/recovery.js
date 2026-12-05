@@ -40,6 +40,22 @@ export function decideStuckRecovery({ attempts, visible, secondWindUsed, maxRetr
   return { action: 'fail' }
 }
 
+// Which peer connection a remote description came from. Every description
+// carries its sender's `pc` tag (the CLI's link generation, a PeerLink's random
+// tag). An ANSWER from a different tag than the one this link negotiated with
+// means the far end rebuilt its peer connection: its DTLS endpoint is new, so
+// no renegotiation of this one can reach it. Rebuild a fresh link instead.
+//   recorded  the tag this link last accepted (null before the first)
+//   incoming  the description's tag (non-numbers are untagged peers)
+//   type      'offer' | 'answer'
+// Returns { action }: 'record' (accept, remember incoming), 'keep' (accept,
+// nothing to remember), or 'rotated' (drop this link, build a fresh one).
+export function decideRemotePc({ recorded, incoming, type }) {
+  if (typeof incoming !== 'number') return { action: 'keep' }
+  if (type === 'answer' && recorded !== null && incoming !== recorded) return { action: 'rotated' }
+  return { action: 'record' }
+}
+
 // M3/#13: on a "we may be on a new network now" recovery pass, which links to
 // rebuild. A link whose RTCPeerConnection is failed/closed/disconnected has a
 // dead ICE path (e.g. a wifi↔cellular handoff black-holed it); rebuild it.
