@@ -70,7 +70,8 @@ pane_start() { # pane_start STORE [COLUMNS]
 cap() {
   tmux -L "$SOCK" capture-pane -p -J -t t -S - -E - | python3 -c 'import sys
 w=sys.argv[1].split(); t=sys.stdin.read()
-for x in w: t=t.replace(x, "<w>")
+import re
+for x in w: t=re.sub(r"\b%s\b" % re.escape(x), "<w>", t)
 sys.stdout.write(t)' "$PHRASE"
 }
 raw() { tmux -L "$SOCK" capture-pane -p -J -t t -S - -E -; }
@@ -93,7 +94,9 @@ wait_for() { # wait_for REGEX SECONDS
   for _ in $(seq 1 $((${2:-30} * 4))); do raw | grep -qE "$1" && return 0; sleep 0.25; done
   return 1
 }
-count() { cap | grep -cF -- "$1"; }
+# Checks read the raw capture; only what is printed is redacted (a phrase
+# word can be part of the prompt's own text, "own" in "owner-device").
+count() { raw | grep -cF -- "$1"; }
 KC="tunlion key create --group ci --reusable --expires 1d"
 PROMPT="Enter 12-word recovery phrase:"
 
@@ -125,7 +128,7 @@ wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "$PHRASE"; sleep 0.5
 P1_TYPED=$(raw)
 key Enter; wait_for "^rc=" 30
-cap > "$WORK/p1.cap"; cat "$WORK/p1.cap"
+raw > "$WORK/p1.cap"; cap
 verdict '[ "$(count "$PROMPT")" -eq 1 ]' "gateP1a: one recovery-phrase prompt" "$(count "$PROMPT") prompt lines in the pane and history"
 verdict '! grep -qF "$W1" <<<"$P1_TYPED" && ! raw | grep -qF "$W1"' "gateP1b: nothing typed is shown" "the phrase is on the terminal"
 verdict 'grep -q "^rc=0" "$WORK/p1.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK/p1.out" && [ "$(wc -l <"$WORK/p1.out")" -eq 0 ] && ! raw | grep -qF "$(cat "$WORK/p1.out")"' \
@@ -138,7 +141,7 @@ wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "$PHRASE"; sleep 0.5
 P2_TYPED=$(raw)
 key Enter; wait_for "^rc=" 30
-cap > "$WORK/p2.cap"; cat "$WORK/p2.cap"
+raw > "$WORK/p2.cap"; cap
 verdict '[ "$(count "$PROMPT")" -eq 1 ]' "gateP2a: one recovery-phrase prompt" "$(count "$PROMPT") prompt lines in the pane and history"
 verdict '! grep -qF "$W1" <<<"$P2_TYPED" && ! raw | grep -qF "$W1"' "gateP2b: nothing typed is shown" "the phrase is on the terminal"
 verdict 'grep -q "^rc=0" "$WORK/p2.cap" && [ "$(grep -cE "^tlk_[A-Za-z0-9_-]+$" "$WORK/p2.cap")" -eq 1 ]' \
@@ -151,7 +154,7 @@ run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p3.out"
 wait_for "owner-device key\\?" 30; on_top "  Sign with this"
 type_line "yes"; sleep 0.5
 key Enter; wait_for "^rc=" 30
-cap > "$WORK/p3.cap"; cat "$WORK/p3.cap"
+raw > "$WORK/p3.cap"; cap
 verdict '[ "$(count "$YN")" -eq 1 ]' "gateP3a: one [Y/n] prompt line" "$(count "$YN") prompt lines in the pane and history"
 verdict '[ "$(grep -cF "$YN yes" "$WORK/p3.cap")" -eq 1 ]' "gateP3b: the typed answer is shown once, on the prompt line" "the answer line is missing or repeated"
 verdict 'grep -q "^rc=0" "$WORK/p3.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK/p3.out" && [ "$(wc -l <"$WORK/p3.out")" -eq 0 ]' \
@@ -163,7 +166,7 @@ run "T=\$($KC); printf 'rc=%s len=%s\\n' \$? \${#T}"
 wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "abc"; sleep 0.3
 key Escape; wait_for "^rc=" 30
-cap > "$WORK/p4.cap"; cat "$WORK/p4.cap"
+raw > "$WORK/p4.cap"; cap
 verdict 'grep -qE "^rc=[1-9][0-9]* len=0$" "$WORK/p4.cap" && [ "$(count "$PROMPT")" -eq 1 ]' \
   "gateP4: Esc cancels (non-zero, nothing on stdout) with one prompt line" "$(grep '^rc=' "$WORK/p4.cap"), $(count "$PROMPT") prompt lines"
 
@@ -174,7 +177,7 @@ wait_for "owner-device" 30; sleep 0.3; on_top "  Sign with this"
 type_line "yes$(printf 'q%.0s' $(seq 1 40))"; sleep 0.3
 for _ in $(seq 1 40); do key BSpace; done; sleep 0.3
 key Enter; wait_for "^rc=" 30
-cap > "$WORK/p5.cap"; cat "$WORK/p5.cap"
+raw > "$WORK/p5.cap"; cap
 verdict '[ "$(count "$YN")" -eq 1 ]' "gateP5a: one wrapped [Y/n] prompt" "$(count "$YN") prompt lines in the pane and history"
 verdict '[ "$(grep -cF "$YN yes" "$WORK/p5.cap")" -eq 1 ] && ! grep -q qqq "$WORK/p5.cap"' "gateP5b: the answer shown once, nothing left of the longer one" "the answer is repeated or rows of the longer answer stayed"
 verdict 'grep -q "^rc=0" "$WORK/p5.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK/p5.out" && [ "$(wc -l <"$WORK/p5.out")" -eq 0 ]' \
