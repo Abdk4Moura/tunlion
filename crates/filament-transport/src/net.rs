@@ -2278,6 +2278,7 @@ impl PcWorker {
                 if hold_offer_for_gathering(desc.sdp_type, renegotiation, self.pc.ice_gathering_state()) {
                     let t0 = std::time::Instant::now();
                     while self.pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                        && self.pc.connection_state() != RTCPeerConnectionState::Closed
                         && t0.elapsed() < OFFER_GATHER_HOLD
                     {
                         tokio::time::sleep(Duration::from_millis(100)).await;

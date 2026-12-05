@@ -8804,3 +8804,62 @@ async fn lan_duplicates_count_only_proven_links() {
     conn.links.get_mut("lan-u").unwrap().admit_fleet([1; 32], sib, u64::MAX);
     assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &[0u8; 32], &sib), vec!["lan-p".to_string()]);
 }
+
+/// The CLI end that offered first answers the peer's later renegotiation (a
+/// browser ICE restart) as the DTLS server it already is (`a=setup:passive`).
+/// webrtc-rs answers `active` by default, which Chrome refuses on such a link
+/// ("Failed to set SSL role"). Drives the real `Peer::connect` (impolite), so
+/// it covers the setting installed there, against a plain webrtc-rs peer
+/// standing in for the browser.
+#[tokio::test]
+async fn the_cli_offerer_answers_a_browser_renegotiation_as_dtls_server() {
+    use webrtc::api::APIBuilder;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    let (conn, _far, _rx) = test_conn().await;
+    let (otx, _orx) = mpsc::unbounded_channel();
+    let cli = net::Peer::connect(
+        "sid-browser".to_string(),
+        "cli-offerer".to_string(),
+        false,
+        Vec::new(),
+        false,
+        conn.sio.clone(),
+        otx,
+        3,
+    )
+    .await
+    .expect("CLI offerer");
+    let offer = cli.raw_pc().local_description().await.expect("offer");
+    let browser = APIBuilder::new()
+        .build()
+        .new_peer_connection(RTCConfiguration::default())
+        .await
+        .expect("stand-in peer");
+    browser.set_remote_description(offer).await.expect("offer applies");
+    let answer = browser.create_answer(None).await.expect("answer");
+    browser.set_local_description(answer.clone()).await.expect("answer set");
+    cli.handle_signal(json!({ "type": "description", "description": answer }))
+        .await
+        .expect("answer applies");
+
+    let reoffer = browser.create_offer(None).await.expect("renegotiation offer");
+    browser.set_local_description(reoffer.clone()).await.expect("reoffer set");
+    let _ = cli
+        .handle_signal(json!({ "type": "description", "description": reoffer }))
+        .await;
+    // The answer may finish off the inline budget; wait for it, bounded.
+    let mut reanswer = None;
+    for _ in 0..100 {
+        if let Some(ld) = cli.raw_pc().local_description().await {
+            if ld.sdp_type.to_string() == "answer" {
+                reanswer = Some(ld);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reanswer = reanswer.expect("the CLI answered the renegotiation");
+    let setup = reanswer.sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("").to_string();
+    assert_eq!(setup, "a=setup:passive", "the first offerer must keep its DTLS server role");
+    let _ = browser.close().await;
+}

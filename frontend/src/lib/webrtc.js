@@ -41,6 +41,8 @@ import {
   deliveryAckMsg,
   decideOnOffer,
   decideAfterVerify,
+  placeChunk,
+  decideOnEnd,
   decideAckFallback,
   sendsToResume,
 } from '../net/protocol/transfer.js'
@@ -765,7 +767,7 @@ export class PeerLink {
     // null for a runt.
     const f = wireParseFrame(data)
     if (!f) return
-    const { sid, payload } = f
+    const { sid, offset, payload } = f
     // web-shell: PTY bytes for the open terminal stream (empty frame = closed).
     if (sid === this._ptySid) {
       if (isCloseFrame(payload)) { linkdiag.record('pty', { what: 'remote-close', session: this._ptySession }, this._diagMeta()); this.onPtyClose(); this._ptySid = null }
@@ -775,9 +777,26 @@ export class PeerLink {
     const id = this._incomingBySid.get(sid)
     const entry = id && this.stores.partials.get(id)
     if (!entry) return
-    entry.buffers.push(payload)
-    entry.received += payload.byteLength
     this._bytesMoved += payload.byteLength // P0: inbound file bytes = data path alive (PTY excluded, handled above)
+    // Place by offset (placeChunk): after a resume on the same link the old
+    // stream's in-flight bytes and the new stream overlap.
+    const place = placeChunk({ received: entry.received, offset, length: payload.byteLength })
+    if (place.action === 'drop') return
+    if (place.action === 'gap') {
+      // Bytes before this one are missing: ask once per gap for the rest.
+      if (entry.gapAt !== entry.received) {
+        entry.gapAt = entry.received
+        entry.awaitingRestream = true
+        rlog.debug('chunk past a gap, re-requesting from', id, entry.received, offset)
+        this._control(acceptMsg(id, entry.received))
+      }
+      return
+    }
+    const fresh = place.skip ? payload.subarray(place.skip) : payload
+    entry.buffers.push(fresh)
+    entry.received += fresh.byteLength
+    entry.gapAt = null
+    entry.awaitingRestream = false
     this._update(this.transfers.get(id), { progress: entry.size ? entry.received / entry.size : 0 })
   }
 
@@ -957,6 +976,22 @@ export class PeerLink {
         const id = this._incomingBySid.get(msg.sid)
         const entry = id && this.stores.partials.get(id)
         if (!entry) return
+        // A file-end is a verdict only when the bytes say so (decideOnEnd): a
+        // stale one from a re-requested stream is ignored, and a short one asks
+        // for the rest without spending a verify attempt.
+        const end = decideOnEnd({
+          received: entry.received,
+          size: entry.size,
+          awaitingRestream: !!entry.awaitingRestream,
+          lastShortEnd: entry.lastShortEnd ?? null,
+        })
+        if (end.action === 'ignore') return
+        if (end.action === 'rerequest') {
+          entry.lastShortEnd = entry.received
+          entry.awaitingRestream = true
+          this._control(acceptMsg(id, end.offset))
+          return
+        }
         // P4: whole-file verify happens here. If the offer carried `full`,
         // recompute sha256 over the received bytes and only finalize + ack on a
         // match; on a mismatch keep the partial and re-request, bounded by
@@ -1094,7 +1129,11 @@ export class PeerLink {
     if (decision.reset) {
       entry.buffers = []
       entry.received = 0
+      entry.lastShortEnd = null
     }
+    // Until a byte of the re-requested stream arrives, a file-end belongs to
+    // the old one (decideOnEnd).
+    entry.awaitingRestream = true
     const offset = decision.offset
     // Keep the stream routable so resumed chunks land in the same partial, and
     // ask the sender to (re)stream from offset.
