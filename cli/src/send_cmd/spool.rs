@@ -83,7 +83,7 @@ impl SpoolDir {
     /// A path for `name` inside the (lazily created) private spool dir.
     pub(super) fn path_in(slot: &mut Option<SpoolDir>, name: &str) -> Result<PathBuf> {
         if slot.is_none() {
-            let dir = crate::ssh_ca::secure_tempdir("send-spool").map_err(|e| {
+            let dir = secure_tempdir("send-spool").map_err(|e| {
                 spool_dir_error(
                     &std::env::temp_dir(),
                     std::env::var_os("TMPDIR").as_deref().map(|v| v.to_string_lossy()).as_deref(),
@@ -112,9 +112,52 @@ impl Drop for SpoolDir {
     }
 }
 
+/// Secure tempdir: random-suffixed, create_dir (fail-if-exists, NOT
+/// create_dir_all), owner-only (0700 on unix). Retries on collision; a persistent
+/// collision fails instead of reusing (reusing a predictable dir would let
+/// another user pre-place symlinks).
+fn secure_tempdir(prefix: &str) -> anyhow::Result<std::path::PathBuf> {
+    let base = std::env::temp_dir();
+    for attempt in 0..10u32 {
+        let dir = base.join(format!(
+            "fil-{prefix}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            attempt
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                crate::platform::tighten_new_dir(&dir);
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("could not create a fresh tempdir for {prefix}")
+}
+
 #[cfg(test)]
 mod spool_tests {
-    use super::{spool_copy, spool_dir_error, spool_error};
+    use super::{secure_tempdir, spool_copy, spool_dir_error, spool_error};
+
+    #[test]
+    fn secure_tempdir_is_unique_and_private() {
+        let a = secure_tempdir("probe").expect("creates");
+        let b = secure_tempdir("probe").expect("creates again");
+        assert_ne!(a, b, "same prefix must still yield distinct dirs");
+        for d in [&a, &b] {
+            // None where the platform has no POSIX modes.
+            if let Some(mode) = crate::platform::file_mode(d) {
+                assert_eq!(mode & 0o777, 0o700, "tmpdir must be 0700");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
 
     /// A writer that fills after `room` bytes, like a 16 MB /tmp.
     struct Small {
