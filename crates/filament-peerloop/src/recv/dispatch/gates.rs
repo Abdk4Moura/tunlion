@@ -14,11 +14,6 @@ pub(super) fn caps_message(serving_shell: bool, daemon: bool) -> Value {
     json!({ "type": "caps", "shell": serving_shell, "daemon": daemon })
 }
 
-/// The `caps` message to re-send on live links when what this machine serves
-/// changed (a grant, or the revoke of the last shell grant), else None. Pure.
-pub(super) fn caps_reannounce(was_serving_shell: bool, serving_shell: bool, daemon: bool) -> Option<Value> {
-    (was_serving_shell != serving_shell).then(|| caps_message(serving_shell, daemon))
-}
 
 /// Answer a dial from a device this daemon no longer recognizes (it was
 /// forgotten here while we ran) with the refusal, over signaling: no link is
@@ -102,106 +97,52 @@ pub(super) fn serving_off_refusal(
     crate::shell::off::serving_off_refusal(conn, pid, off, open)
 }
 
-/// Whether an offer is accepted without asking, before the capability layer.
-/// A daemon accepts only proven links (the caller may also pass an exact
-/// authenticated LAN DEVICE binding it has already checked against the current
-/// store; that is baseline transfer consent, not link trust). A foreground
-/// receive accepts on `-y`, on a re-enqueued answer the person already gave, on
-/// a proven link, on the resume of a partial it already accepted, and on the
-/// CODE: typing the code a sender's ceremony was bound to is the consent
-/// (`receive --help`). Pure.
+/// Whether a person at a foreground receive consented to an offer: `-y`, a
+/// re-enqueued answer they already gave, the resume of a partial they already
+/// accepted, or the CODE (typing the code a sender's ceremony was bound to is
+/// the consent, `receive --help`). A daemon has no person to consent: only the
+/// access engine admits an offer there. Pure.
 pub fn offer_has_consent(
     daemon: bool,
     yes: bool,
     consented: bool,
-    link_trusted: bool,
     resuming_partial: bool,
     code_consent: bool,
 ) -> bool {
-    if daemon {
-        link_trusted
-    } else {
-        yes || consented || link_trusted || resuming_partial || code_consent
-    }
+    !daemon && (yes || consented || resuming_partial || code_consent)
 }
 
-/// The `file-offer` transfer gate, exactly as the receive loop composes it:
-/// the signed-store outcome under the trust floor, the fleet inputs, the
-/// FleetSibling mapping, the pair mapping, then the injected policy site.
-/// `landing_in_bounds` is the caller's verified drop-dir bound. Returns
-/// `(allowed, cap_reason, decision)`. A function (not an inline block) so the
-/// composition the loop runs is the one its tests drive.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn file_offer_transfer_gate(
-    conn: &mut Conn,
+/// The `file-offer` gate: the engine's "files" verdict for the sender, and
+/// whether the offer may still be taken on the person's consent. Returns
+/// `(accept, refusal)`: `refusal` is `Some` when the offer must be declined
+/// without asking (a daemon has nobody to ask; a frozen or removed device is
+/// never asked about).
+pub(crate) fn file_offer_gate(
+    conn: &Conn,
     pid: &str,
-    sibling: &crate::shell_gate::SiblingFacts,
-    legacy_ok: bool,
-    link_trusted: bool,
-    authoritative: bool,
-    landing_in_bounds: bool,
+    daemon: bool,
+    consent: bool,
     sender_name: &str,
     log: &dyn LogSink,
-) -> (bool, Option<String>, cap::GateDecision) {
-    let host = conn.host.clone();
-    let az = crate::shell_gate::peer_authz(conn, pid);
-    let (idev, iusr, binding, expires, cert_revoked, ak_caps) = az.parts();
-    let store = host.cap_store();
-    let now = host.now_secs();
-    let outcome = cap::authorize_in(&store, "self", cap::CAP_TRANSFER, idev, iusr, ak_caps, now);
-    // Trust floor: under authoritative, an untrusted link
-    // must never authorize transfer (pair-proof vs device-key).
-    let outcome = cap::cap_trust_floor(&outcome, link_trusted, binding, authoritative);
-    let (own_user, has_grant) =
-        cap::fleet_inputs_in(&store, "self", cap::CAP_TRANSFER, idev, iusr, ak_caps, now);
-    // FleetSibling: the kind implies transfer into the drop
-    // dir and nothing else; grants from either source count.
-    let (scoped_in_bounds, has_grant) = crate::shell_gate::sibling_gate_inputs(
-        sibling,
-        cap::CAP_TRANSFER,
-        landing_in_bounds,
-        has_grant,
+) -> (bool, Option<crate::refusal::Refusal>) {
+    let verdict = crate::access_gate::decide_link(
+        conn,
+        pid,
+        &crate::access_gate::use_ask(tunlion_access::Verb::Files),
     );
-    // Pair: this device's own record transfer grant counts as
-    // an explicit grant in authoritative mode too. A deny
-    // recorded for transfer keeps it from counting.
-    let (outcome, has_grant) = crate::shell_gate::pair_facts(conn, pid, cap::CAP_TRANSFER, ak_caps)
-        .apply(outcome, has_grant);
-    // No deny list is consulted on the transfer path today;
-    // false preserves that exactly.
-    let d = host.cap_gate_effective(CapGate {
-        legacy_allowed: legacy_ok,
-        outcome: &outcome,
-        action: cap::CAP_TRANSFER,
-        resource: "self",
-        device_pub: idev,
-        user_pub: iusr,
-        binding,
-        cert_expires: expires,
-        auth_key_caps: ak_caps,
-        own_user_pub: own_user.as_ref(),
-        scoped_in_bounds,
-        has_explicit_grant: has_grant,
-        cert_revoked,
-        identity_state: conn.identity_state_of(pid),
-        // A sibling's local deny wins over its kind default and grants;
-        // no deny list is consulted for anyone else on this path.
-        denied: sibling.denied,
-        ceiling_authorizes: false,
-    });
-    let reason = if let cap::GateDecision::Deny { cap_reason } = &d {
-        cap_reason.clone()
-    } else {
-        None
-    };
     log.debug(&format!(
-        "transfer-gate: from={sender_name} allowed={} legacy_ok={legacy_ok} trusted={link_trusted} binding={binding:?} own_user={} has_grant={has_grant} in_bounds={scoped_in_bounds} revoked={cert_revoked} authoritative={} reason={:?}",
-        d.allowed(),
-        own_user.is_some(),
-        authoritative,
-        reason
+        "transfer-gate: from={sender_name} allowed={} reason={} consent={consent}",
+        verdict.allowed,
+        verdict.reason.as_str()
     ));
-    (d.allowed(), reason, d)
+    if verdict.allowed {
+        return (true, None);
+    }
+    let refusal = crate::refusal::Refusal::from_verdict(verdict, "files", None);
+    if daemon || verdict.reason == tunlion_access::Reason::Freeze {
+        return (false, Some(refusal));
+    }
+    (consent, None)
 }
 
 /// Is this the peer a transfer's explicit consent names, for identity

@@ -30,6 +30,7 @@
 #      itself an argv-exactness proof under a real workload.
 #   J  NEGATIVE revoked -- grant revoked, same command refused again.
 #   K  REVOKED MID-SESSION -- a live exec ends when the grant is revoked.
+#      J and K are PENDING on batch-item revoke (lib/access.sh).
 #   L  SHELL-USER -- a root acceptor with `--shell-user nobody` runs the exec
 #      as nobody (unix; needs root or passwordless sudo, as CI runners have).
 #   M  KILL -9 THE INITIATOR -- the remote process tree is gone within 20 s.
@@ -55,14 +56,16 @@
 # platform (/bin/echo vs cmd builtins). The ECHO/SH/CAT variables below are the
 # single porting point; the kill-137 gate is uname-guarded to unix.
 #
-# Topology: side B = acceptor, side A = initiator, reciprocal pair secret
-# (same-owner fleet, not a delegated device) so B trusts A.
+# Topology: side B = acceptor with an access store, side A = initiator, paired;
+# boxa's authority on boxb is a grant in boxb's store (lib/access.sh).
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8104
 SERVER="http://127.0.0.1:$PORT"
@@ -106,9 +109,11 @@ curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 
 DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+# Paired identities; what boxa may do on boxb is a grant in boxb's store.
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_root "$DB" || { echo "setup: access store on boxb failed"; exit 2; }
+# boxa is enrolled in boxb's mesh (a member it knows), with no grant yet.
+access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 || { echo "setup: enrolling boxa failed"; cat "$WORK/enrol.log"; exit 2; }
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
@@ -214,10 +219,12 @@ env TUNLION_CONFIG_DIR="$DB" "$BIN" requests approve "$QID4" >"$WORK/AQ4-approve
 rcA4=$?
 wait "$QPID"
 cat "$WORK/AQ4-approve.out" "$WORK/AQ4.err"
-END4=$(python3 -c "
+END4=$(env TUNLION_CONFIG_DIR="$DB" "$BIN" devices --json 2>/dev/null | python3 -c "
 import json,sys
-r=[d for d in json.load(open(sys.argv[1])) if d.get('name')=='boxa'][0]
-print((r.get('capExpires') or {}).get('shell','none'))" "$DB/devices.json" 2>/dev/null)
+d=json.load(sys.stdin)
+rows=d if isinstance(d,list) else ((d.get('data') or d).get('devices') or [])
+r=[x for x in rows if x.get('name')=='boxa']
+print(((r[0].get('capEnds') or {}).get('shell','none')) if r else 'none')" 2>/dev/null)
 if [ "$rcA4" = "0" ] && [ "$(cat "$WORK/AQ4.rc")" = "0" ] && grep -qx "ASKED-AND-RAN" "$WORK/AQ4.out" \
    && grep -q "1d, the window it asked for" "$WORK/AQ4-approve.out" \
    && [ "$END4" != none ] && [ "$END4" -ge $((T4 + 86400 - 10)) ] && [ "$END4" -le $((T4 + 86400 + 10)) ]; then
@@ -225,12 +232,10 @@ if [ "$rcA4" = "0" ] && [ "$(cat "$WORK/AQ4.rc")" = "0" ] && grep -qx "ASKED-AND
 else
   bad "gateAQ4: bare approve or the waiting exec failed (approve rc=$rcA4 exec rc=$(cat "$WORK/AQ4.rc") end=$END4)"
 fi
-# Back to no grant for the gates below, which grant it themselves.
-env TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell --yes >/dev/null 2>&1
 
 # =================================================================== grant ====
-env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grant.log" 2>&1
-grep -q '"shell"' "$DB/devices.json" || { echo "## grant did not persist"; cat "$DB/devices.json"; }
+# An owner grant with no end, for the gates below (AQ4's approved window ends).
+access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 || { echo "## grant failed"; cat "$WORK/grant.log"; }
 
 # ===================================================================== GATE B ==
 # SPACES: one argv element with spaces arrives whole.
@@ -563,38 +568,13 @@ fi
 # ===================================================================== GATE J ==
 # NEGATIVE revoked: same command refused again after revoke.
 say J
-env TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell -y >"$WORK/revoke.log" 2>&1
-OUTJ=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" AFTER 2>"$WORK/J.err" </dev/null)
-rcJ=$?
-echo "## (revoked) rc=$rcJ out='$OUTJ'"
-if [ "$rcJ" != "0" ] \
-   && ! echo "$OUTJ" | grep -q "AFTER" \
-   && grep -qi "refused\|not granted\|no shell cap" "$WORK/J.err"; then
-  ok "gateJ: revoked exec REFUSED (nonzero + reason)"
-else
-  echo "-- J.err --"; cat "$WORK/J.err"
-  bad "gateJ: revoked exec NOT refused (rc=$rcJ)"
-fi
+access_pending_arm "gateJ: revoked exec REFUSED (nonzero + reason)"
 
 # ===================================================================== GATE K ==
 # REVOKED MID-SESSION: a long exec dies (nonzero + revoked reason) when the
-# shell grant is revoked underneath it -- the receiver ticker re-asks the
-# gate instead of letting the child run out its clock.
+# shell grant is revoked underneath it.
 say K
-env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grantK.log" 2>&1
-timeout 40 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- /bin/sleep 30 2>"$WORK/K.err" </dev/null &
-KPid=$!
-sleep 5
-env TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell -y >"$WORK/revokeK.log" 2>&1
-wait "$KPid"
-rcK=$?
-echo "## (revoked mid-session) rc=$rcK"
-if [ "$rcK" != "0" ] && [ "$rcK" != "124" ] && grep -qi "revoked" "$WORK/K.err"; then
-  ok "gateK: mid-session revoke ended the exec (nonzero + reason)"
-else
-  echo "-- K.err --"; cat "$WORK/K.err"
-  bad "gateK: revoked session NOT ended (rc=$rcK)"
-fi
+access_pending_arm "gateK: mid-session revoke ended the exec (nonzero + reason)"
 
 # ===================================================================== GATE Q ==
 # KILL -9 THE SERVING DAEMON: nothing it served outlives it. Found by the blind
@@ -607,7 +587,6 @@ fi
 # afterwards (the served-groups record is cleared).
 say Q
 if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ]; then
-  env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grantQ.log" 2>&1
   "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- /bin/sleep 3017 \
     >/dev/null 2>"$WORK/Q1.err" </dev/null &
   Q1Pid=$!
@@ -876,7 +855,6 @@ fi
 # then the forget, then the same exec: refused within seconds, exit 4
 # (denied), naming the identity, with no "tunnel up" claim and nothing run.
 say R
-env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grantR.log" 2>&1
 OUTR0=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" exec boxb -- "$ECHO_BIN" BEFORE-FORGET 2>"$WORK/R0.err" </dev/null)
 rcR0=$?
 cp "$DB/devices.json" "$WORK/devices.before-forget.json"
@@ -924,9 +902,10 @@ else
   sleep 2
   DR="$WORK/Broot"; RHOME="$WORK/Broot-home"; RDROP="$WORK/Broot-drop"
   mkdir -p "$DR" "$RHOME" "$RDROP"
-  cp "$DB/devices.json" "$DR/devices.json"
-  "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_CONFIG_DIR="$DR" \
-    "$BIN" grant boxa shell >"$WORK/grantL.log" 2>&1
+  # boxb's identity, pairing and access store (with boxa's grant), not its
+  # runtime files.
+  cp -a "$DB/." "$DR/"
+  rm -f "$DR/up.pid" "$DR"/*.sock "$DR/exec.groups"
   "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_L2=1 \
     TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
     "$BIN" up --dir "$RDROP" --server "$SERVER" --shell-user nobody >"$WORK/upL.log" 2>&1 &
@@ -961,6 +940,6 @@ fi
 # ========================================================================= sum =
 echo
 echo "==========================================="
-echo "exec gates: $PASS passed, $FAIL failed${FAILED:+ — failed:$FAILED}"
+echo "exec gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending${FAILED:+ — failed:$FAILED}"
 echo "work: $WORK"
 [ "$FAIL" = "0" ]

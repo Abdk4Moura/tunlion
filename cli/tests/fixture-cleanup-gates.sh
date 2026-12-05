@@ -4,7 +4,7 @@
 # lock must be free and no backend must survive.
 #
 # This gate is deliberately not a unit test of the helper alone. It runs a real
-# converted inline gate (cap-verbs-gates.sh) under an inherited fd 3 and fd 9
+# converted inline gate (config-scope-gates.sh) under an inherited fd 3 and fd 9
 # lock, and it runs the central fixture launcher in a real sourced fixture. In
 # both the normal and forced-failure paths it asserts:
 #   - the backend PID is `python app.py`, not the wrapper subshell
@@ -50,10 +50,10 @@ command -v curl >/dev/null 2>&1 || { echo "REFUSED: curl is required"; exit 2; }
 [ -x "$BIN" ] || { echo "REFUSED: no tunlion binary at $BIN (set TUNLION_BIN)"; exit 2; }
 "$PYV" -c 'import flask, flask_socketio' >/dev/null 2>&1 \
   || { echo "REFUSED: $PYV cannot import the backend dependencies (flask, flask_socketio)"; exit 2; }
-[ -x "$HERE/cap-verbs-gates.sh" ] || { echo "REFUSED: the real gate cli/tests/cap-verbs-gates.sh is missing"; exit 2; }
+[ -x "$HERE/config-scope-gates.sh" ] || { echo "REFUSED: the real gate cli/tests/config-scope-gates.sh is missing"; exit 2; }
 [ -x "$ROOT/scripts/cargo-locked.sh" ] || { echo "REFUSED: scripts/cargo-locked.sh is missing"; exit 2; }
 
-# cap-verbs pins 8104. The other cells use ephemeral ports picked by the OS so
+# config-scope pins 8133. The other cells use ephemeral ports picked by the OS so
 # a shared worker's foreign backend cannot make this gate refuse or be killed.
 read -r PORT_CENTRAL PORT_CENTRAL_FAIL PORT_REUSE < <("$PYV" - <<'PY'
 import socket
@@ -63,14 +63,14 @@ while len(ports) < 3:
     s.bind(("127.0.0.1", 0))
     p = s.getsockname()[1]
     s.close()
-    if p != 8104 and p not in ports:
+    if p != 8133 and p not in ports:
         ports.append(p)
 print(*ports)
 PY
 )
 [ -n "${PORT_CENTRAL:-}" ] && [ -n "${PORT_CENTRAL_FAIL:-}" ] && [ -n "${PORT_REUSE:-}" ] \
   || { echo "REFUSED: could not allocate three free fixture ports"; exit 2; }
-for p in 8104 "$PORT_CENTRAL" "$PORT_CENTRAL_FAIL" "$PORT_REUSE"; do
+for p in 8133 "$PORT_CENTRAL" "$PORT_CENTRAL_FAIL" "$PORT_REUSE"; do
   if ss -tln 2>/dev/null | grep -q ":$p "; then
     echo "REFUSED: port $p is already in use; refusing to disturb a foreign listener"
     exit 2
@@ -207,26 +207,26 @@ else
 fi
 
 # --- 4/5. the real converted inline gate -------------------------------------
-say "real inline gate: cap-verbs normal exit"
+say "real inline gate: config-scope normal exit"
 CAP_LOG="$WORK/cap.out"
-run_under_locks cap env TUNLION_BIN="$BIN" TUNLION_TEST_VENV="$PYV" bash "$HERE/cap-verbs-gates.sh" >"$CAP_LOG" 2>&1
+run_under_locks cap env TUNLION_BIN="$BIN" TUNLION_TEST_VENV="$PYV" bash "$HERE/config-scope-gates.sh" >"$CAP_LOG" 2>&1
 REAL_BACKEND_PID=""
 if wait_ready cap; then
   i=0
   while [ "$i" -lt 100 ]; do
-    REAL_BACKEND_PID=$(listener_pid 8104)
+    REAL_BACKEND_PID=$(listener_pid 8133)
     [ -n "$REAL_BACKEND_PID" ] && break
     sleep 0.1
     i=$((i + 1))
   done
   if [ -n "$REAL_BACKEND_PID" ]; then
     if [ "$(cat "/proc/$REAL_BACKEND_PID/comm" 2>/dev/null)" = "python3" -o "$(cat "/proc/$REAL_BACKEND_PID/comm" 2>/dev/null)" = "python" ]; then
-      ok "real inline gate: port 8104 is served by python PID $REAL_BACKEND_PID (not a wrapper)"
+      ok "real inline gate: port 8133 is served by python PID $REAL_BACKEND_PID (not a wrapper)"
     else
-      bad "real inline gate: PID on 8104 is not python"
+      bad "real inline gate: PID on 8133 is not python"
     fi
   else
-    bad "real inline gate: never observed its backend on 8104"
+    bad "real inline gate: never observed its backend on 8133"
   fi
   if lock_busy "$WORK/cap.lock3" && lock_busy "$WORK/cap.lock9"; then
     ok "real inline gate: fd 3 and fd 9 locks are held while the gate is live"
@@ -236,15 +236,15 @@ if wait_ready cap; then
   wait "$RUN_PID"; RC=$?
   CPASS=$(grep -c '^PASS:' "$CAP_LOG" || true)
   if [ "$RC" -eq 0 ] && [ "$CPASS" -eq 4 ]; then
-    ok "real inline gate: cap-verbs exited 0 with 4/4 assertions"
+    ok "real inline gate: config-scope exited 0 with 4/4 assertions"
   else
-    bad "real inline gate: cap-verbs exited $RC with $CPASS PASS (want 0 and 4); log follows"
+    bad "real inline gate: config-scope exited $RC with $CPASS PASS (want 0 and 4); log follows"
     tail -40 "$CAP_LOG"
   fi
   if ! lock_busy "$WORK/cap.lock3" && ! lock_busy "$WORK/cap.lock9" \
-     && [ -z "$(listener_pid 8104)" ] \
+     && [ -z "$(listener_pid 8133)" ] \
      && { [ -z "$REAL_BACKEND_PID" ] || gone "$REAL_BACKEND_PID"; }; then
-    ok "real inline gate: after exit both locks are free, 8104 is free, and its backend is gone"
+    ok "real inline gate: after exit both locks are free, 8133 is free, and its backend is gone"
   else
     bad "real inline gate: after exit a lock, the port, or the backend survived"
   fi
@@ -256,12 +256,12 @@ fi
 # --- 6. the real gate's forced-failure path ----------------------------------
 say "real inline gate: forced failure"
 CAP_FAIL_LOG="$WORK/cap-fail.out"
-run_under_locks capfail env TUNLION_BIN=/nonexistent/tunlion TUNLION_TEST_VENV="$PYV" bash "$HERE/cap-verbs-gates.sh" >"$CAP_FAIL_LOG" 2>&1
+run_under_locks capfail env TUNLION_BIN=/nonexistent/tunlion TUNLION_TEST_VENV="$PYV" bash "$HERE/config-scope-gates.sh" >"$CAP_FAIL_LOG" 2>&1
 FAIL_BACKEND_PID=""
 if wait_ready capfail; then
   i=0
   while [ "$i" -lt 100 ]; do
-    FAIL_BACKEND_PID=$(listener_pid 8104)
+    FAIL_BACKEND_PID=$(listener_pid 8133)
     [ -n "$FAIL_BACKEND_PID" ] && break
     sleep 0.1
     i=$((i + 1))
@@ -269,9 +269,9 @@ if wait_ready capfail; then
   wait "$RUN_PID"; RC=$?
   [ "$RC" -eq 2 ] || bad "real inline gate: forced-failure run exited $RC, want 2"
   if ! lock_busy "$WORK/capfail.lock3" && ! lock_busy "$WORK/capfail.lock9" \
-     && [ -z "$(listener_pid 8104)" ] \
+     && [ -z "$(listener_pid 8133)" ] \
      && { [ -z "$FAIL_BACKEND_PID" ] || gone "$FAIL_BACKEND_PID"; }; then
-    ok "real inline gate: forced failure releases both locks, frees 8104, and kills its backend"
+    ok "real inline gate: forced failure releases both locks, frees 8133, and kills its backend"
   else
     bad "real inline gate: forced failure left a lock, the port, or the backend alive"
   fi

@@ -395,9 +395,12 @@ run_scenario() {
   "topo_$name"
   rm -rf "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop" "$WORK/hA" "$WORK/hB"
   mkdir -p "$DA" "$DB" "$WORK/Adrop" "$WORK/Bdrop" "$WORK/hA" "$WORK/hB"
-  SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-  printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+  # The pair made once in the host namespace (identities, the pairing, and
+  # boxb's access store with boxa's files grant), fresh per scenario.
+  cp -a "$WORK/tplA/." "$DA/"; cp -a "$WORK/tplB/." "$DB/"
+  # The pair secret the code pairing stored (stranger-blind checks no beacon
+  # carries it).
+  SECRET=$("$PYV" -I -c 'import json,sys; print(next(r["secret"] for r in json.load(open(sys.argv[1])) if r.get("name")=="boxb"))' "$DA/devices.json")
   : > "$WORK/upA.log"; : > "$WORK/upB.log"
 
   say "$name: learn (server up)"
@@ -500,6 +503,12 @@ run_scenario() {
 }
 
 start_backend
+# Pair boxa and boxb once, in the host namespace (the backend answers on
+# 127.0.0.1 there), and grant boxa files on boxb with owner proof.
+mkdir -p "$WORK/tplA" "$WORK/tplB"
+access_pair "$WORK/tplA" boxa "$WORK/tplB" boxb >"$WORK/tpl.log" 2>&1 \
+  && access_allow "$WORK/tplB" "$WORK/tplA" files >>"$WORK/tpl.log" 2>&1 \
+  || fixture_die "setup: pairing and granting the scenario devices failed: $(tail -3 "$WORK/tpl.log" | tr '\n' ' ')"
 for s in "${SCENARIOS[@]}"; do run_scenario "$s"; done
 
 echo

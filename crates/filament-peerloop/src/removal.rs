@@ -15,7 +15,7 @@
 //!   under the name still holds the planned key before touching it, so a reused
 //!   petname cannot be used to remove a different device.
 //! * **revocation first.** Forget writes the `revoked-keys.json` block before
-//!   it revokes grants, removes the SSH key hook or removes the record. If the
+//!   it removes the record. If the
 //!   process stops halfway, the refusal is already durable and the remaining
 //!   state is still there to retry.
 //! * **fail closed.** A missing store is empty, but an existing store that
@@ -32,18 +32,12 @@
 //! be told *why* on its next open. Restore lifts the key block and the
 //! `certRevoked` marker; it does not restore a record that a forget removed.
 //!
-//! The host-specific SSH key hook is injected by the caller: this crate does not
-//! know where a client keeps its `authorized_keys`. A client that has no such
-//! hook passes a no-op closure, which is honest: this service then claims only
-//! the stores it wrote.
+//! tunlion keeps no ssh keys on any machine, so a removal has nothing in the
+//! system ssh setup to take back: it claims only the stores it wrote.
 
 use crate::recv::store::{keep_backup, record_is_revoked, DeviceStore, PRINCIPAL_STATE_REVOKED};
 use anyhow::{bail, Context, Result};
-use filament_cap::capability::{
-    apply_cap_op, hlc_next, latest_op_version, now_ms, sign_cap_op, CapHeader, CapOp, CapOpKind,
-    CapTarget,
-};
-use filament_id::{DeviceCert, UserKey};
+use filament_id::DeviceCert;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -53,10 +47,10 @@ pub use crate::recv::store::KEY_REVOCATIONS_FILE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovalMode {
     /// Drop the record and keep the device's key refused until its certificate
-    /// could no longer pass anyway. Revokes grants and the managed SSH key too.
+    /// could no longer pass anyway.
     Forget,
-    /// Revoke the certificate in place: keep the record, its grants and the
-    /// managed SSH key. Live links stay up to carry the refusal.
+    /// Revoke the certificate in place: keep the record and its grants. Live
+    /// links stay up to carry the refusal.
     CutOff,
     /// Lift the local refusal: clear `certRevoked` and the key block.
     Restore,
@@ -113,8 +107,6 @@ pub struct RemovalPlan {
     pub refused_until: Option<u64>,
     /// Forget: write/refresh the block in `revoked-keys.json`.
     pub write_key_block: bool,
-    /// Forget: revoke the owner-signed grants that name `device_key`.
-    pub revoke_grants: bool,
     /// Forget: remove the device record LAST.
     pub remove_record: bool,
     /// CutOff: `Some(true)` writes the `certRevoked` marker. Restore:
@@ -166,8 +158,6 @@ pub struct RemovalReceipt {
     /// The key block's horizon, when one was written. `None` for CutOff
     /// (indefinite until Restore), Restore, and a Forget with no live cert.
     pub refused_until: Option<u64>,
-    /// How many resources had owner-signed grants revoked by this call.
-    pub grants_revoked: usize,
     /// True only when this call removed the record. A retry that finds the
     /// record already gone is a successful idempotent no-op with `false`.
     pub record_removed: bool,
@@ -243,7 +233,6 @@ pub fn plan_removal(
             user_key,
             refused_until,
             write_key_block: refused_until.is_some(),
-            revoke_grants: device_key.is_some(),
             remove_record: true,
             set_cert_revoked: None,
             lift_key_block: false,
@@ -258,7 +247,6 @@ pub fn plan_removal(
             user_key,
             refused_until: None,
             write_key_block: false,
-            revoke_grants: false,
             remove_record: false,
             set_cert_revoked: Some(true),
             lift_key_block: false,
@@ -273,7 +261,6 @@ pub fn plan_removal(
             user_key,
             refused_until: None,
             write_key_block: false,
-            revoke_grants: false,
             remove_record: false,
             set_cert_revoked: Some(false),
             lift_key_block: true,
@@ -297,7 +284,6 @@ pub fn plan_restore_by_name(name: &str, now: u64) -> RemovalPlan {
         user_key: None,
         refused_until: None,
         write_key_block: false,
-        revoke_grants: false,
         remove_record: false,
         set_cert_revoked: None,
         lift_key_block: true,
@@ -466,79 +452,6 @@ pub fn lift_key_revocations_at(
         .collect())
 }
 
-/// Revoke every owner-signed grant that names `device_pub`, on every resource,
-/// with a signed Revoke op per resource (`apply_cap_op` leaves a tombstone at
-/// the new version, so the old grant op cannot be replayed back in). Returns
-/// how many resources were revoked.
-///
-/// User-wide grants are deliberately not touched: they name the user key and
-/// cover that user's other devices too. A grant is about a device KEY, not a
-/// name, so a renamed record still loses the same grants.
-fn revoke_device_grants_in(
-    store: &mut Vec<Value>,
-    user_key: &UserKey,
-    device_pub: [u8; 32],
-    now: u64,
-) -> Result<usize> {
-    let (target_kind, target) = (
-        CapTarget::Device(device_pub).kind_byte(),
-        CapTarget::Device(device_pub).target_bytes(),
-    );
-    let grantor = user_key.public_key_bytes();
-    let (grantor_hex, target_hex) = (hex::encode(grantor), hex::encode(target));
-    // resource -> every permission granted on it, so each tombstone names what
-    // it took away.
-    let mut resources: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for entry in store.iter().filter(|entry| {
-        entry.get("type").and_then(|value| value.as_str()) == Some("cap_grant")
-            && entry["grantor"].as_str() == Some(grantor_hex.as_str())
-            && entry["targetKind"].as_u64().unwrap_or(0) == target_kind as u64
-            && entry["target"].as_str() == Some(target_hex.as_str())
-    }) {
-        let Some(resource) = entry["resource"].as_str() else {
-            continue;
-        };
-        let permissions = resources.entry(resource.to_string()).or_default();
-        for permission in entry["permissions"].as_array().into_iter().flatten() {
-            if let Some(permission) = permission.as_str() {
-                if !permissions.iter().any(|seen| seen == permission) {
-                    permissions.push(permission.to_string());
-                }
-            }
-        }
-    }
-    let expires = now.saturating_add(90 * 24 * 3600);
-    let mut revoked = 0;
-    for (resource, permissions) in resources {
-        let Some(header) = store
-            .iter()
-            .find(|entry| {
-                entry.get("type").and_then(|value| value.as_str()) == Some("cap_header")
-                    && entry["resource"].as_str() == Some(resource.as_str())
-            })
-            .and_then(CapHeader::from_json)
-        else {
-            continue;
-        };
-        let latest = latest_op_version(store, &grantor, &resource, target_kind, &target);
-        let mut op = CapOp {
-            op: CapOpKind::Revoke,
-            grantor,
-            target_kind,
-            target,
-            resource: resource.clone(),
-            permissions,
-            expires,
-            issued_at: now,
-            version: hlc_next(latest, now_ms()),
-            sig: [0; 64],
-        };
-        op.sig = sign_cap_op(&op, user_key.keypair());
-        apply_cap_op(store, &header, &op, now)?;
-        revoked += 1;
-    }
-    Ok(revoked)
-}
 
 fn preflight(plan: &RemovalPlan, current: Option<&Value>) -> Result<()> {
     match plan.mode {
@@ -638,40 +551,21 @@ impl DeviceStore {
     /// 1. preflight every store the plan touches (damage is refused before any
     ///    write);
     /// 2. Forget: write the key block;
-    /// 3. Forget: revoke the owner-signed grants naming the device key;
-    /// 4. Forget: call the injected SSH-key hook;
-    /// 5. the record step LAST (remove for Forget, mark/clear `certRevoked`
+    /// 3. the record step LAST (remove for Forget, mark/clear `certRevoked`
     ///    for CutOff/Restore).
-    ///
-    /// `owner_key` is the only signer that can revoke a grant; `None` means
-    /// this device holds no owner key, so it holds no grant it could have
-    /// signed and the count is zero. `remove_ssh_key` is host policy: the
-    /// caller supplies the hook, and a client with no managed `authorized_keys`
-    /// passes a no-op.
-    pub fn apply_removal<F>(
-        &self,
-        plan: &RemovalPlan,
-        owner_key: Option<&UserKey>,
-        remove_ssh_key: F,
-    ) -> Result<RemovalReceipt>
-    where
-        F: FnOnce(&str) -> Result<()>,
-    {
-        self.apply_removal_with(plan, owner_key, remove_ssh_key, remove_record_last)
+    pub fn apply_removal(&self, plan: &RemovalPlan) -> Result<RemovalReceipt> {
+        self.apply_removal_with(plan, remove_record_last)
     }
 
     /// [`apply_removal`] with the record-writing step injectable, so the
     /// crash-order test can fail the LAST write and prove the refusal is
     /// already durable. Production always passes [`remove_record_last`].
-    fn apply_removal_with<F, W>(
+    fn apply_removal_with<W>(
         &self,
         plan: &RemovalPlan,
-        owner_key: Option<&UserKey>,
-        remove_ssh_key: F,
         mut record_writer: W,
     ) -> Result<RemovalReceipt>
     where
-        F: FnOnce(&str) -> Result<()>,
         W: FnMut(&DeviceStore, &RemovalPlan) -> Result<bool>,
     {
         if plan.mode != RemovalMode::Restore && plan.name.is_empty() {
@@ -689,9 +583,6 @@ impl DeviceStore {
         preflight(plan, current)?;
         if plan.write_key_block || plan.lift_key_block {
             self.key_revocation_entries()?;
-        }
-        if plan.revoke_grants {
-            self.cap_store_checked()?;
         }
 
         let mut key_block_written = false;
@@ -729,23 +620,6 @@ impl DeviceStore {
             Vec::new()
         };
 
-        let mut grants_revoked = 0;
-        if plan.mode == RemovalMode::Forget && plan.revoke_grants {
-            if let (Some(device_key), Some(owner_key)) = (plan.device_key, owner_key) {
-                grants_revoked = self.with_cap_store_mut(|store| {
-                    let revoked = revoke_device_grants_in(store, owner_key, device_key, plan.now)?;
-                    Ok((revoked, revoked > 0))
-                })?;
-            }
-        }
-
-        if plan.mode == RemovalMode::Forget {
-            // The hook is host policy, but its POSITION is the service's: the
-            // key that a managed shell key represents is already refused by
-            // the block above, and the record is still present if this fails.
-            remove_ssh_key(&plan.name)?;
-        }
-
         let record_removed = match plan.mode {
             RemovalMode::Forget => record_writer(self, plan)?,
             RemovalMode::CutOff | RemovalMode::Restore => {
@@ -766,7 +640,6 @@ impl DeviceStore {
             name: plan.name.clone(),
             device_key: plan.device_key,
             refused_until: plan.refused_until,
-            grants_revoked,
             record_removed,
             sessions: match plan.mode {
                 RemovalMode::Restore => SessionsSummary::NotTouched,
@@ -782,6 +655,7 @@ impl DeviceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filament_id::UserKey;
     use serde_json::json;
     use std::path::Path;
 
@@ -873,8 +747,6 @@ mod tests {
         let receipt = store
             .apply_removal_with(
                 &plan,
-                None,
-                |_| Ok(()),
                 |store, plan| {
                     // The LAST step must see the refusal already on disk.
                     let entries = key_entries(root.path());
@@ -912,7 +784,7 @@ mod tests {
         );
 
         let error = store
-            .apply_removal_with(&plan, None, |_| Ok(()), |_, _| {
+            .apply_removal_with(&plan, |_, _| {
                 anyhow::bail!("simulated record-write crash")
             })
             .unwrap_err();
@@ -928,7 +800,7 @@ mod tests {
         );
 
         // The same plan retried after the writer is healthy completes.
-        let receipt = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert!(receipt.record_removed);
         assert!(read_devices(root.path()).is_empty());
     }
@@ -947,9 +819,9 @@ mod tests {
             RemovalMode::Forget,
             100,
         );
-        let first = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let first = store.apply_removal(&plan).unwrap();
         assert!(first.record_removed);
-        let second = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let second = store.apply_removal(&plan).unwrap();
         assert!(!second.record_removed, "the record step is a no-op");
         assert!(second.key_block_written, "the refusal is still written");
         assert!(key_revocation_in_force(
@@ -961,44 +833,13 @@ mod tests {
     }
 
     #[test]
-    fn cut_off_keeps_the_record_and_its_grants() {
+    fn cut_off_keeps_the_record() {
         let root = TestRoot::new("cut");
         let store = root.store();
         let owner_key = UserKey::from_seed(&[0x33u8; 32]).unwrap();
         let owner = owner_key.public_key_bytes();
         let cert = cert(0x11, owner, 1_000);
         write_devices(root.path(), &[record("beta", &cert, false)]);
-        std::fs::write(
-            root.path().join("caps.json"),
-            serde_json::to_string_pretty(&json!([
-                {
-                    "type": "cap_header",
-                    "resource": "self",
-                    "owner_pub": hex::encode(owner),
-                    "nonce": hex::encode([0x44u8; 32]),
-                    "floors": [],
-                    "issued_at": 0,
-                    "epoch": 0,
-                    "sig": hex::encode([0u8; 64]),
-                },
-                {
-                    "type": "cap_grant",
-                    "grantor": hex::encode(owner),
-                    "targetKind": 1,
-                    "target": hex::encode(cert.device_pub),
-                    "resource": "self",
-                    "permissions": ["transfer"],
-                    "expires": 10_000,
-                    "issued_at": 10,
-                    "version": 10,
-                    "sig": hex::encode([0u8; 64]),
-                },
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-        let caps_before = std::fs::read_to_string(root.path().join("caps.json")).unwrap();
-
         let plan = plan_removal(
             &record("beta", &cert, false),
             Some(&cert),
@@ -1007,18 +848,12 @@ mod tests {
             100,
         );
         let receipt = store
-            .apply_removal(&plan, Some(&owner_key), |_| Ok(()))
+            .apply_removal(&plan)
             .unwrap();
 
-        assert_eq!(receipt.grants_revoked, 0);
         assert!(!receipt.record_removed);
         assert_eq!(receipt.sessions, SessionsSummary::EndsOnRecheck);
         assert!(!root.path().join(KEY_REVOCATIONS_FILE).exists());
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("caps.json")).unwrap(),
-            caps_before,
-            "cut off keeps the grants"
-        );
         let records = read_devices(root.path());
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["certRevoked"], json!(true));
@@ -1051,7 +886,7 @@ mod tests {
             RemovalMode::Restore,
             100,
         );
-        let first = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let first = store.apply_removal(&plan).unwrap();
         assert_eq!(first.mode, RemovalMode::Restore);
         assert_eq!(first.key_blocks_lifted.len(), 1);
         assert_eq!(first.key_blocks_lifted[0].name, "beta");
@@ -1063,7 +898,7 @@ mod tests {
         assert!(records[0]["principalState"].is_null());
 
         // Second apply: no block, already unrevoked, still a success.
-        let second = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let second = store.apply_removal(&plan).unwrap();
         assert!(second.key_blocks_lifted.is_empty());
         assert_eq!(second.sessions, SessionsSummary::NotTouched);
         assert!(!second.record_removed);
@@ -1088,7 +923,7 @@ mod tests {
 
         // The petname is freed and taken by a different device key.
         write_devices(root.path(), &[record("beta", &new_cert, false)]);
-        let error = store.apply_removal(&plan, None, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("no longer holds the planned key"), "{error}");
         let records = read_devices(root.path());
         assert_eq!(records.len(), 1);
@@ -1120,7 +955,7 @@ mod tests {
             RemovalMode::Forget,
             100,
         );
-        let error = store.apply_removal(&plan, None, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("devices.json"), "{error}");
         assert_eq!(
             std::fs::read_to_string(root.path().join("devices.json")).unwrap(),
@@ -1139,70 +974,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.path().join(KEY_REVOCATIONS_FILE), "{not json").unwrap();
-        let error = store.apply_removal(&plan, None, |_| Ok(())).unwrap_err();
+        let error = store.apply_removal(&plan).unwrap_err();
         assert!(error.to_string().contains("revoked-keys.json"), "{error}");
         assert_eq!(read_devices(root.path()).len(), 1);
     }
 
-    #[test]
-    fn a_live_owner_grant_is_revoked_by_key_on_forget() {
-        let root = TestRoot::new("grants");
-        let store = root.store();
-        let owner_key = UserKey::from_seed(&[0x33u8; 32]).unwrap();
-        let owner = owner_key.public_key_bytes();
-        let cert = cert(0x11, owner, 1_000);
-        write_devices(root.path(), &[record("beta", &cert, false)]);
-        std::fs::write(
-            root.path().join("caps.json"),
-            serde_json::to_string_pretty(&json!([
-                {
-                    "type": "cap_header",
-                    "resource": "self",
-                    "owner_pub": hex::encode(owner),
-                    "nonce": hex::encode([0x44u8; 32]),
-                    "floors": [],
-                    "issued_at": 0,
-                    "epoch": 0,
-                    "sig": hex::encode([0u8; 64]),
-                },
-                {
-                    "type": "cap_grant",
-                    "grantor": hex::encode(owner),
-                    "targetKind": 1,
-                    "target": hex::encode(cert.device_pub),
-                    "resource": "self",
-                    "permissions": ["transfer"],
-                    "expires": 10_000,
-                    "issued_at": 10,
-                    "version": 10,
-                    "sig": hex::encode([0u8; 64]),
-                },
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let plan = plan_removal(
-            &record("beta", &cert, false),
-            Some(&cert),
-            Some(owner),
-            RemovalMode::Forget,
-            100,
-        );
-        let receipt = store
-            .apply_removal(&plan, Some(&owner_key), |_| Ok(()))
-            .unwrap();
-        assert_eq!(receipt.grants_revoked, 1);
-        assert!(receipt.record_removed);
-        let caps: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(root.path().join("caps.json")).unwrap())
-                .unwrap();
-        assert!(
-            caps.iter().all(|entry| entry["type"] != json!("cap_grant")),
-            "the device-keyed grant is gone"
-        );
-        assert!(caps.iter().any(|entry| entry["type"] == json!("cap_revoked")));
-    }
 
     #[test]
     fn a_plain_pair_forget_keeps_no_block_and_still_removes_the_record() {
@@ -1220,7 +996,7 @@ mod tests {
             100,
         );
         assert!(!plan.write_key_block);
-        let receipt = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert!(receipt.record_removed);
         assert!(!receipt.key_block_written);
         assert_eq!(receipt.refused_until, None);
@@ -1245,11 +1021,11 @@ mod tests {
         )
         .unwrap();
         let plan = plan_restore_by_name("beta", 100);
-        let receipt = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let receipt = store.apply_removal(&plan).unwrap();
         assert_eq!(receipt.key_blocks_lifted.len(), 1);
         assert!(key_entries(root.path()).is_empty());
         // Idempotent: a second lift is a successful no-op.
-        let again = store.apply_removal(&plan, None, |_| Ok(())).unwrap();
+        let again = store.apply_removal(&plan).unwrap();
         assert!(again.key_blocks_lifted.is_empty());
     }
 

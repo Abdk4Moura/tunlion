@@ -140,6 +140,11 @@ pub struct Grant {
     pub verb: GrantVerb,
     pub target: Target,
     pub until: Option<Time>,
+    /// The hash of the `Pair` this grant was made under. It belongs to that
+    /// introduction: it ends with it, and a later pair never revives it.
+    /// A `Grant` object and an answer's scope (the grant it makes) carry it;
+    /// a request's proposal never does.
+    pub intro: Option<Hash>,
 }
 
 /// One item of a batch: an owner-proof object and the device that queued it.
@@ -354,7 +359,7 @@ impl Object {
                 ),
             ),
             Object::Request { grant, at, note } => {
-                m.put("grant", grant_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
+                m.put("grant", terms_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
             }
             Object::Answer { request, scope } => {
                 m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value))
@@ -374,7 +379,7 @@ impl Object {
     pub fn from_body(kind: Kind, v: &Value) -> Result<Object, Refusal> {
         if kind == Kind::Grant {
             // A grant's body is the grant map itself.
-            return grant(v).map(Object::Grant);
+            return grant_with(v, true).map(Object::Grant);
         }
         let mut f = Fields::new(v)?;
         let o = match kind {
@@ -445,7 +450,10 @@ impl Object {
                 at: get_uint(f.req("at")?)?,
                 note: f.opt("note", get_text)?,
             },
-            Kind::Answer => Object::Answer { request: arr(f.req("request")?)?, scope: f.opt("scope", grant)? },
+            Kind::Answer => Object::Answer {
+                request: arr(f.req("request")?)?,
+                scope: f.opt("scope", |v| grant_with(v, true))?,
+            },
             Kind::History => Object::History {
                 seq: get_uint(f.req("seq")?)?,
                 at: get_uint(f.req("at")?)?,
@@ -497,6 +505,11 @@ fn cred_value(c: &Credential) -> Value {
     Value::Map(m.0)
 }
 
+/// A request's proposal: the terms, never an `intro`.
+fn terms_value(g: &Grant) -> Value {
+    grant_value(&Grant { intro: None, ..g.clone() })
+}
+
 fn grant_value(g: &Grant) -> Value {
     let from = match &g.from {
         Grantee::Device(d) => vec![text("device"), bytes(d)],
@@ -526,7 +539,8 @@ fn grant_value(g: &Grant) -> Value {
     m.put("from", Value::Array(from))
         .put("verb", Value::Array(verb))
         .put("target", Value::Array(target))
-        .opt("until", g.until.map(uint));
+        .opt("until", g.until.map(uint))
+        .opt("intro", g.intro.as_ref().map(|h| bytes(h)));
     Value::Map(m.0)
 }
 
@@ -621,7 +635,12 @@ fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
     Ok(gs)
 }
 
+/// A request's proposal: terms only, never an `intro`.
 fn grant(v: &Value) -> Result<Grant, Refusal> {
+    grant_with(v, false)
+}
+
+fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
     let mut f = Fields::new(v)?;
     let from = match f.req("from")? {
         Value::Array(xs) => match xs.as_slice() {
@@ -661,7 +680,9 @@ fn grant(v: &Value) -> Result<Grant, Refusal> {
         },
         _ => return Err(Refusal::Malformed),
     };
-    let g = Grant { from, verb, target, until: f.opt("until", get_uint)? };
+    let until = f.opt("until", get_uint)?;
+    let intro = if with_intro { f.opt("intro", arr)? } else { None };
+    let g = Grant { from, verb, target, until, intro };
     f.done()?;
     Ok(g)
 }

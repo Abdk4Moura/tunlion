@@ -137,7 +137,6 @@ internal fun mapRemovalReceipt(receipt: NativeRemovalReceipt) = CoreRemovalRecei
     name = receipt.name,
     deviceKey = receipt.deviceKey,
     refusedUntil = receipt.refusedUntil?.toLong(),
-    grantsRevoked = receipt.grantsRevoked.toLong(),
     recordRemoved = receipt.recordRemoved,
     sessions = mapSessions(receipt.sessions),
     localOnly = receipt.localOnly,

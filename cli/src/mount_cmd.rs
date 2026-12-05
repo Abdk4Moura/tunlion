@@ -61,10 +61,6 @@ pub(crate) fn reset_cmd(ui_caps: &UiCapability) -> Result<()> {
     wiped.extend(outcome.wiped);
     failed.extend(outcome.failed);
 
-    // 4. Invalidate the in-process cap-store read cache so a same-process reader
-    //    can't serve the just-deleted store from memory.
-    crate::capability::invalidate_cap_cache();
-
     if !wiped.is_empty() {
         ui::say(&format!(
             "  {} wiped local tunlion state:",

@@ -12,7 +12,6 @@
 //! travel with the body, and its dependency read_owner_only_fd is a cfg PAIR, so no
 //! import here needs a gate. Two spawns travel inside spawn_session_pumps.
 use crate::conn::Conn;
-use crate::fleet_support::ensure_self_genesis_header;
 use crate::identity_state::certify_local_device;
 use crate::net::Ev;
 use crate::{
@@ -128,7 +127,6 @@ pub(crate) fn recover_identity(
             crate::identity_flow::recovery_words(phrase.as_str()),
         )?;
     certify_local_device(&user_key, &display_name())?;
-    ensure_self_genesis_header(&crate::settings::config_dir(), &user_key);
     if caps.json {
         println!(
             "{}",
@@ -155,6 +153,7 @@ pub(crate) fn recover_identity(
 
 pub(crate) fn add_pending_request(
     peer: &str,
+    device: [u8; 32],
     capability: &str,
     requests: &mut Vec<PendingRequest>,
 ) {
@@ -182,6 +181,7 @@ pub(crate) fn add_pending_request(
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: Some(hex::encode(device)),
     });
     // Fire notify hook if configured
     if let Ok(hook) = std::env::var("TUNLION_NOTIFY_HOOK") {

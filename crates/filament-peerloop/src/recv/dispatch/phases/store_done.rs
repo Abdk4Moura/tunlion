@@ -142,11 +142,6 @@ impl RecvLoop<'_> {
                         &format!("fhello-index pid={pid} {line} dev={}", hex::encode(device_pub)),
                     );
                 }
-                StoreDone::PolicyMerged { pid, new_ops } => {
-                    if new_ops > 0 {
-                        log.debug(&format!("fleet policy from {pid}: {new_ops} new op(s)"));
-                    }
-                }
                 StoreDone::LanLearned { pid, name, paired, learned } => {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
@@ -189,7 +184,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
-                StoreDone::IdentityExposed { pid, nonce, cert, record } => {
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps } => {
                     exposing.remove(&pid);
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
@@ -213,9 +208,14 @@ impl RecvLoop<'_> {
                             &record,
                             log.as_ref(),
                         );
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.identity_proven_fps = fps;
+                        }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
-                            st.pending_proven.lock().unwrap().remove(&pid);
+                            // Nothing is released for a cut device's link, not
+                            // even at the deadline.
+                            crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
                                 conn,
@@ -238,9 +238,12 @@ impl RecvLoop<'_> {
                                 l3.as_ref(),
                             )
                             .await;
-                        } else if let Some((held_t, _deadline)) =
+                        } else if let Some((held_t, _deadline)) = {
+                            // Proven: a withheld ChannelReady is released here,
+                            // not again at the deadline.
+                            st.ready_withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
                             st.pending_proven.lock().unwrap().remove(&pid)
-                        {
+                        } {
                             // Release held ChannelReady: Proven settled before timeout.
                             let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
                         }
@@ -262,19 +265,6 @@ impl RecvLoop<'_> {
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::FleetGrantsStored { pid, epoch, outcome } => match outcome {
-                    None => {}
-                    Some(Ok((j, ignored, policy))) => {
-                        log.debug(&format!("fleet-grants: epoch {epoch} from {pid}: {j:?}"));
-                        if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
-                            log.debug(&format!(
-                                "fleet-grants: not applied: {} (fleet.owner_grants={policy})",
-                                ignored.join(", "),
-                            ));
-                        }
-                    }
-                    Some(Err(e)) => log.debug(&format!("fleet-grants: rejected: {e}")),
-                },
                 StoreDone::RosterStored { epoch, result } => match result {
                     Ok(true) => {
                         log.debug(&format!("roster: accepted epoch {epoch} from owner"));
@@ -560,13 +550,7 @@ impl RecvLoop<'_> {
                 StoreDone::DevicesScanned { seq, facts } => {
                     // The devices scan's reads, done off the loop
                     // (devices_scan.rs): apply them as the inline scan did,
-                    // and only for the scan that queued them. The ends it saw
-                    // are logged whichever scan it was: the read already
-                    // moved past them.
-                    let now_s = identity::now_secs();
-                    for (name, cap, at) in &facts.ended {
-                        log.say(&crate::consent::ended_log_line(name, cap, *at, now_s));
-                    }
+                    // and only for the scan that queued them.
                     let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;
@@ -1247,7 +1231,26 @@ async fn teardown_doomed_links(
                 Instant::now(),
             );
         }
-        conn.drop_link_after_refusal(pid, frame.clone());
+        // Every live stream on the link ends with the refusal first, so a
+        // mount, forward or sync on the other side is told why instead of
+        // finding its link gone.
+        if let (Some(mux), Some(reason)) = (l2_muxes.get(pid), frame["reason"].as_str()) {
+            for sid in mux.live_sids().await {
+                let close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                let _ = tokio::time::timeout(Duration::from_secs(2), mux.transport().send_control(&close)).await;
+                mux.drop_stream(sid).await;
+                if frame["type"].as_str() == Some("link-revoked") {
+                    log.say("l2: peer revoked, closing the live stream");
+                } else {
+                    log.say(&format!("l2: access ended, closing the live stream ({reason})"));
+                }
+            }
+        }
+        if conn.drop_link_after_refusal(pid, frame.clone())
+            && frame["type"].as_str() == Some("link-revoked")
+        {
+            conn.cut_senders.push((pid.clone(), label.clone()));
+        }
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
         #[cfg(not(feature = "pty-server"))]
@@ -1326,7 +1329,7 @@ async fn retire_cut_devices(
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;
     teardown_doomed_links(
         &doomed,
-        "frozen or removed in access store",
+        "frozen or removed in access store (device revoked)",
         conn,
         mesh_backoff,
         ports,

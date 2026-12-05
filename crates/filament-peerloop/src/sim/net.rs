@@ -214,6 +214,8 @@ struct NetInner {
     partitions: BTreeMap<(String, String), Proto>,
     hangs: BTreeMap<(String, HangSite), u64>,
     direct_waiters: Vec<DirectWaiter>,
+    /// WebRTC peer connections made and not yet paired with the far end's.
+    webrtc_waiters: Vec<WebRtcWaiter>,
     active_closers: BTreeMap<String, Vec<Arc<AtomicBool>>>,
     msg_chaos: MessageChaosPolicy,
     sig_msg_chaos_triggered: bool,
@@ -225,6 +227,19 @@ struct NetInner {
     /// channel binding on direct links, as production has.
     reach: bool,
     disks: BTreeMap<String, Arc<crate::sim::store::SimDisk>>,
+}
+
+/// One end of a WebRTC peer connection waiting for the far end's. Two ends
+/// pair when each one's peer sid belongs to the other's node.
+struct WebRtcWaiter {
+    node: String,
+    peer_id: String,
+    source: SourceId,
+    polite: bool,
+    tx: EvSink,
+    connected: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    transport_slot: Arc<Mutex<Option<Arc<SimTransport>>>>,
 }
 
 struct PendingSigDelivery {
@@ -421,6 +436,7 @@ impl SimNetwork {
                 partitions: BTreeMap::new(),
                 hangs: BTreeMap::new(),
                 direct_waiters: Vec::new(),
+                webrtc_waiters: Vec::new(),
                 active_closers: BTreeMap::new(),
                 msg_chaos: MessageChaosPolicy::default(),
                 sig_msg_chaos_triggered: false,
@@ -1231,6 +1247,7 @@ impl DirectBackend for SimDirectBackend {
                     last_idle_ms,
                     out_tx: tx,
                     cb,
+                    dtls: None,
                 });
                 let ev_tx = req.tx.clone();
                 let pid = if peer_sid.is_empty() {
@@ -1250,7 +1267,8 @@ impl DirectBackend for SimDirectBackend {
                         dead,
                         last_heard_ms,
                         rx_chan,
-                        ev_tx,
+                        ev_tx.into(),
+                        true,
                     )
                     .await;
                 };
@@ -1285,7 +1303,8 @@ async fn sim_transport_reader(
     dead: Arc<AtomicBool>,
     last_heard_ms: Arc<AtomicU64>,
     mut rx: mpsc::UnboundedReceiver<SimWireMsg>,
-    ev_tx: mpsc::UnboundedSender<Ev>,
+    ev_tx: EvSink,
+    udp: bool,
 ) {
     while let Some(msg) = rx.recv().await {
         if dead.load(Ordering::Acquire) {
@@ -1293,7 +1312,7 @@ async fn sim_transport_reader(
         }
         let delay = {
             let mut g = net.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_partitioned(&my_node, &peer_node, true) {
+            if g.is_partitioned(&my_node, &peer_node, udp) {
                 None
             } else {
                 Some(g.one_way_delay_ms(&peer_node, &my_node, true))
@@ -1355,6 +1374,8 @@ struct SimTransport {
     last_idle_ms: Arc<AtomicU64>,
     out_tx: mpsc::UnboundedSender<SimWireMsg>,
     cb: Option<Vec<u8>>,
+    /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
+    dtls: Option<(String, String)>,
 }
 
 #[async_trait]
@@ -1433,6 +1454,79 @@ impl Transport for SimTransport {
     }
 }
 
+impl SimPeerBackend {
+    /// Closing the peer connection closes its channel, and the far end hears it.
+    fn close_channel(&self) {
+        if let Some(t) = self.transport_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            t.force_close();
+        }
+    }
+}
+
+/// Two ends of one WebRTC peer connection paired: unless the network between
+/// their nodes is down on every protocol (a relayed channel rides TCP when
+/// UDP is cut), open the data channel on both. Each end gets its
+/// `ChannelReady` with its transport, queued before its reader starts, as the
+/// real stack does (`announce_then_read`).
+fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: WebRtcWaiter) {
+    let reachable = !(g.is_partitioned(&a.node, &b.node, true) && g.is_partitioned(&a.node, &b.node, false))
+        && !g.blackholed.contains(&a.node)
+        && !g.blackholed.contains(&b.node);
+    if !reachable {
+        // ICE fails: neither end connects, and C3 retires both.
+        return;
+    }
+    g.record(format!("webrtc:open:{}<->{}", a.node, b.node));
+    let (a_tx, a_rx) = mpsc::unbounded_channel();
+    let (b_tx, b_rx) = mpsc::unbounded_channel();
+    // Each end writes into the other's receiver and reads its own.
+    let (a_node, b_node) = (a.node.clone(), b.node.clone());
+    // Each end's DTLS certificate fingerprint, one pair per peer connection.
+    let mut fp = || {
+        let bytes: Vec<u8> = (0..4).flat_map(|_| g.rng.next_u64().to_le_bytes()).collect();
+        format!("SHA-256 {}", hex::encode_upper(bytes))
+    };
+    let (fa, fb) = (fp(), fp());
+    for (me, far_node, out_tx, rx, dtls) in [(a, b_node, b_tx, a_rx, (fa.clone(), fb.clone())), (b, a_node, a_tx, b_rx, (fb, fa))] {
+        let dead = Arc::new(AtomicBool::new(false));
+        let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
+        g.active_closers.entry(me.node.clone()).or_default().push(dead.clone());
+        let transport = Arc::new(SimTransport {
+            source: me.source,
+            attempt: None,
+            answerer: me.polite,
+            dead: dead.clone(),
+            last_heard_ms: last_heard_ms.clone(),
+            last_idle_ms: Arc::new(AtomicU64::new(clock::now_ms())),
+            out_tx,
+            // A DataChannel exposes no RFC 5705 exporter; the fleet hello
+            // binds to the link nonce instead (CONTRACT.md "Link channel binding").
+            cb: None,
+            dtls: Some(dtls),
+        });
+        *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());
+        me.connected.store(true, Ordering::Release);
+        let t: Arc<dyn Transport> = transport;
+        let _ = me.tx.send(Ev::Sourced {
+            pid: me.peer_id.clone(),
+            source: me.source,
+            inner: Box::new(Ev::ChannelReady(me.peer_id.clone(), t)),
+        });
+        tokio::spawn(sim_transport_reader(
+            net.clone(),
+            Arc::from(me.node.as_str()),
+            far_node,
+            me.peer_id.clone(),
+            me.source,
+            dead,
+            last_heard_ms,
+            rx,
+            me.tx.clone(),
+            false,
+        ));
+    }
+}
+
 struct SimPeerFactory {
     net: Arc<SimNetwork>,
     node: Arc<str>,
@@ -1452,12 +1546,38 @@ impl PeerFactory for SimPeerFactory {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         let closed = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(false));
+        let transport_slot: Arc<Mutex<Option<Arc<SimTransport>>>> = Arc::new(Mutex::new(None));
         {
             let mut g = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.active_closers
                 .entry(self.node.to_string())
                 .or_default()
                 .push(closed.clone());
+            let me = WebRtcWaiter {
+                node: self.node.to_string(),
+                peer_id: req.peer_id.clone(),
+                source: req.source,
+                polite: req.polite,
+                tx: req.tx.clone(),
+                connected: connected.clone(),
+                closed: closed.clone(),
+                transport_slot: transport_slot.clone(),
+            };
+            g.webrtc_waiters.retain(|w| !w.closed.load(Ordering::Acquire));
+            // The far end's peer connection: made by the node our peer sid
+            // belongs to, for a sid of ours.
+            let far = g.webrtc_waiters.iter().position(|w| {
+                g.sid_to_node.get(&req.peer_id) == Some(&w.node)
+                    && g.sid_to_node.get(&w.peer_id).map(String::as_str) == Some(self.node.as_ref())
+            });
+            match far {
+                Some(i) => {
+                    let other = g.webrtc_waiters.swap_remove(i);
+                    sim_webrtc_open(&self.net, &mut g, me, other);
+                }
+                None => g.webrtc_waiters.push(me),
+            }
         }
         Ok(Arc::new(SimPeerBackend {
             net: self.net.clone(),
@@ -1466,6 +1586,8 @@ impl PeerFactory for SimPeerFactory {
             source: req.source,
             _tx: req.tx,
             closed,
+            connected,
+            transport_slot,
         }))
     }
 }
@@ -1477,12 +1599,22 @@ struct SimPeerBackend {
     source: SourceId,
     _tx: EvSink,
     closed: Arc<AtomicBool>,
+    /// Set once the far end's peer connection paired with this one and the
+    /// channel opened (`sim_webrtc_open`).
+    connected: Arc<AtomicBool>,
+    /// This end's channel once open, closed with the peer connection.
+    transport_slot: Arc<Mutex<Option<Arc<SimTransport>>>>,
 }
 
 #[async_trait]
 impl PeerBackend for SimPeerBackend {
+    /// Connected only once the far end's peer connection paired with this
+    /// one and the channel opened (`sim_webrtc_open`), as a real peer
+    /// connection reaches Connected only when ICE completes. One that never
+    /// pairs never connects, and the C3 watchdog retires it after
+    /// `WATCHDOG_SECS`, as the real stack's does.
     fn is_connected(&self) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        self.connected.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
     }
 
     fn is_live(&self) -> bool {
@@ -1508,10 +1640,12 @@ impl PeerBackend for SimPeerBackend {
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_channel();
     }
 
     async fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_channel();
     }
 
     async fn handle_signal(&self, _data: Value) -> Result<SignalOutcome> {
@@ -1519,7 +1653,7 @@ impl PeerBackend for SimPeerBackend {
     }
 
     async fn fingerprints(&self) -> Option<(String, String)> {
-        None
+        self.transport_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.dtls.clone())
     }
 
     async fn route(&self) -> Option<String> {

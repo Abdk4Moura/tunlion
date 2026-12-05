@@ -1586,11 +1586,26 @@ impl Peer {
                     polite,
                     relay_only,
                     sio,
-                    tx,
+                    tx: tx.clone(),
                     generation,
                     source,
                 })
                 .await?;
+            // C3, as the real stack runs it below: a peer connection that has
+            // not connected `WATCHDOG_SECS` after it was made is reported
+            // stuck, so its link is retried or retired. (No handoff grace: a
+            // sim ICE never reaches Connected.)
+            {
+                let backend = backend.clone();
+                let tx = tx.clone();
+                let pid = peer_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
+                    if backend.is_live() && !backend.is_connected() {
+                        let _ = tx.send(Ev::Stuck(pid, generation));
+                    }
+                });
+            }
             return Ok(Arc::new(Peer {
                 id: peer_id,
                 polite,

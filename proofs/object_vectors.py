@@ -215,7 +215,8 @@ SCHEMA = {
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
     "publish": [("service", "text", 1), ("port", "port", 1)],
-    "grant": GRANT_FIELDS,
+    # a grant made under a pair names it; a request's proposal never does
+    "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
     "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 1)],
@@ -227,7 +228,8 @@ SCHEMA = {
     "left": [("device", "dev", 1), ("at", "uint", 1)],
     "batch": [("items", "items", 1)],
     "request": [("grant", "grantbody", 1), ("at", "uint", 1), ("note", "text", 0)],
-    "answer": [("request", "hash", 1), ("scope", "grantbody", 0)],
+    # an answer's scope is the grant it makes, so it names the pair it is made under
+    "answer": [("request", "hash", 1), ("scope", "grantmade", 0)],
     "history": [("seq", "uint", 1), ("at", "uint", 1), ("subject", "dev", 1), ("verb", "text", 1),
                 ("outcome", "text", 1), ("prev", "hash", 1)],
 }
@@ -301,6 +303,8 @@ def check_type(v, ty):
             ok = bits & host == 0
     elif ty == "grantbody":
         check_fields(v, GRANT_FIELDS)
+    elif ty == "grantmade":
+        check_fields(v, GRANT_FIELDS + [("intro", "hash", 0)])
     elif ty == "items":
         if not isinstance(v, list) or not v:
             raise Refused("malformed")
@@ -449,9 +453,11 @@ def samples():
     add("tag", "tag", {"device": POP_PUB, "group": "servers"}, P)
     add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
-    add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
+    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
         (POP, POP_PUB))
     add("publish", "publish", {"service": "jellyfin", "port": 8096}, (POP, POP_PUB))
+    add("grant-under-pair", "grant", {"from": ["device", ANA_PUB], "verb": ["files"], "target": ["device", POP_PUB],
+                                      "until": NOW + DAY, "intro": pr}, (POP, POP_PUB))
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
     add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],
@@ -480,7 +486,7 @@ def samples():
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
     add("answer-allow", "answer", {"request": rq, "scope": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                                            "target": ["service", POP_PUB, "jellyfin"],
-                                                           "until": NOW + 2 * DAY}}, (POP, POP_PUB))
+                                                           "until": NOW + 2 * DAY, "intro": pr}}, (POP, POP_PUB))
     add("answer-decline", "answer", {"request": rq}, (PK1, PK1_PUB))
     prev = ZERO
     for i, (subj, verb, outcome) in enumerate([(MAC_PUB, "shell", "allowed"), (ANA_PUB, "files", "allowed"),
@@ -540,6 +546,9 @@ def refusals():
     bad("batch-carries-credential", make("batch", {"items": [["cred_add", MAC_PUB, {"cred": {
         "kind": "passkey", "key": ed(ANA_PUB), "label": "x"}}]]}, *P), "batch-credential")
     bad("batch-item-without-queuer", make("batch", {"items": [["freeze", {"device": X1_PUB}]]}, *P), "malformed")
+    bad("request-names-intro", make("request", {"grant": {"from": ["device", ANA_PUB], "verb": ["files"],
+                                                          "target": ["device", POP_PUB], "intro": bytes(32)},
+                                                "at": NOW}, ANA, ANA_PUB), "malformed")
     bad("route-v6-zero-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes(15) + b"\x01", 0],
                                                   "target": ["all"]}, *P), "malformed")
     return out

@@ -12,6 +12,7 @@
 //   failed       -> connection/transfer error
 import { log } from './log.js'
 import * as linkdiag from './linkdiag.js'
+import { answerChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -788,10 +789,17 @@ export class PeerLink {
 
   /// Both DTLS fingerprints of THIS link, parsed like the CLI does
   /// (a=fingerprint: value, trimmed, uppercased), the proof binds to them.
+  /// A description carrying more than one distinct fingerprint names no single
+  /// certificate (a browser may accept any of them), so it binds nothing:
+  /// null, and every proof bound to the link is refused. The device's end,
+  /// which takes exactly one fingerprint and checks the DTLS certificate
+  /// against it, anchors the binding.
   fingerprints() {
     const grab = (desc) => {
-      const line = (desc?.sdp || '').split(/\r?\n/).find((l) => l.startsWith('a=fingerprint:'))
-      return line ? line.slice('a=fingerprint:'.length).trim().toUpperCase() : null
+      const fps = new Set((desc?.sdp || '').split(/\r?\n/)
+        .filter((l) => l.startsWith('a=fingerprint:'))
+        .map((l) => l.slice('a=fingerprint:'.length).trim().toUpperCase()))
+      return fps.size === 1 ? [...fps][0] : null
     }
     const mine = grab(this.pc.localDescription)
     const theirs = grab(this.pc.remoteDescription)
@@ -857,11 +865,13 @@ export class PeerLink {
   _onControl(msg) {
     switch (msg.type) {
       case 'identity-nonce-challenge':
-        // A code ceremony asks the sender to prove a device certificate. The
-        // browser holds no certificate, so answer explicitly. The CLI can then
-        // classify this peer as an anonymous code transfer instead of leaving
-        // identity Pending until the code's hold expires.
-        this._control({ type: 'identity-unavailable', nonce: msg.nonce })
+        // The device asks this browser to prove its device key on THIS link:
+        // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
+        // that holds no key answers so explicitly, and the device treats it
+        // as an anonymous code transfer peer instead of waiting for a proof.
+        answerChallenge(msg, this.fingerprints())
+          .then((reply) => this._control(reply))
+          .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))
         return
       case 'caps':
         this.peerShell = !!msg.shell

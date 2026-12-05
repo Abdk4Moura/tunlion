@@ -1946,6 +1946,7 @@ impl Conn {
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
                 host: self.host.clone(),
             },
@@ -2234,6 +2235,10 @@ impl Conn {
             existing.source = source;
             existing.attempt = Some(attempt);
             existing.attempts = 0;
+            // The key this link carried before the adoption, read before the
+            // naming below can clear it: a cut device is
+            // refused on it even though the new link has proved nothing yet.
+            let prior_key = existing.identity_device_pub;
             // A FLEET direct link is not pair-authenticated. The new-link branch
             // below already keeps `trusted: false` and no petname until a verified
             // fleet-hello names it; the update branch used to grant both anyway when
@@ -2252,14 +2257,18 @@ impl Conn {
                 // Never inherit a worker key from another direct path.
                 existing.expected_secret = None;
             }
-            if lan {
-                // Whatever this link proved before, a LAN adoption starts its
-                // identity over: `resolve_peer_identity` keeps any cached key
-                // as already resolved, so a stale one would outlive the route
-                // that proved it.
+            {
+                // Whatever this link proved before, an adoption starts its
+                // identity over: an identity proof is bound to the link it was
+                // made on, and this is a different one (and
+                // `resolve_peer_identity` keeps any cached key as already
+                // resolved, so a stale one would outlive the route that proved
+                // it). The key is inferred again from the record, and proved
+                // again on this link.
                 existing.identity_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2279,6 +2288,7 @@ impl Conn {
                 existing.identity_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2299,7 +2309,9 @@ impl Conn {
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
-                .is_some_and(|dk| self.access_cache.is_peer_cut(&dk))
+                .into_iter()
+                .chain(prior_key)
+                .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
                 let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
                 let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
@@ -2359,6 +2371,7 @@ impl Conn {
                     identity_binding: BindingStrength::None,
                     identity_state: IdentityState::Pending,
                     identity_cert_expires: None,
+                    identity_proven_fps: None,
                     principal_kind: if fleet || lan_untrusted {
                         PrincipalKind::Delegated { caps: Vec::new() }
                     } else {

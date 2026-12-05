@@ -147,6 +147,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
         identity_cert_expires: None,
+        identity_proven_fps: None,
         principal_kind: PrincipalKind::OwnerDevice,
         host: Arc::new(crate::host::NoHost),
     }
@@ -206,20 +207,6 @@ impl HostServices for TestHost {
         self.revoked_records
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
-    }
-    fn device_capability_denied(&self, name: &str, capability: &str) -> bool {
-        capability == "transfer"
-            && self.denied_transfer.iter().any(|n| n.eq_ignore_ascii_case(name))
-    }
-    fn device_allows(&self, _name: &str, capability: &str) -> bool {
-        self.transfer_allowed && capability == "transfer"
-    }
-    fn device_ceiling(&self, name: &str) -> Vec<String> {
-        self.ceilings
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, caps)| caps.clone())
-            .unwrap_or_default()
     }
     fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
         self.certs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone())
@@ -538,21 +525,6 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut removed_conn, _far, _rx) = test_conn_with_host(removed_host).await;
     removed_conn.links.insert(pid.to_string(), lan_link(pid));
     assert!(removed_conn.link_peer_name(pid).is_none());
-
-    // A live record that DENIES transfer still routes (routing is not
-    // permission) but must not earn the daemon's baseline auto-consent or a
-    // ceiling from the record.
-    let denied_host = Arc::new(TestHost {
-        devices: vec![("boxb".to_string(), "s1".to_string())],
-        denied_transfer: vec!["boxb".to_string()],
-        transfer_allowed: true,
-        ceilings: vec![("boxb".to_string(), vec!["transfer".to_string()])],
-        ..Default::default()
-    });
-    let (mut denied_conn, _far, _rx) = test_conn_with_host(denied_host).await;
-    denied_conn.links.insert(pid.to_string(), lan_link(pid));
-    assert!(warm_link_for(&denied_conn, "boxb").is_some());
-    assert_eq!(denied_conn.authenticated_lan_peer(pid), None);
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link
@@ -904,6 +876,28 @@ async fn a_fleet_arm_is_blocked_only_by_a_held_pair_link() {
     conn.links.insert("sid-f".into(), cert_only_sibling("sid-f", "sib", FakeQuic::live()));
     assert!(!blocked(&conn, "sid-f", &held), "a fleet link blocked the fleet arm");
     assert!(!blocked(&conn, "sid-none", &held), "a peer with no link blocked the arm");
+}
+
+/// A held pair link blocks the fleet arm only while its transport is live
+/// (link_manager_model R1). One still building (no transport) or one whose
+/// transport died carries nothing, and blocking on it left a restarted
+/// sibling's re-dial offer buffered with nothing to answer it.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn a_pair_link_that_carries_nothing_does_not_block_the_fleet_arm() {
+    use crate::recv::dispatch::fleet_arm_blocked_by_pair_link as blocked;
+    let (mut conn, _far, _rx) = test_conn().await;
+    let held = vec![("dev".to_string(), "s3cret".to_string())];
+    let mut building = direct_link("sid-b", "dev", "user@dev", FakeQuic::live());
+    building.transport = None;
+    conn.links.insert("sid-b".into(), building);
+    assert!(!blocked(&conn, "sid-b", &held), "a pair link still building blocked the fleet arm");
+    let dead = FakeQuic::live();
+    dead.alive.store(false, Ordering::Relaxed);
+    conn.links.insert("sid-d".into(), direct_link("sid-d", "dev", "user@dev", dead));
+    assert!(!blocked(&conn, "sid-d", &held), "a pair link with a dead transport blocked the fleet arm");
+    conn.links.insert("sid-l".into(), direct_link("sid-l", "dev", "user@dev", FakeQuic::live()));
+    assert!(blocked(&conn, "sid-l", &held), "a live held pair link no longer blocks the fleet arm");
 }
 
 /// One completed receive from a certificate-only sibling, with no other
@@ -2716,12 +2710,14 @@ async fn direct_adoption_does_not_grant_pair_standing_for_stale_or_revoked_bindi
     }
 }
 
-/// A pair-keyed direct adopted in place names the link by its record, and a
-/// key the link carried from before (proven while it had no name) stays only
-/// when it is the key that record holds; otherwise the link resolves from the
-/// record (a certless record: no key at all).
+/// A pair-keyed direct adopted in place names the link by its record, and the
+/// record decides its key: a key the link carried from before (proven while it
+/// had no name, on the transport it replaces) never survives as proven. A
+/// record holding that same key gives it back as inferred, to be proved again
+/// on the new link; a record holding another key gives that one; a certless
+/// record gives none.
 #[tokio::test]
-async fn a_pair_direct_adoption_keeps_a_carried_key_only_when_the_record_holds_it() {
+async fn a_pair_direct_adoption_takes_the_key_from_the_record() {
     let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
     let cert = |k: u8| {
         filament_id::DeviceCert::certify(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
@@ -2730,7 +2726,7 @@ async fn a_pair_direct_adoption_keeps_a_carried_key_only_when_the_record_holds_i
     for (record, expect) in [
         (None, None),
         (Some(other.clone()), Some((other.device_pub, BindingStrength::Inferred))),
-        (Some(carried.clone()), Some((carried.device_pub, BindingStrength::Proven))),
+        (Some(carried.clone()), Some((carried.device_pub, BindingStrength::Inferred))),
     ] {
         let host = Arc::new(TestHost {
             devices: vec![("peer".into(), "pair-secret".into())],
@@ -2764,6 +2760,55 @@ async fn a_pair_direct_adoption_keeps_a_carried_key_only_when_the_record_holds_i
             "record holds {:?}",
             record.as_ref().map(|c| c.device_pub[0])
         );
+    }
+}
+
+/// A key the link carried before a pair-keyed adoption is the device on it
+/// until the new link proves otherwise: when that key is cut, the adoption is
+/// refused, whatever key the record holds (none, another, the same). Naming
+/// the link clears a carried key its record does not hold, so the cut is read
+/// before the naming.
+#[tokio::test]
+async fn a_pair_direct_adoption_refuses_a_cut_carried_key_whatever_the_record_holds() {
+    let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
+    let cert = |k: u8| {
+        filament_id::DeviceCert::certify(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
+    };
+    let (carried, other) = (cert(0x51), cert(0x52));
+    for record in [None, Some(other.clone()), Some(carried.clone())] {
+        let host = Arc::new(TestHost {
+            devices: vec![("peer".into(), "pair-secret".into())],
+            certs: record.iter().map(|c| ("peer".to_string(), c.clone())).collect(),
+            ..TestHost::default()
+        });
+        let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+        let cache = crate::access_store::SharedAccessStore::new();
+        cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
+            std::iter::once(carried.device_pub).collect(),
+        ));
+        conn.set_access_cache(cache);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pid = "sid-pair-cut";
+        let mut link = relay_link(pid, "peer", "peer", Rec::new("webrtc", &log));
+        link.host = conn.host.clone();
+        link.trusted = false;
+        link.verified_name = None;
+        link.expected_secret = None;
+        link.identity_device_pub = Some(carried.device_pub);
+        link.identity_user_pub = Some(carried.user_pub);
+        link.identity_binding = BindingStrength::Proven;
+        link.identity_state = IdentityState::Resolved;
+        conn.links.insert(pid.into(), link);
+        let attempt = net::AttemptId::next();
+        conn.direct_pending.insert(pid.into(), direct_pending_with(attempt, ("peer", "pair-secret")));
+        let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+        assert_eq!(
+            conn.adopt_direct(pid, quic, "direct-quic"),
+            DirectAdoption::Rejected,
+            "record holds {:?}",
+            record.as_ref().map(|c| c.device_pub[0])
+        );
+        assert!(conn.link(pid).is_none());
     }
 }
 

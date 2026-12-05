@@ -16,7 +16,7 @@ use crate::command_arg;
 use crate::conn::Conn;
 use crate::conn::{AdoptSource, Presence, Rung};
 use crate::ctl;
-use crate::device_caps::devices_remove;
+
 use crate::device_cert_for;
 use crate::device_name_for_pub;
 use crate::devices_store::devices_load;
@@ -108,6 +108,79 @@ async fn offer_pair_keep(conn: &Conn, pid: &str, secret: &str) -> bool {
         }
     }
     handed
+}
+
+/// A sending `--remember` the receiver accepted, with the certificate it
+/// proved on the ceremony's link: record that certificate on the remembered
+/// record (stored with `secret`), so a later link named by it is keyed by the
+/// record, and the introduction (a `Pair` for its key; this side grants
+/// nothing by default, the receiving side grants files). Once. A failure is
+/// said; the end of the send then undoes the record (fail closed).
+fn remember_introduce(
+    accepted: bool,
+    cert: Option<&identity::DeviceCert>,
+    name: Option<&str>,
+    secret: Option<&str>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (true, Some(cert), Some(name), Some(secret)) = (accepted, cert, name, secret) else { return };
+    if crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed) {
+        return;
+    }
+    let key = cert.device_pub;
+    if let Err(e) = crate::devices_store::store().devices_set_remembered_cert(name, secret, cert) {
+        ui::debug(&format!("send: could not record the device key of '{name}': {e}"));
+        return;
+    }
+    // A key already paired here keeps its pairing as it is (a remember is not
+    // pairing again); otherwise a `Pair` with no grants (the receiving side
+    // grants files).
+    let dir = crate::settings::config_dir();
+    let overlay = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path());
+    let until = filament_peerloop::access_store::now_utc_secs() + filament_peerloop::recv::remember::REMEMBER_LIFETIME_SECS;
+    match filament_peerloop::access_gate::introduce_as(&dir, &overlay, key, until, &[]) {
+        Ok(done) => {
+            crate::shared_defs::REMEMBER_INTRODUCED.store(true, Relaxed);
+            if matches!(done, filament_peerloop::access_gate::Introduced::Kept(_)) {
+                ui::debug(&format!("send: '{name}' was already paired with this device; that pairing is kept as it is"));
+            }
+        }
+        Err(e) => ui::debug(&format!("send: could not record the introduction of '{name}': {e}")),
+    }
+}
+
+/// How long a finished send waits for the receiver's answer to its remember
+/// offer (a person clicks Remember or Not now) before it ends without one.
+pub(crate) const REMEMBER_ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a send whose files are all done still waits for the answer to its
+/// remember offer: offered, not answered, and within [`REMEMBER_ANSWER_WAIT`]
+/// of the first time it asked (`since`, set here). Pure but for `since`.
+pub(crate) fn remember_answer_pending(offered: bool, answered: bool, since: &mut Option<Instant>, now: Instant) -> bool {
+    if !offered || answered {
+        return false;
+    }
+    let started = *since.get_or_insert(now);
+    now.duration_since(started) < REMEMBER_ANSWER_WAIT
+}
+
+#[cfg(test)]
+mod remember_wait_tests {
+    use super::*;
+
+    /// A finished send waits for the answer to its remember offer, bounded;
+    /// not when nothing was offered or it was answered.
+    #[test]
+    fn a_finished_send_waits_for_the_remember_answer_bounded() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(!remember_answer_pending(false, false, &mut since, t0), "a plain send never waits");
+        assert!(since.is_none(), "and starts no wait");
+        assert!(!remember_answer_pending(true, true, &mut since, t0), "answered");
+        assert!(remember_answer_pending(true, false, &mut since, t0), "offered, unanswered: wait");
+        assert!(remember_answer_pending(true, false, &mut since, t0 + REMEMBER_ANSWER_WAIT - Duration::from_secs(1)));
+        assert!(!remember_answer_pending(true, false, &mut since, t0 + REMEMBER_ANSWER_WAIT), "bounded");
+    }
 }
 
 /// The error for a stall ladder that ran out on the active link: once a
@@ -918,8 +991,16 @@ pub(crate) async fn send_cmd(
     // direct path between the offer and the receiver's read.
     let mut remember_offer: Option<(String, String)> = None;
     let mut remember_acked = false;
+    // The receiver proves its device key for the remember (our challenge, sent
+    // with the offer): the nonce, then the key, then the introduction.
+    let mut remember_nonce: Option<(String, [u8; 32])> = None;
+    let mut remember_cert: Option<identity::DeviceCert> = None;
+    let mut remember_accepted = false;
     let mut remember_retry_at: Option<Instant> = None;
     let mut remember_retries = 0u8;
+    // Once every file is done, how long the send has waited for the
+    // receiver's answer to the remember offer.
+    let mut remember_wait_since: Option<Instant> = None;
     // The transfer is allowed to offer once auth is settled: immediately for
     // local / known-device sends; only after the ephemeral PAKE confirms for the
     // code path. The agreed secret is then DISCARDED (never stored).
@@ -1069,6 +1150,12 @@ pub(crate) async fn send_cmd(
     let identity = crate::identity_lifecycle::service_with_log(Arc::new(
         crate::host_impl::CliLog,
     ));
+    // A known device whose key proves itself (a browser) is sent to only on a
+    // link that proved that key: the pair secret that finds it is readable by
+    // its page, the key is not.
+    let mut key_gate = known_target.as_ref().and_then(|(n, _)| {
+        filament_peerloop::send::engine::KeyGate::for_record(crate::host_impl::cli_host().as_ref(), n)
+    });
 
     loop {
         conn.pump_builds();
@@ -2528,6 +2615,17 @@ pub(crate) async fn send_cmd(
                             ));
                         }
                     }
+                    if let Some(gate) = key_gate.as_mut() {
+                        let fps = filament_peerloop::conn::proof_fps(l).await;
+                        let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                        if !gate.proven_on(&pid, fps) {
+                            if let Some(challenge) = gate.challenge(&pid, fps) {
+                                let _ = t.send_control(&challenge).await;
+                            }
+                            ui::debug(&format!("send: waiting for {pid} to prove the device key it was paired with"));
+                            continue;
+                        }
+                    }
                     // Everything unfinished is offered again below, so it will be
                     // streamed again from the receiver's offset: its delivery-ack
                     // wait starts over, instead of inheriting a window that ran
@@ -2727,7 +2825,51 @@ pub(crate) async fn send_cmd(
                 // the is_active guard so it fires as soon as the challenge lands.
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        respond_to_identity_challenge(&identity, &t, &v).await;
+                        let fps = conn.proof_fps(&pid).await;
+                        respond_to_identity_challenge(&identity, &t, &v, fps).await;
+                    }
+                }
+                // A browser's answer to the key challenge above: proven, the
+                // link comes up again and is offered to; anything else ends
+                // the send with nothing sent.
+                // The receiver's proof for the remember: its device key, to
+                // record the introduction under once it accepted.
+                Some("identity-expose") if remember_nonce.as_ref().is_some_and(|(p, _)| *p == pid) => {
+                    // Taken only on the code ceremony's confirmed link (its
+                    // fingerprints are the ones the code confirmation bound),
+                    // and the proof is bound to them.
+                    if !conn.holds_code_authority(&pid).await {
+                        ui::debug("send: the receiver's key proof for the remember came on a link the code did not confirm");
+                        continue;
+                    }
+                    let fps = conn.proof_fps(&pid).await;
+                    let (_, nonce) = remember_nonce.clone().expect("checked");
+                    let own = crate::overlay::overlay_pubkey_bytes().ok();
+                    match filament_peerloop::recv::identity::check_expose(&v, &nonce, own, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                        Ok(cert) => {
+                            remember_cert = Some(cert);
+                            remember_introduce(remember_accepted, remember_cert.as_ref(), remembered_as.as_deref(), remember_offer.as_ref().map(|(_, s)| s.as_str()));
+                        }
+                        Err(why) => ui::debug(&format!("send: the receiver's key proof for the remember refused: {why}")),
+                    }
+                }
+                Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
+                    let fps = conn.proof_fps(&pid).await;
+                    let gate = key_gate.as_mut().expect("checked");
+                    match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                        filament_peerloop::send::engine::KeyAnswer::Proven => {
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
+                            }
+                        }
+                        filament_peerloop::send::engine::KeyAnswer::Refused(why) => {
+                            ui::clear_sticky();
+                            return Err(crate::exit_codes::err(
+                                crate::exit_codes::ExitKind::Denied,
+                                format!("nothing was sent: {peer_label} did not prove the device key it was paired with ({why}). Pair it again"),
+                            ));
+                        }
+                        filament_peerloop::send::engine::KeyAnswer::Ignored => {}
                     }
                 }
                 // Enroller receives the daemon's nonce challenge — build
@@ -2882,7 +3024,7 @@ pub(crate) async fn send_cmd(
                         crate::shared_defs::REMEMBER_ANSWERED
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         if effect == RememberAck::Remove {
-                            devices_remove(&name)?;
+                            crate::devices_store::store().devices_remove(&name)?;
                             crate::shared_defs::REMEMBER_STORED
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
                             // The one outcome line: nothing said "remembered"
@@ -2896,6 +3038,8 @@ pub(crate) async fn send_cmd(
                                 &n,
                             ));
                         } else {
+                            remember_accepted = true;
+                            remember_introduce(remember_accepted, remember_cert.as_ref(), remembered_as.as_deref(), remember_offer.as_ref().map(|(_, s)| s.as_str()));
                             ui::say(&conn.roster(
                                 &pid,
                                 ui::glyph_ok(),
@@ -2989,6 +3133,21 @@ pub(crate) async fn send_cmd(
                             let sec = crate::fresh_secret();
                             let handed = offer_pair_keep(&conn, &pid, &sec).await;
                             if handed {
+                                // Ask the receiver to prove its device key: the
+                                // remember records an introduction of that key.
+                                if let (Some(t), Ok(own)) = (conn.transport_of(&pid), crate::overlay::overlay_pubkey_bytes()) {
+                                    let mut nonce = [0u8; 32];
+                                    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).ok();
+                                    let _ = t
+                                        .send_control(&json!({
+                                            "type": "identity-nonce-challenge",
+                                            "nonce": hex::encode(nonce),
+                                            "receiver_device_pub": hex::encode(own),
+                                            "binding_type": 0x03,
+                                        }))
+                                        .await;
+                                    remember_nonce = Some((pid.clone(), nonce));
+                                }
                                 // A NEW record, suffixed when <name> is taken: a
                                 // remember never re-keys an existing device (C1).
                                 let stored = crate::devices_store(name, &sec)?;
@@ -3389,6 +3548,11 @@ pub(crate) async fn send_cmd(
                     }
                 }
             }
+            // Ctrl-C while only the remember answer is awaited: every file is
+            // delivered, so stop waiting and finish (the remember is undone).
+            Ev::Interrupted if remember_wait_since.is_some() => {
+                remember_wait_since = Some(Instant::now() - REMEMBER_ANSWER_WAIT);
+            }
             Ev::Interrupted => {
                 // Only a transfer that started can have left a partial there.
                 let started_any = {
@@ -3602,6 +3766,21 @@ pub(crate) async fn send_cmd(
         {
             let out = outgoing.lock().await;
             if !out.is_empty() && out.iter().all(|o| o.done) {
+                // A remember is kept only with the receiver's answer: wait for
+                // it, bounded, before finishing (an unanswered one is undone).
+                let first_wait = remember_wait_since.is_none();
+                if remember_answer_pending(remember_offer.is_some(), remember_acked, &mut remember_wait_since, Instant::now()) {
+                    if first_wait {
+                        ui::say(&ui::paint(
+                            ui::Tone::Dim,
+                            &format!(
+                                "  waiting up to {}s for the receiver to answer the offer to remember it (Ctrl-C stops waiting; nothing is kept without an answer)",
+                                REMEMBER_ANSWER_WAIT.as_secs()
+                            ),
+                        ));
+                    }
+                    continue;
+                }
                 if let Some(t) = conn.transport() {
                     // Surface a drain failure rather than silently reporting
                     // "done" on a partial transfer.

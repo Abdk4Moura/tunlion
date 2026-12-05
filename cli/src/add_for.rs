@@ -524,7 +524,7 @@ pub(crate) fn withdrawn_lines(o: &crate::armed::Outstanding, joined: &[String]) 
             "  already joined with it, and NOT affected: {names}"
         ));
         let first = crate::refusal::word(&joined[0]);
-        lines.push(format!("  to cut one off as well:  tunlion demote {first} --to cut"));
+        lines.push(format!("  to cut one off as well:  tunlion devices forget {first}"));
     }
     lines
 }
@@ -585,7 +585,7 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::UnknownDevice,
                 format!(
-                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, `tunlion demote <device> --to cut`."
+                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, `tunlion devices forget <device>`."
                 ),
             ));
         }
@@ -1121,7 +1121,7 @@ mod withdraw_tests {
         assert!(plain.contains("withdrew the invitation for ci (used 2 times)"), "{plain}");
         assert!(plain.contains("running receiver"), "{plain}");
         assert!(plain.contains("already joined with it, and NOT affected: ci, ci-2"), "{plain}");
-        assert!(plain.contains("tunlion demote ci --to cut"), "{plain}");
+        assert!(plain.contains("tunlion devices forget ci"), "{plain}");
         assert!(!plain.contains('\u{2014}'), "{plain}");
         let none = withdrawn_lines(&ci(), &[]).join("\n");
         assert!(none.contains("nothing that joined with it is on record here"), "{none}");

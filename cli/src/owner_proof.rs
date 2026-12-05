@@ -611,6 +611,7 @@ fn parse_use_verb(s: &str) -> Result<Verb> {
 pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
     match action {
         PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
+            intro: None,
             from: parse_grantee(from)?,
             verb: parse_grant_verb(verb)?,
             target: parse_target(target)?,
@@ -671,6 +672,46 @@ fn pending_path(config_dir: &Path) -> PathBuf {
 
 fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
+}
+
+/// An owner-proof grant names its subject's key and no introduction, so it
+/// counts only for a member of the mesh (enrolled, or joined by key). Refuse
+/// one for any other device before it is queued, with the paths that do work:
+/// the device asks and the request is approved here (which grants under its
+/// pairing), or it is paired again with what it may do. An enrolment queued
+/// in the same batch makes it a member.
+fn refuse_grant_to_outsider(config_dir: &Path, subject: &[u8; 32]) -> Result<()> {
+    let enrolled_pending = load_pending_entries(config_dir)?.iter().any(|e| {
+        e.kind == "enrol"
+            && hex::decode(&e.body_cbor_hex)
+                .ok()
+                .and_then(|raw| cbor::decode(&raw).ok())
+                .and_then(|v| Object::from_body(Kind::Enrol, &v).ok())
+                .is_some_and(|o| matches!(o, Object::Enrol { device, .. } if device == *subject))
+    });
+    if enrolled_pending {
+        return Ok(());
+    }
+    let member = PersistentAccessStore::has_files(config_dir)
+        && PersistentAccessStore::open(config_dir).is_ok_and(|ps| {
+            let me = crate::overlay::overlay_pubkey_bytes().ok();
+            filament_peerloop::access_store::member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
+                .contains(subject)
+        });
+    if member {
+        return Ok(());
+    }
+    Err(err(
+        ExitKind::Denied,
+        format!(
+            "device:{} is not a member of this mesh, so an owner-proof grant to it would rest on no introduction and allow nothing. \
+             For a device paired with this one (a browser, or someone else's device), have it ask and approve the request here \
+             (`tunlion requests approve <id>`), or pair it again with what it may do (`tunlion add --allow transfer,shell`). \
+             To make it one of your devices, queue `tunlion pending add enrol {}` first.",
+            hex::encode(subject),
+            hex::encode(subject)
+        ),
+    ))
 }
 
 fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
@@ -1544,6 +1585,145 @@ fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     })
 }
 
+/// The live (unrevoked) connect grants on this device's share `svc`.
+fn live_share_grants(store: &Store, target: &Target) -> (Vec<(Hash, Grant)>, BTreeSet<Hash>) {
+    let revoked: BTreeSet<Hash> = store
+        .of_kind(Kind::Revoke)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Revoke { grant } => Some(*grant),
+            _ => None,
+        })
+        .collect();
+    let live = store
+        .of_kind(Kind::Grant)
+        .filter_map(|(h, s)| match &s.object {
+            Object::Grant(g) if g.verb == GrantVerb::Connect && &g.target == target && !revoked.contains(h) => {
+                Some((*h, g.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    (live, revoked)
+}
+
+/// `expose <port>` on a device with an access store: the port is a share.
+/// This device publishes `port-<port>` and grants connect on it to exactly
+/// `grantees` (every member when `--peer` names none), signing both with its
+/// own key; a live grant to anyone else on that share is revoked. Returns the
+/// number of objects written.
+pub(crate) fn share_port_in_store(
+    ps: &mut PersistentAccessStore,
+    self_dev: [u8; 32],
+    sign_device: impl Fn(&[u8]) -> Vec<u8>,
+    port: u16,
+    grantees: &[Grantee],
+) -> Result<usize> {
+    let self_pk = PublicKey::ed25519(self_dev);
+    let svc = format!("port-{port}");
+    let target = Target::Service(self_dev, svc.clone());
+    let (live, revoked) = live_share_grants(ps.store(), &target);
+    let mut n = 0usize;
+    record_signed_object(ps, &self_pk, &sign_device, Object::Publish { service: svc, port }, &mut n)?;
+    for (h, g) in &live {
+        if !grantees.contains(&g.from) {
+            record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+        }
+    }
+    for who in grantees {
+        if live.iter().any(|(_, g)| &g.from == who) {
+            continue;
+        }
+        // An object's hash leaves out the signature, so the same grant made
+        // again (expose, unexpose, expose) is the one its revoke names. The
+        // new one gets a distinct end, a century out.
+        // A device this one only paired is reached under that pairing (its
+        // newest live pair), and no longer than it; a member through its
+        // enrolment.
+        let now = now_utc_secs();
+        let under = match who {
+            Grantee::Device(d)
+                if !filament_peerloop::access_store::member_keys(ps.store(), Some(&self_dev), ps.local_state(), now)
+                    .contains(d) =>
+            {
+                filament_peerloop::access_gate::live_pair_of(ps.store(), ps.local_state(), self_dev, *d, now)
+            }
+            _ => None,
+        };
+        let mut grant = Grant {
+            from: who.clone(),
+            verb: GrantVerb::Connect,
+            target: target.clone(),
+            until: under.and_then(|(_, until)| until),
+            intro: under.map(|(pair, _)| pair),
+        };
+        let hash_of = |g: &Grant| Signed::sign(Object::Grant(g.clone()), self_pk.clone(), |_| Vec::new()).hash();
+        let mut end = now_utc_secs().saturating_add(100 * 365 * 86_400);
+        while revoked.contains(&hash_of(&grant)) {
+            grant.until = Some(end);
+            end += 1;
+        }
+        record_signed_object(ps, &self_pk, &sign_device, Object::Grant(grant), &mut n)?;
+    }
+    Ok(n)
+}
+
+/// `unexpose <port>` on a device with an access store: every live connect
+/// grant on the share is revoked (this device may revoke any grant on its own
+/// service). The publish stays, since no object retracts one; with no grant
+/// it opens nothing. Returns the number of grants revoked.
+pub(crate) fn unshare_port_in_store(
+    ps: &mut PersistentAccessStore,
+    self_dev: [u8; 32],
+    sign_device: impl Fn(&[u8]) -> Vec<u8>,
+    port: u16,
+) -> Result<usize> {
+    let self_pk = PublicKey::ed25519(self_dev);
+    let target = Target::Service(self_dev, format!("port-{port}"));
+    let (live, _) = live_share_grants(ps.store(), &target);
+    let mut n = 0usize;
+    for (h, _) in &live {
+        record_signed_object(ps, &self_pk, &sign_device, Object::Revoke { grant: *h }, &mut n)?;
+    }
+    Ok(n)
+}
+
+/// The grantees `expose --peer` names: each name must resolve to a device key
+/// (no name is dropped), and no name means every member.
+pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+    let Some(names) = peers.filter(|p| !p.is_empty()) else {
+        return Ok(vec![Grantee::All]);
+    };
+    let mut out = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        match resolve_expose_peer_device_key(name) {
+            Some(k) if !out.contains(&Grantee::Device(k)) => out.push(Grantee::Device(k)),
+            Some(_) => {}
+            None => unknown.push(name.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        bail_usage!(
+            "expose --peer names no device this one knows the key of: {}. Pair with it first, or name it by its device key",
+            unknown.join(", ")
+        );
+    }
+    Ok(out)
+}
+
+/// Open this device's access store and its signing key for `expose` and
+/// `unexpose`, or `None` when there is no store (then `setup` migrates
+/// expose.json).
+pub(crate) fn open_store_for_share() -> Result<Option<(PersistentAccessStore, crate::overlay::Identity)>> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Ok(None);
+    }
+    let ps = PersistentAccessStore::open_with_verifier(&config_dir, Arc::new(OwnerVerifier::tunlion()))?;
+    let id = crate::overlay::load_identity().context("load the local device key")?;
+    Ok(Some((ps, id)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn migrate_legacy_config_into_store(
     ps: &mut PersistentAccessStore,
@@ -1571,13 +1751,24 @@ fn migrate_legacy_config_into_store(
         )?;
         match &binding.peers {
             Some(peers) if !peers.is_empty() => {
+                // An owner-proof grant counts only for a member of the mesh
+                // (enrolled, or joined by key); a peer that is only paired
+                // would get a grant that rests on nothing, so it is skipped
+                // and said.
+                let members = filament_peerloop::access_store::member_keys(
+                    ps.store(),
+                    Some(&self_dev),
+                    ps.local_state(),
+                    now_utc_secs(),
+                );
                 for peer in peers {
-                    if let Some(pk) = resolve_peer(peer) {
+                    if let Some(pk) = resolve_peer(peer).filter(|pk| members.contains(pk)) {
                         record_signed_object(
                             ps,
                             owner_pk,
                             &sign_owner,
                             Object::Grant(Grant {
+                                intro: None,
                                 from: Grantee::Device(pk),
                                 verb: GrantVerb::Connect,
                                 target: Target::Service(self_dev, svc.clone()),
@@ -1596,6 +1787,7 @@ fn migrate_legacy_config_into_store(
                     owner_pk,
                     &sign_owner,
                     Object::Grant(Grant {
+                        intro: None,
                         from: Grantee::All,
                         verb: GrantVerb::Connect,
                         target: Target::Service(self_dev, svc),
@@ -1617,6 +1809,7 @@ fn migrate_legacy_config_into_store(
             owner_pk,
             &sign_owner,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Route(prefix),
                 target: Target::Device(self_dev),
@@ -1854,6 +2047,7 @@ pub(crate) async fn setup_cmd(
             &genesis_pk,
             sign_phrase_fn,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::All,
                 verb: GrantVerb::Use(v),
                 target: Target::All,
@@ -2032,7 +2226,7 @@ pub(crate) async fn setup_cmd(
         }
         for (port, peer) in &migration.skipped_expose_peers {
             ui::say(&format!(
-                "  warning:  skipped unresolved expose peer '{peer}' for port {port}"
+                "  warning:  skipped expose peer '{peer}' for port {port}: not a member of your mesh"
             ));
         }
         ui::say("  next: tunlion owner list");
@@ -3490,7 +3684,13 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => queue_pending(&config_dir, &build_pending_object(&action)?, json_output),
+        PendingAction::Add { action } => {
+            let obj = build_pending_object(&action)?;
+            if let Object::Grant(Grant { from: Grantee::Device(subject), .. }) = &obj {
+                refuse_grant_to_outsider(&config_dir, subject)?;
+            }
+            queue_pending(&config_dir, &obj, json_output)
+        }
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
@@ -4086,6 +4286,59 @@ mod tests {
         assert!(eng.port_allowed(&self_id, &peer_id, 9090).0);
         assert!(!eng2.port_allowed(&self_id, &other_id, 9090).0);
         assert!(eng.decide(&self_id, &peer_id, &tunlion_access::Ask::Route("10.42.0.5".parse().unwrap())).0);
+    }
+
+    #[test]
+    fn expose_on_a_store_shares_the_port_with_exactly_the_named_peers() {
+        let dir = TempDir::new("share");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let owner_pk = sk.public_key();
+        let (self_kp, self_dev) = gen_ed();
+        let (_a, alice) = gen_ed();
+        let (_b, bob) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&owner_pk)).unwrap();
+        let genesis = Object::Genesis {
+            cred: Credential { kind: CredKind::Phrase, key: owner_pk.clone(), label: "phrase".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, genesis)).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [self_dev, alice, bob] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.record_heard(100).unwrap();
+        ps.mark_setup_complete_and_activate(&self_dev).unwrap();
+        // Not explicit-only: the LAN rule would admit every member to a port
+        // on the overlay address. A relayed port is asked as localhost.
+        ps.update_local_settings(|ls| ls.explicit_only = Some(false)).unwrap();
+        let sign = |m: &[u8]| self_kp.sign(m).as_ref().to_vec();
+        let reach = |ps: &PersistentAccessStore, who: [u8; 32]| {
+            let me = device_id(&self_dev);
+            let listening = [(me.clone(), tunlion_access::Ports::Any)].into_iter().collect();
+            let b = bridge_store(ps.store(), Some(&self_dev), ps.local_state(), listening, BTreeMap::new(), Vec::new(), 100);
+            let eng = Engine::new(&b.objects, &b.local, &b.world, 100);
+            eng.decide(&me, &device_id(&who), &tunlion_access::Ask::Connect(tunlion_access::Service::Loopback(9090))).0
+        };
+        let alice_only = [Grantee::Device(alice)];
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "the named peer reaches the share");
+        assert!(!reach(&ps, bob), "a member it does not name does not");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &[Grantee::All]).unwrap();
+        assert!(reach(&ps, alice) && reach(&ps, bob), "no --peer shares with every member");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice));
+        assert!(!reach(&ps, bob), "narrowing the share revokes the wider grant");
+
+        assert_eq!(unshare_port_in_store(&mut ps, self_dev, sign, 9090).unwrap(), 1);
+        assert!(!reach(&ps, alice), "unexpose revokes the share");
+
+        share_port_in_store(&mut ps, self_dev, sign, 9090, &alice_only).unwrap();
+        assert!(reach(&ps, alice), "exposing again after unexpose shares again");
+        assert!(!reach(&ps, bob));
     }
 
     #[test]

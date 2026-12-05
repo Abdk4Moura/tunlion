@@ -71,7 +71,9 @@ pub(crate) fn access_inputs_for(
     has_local_user_key: bool,
     now_utc: u64,
 ) -> HostAccess {
-    if filament_peerloop::access_store::PersistentAccessStore::exists(config_dir) {
+    // The same presence test the daemon gates use: any access file at all
+    // means a store, and a store that cannot be read fails closed below.
+    if filament_peerloop::access_store::PersistentAccessStore::has_files(config_dir) {
         return match cache.with_store(config_dir, |ps| {
             let mut local = ps.local_state().clone();
             if local.explicit_only.is_none() && has_local_user_key {
@@ -107,7 +109,6 @@ pub(crate) fn access_inputs_for(
                     store: Some(store),
                     local,
                     now_utc,
-                    ..HostAccess::default()
                 },
             ))
         }) {
@@ -135,26 +136,15 @@ pub(crate) fn access_inputs_for(
             }
         };
     }
+    // No access store: the gate holds no objects and drops what needs a
+    // decision. Nothing is derived from older local state.
     cache.set_cut_snapshot(filament_peerloop::access_store::CutSnapshot::Inactive);
-    let in_fleet = has_local_user_key || crate::identity_flow::local_device_cert().is_some();
-    let explicit_only = match crate::settings::get_str("explicit-only", None).as_deref() {
-        Some("on") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    };
-    HostAccess {
-        in_fleet,
-        owner_device: has_local_user_key,
-        explicit_only,
-        exposed: crate::expose::load().into_iter().map(|b| (b.port, b.peers)).collect(),
-        advertised: advertised_prefixes(),
-        ..HostAccess::default()
-    }
+    HostAccess { self_key, now_utc, ..HostAccess::default() }
 }
 
-/// The inbound gate's inputs from this host: its fleet role, the
-/// `explicit-only` setting, the exposed ports and the advertised prefixes.
-/// Read every few seconds by the daemon, so a change applies without a restart.
+/// The inbound gate's inputs from this host: its verified access store, its
+/// device key and the time. Read every few seconds by the daemon, so a change
+/// applies without a restart.
 pub fn access_inputs() -> HostAccess {
     static ACCESS_CACHE: std::sync::OnceLock<filament_peerloop::access_store::SharedAccessStore> =
         std::sync::OnceLock::new();
@@ -164,12 +154,9 @@ pub fn access_inputs() -> HostAccess {
         crate::identity::UserKey::load(&crate::platform::PlatformKeyStore),
         Ok(Some(_))
     );
-    if filament_peerloop::access_store::PersistentAccessStore::exists(&config_dir) {
-        let self_key = crate::overlay::overlay_pubkey_bytes().ok();
-        let now_utc = crate::identity::now_secs();
-        return access_inputs_for(cache, &config_dir, self_key, has_local_user_key, now_utc);
-    }
-    access_inputs_for(cache, &config_dir, None, has_local_user_key, 0)
+    let self_key = crate::overlay::overlay_pubkey_bytes().ok();
+    let now_utc = crate::identity::now_secs();
+    access_inputs_for(cache, &config_dir, self_key, has_local_user_key, now_utc)
 }
 
 /// This machine's short hostname (MagicDNS, the `init` name suggestion, the
@@ -182,7 +169,7 @@ pub fn hostname() -> String {
 mod tests {
     use super::access_inputs_for;
     use filament_peerloop::access_store::{PersistentAccessStore, SharedAccessStore};
-    use filament_peerloop::l3::gate::{Gate, PeerRelation};
+    use filament_peerloop::l3::gate::Gate;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::net::IpAddr;
@@ -260,7 +247,8 @@ mod tests {
             ps.insert_signed(&sign(Object::Enrol { device: me, until: None })).unwrap();
             ps.insert_signed(&sign(Object::Enrol { device: mem, until: None })).unwrap();
             ps.record_heard(2000).unwrap();
-            // Store without active marker leaves host in inactive fallback mode.
+            // Store files without the active marker are still a store: the
+            // gate reads them (it never falls back to another source).
             assert!(!PersistentAccessStore::exists(&dir.0));
             assert!(PersistentAccessStore::has_files(&dir.0));
             ps.mark_setup_complete_and_activate(&me).unwrap();
@@ -272,7 +260,7 @@ mod tests {
         assert_eq!(host_owner.local.explicit_only, Some(true));
         let g = Gate::new(vec![ip(me_ip)]);
         g.refresh(host_owner, (vec![ip(me_ip)], vec![]), &[ip(me_ip)]);
-        g.peer_up("mem", "member", vec![ip(mem_ip)], PeerRelation::Member, Some(mem));
+        g.peer_up("mem", "member", vec![ip(mem_ip)], Some(mem));
         assert!(!g.inbound("mem", &tcp_v4(mem_ip, 40000, me_ip, 22)));
 
         // When a store is present without self_key, the gate fails closed.

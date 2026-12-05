@@ -89,6 +89,8 @@ pub mod membership;
 pub mod mesh_stub;
 #[cfg(feature = "dispatch")]
 pub mod ports;
+#[cfg(feature = "dispatch")]
+pub mod remember;
 pub mod renewal;
 pub mod report;
 // The decisions are wire-free and also exercised by Conn's minimal-feature
