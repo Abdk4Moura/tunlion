@@ -182,6 +182,10 @@ pub enum Inbound {
 pub struct Ceremony {
     confirmed_fingerprints: Option<(String, String)>,
     temporary: Option<(TemporaryBinding, TemporaryRole)>,
+    /// A temporary host's record of the claimer's SPAKE2 element: the first
+    /// one seen, ordinary or with the purpose. Every later copy must be the
+    /// same element, so one code buys one password guess.
+    claimer_element: Option<Vec<u8>>,
     /// The agreed capability set (relayed in the confirm payload) and its
     /// canonical form (fed to the MAC).
     caps: Vec<String>,
@@ -300,6 +304,7 @@ impl Ceremony {
         Ceremony {
             confirmed_fingerprints: None,
             temporary: None,
+            claimer_element: None,
             caps,
             caps_canon,
             scope,
@@ -495,6 +500,7 @@ impl Ceremony {
         self.secret = None;
         self.confirmed_fingerprints = None;
         self.aborted = None;
+        self.claimer_element = None;
         self.sent_msg = false;
         self.sent_confirm = false;
         self.resend = Resend::default();
@@ -667,11 +673,23 @@ impl Ceremony {
             // claimer re-sends the SAME element with this purpose once it
             // hears ours. Nothing is derived from an ordinary element, so
             // there is still no fallback to a standing pairing.
-            if self.temporary.as_ref().is_some_and(|(_, role)| *role == TemporaryRole::Host)
-                && data["type"].as_str() == Some("pake-msg") && self.k.is_none()
-                && data.get("purpose").is_none() && data.get("access_binding").is_none()
-            {
-                return Inbound::Consumed;
+            if self.temporary.as_ref().is_some_and(|(_, role)| *role == TemporaryRole::Host) {
+                if let Some(element) = data["msg"].as_str().and_then(b64_decode) {
+                    match &self.claimer_element {
+                        Some(seen) if *seen != element => {
+                            self.aborted = Some("a second key-exchange element on one code".into());
+                            self.secret = None;
+                            return Inbound::Abort("a second key-exchange element on one code; temporary access refused".into());
+                        }
+                        Some(_) => {}
+                        None => self.claimer_element = Some(element),
+                    }
+                }
+                if data["type"].as_str() == Some("pake-msg") && self.k.is_none()
+                    && data.get("purpose").is_none() && data.get("access_binding").is_none()
+                {
+                    return Inbound::Consumed;
+                }
             }
             let matches = match &self.temporary {
                 None => data.get("purpose").is_none() && data.get("access_binding").is_none(),
@@ -912,6 +930,23 @@ mod tests {
         assert!(matches!(host.on_signal(&gc, Some(("host-fp", "guest-fp"))), Inbound::Consumed));
         assert!(matches!(guest.on_signal(&hc, Some(("guest-fp", "host-fp"))), Inbound::Consumed));
         assert!(host.secret().is_some() && host.secret() == guest.secret());
+        // One code, one guess: after an ordinary element, a DIFFERENT element
+        // with the purpose is refused; so is a second, different purposeful
+        // element. A copy of the same element is a re-send, never a guess.
+        let other_guest = || Ceremony::new_temporary("wrong guess", "1234", binding.clone(), TemporaryRole::Recipient);
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&other_guest().msg_payload(), None), Inbound::Abort(_)));
+        assert!(!host.has_k() && host.secret().is_none());
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&other_guest().msg_payload(), None), Inbound::Abort(_)));
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        let mut second_plain = other_guest().msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { second_plain.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&second_plain, None), Inbound::Abort(_)));
         let mut other = binding.clone(); other.revision += 1;
         let mut host = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         let recipient = Ceremony::new_temporary("pw", "1234", other, TemporaryRole::Recipient);
