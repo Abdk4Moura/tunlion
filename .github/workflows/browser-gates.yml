@@ -45,327 +45,50 @@ on:
       - "cli/tests/known-device*"
 
 jobs:
-  # Gate 16 of cli/tests/gates.sh: a real Chromium tab consents to remember a
-  # CLI sender and is then found by `send --to` with no code. gates-core runs
-  # gates.sh with SKIP_BROWSER=1, so this gate ran nowhere, and it drove screens
-  # the web app no longer has. It runs here against the CLI main last
-  # published (publish-edge), downloaded and hash-checked, not built: this
-  # workflow does not start for CLI-only changes (scripts/check_ci_paths.py),
-  # and a frontend change is what can break the browser half.
-  known-device:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+  # DIAGNOSTIC (diag/webkit-pair-identity, never merged): pair-identity on
+  # webkit-ipad, 5 rounds alternating main, #999 and #1005 on one runner.
+  webkit-pair-identity:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: The published CLI (no build)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EDGE_RUN: ${{ github.event.workflow_run.id }}
-        run: |
-          set -euo pipefail
-          api="repos/${GITHUB_REPOSITORY}/actions"
-          # The edge build that started this run, else main's latest one.
-          run="${EDGE_RUN:-}"
-          [ -n "$run" ] || run=$(gh api "$api/workflows/publish-edge.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
-          id=$(gh api "$api/runs/${run}/artifacts" --jq '[.artifacts[] | select(.name=="tunlion-edge")][0].id')
-          gh api "$api/artifacts/${id}/zip" > "$RUNNER_TEMP/tunlion.zip"
-          mkdir -p "$RUNNER_TEMP/bin" && unzip -oq "$RUNNER_TEMP/tunlion.zip" -d "$RUNNER_TEMP/bin"
-          ( cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS )
-          chmod +x "$RUNNER_TEMP/bin/tunlion" && "$RUNNER_TEMP/bin/tunlion" --version
-          echo "TUNLION_BIN=$RUNNER_TEMP/bin/tunlion" >> "$GITHUB_ENV"
-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Backend deps
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
-
-      # The backend serves frontend/dist to the tab, so it must signal to its
-      # own origin, not production.
-      - name: Same-origin app
-        working-directory: frontend
-        env:
-          VITE_TUNLION_API: ""
-        run: npm ci --no-audit --no-fund && npm run build
-
-      - name: Playwright for the gate
-        working-directory: cli/tests
-        run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
-
-      - name: known-device (gate 16)
-        env:
-          TUNLION_TEST_VENV: python3
-        run: bash cli/tests/known-device-gates.sh
-
-  gates:
-    # Frontend unit tests: nothing to do for a CLI-only edge build.
-    if: ${{ github.event_name != 'workflow_run' }}
-    runs-on: ubuntu-latest
-    # 40: the same-room pairing gate runs 40 real pairings.
-    timeout-minutes: 40
-    # The Redis registry is the multi-replica path; exercise its atomic Lua
-    # alongside the in-memory registry so the two ownership implementations
-    # cannot silently drift apart.
-    services:
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install frontend deps
-        working-directory: frontend
-        run: npm ci --no-audit --no-fund
-
-      # The pure protocol and state tests (plain node, no browser). wire.test
-      # pins the frame layout to the CLI's; it existed but ran nowhere, which
-      # is how the browser kept a 4-byte header for months after the CLI moved
-      # to 12.
-      - name: Frontend unit tests
-        working-directory: frontend
+      - name: Prepare the three trees
         run: |
           set -e
-          for f in $(find src test -name '*.test.mjs' | sort); do
-            echo "== $f"; node "$f"
+          for t in main:61b74501a1eeb7c24509193d0426d1aa1a98fe3c p999:61eb6750673d45732616670b0de31d8e42ded397 p1005:7930c8d88535505d598b813c67d9d36dba3371a5; do
+            n=${t%%:*}; sha=${t#*:}
+            git fetch --no-tags origin "$sha" || git fetch --no-tags origin work/pq-pairing work/pq-data-gate
+            git worktree add "$RUNNER_TEMP/$n" "$sha"
+            (cd "$RUNNER_TEMP/$n/frontend" && npm ci --no-audit --no-fund >/dev/null && VITE_TUNLION_API= npm run build >/dev/null)
+            echo "$n $(git -C "$RUNNER_TEMP/$n" rev-parse HEAD)"
           done
-
-      # `tunlion dashboard` serves a bundle committed inside the cli crate
-      # (it ships to crates.io with the binary). Rebuild it from source and
-      # fail if the committed copy differs, so the page the CLI serves is
-      # always the page this source describes.
-      - name: Dashboard bundle matches its source
-        working-directory: frontend
+          cd "$RUNNER_TEMP/main/frontend" && npx playwright install --with-deps chromium webkit
+      - name: pair-identity on webkit-ipad, 5 rounds alternating
         run: |
-          set -e
-          node node_modules/.bin/vite build --config vite.dashboard.config.js
-          git diff --exit-code --stat -- ../cli/dashboard-dist || {
-            echo "::error::cli/dashboard-dist is stale: run 'npx vite build --config vite.dashboard.config.js' in frontend/ and commit it"; exit 1; }
-          test -z "$(git status --porcelain -- ../cli/dashboard-dist)"
-
-      - name: Install Chromium and WebKit
-        working-directory: frontend
-        # WebKit is Safari's engine. It is not a physical iPad; the webshell
-        # gate states that boundary and uses an iPad touch viewport/UA.
-        run: npx playwright install --with-deps chromium webkit
-
-      # The dashboard's screens against a stand-in API (the real daemon is
-      # covered by cli/tests/dashboard-gates.sh and the lab run).
-      - name: dashboard-ui
-        run: node frontend/tests/dashboard-ui.spec.cjs
-
-      # macOS and Windows hand the dashboard link to the browser in an
-      # owner-only redirect page (api_types::redirect_page, pinned to this
-      # fixture): opened from file://, it must reach the link, fragment intact.
-      - name: dashboard-redirect
-        run: node frontend/tests/dashboard-redirect.spec.cjs
-
-      # The tray body a desktop shell shows from its icon. Built to its own
-      # directory (not into the CLI), then driven at popover size.
-      - name: tray-ui
-        run: |
-          set -e
-          (cd frontend && node node_modules/.bin/vite build --config vite.tray.config.js)
-          node frontend/tests/tray-ui.spec.cjs
-
-      # pake-ux drives the real backend, so it needs the Python side present.
-      # Versions match capability-ci.yml so the two jobs cannot drift apart.
-      - name: Install backend deps
-        run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0 redis==8.1.0
-
-      # pake-ux asserts the built app talks to its own origin, so the dist must
-      # be built WITHOUT a production API base. The gate checks this and says so.
-      - name: Build a same-origin dist
-        working-directory: frontend
-        env:
-          VITE_TUNLION_API: ""
-        run: npm run build
-
-      - name: relay-honesty
-        run: node frontend/tests/relay-honesty.spec.cjs
-
-      # Web-shell readiness: the browser must announce direct:false BEFORE any
-      # SDP. Without it a direct-first CLI waits out its QUIC budget and the
-      # web client sits on "connecting". The Rust unit test covers the cancel.
-      - name: transport-hint
-        run: node frontend/tests/transport-hint.spec.cjs
-
-      - name: pake-ux
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/pake-ux.spec.cjs
-
-      # The new screens: one code box (Receive first), buttons only for access
-      # held, keyboard reach and focus rings, the phone full-bleed shell, and a
-      # code in the link's #fragment. Harness for the screens, the real built
-      # app for the fragment.
-      - name: browser-ui
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/browser-ui.spec.cjs
-
-      # The local device name and connected peer name are visible, a chosen
-      # name replaces the generated default, and a superseded tab explains
-      # itself without a reset/clear-data instruction. Chromium + WebKit iPad.
-      - name: peer-identity
-        run: node frontend/tests/peer-identity.spec.cjs
-
-      # Generation-safe reload: a normal reload supersedes the old signaling
-      # session, a late close from that generation is ignored, two tabs for one
-      # device resolve to one live session, and rename relabels the same sid.
-      # Real Flask relay + Chromium and WebKit iPad (each in its own process).
-      - name: peer-reload
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/peer-reload.spec.cjs
-
-      # Peer detection does not wait on a fixed bound: a page behind a held
-      # websocket still sees its peer inside the old 4 s connect bound, and a
-      # reload never shows the other peer a leave + rejoin for the new session.
-      - name: fast-detect
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/fast-detect.spec.cjs
-
-      # A closed tab leaves the other peers' rosters at once on both socket.io
-      # transports, through its own pagehide close rather than the ping
-      # timeout, and a page restored from bfcache comes back on both: it used
-      # to suspend itself on the relay's echo of its own close (websocket) or
-      # keep a long-poll transport wedged by engine.io-client's pagehide abort
-      # (polling).
-      - name: closed-tab
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/closed-tab.spec.cjs
-
-      # A polling page that dies without pagehide (killed renderer, closed
-      # context with its beacon refused) leaves the other peer within seconds
-      # through the relay's polling liveness rule, under production's 25/60
-      # ping; a throttled, hidden, high-latency polling page never drops; and
-      # offline flaps come back. Production's async server (eventlet).
-      - name: polling-liveness
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/polling-liveness.spec.cjs
-
-      # Identity is the pairing secret, never the name. Old storage with one
-      # petname over two secrets keeps both devices (the newest keeps the
-      # name, the older one reads "<name> 2"), only same-secret copies
-      # collapse, the live secret's row is online, a rename onto a taken name
-      # is refused, and Forget removes only the chosen record.
-      # Real Flask relay + Chromium and WebKit iPad.
-      - name: known-device dedupe
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/known-devices-dedupe.spec.cjs
-
-      # A real pairing next to a different remembered device of the same name:
-      # the new one is stored as "<name> 2" (the old one was deleted), a
-      # one-sided Remember reads online with "not remembered on their side"
-      # (it read offline), and renames are by record. Chromium + WebKit iPad.
-      - name: pair identity
-        env:
-          TUNLION_TEST_VENV: python3
-        run: node frontend/tests/pair-identity.spec.cjs
-
-      # Pairing two browsers already in one room (same network), by a typed
-      # code and by a #code link, 10 runs each per engine, zero failures: the
-      # claimer's no-op rejoin aborted the creator's ceremony 3 runs in 4.
-      - name: same-room pairing
-        env:
-          TUNLION_TEST_VENV: python3
-          PSR_RUNS: "10"
-        run: node frontend/tests/pair-same-room.spec.cjs
-
-      # The relay's generation/rename/close semantics, independent of a browser.
-      - name: backend session generation
-        run: python -m unittest backend.tests.test_session_generation
-
-      - name: backend session generation (Redis parity)
-        env:
-          FIL_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: python -m unittest backend.tests.test_session_generation_redis
-
-      # A second join to the room a sid already holds re-sends the roster and
-      # does not tell the room the device left and came back.
-      - name: backend duplicate join is idempotent
-        run: python -m unittest backend.tests.test_join_idempotent
-
-      - name: backend polling liveness
-        run: python -m unittest backend.tests.test_poll_liveness
-
-      - name: backend session close HTTP
-        run: python -m unittest backend.tests.test_session_close_http
-
-      - name: backend health HTTP
-        run: python -m unittest backend.tests.test_health_http
-
-      - name: backend rate limiter (Mem + Redis)
-        env:
-          FIL_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: python -m unittest backend.tests.test_ratelimit
-
-      # The shell outlives its link: a reattach sends resume_from (exactly the
-      # bytes the terminal showed), the bar says reconnecting while the link is
-      # down, and no line arrives twice or goes missing. Fake device session that
-      # replays like the CLI acceptor.
-      - name: pty-reattach
-        run: node frontend/tests/pty-reattach.spec.cjs
-
-      # Touch scrolling is mode-aware: ordinary shells scroll local history,
-      # mouse-reporting TUIs (including partial ones still in the normal buffer)
-      # get xterm-encoded wheel reports at the touched cell, and the alternate
-      # screen without mouse reporting uses xterm's cursor-key fallback. Also
-      # gates taps/horizontal/multi-touch and the mobile IME path.
-      - name: webshell-scroll (Chromium)
-        run: node frontend/tests/webshell-scroll.spec.cjs
-
-      # Same spec, Safari's engine, iPad touch viewport/user-agent. The spec
-      # fails honestly if WebKit offers no synthetic Touch/TouchEvent API; it
-      # never rewrites a touch gesture as a mouse/key gesture to go green.
-      - name: webshell-scroll (WebKit / iPad)
-        env:
-          WEBSHELL_BROWSER: webkit
-        run: node frontend/tests/webshell-scroll.spec.cjs
-
-      # Screenshots are the evidence a browser actually rendered, rather than the
-      # harness reporting on itself. Keep them when a gate fails.
-      #
-      # Two settings here are load-bearing and both defaults are wrong for this.
-      #
-      # upload-artifact skips hidden files by DEFAULT, and `.relay-shots` is a
-      # dotted directory, so it was skipped even with the path named exactly.
-      # Measured twice: the gate logged both screenshots, the step went green,
-      # and the run produced no artifact at all. `include-hidden-files` is what
-      # actually fixes it; naming the path was not enough.
-      #
-      # And `if-no-files-found` must be `error`. Whatever the reason an upload
-      # ends up empty, a step that reports success while uploading nothing turns
-      # the absence of evidence into the appearance of it. These screenshots are
-      # the only proof a browser rendered rather than the harness reporting on
-      # itself, so their absence should be loud.
-      - name: Upload screenshots
+          set +e
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          for i in 1 2 3 4 5; do
+            for n in main p999 p1005; do
+              s=$(date +%s.%N)
+              (cd "$RUNNER_TEMP/$n" && TUNLION_TEST_VENV=python3 PID_ENGINES=webkit-ipad timeout 600 node frontend/tests/pair-identity.spec.cjs) > "$O/$n-$i.log" 2>&1
+              rc=$?; t=$(awk "BEGIN{printf \"%.1f\", $(date +%s.%N) - $s}")
+              echo "TALLY $n round=$i rc=$rc ${t}s" | tee -a "$O/tally.txt"
+              [ $rc -eq 0 ] || grep -E "FAIL|Timeout" "$O/$n-$i.log" | head -3
+            done
+          done
+          echo "== totals"; for n in main p999 p1005; do echo "$n fail=$(grep -c "TALLY $n .* rc=[1-9]" "$O/tally.txt")/5"; done | tee -a "$O/tally.txt"
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: browser-gate-screenshots
-          path: frontend/tests/.relay-shots/
-          include-hidden-files: true
-          if-no-files-found: error
+          name: webkit-pair-identity
+          path: ${{ runner.temp }}/out
