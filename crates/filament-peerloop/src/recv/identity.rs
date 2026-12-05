@@ -1379,6 +1379,29 @@ mod tests {
             assert_eq!(proven_as(&conn), Some(paired.1.device_pub));
         }
 
+        /// The record is read at each proof, never the key the link carries:
+        /// once the record holds another key (paired again), a proof of the
+        /// key the link was named with is refused and the record's new key
+        /// proves.
+        #[tokio::test]
+        async fn a_proof_is_checked_against_the_record_as_it_is_now() {
+            let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+            let before = device(22, &owner);
+            let now = device(23, &owner);
+            let rig = Rig::new(line!(), Some(&before.1));
+            let (mut conn, _far) = rig.link().await;
+            Rig::pair_proof(&mut conn);
+            assert_eq!(conn.link(PID).unwrap().identity_device_pub, Some(before.1.device_pub));
+            rig.svc
+                .store()
+                .devices_upsert_atomic(NAME, None, Some(&now.1), None, None, None, None, true)
+                .unwrap();
+            assert!(!rig.prove(&mut conn, &before), "the key the link was named with, after the record moved on");
+            assert_ne!(proven_as(&conn), Some(before.1.device_pub));
+            assert!(rig.prove(&mut conn, &now), "the record's key now");
+            assert_eq!(proven_as(&conn), Some(now.1.device_pub));
+        }
+
         #[tokio::test]
         async fn a_named_link_whose_record_holds_no_key_takes_none_from_a_proof() {
             let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
