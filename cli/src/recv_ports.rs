@@ -294,13 +294,8 @@ impl RecvIdentity for CliRecv {
         self.identity()
             .verify_identity_expose(conn, pid, v, identity_nonces, link_fps)
     }
-    fn record_exposed_identity(
-        &self,
-        pid: &str,
-        petname: &str,
-        cert: &identity::DeviceCert,
-    ) -> ExposeRecord {
-        self.identity().record_exposed_identity(pid, petname, cert)
+    fn record_exposed_identity(&self, pid: &str, cert: &identity::DeviceCert) -> ExposeRecord {
+        self.identity().record_exposed_identity(pid, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &identity::DeviceCert) -> Result<()> {
         self.identity()
@@ -455,6 +450,9 @@ impl RecvStore for CliRecv {
     fn devices_store(&self, name: &str, secret: &str) -> Result<String> {
         crate::device_view::devices_store(name, secret)
     }
+    fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &identity::DeviceCert) -> Result<()> {
+        crate::devices_store::store().devices_set_remembered_cert(name, secret, cert)
+    }
     fn devices_store_new(
         &self,
         name: &str,
@@ -564,33 +562,21 @@ impl RecvServers for CliRecv {
         v: &Value,
         parked: &mut Vec<ParkedOpen>,
     ) {
-        #[cfg(feature = "ssh-sign")]
-        filament_peerloop::ssh_ca::handle_ssh_sign(
-            &crate::ssh_ca::CliSshCaHost,
-            conn,
-            pid,
-            t,
-            v,
-            parked,
-        )
-        .await;
-        #[cfg(not(feature = "ssh-sign"))]
+        let _ = (conn, parked);
+        // tunlion no longer issues ssh certificates: they only worked once the
+        // device's sshd trusted tunlion's CA, and tunlion no longer writes that
+        // trust. Refuse a well-formed L2 sid by name so the initiator reports
+        // it instead of timing out.
+        if let Some(sid) = filament_peerloop::l2::wire_sid(v)
+            .filter(|sid| filament_peerloop::l2::is_l2_sid(*sid))
         {
-            let _ = (conn, parked);
-            // The wire vocabulary is common; the signer is not compiled in this
-            // reduced profile. Refuse a well-formed L2 sid by name so the
-            // initiator reports a build limitation instead of timing out.
-            if let Some(sid) = filament_peerloop::l2::wire_sid(v)
-                .filter(|sid| filament_peerloop::l2::is_l2_sid(*sid))
-            {
-                let _ = t
-                    .send_control(&json!({
-                        "type": "l2-close",
-                        "sid": sid,
-                        "err": "ssh certificate signing is not available in this build",
-                    }))
-                    .await;
-            }
+            let _ = t
+                .send_control(&json!({
+                    "type": "l2-close",
+                    "sid": sid,
+                    "err": "ssh certificate signing was removed; use `tunlion shell <device>`",
+                }))
+                .await;
         }
     }
 
@@ -790,17 +776,6 @@ impl RecvDaemon for CliRecv {
     }
     fn subnet_enable(&mut self, ifname: &str, prefixes: &[String], snat: bool) -> Result<()> {
         crate::subnet_forward::enable(ifname, prefixes, snat).map(|_| ())
-    }
-    fn configure_sshd_overlay(&mut self, v6: &str, v4: &str) -> Result<()> {
-        #[cfg(feature = "ssh-server")]
-        {
-            crate::sshd::configure_sshd_overlay(v6, v4)
-        }
-        #[cfg(not(feature = "ssh-server"))]
-        {
-            let _ = (v6, v4);
-            anyhow::bail!("sshd configuration is not available in this build")
-        }
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()

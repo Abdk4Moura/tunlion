@@ -98,13 +98,13 @@ pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
 pub(crate) async fn async_main() -> Result<()> {
-    // Pick ring explicitly before anything touches TLS. Kept UNCONDITIONAL on
-    // purpose: skipping it for local-only commands was tried and measured at
-    // exactly zero (6.7ms either way), so the conditional bought nothing and
-    // would have put a branch in front of crypto initialisation for free.
-    // Transport HTTP and filament-signal now build explicit ring TLS configs;
-    // this remains for unrelated CLI dependencies (see #506).
-    rustls::crypto::ring::default_provider()
+    // Pick the provider explicitly before anything touches TLS: ring with the
+    // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
+    // clients use. Kept UNCONDITIONAL on purpose: skipping it for local-only
+    // commands was tried and measured at exactly zero (6.7ms either way).
+    // Transport HTTP, filament-signal and the QUIC links build explicit TLS
+    // configs; this remains for unrelated CLI dependencies (see #506).
+    filament_signal::hybrid_kx::server_provider()
         .install_default()
         .ok();
     // Install shared diagnostics and descriptive probes only. Configuration,
@@ -527,26 +527,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 no_background,
             )
             .await;
-            // Mint the SSH CA key idempotently. Warn-only: init must not
-            // fail for an SSH-CA nicety, and signing fails closed later
-            // with a clear error until ssh-keygen succeeds.
-            if out.is_ok() {
-                if let Err(e) = crate::ssh_ca::ensure_ca_key(&crate::settings::config_dir()).await
-                {
-                    // The CA is an optional nicety. A non-interactive init (a
-                    // script, a CI box, a phone) must not print a cosmetic
-                    // "ssh-keygen program not found" warning after succeeding;
-                    // keep it as a debug line and let `shell --ssh` fail closed
-                    // with the real reason if anyone asks for a certificate.
-                    if ui_caps.interactive {
-                        crate::ui::say(&format!(
-                            "ssh CA not provisioned ({e}); `shell --ssh` signing will refuse until ssh-keygen succeeds (re-run init)"
-                        ));
-                    } else {
-                        crate::ui::debug(&format!("ssh CA not provisioned ({e})"));
-                    }
-                }
-            }
             out
         }
         Cmd::Setup {
@@ -650,40 +630,45 @@ pub(crate) async fn async_main() -> Result<()> {
                 .await
             };
             if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
-                let answered = crate::shared_defs::REMEMBER_ANSWERED.load(std::sync::atomic::Ordering::Relaxed);
-                let mut stored = crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed);
-                // Fail closed: kept by both, but the receiver never proved its
-                // device key, so no introduction was recorded. Undo our half.
-                if stored && answered && !crate::shared_defs::REMEMBER_INTRODUCED.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Some(as_name) = crate::shared_defs::REMEMBER_STORED_AS.lock().ok().and_then(|g| g.clone()) {
-                        let _ = crate::devices_store::store().devices_remove(&as_name);
-                    }
-                    ui::caution(
-                        "not remembered: the receiver did not prove its device key, so this device recorded no introduction and kept nothing",
-                        None,
-                        &[],
-                    );
-                    stored = false;
-                    let _ = stored;
-                }
+                use crate::shared_defs::RememberEnd;
+                use std::sync::atomic::Ordering::Relaxed;
+                let end = crate::shared_defs::remember_end(
+                    crate::shared_defs::REMEMBER_STORED.load(Relaxed),
+                    crate::shared_defs::REMEMBER_ANSWERED.load(Relaxed),
+                    crate::shared_defs::REMEMBER_INTRODUCED.load(Relaxed),
+                );
+                let stored_as = || crate::shared_defs::REMEMBER_STORED_AS.lock().ok().and_then(|g| g.clone());
                 // The true final outcome only. "remembered this device as"
                 // is no longer printed before the receiver answers, so a
                 // decline ("declined to be remembered, nothing stored") is
                 // never contradicted; this adds only what to do about it.
-                if !stored {
-                    ui::caution(
+                match end {
+                    RememberEnd::Kept => {}
+                    RememberEnd::Undo => {
+                        if let Some(as_name) = stored_as() {
+                            let _ = crate::devices_store::store().devices_remove(&as_name);
+                        }
+                        ui::caution(
+                            "not remembered: the receiver did not prove its device key on this link, so this device recorded no introduction and kept nothing",
+                            None,
+                            &[],
+                        );
+                    }
+                    RememberEnd::NotStored => ui::caution(
                         &crate::shared_defs::remember_not_stored_msg(r, true, crate::identity_flow::has_identity()),
                         None,
                         &[],
-                    );
-                } else if stored && !answered {
-                    // Kept our half; the receiver never said either way.
-                    let as_name = crate::shared_defs::REMEMBER_STORED_AS
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .unwrap_or_else(|| r.to_string());
-                    ui::say(&crate::shared_defs::remember_stored_msg(&as_name));
+                    ),
+                    RememberEnd::Unanswered => {
+                        if let Some(as_name) = stored_as() {
+                            let _ = crate::devices_store::store().devices_remove(&as_name);
+                        }
+                        ui::caution(
+                            &format!("not remembered: the receiver did not answer the offer to remember it as '{r}', so this device kept nothing"),
+                            None,
+                            &[],
+                        );
+                    }
                 }
             }
             // Both ends keep a structured history; this is the sender's half.
@@ -808,9 +793,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
             }
             let Some(name) = value else {
-                match crate::l3::mesh_name() {
-                    Some(m) => crate::outln!("{m}"),
-                    None => ui::say("no mesh name yet: `tunlion set mesh-name <name>` (devices answer as <device>.<name>)"),
+                match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
+                    (Some(m), _) => crate::outln!("{m}"),
+                    (None, Some(label)) => ui::say(&format!(
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
+                    )),
+                    (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
                 return Ok(());
             };
@@ -1175,28 +1163,6 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             // Flags win; otherwise fall back to persistent settings.
             let shell_user = shell_user.or_else(|| settings::get_str("shell-user", None));
-            // No build installs a per-device ssh key: login is by a certificate
-            // the engine bounds. Any block an older build wrote is a login no
-            // grant bounds, so it goes before this daemon serves anything.
-            match crate::sshkeys::remove_device_blocks() {
-                Ok(gone) if !gone.is_empty() => crate::ui::say(&format!(
-                    "  removed {} ssh key block(s) that an older build wrote: {}",
-                    gone.len(),
-                    gone.join(", ")
-                )),
-                Ok(_) => {}
-                Err(e) => crate::ui::critical(&format!("  could not remove old ssh key blocks: {e}")),
-            }
-            // Arm SSH-CA sshd trust (best-effort, loud) when this device's
-            // store holds a shell grant on it: a device the engine allows a
-            // shell needs the CA lines + principals entry before cert logins
-            // can land. Never fails the command.
-            #[cfg(feature = "ssh-server")]
-            if crate::overlay::overlay_pubkey_bytes().is_ok_and(|me| {
-                filament_peerloop::access_gate::may_serve_shells(&settings::config_dir(), me)
-            }) {
-                crate::sshd::arm_ssh_ca_for_serving().await;
-            }
             let daemon = up_daemon.unwrap_or_default();
             // The environment no longer holds the key: main_inner took it
             // before the runtime started (authkey::take_from_env_before_threads).
@@ -1243,6 +1209,10 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
             crate::platform::network_helper_remove(&ui_caps)?;
+            // Device names: what outlives the daemon goes with the autostart.
+            if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
+                crate::ui::say(&format!("  device names are still registered with the system: {e}"));
+            }
             crate::ui::say("  autostart removed");
             Ok(())
         }

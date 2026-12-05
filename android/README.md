@@ -33,7 +33,7 @@ every Gradle source set, and are not compiled or run. The app packages no CLI
 executable and never starts a subprocess; the app workflow rejects an APK that
 contains `libtunlion_cli.so` or an executable `assets/` payload.
 
-The `Android app` workflow builds both `libtunlion_core.so` ABIs and generates
+The `Android` workflow (`.github/workflows/android.yml`) builds both `libtunlion_core.so` ABIs and generates
 Kotlin bindings from the same checkout. JNA uses the Android AAR so native
 dispatch is packaged. The APK, instrumentation APK, source head and SHA256
 manifest are separate artifacts. Source-only edits do not constitute a build

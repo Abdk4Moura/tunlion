@@ -89,15 +89,13 @@ that document spells out the carve-out from the file-transfer hard rule
 that `TUNLION_L2` does *not* also imply a direct default for plain
 `tunlion send`.
 
-The seamless `tunlion ssh` flow bootstraps over the trusted channel first
-(pin host keys, install the managed pubkey under `# BEGIN/END
-tunlion-managed <device>` in the acceptor's `authorized_keys`) and then
-hands off to the user's real `ssh` binary, pointed exclusively at
-tunlion-managed material under `$TUNLION_CONFIG_DIR/ssh/`. The acceptor
-returns the login it installed the key into, the initiator pins its real
-host public keys, and the ssh process itself never sees a key prompt or a
-host-key prompt. The full design is in
-[`design-seamless-ssh.md`](design-seamless-ssh.md).
+The `tunlion shell --ssh` flow bootstraps over the trusted channel first
+(the acceptor reports its host public keys and serving login; nothing is
+written on it) and then hands off to the user's own `ssh` binary, with the
+user's own keys, agent and `~/.ssh/config`. The initiator pins the host keys
+in `$TUNLION_CONFIG_DIR/ssh/known_hosts`, so there is no host-key prompt.
+tunlion never writes to `authorized_keys`, `sshd_config` or anything under
+`/etc/ssh`, so the user's key must already be authorized on the device.
 
 ## Warm-link reuse
 

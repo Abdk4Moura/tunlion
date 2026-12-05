@@ -45,14 +45,13 @@ Or via a package manager:
 | Manager | Command |
 |---|---|
 | **Homebrew** (macOS / Linux) | `brew install abdk4moura/tap/tunlion` |
-| **Cargo** (crates.io, builds from source) | `cargo install --locked tunlion` |
 | **npm** (Node) | `npm i -g tunlion` |
 
 Homebrew and npm install `tl` too. Homebrew reports a link conflict and leaves
 an existing `tl` in its bin directory in place; npm writes both shims into its
 global prefix and can replace an existing `tl` there. Only the curl/PowerShell
-installers check your `PATH` and leave a pre-existing `tl` untouched. Cargo and
-winget expose only `tunlion`: winget can carry several portable aliases, but a
+installers check your `PATH` and leave a pre-existing `tl` untouched. winget
+exposes only `tunlion`: winget can carry several portable aliases, but a
 `.cmd` cannot be a portable nested file, so `tl` comes from the Windows release
 ZIP or PowerShell installer instead.
 

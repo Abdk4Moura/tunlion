@@ -1,12 +1,12 @@
 # Design: seamless `tunlion ssh <peer>` — zero-setup shell over the trusted channel
 
-Status: SUPERSEDED in part. The per-device key install below (the
-`pubkey` in `shell-bootstrap` and the `# BEGIN/END tunlion-managed <device>`
-authorized_keys block) is deleted. The bootstrap returns host keys only, and
-every login presents a short-lived certificate the peer signs after asking its
-access engine, bounded by the grant's end (CONTRACT.md, "Access decisions").
-`up` removes any per-device block an older build wrote. Host-key pinning and
-the private known_hosts below still hold. Owner: transport.
+Status: SUPERSEDED. tunlion no longer writes to the system ssh setup: no
+managed `authorized_keys` block, no CA trust line, no `sshd_config` edit, no
+sshd reload. `tunlion shell --ssh` now runs the user's own ssh client with the
+user's own keys over the tunnel; the bootstrap only pins the device's host
+keys in tunlion's own known_hosts. For a shell that needs no ssh setup, use
+`tunlion shell <device>` (tunlion's own PTY) or the browser shell. The rest of
+this document is kept as the record of the earlier design. Owner: transport.
 Companion to: `docs/L1-pake-protocol.md` (caps model), `docs/L2-tunnel-design.md`
 (the netcat/forward/ssh tunnel), `docs/design-direct-cli-transport.md` (rung-1
 direct QUIC).

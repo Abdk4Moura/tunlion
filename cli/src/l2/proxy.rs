@@ -478,9 +478,10 @@ async fn handle_http(
         // proxy (which they can, via the Basic prompt) comes first.
         // Bare names and `<device>.<mesh name>` go to the proxy, which dials
         // anything that is not a device directly.
-        let mesh_clause = crate::l3::mesh_name()
+        let mesh_clause: String = crate::l3::mesh_names()
+            .iter()
             .map(|m| format!(" || dnsDomainIs(host, \".{m}\")"))
-            .unwrap_or_default();
+            .collect();
         let pac = format!(
             r#"function FindProxyForURL(url, host) {{
     if (isPlainHostName(host){mesh_clause}) {{
@@ -680,9 +681,9 @@ fn access_member_for(peer: &str) -> Option<[u8; 32]> {
 /// The device label a proxied host names, when it is one: `<label>.<mesh>`,
 /// or a bare label. Pure. Whether a bare label is a device, and not a real
 /// host, is the caller's question.
-pub(crate) fn device_label(host: &str, mesh: Option<&str>) -> Option<(String, bool)> {
+pub(crate) fn device_label(host: &str, meshes: &[String]) -> Option<(String, bool)> {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if let Some(label) = mesh.and_then(|m| host.strip_suffix(&format!(".{m}"))) {
+    if let Some(label) = meshes.iter().find_map(|m| host.strip_suffix(&format!(".{m}"))) {
         return (!label.is_empty() && !label.contains('.')).then(|| (label.to_string(), false));
     }
     (!host.is_empty() && !host.contains('.') && host.parse::<std::net::IpAddr>().is_err()).then_some((host, true))
@@ -702,7 +703,7 @@ pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
 /// `<label>.<mesh name>` host is always a device name; a bare label is one only
 /// when it names a known device and resolves nowhere outside the overlay.
 async fn mesh_peer_for(host: &str) -> Option<String> {
-    let (label, bare) = device_label(host, crate::l3::mesh_name().as_deref())?;
+    let (label, bare) = device_label(host, &crate::l3::mesh_names())?;
     if !bare {
         return Some(label);
     }
@@ -1104,16 +1105,16 @@ mod proxy_auth_tests {
     #[test]
     fn proxied_hosts_that_name_devices() {
         use super::{bare_name_is_ours, device_label};
-        assert_eq!(device_label("dovm.home", Some("home")), Some(("dovm".into(), false)));
-        assert_eq!(device_label("DOVM.Home.", Some("home")), Some(("dovm".into(), false)));
-        assert_eq!(device_label("dovm", Some("home")), Some(("dovm".into(), true)));
-        assert_eq!(device_label("dovm", None), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dovm.home", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("DOVM.Home.", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("dovm", &["home".to_string()]), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dovm", &[]), Some(("dovm".into(), true)));
         // Other suffixes, the retired fixed suffix, and addresses are not devices.
-        assert_eq!(device_label("dovm.mesh", Some("home")), None);
-        assert_eq!(device_label("example.com", Some("home")), None);
-        assert_eq!(device_label("a.dovm.home", Some("home")), None);
-        assert_eq!(device_label("10.0.0.1", None), None);
-        assert_eq!(device_label(".home", Some("home")), None);
+        assert_eq!(device_label("dovm.mesh", &["home".to_string()]), None);
+        assert_eq!(device_label("example.com", &["home".to_string()]), None);
+        assert_eq!(device_label("a.dovm.home", &["home".to_string()]), None);
+        assert_eq!(device_label("10.0.0.1", &[]), None);
+        assert_eq!(device_label(".home", &["home".to_string()]), None);
         // A bare name is ours only when it resolves to nothing, or to overlay
         // addresses alone (the responder answering for the device).
         let overlay: std::net::IpAddr = "fdf1:1af7:c30d:1::5".parse().unwrap();

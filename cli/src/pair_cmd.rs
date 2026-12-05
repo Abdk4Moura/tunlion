@@ -299,6 +299,26 @@ pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = 24 * 3600;
 /// made under it, for `ttl` seconds (`--expires`) or the default lifetime.
 /// Returns when they end (UTC seconds). Creates the store when
 /// this device has none: an introduction needs one, and holds no mesh.
+/// The peer certificate a pairing records: the one it showed, unless this side
+/// certified the peer during the ceremony and what it showed is only its
+/// self-certificate. Then the record is the issued certificate (the branch
+/// for no shown certificate writes it, with its bound). Pure.
+fn cert_to_record(shown: Option<identity::DeviceCert>, issued_here: bool) -> Option<identity::DeviceCert> {
+    shown.filter(|c| !(issued_here && c.is_self_cert()))
+}
+
+/// The certificate this device shows in a pairing's identity exchange: its
+/// owner's (or joined) certificate, else a self-certificate for its device
+/// key. A device with no owner still names the key a pairing introduces (the
+/// exchange is bound to the pairing code's key), as a browser does; a
+/// self-certificate names that key and nothing more.
+fn expose_cert() -> Option<identity::DeviceCert> {
+    local_device_cert().or_else(|| {
+        let kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().ok()?;
+        identity::DeviceCert::self_certify(&kp, identity::now_secs(), filament_peerloop::recv::identity::SELF_CERT_TTL_SECS).ok()
+    })
+}
+
 pub(crate) fn introduce_paired(subject: &[u8; 32], allowed: &[String], browser: bool, ttl: Option<u64>) -> Result<u64> {
     let ident = crate::overlay::load_identity().context("this device's key")?;
     let self_key = ident.public_key_bytes();
@@ -1424,7 +1444,7 @@ async fn pair_with_purpose(
     };
     // Say in our PAKE payloads whether we will send a certificate, so a peer
     // that acknowledges identity-expose knows to wait for it.
-    let exposes_at_start = temporary.is_none() && local_device_cert().is_some();
+    let exposes_at_start = temporary.is_none() && expose_cert().is_some();
     cer.set_exposes(exposes_at_start);
     if exposes_at_start {
         expose_x.promise();
@@ -1681,6 +1701,10 @@ async fn pair_with_purpose(
                         if same_person {
                             ui::say(&fleet_ui::pair_ui::render_same_person_banner(&n));
                         }
+                        // A device this side certified in this ceremony is
+                        // recorded with the certificate it was issued (and an
+                        // `--expires` bound), not the self-certificate it showed.
+                        peer_identity_cert = cert_to_record(peer_identity_cert, issued_cert.is_some());
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
                             let p = devices_path();
@@ -2031,7 +2055,7 @@ async fn pair_with_purpose(
                 && !expose_x.offered()
                 && (exposes_at_start || !cer.peer_acks_expose())
             {
-                if let (Some(local_cert), Some(k)) = (local_device_cert(), cer.k()) {
+                if let (Some(local_cert), Some(k)) = (expose_cert(), cer.k()) {
                     let fps = match conn.link(&pid) {
                         Some(l) => match &l.peer {
                             Some(p) => p.fingerprints().await,
@@ -3579,6 +3603,21 @@ mod identity_expose_tests {
 #[cfg(test)]
 mod browser_key_tests {
     use super::*;
+
+    /// `add` enrolling a device with no owner records the certificate it
+    /// issued (and its `--expires` bound), not the self-certificate the device
+    /// showed; any other pairing records what the peer showed.
+    #[test]
+    fn an_enrolled_device_is_recorded_with_the_issued_certificate() {
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
+        let shown = identity::DeviceCert::self_certify(&kp, identity::now_secs(), 3600).unwrap();
+        assert!(super::cert_to_record(Some(shown.clone()), true).is_none(), "the issued certificate is recorded");
+        assert!(super::cert_to_record(Some(shown.clone()), false).is_some(), "an ordinary pairing records it");
+        let owner = identity::UserKey::from_seed(&[5u8; 32]).unwrap();
+        let owned = identity::DeviceCert::certify(&owner, [6u8; 32], identity::now_secs(), 3600).unwrap();
+        assert!(super::cert_to_record(Some(owned), true).is_some(), "an owner's certificate is never dropped");
+        assert!(super::cert_to_record(None, true).is_none());
+    }
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     const VECTOR: &str = include_str!("../../proofs/browser_key_vectors.json");

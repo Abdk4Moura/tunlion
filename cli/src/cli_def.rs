@@ -27,7 +27,7 @@ COMMANDS
   Share
     send <file>            send files (mints a one-time code, or --to <device>)
     receive [code]         receive from a code or your nearby network
-    shell <device>         open a shell on a device (native PTY; --ssh for real ssh)
+    shell <device>         open a shell on a device (native PTY; --ssh for your own ssh)
     exec <device> [--] cmd run a command on a device (argv crosses exactly)
     sync <dir> <device>:<dir>  update a directory on a device (one-way; only changes move)
     reach <device>         check if a device is reachable (direct/relay + rtt)
@@ -1031,8 +1031,8 @@ pub(crate) enum Cmd {
     },
     /// Sync files to/from a peer via rsync over the mesh.
     ///
-    /// Requires rsync on both ends. Uses `tunlion shell --ssh` as the remote shell,
-    /// so the same transport and bootstrap logic applies.
+    /// Requires rsync on both ends. Uses your own ssh client over the tunnel, as
+    /// `tunlion shell --ssh` does, so your key must be authorized on the device.
     #[command(hide = true)]
     Backup {
         /// Known device (petname) to back up from/to
@@ -1114,8 +1114,11 @@ pub(crate) enum Cmd {
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
     /// shell there (owner devices are closed to shell unless opened locally).
-    /// With `--ssh`: runs your real ssh over the data channel via ProxyCommand
-    /// (reuses your keys, known_hosts, and ~/.ssh/config).
+    /// With `--ssh`: runs your own ssh client over the data channel via
+    /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
+    /// nothing on the device (no key, no sshd change), so your key must
+    /// already be authorized there. Host keys are fetched over tunlion and
+    /// pinned in tunlion's own known_hosts.
     ///
     /// Closing the terminal ends the remote shell. A dropped connection keeps
     /// it for up to 10 minutes and the client reattaches. To keep a shell
@@ -1125,7 +1128,7 @@ pub(crate) enum Cmd {
     Shell {
         /// Known device (petname) to open a shell on
         peer: Option<String>,
-        /// Use real ssh (ProxyCommand over tunlion) instead of the native PTY
+        /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
         #[arg(long, hide = true)]
         ssh: bool,
         /// If refused, ask the device's owner for shell access and wait up to
@@ -1154,10 +1157,8 @@ pub(crate) enum Cmd {
     /// Wipe this machine's tunlion state (clean slate). DESTRUCTIVE.
     ///
     /// Removes the local identity + overlay keys, the paired-device store, the
-    /// capability store, pending consent requests, and the managed ssh material
-    /// (private key, known_hosts, bootstrap cache), and strips the
-    /// tunlion-managed blocks it installed in ~/.ssh/authorized_keys. Your own
-    /// ssh keys and any non-tunlion lines in authorized_keys are left untouched.
+    /// capability store, pending consent requests, and tunlion's ssh host-key
+    /// pins and bootstrap cache. ~/.ssh and /etc/ssh are never touched.
     /// Stop the daemon first (`tunlion down`); reset refuses while it runs.
     ///
     /// Pass the global `-y`/`--yes` to skip the confirmation prompt (required

@@ -1247,6 +1247,7 @@ impl DirectBackend for SimDirectBackend {
                     last_idle_ms,
                     out_tx: tx,
                     cb,
+                    dtls: None,
                 });
                 let ev_tx = req.tx.clone();
                 let pid = if peer_sid.is_empty() {
@@ -1373,6 +1374,8 @@ struct SimTransport {
     last_idle_ms: Arc<AtomicU64>,
     out_tx: mpsc::UnboundedSender<SimWireMsg>,
     cb: Option<Vec<u8>>,
+    /// A WebRTC channel's DTLS fingerprints (ours, theirs); None for direct.
+    dtls: Option<(String, String)>,
 }
 
 #[async_trait]
@@ -1478,7 +1481,13 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
     let (b_tx, b_rx) = mpsc::unbounded_channel();
     // Each end writes into the other's receiver and reads its own.
     let (a_node, b_node) = (a.node.clone(), b.node.clone());
-    for (me, far_node, out_tx, rx) in [(a, b_node, b_tx, a_rx), (b, a_node, a_tx, b_rx)] {
+    // Each end's DTLS certificate fingerprint, one pair per peer connection.
+    let mut fp = || {
+        let bytes: Vec<u8> = (0..4).flat_map(|_| g.rng.next_u64().to_le_bytes()).collect();
+        format!("SHA-256 {}", hex::encode_upper(bytes))
+    };
+    let (fa, fb) = (fp(), fp());
+    for (me, far_node, out_tx, rx, dtls) in [(a, b_node, b_tx, a_rx, (fa.clone(), fb.clone())), (b, a_node, a_tx, b_rx, (fb, fa))] {
         let dead = Arc::new(AtomicBool::new(false));
         let last_heard_ms = Arc::new(AtomicU64::new(clock::now_ms()));
         g.active_closers.entry(me.node.clone()).or_default().push(dead.clone());
@@ -1493,6 +1502,7 @@ fn sim_webrtc_open(net: &Arc<SimNetwork>, g: &mut NetInner, a: WebRtcWaiter, b: 
             // A DataChannel exposes no RFC 5705 exporter; the fleet hello
             // binds to the link nonce instead (CONTRACT.md "Link channel binding").
             cb: None,
+            dtls: Some(dtls),
         });
         *me.transport_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(transport.clone());
         me.connected.store(true, Ordering::Release);
@@ -1643,7 +1653,7 @@ impl PeerBackend for SimPeerBackend {
     }
 
     async fn fingerprints(&self) -> Option<(String, String)> {
-        None
+        self.transport_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.dtls.clone())
     }
 
     async fn route(&self) -> Option<String> {

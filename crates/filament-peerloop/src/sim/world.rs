@@ -373,7 +373,6 @@ impl SimIdentity {
                 principal_kind: filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
                 deadline: 0,
                 recognized: false,
-                pinned: None,
             };
         };
         let recorded = self.store.name_for_pub(&cert.device_pub).is_some();
@@ -394,7 +393,7 @@ impl SimIdentity {
         // `DeviceStore::sibling_recognized`: a record, or (on a joined
         // device, not the owner's) the owner's roster.
         let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
-        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized, pinned: None }
+        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
 
@@ -449,7 +448,7 @@ impl RecvIdentity for SimIdentity {
     /// As `IdentityService::respond_to_identity_challenge`: sign the
     /// production possession message with this member's device key and
     /// answer with `identity-expose`. Only with `identity_proofs`.
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, _link_fps: Option<(String, String)>) {
+    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, link_fps: Option<(String, String)>) {
         let Some((_, m)) = self.prover() else { return };
         let decode32 = |k: &str| -> Option<[u8; 32]> {
             hex::decode(v[k].as_str().unwrap_or_default()).ok()?.try_into().ok()
@@ -465,7 +464,13 @@ impl RecvIdentity for SimIdentity {
             return;
         }
         let cert = m.cert();
-        let msg = crate::recv::identity::possession_message(&nonce, &cert, &receiver);
+        let Some((ours, theirs)) = link_fps else {
+            let _ = t
+                .send_control(&serde_json::json!({ "type": "identity-unavailable", "nonce": hex::encode(nonce) }))
+                .await;
+            return;
+        };
+        let msg = crate::recv::identity::link_possession_message(&nonce, &ours, &theirs, &cert, &receiver);
         let sig = m.sign(&msg);
         if t
             .send_control(&crate::recv::identity::expose_answer(&nonce, &cert, &sig))
@@ -505,7 +510,6 @@ impl RecvIdentity for SimIdentity {
 
     fn record_exposed_identity(
         &self,
-        _: &str,
         _: &str,
         cert: &filament_id::DeviceCert,
     ) -> crate::recv::identity::ExposeRecord {
@@ -927,10 +931,6 @@ impl RecvDaemon for SimDaemon {
     }
 
     fn subnet_enable(&mut self, _: &str, _: &[String], _: bool) -> Result<()> {
-        Ok(())
-    }
-
-    fn configure_sshd_overlay(&mut self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
 

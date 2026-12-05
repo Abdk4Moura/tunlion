@@ -59,7 +59,6 @@ mod exec_recv;
 mod exec_send;
 mod exec_warm;
 mod sync_cmd;
-mod ssh_ca;
 /// `tunlion expose`: publish a local port on the L3 overlay. The CLI/config side
 /// is portable; the daemon listeners (Exposer) are Linux-gated with L3.
 mod expose;
@@ -234,6 +233,7 @@ pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, 
 mod device_access;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
+mod names_doctor;
 use install_service::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;
@@ -243,7 +243,7 @@ pub(crate) use devices_store::{
 #[cfg(test)]
 use identity_lifecycle::{VOUCH_CERT_SCOPE, principal_after_liveness, update_peer_identity};
 use identity_lifecycle::{
-    PROVEN_CHALLENGE_DEADLINE, clear_provisional_identity, handle_identity_expose,
+    PROVEN_CHALLENGE_DEADLINE, clear_provisional_identity,
     issue_proven_challenge_and_hold, load_provisional_identity,
     respond_to_identity_challenge, store_provisional_identity,
 };
@@ -301,9 +301,9 @@ mod l3_state;
 #[cfg(l3)]
 mod wg;
 mod shutdown;
-#[cfg(feature = "ssh-server")]
-mod sshd;
 mod sshkeys;
+#[cfg(test)]
+mod no_system_ssh_tests;
 mod local;
 mod ui;
 mod style;
@@ -1746,10 +1746,8 @@ fn down_cmd() -> Result<()> {
 // ---------------------------------------------------------------- reset -----
 // `tunlion reset`: a conservative clean-slate for the LOCAL machine. It removes
 // only tunlion's OWN state under the config dir (identity/overlay keys, the
-// paired-device store, the capability store, pending consent requests, the
-// managed ssh material) and strips the delimited `# BEGIN/END tunlion-managed
-// <device>` blocks it installed in ~/.ssh/authorized_keys. It NEVER touches the
-// user's real ssh keys or any authorized_keys lines outside those blocks.
+// paired-device store, the capability store, pending consent requests, its
+// ssh host-key pins). It never touches ~/.ssh or anything under /etc/ssh.
 
 /// Remove `path` if present: Ok(true) removed, Ok(false) absent (idempotent),
 /// Err when it exists and could not be removed. The error is the caller's to

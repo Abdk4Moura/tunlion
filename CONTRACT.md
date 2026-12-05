@@ -466,6 +466,15 @@ may carry direct candidates, but it never supplies that secret.
   whoever ran DTLS with it. The browser binds nothing when a description
   carries more than one distinct fingerprint (it answers
   `identity-unavailable`).
+- **Every identity proof is bound to its link.** Devices answer the same
+  way (`binding_type:3`), under their owner's or joined certificate, or a
+  self-certificate when they have no owner. The binding is the link's DTLS
+  fingerprints, or on a direct link `EXPORTER <HEX>` (twice), where HEX is
+  SHA-256("tunlion-identity-link-v1\0" || the RFC 5705 exporter both ends
+  derive). A frame with any other binding type is refused. A proof holds only
+  while the link rides the transport it was made on: an adoption onto another
+  transport proves again, and on a link a pair record authenticates, a proof
+  of a key other than the record's is refused.
 - **Sending to a browser.** A send to a record marked `provesKey` challenges
   the link the same way and offers only on a link that proved the recorded
   key; a link that holds the pair secret but not the key receives nothing.
@@ -1034,12 +1043,6 @@ from a cut snapshot refreshed on the overlay input cadence (seconds); a hello
 inside that window is admitted to the link only, and every open on it still
 asks the engine, which already counts the freeze.
 
-`shell --ssh` installs nothing on the peer. The bootstrap returns host keys
-only; every ssh login (`shell --ssh`, sshfs mounts, rsync backups) presents a
-short-lived certificate the peer signs after asking the engine, bounded by the
-grant's end. A per-device `tunlion-managed` block an older build wrote to
-authorized_keys is removed when `up` starts.
-
 An access request is filed under the asker's authenticated device key, and an
 approval grants exactly that key; the name the owner is shown is never
 resolved again.
@@ -1244,71 +1247,31 @@ Stated so nobody implements a guess and calls it the contract:
   bare card read from a file claims nothing, so there is nothing to
   mismatch. Whether such a card is refused, or accepted as a
   first-contact TOFU pin, is undecided.
-- ROTATION: expiry is the only revocation mechanism (as with SSH
-  certificates above). There is no revocation list and no rotation
+- ROTATION: expiry is the only revocation mechanism. There is no revocation list and no rotation
   signal inside the card, so a compromised device key is reachable
   until every published card expires.
 
-## SSH certificates (`tunlion shell --ssh` via local CA)
+## ssh (`tunlion shell --ssh`): no system ssh changes
 
-Passwordless ssh between fleet devices without installed keys: the
-initiator A mints a fresh ephemeral ed25519 key per invocation, asks the
-target daemon B to sign it, and logs into B's sshd with the returned
-certificate. The CA key is B's own permanent key (0600 beside the
-identity key, passed by path); v1 shells out to `ssh-keygen -s`. Both
-frames ride L2 control on the established link (request/response, no
-bulk -- the Bootstrap precedent); all lifetimes are seconds on the wire.
+tunlion never modifies the system ssh setup on any device: no write under
+`/etc/ssh`, no `sshd_config`, `TrustedUserCAKeys` or principals edit, no
+line in any `authorized_keys`, and no sshd reload or restart.
 
-- `ssh-sign-request` `{ type: "ssh-sign-request", sid, device_id,
-  ephemeral_pubkey, ttl_secs }` -- A asks B to certify a key.
-  `device_id` is A's device id (verified name); `ephemeral_pubkey` is the
-  OpenSSH wire form of an ed25519 key; `ttl_secs` is A's requested
-  lifetime (may be clamped down, never up).
-- `ssh-sign-response` `{ type: "ssh-sign-response", sid, cert }` -- B's
-  answer: the OpenSSH certificate string, or (on refusal) an `l2-close`
-  carrying the reason instead of a cert. No cert, clear error, and NEVER
-  an authorized_keys fallback: a failed signing reports failure, it does
-  not silently downgrade the auth.
-- INVARIANT: a certificate is B's statement about A, issued ONLY against
-  B's LOCAL grant store; no capability crosses the wire. The request
-  carries no grant, no ceiling, no role -- B resolves everything from its
-  own store at sign time, through the same shell gate as pty/exec.
-- REFUSAL WITHOUT GRANT: no shell grant for A on B means no cert, with
-  the gate's reason on the wire. A grievance-free `ssh` that falls back
-  to installed keys on refusal is non-conformant.
-- REVOCATION WINDOW: revoke stops NEW issuance immediately, but already-
-  issued certs stay valid until their expiry (bounded above by 24h, in
-  practice by the grant window they were clamped to). There is no live
-  revocation list; expiry IS the revocation mechanism, which is why the
-  clamp keeps lifetimes short.
-- EXPIRY CLAMP: validity `-V` is `min(grant expiry, requested ttl,
-  ssh.cert_ttl)` where `ssh.cert_ttl` comes through the settings
-  registry (default 1h, hard max 24h). No expiry source may extend
-  another: the cert always dies with the first of them.
-- PINNING (passed to `ssh-keygen -s` verbatim): `-I` A's device id and
-  nothing else; `-n` B's daemon user and nothing else; `-z` a monotonic
-  serial (reused serials are refused); `-O clear` plus `-O permit-pty`
-  and no other options; ed25519 keys only. A pubkey already signed for a
-  DIFFERENT device id is refused, never re-signed.
-- ISSUANCE LOG: B logs one line per signing (who/device id, principal,
-  serial, expiry) so cert issuance is auditable without sniffing the link.
-- CLIENT HYGIENE: the ephemeral key lives in a 0700 tmpdir, fresh per
-  invocation, removed by a scope guard on exit AND on signal. A reused
-  or surviving ephemeral key is non-conformant.
-- DAEMON SSHD: B's sshd trusts the CA via `TrustedUserCAKeys` plus
-  `AuthorizedPrincipalsFile`/`AuthorizedPrincipalsCommand` restricted to
-  the daemon user. When those lines are unwritable the daemon prints
-  both lines plus the reload step instead of silently serving plaintext
-  auth; `tunlion doctor` checks their presence. sshd integration (config
-  lines, `sshd -t` validation, reload) targets unix OpenSSH: a bad config
-  rolls back before any reload, and on Windows the writer prints the lines
-  for manual application (no system sshd to drive there).
+- `shell-bootstrap` `{ type: "shell-bootstrap", v: 1, ssh_port }` -- A asks
+  B, through the shell gate, for B's PUBLIC ssh host keys, the account B
+  serves as, and whether an sshd listens on `ssh_port`. B answers
+  `shell-bootstrap-ack { hostkeys, user, sshd, ssh_port }` or
+  `shell-bootstrap-deny { reason }`. B writes nothing.
+- A pins the host keys in its own tunlion known_hosts and runs the user's
+  own ssh client over the tunnel, with the user's own keys. A key must
+  already be authorized on B; tunlion does not put one there.
+- `ssh-sign-request` is retired: B refuses it with an `l2-close` naming the
+  removal. No ssh certificate is issued.
 
 ## Warm forward + ssh session reuse (`forward --stdio`, `shell --ssh`)
 
-Every `shell --ssh` invocation today pays the full price: fresh ephemeral
-key, fresh cert issuance over a fresh link, fresh ssh handshake. These rules
-make the second invocation cost milliseconds. Additive: a peer that does not
+Every `shell --ssh` invocation pays for a link and an ssh handshake. These
+rules make the second invocation cheaper. Additive: a peer that does not
 implement them behaves exactly as before, only slower.
 
 - WARM FIRST: `forward --stdio` (the ssh ProxyCommand shape) asks the local
@@ -1318,32 +1281,8 @@ implement them behaves exactly as before, only slower.
   errors. The fallback order (warm, then fresh) is load-bearing: callers
   must never skip the warm attempt, and a warm miss must never read as a
   refusal.
-- CERT REUSE (amends the "fresh per invocation" rule in SSH certificates
-  above, deliberately): the issued cert plus its ephemeral key are cached
-  per peer in a 0700 dir and reused while the cert is valid (bounds read
-  from the cert itself via `ssh-keygen -L`, never from wall-clock
-  arithmetic on issuance time). Reissue happens only when no cached cert
-  exists or the cached one is expired or within 5 minutes of expiry. The
-  cache dir is wiped on `revoke`, on `--ssh` refusal, and when the shell
-  grant disappears. Rationale for the amendment: a cached key is usable
-  exactly as long as the cert the CA already bounded, so reuse adds no
-  window theft of a live session does not already have; minting a fresh
-  key per keystroke-typing human is ceremony, minting one per daemon
-  restart or expiry is hygiene. A surviving cache past cert expiry, or a
-  cache shared between peers, is non-conformant.
-- MULTIPLEXING: `shell --ssh` passes `-o ControlMaster=auto`,
-  `-o ControlPath=<sockdir>/cm-%C`, `-o ControlPersist=<min(cert ttl,
-  10m)>` (`%C` hashes the connection parameters so long or odd peer
-  names cannot break socket paths). The first invocation establishes and
-  later ones ride the same connection. The control socket lives beside
-  the cert cache (0700) and dies with it: on expiry, revoke, or grant
-  loss the master is stopped (`ssh -O exit`) before the cache is wiped,
-  so no multiplexed session outlives its authorization.
-  `TUNLION_NO_SSH_MUX=1` opts out to one-connection-per-invocation for
-  debugging.
-- B-SIDE ENFORCEMENT, as implemented (the security property; A's cleanup
-  above is hygiene, not enforcement). Revocation happens in B's store and
-  A may never learn of it, so the guarantee lives on B. What ends an
+- B-SIDE ENFORCEMENT, as implemented (the security property). Revocation
+  happens in B's store and A may never learn of it, so the guarantee lives on B. What ends an
   established `shell --ssh` session:
   - Forgetting A, revoking A's device certificate, and A's delegated
     deadline passing all close it. B's L2 revoke ticker calls
@@ -1357,31 +1296,12 @@ implement them behaves exactly as before, only slower.
   - Live PTY and exec sessions end through their own rechecks.
   - `shell --ssh` prefers L3, so this L2 ticker governs only the tunnel
     fallback.
-  The MULTIPLEXING and cert-cache bullets in this section describe a
-  design that is not implemented: there is no ControlMaster or
-  ControlPersist use and no cert cache, so no multiplexed session exists
-  to outlive its authorization.
-- CACHE KEYS: by peer IDENTITY (device_pub fingerprint), never by name;
-  a re-paired or renamed device gets a cold cache. Also keyed by B's CA
-  public key: a rotated CA deadens the cached cert and the miss reads as
-  "reissue", never as refusal.
-- CACHE LIFECYCLE, explicit: one dir per peer identity, 0600 files
-  inside the 0700 dir; wiped on daemon start (per-restart minting is
-  hygiene), on `revoke`, on refusal, on grant loss, and on `reset`.
-  Setting `ssh.cert_cache` (registry, `on`|`off`, default on) and
-  `--fresh` on `shell --ssh` force reissue.
-- REUSE VALIDATION: before offering a cached cert, check its `-I`
-  equals our device id and its principal equals the expected user. A
-  cache poisoned or swapped by another local process must never be
-  used.
+  There is no ControlMaster or ControlPersist use, so no multiplexed
+  session exists to outlive its authorization.
 - WARM IDENTITY: a warm hit must reach the same verified peer identity
   a fresh establish would reach -- no reuse of a warm link to a device
   re-paired under the same name. The peer-side gate on a warm-opened
   stream is identical to the gate on a fresh one.
-- HONEST WIDENING: caching extends A-local credential lifetime from
-  "while the session is open" to "until cert expiry" against a
-  same-user attacker on A. The bound is `ssh.cert_ttl`, and the cache
-  lifecycle plus B-side teardown above exist to hold it.
 
 ## Capability ceilings (who may write them)
 
@@ -1610,13 +1530,15 @@ command that mentions one now carries the LIVE endpoint state:
   It has NO kernel route: native tools reach a device by name only via
   `tunlion forward <device>:<port> --socks` or `L3::dial`.
 - Device names (kernel overlay): a device answers to its bare name and to
-  `<device>.<mesh name>`, the owner-signed mesh name (`tunlion set mesh-name`).
-  The daemon answers them at `fdf1:1af7:c30d::53` from the TUN loop, and the OS
-  routes only the mesh domain there (Linux: systemd-resolved per link, with the
-  mesh name as a search domain; without resolved nothing is registered). A name
-  two devices share resolves to nothing; a bare name that resolves elsewhere on
-  the host (hosts file, upstream DNS) is not served bare. Nothing is written to
-  /etc/hosts; an old tunlion block there is removed once.
+  `<device>.<mesh label>` (the mesh root's 10-character base32 label, for
+  local resolution only), and `<device>.<local mesh name>` when the owner set
+  one (`tunlion set mesh-name`). The daemon answers them at
+  `fdf1:1af7:c30d::53` from the TUN loop, and the OS routes only those domains
+  there, searching `b.<mesh label>` (Linux: systemd-resolved per link, from a
+  root daemon only; Windows: NRPT rules and the adapter suffix; macOS: the
+  network helper's key). A name two devices share resolves to nothing; a bare
+  name that resolves elsewhere on the host (hosts file, upstream DNS) is not
+  served bare. Nothing is written to /etc/hosts or resolv.conf.
 - The daemon reconciles `expose.json` on a short tick even where there is no
   unix control socket (Windows), so `expose` is verified on every platform.
 

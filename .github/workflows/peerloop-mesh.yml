@@ -66,5 +66,14 @@ jobs:
           fi
           echo "peerloop profile=$PROFILE flags=${flags[*]}"
           cargo check --locked -p tunlion-peerloop --all-targets "${flags[@]}"
-          cargo test --locked -p tunlion-peerloop --lib "${flags[@]}"
-          cargo test --locked -p tunlion-peerloop --doc "${flags[@]}"
+          if [[ "$PROFILE" == default ]]; then
+            # The full default-profile test run (lib, doc, integration tests
+            # and bins), which also covers --lib and --doc. It used to run
+            # here as --lib/--doc and again, in full, on BOTH Android ABI legs
+            # of android.yml ("Compile default compatibility profile"), though
+            # it is a host test. This is now its only run.
+            cargo test --locked -p tunlion-peerloop
+          else
+            cargo test --locked -p tunlion-peerloop --lib "${flags[@]}"
+            cargo test --locked -p tunlion-peerloop --doc "${flags[@]}"
+          fi

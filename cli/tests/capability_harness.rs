@@ -1621,7 +1621,6 @@ fn set_with_piped_streams_keeps_the_scripted_contract() {
             "TUNLION_AUTO_PROXY",
             "TUNLION_LOG",
             "TUNLION_GATE_SETTLE_MS",
-            "TUNLION_SSH_CERT_TTL",
             "TUNLION_NONINTERACTIVE",
         ] {
             cmd.env_remove(var);
@@ -2841,12 +2840,160 @@ fn access_log(config_dir: &Path) -> PathBuf {
     config_dir.join("access").join("objects.log")
 }
 
-/// #210/advisor invariant: a full join writes nothing into either access store.
-///
-/// No access object is accepted from a join: the issuer's store is
-/// byte-identical across mint + claim, and the joiner, which started with no
-/// store, still has none. The join must actually RUN (the joiner ends up with
-/// a device cert), so a no-op join cannot read as a pass.
+/// The device key in a config dir.
+fn overlay_key(config_dir: &Path) -> [u8; 32] {
+    filament_peerloop::recv::store::OverlayKey::new(config_dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+}
+
+/// The object hashes in a config dir's access store (none without one).
+fn store_hashes(config_dir: &Path) -> std::collections::BTreeSet<tunlion_objects::Hash> {
+    if !filament_peerloop::access_store::PersistentAccessStore::exists(config_dir) {
+        return Default::default();
+    }
+    let ps = filament_peerloop::access_store::PersistentAccessStore::open(config_dir).unwrap();
+    ps.store().iter().map(|(h, _)| *h).collect()
+}
+
+/// The objects in a config dir's access store that are not in `before`.
+fn added_objects(config_dir: &Path, before: &std::collections::BTreeSet<tunlion_objects::Hash>) -> Vec<(tunlion_objects::Hash, tunlion_objects::Signed)> {
+    let ps = filament_peerloop::access_store::PersistentAccessStore::open(config_dir).unwrap();
+    ps.store().iter().filter(|(h, _)| !before.contains(*h)).map(|(h, s)| (*h, s.clone())).collect()
+}
+
+/// The #210 rule over what a join added on one side: every object is signed by
+/// `local`, and is a `Pair` for `peer`, a grant from `peer` on `local` naming
+/// such a pair with a verb in `allowed`, or a revoke by `local` of a grant
+/// `local` made to `peer` (an earlier pairing's). `all` is the whole store.
+fn join_objects_ok(
+    added: &[(tunlion_objects::Hash, tunlion_objects::Signed)],
+    all: &[(tunlion_objects::Hash, tunlion_objects::Signed)],
+    local: [u8; 32],
+    peer: [u8; 32],
+    allowed: &[&str],
+) -> Result<(), String> {
+    use tunlion_objects::{GrantVerb, Grantee, Object, PublicKey, Target};
+    let me = PublicKey::ed25519(local);
+    let pairs: Vec<_> = added
+        .iter()
+        .filter(|(_, s)| matches!(&s.object, Object::Pair { subject, .. } if *subject == peer))
+        .map(|(h, _)| *h)
+        .collect();
+    if pairs.is_empty() {
+        return Err("no Pair for the other side's key".into());
+    }
+    for (h, s) in added {
+        if s.signer != me {
+            return Err(format!("{} is not signed by this device", hex::encode(&h[..4])));
+        }
+        match &s.object {
+            Object::Pair { subject, .. } if *subject == peer => {}
+            Object::Grant(g) => {
+                if !g.intro.is_some_and(|i| pairs.contains(&i)) {
+                    return Err("a grant that names no pair this join made".into());
+                }
+                if !matches!(&g.from, Grantee::Device(d) if *d == peer) {
+                    return Err("a grant to someone other than the other side".into());
+                }
+                if !matches!(&g.target, Target::Device(d) if *d == local) {
+                    return Err("a grant on something other than this device".into());
+                }
+                let verb = match &g.verb {
+                    GrantVerb::Use(v) => format!("{v:?}").to_lowercase(),
+                    other => format!("{other:?}"),
+                };
+                if !allowed.contains(&verb.as_str()) {
+                    return Err(format!("a grant of {verb}, beyond {allowed:?}"));
+                }
+            }
+            Object::Revoke { grant } => {
+                let revoked = all.iter().find(|(h, _)| h == grant).map(|(_, s)| s);
+                let ok = revoked.is_some_and(|r| {
+                    r.signer == me && matches!(&r.object, Object::Grant(g) if matches!(&g.from, Grantee::Device(d) if *d == peer))
+                });
+                if !ok {
+                    return Err("a revoke of something other than this device's own grant to the other side".into());
+                }
+            }
+            other => return Err(format!("a {:?} object", other.kind())),
+        }
+    }
+    Ok(())
+}
+
+/// The #210 check itself refuses what a join must not add: a peer-signed
+/// grant, an object of another kind, a grant beyond the allowed verbs.
+#[test]
+fn the_join_check_refuses_peer_signed_and_foreign_objects() {
+    use tunlion_objects::{Grant, GrantVerb, Grantee, Object, PublicKey, Signed, Target};
+    let (local, peer) = ([1u8; 32], [2u8; 32]);
+    let sign = |o: Object, k: [u8; 32]| Signed::sign(o, PublicKey::ed25519(k), |_| vec![0u8; 64]);
+    let pair = sign(Object::Pair { subject: peer, until: Some(10), introduced_by: None }, local);
+    let ph = pair.hash();
+    let grant = |verb: tunlion_objects::Verb, signer: [u8; 32]| {
+        sign(
+            Object::Grant(Grant {
+                intro: Some(ph),
+                from: Grantee::Device(peer),
+                verb: GrantVerb::Use(verb),
+                target: Target::Device(local),
+                until: Some(10),
+            }),
+            signer,
+        )
+    };
+    let ok = vec![(ph, pair.clone()), (grant(tunlion_objects::Verb::Files, local).hash(), grant(tunlion_objects::Verb::Files, local))];
+    assert!(join_objects_ok(&ok, &ok, local, peer, &["files"]).is_ok());
+    let mut peer_signed = ok.clone();
+    let g = grant(tunlion_objects::Verb::Files, peer);
+    peer_signed.push((g.hash(), g));
+    assert!(join_objects_ok(&peer_signed, &peer_signed, local, peer, &["files"]).is_err(), "a peer-signed grant");
+    let mut wider = ok.clone();
+    let g = grant(tunlion_objects::Verb::Shell, local);
+    wider.push((g.hash(), g));
+    assert!(join_objects_ok(&wider, &wider, local, peer, &["files"]).is_err(), "a grant beyond the allowed verbs");
+    let mut foreign = ok.clone();
+    let e = sign(Object::Enrol { device: peer, until: Some(10) }, local);
+    foreign.push((e.hash(), e));
+    assert!(join_objects_ok(&foreign, &foreign, local, peer, &["files"]).is_err(), "an enrol");
+    // A revoke is only of this device's own earlier grant to the other side.
+    let earlier = grant(tunlion_objects::Verb::Shell, local);
+    let mut revoking = ok.clone();
+    let r = sign(Object::Revoke { grant: earlier.hash() }, local);
+    revoking.push((r.hash(), r));
+    let mut store = revoking.clone();
+    store.push((earlier.hash(), earlier));
+    assert!(join_objects_ok(&revoking, &store, local, peer, &["files"]).is_ok(), "revoking its own earlier grant");
+    let stray = sign(Object::Revoke { grant: [7u8; 32] }, local);
+    let mut bad = ok.clone();
+    bad.push((stray.hash(), stray));
+    assert!(join_objects_ok(&bad, &bad, local, peer, &["files"]).is_err(), "a revoke of anything else");
+    // A grant on something other than this device.
+    let elsewhere = sign(
+        Object::Grant(Grant {
+            intro: Some(ph),
+            from: Grantee::Device(peer),
+            verb: GrantVerb::Use(tunlion_objects::Verb::Files),
+            target: Target::Device([9u8; 32]),
+            until: Some(10),
+        }),
+        local,
+    );
+    let mut off = ok.clone();
+    off.push((elsewhere.hash(), elsewhere));
+    assert!(join_objects_ok(&off, &off, local, peer, &["files"]).is_err(), "a grant on another device");
+}
+
+/// #210/advisor invariant, restated. It was: "a full join writes nothing into
+/// either access store" (both stores byte-identical). A join now records its
+/// introduction, so it is: a join adds only locally signed objects; the
+/// joiner's grant toward the inviter is a fixed default, never taken from
+/// anything the inviter or owner signed. Concretely, on each side every object
+/// the join added is signed by that side's own device key, and is a `Pair` for
+/// the other side's key, a grant naming that pair, or a revoke by this device;
+/// nothing the other side signed is in either store; the inviter's grants are
+/// within what the invitation carries; the joiner's is files only. The join
+/// must actually RUN (the joiner ends up with a device cert), so a no-op join
+/// cannot read as a pass.
 #[test]
 // Windows has no daemon control channel yet (#205, open): `up` creates no
 // control.sock there, so the enrollment room this cell needs can never be
@@ -2918,6 +3065,7 @@ fn join_does_not_change_the_access_store() {
         issuer_after_mint, issuer_before,
         "minting an invitation must not change the issuer's access store"
     );
+    let issuer_hashes_before = store_hashes(&h.a_dir);
 
     // The joiner starts clean: no access store, no identity.
     assert!(!joiner_log.exists(), "clean joiner must have no access store");
@@ -2951,17 +3099,29 @@ fn join_does_not_change_the_access_store() {
         join.stdout, join.stderr
     );
 
-    // ISSUER: byte-identical across the whole ceremony (mint + claim).
-    let issuer_after_claim = sha256_file(&issuer_log).unwrap();
-    assert_eq!(
-        issuer_after_claim, issuer_before,
-        "a full join changed the issuer's access store: byte-level invariant broken"
-    );
+    let issuer_key = overlay_key(&h.a_dir);
+    let joiner_key = overlay_key(&joiner);
+    // ISSUER: only its own introduction of the joiner, within the invitation
+    // (`add --for device` carries transfer only: files).
+    let added = added_objects(&h.a_dir, &issuer_hashes_before);
+    let all = added_objects(&h.a_dir, &Default::default());
+    if let Err(why) = join_objects_ok(&added, &all, issuer_key, joiner_key, &["files"]) {
+        panic!("the join added to the issuer's store something other than its own introduction: {why}");
+    }
+    // JOINER: only its own introduction of the inviter, files and nothing else.
+    let added = added_objects(&joiner, &Default::default());
+    if let Err(why) = join_objects_ok(&added, &added, joiner_key, issuer_key, &["files"]) {
+        panic!("the join added to the joiner's store something other than its own introduction: {why}");
+    }
+    // Denied arm: nothing either side signed is in the other's store.
+    for (dir, other) in [(&h.a_dir, joiner_key), (&joiner, issuer_key)] {
+        let ps = filament_peerloop::access_store::PersistentAccessStore::open(dir).unwrap();
+        let theirs = tunlion_objects::PublicKey::ed25519(other);
+        assert!(
+            ps.store().iter().all(|(_, s)| s.signer != theirs),
+            "an object the other side signed landed in {}",
+            dir.display()
+        );
+    }
 
-    // JOINER: still no access store: nothing arrived over the join.
-    assert!(
-        !joiner_log.exists(),
-        "a full join wrote an access store on the joiner: {}",
-        joiner_log.display()
-    );
 }

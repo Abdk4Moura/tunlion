@@ -157,8 +157,8 @@ impl RecvLoop<'_> {
         }
         // The check is on the loop and writes nothing. The
         // provisional identity record (a tmp write, an fsync and
-        // a rename) and the first-identity pin are durable
-        // writes: off the loop, in order (StoreLane). The link is
+        // a rename) is a durable
+        // write: off the loop, in order (StoreLane). The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
@@ -168,14 +168,13 @@ impl RecvLoop<'_> {
             ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
-            let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             exposing.insert(pid.clone());
             let (identity, pid) = (ports.identity.clone(), pid.clone());
             // A link-bound proof holds only on these fingerprints.
             let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
             store_lane.write(move || {
-                let record = identity.record_exposed_identity(&pid, &petname, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record, fps: proven_fps }
+                let record = identity.record_exposed_identity(&pid, &cert);
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps }
             });
         }
         Ok(Step::Proceed)
@@ -322,7 +321,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (link.identity_binding == cap::BindingStrength::Proven)
+            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
                 .then_some(link.identity_device_pub)
                 .flatten();
             match proven {
@@ -463,218 +462,5 @@ impl RecvLoop<'_> {
         );
         sess.invalidate();
     }
-
-    /// `Some("identity-nonce-challenge")`.
-    #[cfg(feature = "mesh")]
-    pub(in crate::recv::dispatch) async fn on_identity_nonce_challenge_overlay(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref host,
-            ref mut ports,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Received challenge as sender: peer wants to learn our identity, we must respond with sealed cert + possession sig
-        // Challenge carries ONLY {nonce, receiver_device_pub} per correction A, no scope/caps/user data
-        let nonce_hex = v["nonce"].as_str().unwrap_or_default();
-        let recv_dpub_hex = v["receiver_device_pub"].as_str().unwrap_or_default();
-        if let (Ok(nonce_bytes), Ok(recv_dpub_bytes)) =
-            (hex::decode(nonce_hex), hex::decode(recv_dpub_hex))
-        {
-            if nonce_bytes.len() == 32 && recv_dpub_bytes.len() == 32 {
-                let mut nonce_arr = [0u8; 32];
-                nonce_arr.copy_from_slice(&nonce_bytes);
-                let mut recv_dpub_arr = [0u8; 32];
-                recv_dpub_arr.copy_from_slice(&recv_dpub_bytes);
-                // Build possession_msg with 0x02 binding_type, binding_value=nonce, scope own, caps_digest own, cert_hash own, sender=own, receiver=challenger's
-                // For minimal, try to get local device cert for this machine
-                if let Some(local_cert) = ports.identity.local_device_cert() {
-                    let scope = filament_id::IntroScope::User.to_byte(); // User-scope for introduce, from own token
-                    let caps = "transfer";
-                    let caps_d = filament_id::caps_digest(caps);
-                    let chash = filament_id::cert_hash(&local_cert);
-                    let sender_dpub = local_cert.device_pub;
-                    // Possession_msg 8-field: tag, type 0x02, nonce, scope, caps_digest, cert_hash, sender, receiver
-                    let msg = filament_id::possession_msg(
-                        0x02,
-                        &nonce_arr,
-                        scope,
-                        &caps_d,
-                        &chash,
-                        &sender_dpub,
-                        &recv_dpub_arr,
-                    );
-                    if let Ok(sig) = host.overlay_sign_possession(&msg) {
-                        // For introduce path, identity-expose goes over DIRECT A-B DTLS data channel (the introduced pair's OWN transport,
-                        // whose DTLS keys the introducer/hub does NOT know). This is E2E encrypted, so unsealed is actually FINE and BETTER than
-                        // sealing with HKDF(fresh_secret) (which introducer CAN open, since it minted fresh_secret). DTLS gives true A-B E2E,
-                        // introducer is BLIND (cannot read cert), which is stronger. No sealing needed for introduce when sent over direct A-B transport.
-                        // For pair path (0x01), we DO seal via signal path with HKDF(K) because signal goes via server.
-                        let _inner = json!({
-                            "cert": local_cert.to_json(),
-                            "possession_sig": hex::encode(sig)
-                        });
-                        if let Some(t) = conn.transport_of(&pid) {
-                            let payload = json!({
-                                "type": "identity-expose",
-                                "v": 2,
-                                "binding_type": 0x02,
-                                "nonce": hex::encode(nonce_arr),
-                                "cert": local_cert.to_json(),
-                                "possession_sig": hex::encode(sig)
-                            });
-                            let _ = t.send_control(&payload).await;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// `Some("identity-expose")`.
-    #[cfg(feature = "mesh")]
-    pub(in crate::recv::dispatch) async fn on_identity_expose_overlay(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) -> Result<()> {
-        let RecvLoop {
-            ref log,
-            ref host,
-            ref mut ports,
-            ref mut conn,
-            run: RunArgs {
-                daemon,
-                ..
-            },
-            claim: CodeClaim {
-                ref mut identity_nonces,
-                ..
-            },
-            reads: StoreReads {
-                ref access_cache,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Received sealed or unsealed identity-expose for introduce path (0x02)
-        // For PAKE path we already handle sealed with possession in pair_cmd, this is for introduce path
-        // Verify against held nonce, own scope/caps, cert_hash locally rebuilt, etc.
-        // For minimal, if we have pending nonce for this peer, verify and store
-        // This is the receiver side (we generated nonce, now receiving expose)
-        let nonce_hex = v["nonce"].as_str().unwrap_or_default();
-        if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
-            if nonce_bytes.len() == 32 {
-                let mut nonce_arr = [0u8; 32];
-                nonce_arr.copy_from_slice(&nonce_bytes);
-                // Check held nonce matches and is single-use
-                if let Some((held_nonce, _ts, _held_recv_dpub)) =
-                    identity_nonces.get(&pid)
-                {
-                    if held_nonce == &nonce_arr {
-                        // Nonce matches, now verify cert and possession sig
-                        if let Some(cert_json) = v.get("cert") {
-                            if let Some(cert) =
-                                identity::DeviceCert::from_json(cert_json)
-                            {
-                                if cert.verify(identity::now_secs()).is_ok() {
-                                    // Verify possession sig
-                                    if let Some(sig_hex) =
-                                        v.get("possession_sig").and_then(|x| x.as_str())
-                                    {
-                                        if let Ok(sig_bytes) = hex::decode(sig_hex) {
-                                            if sig_bytes.len() == 64 {
-                                                let mut sig_arr = [0u8; 64];
-                                                sig_arr.copy_from_slice(&sig_bytes);
-                                                // Recompute possession_msg with held nonce, own scope/caps, etc.
-                                                let scope =
-                                                    filament_id::IntroScope::User
-                                                        .to_byte(); // from own token, not echoed
-                                                let caps_d = filament_id::caps_digest(
-                                                    "transfer",
-                                                ); // own caps
-                                                let chash =
-                                                    filament_id::cert_hash(&cert);
-                                                if let Ok(own_dpub) =
-                                                    host.overlay_pubkey()
-                                                {
-                                                    let sender_dpub = cert.device_pub;
-                                                    let receiver_dpub = own_dpub; // our own device_pub as receiver
-                                                    let msg =
-                                                        filament_id::possession_msg(
-                                                            0x02,
-                                                            &nonce_arr,
-                                                            scope,
-                                                            &caps_d,
-                                                            &chash,
-                                                            &sender_dpub,
-                                                            &receiver_dpub,
-                                                        );
-                                                    if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_ok() {
-                                                        // Anti-reflection, narrowed to device_pub (#41). The outer `if let` is kept
-                                                        // only to preserve the if/else-if chain with the enrollment branch below;
-                                                        // the reflection test itself now compares cert.device_pub against own_dpub
-                                                        // (this machine's LOCAL device pubkey, from the enclosing
-                                                        // overlay_pubkey_bytes()), so a same-owner fleet device (different device_pub,
-                                                        // same user key) is admitted instead of refused. This 0x02 path also binds
-                                                        // receiver_dpub in the possession_msg, so device_pub here is defense-in-depth.
-                                                        if host.user_key().is_some() {
-                                                            if cert.device_pub == own_dpub {
-                                                                // self, refuse
-                                                            } else {
-                                                                // Store as provisional, then promote at overlay after check
-                                                                let _ = ports.identity.store_provisional_identity(&format!("peer-{}", pid), &cert);
-                                                                // Store identity on the link for capability authorization
-                                                                if let Some(l) = conn.link_mut(&pid) {
-                                                                    l.identity_device_pub = Some(cert.device_pub);
-                                                                    l.identity_user_pub = Some(cert.user_pub);
-                                                                    l.identity_binding = cap::BindingStrength::Proven;
-                                                                    l.identity_state = cap::IdentityState::Resolved;
-                                                                    l.identity_cert_expires = Some(cert.expires);
-                                                                }
-                                                                if super::control_links::check_peer_cut(access_cache, &cert.device_pub) {
-                                                                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
-                                                                    identity_nonces.remove(&pid);
-                                                                    return Ok(());
-                                                                }
-                                                                // The peer by name, not its raw signaling id.
-                                                                let who = conn.link(&pid).map(|l| l.label().to_string()).unwrap_or_else(|| pid.to_string());
-                                                                let line = format!("  {} identity verified for peer {}", log.paint(Tone::Ok, log.glyph_ok()), who);
-                                                                // A raw id is an internal: -v only.
-                                                                if who.as_str() == &pid[..] { log.debug(&line) } else { log.say(&line) }
-                                                                // Erase held nonce single-use
-                                                                identity_nonces.remove(&pid);
-        }
-    } else if let Some(uk) = host.user_key() {
-        // Enrollment channel: an ephemeral device is trying to enroll.
-        // Recognize peers on enroll_channel(own_owner_pub) and dial them.
-        let ek = ports.identity.enroll_channel(&uk.public_key_bytes());
-        if v["channel"].as_str() == Some(&ek) {
-            let pid = v["id"].as_str().unwrap_or_default().to_string();
-            if !conn.links.contains_key(&pid) && !conn.direct_pending.contains_key(&pid) {
-                log.debug(&format!("enrollment peer appeared on channel, dialing"));
-            }
-            let r = conn.maybe_adopt(&v, true).await;
-            peer_step(daemon, &pid, "enrollment adoption", r, log.as_ref())?;
-        }
-    }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
+

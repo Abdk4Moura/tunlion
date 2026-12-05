@@ -747,7 +747,7 @@ pub(crate) fn l3_grant_answer_is_yes(answer: &str) -> bool {
 
 /// What `tunlion reset` destroys, in the words the join refusals use. Kept
 /// next to them so the two refusals cannot drift apart.
-const RESET_DESTROYS: &str = "it permanently deletes this device's identity key, its paired devices, grants and managed ssh keys, and nothing else";
+const RESET_DESTROYS: &str = "it permanently deletes this device's identity key, its paired devices, grants and ssh host-key pins, and nothing else";
 
 /// `join` on a device that already owns an identity. It used to stop at "join
 /// starts from a clean Tunlion identity", which names no way to get one.

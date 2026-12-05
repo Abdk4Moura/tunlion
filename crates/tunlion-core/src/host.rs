@@ -538,13 +538,8 @@ impl RecvIdentity for CoreIdentity {
         self.identity
             .verify_identity_expose(conn, pid, v, identity_nonces, link_fps)
     }
-    fn record_exposed_identity(
-        &self,
-        pid: &str,
-        petname: &str,
-        cert: &DeviceCert,
-    ) -> ExposeRecord {
-        self.identity.record_exposed_identity(pid, petname, cert)
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord {
+        self.identity.record_exposed_identity(pid, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()> {
         self.identity.store().store_provisional_identity(name, cert)
@@ -952,9 +947,6 @@ impl RecvDaemon for CoreDaemon {
         _snat: bool,
     ) -> anyhow::Result<()> {
         anyhow::bail!("subnet forwarding is not served by this core profile")
-    }
-    fn configure_sshd_overlay(&mut self, _v6: &str, _v4: &str) -> anyhow::Result<()> {
-        anyhow::bail!("sshd overlay is not served by this core profile")
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()

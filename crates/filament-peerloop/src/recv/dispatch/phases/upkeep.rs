@@ -790,6 +790,7 @@ impl RecvLoop<'_> {
     /// Queue the devices scan's store read (budget phase `devices-scan`).
     pub(in crate::recv::dispatch) fn devices_scan(&mut self) {
         let RecvLoop {
+            ref log,
             ref host,
             ref mut ports,
             ref mut conn,
@@ -802,6 +803,8 @@ impl RecvLoop<'_> {
             fleet: FleetLinks {
                 ref mut brokered,
                 ref mut brokered_pids,
+                ref mut fleet_verified,
+                ref mut fleet_standing,
                 ..
             },
             revoke: Revocation {
@@ -847,6 +850,13 @@ impl RecvLoop<'_> {
                     && l.identity_cert_expires.is_some_and(|e| e <= now_s)
             }) {
                 *revocation_sweep_now = true;
+            }
+            // Any other link a hello admitted (a paired one) keeps its link,
+            // but its fleet standing ends with the certificate.
+            for pid in crate::recv::fleet::fleet_standing_expired(&conn.links, fleet_verified, now_s) {
+                log.debug(&format!("fleet: {pid}'s certificate ended; its fleet standing ends, the link stays"));
+                fleet_verified.remove(&pid);
+                fleet_standing.forget(&pid);
             }
             // The store reads (revocation snapshot, the prune, every key's
             // revocation, the paired devices, every invitation) run on the

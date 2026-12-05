@@ -247,11 +247,69 @@ if [ "$rc" = 3 ]; then ok "gateU3: charlie is an unknown device to dave (exit 3)
 else bad "gateU3: dave reach charlie rc=$rc: $(fs_out | tail -3)"; fi
 if ! grep -qE "fleet device 'dave'" "$WORK/up-bravo.log" "$WORK/up-charlie.log"; then ok "gateU4: no sibling admitted dave"
 else bad "gateU4: dave was admitted as a fleet device"; fi
+# A code pairing gives what the pairing grants (files, by default) and nothing
+# more, and only until the pairing ends. It confers no fleet standing (U1-U4).
 echo "u1-$$" > "$WORK/u1.txt"
 fs_cli 90 as_node dave send "$WORK/u1.txt" --to bravo; rc=$(fs_rc)
 sleep 2
-if [ "$rc" != 0 ] && nowhere u1.txt; then ok "gateU5: dave->bravo refused (rc=$rc), landed nowhere: a code pairing is not authority"
+if [ "$rc" = 0 ] && landed bravo u1.txt; then ok "gateU5: dave->bravo lands within its code pairing (files, the pairing's default)"
 else bad "gateU5: dave->bravo rc=$rc, landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+fs_cli 60 as_node dave exec bravo -- echo EXEC-MARK-DAVE; rc=$(fs_rc)
+if [ "$rc" != 0 ] && ! fs_out | grep -q EXEC-MARK-DAVE; then ok "gateU5b: dave->bravo exec refused: a code pairing gives files only"
+else bad "gateU5b: dave->bravo exec rc=$rc"; fi
+# Denied arm: a pairing that has ended gives nothing. erin pairs with bravo
+# for 20 s; after that its file is refused and lands nowhere.
+CODE_WORD=still-harbor
+mkdir -p "$WORK/erin" "$WORK/home-erin" "$WORK/erin-drop"
+timeout 90 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" add --name erin --word "$CODE_WORD" --expires 20s </dev/null >"$WORK/erin-add.log" 2>&1 &
+PADD=$!; code=""
+for _ in $(seq 1 60); do code=$(grep -oiE "$CODE_WORD-[0-9]{3,5}" "$WORK/erin-add.log" | head -1); [ -n "$code" ] && break; sleep 0.3; done
+[ -n "$code" ] && timeout 90 env HOME="$WORK/home-erin" TUNLION_CONFIG_DIR="$WORK/erin" "$BIN" --server "$SERVER" join "$code" --name bravo </dev/null >"$WORK/erin-join.log" 2>&1
+wait $PADD; paired=$?
+sleep 25
+echo "u5c-$$" > "$WORK/u5c.txt"
+fs_cli 90 as_node erin send "$WORK/u5c.txt" --to bravo; rc=$(fs_rc)
+sleep 2
+if [ "$paired" = 0 ] && [ "$rc" != 0 ] && nowhere u5c.txt; then ok "gateU5c: after the pairing's end erin->bravo is refused (rc=$rc) and lands nowhere"
+else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired), landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+# An impostor on the fleet channel: mallory is another owner's device that
+# holds the fleet's rendezvous secret. Its hello does not chain to this owner,
+# so a sibling it meets there refuses it and drops the link (a paired link
+# from another owner is left alone instead: direct-flap and lan-discovery).
+mkdir -p "$WORK/mallory" "$WORK/home-mallory" "$WORK/mallory-drop"
+as_node mallory init --name mallory --recovery-file "$WORK/mallory.rec" --yes --no-background >"$WORK/mallory-init.log" 2>&1
+cp "$WORK/bravo/fleet.rv" "$WORK/mallory/fleet.rv" 2>/dev/null
+up_node mallory
+if wait_log "$WORK/up-bravo.log" "fleet-hello from .* rejected: device cert chains to a different user key" 40 \
+   || wait_log "$WORK/up-charlie.log" "fleet-hello from .* rejected: device cert chains to a different user key" 5; then
+  who=bravo; grep -qE "fleet-hello from .* rejected: device cert chains" "$WORK/up-bravo.log" || who=charlie
+  mpid=$(grep -oE "fleet-hello from [A-Za-z0-9_-]+ rejected: device cert chains" "$WORK/up-$who.log" | head -1 | awk '{print $3}')
+  if grep -qE "drop_link\($mpid\) ordered by .*control_fleet" "$WORK/up-$who.log" && ! grep -q "fleet device 'mallory'" "$WORK/up-$who.log"; then
+    ok "gateU6: an impostor's hello on the fleet channel is refused and its link dropped ($who)"
+  else bad "gateU6: the impostor's link to $who was not dropped"; grep -E "$mpid" "$WORK/up-$who.log" | tail -5; fi
+else bad "gateU6: no sibling evaluated the impostor's hello"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
+kill "$PID_mallory" 2>/dev/null
+
+# A sibling link adopted onto direct starts its identity over and loses its
+# fleet standing; a fresh hello on the direct transport earns it back, and the
+# sibling stays usable. Evidence: in bravo's log, a sibling link whose direct
+# adoption (DIRECT-CONNECT ok) is followed by a verified or admitted hello on
+# that same link; then bravo's file still lands at its sibling charlie (the
+# direction T1 grants).
+re_hello=$(awk '
+  /DIRECT-CONNECT ok/ { for (i = 1; i <= NF; i++) if ($i ~ /^peer=/) { p = substr($i, 6); adopted[p] = 1 } }
+  /fleet pid=.* step=(verified|admitted)/ { for (i = 1; i <= NF; i++) if ($i ~ /^pid=/) { q = substr($i, 5); if (adopted[q]) { print q; exit } } }
+' "$WORK/up-bravo.log")
+echo "t5-$$" > "$WORK/t5.txt"
+fs_cli 90 as_node bravo send "$WORK/t5.txt" --to charlie; rc=$(fs_rc)
+sleep 2
+if [ -n "$re_hello" ] && [ "$rc" = 0 ] && landed charlie t5.txt; then
+  ok "gateT5: after its direct adoption a sibling earned its fleet standing again with a new hello ($re_hello), and stays usable"
+else
+  bad "gateT5: no re-earned fleet standing after a direct adoption (link '${re_hello:-none}', send rc=$rc)"
+  grep -E "DIRECT-CONNECT ok|step=(verified|admitted)" "$WORK/up-bravo.log" | tail -8
+fi
+
 say "V: a freeze of charlie in bravo's access store cuts charlie off at bravo"
 # echo's files on bravo: the positive control below is a granted sibling.
 # charlie's shell on bravo: V2 shows the freeze wins over a held grant.

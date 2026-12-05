@@ -61,8 +61,9 @@ pub(crate) use pty_session::{effective_term, replay_skip};
 
 pub use ssh::ssh_cmd;
 pub(crate) use ssh::{
-    PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest, rebootstrap_peer,
-    ssh_transport_args,
+    NO_PROMPT_SSH_OPTS, PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest,
+    own_key_refusal, status_watching_auth,
+    rebootstrap_peer, ssh_transport_args,
 };
 
 pub use terminal::pty_cmd;
@@ -139,6 +140,12 @@ pub struct LinkGuard {
 }
 
 impl LinkGuard {
+    /// What an identity proof on `t`, the link this guard backs, signs
+    /// (`filament_peerloop::conn::proof_fps`).
+    pub(crate) async fn proof_fps(&self, t: &Arc<dyn Transport>) -> Option<(String, String)> {
+        filament_peerloop::conn::transport_proof_fps(Some(t), self.peer.as_deref()).await
+    }
+
     /// Keep the link alive forever (leaks sio+peer, as the long-lived tunnels
     /// want). Consumes the guard.
     pub(crate) fn forget(mut self) {

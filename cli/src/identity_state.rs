@@ -178,7 +178,7 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
         (None, true) => bail!("device '{name}' is not in the device store"),
         (None, false) => bail!("device '{name}' is not in the device store"),
     };
-    store.apply_removal(&plan, |_| Ok(())).map(|_| ())
+    store.apply_removal(&plan).map(|_| ())
 }
 
 pub(crate) fn certify_local_device(

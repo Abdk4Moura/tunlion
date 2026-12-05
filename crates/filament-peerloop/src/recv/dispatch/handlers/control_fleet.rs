@@ -249,6 +249,10 @@ impl RecvLoop<'_> {
         // A sibling link (met on the fleet channel, no pair secret):
         // the only kind the owner's roster governs. A paired link
         // carries its own, pairwise, authorization and is unchanged.
+        // The hello's certificate names an owner other than this one.
+        let cross_owner = identity::DeviceCert::from_json(&v["cert"])
+            .zip(ports.identity.fleet_owner_pub())
+            .is_some_and(|(c, owner)| c.user_pub != owner);
         let sibling_link = crate::recv::fleet::shaped_link(
             &conn,
             &pid,
@@ -747,6 +751,35 @@ impl RecvLoop<'_> {
                             &pid,
                             ok.device_pub,
                         );
+                    }
+                    // A paired link carries its own, pairwise, authority: a
+                    // hello that is not this owner's (a device of another
+                    // owner, paired by code, answers every nonce) admits
+                    // nothing and ends nothing there.
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                        == crate::recv::fleet::RejectedHello::Ignore =>
+                    {
+                        log.debug(&format!("fleet-hello from {pid} ignored on a paired link: {e}"));
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!(
+                                "fhello-verdict {fhello_ctx} outcome=ignored why={:?}",
+                                e.to_string()
+                            ),
+                        );
+                    }
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                        == crate::recv::fleet::RejectedHello::Unadmit =>
+                    {
+                        log.debug(&format!("fleet-hello from {pid} failed on a paired link; its fleet standing ends: {e}"));
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!("fhello-verdict {fhello_ctx} outcome=unadmitted why={:?}", e.to_string()),
+                        );
+                        fleet_verified.remove(&pid);
+                        fleet_standing.forget(&pid);
                     }
                     Err(e) => {
                         log.debug(&format!("fleet-hello from {pid} rejected: {e}"));

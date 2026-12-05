@@ -288,10 +288,11 @@ impl RecvLoop<'_> {
         let device = dev.unwrap_or_else(|| {
             gate.device_pub.map(|k| hex::encode(&k[..8])).unwrap_or_default()
         });
-        // The bootstrap hands out host keys and sshd status only. Login is by
-        // a short-lived certificate (`ssh-sign-request`, asked of the engine
-        // again and bounded by the grant's end); nothing is ever written to
-        // authorized_keys, so nothing outlives the grant.
+        // The bootstrap only REPORTS: this device's ssh host keys (read, so the
+        // initiator can pin them), the serving account and whether an sshd
+        // listens on the port `tunlion shell --ssh` will dial. Nothing is
+        // written: tunlion never edits authorized_keys or the sshd config.
+        // The initiator's ssh authenticates with the user's own keys.
         let hostkeys = host.ssh_host_pubkeys();
         let login = host.serving_user().unwrap_or_else(|| "root".into());
         let ssh_port = v["ssh_port"]
@@ -299,15 +300,14 @@ impl RecvLoop<'_> {
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(22);
         let sshd = sshd_listening(ssh_port).await;
-        log.say(&format!("l2: shell (cert) granted to '{device}', no key installed"));
+        log.say(&format!("l2: ssh host keys sent to '{device}'"));
         let _ = t
             .send_control(&json!({
                 "type": "shell-bootstrap-ack",
                 "hostkeys": hostkeys,
                 "user": login,
                 "sshd": sshd,
-                "ssh_port": ssh_port,
-                "cert": true
+                "ssh_port": ssh_port
             }))
             .await;
         Ok(Step::NextPass)

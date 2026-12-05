@@ -156,9 +156,8 @@ that reaches a prompt gets an explicit error rather than a block or a fake
 answer. `scripts/check_core_tooling_graph.py` now proves that the shipped
 `tunlion-core` graph selects `filament-peerloop/dispatch` and excludes `mesh`,
 `fleet`, `mount-server`, `forward-server`, the overlay and the fleet crate, on
-the host and both Android targets. `authkeys-managed` remains an unconditional
-peerloop dependency, used only by the sshd shell-bootstrap arm; the reduced Core
-refuses that open and the graph check lists the crate as explicitly inert.
+the host and both Android targets. The sshd shell-bootstrap arm sits behind
+`ssh-bootstrap`; the reduced Core refuses that open.
 
 Next linkage work, in order:
 

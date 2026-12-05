@@ -204,6 +204,9 @@ pub async fn admit_pty_open(
     // change ever to admit none, nothing opens (no link id enters the scope).
     let Some(device_key) = gate.device_pub else {
         conn.log.say("l2: pty refused: admitted without a device key");
+        let _ = t
+            .send_control(&serde_json::json!({ "type": "l2-close", "sid": sid, "err": "this device is not authenticated" }))
+            .await;
         return ShellAdmission::Ignored;
     };
     let scope = hex::encode(device_key);

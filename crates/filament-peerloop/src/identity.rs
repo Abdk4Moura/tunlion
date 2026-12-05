@@ -112,6 +112,75 @@ pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::Stor
     link.principal_kind = principal_after_liveness(principal.kind, deadline > now);
 }
 
+/// The device key the paired record `name` holds: its stored certificate's
+/// key, valid or not, read as [`resolve_peer_identity_in`] reads it (the
+/// event's store view when it holds that name, else the host). None when the
+/// record holds no certificate.
+pub fn record_device_key(
+    link: &Link,
+    name: &str,
+    view: Option<&crate::conn::StoreView>,
+) -> Option<[u8; 32]> {
+    match view.and_then(|v| v.identity.as_ref()).and_then(|m| m.get(name)) {
+        Some(f) => f.cert.as_ref().map(|c| c.device_pub),
+        None => link.host.device_cert_for(name).map(|c| c.device_pub),
+    }
+}
+
+/// Name `link` as the paired record `name`, whose pair secret this link just
+/// proved. A device key the link already carries stays only when it is the
+/// key that record holds (or the link is a fleet-admitted sibling, which is
+/// the key it was admitted on): any other key, or any key on a record that
+/// holds none, is dropped with everything derived from it, so resolution
+/// reads the record. A matching key keeps its binding.
+pub fn name_paired_link(link: &mut Link, name: &str, view: Option<&crate::conn::StoreView>) {
+    link.verified_name = Some(name.to_string());
+    let Some(carried) = link.identity_device_pub else {
+        return;
+    };
+    if matches!(link.principal_kind, PrincipalKind::FleetSibling)
+        || record_device_key(link, name, view) == Some(carried)
+    {
+        return;
+    }
+    link.identity_device_pub = None;
+    link.identity_user_pub = None;
+    link.identity_binding = BindingStrength::None;
+    link.identity_state = IdentityState::Pending;
+    link.identity_cert_expires = None;
+    link.principal_kind = PrincipalKind::OwnerDevice;
+}
+
+/// The pair proof for the record `name` (secret `secret`) verified on
+/// `link`: mark it pair-trusted, name it (see [`name_paired_link`]) and
+/// resolve its identity from the record. What `on_pair_proof` does with a
+/// verified proof.
+pub fn admit_pair_proof(
+    link: &mut Link,
+    name: &str,
+    secret: &str,
+    view: Option<&crate::conn::StoreView>,
+) {
+    link.trusted = true;
+    name_paired_link(link, name, view);
+    link.expected_secret = Some((name.to_string(), secret.to_string()));
+    resolve_peer_identity_in(link, view);
+}
+
+/// The binding a gate may decide on for `link`. A possession proof binds a
+/// key to a link, but on a link that is neither named by a record nor
+/// fleet-admitted the proof alone does not stand for a device of this owner:
+/// it is reported as Inferred, so it never feeds the same-owner defaults. The
+/// key still binds revocation and cuts. Pure.
+pub fn gate_binding(link: &Link) -> BindingStrength {
+    let authenticated = link.verified_name.is_some()
+        || matches!(link.principal_kind, PrincipalKind::FleetSibling);
+    match link.identity_binding {
+        BindingStrength::Proven if !authenticated => BindingStrength::Inferred,
+        b => b,
+    }
+}
+
 /// The principal a link must carry once liveness is known. `alive` is whether
 /// the peer's certificate verifies AND its composed deadline is still ahead.
 ///

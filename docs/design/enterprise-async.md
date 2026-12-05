@@ -114,8 +114,8 @@ sealed delivery**, and (c) **claim-link keys** for non-users.
 - `enum ShellPolicy { Granted, All, Only(set) }` and the `--shell-user <USER>`
   flag (`runuser -l <user>`, drops the PTY to a non-root account) gate the
   web-shell; enforcement at accept time is `shell_policy.auto_allows(n) ||
-  device_allows(n, "shell")`. `cli/src/sshkeys.rs` installs/strips a
-  tunlion-managed `authorized_keys` block per grant. **This is the enterprise ACL
+  device_allows(n, "shell")`. tunlion never writes to the
+  device's `authorized_keys` or sshd config. **This is the enterprise ACL
   engine already** — §5 puts an admin control plane in front of it.
 
 ### 1.3 Self-host + relay knobs (the perimeter substrate)
@@ -355,8 +355,8 @@ Tunlion's audit events:
 
 The web-shell already supports `--shell-user` (non-root, `runuser -l`),
 per-device `shell` grants (deny-by-default), global PTY caps
-(`MAX_PTYS_GLOBAL = 32`), and managed `authorized_keys`
-(`cli/src/sshkeys.rs`). The enterprise layer adds: central grant/revoke via the
+(`MAX_PTYS_GLOBAL = 32`), and never touches the system ssh setup
+(`authorized_keys`, `/etc/ssh`). The enterprise layer adds: central grant/revoke via the
 control plane (§5.2), optional session recording to the org recorder (§5.3), and
 posture gating (§5.4). Pitch: **governed remote shell with no inbound port, no
 SSH daemon on the public internet, no VPN concentrator** — the access rides the

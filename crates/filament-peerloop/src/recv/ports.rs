@@ -169,12 +169,10 @@ pub trait RecvIdentity: Send + Sync {
         link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert>;
     /// The durable side of a verified proof: store the provisional identity
-    /// record for link `pid`, read the principal the device records give
-    /// `cert`, and pin a first identity for the paired device `petname`.
-    /// BLOCKING (a durable write): the dispatch runs it off its event loop
-    /// and marks the link proven only with what it returns.
-    fn record_exposed_identity(&self, pid: &str, petname: &str, cert: &DeviceCert)
-        -> ExposeRecord;
+    /// record for link `pid` and read the principal the device records give
+    /// `cert`. BLOCKING (a durable write): the dispatch runs it off its event
+    /// loop and marks the link proven only with what it returns.
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord;
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()>;
     fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert>;
     fn clear_provisional_identity(&self, name: &str);
@@ -283,6 +281,12 @@ pub trait RecvStore: Send + Sync {
     fn devices_store_remembered(&self, name: &str, secret: &str) -> anyhow::Result<String> {
         self.devices_store(name, secret)
     }
+    /// Record on the remembered device `name` (stored with `secret`) the
+    /// certificate its remember ceremony proved. The default refuses (fail
+    /// closed: a store that cannot hold the key remembers nothing).
+    fn devices_set_remembered_cert(&self, name: &str, _secret: &str, _cert: &DeviceCert) -> anyhow::Result<()> {
+        anyhow::bail!("this store cannot record a key for '{name}'")
+    }
     fn devices_store_new(
         &self,
         name: &str,
@@ -336,7 +340,6 @@ pub trait RecvServers: Send + Sync {
         l2_enabled: bool,
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     ) -> bool;
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn ssh_sign(
         &mut self,
@@ -479,9 +482,7 @@ pub trait RecvDaemon: Send + Sync {
         prefixes: &[String],
         snat: bool,
     ) -> anyhow::Result<()>;
-    /// Configure/refresh the sshd-overlay listener.
-    fn configure_sshd_overlay(&mut self, v6: &str, v4: &str) -> anyhow::Result<()>;
-    /// Start the optional overlay servers (sshd overlay, subnet forward).
+    /// Start the optional overlay servers (subnet forward).
     async fn start_overlay_servers(&mut self, host: &dyn HostServices) -> Vec<String>;
     fn daemon_alive(&self) -> Option<u32>;
     /// Bind/spawn the userspace SOCKS5 proxy; returns its port and usage lines.
@@ -626,7 +627,7 @@ pub mod test_support {
         ) -> Option<DeviceCert> {
             fail()
         }
-        fn record_exposed_identity(&self, _: &str, _: &str, _: &DeviceCert) -> ExposeRecord {
+        fn record_exposed_identity(&self, _: &str, _: &DeviceCert) -> ExposeRecord {
             fail()
         }
         fn store_provisional_identity(&self, _: &str, _: &DeviceCert) -> anyhow::Result<()> {
@@ -911,9 +912,6 @@ pub mod test_support {
             Ok(())
         }
         fn subnet_enable(&mut self, _: &str, _: &[String], _: bool) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn configure_sshd_overlay(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
         async fn start_overlay_servers(&mut self, _: &dyn HostServices) -> Vec<String> {

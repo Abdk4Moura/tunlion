@@ -69,15 +69,14 @@ pub(super) enum StoreDone {
     /// Requesting side: a renewal ack was judged and, if accepted, written
     /// as this device's certificate record.
     CertAdopted,
-    /// A verified `identity-expose` was recorded (provisional identity
-    /// record, first-identity pin). The loop marks the link proven only now,
+    /// A verified `identity-expose` was recorded (the provisional identity
+    /// record). The loop marks the link proven only now,
     /// after the write, and only while the challenge it answered (`nonce`)
     /// is still the one held for the link.
     IdentityExposed {
         pid: String,
         nonce: Option<[u8; 32]>,
         cert: identity::DeviceCert,
-        petname: String,
         record: ExposeRecord,
         /// The DTLS fingerprints of the link the proof was checked on.
         fps: Option<(String, String)>,

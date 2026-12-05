@@ -226,14 +226,10 @@ pub(crate) fn forget_device(name: &str, now: u64) -> Result<ForgetOutcome> {
         RemovalMode::Forget,
         now,
     );
-    // The ordering (key blocks FIRST, then the host's SSH hook, then the record
-    // LAST) is the shared service's, not this caller's. No build installs a
-    // per-device key any more; any block an older one wrote is a login no
-    // grant bounds, so every such block goes, not only this device's.
-    store.apply_removal(&plan, |_name| {
-        crate::sshkeys::remove_device_blocks()?;
-        Ok(())
-    })?;
+    // The ordering (key block FIRST, then the record LAST) is the shared
+    // service's, not this caller's. tunlion keeps no ssh keys anywhere, so a
+    // removal has nothing in the system ssh setup to take back.
+    store.apply_removal(&plan)?;
     // Local discovery's remembered addresses and presence key are part of the
     // device's access too: keeping them would let a forgotten peer still be
     // dialled and recognized on the LAN. Presence-key rotation is a separate

@@ -257,7 +257,8 @@ else cat "$WORK/H.err"; jstates "$WORK/H.jsonl"; bad "gateH: resume moved the wr
 # ===================================================================== GATE I ==
 # Criterion (a): a peer that holds no files grant cannot sync, and one that
 # does still can. Both join the owner by invitation (each link proves an
-# identity); only cansend is granted files in the owner's access store.
+# identity); nosend's invitation carries no transfer, so only cansend holds
+# files in the owner's access store.
 say I
 DO="$WORK/owner"
 init_owner "$DO"
@@ -265,10 +266,13 @@ access_root "$DO" >"$WORK/owner-access.log" 2>&1 || fixture_die "setup: owner ac
 env TUNLION_CONFIG_DIR="$DO" TUNLION_NAME=alpha "$BIN" --server "$SERVER" up --dir "$WORK/owner-drop" >"$WORK/up-owner.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 3
+# A join grants what its invitation carries (files by default), so nosend's
+# invitation carries shell and no transfer: it ends up with no files grant.
 for d in nosend cansend; do
   DDC="$WORK/$d"
   mkdir -p "$DDC"
-  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for "$d" \
+  allow=(); [ "$d" = nosend ] && allow=(--allow shell)
+  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for "$d" "${allow[@]}" \
     --out "$WORK/$d-inv.txt" --yes >/dev/null 2>&1
   env TUNLION_CONFIG_DIR="$DDC" "$BIN" --server "$SERVER" join \
     --invite-file "$WORK/$d-inv.txt" --name "$d" --no-interactive >"$WORK/$d-join.log" 2>&1

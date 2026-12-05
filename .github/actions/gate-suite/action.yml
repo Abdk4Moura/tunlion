@@ -1,9 +1,19 @@
 name: Run Gate Suite Shard
-description: Build tunlion and run one Gate Suite shard.
+description: Run one Gate Suite shard against the binaries the build job made.
+# The shard does NOT build. gate-suite.yml's `gate suite (build)` job builds
+# target/ci-test/tunlion (and the core-web helpers) once and uploads them as the
+# artifact named below; every shard downloads it. The gate scripts honor
+# TUNLION_BIN / TUNLION_CORE_*_BIN and refuse (exit 2) when the binary is absent;
+# none of them falls back to cargo. "Prebuilt binaries present" fails the shard
+# first, loudly, if the download did not deliver an executable.
 inputs:
   shard:
     description: Gate suite shard name
     required: true
+  artifact:
+    description: Name of the build job's binaries artifact
+    required: false
+    default: gate-suite-bins
 runs:
   using: composite
   steps:
@@ -14,25 +24,30 @@ runs:
       shell: bash
       run: python3 -I cli/tests/doctor_shape.py --self-test
 
-    - name: Run sccache
-      uses: mozilla-actions/sccache-action@v0.0.9
-    - name: Fall back to uncached builds if the cache backend is down
+    - name: Download the prebuilt binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: target/ci-test
+
+    - name: Prebuilt binaries present
       shell: bash
       run: |
-        # The Actions cache backend can refuse service ("Egress is over the
-        # account limit"), and with RUSTC_WRAPPER=sccache every compile then
-        # fails. A slower uncached build beats a red job that tested nothing.
-        if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
-          echo "::warning::sccache unavailable; building without it"
-          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-        else
-          {
-            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
-            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
-            echo "CC=sccache cc"
-            echo "CXX=sccache c++"
-          } >> "$GITHUB_ENV"
+        set -euo pipefail
+        bins=(tunlion)
+        if [ "${{ inputs.shard }}" = core-web ]; then
+          bins+=(receive-code send-code join-invitation)
         fi
+        for b in "${bins[@]}"; do
+          f="target/ci-test/$b"
+          if [ ! -f "$f" ]; then
+            echo "::error::$f was not in the ${{ inputs.artifact }} artifact; the shard does not build, so it cannot run"
+            exit 1
+          fi
+          chmod +x "$f"
+          sha256sum "$f"
+        done
+        target/ci-test/tunlion --version
 
     - name: Setup Python
       uses: actions/setup-python@v5
@@ -62,13 +77,11 @@ runs:
         VITE_TUNLION_API= npm run build
         npx playwright install --with-deps chromium
 
-    # The mount arm mounts a real FUSE filesystem and unmounts it in its trap,
-    # and mold+clang accelerate linking the test binaries.
-    - name: Install FUSE and fast linker (mold)
+    # The mount arm mounts a real FUSE filesystem and unmounts it in its trap.
+    # (mold+clang moved to the build job with the build.)
+    - name: Install FUSE
       shell: bash
-      run: |
-        sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 mold clang
-        echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
 
     # The lan gate's tunnel topology is WireGuard (it falls back to ipip and
     # says so when wg is missing).
@@ -85,41 +98,6 @@ runs:
       run: |
         command -v tcpdump || sudo apt-get install -y -qq tcpdump
         sudo setcap cap_net_raw,cap_net_admin+eip "$(command -v tcpdump)"
-
-    - name: Cache cargo registry
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-registry-
-
-    - name: Cache target dir (ci-test deps + fingerprints)
-      uses: actions/cache@v4
-      with:
-        path: |
-          target/ci-test/.fingerprint/
-          target/ci-test/deps/
-          target/ci-test/build/
-        key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-target-ci-test-
-
-    - name: Build tunlion
-      working-directory: cli
-      shell: bash
-      run: cargo build --profile ci-test --locked
-
-    # The library receiver, sender and joiner arms of the core E2E gates
-    # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`),
-    # built only in the core-web shard.
-    - name: Build Core E2E helpers
-      if: inputs.shard == 'core-web'
-      shell: bash
-      run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
 
     - name: Run gates
       env:
@@ -155,8 +133,9 @@ runs:
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
           # the enrollment UX change: no trace lines at default verbosity).
           [cli/tests/state-ux-gates.sh]=7
-          # 6: U N A M R S (fix/rc-polish, the RC lab verification).
-          [cli/tests/rc-polish-gates.sh]=6
+          # 7: U N A M R S (fix/rc-polish, the RC lab verification) + O (an
+          # enrolled device's record holds the issued certificate and its end).
+          [cli/tests/rc-polish-gates.sh]=7
           # 7: C1 C2 C3 C4 C5 H J (fix/concurrent-code-sends, the RC lab pass).
           [cli/tests/concurrent-code-gates.sh]=7
           # 5: P1 sender delivery, P2 inbox bytes, P3 summary, P4 code not

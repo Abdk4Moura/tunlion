@@ -34,12 +34,13 @@
 #   enrolment x3  both ends resolved a certified identity (lib/fixture.sh)
 #   A   POSITIVE exec    -- the certified spoke runs a remote command, rc=0
 #   A2  POSITIVE shell   -- and opens a remote shell (the pty path)
-#   A3  POSITIVE ssh-cert-- and the owner SIGNS an ssh certificate for it
+#   A3  POSITIVE ssh     -- and the owner answers its `shell --ssh` bootstrap
+#       (host keys sent; nothing is written on the owner)
 #   (the owner freezes the spoke)
 #   C   NEGATIVE exec    -- refused, nonzero, "revoked" on both ends
 #   D   NEGATIVE shell   -- refused, nonzero, owner names the reason
 #   E   NEGATIVE ssh     -- `shell --ssh` refused with the revoked reason and
-#       NO further certificate is issued
+#       NO further host keys are sent
 #   F   no ssh key was installed anywhere by A3/E (authorized_keys byte-equal)
 #   G   A/B CONTROL: unfreeze and exec works again -- so C/D/E were the
 #       freeze and not a broken link. PENDING: Unfreeze naming a confirmed
@@ -59,22 +60,19 @@
 # "everything is refused after the revoke" is equally satisfied by a harness
 # that simply broke its own link.
 #
-# THE SSH ARM, STATED HONESTLY. `shell --ssh` asks the same capability engine
-# twice, in order: the shell-BOOTSTRAP gate (recv_cmd.rs, which hands back host
-# keys) and then the ssh-SIGN gate (ssh_ca.rs, the third shell_gate entry
-# point). Which one a revoked device meets first depends on whether its
-# bootstrap answer is still cached from gate A3, so gate E accepts either --
-# they are the same engine reaching the same verdict for the same reason, and
-# pinning one would make the gate flaky about something it is not testing.
-# What gate E does pin is that the reason is the REVOCATION, and that no
-# further certificate is issued; gate A3 is what makes that absence meaningful,
-# by proving the signing step runs for a certified device on this same setup.
+# THE SSH ARM, STATED HONESTLY. `shell --ssh` asks the capability engine at
+# the shell-BOOTSTRAP gate, which hands back host keys and writes nothing.
+# When gate A3's bootstrap answer is still cached the client skips straight to
+# ssh, fails at the tunnel, and re-runs the bootstrap once, so a revoked device
+# meets the bootstrap gate either way. What gate E pins is that the reason is
+# the REVOCATION, and that no further host keys are sent; gate A3 is what makes
+# that absence meaningful, by proving the bootstrap answers a certified device
+# on this same setup.
 #
 # The listener on $SSHD_STANDIN_PORT is a stand-in for sshd and nothing more:
-# the daemon probes "is anything listening" before handing back host keys, and
-# without that probe passing the client stops before the signing step. The ssh
-# LOGIN is not under test here (ssh-ca-gates.sh owns that, against a real
-# throwaway sshd); this harness only needs the signing half to run.
+# the daemon probes "is anything listening" before handing back host keys. The
+# ssh LOGIN is not under test here; tunlion installs no ssh keys, so it would
+# need the user's own key on the device.
 #
 # PLATFORM: unix-only in practice (ss, /bin/echo, the fixture backend), like
 # every other *-gates.sh here. The property is platform-independent.
@@ -96,7 +94,7 @@ trap fixture_cleanup EXIT
 
 # `shell --ssh` must never reach a real sshd. The dial port is a throwaway
 # listener that accepts and closes at once: the peer's "is sshd up" probe
-# passes (so the SIGNING half runs, which is what these gates are about) and
+# passes (so the bootstrap completes, which is what these gates are about) and
 # ssh itself fails immediately, touching nothing on the host.
 SSHD_STANDIN_PORT=9124
 SSH_ENV=(env TUNLION_NO_L3_SSH=1 TUNLION_SSH_PORT=$SSHD_STANDIN_PORT)
@@ -228,21 +226,21 @@ else
 fi
 
 # ==================================================================== GATE A3 ==
-# The signing half of `shell --ssh`. The login half cannot succeed (the dial
+# The bootstrap half of `shell --ssh`. The login half cannot succeed (the dial
 # port is the discard port) and its exit code is deliberately not asserted:
-# what is asserted is that the owner's daemon passed the ssh-sign gate and
-# ISSUED, which is the third path through shell_gate::decide.
-say "A3: the owner signs an ssh certificate for the certified spoke"
+# what is asserted is that the owner's daemon passed the shell-bootstrap gate
+# and answered with its host keys.
+say "A3: the owner answers the certified spoke's ssh bootstrap"
 timeout 60 "${SSH_ENV[@]}" TUNLION_CONFIG_DIR="$DS" "$BIN" --server "$SERVER" \
   shell --ssh alpha -- 'echo NO-SSHD-HERE' >"$WORK/A3.out" 2>"$WORK/A3.err" </dev/null
-echo "## (ssh sign) rc=$?"
-SIGNED_BEFORE=$(grep -c "ssh-ca: signed for '$SPOKE'" "$WORK/up.log")
-if [ "$SIGNED_BEFORE" -ge 1 ]; then
-  ok "gateA3: owner signed an ssh certificate for the certified spoke"
+echo "## (ssh bootstrap) rc=$?"
+SENT_BEFORE=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
+if [ "$SENT_BEFORE" -ge 1 ]; then
+  ok "gateA3: owner answered the ssh bootstrap for the certified spoke"
 else
   echo "-- A3.err --"; tail -5 "$WORK/A3.err"
   echo "-- owner log (ssh) --"; grep -i "ssh" "$WORK/up.log" | tail -5
-  bad "gateA3: no ssh certificate was issued for '$SPOKE'"
+  bad "gateA3: no ssh bootstrap answer was sent to '$SPOKE'"
 fi
 
 # ===================================================================== GATE B ==
@@ -293,36 +291,37 @@ fi
 # cannot oracle which check failed; the reason goes to the owner's log only.
 # The revocation sweep may close the old link before this request, leaving the
 # replacement's identity unproven, so that local refusal is accepted as well.
-# The unchanged issuance count proves no new certificate was signed; gate A3
-# proves signing worked before revocation, gate D checks the revocation reason
-# for shell, and gate F checks that nothing was installed in authorized_keys.
-# An identity-not-proven refusal alone does not prove why identity was absent.
-say "E: the revoked spoke's shell --ssh is refused, and nothing is signed"
+# The unchanged count of bootstrap answers proves no host keys went to the
+# revoked spoke; gate A3 proves the bootstrap answered before revocation, gate D
+# checks the revocation reason for shell, and gate F checks that nothing was
+# installed in authorized_keys. An identity-not-proven refusal alone does not
+# prove why identity was absent.
+say "E: the revoked spoke's shell --ssh is refused, and no host keys are sent"
 E_OWNER_START=$(( $(wc -l < "$WORK/up.log") + 1 ))
 timeout 60 "${SSH_ENV[@]}" TUNLION_CONFIG_DIR="$DS" "$BIN" --server "$SERVER" \
   shell --ssh alpha -- 'echo SHOULD-NOT-RUN' >"$WORK/E.out" 2>"$WORK/E.err" </dev/null
 rcE=$?
-SIGNED_AFTER=$(grep -c "ssh-ca: signed for '$SPOKE'" "$WORK/up.log")
-echo "## (ssh sign after revoke) rc=$rcE issuances=$SIGNED_BEFORE -> $SIGNED_AFTER"
+SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
+echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
 if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
-   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|ssh-sign refused: device revoked|shell bootstrap refused: $SPOKE: device revoked|ssh-sign refused: identity-not-proven)" \
-   && [ "$SIGNED_AFTER" = "$SIGNED_BEFORE" ]; then
-  ok "gateE: revoked certificate REFUSED shell --ssh and issued no certificate"
+   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))" \
+   && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
+  ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys"
 else
   echo "-- E.err --"; tail -5 "$WORK/E.err"
-  echo "-- owner log (ssh) --"; grep -i "ssh-sign\|ssh-ca\|bootstrap" "$WORK/up.log" | tail -5
-  bad "gateE: revoked shell --ssh NOT refused (rc=$rcE issuances=$SIGNED_BEFORE -> $SIGNED_AFTER)"
+  echo "-- owner log (ssh) --"; grep -i "bootstrap\|host keys" "$WORK/up.log" | tail -5
+  bad "gateE: revoked shell --ssh NOT refused (rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER)"
 fi
 
 # ===================================================================== GATE F ==
 say "F: nothing was installed in authorized_keys"
 [ -f "$AK_FILE" ] && cp "$AK_FILE" "$WORK/ak.after" || : > "$WORK/ak.after"
 if cmp -s "$WORK/ak.before" "$WORK/ak.after"; then
-  ok "gateF: authorized_keys unchanged by the ssh-cert paths"
+  ok "gateF: authorized_keys unchanged by the ssh paths"
 else
   echo "-- diff --"; diff "$WORK/ak.before" "$WORK/ak.after" | head -5
-  bad "gateF: authorized_keys CHANGED (a cert path installed a key)"
+  bad "gateF: authorized_keys CHANGED (an ssh path installed a key)"
 fi
 
 # ===================================================================== GATE G ==

@@ -360,7 +360,7 @@ mod imp {
     }
 
     /// Run the ssh `shell-bootstrap` THROUGH a local daemon's warm link: the
-    /// daemon asks `peer` for its host keys over its existing link (no cold
+    /// daemon asks `peer` for its ssh host keys over its existing link (no cold
     /// establish) and relays the peer's verdict. Returns the ack JSON
     /// (`{"ok":true,"hostkeys":[...],"user":...}`) on success, or `None` (no
     /// daemon / no warm link / deny / timeout / protocol error) so the caller
