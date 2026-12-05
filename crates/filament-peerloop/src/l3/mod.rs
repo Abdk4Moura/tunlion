@@ -39,7 +39,8 @@ use filament_transport::net::Transport;
 pub use crate::dns;
 pub mod exit_route;
 mod names_svc;
-pub use names_svc::{host_domains_now, public_domain_check};
+pub use crate::access_store::mesh_label_of;
+pub use names_svc::{host_domains_now, nrpt_script, public_domain_check, withdraw_os_names, NRPT_COMMENT, PUBLIC_RESOLVERS};
 pub mod gate;
 pub mod tun;
 
@@ -607,10 +608,6 @@ impl L3 {
             access,
         });
         let _ = names_svc.spawn_rebuilder();
-        // Earlier versions wrote names into /etc/hosts; remove that block once.
-        if !userspace {
-            names_svc::remove_legacy_hosts_block(&*names_svc.log);
-        }
 
         // TUN -> datagram: one reader for the whole node. Each packet's dest IP
         // selects the peer link (cryptokey-routing style). A miss (no route) or a
@@ -768,7 +765,7 @@ impl L3 {
     }
 
     async fn device_entry(&self, name: &str) -> Option<dns::Entry> {
-        let mesh = self.names_svc.zone().mesh().map(str::to_string);
+        let zone = self.names_svc.zone();
         let entries: Vec<dns::Entry> = self
             .names
             .lock()
@@ -776,7 +773,8 @@ impl L3 {
             .values()
             .map(|(n, v6, v4)| dns::Entry { name: n.clone(), v6: *v6, v4: *v4 })
             .collect();
-        dns::Zone::new(mesh.as_deref(), entries, &Default::default()).resolve(name).cloned()
+        let entries = self.names_svc.with_known(entries);
+        dns::Zone::new(zone.mesh(), entries, &Default::default()).with_local_name(zone.local_name()).resolve(name).cloned()
     }
 
     /// The names served right now (for status and the proxy).
@@ -880,6 +878,11 @@ impl L3 {
                 _ => None,
             });
             self.names.lock().await.insert(pid.to_string(), (sanitize_host(petname), v6, v4));
+            // Remembered for offline restarts; served from memory only while
+            // the local store lists the device as a member.
+            if let Some(k) = device_key {
+                self.names_svc.remember(k, dns::Entry { name: sanitize_host(petname), v6, v4 });
+            }
             self.refresh_names().await;
         }
         // The gate learns the peer before its first packet can arrive.

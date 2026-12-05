@@ -1046,6 +1046,17 @@
       ]
     },
     {
+      "path": "proofs/names_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/names_model.py --check",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/establishment_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/establishment_model.py",

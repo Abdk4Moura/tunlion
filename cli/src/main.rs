@@ -228,6 +228,7 @@ pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, 
 mod device_access;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
+mod names_doctor;
 use install_service::install_system_service;
 /// The devices.json substrate: load, atomic upsert, locked mutation.
 mod devices_store;

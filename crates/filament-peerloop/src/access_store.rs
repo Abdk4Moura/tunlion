@@ -1499,6 +1499,16 @@ pub fn current_mesh_name(store: &Store, now: u64) -> Option<String> {
         .map(|(_, name)| name)
 }
 
+/// The mesh label (`dns::mesh_label`) from this device's verified store: its
+/// root, the owner fingerprint of the mesh's genesis credential, which every
+/// member's store is built on (the owner's at setup, a member's at its
+/// join). It never changes for the life of the mesh. `None` until the store
+/// holds the genesis (before setup or a join).
+pub fn mesh_label_of(store: &Store) -> Option<String> {
+    store.of_kind(Kind::Genesis).next()?;
+    Some(crate::dns::mesh_label(store.root()))
+}
+
 fn is_membership_object(obj: &Object) -> bool {
     match obj {
         Object::Genesis { .. }
@@ -3658,6 +3668,49 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// The mesh label is the same on the owner after setup, after a restart,
+    /// after a local mesh name is set, and on a member that joined with the mesh ID;
+    /// none before the genesis; another mesh gets another label.
+    #[test]
+    fn the_mesh_label_is_one_per_mesh_and_never_moves() {
+        let genesis = |phrase: &RecoveryPhrase| {
+            let pk = phrase.signing_key().public_key();
+            sign_phrase(
+                phrase,
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk, label: "phrase".into(), held_on: None } },
+            )
+        };
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let root = owner_fingerprint(&phrase.signing_key().public_key());
+        let owner_dir = TempDir::new("label-owner");
+        let mut owner = PersistentAccessStore::open(owner_dir.0.as_path()).unwrap();
+        owner.set_root(root).unwrap();
+        assert_eq!(mesh_label_of(owner.store()), None, "no genesis yet: no label");
+        owner.insert_signed(&genesis(&phrase)).unwrap();
+        let label = mesh_label_of(owner.store()).unwrap();
+        assert_eq!(label, crate::dns::mesh_label(&root));
+        assert_eq!(label.len(), crate::dns::MESH_LABEL_LEN);
+        // A local mesh name changes nothing about the label.
+        owner.insert_signed(&sign_phrase(&phrase, Object::MeshName { name: "lion".into(), at: 1 })).unwrap();
+        assert_eq!(mesh_label_of(owner.store()).as_deref(), Some(label.as_str()));
+        drop(owner);
+        let reopened = PersistentAccessStore::open(owner_dir.0.as_path()).unwrap();
+        assert_eq!(mesh_label_of(reopened.store()).as_deref(), Some(label.as_str()), "after a restart");
+        // A member: its root arrives as the mesh ID text, the genesis by gossip.
+        let member_dir = TempDir::new("label-member");
+        let mut member = PersistentAccessStore::open(member_dir.0.as_path()).unwrap();
+        member.set_root(parse_hash_id(&hash_id(&root)).unwrap()).unwrap();
+        member.insert_signed(&genesis(&phrase)).unwrap();
+        assert_eq!(mesh_label_of(member.store()).as_deref(), Some(label.as_str()), "the same on a member");
+        // Denied arm: another mesh, another label.
+        let other = RecoveryPhrase::generate().unwrap();
+        let other_dir = TempDir::new("label-other");
+        let mut ps = PersistentAccessStore::open(other_dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&other.signing_key().public_key())).unwrap();
+        ps.insert_signed(&genesis(&other)).unwrap();
+        assert_ne!(mesh_label_of(ps.store()).as_deref(), Some(label.as_str()));
     }
 
     /// Whatever an owner credential signed, only a usable, not far-future

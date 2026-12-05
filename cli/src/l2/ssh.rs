@@ -550,7 +550,7 @@ pub(crate) async fn ensure_peer_bootstrap(
     peer: &str,
     relay: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let _host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -569,7 +569,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
     relay: bool,
     rport: u16,
 ) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
 
     let cached = if crate::sshkeys::host_pinned(&host) {
@@ -600,7 +600,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
 
 /// Invalidate bootstrap cache and re-bootstrap a peer (for retry after exit 255).
 pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> Result<PeerSshInfo> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -688,7 +688,7 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
 }
 
 pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) -> Result<()> {
-    let peer = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
 
     // The bootstrap fetches host keys + sshd status only and installs NOTHING
     // on the peer; ssh authenticates with the user's own keys.
