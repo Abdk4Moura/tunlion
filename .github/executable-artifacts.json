@@ -577,7 +577,7 @@
     {
       "path": "cli/tests/l1a/gate3_wrongpw_burn.sh",
       "disposition": "required",
-      "entrypoint": "BIN=target/release/tunlion bash cli/tests/l1a/gate3_wrongpw_burn.sh",
+      "entrypoint": "BIN=target/release/tunlion SERVER=http://127.0.0.1:8093 bash cli/tests/l1a/gate3_wrongpw_burn.sh",
       "matrix": [
         {
           "platform": "linux",
