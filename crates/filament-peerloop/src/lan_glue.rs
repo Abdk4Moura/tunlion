@@ -387,16 +387,16 @@ pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<Stri
 }
 
 /// The LAN links to the verified sibling `device_pub` this end should drop
-/// ([`lan_duplicates`]), given our own certificate key. Only links on which
-/// that key is PROVEN count: a link that merely carries the key unproven is
-/// neither kept nor dropped here.
+/// ([`lan_duplicates`]), given our own certificate key. Only links a verified
+/// fleet-hello admitted as that key count: a link that merely carries the
+/// key, or proved it by possession alone, is neither kept nor dropped here.
 pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
     let mut links: Vec<(String, bool)> = conn
         .links
         .iter()
         .filter(|(_, l)| {
             l.direct_route == lan::ROUTE_LAN
-                && l.identity_binding == filament_cap::capability::BindingStrength::Proven
+                && l.fleet_admitted()
                 && l.identity_device_pub.as_ref() == Some(device_pub)
                 && l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead())
         })

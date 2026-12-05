@@ -8934,6 +8934,41 @@ async fn a_lan_fleet_link_proven_only_by_possession_stays_unverified() {
     assert!(unverified_lan_fleet_held(&conn).is_empty());
 }
 
+/// A link that proved a sibling's key by possession alone never takes part in
+/// the duplicate-link tie-break: whichever side dialed it and however the
+/// links sort, the admitted sibling link is never dropped for it. Two
+/// admitted links still reduce to one.
+#[tokio::test]
+async fn a_proof_only_lan_link_never_displaces_an_admitted_sibling_link() {
+    let sib = [9u8; 32];
+    for (proof_pid, real_pid) in [("lan-a", "lan-z"), ("lan-z", "lan-a")] {
+        for ours_lower in [true, false] {
+            let our_pub = if ours_lower { [0u8; 32] } else { [0xffu8; 32] };
+            let (mut conn, _far, _rx) = test_conn().await;
+            let proof = lan_proof_only(proof_pid, "192.168.1.9", sib, PrincipalKind::OwnerDevice);
+            let mut real = lan_proof_only(real_pid, "192.168.1.7", sib, PrincipalKind::OwnerDevice);
+            real.identity_proven_fps = None;
+            real.admit_fleet([1; 32], sib, u64::MAX);
+            conn.links.insert(proof_pid.into(), proof);
+            conn.links.insert(real_pid.into(), real);
+            // The tie-break keeps a link we dialed when our key is lower,
+            // else one the sibling dialed: make the proof-only link that one.
+            if ours_lower {
+                conn.lan_dialed.insert(proof_pid.into());
+            } else {
+                conn.lan_dialed.insert(real_pid.into());
+            }
+            assert!(
+                crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib).is_empty(),
+                "proof-only {proof_pid}, admitted {real_pid}, ours lower: {ours_lower}"
+            );
+            // Allowed arm: once a fleet-hello admits it too, one is dropped.
+            conn.links.get_mut(proof_pid).unwrap().admit_fleet([1; 32], sib, u64::MAX);
+            assert_eq!(crate::lan_glue::lan_duplicates_for(&conn, &our_pub, &sib), vec![real_pid.to_string()]);
+        }
+    }
+}
+
 /// #965 review: the duplicate-link tie-break counts only LAN links on which
 /// the sibling's key is PROVEN. A second link that merely carries the key,
 /// unproven, is neither kept nor dropped by it.
