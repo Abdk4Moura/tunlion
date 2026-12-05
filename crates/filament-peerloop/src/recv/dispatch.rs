@@ -1066,18 +1066,6 @@ async fn recv_run(
                                 let v4 = Some(v4_addr);
                                 m.names_insert("__self__", &my_name, v6, v4).await;
                                 m.refresh_names().await;
-                                // Configure sshd to listen on overlay addresses if enabled.
-                                if host.settings_get_bool("sshd-overlay") {
-                                    let v6_str = v6.to_string();
-                                    let v4_str = v4_addr.to_string();
-                                    if let Err(e) =
-                                        ports.daemon.configure_sshd_overlay(&v6_str, &v4_str)
-                                    {
-                                        log.say(
-                                            &log.paint(Tone::Warn, &format!("  sshd-overlay: {e}")),
-                                        );
-                                    }
-                                }
                             }
                             Some(m)
                         }

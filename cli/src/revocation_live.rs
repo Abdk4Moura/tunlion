@@ -304,18 +304,10 @@ pub(crate) fn revoke_line(name: &str, answer: &DaemonAnswer) -> Result<String, S
 }
 
 /// `revoke <device> <capability>` uses the same success shape as the ladder's
-/// cut off. `shell_key_removed` is the fact the old sentence carried.
-pub(crate) fn capability_revoke_line(
-    name: &str,
-    capability: &str,
-    shell_key_removed: bool,
-) -> String {
-    let mut details = Vec::new();
-    if shell_key_removed {
-        details.push("removed its managed shell key".to_string());
-    }
+/// cut off.
+pub(crate) fn capability_revoke_line(name: &str, capability: &str) -> String {
     let verb = format!("Revoked {capability} from");
-    result_line(&verb, name, &details)
+    result_line(&verb, name, &[])
 }
 
 /// The single red outcome for an unconfirmed daemon, with the command that
@@ -497,9 +489,9 @@ mod tests {
         assert!(unconfirmed.starts_with("Revoked beta, but the running service didn't confirm"), "{unconfirmed}");
         assert!(unconfirmed.contains("tunlion down -y && tunlion up --detach"), "{unconfirmed}");
 
-        let shell = capability_revoke_line("beta", "shell", true);
-        assert!(shell.contains("Revoked shell from beta") && shell.contains("managed shell key"), "{shell}");
-        let mount = capability_revoke_line("beta", "mount", false);
+        let shell = capability_revoke_line("beta", "shell");
+        assert!(shell.contains("Revoked shell from beta") && !shell.contains("shell key"), "{shell}");
+        let mount = capability_revoke_line("beta", "mount");
         assert!(mount.contains("Revoked mount from beta") && !mount.contains("shell key"), "{mount}");
     }
 }

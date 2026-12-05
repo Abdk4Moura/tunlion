@@ -1,35 +1,34 @@
 #!/usr/bin/env bash
-# Seamless-ssh gates (docs/design-seamless-ssh.md). Standalone, hermetic, fixture
-# port 8098 ONLY. Proves the no-keys bootstrap + the deny-by-default shell cap.
+# `tunlion shell --ssh` gates. Standalone, hermetic, fixture port 8098 ONLY.
+# tunlion writes NOTHING into the system ssh setup: ssh authenticates with the
+# user's own key (here: a key in the initiator's own ssh-agent, authorized in
+# the throwaway sshd by the fixture, the way a user would set it up).
 #
-#   ./ssh-gates.sh
+#   ./ssh-gates.sh            (TUNLION_BIN overrides the binary)
 #
 # Gates:
-#   A  POSITIVE no-keys bootstrap — client has NO ssh keypair and NO ~/.ssh;
-#      `grant boxa shell` on the acceptor, then `tunlion ssh boxb 'hostname'`
-#      returns the acceptor's hostname. Full bootstrap: key gen + authorized_keys
-#      install + host-key pin + ssh, zero prompts.
-#   B  NEGATIVE no-cap refusal — a paired device WITHOUT the shell cap is REFUSED
-#      the bootstrap (shell-bootstrap-deny); `tunlion ssh` aborts BEFORE invoking
-#      ssh. Zero shell, clear denial.
-#   C  marked + removable — the # BEGIN/END tunlion-managed block is present
-#      after grant and GONE after `revoke`.
-#   D  host-key pin is REAL — a second connection with StrictHostKeyChecking=yes
-#      (no accept-new) against the pre-pinned known_hosts succeeds, proving the
-#      pin actually matched (not a silent TOFU).
+#   B  NEGATIVE no-cap refusal: a paired device WITHOUT the shell cap is REFUSED
+#      at the bootstrap (shell-bootstrap-deny); ssh never runs. Zero shell.
+#   A  POSITIVE: with the cap granted, `shell --ssh boxb hostname` returns the
+#      acceptor's hostname, authenticating with the user's own key.
+#   C  nothing written: the sshd's authorized_keys is byte-identical after the
+#      grant and the ssh session (tunlion installed no key).
+#   D  host-key pin is REAL: a second connection with StrictHostKeyChecking=yes
+#      (no accept-new) against the pinned known_hosts succeeds, proving the pin
+#      matched (not a silent TOFU).
+#   E-1 warm ssh median under the 5 s ceiling.
+#   E-2 the L3 revive path is exercised (synthetic L3-down peer).
 #
 # Topology mirrors l2-gates.sh: side B = acceptor (`tunlion up`, TUNLION_L2=1),
-# side A = initiator (`tunlion ssh`). Reciprocal pair secret => B trusts A.
-# The acceptor runs with HOME sandboxed to a temp dir so its authorized_keys
-# write never touches the real home; a throwaway sshd reads that sandboxed
-# authorized_keys and serves a hostkey the acceptor reports via TUNLION_SSH_HOSTKEY.
+# side A = initiator. Reciprocal pair secret => B trusts A. A throwaway sshd
+# serves a hostkey the acceptor reports via TUNLION_SSH_HOSTKEY.
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
-BIN="$CLI_DIR/target/release/tunlion"
+BIN="${TUNLION_BIN:-$CLI_DIR/../target/release/tunlion}"
 PORT=8098
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-/root/.claude/jobs/330c2366/tmp/venv/bin/python}"
@@ -41,8 +40,13 @@ ok()  { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED="$FAILED $1"; }
 
 pids=()
+SUDO=""; [ -w /etc/hosts ] || SUDO="sudo -n"
 OWN_BACKEND=""
+FAKE_L3_ADDR="fdf1:1af7:c30d:dead:beef::1"
+HOSTS_ADDED=0
 cleanup() {
+  [ "$HOSTS_ADDED" = 1 ] && { sed "/$FAKE_L3_ADDR boxb$/d" /etc/hosts > "$WORK/hosts.new" && cat "$WORK/hosts.new" | $SUDO tee /etc/hosts >/dev/null; }
+  [ -n "${SSH_AGENT_PID:-}" ] && kill "$SSH_AGENT_PID" 2>/dev/null
   backend_stop "${BACKEND_PID:-}"
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
   [ -n "$OWN_BACKEND" ] && kill "$OWN_BACKEND" 2>/dev/null
@@ -65,10 +69,16 @@ SSHD="$WORK/sshd"; mkdir -p "$SSHD"; mkdir -p /run/sshd 2>/dev/null
 SSHD_PORT=9133
 ssh-keygen -q -t ed25519 -f "$SSHD/hostkey" -N ""
 USERNAME=$(id -un)
-# Acceptor's HOME sandbox: sshd reads THIS authorized_keys (the file the acceptor
-# writes the tunlion-managed block into).
+# Acceptor's HOME sandbox. sshd reads THIS authorized_keys; the fixture puts the
+# user's own key there (tunlion never writes it).
 BHOME="$WORK/Bhome"; mkdir -p "$BHOME/.ssh"; chmod 700 "$BHOME/.ssh"
-AK="$BHOME/.ssh/authorized_keys"; : > "$AK"; chmod 600 "$AK"
+AK="$BHOME/.ssh/authorized_keys"
+# The user's own key, served by the user's own agent.
+ssh-keygen -q -t ed25519 -f "$WORK/userkey" -N "" -C "the-users-own-key"
+eval "$(ssh-agent -s)" >/dev/null
+ssh-add -q "$WORK/userkey" 2>/dev/null
+{ echo "# a line the user wrote"; cat "$WORK/userkey.pub"; } > "$AK"; chmod 600 "$AK"
+cp "$AK" "$WORK/ak.before"
 cat > "$SSHD/sshd_config" <<CFG
 Port $SSHD_PORT
 ListenAddress 127.0.0.1
@@ -103,20 +113,17 @@ start_acceptor() {
 start_acceptor
 sleep 3
 
-# Initiator env (side A). NO ssh keypair anywhere: config dir has only devices.json,
-# and HOME points at an empty dir with no ~/.ssh — proving zero pre-existing setup.
+# Initiator env (side A): the user's agent carries the key.
 AHOME="$WORK/Ahome"; mkdir -p "$AHOME"
 A_ENV=(env HOME="$AHOME" TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa \
+       SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
        TUNLION_SSH_PORT="$SSHD_PORT" TUNLION_SSH_USER="$USERNAME")
-
-# Sanity: the client truly has no ssh key/known_hosts at the start.
-[ ! -e "$AHOME/.ssh" ] && [ ! -e "$DA/ssh" ] || echo "## NOTE: pre-existing ssh material (unexpected)"
 
 # ===================================================================== GATE B ==
 # NEGATIVE: no shell cap granted yet. The bootstrap must be REFUSED and ssh must
 # NOT run. We run it BEFORE the grant so the deny path is clean.
 say B
-OUTB=$(timeout 45 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb 'echo SHOULD-NOT-RUN; hostname' 2>"$WORK/sshB.err" </dev/null)
+OUTB=$(timeout 45 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb 'echo SHOULD-NOT-RUN; hostname' 2>"$WORK/sshB.err" </dev/null)
 rcB=$?
 echo "## (no-cap) rc=$rcB out='$OUTB'"
 if [ "$rcB" != "0" ] \
@@ -141,51 +148,40 @@ grep -q '"shell"' "$DB/devices.json" || { echo "## grant did not persist"; cat "
 # `tunlion ssh boxb hostname` lands a shell and returns the acceptor's hostname.
 say A
 ACCEPTOR_HOST=$(hostname)
-OUTA=$(timeout 60 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb 'hostname' 2>"$WORK/sshA.err" </dev/null)
+OUTA=$(timeout 60 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb 'hostname' 2>"$WORK/sshA.err" </dev/null)
 rcA=$?
 echo "## (granted) rc=$rcA out='$OUTA' expect-host='$ACCEPTOR_HOST'"
 if [ "$rcA" = "0" ] && echo "$OUTA" | grep -qx "$ACCEPTOR_HOST"; then
-  ok "gateA: no-keys bootstrap — tunlion ssh returned the peer's hostname (rc=0)"
+  ok "gateA: shell --ssh returned the peer's hostname with the user's own key (rc=0)"
 else
   echo "-- sshA.err --"; tail -25 "$WORK/sshA.err"; echo "-- up.log tail --"; tail -25 "$WORK/up.log"
-  echo "-- managed key present? --"; ls -la "$DA/ssh" 2>/dev/null
-  bad "gateA: no-keys bootstrap FAILED (rc=$rcA)"
+  bad "gateA: shell --ssh FAILED (rc=$rcA)"
 fi
 
 # ===================================================================== GATE C ==
-# Marked + removable: the managed block is present after grant, gone after revoke.
+# Nothing written: the authorized_keys sshd reads is byte-identical after the
+# grant and the session. tunlion installs no key.
 say C
-if grep -q "# BEGIN tunlion-managed boxa" "$AK" && grep -q "# END tunlion-managed boxa" "$AK"; then
-  env HOME="$BHOME" TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell >"$WORK/revoke.log" 2>&1
-  echo "## revoke: $(cat "$WORK/revoke.log")"
-  if ! grep -q "tunlion-managed boxa" "$AK"; then
-    ok "gateC: authorized_keys tunlion-managed block present after grant, removed by revoke"
-  else
-    echo "-- authorized_keys --"; cat "$AK"
-    bad "gateC: revoke did not strip the managed block"
-  fi
+if cmp -s "$WORK/ak.before" "$AK"; then
+  ok "gateC: authorized_keys byte-identical after grant + ssh (no key installed)"
 else
-  echo "-- authorized_keys --"; cat "$AK"
-  bad "gateC: managed block NOT marked/present after grant"
+  echo "-- diff --"; diff "$WORK/ak.before" "$AK" | head -10
+  bad "gateC: authorized_keys CHANGED"
 fi
 
 # ===================================================================== GATE D ==
 # Host-key pin is REAL: connect once with StrictHostKeyChecking=yes (NO accept-new)
 # straight to the throwaway sshd, using the known_hosts tunlion PINNED during
 # gate A. If the pin never matched, strict mode rejects the host key and this
-# fails — so a green here proves the pin actually functioned (not a silent TOFU).
+# fails - so a green here proves the pin actually functioned (not a silent TOFU).
 say D
 KH="$DA/ssh/known_hosts"
-KEY="$DA/ssh/id_ed25519"
 HOST="tunlion-boxb"
 if [ -f "$KH" ] && grep -q "^$HOST " "$KH"; then
-  # Re-install boxa's key directly (gate C just revoked it) so pubkey auth works
-  # for this isolated check; we are only testing the HOST-key pin here.
-  cat "$KEY.pub" > "$AK"; chmod 600 "$AK"
   # Connect to 127.0.0.1 (the real sshd) but force the known_hosts lookup to use
   # the PINNED alias via HostKeyAlias, so strict mode checks against the pin.
   OUTD=$(timeout 20 ssh \
-      -o IdentityFile="$KEY" -o IdentitiesOnly=yes \
+      -o IdentityFile="$WORK/userkey" -o IdentitiesOnly=yes \
       -o UserKnownHostsFile="$KH" -o GlobalKnownHostsFile=/dev/null \
       -o HostKeyAlias="$HOST" \
       -o StrictHostKeyChecking=yes -o BatchMode=yes \
@@ -197,7 +193,7 @@ if [ -f "$KH" ] && grep -q "^$HOST " "$KH"; then
     ok "gateD: host-key pin matched under StrictHostKeyChecking=yes (pin is real, not TOFU)"
   else
     echo "-- sshD.err --"; tail -15 "$WORK/sshD.err"; echo "-- known_hosts --"; cat "$KH"
-    bad "gateD: strict host-key check FAILED — pin did not match"
+    bad "gateD: strict host-key check FAILED - pin did not match"
   fi
 else
   echo "-- known_hosts ($KH) --"; cat "$KH" 2>/dev/null
@@ -214,10 +210,7 @@ say E
 # SYNTHETIC L3-DOWN REPRO: register boxb in /etc/hosts with a fake overlay
 # address so l3_mesh_addr() returns Some (the L3 path is triggered), but keep the
 # overlay DOWN so the revive path is exercised (same condition as popos/agboola).
-FAKE_L3_ADDR="fdf1:1af7:c30d:dead:beef::1"
-echo "$FAKE_L3_ADDR boxb" >> /etc/hosts
-cleanup_hosts() { sed -i "/$FAKE_L3_ADDR boxb$/d" /etc/hosts 2>/dev/null; }
-trap cleanup_hosts EXIT
+echo "$FAKE_L3_ADDR boxb" | $SUDO tee -a /etc/hosts >/dev/null && HOSTS_ADDED=1
 
 # Use the existing boxb setup (sshd already running, bootstrap cached).
 # The first ssh already cached bootstrap, so subsequent ones are warm.
@@ -226,7 +219,7 @@ SSH_TIMES=()
 L3_PATH_HIT=0
 for i in 1 2 3; do
   START_SSH=$(date +%s%N)
-  SSH_STDERR=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" ssh boxb 'echo SSH-CEILING-OK' 2>&1 </dev/null)
+  SSH_STDERR=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell --ssh boxb 'echo SSH-CEILING-OK' 2>&1 </dev/null)
   rcS=$?
   END_SSH=$(date +%s%N)
   SSH_MS=$(( (END_SSH - START_SSH) / 1000000 ))
@@ -235,7 +228,7 @@ for i in 1 2 3; do
   # Check if L3 path was exercised
   if echo "$SSH_STDERR" | grep -q "L3 overlay to 'boxb' down"; then
     L3_PATH_HIT=1
-    echo "## L3 REVIVE PATH EXERCISED ✓"
+    echo "## L3 REVIVE PATH EXERCISED"
   fi
 done
 
@@ -261,6 +254,6 @@ fi
 # ========================================================================= sum =
 echo
 echo "==========================================="
-echo "ssh gates: $PASS passed, $FAIL failed${FAILED:+ — failed:$FAILED}"
+echo "ssh gates: $PASS passed, $FAIL failed${FAILED:+ - failed:$FAILED}"
 echo "work: $WORK"
 [ "$FAIL" = "0" ]

@@ -36,7 +36,6 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         "TUNLION_AUTO_PROXY",
         "TUNLION_LOG",
         "TUNLION_GATE_SETTLE_MS",
-        "TUNLION_SSH_CERT_TTL",
     ] {
         cmd.env_remove(var);
     }

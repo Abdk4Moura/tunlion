@@ -132,7 +132,7 @@ pub(crate) static STEPS: &[Step] = &[
             Say("Remote shell is off until you allow it, one device at a time. On the server, let your laptop in:"),
             Run { on: "web-vps", cmd: "tunlion grant laptop shell" },
             Out("granted 'shell' to 'laptop'. OWNER-EQUIVALENT: they can act as you"),
-            Out("through `tunlion shell`, `tunlion exec` and `tunlion shell --ssh`."),
+            Out("through `tunlion shell` and `tunlion exec`."),
             Say("Now from the laptop. No sshd and no open port needed:"),
             Run { on: "laptop", cmd: "tunlion shell web-vps" },
             Out("~tunlion: tunnel up to 'web-vps' {.} direct"),

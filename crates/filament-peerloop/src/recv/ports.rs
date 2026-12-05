@@ -501,9 +501,7 @@ pub trait RecvDaemon: Send + Sync {
         prefixes: &[String],
         snat: bool,
     ) -> anyhow::Result<()>;
-    /// Configure/refresh the sshd-overlay listener.
-    fn configure_sshd_overlay(&mut self, v6: &str, v4: &str) -> anyhow::Result<()>;
-    /// Start the optional overlay servers (sshd overlay, subnet forward).
+    /// Start the optional overlay servers (subnet forward).
     async fn start_overlay_servers(&mut self, host: &dyn HostServices) -> Vec<String>;
     fn daemon_alive(&self) -> Option<u32>;
     /// Bind/spawn the userspace SOCKS5 proxy; returns its port and usage lines.
@@ -951,9 +949,6 @@ pub mod test_support {
             Ok(())
         }
         fn subnet_enable(&mut self, _: &str, _: &[String], _: bool) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn configure_sshd_overlay(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
         async fn start_overlay_servers(&mut self, _: &dyn HostServices) -> Vec<String> {
