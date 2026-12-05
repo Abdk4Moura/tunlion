@@ -157,8 +157,8 @@ impl RecvLoop<'_> {
         }
         // The check is on the loop and writes nothing. The
         // provisional identity record (a tmp write, an fsync and
-        // a rename) and the first-identity pin are durable
-        // writes: off the loop, in order (StoreLane). The link is
+        // a rename) is a durable
+        // write: off the loop, in order (StoreLane). The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
@@ -168,14 +168,13 @@ impl RecvLoop<'_> {
             ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
-            let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             exposing.insert(pid.clone());
             let (identity, pid) = (ports.identity.clone(), pid.clone());
             // A link-bound proof holds only on these fingerprints.
             let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
             store_lane.write(move || {
-                let record = identity.record_exposed_identity(&pid, &petname, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record, fps: proven_fps }
+                let record = identity.record_exposed_identity(&pid, &cert);
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps }
             });
         }
         Ok(Step::Proceed)
@@ -322,7 +321,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (link.identity_binding == cap::BindingStrength::Proven)
+            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
                 .then_some(link.identity_device_pub)
                 .flatten();
             match proven {

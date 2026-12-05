@@ -2235,6 +2235,10 @@ impl Conn {
             existing.source = source;
             existing.attempt = Some(attempt);
             existing.attempts = 0;
+            // The key this link carried before the adoption, read before the
+            // naming below can clear it: a cut device is
+            // refused on it even though the new link has proved nothing yet.
+            let prior_key = existing.identity_device_pub;
             // A FLEET direct link is not pair-authenticated. The new-link branch
             // below already keeps `trusted: false` and no petname until a verified
             // fleet-hello names it; the update branch used to grant both anyway when
@@ -2245,16 +2249,14 @@ impl Conn {
             if !ephemeral && !fleet {
                 existing.trusted = true;
                 if let Some((n, _)) = &expected_secret {
-                    existing.verified_name = Some(n.clone());
+                    let view = crate::conn::slot_view(&self.store_view);
+                    crate::identity::name_paired_link(existing, n, view.as_deref());
                 }
             }
             if lan {
                 // Never inherit a worker key from another direct path.
                 existing.expected_secret = None;
             }
-            // The key this link carried before the adoption: a cut device is
-            // refused on it even though the new link has proved nothing yet.
-            let prior_key = existing.identity_device_pub;
             {
                 // Whatever this link proved before, an adoption starts its
                 // identity over: an identity proof is bound to the link it was
@@ -2294,7 +2296,8 @@ impl Conn {
                 // Re-resolve from the record as a fresh pair link would, so a
                 // delegated record gets its ceiling.
                 existing.trusted = true;
-                existing.verified_name = Some(n.clone());
+                let view = crate::conn::slot_view(&self.store_view);
+                crate::identity::name_paired_link(existing, n, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
