@@ -8,8 +8,10 @@
 pub(crate) struct Resolver {
     /// Linux: systemd-resolved runs. Elsewhere true.
     pub resolved: bool,
-    /// Linux: the host's lookups go through it (resolv.conf points at its
-    /// stub, or nsswitch asks it). Elsewhere true.
+    /// Linux: the host's lookups go through it with its search list:
+    /// /etc/resolv.conf IS resolved's stub file (a static copy that merely
+    /// lists 127.0.0.53 keeps a stale search list, so bare names never reach
+    /// us), or nsswitch asks resolved. Elsewhere true.
     pub in_path: bool,
     /// The OS holds our registration now: the responder on tunlion0 (Linux),
     /// our NRPT rule (Windows), a resolver at the responder (macOS).
@@ -23,9 +25,8 @@ pub(crate) fn resolver() -> Resolver {
     #[cfg(target_os = "linux")]
     {
         let resolved = std::path::Path::new("/run/systemd/resolve/resolv.conf").exists();
-        let stub = std::fs::read_to_string("/etc/resolv.conf")
-            .map(|t| t.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["nameserver", "127.0.0.53"]))
-            .unwrap_or(false);
+        let stub_file = std::fs::read_to_string("/run/systemd/resolve/stub-resolv.conf").unwrap_or_default();
+        let stub = !stub_file.is_empty() && std::fs::read_to_string("/etc/resolv.conf").ok().as_deref() == Some(stub_file.as_str());
         let nss = std::fs::read_to_string("/etc/nsswitch.conf")
             .map(|t| t.lines().any(|l| l.trim_start().starts_with("hosts:") && l.split_whitespace().any(|w| w == "resolve")))
             .unwrap_or(false);

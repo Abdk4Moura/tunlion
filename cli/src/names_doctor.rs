@@ -75,7 +75,7 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
         return Some((
             Tone::Warn,
             "TOOLS ONLY",
-            format!("systemd-resolved runs, but this host's lookups do not go through it, so {TOOLS}"),
+            format!("systemd-resolved runs, but /etc/resolv.conf is not its stub file, so lookups never search our names and {TOOLS}"),
             Some("point /etc/resolv.conf at its stub: `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`".into()),
         ));
     }
