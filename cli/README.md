@@ -62,7 +62,7 @@ winget install Abdk4Moura.Tunlion
 
 # Homebrew / npm
 brew install abdk4moura/tap/tunlion
-npm i -g @abdk4moura/filament-cli
+npm i -g tunlion
 ```
 
 Already installed? `tunlion update` fetches and checksum-verifies the latest

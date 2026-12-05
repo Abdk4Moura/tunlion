@@ -4,7 +4,7 @@
 // unpacks it into ./vendor. Mirrors scripts/install.sh. Zero runtime deps.
 //
 // The npm package version === the CLI release version (set at publish time), so
-// `npm i -g filament-cli@X.Y.Z` fetches the `cli-vX.Y.Z` assets.
+// `npm i -g tunlion@X.Y.Z` fetches the `cli-vX.Y.Z` assets.
 
 const https = require('https')
 const fs = require('fs')
@@ -34,7 +34,7 @@ function target() {
 function get(url) {
   return new Promise((resolve, reject) => {
     https
-      .get(url, { headers: { 'User-Agent': 'filament-cli-npm' } }, (res) => {
+      .get(url, { headers: { 'User-Agent': 'tunlion-npm' } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume()
           return resolve(get(res.headers.location))
