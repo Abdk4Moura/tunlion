@@ -188,6 +188,9 @@ export function offerProblem(binding, s, localPeer, now) {
     || s.id !== binding.offer_id || s.revision !== binding.revision || s.relationship !== 'Temporary'
     || s.state !== 'Offered' || s.accepted_revision !== null) return 'the offer does not match the code'
   if (expired(s.lifetime, now) || s.claim_expires_at <= now) return 'the offer has expired'
+  // The card shows every grant it asks the guest to accept; device
+  // networking has no line here, so an offer carrying it is refused.
+  if (s.spec.device_network) return 'the offer includes device networking, which this page cannot show'
   if (!eq([...offerDigest(binding, s.spec, s.lifetime, s.claim_expires_at)], binding.offer_digest)) return 'the offer does not match the code'
   return null
 }

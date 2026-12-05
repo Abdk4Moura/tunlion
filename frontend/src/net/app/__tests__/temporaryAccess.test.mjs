@@ -41,6 +41,7 @@ eq(offerProblem(binding, snapshot, guest, v.now), null, 'offer matches')
 eq(offerProblem(binding, snapshot, guest, v.now + 600), 'the offer has expired', 'offer after the time limit')
 eq(offerProblem(binding, { ...snapshot, spec: { ...snapshot.spec, shell: false } }, guest, v.now), 'the offer does not match the code', 'scope changed')
 eq(offerProblem(binding, snapshot, host, v.now), 'the offer does not match the code', 'offer for another guest')
+eq(offerProblem(binding, { ...snapshot, spec: { ...snapshot.spec, device_network: true } }, guest, v.now), 'the offer includes device networking, which this page cannot show', 'a grant the card cannot show')
 
 // Not temporary: no binding. A malformed or host-less marker: refused, never ordinary.
 eq(bindingFrom({ type: 'pake-msg', msg: 'x' }), null, 'ordinary payload')
@@ -104,6 +105,7 @@ const offer = { type: 'access-offer', v: 1, snapshot: v.snapshot, signature: v.r
   const { g } = guestRig(v.now, v.other_secret)
   await g.onControl(hostProof)
   eq(g.view().phase, 'ended', 'other session refused')
+  eq(g.view().reason, 'the other device could not prove it made the code', 'refused by the possession check')
   eq(g.hostProven, false, 'not proven')
 }
 

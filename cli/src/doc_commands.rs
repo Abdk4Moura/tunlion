@@ -25,6 +25,16 @@ const SOURCES: &[&str] = &[
     "frontend/src/dashboard/Dashboard.jsx",
 ];
 
+/// The explicit marker for a mention that names a command rather than showing
+/// a runnable example ("owner proof, `tunlion pending add grant`").
+const NAMES_MD: &str = "<!--names-->";
+const NAMES_JSX: &str = "{/*names*/}";
+/// Every marked mention, so a new one is a reviewed change, not a quiet skip.
+const NAMES: &[(&str, usize)] = &[
+    ("cli/skills/tunlion/SKILL.md", 2),
+    ("frontend/src/dashboard/Dashboard.jsx", 2),
+];
+
 /// Lines whose documented meaning is temporary access with a shell.
 const TEMPORARY: &[&str] = &[
     "tunlion add --allow shell --expires 10m",
@@ -66,7 +76,13 @@ fn candidates(text: &str, markdown: bool) -> Vec<String> {
             };
             if let Some(close) = opener {
                 let end = tail.find(close).unwrap_or(tail.len());
-                out.push(tail[..end].to_string());
+                // A mention marked as naming a command (not showing one to
+                // run) is skipped; every use is listed in NAMES below and the
+                // test checks that list against the documents.
+                let after = tail[end..].trim_start_matches('`').trim_start_matches("</code>");
+                if !(after.starts_with(NAMES_MD) || after.starts_with(NAMES_JSX)) {
+                    out.push(tail[..end].to_string());
+                }
             }
             rest = &tail["tunlion ".len()..];
         }
@@ -128,12 +144,13 @@ fn every_shown_command_is_accepted() {
                 Ok(cli) => cli,
                 Err(e) => { failures.push(format!("{source}: `{shown}`: {}", e.kind())); continue; }
             };
-            if let Some(crate::Cmd::Add { allow, expires, for_, name, word, reuse, out, via, nearby, .. }) = cli.cmd {
-                let flags = crate::add_for::AddFlags {
-                    allow: !allow.is_empty(), for_: for_.is_some(), name: name.is_some(), word: word.is_some(),
-                    reuse: reuse.is_some(), out: out.is_some(), via: via.is_some(), nearby,
+            if let Some(crate::Cmd::Add { who, allow, expires, for_, name, word, reuse, out, via, nearby, .. }) = cli.cmd {
+                let args = crate::add_for::AddArgs {
+                    who: who.as_deref(), for_: for_.as_deref(), name: name.as_deref(), word: word.as_deref(),
+                    allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
+                    via: via.as_deref(), nearby,
                 };
-                match crate::add_for::add_plan(flags, &allow, expires.as_deref(), now) {
+                match crate::add_for::add_plan(args, now) {
                     Err(e) => failures.push(format!("{source}: `{shown}`: {e}")),
                     Ok(crate::add_for::AddPlan::Temporary(spec, lifetime)) => {
                         assert!(spec.shell && matches!(lifetime, filament_peerloop::access::Lifetime::ExpiresAt(at) if at > now), "{shown}");
@@ -145,6 +162,12 @@ fn every_shown_command_is_accepted() {
         }
     }
     assert!(failures.is_empty(), "commands shown to users are refused:\n{}", failures.join("\n"));
+    for source in SOURCES {
+        let text = std::fs::read_to_string(root().join(source)).unwrap();
+        let marked = text.matches(NAMES_MD).count() + text.matches(NAMES_JSX).count();
+        let listed = NAMES.iter().find(|(s, _)| s == source).map_or(0, |(_, n)| *n);
+        assert_eq!(marked, listed, "{source}: mentions marked as naming a command changed; update NAMES");
+    }
     for line in TEMPORARY {
         assert!(temporary.iter().any(|t| t == line), "`{line}` must plan temporary access; planned temporary: {temporary:?}");
     }

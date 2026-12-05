@@ -94,8 +94,12 @@ function TemporaryAccessCard({ access, peer, onAccept, onDecline, onEnd, onOpenS
     return () => clearInterval(t)
   }, [access.phase])
   const left = secondsLeft(access.lifetime || 'UntilEnded', now)
-  const until = left == null ? 'until they end it' : `for ${durationLabel(left)} more`
-  const who = access.name || 'the other device'
+  const endsAt = access.lifetime && access.lifetime !== 'UntilEnded'
+    ? new Date(access.lifetime.ExpiresAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null
+  const until = left == null ? 'until they end it' : `for ${durationLabel(left)} more (ends at ${endsAt})`
+  // The name the other device gave itself: not proven, so shown as such.
+  const who = access.name ? `"${access.name}"` : 'the other device'
   const box = { display: 'grid', gap: 10, padding: '14px 16px', borderRadius: 10, border: '1.5px solid ' + T.ink, background: T.soft }
   if (access.phase === 'ended') {
     return (

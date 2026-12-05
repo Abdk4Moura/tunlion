@@ -712,6 +712,31 @@ pub(crate) fn is_temporary_flag_form(f: AddFlags) -> bool {
     f.allow && !(f.for_ || f.name || f.word || f.reuse || f.out || f.via || f.nearby)
 }
 
+/// The `add` arguments the plan is decided from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AddArgs<'a> {
+    pub who: Option<&'a str>,
+    pub for_: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub word: Option<&'a str>,
+    pub allow: &'a [String],
+    pub expires: Option<&'a str>,
+    pub reuse: Option<&'a str>,
+    pub out: bool,
+    pub via: Option<&'a str>,
+    pub nearby: bool,
+}
+
+impl AddArgs<'_> {
+    pub(crate) fn flags(&self) -> AddFlags {
+        AddFlags {
+            allow: !self.allow.is_empty(), for_: self.for_.is_some(), name: self.name.is_some(),
+            word: self.word.is_some(), reuse: self.reuse.is_some(), out: self.out,
+            via: self.via.is_some(), nearby: self.nearby,
+        }
+    }
+}
+
 /// What `add` will do, decided before any prompt, key or code.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AddPlan {
@@ -721,13 +746,36 @@ pub(crate) enum AddPlan {
     PairOrInvite,
 }
 
-/// The flag form's decision, the one `add` acts on and the doc gate checks.
-pub(crate) fn add_plan(flags: AddFlags, allow: &[String], expires: Option<&str>, now: u64) -> Result<AddPlan> {
-    if !is_temporary_flag_form(flags) {
-        return Ok(AddPlan::PairOrInvite);
+/// The decision `add` acts on and the doc gate checks, with every refusal
+/// that needs no prompt, key or network: a command that passes here is not
+/// refused as usage later. Pure (`now` is passed in).
+pub(crate) fn add_plan(a: AddArgs<'_>, now: u64) -> Result<AddPlan> {
+    if is_temporary_flag_form(a.flags()) {
+        let (spec, lifetime) = crate::access_ui::temporary_from_flags(a.allow, a.expires, now)?;
+        return Ok(AddPlan::Temporary(spec, lifetime));
     }
-    let (spec, lifetime) = crate::access_ui::temporary_from_flags(allow, expires, now)?;
-    Ok(AddPlan::Temporary(spec, lifetime))
+    if let (Some(w), Some(f)) = (a.who, a.for_) {
+        crate::bail_usage!("you named the invitee twice: `add {w}` and `--for {f}`. Use one.");
+    }
+    if let Some(raw) = a.reuse { parse_reuse(raw)?; }
+    check_reuse_target(a.who.is_some() || a.for_.is_some(), a.reuse.is_some())?;
+    if a.reuse.is_some() && a.word.is_some() {
+        crate::bail_usage!("`--word` makes a spoken pairing code, which is used once; `--reuse` needs a bounded invitation file. Drop --word, or write the invitation with --out <path>.");
+    }
+    if let Some(via) = a.via.filter(|v| !matches!(*v, "code" | "file")) {
+        crate::bail_usage!("--via takes `code` or `file`, not '{via}'");
+    }
+    crate::pair_cmd::code_pair_ttl(a.expires)
+        .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e.to_string()))?;
+    // A pairing (no WHO, no file) grants only what a pairing can allow.
+    if a.who.is_none() && a.for_.is_none() && !a.out && a.via != Some("file") {
+        for cap in a.allow {
+            if filament_peerloop::access_gate::verb_of_request(cap).is_none() {
+                crate::bail_usage!("unknown --allow value '{cap}': a pairing can allow transfer (files), mount (folders) or shell");
+            }
+        }
+    }
+    Ok(AddPlan::PairOrInvite)
 }
 
 pub(crate) fn check_reuse_target(has_for: bool, has_reuse: bool) -> Result<()> {

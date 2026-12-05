@@ -2169,12 +2169,12 @@ async fn pair_with_purpose(
                 // reachable only by a flag nobody was told about.
                 ui::say(&ui::paint(
                     ui::Tone::Dim,
-                    if temporary.is_some() {
-                        "  works once \u{b7} 10 min"
+                    &if let Some(session) = temporary.as_ref().filter(|_| creator) {
+                        format!("  {}", session.code_window_line())
                     } else if quick {
-                        "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file"
+                        "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file".to_string()
                     } else {
-                        "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app"
+                        "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app".to_string()
                     },
                 ));
                 // The same code is visible on the LAN while it is on screen,

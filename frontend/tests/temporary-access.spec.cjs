@@ -89,12 +89,12 @@ async function waitHealth(ms) {
 
 // A host `tunlion add ...` in a pty, driven by PTY_STEPS (nothing else typed).
 let addN = 0;
-async function startAdd(args, steps = []) {
+async function startAdd(args, steps = [], extraEnv = {}) {
   const n = ++addN;
   const log = path.join(W, `add-${n}.log`);
   const codeFile = path.join(W, `code-${n}`);
   const p = spawn(PY, [path.join(__dirname, 'ptydrive.py'), log, codeFile, '--', BIN, '--server', BASE, 'add', ...args],
-    { env: { ...CLI_ENV, PTY_STEPS: JSON.stringify(steps) }, stdio: 'ignore' });
+    { env: { ...CLI_ENV, ...extraEnv, PTY_STEPS: JSON.stringify(steps) }, stdio: 'ignore' });
   procs.push(p);
   let exit = null;
   p.on('exit', (c) => { exit = c; });
@@ -202,7 +202,9 @@ async function rawShellOpen(page) {
     const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     const review = await redeem(page, host.code);
-    const reviewOk = /Shell on that device/.test(review) && /for (9|10) min more/.test(review);
+    // 10 minutes counted from the end of the 10-minute claim window.
+    const reviewOk = /Shell on that device/.test(review) && /for (19|20) min more \(ends at /.test(review)
+      && /claim by \d\d:\d\d .* access ends by \d\d:\d\d at the latest/.test(host.log());
     await accept(page, 'a1-desktop');
     const shell = await runInShell(page, 'a1');
     a1Raw = await rawShellOpen(page);
@@ -234,13 +236,15 @@ async function rawShellOpen(page) {
 
   // ---- A3: the time limit ends it on both sides.
   {
-    const host = await startAdd(['--allow', 'shell', '--expires', '1m'], []);
+    // A test-hooks build shortens the claim window (TUNLION_TEST_CLAIM_WINDOW_SECS)
+    // so the limit, which counts from its end, is reached in this step.
+    const host = await startAdd(['--allow', 'shell', '--expires', '1m'], [], { TUNLION_TEST_CLAIM_WINDOW_SECS: '20' });
     const t0 = Date.now();
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     await redeem(page, host.code);
     await accept(page, 'a3-expiry');
     const before = await runInShell(page, 'a3');
-    const ended = await waitFor(async () => (await phase(page)) === 'ended', 90000, 500);
+    const ended = await waitFor(async () => (await phase(page)) === 'ended', 150000, 500);
     const reason = ended ? await page.getByTestId('temporary-access-reason').innerText() : ''
     const at = Math.round((Date.now() - t0) / 1000);
     await page.screenshot({ path: path.join(OUT, 'a3-ended.png') });

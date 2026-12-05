@@ -1244,12 +1244,16 @@ pub(crate) async fn async_main() -> Result<()> {
             // The README's line: a scope and a time limit, and nothing about
             // who or how, is temporary access, the same thing the picker's
             // third choice builds. `<who>` only labels the guest.
-            let flags = crate::add_for::AddFlags {
-                allow: !allow.is_empty(), for_: for_.is_some(), name: name.is_some(), word: word.is_some(),
-                reuse: reuse.is_some(), out: out.is_some(), via: via.is_some(), nearby,
+            //
+            // Here `add <name>` is no longer `--for <name>`: with --allow and
+            // no other answer, the name only labels the temporary guest.
+            let args = crate::add_for::AddArgs {
+                who: who.as_deref(), for_: for_.as_deref(), name: name.as_deref(), word: word.as_deref(),
+                allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
+                via: via.as_deref(), nearby,
             };
-            if let crate::add_for::AddPlan::Temporary(spec, lifetime) = crate::add_for::add_plan(
-                flags, &allow, expires.as_deref(), crate::identity::now_secs())?
+            if let crate::add_for::AddPlan::Temporary(spec, lifetime) =
+                crate::add_for::add_plan(args, crate::identity::now_secs())?
             {
                 for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
                     crate::ui::say(&format!("  {line}"));

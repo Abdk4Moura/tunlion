@@ -482,6 +482,14 @@ pub(crate) fn temporary_access() -> Result<AccessSpec> {
 /// The flag form's time limit when `--expires` is not given: temporary access
 /// ends by itself, and also when the host window closes, whichever is first.
 pub(crate) const FLAG_DEFAULT_SECS: u64 = 3600;
+/// The longest `--expires` the flag form takes: a long temporary shell should
+/// be a decision, not a typo.
+pub(crate) const FLAG_MAX_SECS: u64 = 24 * 3600;
+/// How long a temporary code can be claimed (temporary_session::claim_window_end).
+pub(crate) const CLAIM_WINDOW_SECS: u64 = 600;
+pub(crate) fn claim_window_secs() -> u64 {
+    crate::test_hooks::claim_window_secs().unwrap_or(CLAIM_WINDOW_SECS)
+}
 
 /// `add [<who>] --allow shell [--expires <d>]`: the scope and time limit the
 /// picker's "Temporary access" builds, from flags. Pure: `now` is passed in.
@@ -516,7 +524,13 @@ pub(crate) fn temporary_from_flags(allow: &[String], expires: Option<&str>, now:
     if secs == 0 {
         crate::bail_usage!("--expires must be longer than zero, such as 10m");
     }
-    Ok((spec, Lifetime::ExpiresAt(now.saturating_add(secs))))
+    if secs > FLAG_MAX_SECS {
+        crate::bail_usage!("--expires for temporary access is at most 24h; for longer access, pair with `tunlion add --for person`");
+    }
+    // The limit is bound into the code when it is made, so it counts from
+    // the end of the claim window: whoever redeems the code in time gets at
+    // least `secs`, and access never outlasts claim window + `secs`.
+    Ok((spec, Lifetime::ExpiresAt(now.saturating_add(claim_window_secs()).saturating_add(secs))))
 }
 
 /// The host's review of a flag-made scope, the same lines the picker shows.
@@ -537,9 +551,24 @@ mod tests {
         let allow = |caps: &[&str]| caps.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         let (spec, lifetime) = temporary_from_flags(&allow(&["shell"]), Some("10m"), 1_000).unwrap();
         assert!(spec.shell && spec.folders.is_empty() && spec.services.is_empty());
-        assert_eq!(lifetime, Lifetime::ExpiresAt(1_600));
-        // No --expires: one hour, never until-ended.
-        assert_eq!(temporary_from_flags(&allow(&["shell"]), None, 1_000).unwrap().1, Lifetime::ExpiresAt(1_000 + 3_600));
+        assert_eq!(lifetime, Lifetime::ExpiresAt(1_000 + 600 + 600));
+        // No --expires: one hour after the claim window, never until-ended.
+        assert_eq!(temporary_from_flags(&allow(&["shell"]), None, 1_000).unwrap().1, Lifetime::ExpiresAt(1_000 + 600 + 3_600));
+        // At most 24 hours.
+        assert!(temporary_from_flags(&allow(&["shell"]), Some("24h"), 1_000).is_ok());
+        let error = temporary_from_flags(&allow(&["shell"]), Some("25h"), 1_000).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&error), crate::exit_codes::ExitKind::Usage, "{error}");
+        // Both bounds: a guest who redeems at minute 0 or at minute 9.9 still
+        // gets at least the 10 minutes asked for, and access ends at
+        // mint + claim window + ttl, never later.
+        let Lifetime::ExpiresAt(end) = lifetime else { unreachable!() };
+        let claim_end = crate::temporary_session::claim_window_end(1_000, lifetime);
+        assert_eq!(claim_end, 1_000 + 600);
+        for redeem in [1_000, 1_000 + 594] {
+            assert!(redeem < claim_end, "redeemable at {redeem}");
+            assert!(end - redeem >= 600, "at least the asked time from {redeem}");
+            assert_eq!(end, 1_000 + 600 + 600);
+        }
         for refused in [&["transfer", "shell"][..], &["mount"], &["transfer"], &["route"], &[""]] {
             let error = temporary_from_flags(&allow(refused), Some("10m"), 1_000).unwrap_err();
             assert_eq!(crate::exit_codes::classify(&error), crate::exit_codes::ExitKind::Usage, "{refused:?}: {error}");

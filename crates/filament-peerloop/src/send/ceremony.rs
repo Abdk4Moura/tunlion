@@ -673,6 +673,13 @@ impl Ceremony {
             // claimer re-sends the SAME element with this purpose once it
             // hears ours. Nothing is derived from an ordinary element, so
             // there is still no fallback to a standing pairing.
+            //
+            // One code, one guess: only the first PURPOSEFUL element (in a
+            // pake-msg, or carried by a pake-confirm) is absorbed, because
+            // `absorb_element` takes the SPAKE2 state; later elements are
+            // no-ops, a failed confirmation aborts and the host loop exits,
+            // burning the code. On top of that, the first element seen on a
+            // claim is pinned and any different one ends the claim.
             if self.temporary.as_ref().is_some_and(|(_, role)| *role == TemporaryRole::Host) {
                 if let Some(element) = data["msg"].as_str().and_then(b64_decode) {
                     match &self.claimer_element {

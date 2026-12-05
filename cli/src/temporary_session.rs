@@ -82,6 +82,19 @@ impl Session {
 
     pub(crate) fn is_active(&self) -> bool { self.established && !self.ended }
 
+    /// The code screen's line for a host: how long the code can be claimed
+    /// and when access ends at the latest, as local clock times.
+    pub(crate) fn code_window_line(&self) -> String {
+        use chrono::TimeZone;
+        let clock = |at: u64| chrono::Local.timestamp_opt(at as i64, 0).single()
+            .map(|t| t.format("%H:%M").to_string()).unwrap_or_default();
+        let claim = format!("works once \u{b7} claim by {}", clock(self.claim_expires));
+        match self.lifetime {
+            Lifetime::ExpiresAt(at) => format!("{claim} \u{b7} access ends by {} at the latest", clock(at)),
+            Lifetime::UntilEnded => format!("{claim} \u{b7} access ends when this window closes"),
+        }
+    }
+
     pub(crate) fn poll_interval(&self) -> std::time::Duration {
         if self.terminal.is_some() { crate::terminal_access::POLL_ACTIVE }
         else if self.end_exchange.is_ending() { std::time::Duration::from_millis(100) }
@@ -601,8 +614,8 @@ impl Drop for Session {
 }
 
 /// A code is claimable for 10 minutes, never past the access it introduces.
-fn claim_window_end(now: u64, lifetime: Lifetime) -> u64 {
-    let window = now.saturating_add(600);
+pub(crate) fn claim_window_end(now: u64, lifetime: Lifetime) -> u64 {
+    let window = now.saturating_add(crate::access_ui::claim_window_secs());
     match lifetime {
         Lifetime::ExpiresAt(at) => window.min(at),
         Lifetime::UntilEnded => window,
