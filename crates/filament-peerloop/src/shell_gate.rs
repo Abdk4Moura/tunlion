@@ -171,7 +171,7 @@ pub fn peer_authz(conn: &mut Conn, pid: &str) -> PeerAuthz {
     let access_cut = idev.is_some_and(|dk| conn.is_peer_cut(&dk));
     PeerAuthz {
         binding: link
-            .map(|l| l.identity_binding)
+            .map(crate::identity::gate_binding)
             .unwrap_or(BindingStrength::None),
         expires,
         cert_revoked: host.cert_revoked_for(idev.as_ref()) || access_cut,

@@ -190,6 +190,8 @@ struct TestHost {
     ceilings: Vec<(String, Vec<String>)>,
     /// Delegated (invited) records' ceilings for `principal_ceiling_for`.
     principal_ceilings: Vec<(String, Vec<String>)>,
+    /// The certificate each record holds, for `device_cert_for`.
+    certs: Vec<(String, filament_id::DeviceCert)>,
 }
 
 #[async_trait::async_trait]
@@ -218,6 +220,9 @@ impl HostServices for TestHost {
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, caps)| caps.clone())
             .unwrap_or_default()
+    }
+    fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
+        self.certs.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone())
     }
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         self.principal_ceilings
@@ -2708,6 +2713,57 @@ async fn direct_adoption_does_not_grant_pair_standing_for_stale_or_revoked_bindi
         let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
         assert!(matches!(conn.adopt_direct(pid, quic, "direct-quic"), DirectAdoption::Adopted { .. }));
         assert_eq!(conn.link(pid).unwrap().trusted, expect_trusted, "held={held:?}, revoked={revoked}");
+    }
+}
+
+/// A pair-keyed direct adopted in place names the link by its record, and a
+/// key the link carried from before (proven while it had no name) stays only
+/// when it is the key that record holds; otherwise the link resolves from the
+/// record (a certless record: no key at all).
+#[tokio::test]
+async fn a_pair_direct_adoption_keeps_a_carried_key_only_when_the_record_holds_it() {
+    let owner = filament_id::UserKey::from_seed(&[1u8; 32]).unwrap();
+    let cert = |k: u8| {
+        filament_id::DeviceCert::certify(&owner, [k; 32], filament_id::now_secs(), 3600).unwrap()
+    };
+    let (carried, other) = (cert(0x41), cert(0x42));
+    for (record, expect) in [
+        (None, None),
+        (Some(other.clone()), Some((other.device_pub, BindingStrength::Inferred))),
+        (Some(carried.clone()), Some((carried.device_pub, BindingStrength::Proven))),
+    ] {
+        let host = Arc::new(TestHost {
+            devices: vec![("peer".into(), "pair-secret".into())],
+            certs: record.iter().map(|c| ("peer".to_string(), c.clone())).collect(),
+            ..TestHost::default()
+        });
+        let (mut conn, _far, _rx) = test_conn_with_host(host).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pid = "sid-pair";
+        // Before the adoption: a WebRTC link with no pair proof yet (no
+        // name), on which a key was proven.
+        let mut link = relay_link(pid, "peer", "peer", Rec::new("webrtc", &log));
+        link.host = conn.host.clone();
+        link.trusted = false;
+        link.verified_name = None;
+        link.expected_secret = None;
+        link.identity_device_pub = Some(carried.device_pub);
+        link.identity_user_pub = Some(carried.user_pub);
+        link.identity_binding = BindingStrength::Proven;
+        link.identity_state = IdentityState::Resolved;
+        conn.links.insert(pid.into(), link);
+        let attempt = net::AttemptId::next();
+        conn.direct_pending.insert(pid.into(), direct_pending_with(attempt, ("peer", "pair-secret")));
+        let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+        assert!(matches!(conn.adopt_direct(pid, quic, "direct-quic"), DirectAdoption::Adopted { .. }));
+        let l = conn.link(pid).unwrap();
+        assert_eq!(l.verified_name.as_deref(), Some("peer"));
+        assert_eq!(
+            l.identity_device_pub.map(|k| (k, l.identity_binding)),
+            expect,
+            "record holds {:?}",
+            record.as_ref().map(|c| c.device_pub[0])
+        );
     }
 }
 

@@ -292,13 +292,8 @@ impl RecvIdentity for CliRecv {
         self.identity()
             .verify_identity_expose(conn, pid, v, identity_nonces)
     }
-    fn record_exposed_identity(
-        &self,
-        pid: &str,
-        petname: &str,
-        cert: &identity::DeviceCert,
-    ) -> ExposeRecord {
-        self.identity().record_exposed_identity(pid, petname, cert)
+    fn record_exposed_identity(&self, pid: &str, cert: &identity::DeviceCert) -> ExposeRecord {
+        self.identity().record_exposed_identity(pid, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &identity::DeviceCert) -> Result<()> {
         self.identity()

@@ -164,12 +164,10 @@ pub trait RecvIdentity: Send + Sync {
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     ) -> Option<DeviceCert>;
     /// The durable side of a verified proof: store the provisional identity
-    /// record for link `pid`, read the principal the device records give
-    /// `cert`, and pin a first identity for the paired device `petname`.
-    /// BLOCKING (a durable write): the dispatch runs it off its event loop
-    /// and marks the link proven only with what it returns.
-    fn record_exposed_identity(&self, pid: &str, petname: &str, cert: &DeviceCert)
-        -> ExposeRecord;
+    /// record for link `pid` and read the principal the device records give
+    /// `cert`. BLOCKING (a durable write): the dispatch runs it off its event
+    /// loop and marks the link proven only with what it returns.
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord;
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()>;
     fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert>;
     fn clear_provisional_identity(&self, name: &str);
@@ -645,7 +643,7 @@ pub mod test_support {
         ) -> Option<DeviceCert> {
             fail()
         }
-        fn record_exposed_identity(&self, _: &str, _: &str, _: &DeviceCert) -> ExposeRecord {
+        fn record_exposed_identity(&self, _: &str, _: &DeviceCert) -> ExposeRecord {
             fail()
         }
         fn store_provisional_identity(&self, _: &str, _: &DeviceCert) -> anyhow::Result<()> {

@@ -2244,7 +2244,8 @@ impl Conn {
             if !ephemeral && !fleet {
                 existing.trusted = true;
                 if let Some((n, _)) = &expected_secret {
-                    existing.verified_name = Some(n.clone());
+                    let view = crate::conn::slot_view(&self.store_view);
+                    crate::identity::name_paired_link(existing, n, view.as_deref());
                 }
             }
             if lan {
@@ -2285,7 +2286,8 @@ impl Conn {
                 // Re-resolve from the record as a fresh pair link would, so a
                 // delegated record gets its ceiling.
                 existing.trusted = true;
-                existing.verified_name = Some(n.clone());
+                let view = crate::conn::slot_view(&self.store_view);
+                crate::identity::name_paired_link(existing, n, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
