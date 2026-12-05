@@ -145,12 +145,12 @@ fn every_shown_command_is_accepted() {
                 Err(e) => { failures.push(format!("{source}: `{shown}`: {}", e.kind())); continue; }
             };
             if let Some(crate::Cmd::Add { who, allow, expires, for_, name, word, reuse, out, via, nearby, .. }) = cli.cmd {
-                let args = crate::add_for::AddArgs {
+                let add = crate::add_for::AddArgs {
                     who: who.as_deref(), for_: for_.as_deref(), name: name.as_deref(), word: word.as_deref(),
                     allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
                     via: via.as_deref(), nearby,
                 };
-                match crate::add_for::add_plan(args, now) {
+                match crate::add_for::add_plan(add, now) {
                     Err(e) => failures.push(format!("{source}: `{shown}`: {e}")),
                     Ok(crate::add_for::AddPlan::Temporary(spec, lifetime)) => {
                         assert!(spec.shell && matches!(lifetime, filament_peerloop::access::Lifetime::ExpiresAt(at) if at > now), "{shown}");
