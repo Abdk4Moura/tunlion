@@ -257,6 +257,11 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
             "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. pop-os"
         );
     };
+    if filament_peerloop::petname::is_key_name(&label) {
+        crate::bail_usage!(
+            "'{label}' is shaped like a device key name (20 to 64 hex characters), which always means the device holding that key; give it a name with other letters, e.g. pop-os"
+        );
+    }
     if label != input {
         ui::say(&ui::paint(ui::Tone::Dim, &format!("  named {label}")));
     }
@@ -581,6 +586,10 @@ mod tests {
         let err = normalize_new_name("!!!").unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::Usage);
         assert_eq!(normalize_new_name("Pop OS").unwrap(), "pop-os");
+        // A key-name-shaped name is refused: it would shadow `exec <key name>`.
+        assert!(normalize_new_name("04531072c5bb18c0a89e").is_err());
+        assert!(normalize_new_name(&"ab".repeat(32)).is_err());
+        assert_eq!(normalize_new_name("04531072c5bb18c0a89").unwrap(), "04531072c5bb18c0a89");
     }
 
     #[test]
