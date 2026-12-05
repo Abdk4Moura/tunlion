@@ -17,6 +17,7 @@ import * as linkdiag from './linkdiag.js'
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
 // CTRL is the message registry (re-exported as MSG; it additionally carries the
 // caps/pty-*/l2-close strings that some inline literals below still use).
+import { decideRemotePc } from '../net/app/recovery.js'
 import {
   MSG as CTRL,
   frame as wireFrame,
@@ -370,7 +371,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose, onRotated }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -396,6 +397,7 @@ export class PeerLink {
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
     this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
+    this.onRotated = onRotated || (() => {}) // the peer answered from a rebuilt peer connection
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
@@ -413,6 +415,11 @@ export class PeerLink {
     this._makingOffer = false
     this._ignoreOffer = false
     this._signalQ = Promise.resolve() // per-peer FIFO: an offer lands before its candidates
+    // This peer connection's tag on every description and candidate, and the
+    // remote's (see decideRemotePc): a peer that rebuilt its connection is
+    // told apart from one renegotiating the same one.
+    this.pcTag = 1 + Math.floor(Math.random() * 2 ** 52)
+    this._remotePc = null
     this._pendingCandidates = [] // candidates that arrived before the remote description
 
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
@@ -499,7 +506,7 @@ export class PeerLink {
     this.pc.onicecandidate = (e) => {
       if (e.candidate) {
         rlog.trace('ice candidate', this.id.slice(-6), e.candidate.candidate)
-        this.sendSignal({ type: 'candidate', uid: this.myUid, candidate: e.candidate })
+        this.sendSignal({ type: 'candidate', uid: this.myUid, pc: this.pcTag, candidate: e.candidate })
       }
     }
     // All (re)negotiation funnels through here, we never hand-roll offers.
@@ -510,7 +517,7 @@ export class PeerLink {
         this._makingOffer = true
         const offer = await this.pc.createOffer()
         await this.pc.setLocalDescription(offer)
-        this.sendSignal({ type: 'description', uid: this.myUid, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       } catch (err) {
         rlog.error('negotiation failed', this.id.slice(-6), err)
       } finally {
@@ -601,12 +608,25 @@ export class PeerLink {
         description.type === 'offer' && (this._makingOffer || this.pc.signalingState !== 'stable')
       this._ignoreOffer = !this.polite && collision
       if (this._ignoreOffer) return // impolite peer keeps its own offer
+      const origin = decideRemotePc({
+        recorded: this._remotePc,
+        incoming: data.pc,
+        type: description.type,
+        signalingState: this.pc.signalingState,
+      })
+      if (origin.action === 'rotated') {
+        rlog.info('peer answered from a rebuilt connection, rebuilding this link', this.id.slice(-6))
+        linkdiag.record('action', { what: 'rebuild', reason: 'remote-pc-rotated' }, this._diagMeta())
+        this.onRotated()
+        return
+      }
       await this.pc.setRemoteDescription(description) // polite peer rolls back implicitly on a glare
+      if (origin.action === 'record') this._remotePc = data.pc
       await this._flushCandidates()
       if (description.type === 'offer') {
         const answer = await this.pc.createAnswer() // explicit, for older Safari
         await this.pc.setLocalDescription(answer)
-        this.sendSignal({ type: 'description', uid: this.myUid, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
     } else if (data.type === 'candidate') {
       // Hold candidates until there's a remote description to attach them to.

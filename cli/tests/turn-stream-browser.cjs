@@ -1,17 +1,54 @@
-// turn-stream-gates.sh helper: a real headless Chromium on the production
-// frontend receives the CLI's offer in a room, saves it, and reports the
-// sha256 of the saved bytes and whether the UI showed the relay route badge.
+// turn-stream-gates.sh helper: a real headless Chromium on the frontend
+// receives the CLI's offer in a room, saves it, and reports the sha256 of the
+// saved bytes and whether the UI showed the relay route badge.
 //   node turn-stream-browser.cjs <room-url> <download-path>
 // Prints one line: RESULT sha256=<hex> bytes=<n> relay_badge=<bool>
+//
+// TSG_APP_DIST=<dir>   serve this frontend build under the room URL's origin
+//                      (the branch under test, not the deployed site); the
+//                      API and signaling still go to the production server.
+// TSG_FORCE_RESTARTS=<marks>, e.g. "0.4,0.8" or "t2,t16": restartIce() the
+//                      link when the transfer passes each fraction, or N s
+//                      after it started moving (needs ?test=1 in the room URL,
+//                      which exposes the live links). Each is logged as
+//                      "[pw] forced restartIce at <pct>%".
+// TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
 const { chromium } = require('playwright');
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
+
+const TYPES = {
+  '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2', '.wasm': 'application/wasm', '.txt': 'text/plain',
+};
+
+async function serveDist(context, origin, dist) {
+  await context.route(`${origin}/**`, async (route) => {
+    const u = new URL(route.request().url());
+    let f = path.join(dist, decodeURIComponent(u.pathname));
+    if (!f.startsWith(dist) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(dist, 'index.html');
+    await route.fulfill({ status: 200, body: fs.readFileSync(f), contentType: TYPES[path.extname(f)] || 'application/octet-stream' });
+  });
+}
 
 (async () => {
   const [url, out] = process.argv.slice(2);
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage({ acceptDownloads: true });
+  // Service workers would answer requests the route below must serve.
+  const context = await browser.newContext({ acceptDownloads: true, serviceWorkers: 'block' });
+  if (process.env.TSG_APP_DIST) {
+    const dist = path.resolve(process.env.TSG_APP_DIST);
+    await serveDist(context, new URL(url).origin, dist);
+    console.log('[pw] serving the frontend build at', dist);
+  }
+  const page = await context.newPage();
   page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 200)));
+  if (process.env.TSG_BROWSER_TRACE) {
+    await page.addInitScript(() => { try { localStorage.setItem('tunlionLog', 'trace') } catch {} });
+    page.on('console', (m) => console.log(`[console ${new Date().toISOString().slice(11, 23)}] ${m.type()} ${m.text().slice(0, 400)}`));
+  }
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   console.log('[pw] app loaded', url);
 
@@ -30,9 +67,42 @@ const fs = require('fs');
   console.log('[pw] offer visible, accepting');
   await accept.click();
 
+  // Forced ICE restarts mid-transfer, on the live link, at the given progress.
+  const marks = (process.env.TSG_FORCE_RESTARTS || '').split(',').filter(Boolean)
+    .map((m) => (m.startsWith('t') ? { secs: Number(m.slice(1)) } : { frac: Number(m) }));
+  let forcing = Promise.resolve();
+  if (marks.length) {
+    forcing = (async () => {
+      const moving = () => page.waitForFunction(() => {
+        for (const l of window.__tunlionTestLinks?.values() || []) {
+          for (const t of l.transfers.values()) if (t.status === 'transferring') return true;
+        }
+        return false;
+      }, null, { timeout: 300000, polling: 100 });
+      await moving();
+      const since = Date.now();
+      for (const mark of marks) {
+        if (mark.secs) await new Promise((r) => setTimeout(r, Math.max(0, since + mark.secs * 1000 - Date.now())));
+        const pct = await page.waitForFunction((m) => {
+          for (const l of window.__tunlionTestLinks?.values() || []) {
+            for (const t of l.transfers.values()) {
+              if (t.status === 'transferring' && (t.progress ?? 0) >= m) {
+                l.pc.restartIce();
+                return Math.round(t.progress * 100);
+              }
+            }
+          }
+          return false;
+        }, mark.frac || 0, { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
+        console.log(`[pw] forced restartIce at ${pct}%`);
+      }
+    })().catch((e) => console.log('[pw] forced restart not reached:', String(e).slice(0, 160)));
+  }
+
   const save = page.getByRole('button', { name: /^save$/i }).first();
-  await save.waitFor({ timeout: 150000 });
+  await save.waitFor({ timeout: 300000 });
   console.log('[pw] transfer complete');
+  await Promise.race([forcing, new Promise((r) => setTimeout(r, 1000))]);
 
   // Still connected a moment after completion if it was not seen yet.
   await Promise.race([badgeSeen, new Promise((r) => setTimeout(r, 5000))]);
