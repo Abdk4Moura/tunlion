@@ -289,9 +289,6 @@ impl HostServices for CliHost {
     fn ssh_host_pubkeys(&self) -> Vec<String> {
         crate::sshkeys::host_pubkeys()
     }
-    fn install_authorized_key(&self, device: &str, pubkey: &str) -> Result<(), String> {
-        crate::sshkeys::install_authorized_key(device, pubkey).map_err(|e| e.to_string())
-    }
     async fn restore_mounts(&self, server: &str, relay: bool) -> Result<(), String> {
         crate::mount::restore_mounts(server, relay)
             .await
@@ -310,14 +307,13 @@ impl HostServices for CliHost {
         relay: bool,
         port: u16,
     ) -> Result<filament_peerloop::host::MountTransport, String> {
-        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port, false)
+        let info = crate::l2::ensure_peer_bootstrap_port(server, peer, relay, port)
             .await
             .map_err(|e| e.to_string())?;
         Ok(filament_peerloop::host::MountTransport {
             login: info.login.clone(),
             host: info.host.clone(),
             rport: info.rport,
-            key_path: info.key_path.clone(),
             known_hosts_path: info.known_hosts_path.clone(),
             direct_dest: crate::l2::l3_dest(&info),
         })

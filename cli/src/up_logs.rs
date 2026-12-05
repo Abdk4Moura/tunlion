@@ -15,7 +15,7 @@
 use crate::{
     ServiceManager, ShellPolicy, daemon_alive, detach_up, direct, dlog, drop_dir,
     install_system_service, platform, recv_cmd, require_shell_owner_ack,
-    service_manager_for_pid, settings, shell_grant_names, shell_root_note, sshkeys, subnet_forward,
+    service_manager_for_pid, settings, shell_grant_names, shell_root_note, subnet_forward,
     ui, write_pidfile,
 };
 use anyhow::{Result, bail};
@@ -595,7 +595,7 @@ pub(crate) async fn up_cmd(
         // (current AND any introduced later via pair-intro). This is a broad,
         // deliberate over-grant; --shell-only is the scoped, safer alternative.
         ShellPolicy::All => ui::say(&format!(
-            "  {} seamless shell ON, ANY paired device (now or paired later) can `tunlion shell --ssh` into this machine",
+            "  {} seamless shell ON, ANY paired device (now or paired later) can `tunlion shell` into this machine",
             ui::paint(ui::Tone::Warn, "!"),
         )),
         ShellPolicy::Only(set) => {
@@ -607,12 +607,12 @@ pub(crate) async fn up_cmd(
                 .collect::<Vec<_>>()
                 .join(", ");
             ui::say(&format!(
-                "  {} seamless shell ON for: {list}, they can `tunlion shell --ssh` into this machine",
+                "  {} seamless shell ON for: {list}, they can `tunlion shell` into this machine",
                 ui::paint(ui::Tone::Warn, "!"),
             ));
         }
         ShellPolicy::Granted if !granted_names.is_empty() => ui::say(&format!(
-            "  {} seamless shell ON for: {}, they can `tunlion shell --ssh` into this machine",
+            "  {} seamless shell ON for: {}, they can `tunlion shell` into this machine",
             ui::paint(ui::Tone::Warn, "!"),
             granted_names.join(", "),
         )),
@@ -670,33 +670,6 @@ pub(crate) async fn up_cmd(
         tokio::spawn(async move {
             direct::warm_public_ip(&context, &server).await;
         });
-    }
-    // Startup shell-key reconciliation. GATED on authoritative: in shadow the cap
-    // layer gates NOTHING, so only REPORT what would be removed (it becomes part of
-    // the pre-flip sample). Never delete a working key while the cap store is not
-    // yet the authority, else the first `grant` on any node wipes every device that
-    // has no cap grant yet.
-    {
-        let config_dir = crate::settings::config_dir();
-        let authoritative = crate::capability::cap_authoritative();
-        let revoked = crate::capability::devices_with_shell_revoked(&config_dir);
-        let ak_path = sshkeys::authorized_keys_path();
-        let ak_content = std::fs::read_to_string(&ak_path).unwrap_or_default();
-        // Emit per-device shadow logs for the WOULD-remove devices that
-        // actually have a block (avoid noise for devices without one).
-        for device in &revoked {
-            if sshkeys::has_block(&ak_content, device) && !authoritative {
-                ui::critical(&format!(
-                    "CAP-SHADOW RECONCILE (startup): WOULD remove shell key for '{device}' (cap store denies shell); NOT removing in shadow"
-                ));
-            }
-        }
-        let new_ak = crate::capability::reconcile_shell_keys(&revoked, &ak_content, authoritative);
-        if new_ak != ak_content {
-            if let Err(e) = crate::platform::SecretFile::write_str(&ak_path, &new_ak) {
-                eprintln!("shell-key reconcile (startup): failed to write authorized_keys: {e}");
-            }
-        }
     }
     // From here this process IS the daemon. When its stderr is not a terminal
     // (daemon.log, the journal, a gate's redirect) every line carries an ISO

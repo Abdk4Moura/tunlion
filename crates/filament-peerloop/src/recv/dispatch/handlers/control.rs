@@ -338,13 +338,12 @@ impl RecvLoop<'_> {
                 self.on_l2_frame(pid, v).await;
                 Step::Proceed
             }
-            // Seamless-shell bootstrap (acceptor). Opt-in (TUNLION_L2=1).
-            // DENY-BY-DEFAULT: install the initiator's managed pubkey ONLY
-            // when the link is proof-verified (`trusted`) AND the proven
-            // device holds the NEW `shell` capability, distinct from
-            // `transfer`, so pairing for file transfer never yields a shell.
-            // The write happens only here (over the authenticated channel)
-            // into a clearly-marked, removable authorized_keys block.
+            // ssh bootstrap (acceptor). Opt-in (TUNLION_L2=1).
+            // DENY-BY-DEFAULT: report this device's ssh host keys ONLY when
+            // the link is proof-verified (`trusted`) AND the proven device
+            // holds the `shell` capability, distinct from `transfer`, so
+            // pairing for file transfer never yields a shell. Nothing is
+            // written on this device.
             // Warm-bootstrap (INITIATOR side): the peer answered a
             // `shell-bootstrap` we relayed over its warm link for a `tunlion
             // ssh`. Complete the stashed reply socket(s) for this pid; the
@@ -431,9 +430,9 @@ impl RecvLoop<'_> {
             // shell-class opens.
             Some("sync-open") => self.on_sync_open(pid, v).await?,
             Some("ssh-sign-request") if !self.l2_enabled => self.on_ssh_sign_request_unserved(pid, v).await?,
-            // SSH certificate signing: parse, shell-gate (third path),
-            // clamp, sign, reply. Pure control round trip (no stream);
-            // the handler sends its own cert/refusal replies.
+            // SSH certificate signing was removed (it needed the device's
+            // sshd to trust tunlion's CA, which tunlion no longer writes);
+            // the host refuses the request by name.
             Some("ssh-sign-request") => self.on_ssh_sign_request(pid, v).await?,
             // `mount-open` is an OPEN, not a capability question. It must
             // be answered even when the L2 acceptor is off; otherwise the
