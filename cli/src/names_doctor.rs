@@ -74,8 +74,8 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
     if os == "linux" && !r.in_path {
         return Some((
             Tone::Warn,
-            "TOOLS ONLY",
-            format!("systemd-resolved runs, but /etc/resolv.conf is not its stub file, so lookups never search our names and {TOOLS}"),
+            "PARTIAL",
+            "/etc/resolv.conf is not systemd-resolved's stub file, so bare names are never searched here (full names resolve only where a listed nameserver is resolved's)".into(),
             Some("point /etc/resolv.conf at its stub: `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`".into()),
         ));
     }
@@ -147,7 +147,7 @@ mod tests {
     /// system; before a mesh, no row.
     #[test]
     fn system_wide_only_when_registered() {
-        assert_eq!(row("linux", &with(|r| r.in_path = false)).unwrap().1, "TOOLS ONLY");
+        assert_eq!(row("linux", &with(|r| r.in_path = false)).unwrap().1, "PARTIAL");
         for (os, how) in [("linux", "running as root"), ("windows", "--install --system"), ("macos", "network helper")] {
             let (_, word, detail, _) = row(os, &with(|r| r.registered = false)).unwrap();
             assert_eq!(word, "NOT REGISTERED", "{os}");
