@@ -151,11 +151,12 @@ impl RecvLoop<'_> {
             })
         };
         let ok = if let Some((n, secret)) = hit {
+            let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
                 l.trusted = true;
-                l.verified_name = Some(n.clone());
+                crate::identity::name_paired_link(l, n, view.as_deref());
                 l.expected_secret = Some((n.clone(), secret.clone()));
-                crate::identity::resolve_peer_identity(l);
+                crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
             // An overlay entry made before this proof is named by its key; it
             // takes the proved name now.

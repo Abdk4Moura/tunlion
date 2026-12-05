@@ -645,21 +645,23 @@ pub fn verify_expose(
 /// Why a proof of `cert` on link `pid` names a different device than the one
 /// the link already is, or None when it does not. One link cannot be two
 /// devices: a fleet-admitted sibling link is the key it was admitted on, and
-/// a link with a verified name is the device key that name's record holds
-/// (resolved onto the link from the record). A record that holds no key takes
-/// none from a proof.
+/// a link with a verified name is the device key that name's RECORD holds
+/// (read from the record, never from the link, whose key an earlier proof
+/// may have set). A record that holds no key takes none from a proof.
 pub fn proves_another_device(conn: &Conn, pid: &str, cert: &DeviceCert) -> Option<&'static str> {
     if admitted_as_another_device(conn, pid, cert) {
         return Some("the certificate names a different device than the sibling admitted on this link");
     }
     let l = conn.link(pid)?;
-    if l.verified_name.is_none() {
+    if matches!(l.principal_kind, PrincipalKind::FleetSibling) {
         return None;
     }
-    match l.identity_device_pub {
+    let name = l.verified_name.as_deref()?;
+    let view = conn.store_view();
+    match crate::identity::record_device_key(l, name, view.as_deref()) {
         Some(k) if k == cert.device_pub => None,
         Some(_) => Some("the certificate names a different device than the record this link is paired as"),
-        None => Some("the record this link is paired as holds no device key"),
+        None => Some("this link's paired record holds no certificate; pair again to give it one"),
     }
 }
 
@@ -774,6 +776,7 @@ mod tests {
     use super::*;
     use crate::host::{Level, VecLog};
 
+    use crate::host::{HostServices, NoHost};
     use crate::shell_gate::pair_fixture::{pair_conn, PairHost, NAME, PID};
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
@@ -800,49 +803,153 @@ mod tests {
         HashMap::from([(PID.to_string(), (nonce, Instant::now(), me))])
     }
 
-    /// The pair link `PID`, named `NAME` by its pair secret, with the key
-    /// identity resolution read from that record (`record_key`; None for a
-    /// record that holds none).
-    async fn named_link(record_key: Option<[u8; 32]>) -> (Conn, tokio::net::TcpStream) {
-        let (mut conn, far) = pair_conn(Arc::new(PairHost::default())).await;
-        let l = conn.link_mut(PID).unwrap();
-        l.identity_device_pub = record_key;
-        l.identity_user_pub = None;
-        l.identity_binding = if record_key.is_some() {
-            BindingStrength::Inferred
-        } else {
-            BindingStrength::None
-        };
-        l.principal_kind = PrincipalKind::OwnerDevice;
-        (conn, far)
+    /// A host whose device records are a real store on disk.
+    struct RecordHost(DeviceStore);
+
+    #[async_trait::async_trait]
+    impl HostServices for RecordHost {
+        fn settings_get_str(&self, key: &str) -> Option<String> { NoHost.settings_get_str(key) }
+        fn devices_load(&self) -> Vec<(String, String)> { NoHost.devices_load() }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> std::time::Duration { NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { NoHost.channel_of(secret) }
+        fn roster_snapshot_json(&self) -> Option<String> { NoHost.roster_snapshot_json() }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn now_secs(&self) -> u64 { now_secs() }
+        fn device_cert_for(&self, name: &str) -> Option<DeviceCert> { self.0.device_cert_for(name) }
+    }
+
+    /// One instance on its own store: the identity service, and the store
+    /// holding the paired record `NAME` (with `record_cert`, or none).
+    struct Rig {
+        root: std::path::PathBuf,
+        svc: IdentityService,
+        me: [u8; 32],
+    }
+
+    impl Rig {
+        fn new(tag: u32, record_cert: Option<&DeviceCert>) -> Self {
+            let root = std::env::temp_dir().join(format!("fil-id-{}-{}", std::process::id(), tag));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let svc = service(&root, Arc::new(VecLog::new()));
+            let secret = "ab".repeat(32);
+            match record_cert {
+                Some(c) => {
+                    svc.store()
+                        .devices_upsert_atomic(NAME, Some(&secret), Some(c), None, None, None, None, false)
+                        .unwrap();
+                }
+                None => {
+                    svc.store().devices_store_new(NAME, &secret, None).unwrap();
+                }
+            }
+            let me = svc.overlay.public_key_bytes().unwrap();
+            Rig { root, svc, me }
+        }
+
+        /// A fresh link `PID` on this instance: no pair proof yet, no name,
+        /// no identity, reading its records from this store.
+        async fn link(&self) -> (Conn, tokio::net::TcpStream) {
+            let (mut conn, far) = pair_conn(Arc::new(PairHost::default())).await;
+            let l = conn.link_mut(PID).unwrap();
+            l.host = Arc::new(RecordHost(DeviceStore::open(&self.root)));
+            l.trusted = false;
+            l.verified_name = None;
+            l.name = NAME.to_string();
+            l.identity_device_pub = None;
+            l.identity_user_pub = None;
+            l.identity_binding = BindingStrength::None;
+            l.identity_state = IdentityState::Pending;
+            l.identity_cert_expires = None;
+            l.principal_kind = PrincipalKind::OwnerDevice;
+            (conn, far)
+        }
+
+        /// The pair proof for `NAME` verified on link `PID`: what
+        /// `on_pair_proof` does with it.
+        fn pair_proof(conn: &mut Conn) {
+            let l = conn.link_mut(PID).unwrap();
+            l.trusted = true;
+            crate::identity::name_paired_link(l, NAME, None);
+            crate::identity::resolve_peer_identity(l);
+        }
+
+        /// Handle `dev`'s answer to a fresh challenge on link `PID`.
+        fn prove(&self, conn: &mut Conn, dev: &(Ed25519KeyPair, DeviceCert)) -> bool {
+            let nonce = [3u8; 32];
+            let mut nonces = held(nonce, self.me);
+            self.svc.handle_identity_expose(conn, PID, &answer(dev, &nonce, &self.me), &mut nonces)
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn proven_as(conn: &Conn) -> Option<[u8; 32]> {
+        conn.link(PID)
+            .filter(|l| l.identity_binding == BindingStrength::Proven)
+            .and_then(|l| l.identity_device_pub)
     }
 
     #[tokio::test]
     async fn a_named_link_is_proven_only_by_the_key_its_record_holds() {
         let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
-        let me = [7u8; 32];
-        let nonce = [3u8; 32];
         let paired = device(10, &owner);
         let other = device(11, &owner);
-        let (conn, _far) = named_link(Some(paired.1.device_pub)).await;
-        let nonces = held(nonce, me);
-        // Allowed: the record's own key.
-        let ok = verify_expose(&conn, PID, &answer(&paired, &nonce, &me), &nonces, Some(me));
-        assert_eq!(ok.map(|c| c.device_pub), Ok(paired.1.device_pub));
+        let rig = Rig::new(line!(), Some(&paired.1));
+        let (mut conn, _far) = rig.link().await;
+        Rig::pair_proof(&mut conn);
         // Denied: a valid proof of another key, same owner, on this link.
-        let swap = verify_expose(&conn, PID, &answer(&other, &nonce, &me), &nonces, Some(me));
-        assert!(swap.is_err(), "another key on a named link: {:?}", swap.map(|c| c.device_pub));
+        assert!(!rig.prove(&mut conn, &other), "another key on a named link");
+        assert_ne!(proven_as(&conn), Some(other.1.device_pub));
+        // Allowed: the record's own key.
+        assert!(rig.prove(&mut conn, &paired), "the record's own key");
+        assert_eq!(proven_as(&conn), Some(paired.1.device_pub));
     }
 
     #[tokio::test]
     async fn a_named_link_whose_record_holds_no_key_takes_none_from_a_proof() {
         let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
-        let me = [7u8; 32];
-        let nonce = [3u8; 32];
         let any = device(12, &owner);
-        let (conn, _far) = named_link(None).await;
-        let res = verify_expose(&conn, PID, &answer(&any, &nonce, &me), &held(nonce, me), Some(me));
-        assert!(res.is_err(), "a key from a proof on a certless named link: {:?}", res.map(|c| c.device_pub));
+        let rig = Rig::new(line!(), None);
+        let (mut conn, _far) = rig.link().await;
+        Rig::pair_proof(&mut conn);
+        assert!(!rig.prove(&mut conn, &any), "a key from a proof on a certless named link");
+        assert_eq!(conn.link(PID).unwrap().identity_device_pub, None);
+    }
+
+    /// A proof answered BEFORE the pair proof names the link does not survive
+    /// the naming: the link then carries the record's key (or none), and a
+    /// later answer for the earlier key is refused.
+    #[tokio::test]
+    async fn a_key_proven_before_the_name_does_not_outlive_the_naming() {
+        let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+        let paired = device(16, &owner);
+        let other = device(17, &owner);
+        for record in [Some(&paired.1), None] {
+            let rig = Rig::new(line!() * 10 + record.is_some() as u32, record);
+            let (mut conn, _far) = rig.link().await;
+            assert!(rig.prove(&mut conn, &other), "an unnamed link proves");
+            assert_eq!(proven_as(&conn), Some(other.1.device_pub));
+            Rig::pair_proof(&mut conn);
+            let l = conn.link(PID).unwrap();
+            assert_eq!(l.identity_device_pub, record.map(|c| c.device_pub), "the record decides the key");
+            assert_ne!(proven_as(&conn), Some(other.1.device_pub));
+            assert!(!rig.prove(&mut conn, &other), "the earlier key, answered again after the name");
+            assert_ne!(proven_as(&conn), Some(other.1.device_pub));
+        }
+        // An honest device that answered before its pair proof keeps Proven.
+        let rig = Rig::new(line!(), Some(&paired.1));
+        let (mut conn, _far) = rig.link().await;
+        assert!(rig.prove(&mut conn, &paired));
+        Rig::pair_proof(&mut conn);
+        assert_eq!(proven_as(&conn), Some(paired.1.device_pub));
     }
 
     /// Allowed arms that must keep proving: a link no pairing names (a code
@@ -850,29 +957,57 @@ mod tests {
     #[tokio::test]
     async fn an_unnamed_link_and_an_admitted_sibling_still_prove() {
         let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
-        let me = [7u8; 32];
-        let nonce = [3u8; 32];
         let peer = device(13, &owner);
-        let (mut conn, _far) = named_link(None).await;
-        {
-            let l = conn.link_mut(PID).unwrap();
-            l.trusted = false;
-            l.verified_name = None;
-        }
-        let code = verify_expose(&conn, PID, &answer(&peer, &nonce, &me), &held(nonce, me), Some(me));
-        assert_eq!(code.map(|c| c.device_pub), Ok(peer.1.device_pub), "a code peer proves");
-
         let sib = device(14, &owner);
+        let rig = Rig::new(line!(), None);
+        let (mut conn, _far) = rig.link().await;
+        assert!(rig.prove(&mut conn, &peer), "a code peer proves");
+        assert_eq!(proven_as(&conn), Some(peer.1.device_pub));
+
+        let (mut conn, _far) = rig.link().await;
         {
             let l = conn.link_mut(PID).unwrap();
             l.admit_fleet(owner.public_key_bytes(), sib.1.device_pub, sib.1.expires);
             l.verified_name = Some(NAME.to_string());
         }
-        let nonces = held(nonce, me);
-        let ok = verify_expose(&conn, PID, &answer(&sib, &nonce, &me), &nonces, Some(me));
-        assert_eq!(ok.map(|c| c.device_pub), Ok(sib.1.device_pub), "an admitted sibling proves");
-        let swap = verify_expose(&conn, PID, &answer(&peer, &nonce, &me), &nonces, Some(me));
-        assert!(swap.is_err(), "another key on an admitted sibling link");
+        assert!(!rig.prove(&mut conn, &peer), "another key on an admitted sibling link");
+        assert!(rig.prove(&mut conn, &sib), "an admitted sibling proves");
+        assert_eq!(proven_as(&conn), Some(sib.1.device_pub));
+    }
+
+    /// A proof on a link nothing else authenticates binds its key (for
+    /// revocation and cuts) but never stands for a device of this owner at a
+    /// gate, so it gets no same-owner default. A named pair link and an
+    /// admitted sibling keep theirs.
+    #[tokio::test]
+    async fn a_proof_alone_gets_no_same_owner_default() {
+        use filament_cap::capability::fleet_auto_trust;
+        let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
+        let paired = device(18, &owner);
+        let sib = device(19, &owner);
+        let rig = Rig::new(line!(), Some(&paired.1));
+        let gets_default = |conn: &mut Conn| {
+            let az = crate::shell_gate::peer_authz(conn, PID);
+            fleet_auto_trust(true, az.binding, true, !az.cert_revoked)
+        };
+
+        // Denied: an unnamed, unadmitted link proven as an owned device.
+        let (mut conn, _far) = rig.link().await;
+        assert!(rig.prove(&mut conn, &paired));
+        assert_eq!(proven_as(&conn), Some(paired.1.device_pub), "the key is still bound");
+        assert!(!gets_default(&mut conn), "a proof alone took the same-owner default");
+
+        // Allowed: the same proof on the link its pair proof names.
+        Rig::pair_proof(&mut conn);
+        assert!(rig.prove(&mut conn, &paired));
+        assert!(gets_default(&mut conn), "a named pair link lost its default");
+
+        // Allowed: an admitted fleet sibling.
+        let (mut conn, _far) = rig.link().await;
+        conn.link_mut(PID)
+            .unwrap()
+            .admit_fleet(owner.public_key_bytes(), sib.1.device_pub, sib.1.expires);
+        assert!(gets_default(&mut conn), "an admitted sibling lost its default");
     }
 
     /// A proof never writes a key into a paired device's record: a record
@@ -880,27 +1015,18 @@ mod tests {
     /// and the link is not proven as the key the proof named.
     #[tokio::test]
     async fn a_proof_pins_nothing_onto_a_certless_record() {
-        let root = std::env::temp_dir().join(format!("fil-id-{}-{}", std::process::id(), line!()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let svc = service(&root, Arc::new(VecLog::new()));
-        svc.store().devices_store_new(NAME, &"ab".repeat(32), None).unwrap();
-        let me = svc.overlay.public_key_bytes().unwrap();
         let owner = UserKey::from_seed(&[1u8; 32]).unwrap();
         let other = device(15, &owner);
-        let nonce = [3u8; 32];
-        let (mut conn, _far) = named_link(None).await;
-        conn.link_mut(PID).unwrap().name = NAME.to_string();
-        let mut nonces = held(nonce, me);
-        svc.handle_identity_expose(&mut conn, PID, &answer(&other, &nonce, &me), &mut nonces);
-        assert!(svc.store().device_cert_for(NAME).is_none(), "a certificate was pinned onto the record");
-        let l = conn.link(PID).unwrap();
-        assert_ne!(l.identity_device_pub, Some(other.1.device_pub), "the link took the proof's key");
-
-        // And the durable side alone writes no key into the record either.
-        let _ = svc.record_exposed_identity(PID, &other.1);
-        assert!(svc.store().device_cert_for(NAME).is_none(), "recording a proof pinned a certificate");
-        let _ = std::fs::remove_dir_all(&root);
+        let rig = Rig::new(line!(), None);
+        // Named first, then unnamed: neither writes the record.
+        let (mut conn, _far) = rig.link().await;
+        Rig::pair_proof(&mut conn);
+        rig.prove(&mut conn, &other);
+        assert!(rig.svc.store().device_cert_for(NAME).is_none(), "a certificate was pinned onto the record");
+        assert_eq!(proven_as(&conn), None, "the named link took the proof's key");
+        let (mut conn, _far) = rig.link().await;
+        assert!(rig.prove(&mut conn, &other));
+        assert!(rig.svc.store().device_cert_for(NAME).is_none(), "recording a proof pinned a certificate");
     }
 
     fn service(root: &std::path::Path, log: Arc<VecLog>) -> IdentityService {
