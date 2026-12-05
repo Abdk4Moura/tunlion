@@ -748,6 +748,21 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                         );
                     }
+                    // A paired link carries its own, pairwise, authority: a
+                    // hello that is not this owner's (a device of another
+                    // owner, paired by code, answers every nonce) admits
+                    // nothing and ends nothing there.
+                    Err(e) if !sibling_link => {
+                        log.debug(&format!("fleet-hello from {pid} not admitted on a paired link: {e}"));
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!(
+                                "fhello-verdict {fhello_ctx} outcome=ignored why={:?}",
+                                e.to_string()
+                            ),
+                        );
+                    }
                     Err(e) => {
                         log.debug(&format!("fleet-hello from {pid} rejected: {e}"));
                         fleet_hello_note(
