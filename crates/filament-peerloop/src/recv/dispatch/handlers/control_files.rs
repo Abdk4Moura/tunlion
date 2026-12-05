@@ -11,9 +11,7 @@ impl RecvLoop<'_> {
         event_source: Option<net::SourceId>,
     ) -> Result<Step> {
         let peer_dk = self.peer_device_key(&pid);
-        let peer_cut = peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
-        });
+        let peer_cut = self.cut_key(&pid).is_some();
         let RecvLoop {
             ref log,
             ref host,

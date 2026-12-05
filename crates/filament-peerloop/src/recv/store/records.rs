@@ -11,8 +11,20 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Strip terminal escape sequences and control characters from a device
-/// petname before it is stored. Pure.
+/// petname before it is stored. A name shaped like a device key name (20 to
+/// 64 hex characters, [`crate::petname::is_key_name`]) gets `-device`
+/// appended: a key name addresses the device holding that key, so no record
+/// may go by one. Pure.
 pub fn sanitize_device_name(name: &str) -> String {
+    let clean = strip_device_name(name);
+    if crate::petname::is_key_name(&clean) {
+        format!("{clean}-device")
+    } else {
+        clean
+    }
+}
+
+fn strip_device_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut chars = name.chars().peekable();
     while let Some(c) = chars.next() {

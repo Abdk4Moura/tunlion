@@ -143,6 +143,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         established_at: Some(Instant::now()),
         peer_daemon: false,
         identity_device_pub: None,
+        announced_device_pub: None,
         identity_user_pub: None,
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
@@ -525,6 +526,32 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
     let (mut removed_conn, _far, _rx) = test_conn_with_host(removed_host).await;
     removed_conn.links.insert(pid.to_string(), lan_link(pid));
     assert!(removed_conn.link_peer_name(pid).is_none());
+}
+
+/// A key-joined device's link (met on an access channel, no pair, no name
+/// proved) is placed and its reach-pong keyed by the key name of the key its
+/// overlay announce proved, and by nothing else: not its presence name.
+#[tokio::test]
+async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "access-link";
+    let mut link = direct_link(pid, "ci-runner", "dovm", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = true;
+    conn.links.insert(pid.to_string(), link);
+    let key = [0x5a; 32];
+    let kn = crate::petname::key_name(&key);
+    assert!(warm_link_for(&conn, &kn).is_none(), "no key proved yet: not reachable by any key name");
+    assert_eq!(conn.link_peer_name(pid), None);
+    conn.note_announced_key(pid, key);
+    assert_eq!(warm_link_for(&conn, &kn).map(|(p, _)| p).as_deref(), Some(pid));
+    assert_eq!(warm_link_for(&conn, &hex::encode(key)).map(|(p, _)| p).as_deref(), Some(pid));
+    assert_eq!(conn.link_peer_name(pid).as_deref(), Some(kn.as_str()), "the reach-pong keys it by its key name");
+    for presence in ["dovm", "ci-runner"] {
+        assert!(warm_link_for(&conn, presence).is_none(), "{presence}: a presence name reaches nothing");
+    }
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link

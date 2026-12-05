@@ -507,9 +507,11 @@ pub(crate) enum Cmd {
         /// Read the invitation from an already-open file descriptor.
         #[arg(long, value_name = "FD", conflicts_with = "invite_file")]
         invite_fd: Option<i32>,
-        /// With an invitation file: the name proposed for this device (default:
-        /// hostname). With a code: what to call the device that showed the code
-        /// (default: the name it announces); that device names this one.
+        /// With a pairing code: what to call the device that showed the code
+        /// (default: the name it announces); that device names this one. With
+        /// a mesh join code (`tljoin1-...`) or an invitation file: the name
+        /// this device proposes for itself (default: hostname), which the
+        /// owner sees beside this device's key when it confirms.
         #[arg(long)]
         name: Option<String>,
         /// Owner device display name when several owners are present.
