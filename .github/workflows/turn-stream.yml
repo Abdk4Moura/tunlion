@@ -40,7 +40,7 @@ jobs:
   turn-stream:
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -65,20 +65,40 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
+      # DIAGNOSTIC (diag/relay-restart-instr, never merged): instrumented
+      # webrtc-sctp/webrtc-ice (diag-vendor/), browser cells with the prober's
+      # first ICE restart forced mid-transfer, arm A stock behaviour, arm B
+      # the SCTP write loop tolerating a send error.
+      - name: Build the instrumented CLI
+        run: |
+          cargo build --release -p tunlion --bin tunlion
+          sha256sum target/release/tunlion; git rev-parse HEAD
 
-      # The bridge unit tests include a real webrtc-rs TURN client and server
-      # allocating and relaying through the TCP bridge.
-      - name: Bridge unit tests
-        run: cargo test -p tunlion-transport --lib turn_bridge
-
-      - name: Build the CLI
-        run: cargo build --release -p tunlion --bin tunlion
-
-      - name: TURN TCP/TLS gates
+      - name: Browser cells with a restart mid-transfer
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
-          TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
-        run: bash cli/tests/turn-stream-gates.sh
+          TSG_BROWSER_TRACE: "1"
+          TSG_PAYLOAD_MIB: "40"
+          TSG_ROOM_QUERY: "?upgradefirstms=1500"
+        run: |
+          set +e
+          T="$RUNNER_TEMP/turn-stream-evidence"; mkdir -p "$T"
+          sha256sum "$TUNLION_BIN" | tee "$T/binary.sha256"; git rev-parse HEAD | tee -a "$T/binary.sha256"
+          for i in $(seq 1 5); do
+            for arm in A B; do
+              E="$T/$arm-$i"
+              if [ "$arm" = B ]; then export TSG_SEND_ENV="TUNLION_DIAG_SCTP_TOLERATE=1"; else unset TSG_SEND_ENV; fi
+              TURN_GATE_CELLS="C2 C4" TURN_GATE_EVIDENCE="$E" timeout 900 bash cli/tests/turn-stream-gates.sh > "$E.log" 2>&1
+              for c in C2 C4; do
+                if grep -q "PASS: $c: browser received byte for byte" "$E.log"; then r=pass; else r=FAIL; fi
+                acc=$(grep -c "restart ACCEPTED" "$E/$c-send.err" 2>/dev/null)
+                ref=$(grep -c "restart REFUSED" "$E/$c-send.err" 2>/dev/null)
+                serr=$(grep -c "SCTP write_loop: net_conn.send error" "$E/$c-send.err" 2>/dev/null)
+                echo "TALLY arm=$arm round=$i cell=$c $r restart_accepted=$acc restart_refused=$ref sctp_send_errors=$serr" | tee -a "$T/tally.txt"
+              done
+            done
+          done
+
 
       - name: Upload evidence
         if: always()

@@ -180,7 +180,7 @@ mkid "$S" turn-gate-sender
 mkid "$R" turn-gate-receiver
 
 PAY="$WORK/payload.bin"
-head -c $((4 * 1024 * 1024 + 77)) /dev/urandom >"$PAY"
+head -c $(( ${TSG_PAYLOAD_MIB:-4} * 1024 * 1024 + 77)) /dev/urandom >"$PAY"
 PAYHASH="$(sha256sum "$PAY" | cut -d' ' -f1)"
 
 wait_bounded() {
@@ -249,11 +249,11 @@ browser_cell() {
   say "$cell: CLI (ns, $mode) -> Chromium (host)"
   firewall "$mode"
   local room="tsg-$cell-$RANDOM$RANDOM"
-  ( cd "$HERE" && node turn-stream-browser.cjs "$APP/rooms/$room" "$WORK/dl-$cell" ) \
+  ( cd "$HERE" && node turn-stream-browser.cjs "$APP/rooms/$room${TSG_ROOM_QUERY:-}" "$WORK/dl-$cell" ) \
     >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
   sleep 8
-  send_in_ns "$EVID/$cell-send" "$room" &
+  send_in_ns "$EVID/$cell-send" "$room" ${TSG_SEND_ENV:-} &
   local spid=$!; PIDS+=("$spid")
   wait_bounded "$spid" 150; local src=$?
   wait_bounded "$bpid" 60; local brc=$?

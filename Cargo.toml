@@ -133,3 +133,8 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.tar]
 opt-level = "z"
+
+# DIAGNOSTIC ONLY (diag/relay-restart-instr, never merged): instrumented copies.
+[patch.crates-io]
+webrtc-sctp = { path = "diag-vendor/webrtc-sctp-0.17.1" }
+webrtc-ice = { path = "diag-vendor/webrtc-ice-0.17.1" }
