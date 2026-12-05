@@ -746,11 +746,11 @@ impl RecvDaemon for CliRecv {
     fn wg_usable(&self) -> bool {
         crate::wg::usable()
     }
-    fn wg_claim_attempt(&self, addr: &str) -> bool {
-        crate::wg::claim_attempt(addr)
+    fn wg_peer_configured(&self, peer_overlay: &str) -> bool {
+        crate::wg::peer_configured(peer_overlay)
     }
-    fn wg_release_attempt(&self, addr: &str) {
-        crate::wg::release_attempt(addr)
+    fn wg_withdraw_stale(&self, live_direct: &[String]) -> Vec<String> {
+        crate::wg::withdraw_stale(live_direct)
     }
     fn wg_local_offer(&self) -> Result<(String, u16)> {
         crate::wg::local_offer()
@@ -763,6 +763,7 @@ impl RecvDaemon for CliRecv {
         mtu: u32,
         peer_underlay: std::net::IpAddr,
         peer_wg_port: u16,
+        psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> Result<()> {
         crate::wg::adopt_peer(
             peer_pub,
@@ -771,6 +772,7 @@ impl RecvDaemon for CliRecv {
             mtu,
             peer_underlay,
             peer_wg_port,
+            psk,
         )
         .await
     }

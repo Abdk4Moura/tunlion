@@ -146,15 +146,17 @@ impl RecvLoop<'_> {
                 self.on_worker_ports(v);
                 Step::Proceed
             }
-            // WireGuard key announcement. Symmetric: whoever hears one
-            // configures that peer and answers with its own if it has not
-            // already, so two messages converge and neither end waits for
-            // the other to move first. This rides the control channel
+            // The WireGuard key exchange (wg_exchange): the initiator's offer
+            // and the responder's answer. It rides the control channel
             // because an out-of-band QUIC stream races with tunlion's own
             // stream acceptor: the first version opened one and both ends
             // hung after creating their interface.
             Some("wg-key") => {
                 self.on_wg_key(pid, v).await;
+                Step::Proceed
+            }
+            Some("wg-key-ack") => {
+                self.on_wg_key_ack(pid, v).await;
                 Step::Proceed
             }
             // Certificate renewal. Expiry is the only bound this system has,
@@ -479,6 +481,7 @@ mod tests {
             ("pair-intro", "link-revoked"),
             ("fleet-rendezvous", "link-revoked"),
             ("wg-key", "link-revoked"),
+            ("wg-key-ack", "link-revoked"),
             ("worker-ports", "link-revoked"),
             ("depart", "link-revoked"),
         ] {

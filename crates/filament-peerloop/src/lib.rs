@@ -87,6 +87,7 @@ pub mod dns;
 pub mod l3;
 pub mod lan_glue;
 pub mod limits;
+pub mod wg_exchange;
 pub mod link_manager;
 pub mod liveness;
 pub mod local;

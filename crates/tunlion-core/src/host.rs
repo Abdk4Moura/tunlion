@@ -922,10 +922,12 @@ impl RecvDaemon for CoreDaemon {
     fn wg_usable(&self) -> bool {
         false
     }
-    fn wg_claim_attempt(&self, _addr: &str) -> bool {
+    fn wg_peer_configured(&self, _peer_overlay: &str) -> bool {
         false
     }
-    fn wg_release_attempt(&self, _addr: &str) {}
+    fn wg_withdraw_stale(&self, _live_direct: &[String]) -> Vec<String> {
+        Vec::new()
+    }
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {
         anyhow::bail!("wireguard is not served by this core profile")
     }
@@ -937,6 +939,7 @@ impl RecvDaemon for CoreDaemon {
         _mtu: u32,
         _peer_underlay: std::net::IpAddr,
         _peer_wg_port: u16,
+        _psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()> {
         anyhow::bail!("wireguard is not served by this core profile")
     }

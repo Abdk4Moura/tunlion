@@ -1698,6 +1698,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_state_job,
             last_expose_tick,
+            wg: crate::wg_exchange::Exchange::default(),
         },
         ticks: Ticks {
             lan_started,
