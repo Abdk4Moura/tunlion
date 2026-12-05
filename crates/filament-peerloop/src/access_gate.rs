@@ -245,7 +245,16 @@ pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
         ),
         link.identity_device_pub,
     );
-    identity_or_announced(identity, link.identity_device_pub, link.announced_device_pub)
+    let announced = announced_for_name(link.verified_name.as_deref(), link.announced_device_pub);
+    identity_or_announced(identity, link.identity_device_pub, announced)
+}
+
+/// The announced key a decision may fall back on: only on a link that proved
+/// no record name, or whose proved name is that key's own key name. A link
+/// that proved a record's name is decided by the key the record holds and
+/// nothing else, so an announce never stands in for it. Pure.
+pub fn announced_for_name(verified_name: Option<&str>, announced: Option<DeviceKey>) -> Option<DeviceKey> {
+    announced.filter(|a| verified_name.is_none_or(|n| crate::petname::key_name_matches(n, a)))
 }
 
 /// Every device key a link names: its identity key, resolved or not, and the
@@ -810,6 +819,30 @@ mod tests {
         assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b]);
         l.identity_device_pub = Some(b);
         assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b], "one key named twice is one key");
+    }
+
+    /// A link that proved a record's name is decided by that record's key: an
+    /// announce on it never stands in, while a link that proved no name, or
+    /// the announced key's own key name, falls back on the announce.
+    #[test]
+    fn an_announce_never_stands_in_on_a_link_that_proved_a_record_name() {
+        let b = [2u8; 32];
+        let kn = crate::petname::key_name(&b);
+        assert_eq!(announced_for_name(None, Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some(&kn), Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some(&hex::encode(b)), Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some("laptop"), Some(b)), None);
+        assert_eq!(announced_for_name(Some(&crate::petname::key_name(&[1u8; 32])), Some(b)), None);
+        use crate::shell_gate::link_fixture::link;
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let mut l = link(host, None, None);
+        l.identity_state = filament_cap::capability::IdentityState::Pending;
+        l.identity_binding = filament_cap::capability::BindingStrength::None;
+        l.announced_device_pub = Some(b);
+        l.verified_name = Some("laptop".into());
+        assert_eq!(peer_device_key(&l), None, "a record-named link with no identity has no key");
+        l.verified_name = None;
+        assert_eq!(peer_device_key(&l), Some(b));
     }
 
     struct Mesh {
