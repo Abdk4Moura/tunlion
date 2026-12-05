@@ -272,6 +272,24 @@ fs_cli 90 as_node erin send "$WORK/u5c.txt" --to bravo; rc=$(fs_rc)
 sleep 2
 if [ "$paired" = 0 ] && [ "$rc" != 0 ] && nowhere u5c.txt; then ok "gateU5c: after the pairing's end erin->bravo is refused (rc=$rc) and lands nowhere"
 else bad "gateU5c: erin->bravo after the pairing's end rc=$rc (paired rc $paired), landed: $(ls "$WORK"/*-drop | tr '\n' ' ')"; fi
+# An impostor on the fleet channel: mallory is another owner's device that
+# holds the fleet's rendezvous secret. Its hello does not chain to this owner,
+# so a sibling it meets there refuses it and drops the link (a paired link
+# from another owner is left alone instead: direct-flap and lan-discovery).
+mkdir -p "$WORK/mallory" "$WORK/home-mallory" "$WORK/mallory-drop"
+as_node mallory init --name mallory --recovery-file "$WORK/mallory.rec" --yes --no-background >"$WORK/mallory-init.log" 2>&1
+cp "$WORK/bravo/fleet.rv" "$WORK/mallory/fleet.rv" 2>/dev/null
+up_node mallory
+if wait_log "$WORK/up-bravo.log" "fleet-hello from .* rejected: device cert chains to a different user key" 40 \
+   || wait_log "$WORK/up-charlie.log" "fleet-hello from .* rejected: device cert chains to a different user key" 5; then
+  who=bravo; grep -qE "fleet-hello from .* rejected: device cert chains" "$WORK/up-bravo.log" || who=charlie
+  mpid=$(grep -oE "fleet-hello from [A-Za-z0-9_-]+ rejected: device cert chains" "$WORK/up-$who.log" | head -1 | awk '{print $3}')
+  if grep -qE "drop_link\($mpid\) ordered by .*control_fleet" "$WORK/up-$who.log" && ! grep -q "fleet device 'mallory'" "$WORK/up-$who.log"; then
+    ok "gateU6: an impostor's hello on the fleet channel is refused and its link dropped ($who)"
+  else bad "gateU6: the impostor's link to $who was not dropped"; grep -E "$mpid" "$WORK/up-$who.log" | tail -5; fi
+else bad "gateU6: no sibling evaluated the impostor's hello"; ls "$WORK/mallory"; tail -5 "$WORK/up-mallory.log"; fi
+kill "$PID_mallory" 2>/dev/null
+
 say "V: a freeze of charlie in bravo's access store cuts charlie off at bravo"
 # echo's files on bravo: the positive control below is a granted sibling.
 # charlie's shell on bravo: V2 shows the freeze wins over a held grant.

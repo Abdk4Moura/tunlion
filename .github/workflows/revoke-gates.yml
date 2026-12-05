@@ -375,9 +375,10 @@ jobs:
         run: |
           set -uo pipefail
           g=cli/tests/fleet-automesh-gates.sh
-          # 35: U5 now asserts a code pairing's scope (U5 lands, U5b exec
-          # refused, U5c refused after the pairing's end).
-          want=35
+          # 36: U5 now asserts a code pairing's scope (U5 lands, U5b exec
+          # refused, U5c refused after the pairing's end); U6 an impostor
+          # holding the fleet secret is refused and dropped.
+          want=36
           echo "gate tree: $(git rev-parse HEAD) ($g)"
           code=0
           out="$(timeout 600 bash "$g" 2>&1)" || code=$?
