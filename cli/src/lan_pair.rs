@@ -30,6 +30,7 @@ use crate::ui;
 const FRAME_TYPES: &[&str] = &[
     "pake-msg",
     "pake-confirm",
+    "pake-refused",
     "identity-expose",
     "identity-expose-ack",
     "pair-name",
@@ -84,6 +85,7 @@ fn ceremony_frame_kind(v: &Value, confirmed: bool) -> Result<&'static str> {
     Ok(match kind {
         "pake-msg" => "pake-msg",
         "pake-confirm" => "pake-confirm",
+        "pake-refused" => "pake-refused",
         "pair-name" => "pair-name",
         "lan-hello" => "lan-hello",
         "identity-expose" => "identity-expose",
@@ -149,7 +151,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                 if let Some(cert) = my_cert.as_ref() {
                     let sign = |m: &[u8]| crate::overlay::overlay_sign_possession(m).ok();
                     if let Some(payload) = crate::pair_cmd::build_identity_expose(
-                        cer.k().map(|k| k.as_slice()).unwrap_or(&[]),
+                        cer.k().map(|k| k.as_slice()).expect("a confirmed ceremony holds its session key"),
                         &my_fp,
                         &their_fp,
                         cer.caps_canon(),
@@ -175,9 +177,15 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
         let frame = pair_read(&mut link.recv).await.context("pairing frame")?;
         let kind = ceremony_frame_kind(&frame, cer.secret().is_some())?;
         match kind {
-            "pake-msg" | "pake-confirm" => match cer.on_signal(&frame, Some(fps)) {
+            "pake-msg" | "pake-confirm" | "pake-refused" => match cer.on_signal(&frame, Some(fps)) {
                 PakeInbound::Consumed => {}
-                PakeInbound::Abort(why) => bail!("pairing REFUSED: {why}"),
+                PakeInbound::Abort(why) => {
+                    // Tell the other side the code did not match.
+                    if let Some(refusal) = cer.take_refusal() {
+                        let _ = pair_write(&mut link.send, &refusal).await;
+                    }
+                    bail!("pairing REFUSED: {why}")
+                }
                 PakeInbound::Ignored => bail!("pairing REFUSED: unexpected non-PAKE frame"),
                 PakeInbound::Reply(reply) => pair_write(&mut link.send, &reply).await?,
             },

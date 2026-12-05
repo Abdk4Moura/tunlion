@@ -2095,7 +2095,7 @@ async fn pair_with_purpose(
                 // substituted a DTLS cert OR rewrote caps ⇒ ABORT, agree NOTHING.
                 if matches!(
                     data["type"].as_str(),
-                    Some("pake-msg") | Some("pake-confirm")
+                    Some("pake-msg") | Some("pake-confirm") | Some("pake-refused")
                 ) {
                     if signaling_blocked {
                         continue;
@@ -2175,6 +2175,11 @@ async fn pair_with_purpose(
                             }
                         }
                         PakeInbound::Abort(why) => {
+                            // Tell the other side the code did not match, so it ends with
+                            // that instead of waiting out its deadline.
+                            if let Some(refusal) = cer.take_refusal() {
+                                sio.emit("signal", json!({ "to": from, "data": refusal })).await.ok();
+                            }
                             bail!(
                                 "pairing REFUSED: {why}. Nothing was stored; ask for a FRESH code."
                             );
@@ -2261,7 +2266,7 @@ async fn pair_with_purpose(
                             let caps: Vec<String> =
                                 if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                             if let Some((cert, payload)) =
-                                seal_enrol_grant(cer.k().map(|k| k.as_slice()).unwrap_or(&[]), &owner_key, dpub, &caps, enrol_ttl)
+                                seal_enrol_grant(cer.k().map(|k| k.as_slice()).expect("a confirmed ceremony holds its session key"), &owner_key, dpub, &caps, enrol_ttl)
                             {
                                 // Remember what we issued; the RECORD is written at
                                 // ceremony completion, where the pair secret also
