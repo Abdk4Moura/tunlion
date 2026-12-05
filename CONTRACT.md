@@ -1824,13 +1824,15 @@ command that mentions one now carries the LIVE endpoint state:
   It has NO kernel route: native tools reach a device by name only via
   `tunlion forward <device>:<port> --socks` or `L3::dial`.
 - Device names (kernel overlay): a device answers to its bare name and to
-  `<device>.<mesh name>`, the owner-signed mesh name (`tunlion set mesh-name`).
-  The daemon answers them at `fdf1:1af7:c30d::53` from the TUN loop, and the OS
-  routes only the mesh domain there (Linux: systemd-resolved per link, with the
-  mesh name as a search domain; without resolved nothing is registered). A name
-  two devices share resolves to nothing; a bare name that resolves elsewhere on
-  the host (hosts file, upstream DNS) is not served bare. Nothing is written to
-  /etc/hosts; an old tunlion block there is removed once.
+  `<device>.<mesh label>` (the mesh root's 10-character base32 label, for
+  local resolution only), and `<device>.<local mesh name>` when the owner set
+  one (`tunlion set mesh-name`). The daemon answers them at
+  `fdf1:1af7:c30d::53` from the TUN loop, and the OS routes only those domains
+  there, searching `b.<mesh label>` (Linux: systemd-resolved per link, from a
+  root daemon only; Windows: NRPT rules and the adapter suffix; macOS: the
+  network helper's key). A name two devices share resolves to nothing; a bare
+  name that resolves elsewhere on the host (hosts file, upstream DNS) is not
+  served bare. Nothing is written to /etc/hosts or resolv.conf.
 - The daemon reconciles `expose.json` on a short tick even where there is no
   unix control socket (Windows), so `expose` is verified on every platform.
 
