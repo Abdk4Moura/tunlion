@@ -17,8 +17,7 @@
 //!     evaluation behind the store read lives in `filament-cap` as
 //!     `authorize_in` / `fleet_inputs_in`, so a caller holding an injected
 //!     store never re-reads the file,
-//!   - `devices_with_shell_revoked` (reads a `crate::identity::DeviceCert`) and
-//!     `reconcile_shell_keys` (edits `crate::sshkeys`).
+//!   - `devices_with_shell_revoked` (reads a `crate::identity::DeviceCert`).
 //! These call INTO `filament-cap`; the crate never calls back.
 
 pub use filament_cap::capability::*;
@@ -146,10 +145,8 @@ pub fn invalidate_cap_cache() {
     }
 }
 
-/// Persist the cap store, then return the devices whose shell keys must be
-/// reconciled. Reconciliation is a property of the WRITE: any code path that
-/// saves the cap store MUST process the returned list (gated on authoritative,
-/// filtered by `sshkeys::has_block`), so a future sync path cannot forget it.
+/// Persist the cap store, then return the devices the capability layer no
+/// longer authorizes for `shell`.
 pub fn save_and_list_revoked(
     store: &[Value],
     config_dir: &std::path::Path,
@@ -953,25 +950,18 @@ pub fn cap_gate_effective_with_identity(
     }
 }
 
-/// Compute the set of devices whose managed authorized_keys blocks must be
-/// removed because the capability layer no longer authorizes `shell`.
-/// Returns petnames. Called by the shell-key reconciler on daemon start
-/// and on cap-store change. Idempotent — running it with no drift is a no-op.
+/// Compute the set of devices the capability layer no longer authorizes for
+/// `shell`. Returns petnames.
 ///
 /// Uses `evaluate_grants_only` (NOT `evaluate`) DELIBERATELY. `shell` is a
 /// deliberate-tier action: it is authorized only by an explicit owner-signed
 /// grant, never by the owner shortcut. A same-owner FLEET device shares the
 /// owner's `user_pub`, so plain `evaluate` would apply the owner shortcut and
 /// return Authorized for it unconditionally — the device would then NEVER appear
-/// in the revoked set, so the reconciler would NEVER strip its authorized_keys.
-/// Net effect of that bug: grant shell to a fleet device (key installs), revoke
-/// the grant, and the key STAYS — permanent SSH on the one surface that bypasses
-/// every tunlion gate. That is the exact revocation gap the reconciler exists to
-/// close (#24), reopened for fleet devices. `evaluate_grants_only` removes the
-/// owner shortcut so key presence tracks the explicit shell grant for fleet
-/// devices exactly as it does for external ones. (The live shell OPEN is gated
-/// separately at cap_gate_effective with scoped_in_bounds=false, i.e. grant-only;
-/// this keeps the KEY surface consistent with that gate.)
+/// in the revoked set. `evaluate_grants_only` removes the owner shortcut so the
+/// set tracks the explicit shell grant for fleet devices exactly as it does for
+/// external ones, consistent with the live shell OPEN gate at cap_gate_effective
+/// (scoped_in_bounds=false, i.e. grant-only).
 
 /// Shadow counters and the flip diagnostics. Kept out of the decision so the
 /// one transfer policy can be shared while the CLI retains its observability.
@@ -1238,25 +1228,9 @@ pub fn devices_with_shell_revoked(config_dir: &std::path::Path) -> Vec<String> {
     revoked
 }
 
-/// Gated shell-key reconciliation: strips managed authorized_keys blocks for
-/// `revoked` devices from `ak_content`. Under authoritative, blocks are stripped;
-/// in shadow, content is returned UNCHANGED (report-only). Caller emits per-device
-/// WOULD-remove log lines in shadow from the `revoked` list, then writes the returned
-/// content only when it differs from the input.
-pub fn reconcile_shell_keys(revoked: &[String], ak_content: &str, authoritative: bool) -> String {
-    if !authoritative {
-        return ak_content.to_string();
-    }
-    let mut content = ak_content.to_string();
-    for device in revoked {
-        content = crate::sshkeys::strip_block(&content, device);
-    }
-    content
-}
-
 // ---------------------------------------------------------------------------
-// Tests (the glue subset: store-I/O, observability counters, DeviceCert-backed
-// reconciliation. The pure signed-object / evaluate / composer tests live in
+// Tests (the glue subset: store-I/O, observability counters, the DeviceCert-backed
+// revoked set. The pure signed-object / evaluate / composer tests live in
 // the filament-cap crate.)
 // ---------------------------------------------------------------------------
 
@@ -2107,9 +2081,8 @@ pub(crate) mod tests {
         assert_eq!(after[1] - before[1], 0);
     }
 
-    /// Shell-key reconciler test: after revoking shell, the device must appear
-    /// in the revoked list (the cap store no longer authorizes it). The actual
-    /// authorized_keys cleanup is done by the caller in main.rs.
+    /// After revoking shell, the device must appear in the revoked list (the
+    /// cap store no longer authorizes it).
     #[test]
     fn shell_revoke_returns_device_in_revoked_list() {
         // Holds the shared lock like every other gate test: these call the
@@ -2235,7 +2208,7 @@ pub(crate) mod tests {
         assert_eq!(
             after,
             vec!["bob".to_string()],
-            "device must appear in revoked list after shell revoke (authorized_keys block still exists — reconciler needed)"
+            "device must appear in revoked list after shell revoke"
         );
 
         std::fs::remove_dir_all(&tmp).ok();
@@ -2261,136 +2234,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
-    /// E2E: after revoke + reconciler, NO tunlion-managed authorized_keys
-    /// block remains. Exercises the full pipeline: devices_with_shell_revoked
-    /// → strip_block → block gone.
-    #[test]
-    fn shell_revoke_e2e_block_removed_after_reconcile() {
-        let owner = make_owner();
-        let nonce = self_resource_nonce();
-        let pk = owner_pub(&owner);
-        let resource = self_resource_id(&pk);
-        let target = CapTarget::Device([0xcc; 32]);
-        let bob_user_pub = [0xaa; 32];
-
-        let mut hdr = CapHeader {
-            resource: resource.clone(),
-            epoch: 0,
-            owner_pub: pk,
-            nonce,
-            floors: vec![],
-            issued_at: now_secs(),
-            prev_owner_pub: None,
-            prev_header_hash: None,
-            sig: [0u8; 64],
-        };
-        hdr.sig = sign_cap_header(&hdr, &owner);
-        let store_hdr = CapHeader {
-            resource: "self".to_string(),
-            ..hdr.clone()
-        };
-
-        let v1 = hlc_next(0, now_ms());
-        let grant = make_grant(&owner, target, "self", &["shell"], v1, 86400);
-        let v2 = hlc_next(v1, now_ms());
-        let revoke = make_revoke(&owner, target, "self", v2, 86400);
-
-        let cert_json = serde_json::json!({
-            "devicePub": hex::encode([0xcc; 32]),
-            "userPub": hex::encode(bob_user_pub),
-            "expires": now_secs() + 90 * 24 * 3600,
-            "issued": now_secs(),
-            "sig": hex::encode([0u8; 64]),
-        });
-
-        let tmp = std::env::temp_dir().join(format!("fil-recon2-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // 1. Setup: grant shell, write caps.json + devices.json
-        let mut store = vec![];
-        let mut hdr_json = hdr.to_json();
-        hdr_json["resource"] = serde_json::json!("self");
-        store.push(hdr_json);
-        apply_cap_op(&mut store, &store_hdr, &grant, now_secs()).unwrap();
-        save_cap_store(&tmp, &store).unwrap();
-
-        let devices = vec![serde_json::json!({
-            "name": "bob",
-            "secret": "aa".repeat(32),
-            "v": 2,
-            "caps": ["transfer"],
-            "deviceCert": cert_json,
-            "userKey": hex::encode(bob_user_pub),
-        })];
-        std::fs::write(
-            &tmp.join("devices.json"),
-            serde_json::to_string(&serde_json::json!(devices)).unwrap(),
-        )
-        .unwrap();
-
-        // 2. Mock authorized_keys with managed block for "bob"
-        let mock_ak = format!(
-            "# BEGIN tunlion-managed bob\nssh-ed25519 AAAAfake tunlion-managed\n# END tunlion-managed bob\n"
-        );
-        assert!(crate::sshkeys::has_block(&mock_ak, "bob"));
-
-        // 3. Apply revoke, save caps.json
-        apply_cap_op(&mut store, &store_hdr, &revoke, now_secs()).unwrap();
-        save_cap_store(&tmp, &store).unwrap();
-
-        // 4. Reconciler pipeline: devices_with_shell_revoked → strip_block → block gone
-        let revoked = devices_with_shell_revoked(&tmp);
-        assert!(
-            revoked.contains(&"bob".to_string()),
-            "bob must appear in revoked list after shell revoke"
-        );
-
-        // Simulate what the caller (Cmd::Grant / daemon-start) does:
-        // for each revoked device, strip its block from the mock authorized_keys
-        let mut cleaned = mock_ak.clone();
-        for device in &revoked {
-            cleaned = crate::sshkeys::strip_block(&cleaned, device);
-        }
-
-        // Verify the block is actually removed
-        assert!(
-            !crate::sshkeys::has_block(&cleaned, "bob"),
-            "e2e: after reconcile, NO tunlion-managed authorized_keys block must remain for bob"
-        );
-
-        std::fs::remove_dir_all(&tmp).ok();
-    }
-
-    /// Proves the EXACT safety property whose absence was the shadow #24 bug:
-    /// authoritative=true → block IS stripped; authoritative=false → block
-    /// is NOT stripped (shadow report-only). Both assertions on the SAME
-    /// input so a regression in the gate is caught by CI, not by inspection.
-    #[test]
-    fn reconcile_shell_keys_gated_on_authoritative() {
-        let mock_ak = "# BEGIN tunlion-managed bob\nssh-ed25519 AAAAfake tunlion-managed\n# END tunlion-managed bob\n";
-        let revoked = vec!["bob".to_string()];
-
-        // Under authoritative, the block IS removed.
-        let out_auth = reconcile_shell_keys(&revoked, mock_ak, true);
-        assert!(
-            !crate::sshkeys::has_block(&out_auth, "bob"),
-            "authoritative: block must be removed"
-        );
-
-        // Under shadow, the block is NOT removed (report-only).
-        let out_shadow = reconcile_shell_keys(&revoked, mock_ak, false);
-        assert!(
-            crate::sshkeys::has_block(&out_shadow, "bob"),
-            "shadow: block must NOT be removed — report-only"
-        );
-    }
-
-    /// BLOCKER-1 regression: the shell-key reconciler must track the explicit
-    /// grant for a SAME-OWNER fleet device (device cert userPub == owner pubkey),
-    /// exactly as it does for an external device. With `evaluate` (owner shortcut)
-    /// a same-owner device was ALWAYS Authorized → NEVER in the revoked set → its
-    /// authorized_keys block was never stripped: grant shell, revoke it, key stays
-    /// forever. `evaluate_grants_only` fixes it. This test would PASS with the bug
+    /// BLOCKER-1 regression: the revoked set must track the explicit grant for
+    /// a SAME-OWNER fleet device (device cert userPub == owner pubkey), exactly
+    /// as it does for an external device. With `evaluate` (owner shortcut) a
+    /// same-owner device was ALWAYS Authorized → NEVER in the revoked set. `evaluate_grants_only` fixes it. This test would PASS with the bug
     /// present on the external-device tests above (different userPub) and FAIL only
     /// for a same-owner device — which is the case the bug uniquely affected.
     #[test]

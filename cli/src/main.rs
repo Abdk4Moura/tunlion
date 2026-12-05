@@ -54,7 +54,6 @@ mod exec_recv;
 mod exec_send;
 mod exec_warm;
 mod sync_cmd;
-mod ssh_ca;
 /// `tunlion expose`: publish a local port on the L3 overlay. The CLI/config side
 /// is portable; the daemon listeners (Exposer) are Linux-gated with L3.
 mod expose;
@@ -318,9 +317,9 @@ mod l3_state;
 #[cfg(l3)]
 mod wg;
 mod shutdown;
-#[cfg(feature = "ssh-server")]
-mod sshd;
 mod sshkeys;
+#[cfg(test)]
+mod no_system_ssh_tests;
 mod local;
 mod ui;
 mod style;
@@ -1751,10 +1750,8 @@ fn down_cmd() -> Result<()> {
 // ---------------------------------------------------------------- reset -----
 // `tunlion reset`: a conservative clean-slate for the LOCAL machine. It removes
 // only tunlion's OWN state under the config dir (identity/overlay keys, the
-// paired-device store, the capability store, pending consent requests, the
-// managed ssh material) and strips the delimited `# BEGIN/END tunlion-managed
-// <device>` blocks it installed in ~/.ssh/authorized_keys. It NEVER touches the
-// user's real ssh keys or any authorized_keys lines outside those blocks.
+// paired-device store, the capability store, pending consent requests, its
+// ssh host-key pins). It never touches ~/.ssh or anything under /etc/ssh.
 
 /// Remove `path` if present: Ok(true) removed, Ok(false) absent (idempotent),
 /// Err when it exists and could not be removed. The error is the caller's to

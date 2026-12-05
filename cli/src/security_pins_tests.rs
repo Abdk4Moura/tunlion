@@ -321,8 +321,7 @@ fn cap_authorize_uses_the_requested_resource_header() {
 }
 
 /// Saving the cap store reports every certified device that no longer holds
-/// a shell grant, so the caller strips its authorized_keys block. An empty
-/// report would leave a revoked device's SSH key installed.
+/// a shell grant.
 #[test]
 fn saving_the_cap_store_lists_devices_without_shell() {
     let dir = unique_dir("revoked");

@@ -8,7 +8,6 @@ name: publish-registries
 #   filament-id-v<ver>       -> filament-id    (crates.io)
 #   filament-pair-v<ver>     -> filament-pair  (crates.io)
 #   secret-write-v<ver>      -> secret-write   (crates.io)
-#   authkeys-managed-v<ver>  -> authkeys-managed (crates.io)
 #   tunlion-<x>-v<ver>       -> tunlion-<x>    (crates.io), from crates/filament-<x>
 #
 # The CLI package was renamed from filament-cli to tunlion at 0.9.2, and the
@@ -37,7 +36,6 @@ on:
       - "filament-id-v*"
       - "filament-pair-v*"
       - "secret-write-v*"
-      - "authkeys-managed-v*"
       - "tunlion-fleet-v*"
       - "tunlion-overlay-v*"
       - "tunlion-peerloop-v*"
@@ -79,7 +77,6 @@ jobs:
             filament-id-v*)      name="filament-id";      dir="crates/filament-id" ;;
             filament-pair-v*)    name="filament-pair";    dir="crates/filament-pair" ;;
             secret-write-v*)     name="secret-write";     dir="crates/secret-write" ;;
-            authkeys-managed-v*) name="authkeys-managed"; dir="crates/authkeys-managed" ;;
             # The later carves, published under tunlion-* from their
             # crates/filament-* directories. Listing them does NOT publish
             # anything: a tag still has to be pushed deliberately.
