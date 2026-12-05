@@ -908,11 +908,13 @@ impl RecvDaemon for SimDaemon {
         false
     }
 
-    fn wg_claim_attempt(&self, _addr: &str) -> bool {
+    fn wg_peer_configured(&self, _peer_overlay: &str) -> bool {
         false
     }
 
-    fn wg_release_attempt(&self, _addr: &str) {}
+    fn wg_withdraw_stale(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn wg_local_offer(&self) -> Result<(String, u16)> {
         anyhow::bail!("sim daemon has no wg")
@@ -926,6 +928,7 @@ impl RecvDaemon for SimDaemon {
         _: u32,
         _: std::net::IpAddr,
         _: u16,
+        _: &filament_transport::direct::wg_psk::WgPsk,
     ) -> Result<()> {
         Ok(())
     }

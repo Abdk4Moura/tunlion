@@ -463,9 +463,16 @@ pub trait RecvDaemon: Send + Sync {
     fn record_proxy(&self, bind: &str, port: u16);
     fn maybe_hint_local_wedge(&mut self, shown: &mut bool);
     fn wg_usable(&self) -> bool;
-    fn wg_claim_attempt(&self, addr: &str) -> bool;
-    fn wg_release_attempt(&self, addr: &str);
+    /// Is a WireGuard peer for this overlay address configured right now?
+    fn wg_peer_configured(&self, peer_overlay: &str) -> bool;
+    /// Remove every WireGuard peer whose path is dead (no handshake in its
+    /// window, or the last one older than WireGuard's reject limit), with its
+    /// route, whatever the link state. Returns the overlay addresses removed.
+    fn wg_withdraw_stale(&self) -> Vec<String>;
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)>;
+    /// Configure the WireGuard peer. The preshared key can only come from a
+    /// direct QUIC connection (`WgPsk::export`).
+    #[allow(clippy::too_many_arguments)]
     async fn wg_adopt_peer(
         &mut self,
         peer_pub: &str,
@@ -474,6 +481,7 @@ pub trait RecvDaemon: Send + Sync {
         mtu: u32,
         peer_underlay: std::net::IpAddr,
         peer_wg_port: u16,
+        psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()>;
     /// Enable/refresh subnet forwarding for the advertised prefixes.
     fn subnet_enable(
@@ -893,10 +901,12 @@ pub mod test_support {
         fn wg_usable(&self) -> bool {
             false
         }
-        fn wg_claim_attempt(&self, _: &str) -> bool {
+        fn wg_peer_configured(&self, _: &str) -> bool {
             false
         }
-        fn wg_release_attempt(&self, _: &str) {}
+        fn wg_withdraw_stale(&self) -> Vec<String> {
+            Vec::new()
+        }
         fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {
             fail()
         }
@@ -908,6 +918,7 @@ pub mod test_support {
             _: u32,
             _: std::net::IpAddr,
             _: u16,
+            _: &filament_transport::direct::wg_psk::WgPsk,
         ) -> anyhow::Result<()> {
             Ok(())
         }
