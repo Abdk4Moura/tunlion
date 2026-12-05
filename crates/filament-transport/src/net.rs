@@ -1657,6 +1657,7 @@ impl Peer {
             se.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
         }
         se.detach_data_channels(); // C1: we run our own read loop (see READ_BUF)
+        se.set_answering_dtls_role(answering_dtls_role(polite))?;
         let api = APIBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
@@ -2364,6 +2365,18 @@ fn pc_state_handler(
         }
         Box::pin(async {})
     })
+}
+
+/// The DTLS role this end states when it ANSWERS (a=setup). webrtc-rs answers
+/// `active` (client) by default, which is right for the polite end, whose
+/// first act is answering. The impolite end offers first (`actpass`) and its
+/// peer answers `active` (Chrome and webrtc-rs both do), so it is the DTLS
+/// SERVER; when it later answers the peer's renegotiation (an ICE restart),
+/// the default `active` contradicts the transport's role and the peer refuses
+/// the answer ("Failed to set SSL role"), which ends the restart and the link.
+fn answering_dtls_role(polite: bool) -> webrtc::dtls_transport::dtls_role::DTLSRole {
+    use webrtc::dtls_transport::dtls_role::DTLSRole;
+    if polite { DTLSRole::Client } else { DTLSRole::Server }
 }
 
 /// The longest a renegotiation offer waits for local ICE gathering to finish
