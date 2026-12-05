@@ -325,8 +325,10 @@ jobs:
             # history) + P1a-c (the recovery-phrase prompt with stdout
             # captured: one prompt, nothing shown, stdout only the token) +
             # P2a-c (the same at the terminal) + P3a-c (a visible [Y/n] line
-            # prompt) + P4 (Esc cancels the hidden prompt).
-            [cli/tests/prompt-tty-gates.sh]=11
+            # prompt) + P4 (Esc cancels the hidden prompt). 14: P5a-c (a
+            # 30-column pane, the prompt and answer wrap). Each arm is
+            # NOT-EXERCISED unless its prompt starts on the top row.
+            [cli/tests/prompt-tty-gates.sh]=14
             # 11 = W0 positive + W1/W2 listed + W3 withdraw report + W4 unlisted
             # + W5 refused by the RUNNING daemon + W6 joined device unaffected
             # + W7 refused after restart + W8 a 0.9.1 joiner refused + W9 the

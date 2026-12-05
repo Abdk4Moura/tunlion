@@ -17,6 +17,13 @@
 #       captured: one prompt line, the typed answer shown once, T the token
 #   P4  Esc cancels the hidden prompt: non-zero exit, nothing on stdout, one
 #       prompt line
+#   P5  a 30-column pane: the [Y/n] prompt wraps, the answer grows over more
+#       rows and is backspaced back: one prompt line, no leftover rows
+#
+# Each arm checks its own precondition: the prompt is on the pane's TOP row
+# when it appears. If anything moves it down (a header line), the arm reports
+# NOT-EXERCISED, never PASS. PROMPT_TTY_SHIFT=1 prints such a line before
+# every arm's command, to show exactly that.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -53,26 +60,33 @@ PHRASE=$(tr -s ' \n' ' ' <"$WORK/H.phrase" | sed 's/^ *//; s/ *$//')
 W1=$(echo "$PHRASE" | cut -d' ' -f1-3)
 
 # A fresh pane per scenario: a bare shell with the store's config dir.
-pane_start() { # pane_start STORE
+pane_start() { # pane_start STORE [COLUMNS]
   tmux -L "$SOCK" kill-server 2>/dev/null
-  tmux -L "$SOCK" new-session -d -s t -x 120 -y 30 \
+  tmux -L "$SOCK" new-session -d -s t -x "${2:-120}" -y 30 \
     "env -i HOME=$WORK/home TERM=xterm-256color TUNLION_CONFIG_DIR=$WORK/$1 PATH=$WORK/bin:/usr/bin:/bin bash --norc --noprofile"
   sleep 0.5
 }
 # The pane and its whole history, the phrase redacted.
 cap() {
-  tmux -L "$SOCK" capture-pane -p -t t -S - -E - | python3 -c 'import sys
+  tmux -L "$SOCK" capture-pane -p -J -t t -S - -E - | python3 -c 'import sys
 w=sys.argv[1].split(); t=sys.stdin.read()
 for x in w: t=t.replace(x, "<w>")
 sys.stdout.write(t)' "$PHRASE"
 }
-raw() { tmux -L "$SOCK" capture-pane -p -t t -S - -E -; }
+raw() { tmux -L "$SOCK" capture-pane -p -J -t t -S - -E -; }
+# The arm's precondition: the visible screen's first row starts the prompt.
+on_top() { # on_top TEXT
+  if tmux -L "$SOCK" capture-pane -p -t t | head -1 | grep -qF -- "${1:0:20}"; then TOP=1
+  else TOP=0; echo "## the prompt is not on the top row:"; tmux -L "$SOCK" capture-pane -p -t t | head -3; fi
+}
 type_line() { tmux -L "$SOCK" send-keys -t t -l "$1"; }
 key() { tmux -L "$SOCK" send-keys -t t "$@"; }
 # Run CMD on a cleared pane. `clear` first, then the history is emptied, so
 # the command's first line is the top row and the history is the command's.
 run() { # run CMD
-  type_line "clear; $1"; key Enter
+  local shift=""
+  [ "${PROMPT_TTY_SHIFT:-0}" = 1 ] && [ "${IN_ARM:-1}" = 1 ] && shift="echo a-header-line; "
+  type_line "clear; $shift$1"; key Enter
   sleep 0.3; tmux -L "$SOCK" clear-history -t t
 }
 wait_for() { # wait_for REGEX SECONDS
@@ -86,7 +100,7 @@ PROMPT="Enter 12-word recovery phrase:"
 echo "== P0: control, a cleared top row goes to the history here"
 pane_start H
 # The sleep lets run() empty the history first, as a prompt waits for keys.
-run "sleep 1; printf 'P0-MARK\\r\\033[JP0-AFTER\\n'; echo rc=\$?"
+IN_ARM=0 run "sleep 1; printf 'P0-MARK\\r\\033[JP0-AFTER\\n'; echo rc=\$?"
 wait_for "^rc=" 10
 if [ "$(count P0-MARK)" -ge 1 ] && [ "$(count P0-AFTER)" -eq 1 ]; then
   ok "gateP0: an erase-below on the top row leaves the old row in the history (tmux $(tmux -V))"
@@ -96,8 +110,10 @@ else
   nex "gateP0: this tmux does not keep a cleared top row; P1-P4 cannot see a redrawn prompt"
   EXERCISED=0
 fi
+TOP=1
 verdict() { # verdict COND NAME FAILTEXT
-  if eval "$1"; then ok "$2"
+  if [ "$TOP" != 1 ]; then nex "$2 (the prompt was not on the top row)"
+  elif eval "$1"; then ok "$2"
   elif [ "$EXERCISED" = 1 ]; then bad "$2: $3"
   else nex "$2"; fi
 }
@@ -105,7 +121,7 @@ verdict() { # verdict COND NAME FAILTEXT
 echo "== P1: hidden prompt, stdout captured"
 pane_start H
 run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p1.out"
-wait_for "$PROMPT" 30
+wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "$PHRASE"; sleep 0.5
 P1_TYPED=$(raw)
 key Enter; wait_for "^rc=" 30
@@ -118,7 +134,7 @@ verdict 'grep -q "^rc=0" "$WORK/p1.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK
 echo "== P2: hidden prompt, stdout on the terminal"
 pane_start H
 run "$KC; echo rc=\$?"
-wait_for "$PROMPT" 30
+wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "$PHRASE"; sleep 0.5
 P2_TYPED=$(raw)
 key Enter; wait_for "^rc=" 30
@@ -132,7 +148,7 @@ echo "== P3: a visible line prompt, stdout captured"
 pane_start V
 YN="Sign with this device's owner-device key? [Y/n]:"
 run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p3.out"
-wait_for "owner-device key\\?" 30
+wait_for "owner-device key\\?" 30; on_top "  Sign with this"
 type_line "yes"; sleep 0.5
 key Enter; wait_for "^rc=" 30
 cap > "$WORK/p3.cap"; cat "$WORK/p3.cap"
@@ -144,12 +160,25 @@ verdict 'grep -q "^rc=0" "$WORK/p3.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK
 echo "== P4: Esc cancels the hidden prompt"
 pane_start H
 run "T=\$($KC); printf 'rc=%s len=%s\\n' \$? \${#T}"
-wait_for "$PROMPT" 30
+wait_for "$PROMPT" 30; on_top "  Enter 12-word"
 type_line "abc"; sleep 0.3
 key Escape; wait_for "^rc=" 30
 cap > "$WORK/p4.cap"; cat "$WORK/p4.cap"
 verdict 'grep -qE "^rc=[1-9][0-9]* len=0$" "$WORK/p4.cap" && [ "$(count "$PROMPT")" -eq 1 ]' \
   "gateP4: Esc cancels (non-zero, nothing on stdout) with one prompt line" "$(grep '^rc=' "$WORK/p4.cap"), $(count "$PROMPT") prompt lines"
+
+echo "== P5: a wrapped answer on a 30-column pane"
+pane_start V 30
+run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p5.out"
+wait_for "owner-device" 30; sleep 0.3; on_top "  Sign with this"
+type_line "yes$(printf 'q%.0s' $(seq 1 40))"; sleep 0.3
+for _ in $(seq 1 40); do key BSpace; done; sleep 0.3
+key Enter; wait_for "^rc=" 30
+cap > "$WORK/p5.cap"; cat "$WORK/p5.cap"
+verdict '[ "$(count "$YN")" -eq 1 ]' "gateP5a: one wrapped [Y/n] prompt" "$(count "$YN") prompt lines in the pane and history"
+verdict '[ "$(grep -cF "$YN yes" "$WORK/p5.cap")" -eq 1 ] && ! grep -q qqq "$WORK/p5.cap"' "gateP5b: the answer shown once, nothing left of the longer one" "the answer is repeated or rows of the longer answer stayed"
+verdict 'grep -q "^rc=0" "$WORK/p5.cap" && grep -qxE "tlk_[A-Za-z0-9_-]+" "$WORK/p5.out" && [ "$(wc -l <"$WORK/p5.out")" -eq 0 ]' \
+  "gateP5c: stdout is the token and nothing else" "stdout was: $(head -c 120 "$WORK/p5.out" | tr -c 'A-Za-z0-9_ -' '.')"
 
 echo
 echo "prompt-tty gates: PASS=$PASS FAIL=$FAIL NOT-EXERCISED=$NEX"
