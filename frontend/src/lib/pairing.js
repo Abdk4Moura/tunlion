@@ -39,8 +39,9 @@ export const PAIR_V2_CAPS = ['transfer']
 /// `getFingerprints()` returns {mine, theirs} once SDP is exchanged (or null);
 /// `getStaleFingerprints()` the same for recently closed links to that peer.
 export class PakePairing extends PakeCeremony {
-  constructor({ nameplate, password, caps = PAIR_V2_CAPS, sendSignal, getFingerprints, getStaleFingerprints }) {
+  constructor({ nameplate, password, caps = PAIR_V2_CAPS, sendSignal, getFingerprints, getStaleFingerprints, claimer = false }) {
     super({
+      claimer,
       nameplate,
       caps,
       capsCanon: canonicalCaps(caps),

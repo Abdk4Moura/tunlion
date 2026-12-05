@@ -398,6 +398,12 @@ export class PeerLink {
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
     this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
+    // Temporary access (net/app/temporaryAccess.js TemporaryGuest), set once a
+    // temporary code's PAKE confirmed. The host's session accepts only its
+    // own vocabulary, so this link then sends nothing else: no state, away or
+    // pty-close frames, and the shell opens through the agreement.
+    this.temporary = null
+    this.temporaryMode = false // set as soon as the code turns out to be temporary
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
     this.route = null // 'local' | 'direct' | 'relayed'
@@ -765,10 +771,16 @@ export class PeerLink {
   // C21: declared absences make waits informed: the peer holds the line for
   // the announced ttl instead of failing on the picker-induced disconnect.
   sendBrb(ttl = 120) {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BRB, ttl })
   }
   sendBack() {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BACK })
+  }
+  /// Send one temporary-access control on this link.
+  sendAccess(obj) {
+    this._control(obj)
   }
 
   // C20: prove to the peer that we hold a secret they remembered. The mac is
@@ -827,6 +839,18 @@ export class PeerLink {
     // stable session id (the persistence path); the ack ('pty-attach') tells us
     // which it was. Tagged shell:true since a PTY now exists on this link.
     linkdiag.record('pty', { what: 'open', session: this._ptySession }, this._diagMeta())
+    if (this.temporary) {
+      // The accepted agreement is the only way in; no resume, no asking.
+      const frame = this.temporary.ptyOpen(this._ptySid, cols, rows)
+      if (!frame) {
+        const sid = this._ptySid
+        this._ptySid = null
+        queueMicrotask(() => this.onPtyClose({ err: 'this temporary access has no shell, or it has ended', code: null, as: null, request: null }))
+        return sid
+      }
+      this._control(frame)
+      return this._ptySid
+    }
     this._control(ptyOpenMsg(this._ptySid, cols, rows, this._ptySession, resumeFrom, ask))
     return this._ptySid
   }
@@ -856,13 +880,17 @@ export class PeerLink {
   closePty() {
     if (this._ptySid == null && this._ptySession == null) return
     linkdiag.record('pty', { what: 'close', session: this._ptySession }, this._diagMeta())
-    if (this._ptySession) this._control({ type: 'pty-close', session: this._ptySession })
+    if (this._ptySession && !this.temporaryMode) this._control({ type: 'pty-close', session: this._ptySession })
     if (this._ptySid != null) this._control({ type: 'l2-close', sid: this._ptySid })
     this._ptySid = null
     this._ptySession = null
   }
 
   _onControl(msg) {
+    if (this.temporary && typeof msg?.type === 'string' && msg.type.startsWith('access-')) {
+      this.temporary.onControl(msg)
+      return
+    }
     switch (msg.type) {
       case 'identity-nonce-challenge':
         // The device asks this browser to prove its device key on THIS link:
@@ -1290,6 +1318,7 @@ export class PeerLink {
   }
 
   _sendState() {
+    if (this.temporaryMode) return
     const transfers = {}
     for (const t of this.transfers.values()) {
       if (t.direction !== 'receive') continue

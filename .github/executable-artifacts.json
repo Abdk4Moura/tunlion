@@ -1057,6 +1057,17 @@
       ]
     },
     {
+      "path": "proofs/temporary_access_vectors.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/temporary_access_vectors.py --check",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "unit"
+        }
+      ]
+    },
+    {
       "path": "proofs/establishment_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/establishment_model.py",

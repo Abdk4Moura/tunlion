@@ -706,7 +706,7 @@ fn refuse_grant_to_outsider(config_dir: &Path, subject: &[u8; 32]) -> Result<()>
         format!(
             "device:{} is not a member of this mesh, so an owner-proof grant to it would rest on no introduction and allow nothing. \
              For a device paired with this one (a browser, or someone else's device), have it ask and approve the request here \
-             (`tunlion requests approve <id>`), or pair it again with what it may do (`tunlion add --allow transfer,shell`). \
+             (`tunlion requests approve <id>`), or pair it again with what it may do (`tunlion add --for person --allow transfer,shell`). \
              To make it one of your devices, queue `tunlion pending add enrol {}` first.",
             hex::encode(subject),
             hex::encode(subject)

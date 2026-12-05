@@ -638,6 +638,35 @@ jobs:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
         timeout-minutes: 6
 
+      # The launch line, end to end: `tunlion add --allow shell --expires ...`
+      # on a host in a pty, the real web app in Chromium redeems the code and
+      # runs a command in the shell; the time limit ends it; a port-only code
+      # gives no shell. It reuses this job's test-hooks binary (the hook only
+      # shortens the claim window so the limit is reached in the step).
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Temporary access browser gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd frontend && npm ci --no-audit --no-fund && VITE_TUNLION_API= npm run build && npx playwright install --with-deps chromium )
+          TA_OUT="$RUNNER_TEMP/temporary-access" node frontend/tests/temporary-access.spec.cjs
+        env:
+          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+        timeout-minutes: 12
+      - name: Temporary access evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: temporary-access-browser
+          path: ${{ runner.temp }}/temporary-access
+          if-no-files-found: ignore
+
       # Relay->direct upgrade over a REAL TURN relay (runner/sim/relay_upgrade_test.sh,
       # #898/#902): the session falls to coturn, the prober finds direct, the
       # standby holds the verify window and the link cuts back; a flaky standby
