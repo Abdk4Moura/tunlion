@@ -624,13 +624,8 @@ impl RecvIdentity for CoreIdentity {
         self.identity
             .verify_identity_expose(conn, pid, v, identity_nonces)
     }
-    fn record_exposed_identity(
-        &self,
-        pid: &str,
-        petname: &str,
-        cert: &DeviceCert,
-    ) -> ExposeRecord {
-        self.identity.record_exposed_identity(pid, petname, cert)
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord {
+        self.identity.record_exposed_identity(pid, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()> {
         self.identity.store().store_provisional_identity(name, cert)

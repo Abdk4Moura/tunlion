@@ -189,7 +189,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record } => {
+                StoreDone::IdentityExposed { pid, nonce, cert, record } => {
                     exposing.remove(&pid);
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
@@ -201,19 +201,16 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
                         ));
-                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
-                    } else if crate::recv::identity::admitted_as_another_device(&conn, &pid, &cert) {
-                        log.say(&format!(
-                            "l2: identity-expose dropped for {pid}: the certificate names a different device than the sibling admitted on this link"
-                        ));
-                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else if let Some(why) =
+                        crate::recv::identity::proves_another_device(&conn, &pid, &cert)
+                    {
+                        log.say(&format!("l2: identity-expose dropped for {pid}: {why}"));
                     } else {
                         crate::recv::identity::apply_identity_proof(
                             &mut *conn,
                             &pid,
                             &cert,
                             &record,
-                            &petname,
                             log.as_ref(),
                         );
                         identity_nonces.remove(&pid);
