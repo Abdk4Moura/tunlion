@@ -209,7 +209,10 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Some("wg-key")`.
+    /// `Some("wg-key")`: an offer, handled by the responder (the end whose
+    /// overlay address is higher). Installs the key of the connection the
+    /// offer names, only if that is this end's current connection and the
+    /// offer is newer than the last one installed, then answers.
     pub(in crate::recv::dispatch) async fn on_wg_key(
         &mut self,
         pid: String,
@@ -222,6 +225,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             mesh: MeshState {
                 ref l3,
+                ref mut wg,
                 ..
             },
             ..
@@ -231,70 +235,149 @@ impl RecvLoop<'_> {
             .settings_get_str("wireguard")
             .map(|x| x == "on" || x == "true")
             .unwrap_or(false);
-        if enabled && ports.daemon.wg_usable() {
-            let peer_pub = v["pubkey"].as_str().unwrap_or_default().to_string();
-            let peer_port = v["port"].as_u64().unwrap_or(0) as u16;
-            let underlay = conn.transport_of(&pid).and_then(|t| t.remote_addr());
-            let peer_overlay = match l3.as_ref() {
-                Some(l) => l.peer_overlay_of(&pid).await,
-                None => None,
-            };
-            let ours = l3
-                .as_ref()
-                .and_then(|l| l.my_addr())
-                .map(|a| a.to_string())
-                .unwrap_or_default();
-            match (underlay, peer_overlay) {
-                (Some(sa), Some(po)) if !peer_pub.is_empty() && peer_port != 0 => {
-                    match ports.daemon.wg_local_offer() {
-                        Ok((our_pub, our_port)) => {
-                            // The peer's real endpoint and port are
-                            // no longer needed: WireGuard talks to a
-                            // loopback stand-in and tunlion carries
-                            // the frames, so NAT never sees a
-                            // WireGuard packet.
-                            if let Err(e) = ports.daemon.wg_adopt_peer(
-                                &peer_pub,
-                                &po.to_string(),
-                                &ours,
-                                1380,
-                                sa.ip(),
-                                peer_port,
-                            )
-                            .await
-                            {
-                                log.debug(&format!("  wg: could not adopt peer ({e})"));
-                            } else {
-                                log.say(&format!(
-                                    "  {} WireGuard tunnel to {}",
-                                    log.paint(Tone::Ok, log.glyph_ok()),
-                                    conn.link(&pid)
-                                        .map(|l| l.shown())
-                                        .unwrap_or_default()
-                                ));
-                            }
-                            // Answer once, so the other end can
-                            // adopt us too. claim_attempt makes this
-                            // idempotent across repeats.
-                            if ports.daemon.wg_claim_attempt(&po.to_string()) {
-                                if let Some(t) = conn.transport_of(&pid) {
-                                    let _ = t
-                                        .send_control(&json!({
-                                            "type": "wg-key",
-                                            "pubkey": our_pub,
-                                            "port": our_port,
-                                        }))
-                                        .await;
-                                }
-                            }
-                        }
-                        Err(e) => log.debug(&format!("  wg: no local interface ({e})")),
-                    }
-                }
-                _ => log.debug(
-                    "  wg: key announcement ignored (no direct endpoint or overlay address yet)",
-                ),
+        if !enabled || !ports.daemon.wg_usable() {
+            return;
+        }
+        // The one gate: only a direct QUIC link can derive the key.
+        let Some((qc, underlay)) = conn.transport_of(&pid).and_then(|t| crate::wg_exchange::wg_link(&*t)) else {
+            log.debug("  wg: offer ignored (the link is not direct QUIC)");
+            return;
+        };
+        let Some(l3) = l3.as_ref() else { return };
+        let (Some(peer), Some(ours)) = (l3.peer_overlay_of(&pid).await, l3.my_addr().map(std::net::IpAddr::V6)) else {
+            log.debug("  wg: offer ignored (no overlay address yet)");
+            return;
+        };
+        if !crate::wg_exchange::initiator(peer, ours) {
+            log.debug("  wg: offer ignored (this end initiates with that peer)");
+            return;
+        }
+        let Some(offer) = crate::wg_exchange::Message::parse(&v) else {
+            log.debug("  wg: malformed offer ignored");
+            return;
+        };
+        if filament_transport::direct::wg_psk::link_id(&qc).ok() != Some(offer.link) {
+            log.debug("  wg: offer ignored (it names another connection)");
+            return;
+        }
+        if !wg.offer_is_newer(peer, &offer.pubkey, offer.seq) {
+            return;
+        }
+        let (our_pub, our_port) = match ports.daemon.wg_local_offer() {
+            Ok(v) => v,
+            Err(e) => {
+                log.debug(&format!("  wg: no local interface ({e})"));
+                return;
             }
+        };
+        let Some(our_key) = crate::wg_exchange::key_bytes(&our_pub) else { return };
+        let psk = match filament_transport::direct::wg_psk::WgPsk::export(&qc, &our_key, &offer.key) {
+            Ok(k) => k,
+            Err(e) => {
+                log.debug(&format!("  wg: {e}"));
+                return;
+            }
+        };
+        // The endpoint is the address this QUIC connection is pinned to: the
+        // peer's post-hole-punch address, not anything it claimed. WireGuard's
+        // own UDP goes there; its frames never ride tunlion's transport.
+        if let Err(e) = ports
+            .daemon
+            .wg_adopt_peer(&offer.pubkey, &peer.to_string(), &ours.to_string(), 1380, underlay.ip(), offer.port, &psk)
+            .await
+        {
+            log.debug(&format!("  wg: could not adopt peer ({e})"));
+            return;
+        }
+        wg.offer_installed(peer, &offer.pubkey, offer.seq);
+        if let Some(t) = conn.transport_of(&pid) {
+            let _ = t
+                .send_control(&crate::wg_exchange::message("wg-key-ack", &our_pub, our_port, offer.seq, &offer.link))
+                .await;
+        }
+        log.debug(&format!(
+            "  wg: answered {} (seq {})",
+            conn.link(&pid).map(|l| l.shown()).unwrap_or_default(),
+            offer.seq
+        ));
+    }
+
+    /// `Some("wg-key-ack")`: the answer to our offer, handled by the
+    /// initiator. Installs the key of the connection the answered offer was
+    /// made on (kept with the offer), only if newer than what is installed.
+    pub(in crate::recv::dispatch) async fn on_wg_key_ack(
+        &mut self,
+        pid: String,
+        v: Value,
+    ) {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            mesh: MeshState {
+                ref l3,
+                ref mut wg,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        let enabled = host
+            .settings_get_str("wireguard")
+            .map(|x| x == "on" || x == "true")
+            .unwrap_or(false);
+        if !enabled || !ports.daemon.wg_usable() {
+            return;
+        }
+        let Some(l3) = l3.as_ref() else { return };
+        let (Some(peer), Some(ours)) = (l3.peer_overlay_of(&pid).await, l3.my_addr().map(std::net::IpAddr::V6)) else {
+            return;
+        };
+        if !crate::wg_exchange::initiator(ours, peer) {
+            log.debug("  wg: answer ignored (that peer initiates)");
+            return;
+        }
+        let Some(ack) = crate::wg_exchange::Message::parse(&v) else {
+            log.debug("  wg: malformed answer ignored");
+            return;
+        };
+        // The connection the answered offer was made on: never this end's
+        // current one, which may have moved on since.
+        let Some(qc) = wg.answer(peer, ack.seq, ack.link) else {
+            log.debug(&format!("  wg: stale answer ignored (seq {})", ack.seq));
+            return;
+        };
+        let (our_pub, _) = match ports.daemon.wg_local_offer() {
+            Ok(v) => v,
+            Err(e) => {
+                log.debug(&format!("  wg: no local interface ({e})"));
+                return;
+            }
+        };
+        let Some(our_key) = crate::wg_exchange::key_bytes(&our_pub) else { return };
+        let psk = match filament_transport::direct::wg_psk::WgPsk::export(&qc, &our_key, &ack.key) {
+            Ok(k) => k,
+            Err(e) => {
+                log.debug(&format!("  wg: {e}"));
+                return;
+            }
+        };
+        let underlay = qc.remote_address().ip().to_canonical();
+        match ports
+            .daemon
+            .wg_adopt_peer(&ack.pubkey, &peer.to_string(), &ours.to_string(), 1380, underlay, ack.port, &psk)
+            .await
+        {
+            Ok(()) => {
+                wg.answered(peer, ack.seq, ack.link);
+                log.debug(&format!(
+                    "  wg: key installed for {} (seq {})",
+                    conn.link(&pid).map(|l| l.shown()).unwrap_or_default(),
+                    ack.seq
+                ));
+            }
+            Err(e) => log.debug(&format!("  wg: could not adopt peer ({e})")),
         }
     }
 
@@ -430,7 +513,7 @@ impl RecvLoop<'_> {
                 .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
                 .await;
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
+        if let Some(dk) = self.cut_key(&pid) {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return;
             }

@@ -405,6 +405,10 @@ pub(crate) enum Cmd {
         ///
         /// The name is the thing you always know, so it is the thing that does
         /// not need a flag. Everything else has a default or is asked.
+        ///
+        /// With `--allow` and no other answer (`tunlion add guest --allow shell
+        /// --expires 10m`) it is temporary access instead, and the name only
+        /// labels the guest.
         who: Option<String>,
         /// What to call them (asked interactively if omitted)
         #[arg(long)]
@@ -431,6 +435,12 @@ pub(crate) enum Cmd {
         for_: Option<String>,
         /// Maximum capabilities for the bounded invitation. Defaults to
         /// transfer+mount for a device, transfer for a person.
+        ///
+        /// Given alone (no --for, --name, --out, --via, --word, --reuse or
+        /// --nearby), it is temporary access: `tunlion add --allow shell
+        /// --expires 10m` prints a one-time code, and a CLI or browser that
+        /// joins with it gets that shell until the time limit (1 hour when
+        /// --expires is omitted) or until this window closes.
         #[arg(long, value_delimiter = ',')]
         allow: Vec<String>,
         /// How long the pairing lasts (and an invitation or a joined
@@ -497,9 +507,11 @@ pub(crate) enum Cmd {
         /// Read the invitation from an already-open file descriptor.
         #[arg(long, value_name = "FD", conflicts_with = "invite_file")]
         invite_fd: Option<i32>,
-        /// With an invitation file: the name proposed for this device (default:
-        /// hostname). With a code: what to call the device that showed the code
-        /// (default: the name it announces); that device names this one.
+        /// With a pairing code: what to call the device that showed the code
+        /// (default: the name it announces); that device names this one. With
+        /// a mesh join code (`tljoin1-...`) or an invitation file: the name
+        /// this device proposes for itself (default: hostname), which the
+        /// owner sees beside this device's key when it confirms.
         #[arg(long)]
         name: Option<String>,
         /// Owner device display name when several owners are present.

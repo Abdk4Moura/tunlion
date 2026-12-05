@@ -5427,3 +5427,28 @@ fn init_keeps_the_device_key_its_pairings_name() {
     assert_eq!(crate::overlay::overlay_pubkey_bytes().unwrap(), key);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R2-N1: a device that left its mesh is refused by `up_cmd` itself, before
+/// anything starts, so every way into it (the verb, the first-run offer that
+/// runs `init` and then serves, a service) meets the same check. The verb's
+/// own arm holds no second copy.
+#[test]
+fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
+    let cut = |s: &str| -> String {
+        let s = s.replace("\r\n", "\n");
+        match s.find("#[cfg(test)]\nmod") {
+            Some(i) => s[..i].to_string(),
+            None => s,
+        }
+    };
+    let up = cut(include_str!("up_logs.rs"));
+    let body = &up[up.find("pub(crate) async fn up_cmd").expect("up_cmd")..];
+    let check = body.find(concat!("departed_", "refusal(")).expect("up_cmd checks the departure");
+    let first_work = body.find("let UpMode {").expect("the body");
+    assert!(check < first_work, "the departure is checked before anything else in up_cmd");
+    let dispatch = cut(include_str!("dispatch.rs"));
+    assert!(!dispatch.contains(concat!("departed_", "refusal(")), "one check, in up_cmd");
+    // The first-run offer reaches serving through up_cmd.
+    let flow = cut(include_str!("identity_flow.rs"));
+    assert!(flow.contains("up_cmd("), "the offer serves through up_cmd");
+}

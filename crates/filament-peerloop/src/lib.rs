@@ -87,6 +87,7 @@ pub mod dns;
 pub mod l3;
 pub mod lan_glue;
 pub mod limits;
+pub mod wg_exchange;
 pub mod link_manager;
 pub mod liveness;
 pub mod local;
@@ -96,7 +97,7 @@ pub mod mount;
 pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
-mod petname;
+pub mod petname;
 pub mod present;
 pub mod process;
 pub mod recv;

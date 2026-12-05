@@ -65,7 +65,7 @@ pub(crate) fn refusal_text(v: &Value) -> Option<String> {
 pub(crate) fn final_refusal_remedy(peer: &str, reason: &str) -> Option<String> {
     use crate::refusal::Code;
     let code = crate::refusal::code_from_reason(reason)?;
-    if !matches!(code, Code::Expired | Code::CertRevoked) {
+    if !matches!(code, Code::Expired | Code::MembershipEnded | Code::CertRevoked) {
         return None;
     }
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
@@ -288,5 +288,31 @@ mod revoked_send_tests {
             let argv: Vec<&str> = cmd.split_whitespace().collect();
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{cmd}");
         }
+    }
+}
+
+#[cfg(test)]
+mod membership_ended_tests {
+    /// A send refused because what it rested on ended is told so, worded as
+    /// exec and forward word it for this device. A device never a mesh member
+    /// (what unit tests see) gets the invitation's steps; a member's remedy,
+    /// which never advises a reset, is `refusal::an_ended_membership_never_advises_a_reset`.
+    #[test]
+    fn a_send_refused_for_an_ended_chain_is_worded_as_exec_words_it() {
+        let r = filament_peerloop::refusal::Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
+            "files",
+            None,
+        );
+        let sent = super::final_refusal_remedy("e6d8ea7639d488fdb004", &r.reason).expect("a final refusal");
+        assert!(sent.contains("has ended"), "{sent}");
+        let me = crate::refusal::name_from_reason(&r.reason).unwrap_or_else(crate::display_name);
+        let (text, cmd) = crate::refusal::remedy_for_device(crate::refusal::Code::Expired, "e6d8ea7639d488fdb004", &me, None, false);
+        let exec = match cmd {
+            Some(c) => format!("  {text}\n    {c}"),
+            None => format!("  {text}"),
+        };
+        assert_eq!(sent, exec);
+        assert!(sent.contains("tunlion join --invite-file "), "{sent}");
     }
 }

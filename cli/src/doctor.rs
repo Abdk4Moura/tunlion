@@ -1056,7 +1056,7 @@ fn preflight_json(
         IceResult::NoServer => json!({ "works": false, "reason": "no stun server in config" }),
         IceResult::Failed(e) => json!({ "works": false, "error": e }),
     };
-    let identity = crate::status_cmd::identity_fields();
+    let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
     let mut v = json!({
         // Healthy means the tunlion server answered (the exit code agrees).
         "ok": sig.is_ok(),

@@ -201,6 +201,7 @@ impl RecvLoop<'_> {
             },
             mesh: MeshState {
                 ref l3,
+                ref mut wg,
                 ..
             },
             ticks: Ticks {
@@ -219,9 +220,9 @@ impl RecvLoop<'_> {
         // tick is order-independent, picks up a link that goes direct later, and
         // is idempotent, which an event hook can only approximate.
         //
-        // Each attempt is spawned rather than awaited: the two ends rendezvous
-        // on a QUIC bi-stream, so whichever side ticks first waits for the
-        // other, and blocking the daemon loop on that would stall everything.
+        // Nothing here waits on the peer: an offer is one control message, and
+        // the answer arrives as its own event (`wg-key-ack`). The tick also
+        // re-offers while an offer is unanswered (proofs/wg_psk_model.py P4).
         loop_budget.enter("wg-reconcile");
         if daemon
             && last_wg_check.elapsed() >= Duration::from_secs(10)
@@ -233,36 +234,59 @@ impl RecvLoop<'_> {
             *last_wg_check = Instant::now();
             if let Some(l3) = l3.as_ref() {
                 if ports.daemon.wg_usable() {
-                    let ours = l3.my_addr().map(|a| a.to_string()).unwrap_or_default();
+                    let Some(ours) = l3.my_addr().map(std::net::IpAddr::V6) else { return };
+                    let mut seen = std::collections::HashSet::new();
                     for (who, addr, t) in l3.peers_with_transport().await {
-                        // Direct links only: WireGuard needs a real UDP endpoint
-                        // to send to, and a relay link has none to name.
-                        let Some(sa) = t.remote_addr() else { continue };
-                        if t.quic_connection().is_none() {
+                        // One entry per peer: a peer with several links is
+                        // listed once per link, all on the same route.
+                        if !seen.insert(addr) {
                             continue;
                         }
-                        if !ports.daemon.wg_claim_attempt(&addr.to_string()) {
-                            continue; // already announced to this peer
+                        // The one gate (wg_exchange::wg_link): a direct QUIC
+                        // connection. A WebRTC link, direct or relayed, has no
+                        // exporter for the preshared key and no UDP endpoint
+                        // for WireGuard, so it never reaches the exchange.
+                        let Some((qc, _)) = crate::wg_exchange::wg_link(&*t) else { continue };
+                        // One initiator per pair; the other end only answers.
+                        if !crate::wg_exchange::initiator(ours, addr) {
+                            continue;
+                        }
+                        let id = match filament_transport::direct::wg_psk::link_id(&qc) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                log.debug(&format!("  wg: no link id for {who} ({e})"));
+                                continue;
+                            }
+                        };
+                        let configured = ports.daemon.wg_peer_configured(&addr.to_string());
+                        if !wg.wants_offer(addr, id, configured) {
+                            continue; // at rest: this connection's key is installed
                         }
                         let (pubkey, port) = match ports.daemon.wg_local_offer() {
                             Ok(v) => v,
                             Err(e) => {
-                                ports.daemon.wg_release_attempt(&addr.to_string());
                                 log.debug(&format!("  wg: cannot bring up the interface ({e})"));
                                 continue;
                             }
                         };
-                        let _ = sa;
+                        let seq = wg.offer(addr, id, qc);
                         // Straight down the peer's own transport: the control
                         // channel every other tunlion message uses.
                         let _ = t
-                            .send_control(&json!({
-                                "type": "wg-key",
-                                "pubkey": pubkey,
-                                "port": port,
-                            }))
+                            .send_control(&crate::wg_exchange::message(
+                                "wg-key", &pubkey, port, seq, &id,
+                            ))
                             .await;
-                        log.debug(&format!("  wg: announced our key to {who}"));
+                        log.debug(&format!("  wg: offered our key to {who} (seq {seq})"));
+                    }
+                    // A WireGuard peer whose path is dead carries nothing, even
+                    // while QUIC is up: take its route out of the tunnel so its
+                    // traffic goes back to the QUIC plane. The initiator then
+                    // offers again (proofs/wg_psk_model.py P6, P7).
+                    for gone in ports.daemon.wg_withdraw_stale() {
+                        if let Ok(a) = gone.parse() {
+                            wg.forget(a);
+                        }
                     }
                 }
             }
@@ -392,8 +416,6 @@ impl RecvLoop<'_> {
                 ref mut mesh_backoff,
                 ..
             },
-            #[cfg(feature = "mesh")]
-            mesh: MeshState { ref l3_verified, .. },
             ticks: Ticks {
                 ref mut last_gossip,
                 ref mut gossip_cursor,
@@ -419,9 +441,7 @@ impl RecvLoop<'_> {
             if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
                 continue;
             }
-            let dk = l.identity_device_pub;
-            #[cfg(feature = "mesh")]
-            let dk = dk.or_else(|| l3_verified.get(pid).copied());
+            let dk = crate::access_gate::peer_device_key(l);
             if let Some(dk) = dk {
                 ephemeral_last_seen.insert(dk, now_sec);
                 peers.push((pid.clone(), dk));

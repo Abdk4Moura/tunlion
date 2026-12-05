@@ -48,15 +48,13 @@ impl RecvLoop<'_> {
                 crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
-            if self.reads.access_cache.is_peer_cut(&dk) {
-                if let Some(t) = self.conn.transport_of(&pid) {
-                    let f = cut_control_refusal_frame(&v);
-                    let _ = t.send_control(&f).await;
-                }
-                let _ = self.enforce_peer_not_cut(&pid, &dk).await;
-                return Ok(Step::NextPass);
+        if let Some(dk) = self.cut_key(&pid) {
+            if let Some(t) = self.conn.transport_of(&pid) {
+                let f = cut_control_refusal_frame(&v);
+                let _ = t.send_control(&f).await;
             }
+            let _ = self.enforce_peer_not_cut(&pid, &dk).await;
+            return Ok(Step::NextPass);
         }
         Ok(match {
             // A sender reads these link-wide frames too: copy them to any
@@ -146,15 +144,17 @@ impl RecvLoop<'_> {
                 self.on_worker_ports(v);
                 Step::Proceed
             }
-            // WireGuard key announcement. Symmetric: whoever hears one
-            // configures that peer and answers with its own if it has not
-            // already, so two messages converge and neither end waits for
-            // the other to move first. This rides the control channel
+            // The WireGuard key exchange (wg_exchange): the initiator's offer
+            // and the responder's answer. It rides the control channel
             // because an out-of-band QUIC stream races with tunlion's own
             // stream acceptor: the first version opened one and both ends
             // hung after creating their interface.
             Some("wg-key") => {
                 self.on_wg_key(pid, v).await;
+                Step::Proceed
+            }
+            Some("wg-key-ack") => {
+                self.on_wg_key_ack(pid, v).await;
                 Step::Proceed
             }
             // Certificate renewal. Expiry is the only bound this system has,
@@ -479,6 +479,7 @@ mod tests {
             ("pair-intro", "link-revoked"),
             ("fleet-rendezvous", "link-revoked"),
             ("wg-key", "link-revoked"),
+            ("wg-key-ack", "link-revoked"),
             ("worker-ports", "link-revoked"),
             ("depart", "link-revoked"),
         ] {
