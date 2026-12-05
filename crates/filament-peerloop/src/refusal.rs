@@ -148,10 +148,11 @@ pub enum Code {
     /// The fix is a fresh invitation from the owner, never a grant or a wider
     /// ceiling.
     Expired,
-    /// What this access rested on has ended: a key membership (the device
-    /// left, its key expired, its admission lapsed), an enrolment, or an
-    /// introduction (the engine's `Cascade`). Not an invitation's end: the
-    /// remedy is never a reset and a new invitation on the asking device.
+    /// A key membership has ended: the device left, its key expired, its
+    /// admission lapsed or its key was used up. Not an invitation's end: the
+    /// remedy is never a reset and a new invitation on the asking device. (The
+    /// engine's `Cascade`, an ended chain of any kind, is `Expired`; the asking
+    /// device picks the remedy that fits it, see the CLI's `remedy_code`.)
     MembershipEnded,
 }
 
@@ -446,8 +447,9 @@ impl Refusal {
             // The canonical words stay first: initiators match on them. The
             // "not granted" and "revoked" sentences name the shell; any other
             // verb says its own refusal.
-            // An ended pairing, enrolment or key membership (the engine's
-            // `Cascade`) is `MembershipEnded`; neither says "invitation".
+            // The engine knows only that what it rested on ended (a pairing,
+            // an invitation, an enrolment or a membership); it says that, not
+            // "invitation". A key membership's own end is `MembershipEnded`.
             Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
             Code::MembershipEnded => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
@@ -485,7 +487,7 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
     use tunlion_access::Reason;
     match reason {
         Reason::Freeze => Code::CertRevoked,
-        Reason::Cascade => Code::MembershipEnded,
+        Reason::Cascade => Code::Expired,
         Reason::Never | Reason::OwnerShell => Code::Revoked,
         _ => Code::NotGranted,
     }
@@ -741,10 +743,13 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::Freeze).code, Code::CertRevoked);
         // An ended membership, enrolment or introduction is its own cause,
         // never an invitation's end (whose remedy resets the asking device).
+        // An ended chain is the engine's `Cascade`: the access expired. The
+        // asking device picks the remedy (an invited device: the invitation's
+        // steps; a mesh member: never a reset).
         let ended = r(Reason::Cascade);
-        assert_eq!(ended.code, Code::MembershipEnded);
-        assert!(!ended.reason.starts_with(EXPIRED_PREFIX), "{}", ended.reason);
-        assert_eq!(code_from_reason(&ended.reason), Some(Code::MembershipEnded));
+        assert_eq!(ended.code, Code::Expired);
+        assert!(ended.reason.starts_with(EXPIRED_PREFIX), "{}", ended.reason);
+        assert_eq!(code_from_reason(&ended.reason), Some(Code::Expired));
         // A key member evicted when its membership lapsed or its key was used
         // up hears the same cause on every live stream.
         assert_eq!(code_from_reason(crate::authkey_access::KEY_MEMBERSHIP_ENDED), Some(Code::MembershipEnded));

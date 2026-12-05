@@ -340,6 +340,19 @@ pub(crate) fn departed_at() -> Option<u64> {
     PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
 }
 
+/// Was this device ever a mesh member here (owner enrolment, an auth key, or
+/// a recorded departure)? False without an access store.
+pub(crate) fn ever_a_member() -> bool {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return false;
+    }
+    let (Ok(ps), Ok(self_key)) = (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes()) else {
+        return false;
+    };
+    filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+}
+
 /// This device as a member of its mesh, with the mesh's ID (the 16 hex `up`
 /// prints when it joins). `None`: no access store, no readable device key,
 /// or not a member now (removed, frozen, lapsed, departed).

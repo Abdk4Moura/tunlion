@@ -1020,6 +1020,16 @@ pub fn self_membership(
     })
 }
 
+/// Was this device ever a member of a mesh in its own store: enrolled with
+/// owner proof, admitted by an auth key, or departed? True even after that
+/// membership ended; false for a device admitted only by an invitation or a
+/// pairing. Pure.
+pub fn ever_a_member(store: &Store, self_key: &DeviceKey, local_state: &LocalState) -> bool {
+    local_state.departed_at.is_some()
+        || store.of_kind(Kind::Redeem).any(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if device == self_key))
+        || store.of_kind(Kind::Enrol).any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if device == self_key))
+}
+
 /// Connected key-joined peers whose membership has ended: a surplus use
 /// settled by recorder time, an ephemeral departure, or a cut recorder or
 /// key signer. Owner-enrolled devices and devices that never redeemed are
@@ -1323,6 +1333,11 @@ mod tests {
         assert!(matches!(self_membership(ps.store(), &adm, ps.local_state(), 1001), Some(SelfMembership::Owner { .. })));
         assert_eq!(key_members(ps.store(), Some(&adm), ps.local_state(), 1001), vec![me.clone()]);
         assert_eq!(self_membership(ps.store(), &j2, ps.local_state(), 1001), None, "never joined");
+        // Ever a member: the key-joined device (its redemption), the enrolled
+        // admitter (its enrolment), never a device that holds neither.
+        assert!(ever_a_member(j1s.store(), &j1, j1s.local_state()));
+        assert!(ever_a_member(ps.store(), &adm, ps.local_state()));
+        assert!(!ever_a_member(ps.store(), &j2, ps.local_state()), "never joined");
         // `down` records the departure in the device's own store: from then on
         // its own engine holds no membership, though no member's signed
         // record of the departure has reached it.
@@ -1330,6 +1345,7 @@ mod tests {
         gone.update_local_settings(|l| l.departed_at = Some(1002)).unwrap();
         assert!(self_membership(gone.store(), &j1, gone.local_state(), 1001).is_some(), "before it left");
         assert_eq!(self_membership(gone.store(), &j1, gone.local_state(), 1003), None, "after it left");
+        assert!(ever_a_member(gone.store(), &j1, gone.local_state()), "a departed device was a member");
         assert!(!is_self_ephemeral_key_joined(gone.store(), &j1, gone.local_state(), 1003));
         assert_eq!(PersistentAccessStore::open(&d_j1.0).unwrap().local_state().departed_at, Some(1002), "kept on disk");
         gone.update_local_settings(|l| l.departed_at = None).unwrap();
