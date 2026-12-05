@@ -10,11 +10,13 @@
 // link; with the hint it starts at once. That measures connecting -> ready and
 // proves the ready path is not gated on an unrelated fixed budget.
 import { PeerLink, transportHint } from '../src/lib/webrtc.js'
+import { channelKexApi } from '../src/lib/pairing.js'
 
 function captureHint() {
   const sent = []
   const t0 = performance.now()
   const link = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
     id: 'peer-sid',
     name: 'web-shell',
     iceServers: [],
@@ -70,6 +72,7 @@ function measureReady({ honorHint, delayMs }) {
     const ensureCli = () => {
       if (cli) return
       cli = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
         id: 'browser-sid',
         name: 'web-shell',
         iceServers: [],
@@ -85,6 +88,7 @@ function measureReady({ honorHint, delayMs }) {
     }
 
     browser = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
       id: 'cli-sid',
       name: 'cli',
       iceServers: [],
@@ -103,6 +107,8 @@ function measureReady({ honorHint, delayMs }) {
         if (status === 'ready') finish({ readyMs: performance.now() - t0 })
         if (status === 'failed') finish({ error: 'browser link failed' })
       },
+      // A refused link never reports ready: say why instead of timing out.
+      onRefused: (line) => finish({ error: `browser link refused: ${line}` }),
     })
     while (toBrowser.length) browser.enqueueSignal(toBrowser.shift())
 

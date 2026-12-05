@@ -6,11 +6,30 @@
 const { chromium } = require('playwright');
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
+
+// The page is this tree's web app (TSG_FRONTEND_DIST, a production build),
+// served under the production origin so it talks to the production API and
+// TURN like the deployed app does. Without it the deployed app is tested,
+// which is another version than the CLI under test.
+const DIST = process.env.TSG_FRONTEND_DIST || '';
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
 
 (async () => {
   const [url, out] = process.argv.slice(2);
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage({ acceptDownloads: true });
+  // serviceWorkers: 'block': a worker's requests bypass the route below.
+  const ctx = await browser.newContext({ acceptDownloads: true, serviceWorkers: 'block' });
+  if (DIST) {
+    const origin = new URL(url).origin;
+    await ctx.route(`${origin}/**`, async (r) => {
+      let f = path.join(DIST, decodeURIComponent(new URL(r.request().url()).pathname));
+      if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(DIST, 'index.html');
+      await r.fulfill({ status: 200, body: fs.readFileSync(f), contentType: TYPES[path.extname(f)] || 'application/octet-stream' });
+    });
+    console.log('[pw] serving the web app from', DIST);
+  }
+  const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('[page-error]', String(e).slice(0, 200)));
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   console.log('[pw] app loaded', url);

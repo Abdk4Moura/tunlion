@@ -12,7 +12,7 @@
 // secret over the DataChannel; a received pair-keep means the peer is v1 → the
 // caller refuses with "update to pair securely".
 
-import initPake, { PakeSession, canonicalCaps, normCode, splitCode, splitChosenCode as wasmSplitChosenCode } from '../pake/filament_pake.js'
+import initPake, { PakeSession, canonicalCaps, normCode, splitCode, splitChosenCode as wasmSplitChosenCode, ChannelOfferer, channelAnswer, channelRefusalLine } from '../pake/filament_pake.js'
 import pakeWasmUrl from '../pake/filament_pake_bg.wasm?url'
 import { validateChosenPassword } from './words.js'
 import { PakeCeremony } from '../net/app/pakePairing.js'
@@ -25,6 +25,14 @@ export async function pakeReady() {
 }
 
 const utf8 = (s) => new TextEncoder().encode(s)
+
+/// The link key exchange's bindings (net/app/channelKex.js `api`), once the
+/// module is loaded. PeerLink gets this injected, so lib/webrtc.js never
+/// imports the wasm itself and stays loadable in plain node.
+export async function channelKexApi() {
+  await pakeReady()
+  return { ChannelOfferer, channelAnswer, channelRefusalLine }
+}
 
 // The caps v2 first-pairing agrees on. "transfer" is the L0 baseline (always
 // allowed); deny-by-default future caps are NOT granted at enrollment. BOTH

@@ -3,7 +3,8 @@
 # Shared by the CLI (native rlib) and the browser (wasm32 via the `pake` shim
 # crate, which re-exports this one). Promoted from cli/src/pake/.
 #
-# Crate decision: spake2 = "=0.4.0", RustCrypto/PAKEs, pinned exact. NEVER
+# Crate decision: spake2 = "=0.4.0", RustCrypto/PAKEs, pinned exact, combined
+# with ML-KEM-768 (libcrux-ml-kem) in the session key. NEVER
 # 0.5.0-pre. TODO(audit): unaudited (RustCrypto provenance, used by
 # magic-wormhole); seek an independent audit before any 1.0.
 [package]
@@ -13,7 +14,7 @@ authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"
-description = "PAKE (SPAKE2) device pairing over a short human code"
+description = "PAKE (SPAKE2 combined with ML-KEM-768) device pairing over a short human code"
 readme = "README.md"
 keywords = ["pake", "spake2", "pairing", "cryptography", "key-exchange"]
 categories = ["cryptography", "authentication"]
@@ -30,6 +31,17 @@ hmac = "0.12"
 hex = "0.4"
 rand_core = "0.6"
 getrandom = "0.2"
+# ML-KEM-768 for the session key schedule (src/lib.rs, `Session`). Pure Rust,
+# so the same code builds native and wasm32. Called through its `portable`
+# instantiation only (src/lib.rs), the code its formal verification (hax, F*)
+# covers on every target. Pinned exactly, as spake2 is.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+# Seals every DataChannel message after the link key exchange (src/channel.rs).
+# Pure Rust, so the CLI and the browser's wasm module run the same code.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # OsRng -> crypto.getRandomValues in the browser; wasm-bindgen surface lives in

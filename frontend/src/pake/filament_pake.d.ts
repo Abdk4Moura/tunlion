@@ -2,36 +2,117 @@
 /* eslint-disable */
 
 /**
- * A live SPAKE2 session for the browser. Owns the secret scalar; consumed
- * by `finish`.
+ * The answerer's half: the answer to send, then the keys.
+ */
+export class ChannelAnswer {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    answer(): Uint8Array;
+    /**
+     * The keys; a second call throws.
+     */
+    keys(): ChannelKeys;
+}
+
+/**
+ * Both directions of a keyed link.
+ */
+export class ChannelKeys {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * The link identity a proof binds for one end (see `channel::link_identity`).
+     */
+    linkIdentity(fingerprint: string): string;
+    /**
+     * Open a sealed message: one kind byte (0 control, 1 frame), then the
+     * body. Throws when it does not authenticate.
+     */
+    open(msg: Uint8Array): Uint8Array;
+    /**
+     * Seal a control message (the JSON text).
+     */
+    sealControl(text: string): Uint8Array;
+    /**
+     * Seal a data frame (`[sid][offset][payload]`).
+     */
+    sealFrame(frame: Uint8Array): Uint8Array;
+}
+
+/**
+ * The offerer's half of the link key exchange (`channel`): the side that
+ * created the DataChannel sends `offer()` first.
+ */
+export class ChannelOfferer {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Take the answer; throws the refusal sentence when it is not one.
+     * Consumes the key pair: a second call throws.
+     */
+    finish(answer: Uint8Array, fp_offerer: string, fp_answerer: string): ChannelKeys;
+    /**
+     * Vector seam: the key pair from a fixed 64-byte seed.
+     */
+    static fromSeed(seed: Uint8Array): ChannelOfferer;
+    constructor();
+    offer(): Uint8Array;
+}
+
+/**
+ * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
+ * the secret scalar and the decapsulation key.
  */
 export class PakeSession {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Consume the peer's element; derive K (held internally). Returns true
-     * on success. After this, `confirm_mac`/`secret` are available.
+     * Decapsulating side: take the peer's ciphertext. false if malformed.
      */
-    finish(peer_msg: Uint8Array): boolean;
+    absorbCiphertext(ct: Uint8Array): boolean;
+    /**
+     * The ciphertext to send with our confirmation (encapsulating side).
+     */
+    ciphertext(): Uint8Array | undefined;
+    /**
+     * Consume the peer's element and encapsulation key (empty when the
+     * payload had none). Returns "ok", "wait" (this side encapsulates and
+     * has no key yet; nothing consumed) or "malformed".
+     */
+    finish(peer_msg: Uint8Array, peer_ek: Uint8Array): string;
+    /**
+     * Whether the peer's element was consumed.
+     */
+    hasK(): boolean;
+    /**
+     * Whether the session key exists (both halves in).
+     */
+    hasKey(): boolean;
+    /**
+     * Our ML-KEM-768 encapsulation key, sent with the element.
+     */
+    kemKey(): Uint8Array;
     /**
      * The 33-byte outbound SPAKE2 element to relay to the peer.
      */
     message(): Uint8Array;
     /**
-     * Begin symmetric SPAKE2 with OsRng (crypto.getRandomValues).
+     * Begin with the OS CSPRNG (crypto.getRandomValues).
      */
     constructor(password: Uint8Array, nameplate: Uint8Array);
     /**
-     * §4 confirmation MAC THIS side sends. Handles fingerprint sorting +
-     * symmetric role derivation so the browser can't get it wrong.
+     * The confirmation MAC THIS side sends; None until the session key
+     * exists. Handles fingerprint sorting + symmetric role derivation.
      */
     ourConfirm(my_fp: string, their_fp: string, caps: string): Uint8Array | undefined;
     /**
-     * §5.1 derived 64-hex pinned secret. None until `finish` succeeds.
+     * The 64-hex pinned secret, from the session key.
      */
     secret(): string | undefined;
     /**
-     * Verify the peer's confirmation MAC under our K. true == confirmed.
+     * Verify the peer's confirmation MAC under the session key.
      */
     verifyPeerConfirm(my_fp: string, their_fp: string, caps: string, received: Uint8Array): boolean;
 }
@@ -40,6 +121,21 @@ export class PakeSession {
  * Canonicalize a JS string[] capability set (for confirm-MAC parity).
  */
 export function canonicalCaps(caps: any[]): string;
+
+/**
+ * Answer an offer; throws the refusal sentence when it is not one.
+ */
+export function channelAnswer(offer: Uint8Array, fp_offerer: string, fp_answerer: string): ChannelAnswer;
+
+/**
+ * Vector seam: [`channel_answer`] with fixed encapsulation coins.
+ */
+export function channelAnswerWithCoins(offer: Uint8Array, fp_offerer: string, fp_answerer: string, coins: Uint8Array): ChannelAnswer;
+
+/**
+ * The refusal sentence, so the browser shows the CLI's words.
+ */
+export function channelRefusalLine(): string;
 
 /**
  * Constant-time MAC comparison exposed for the browser verify step.
@@ -69,10 +165,31 @@ export interface InitOutput {
     readonly __wbg_pakesession_free: (a: number, b: number) => void;
     readonly pakesession_new: (a: number, b: number, c: number, d: number) => number;
     readonly pakesession_message: (a: number) => [number, number];
-    readonly pakesession_finish: (a: number, b: number, c: number) => number;
+    readonly pakesession_kemKey: (a: number) => [number, number];
+    readonly pakesession_finish: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly pakesession_hasK: (a: number) => number;
+    readonly pakesession_hasKey: (a: number) => number;
+    readonly pakesession_ciphertext: (a: number) => [number, number];
+    readonly pakesession_absorbCiphertext: (a: number, b: number, c: number) => number;
     readonly pakesession_ourConfirm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly pakesession_verifyPeerConfirm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => number;
     readonly pakesession_secret: (a: number) => [number, number];
+    readonly __wbg_channelofferer_free: (a: number, b: number) => void;
+    readonly channelofferer_new: () => number;
+    readonly channelofferer_fromSeed: (a: number, b: number) => [number, number, number];
+    readonly channelofferer_offer: (a: number) => [number, number];
+    readonly channelofferer_finish: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly __wbg_channelanswer_free: (a: number, b: number) => void;
+    readonly channelanswer_answer: (a: number) => [number, number];
+    readonly channelanswer_keys: (a: number) => [number, number, number];
+    readonly channelAnswer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly channelAnswerWithCoins: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+    readonly __wbg_channelkeys_free: (a: number, b: number) => void;
+    readonly channelkeys_sealControl: (a: number, b: number, c: number) => [number, number];
+    readonly channelkeys_sealFrame: (a: number, b: number, c: number) => [number, number];
+    readonly channelkeys_open: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly channelkeys_linkIdentity: (a: number, b: number, c: number) => [number, number];
+    readonly channelRefusalLine: () => [number, number];
     readonly canonicalCaps: (a: number, b: number) => [number, number];
     readonly ctEq: (a: number, b: number, c: number, d: number) => number;
     readonly normCode: (a: number, b: number) => [number, number];
@@ -84,6 +201,7 @@ export interface InitOutput {
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }

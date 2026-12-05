@@ -11,6 +11,7 @@
 //   declined     -> receiver said no
 //   failed       -> connection/transfer error
 import { log } from './log.js'
+import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
@@ -370,7 +371,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, loadKex, onStatus, onRefused, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -395,7 +396,15 @@ export class PeerLink {
     this.onPtyClose = onPtyClose || (() => {}) // shell exited / stream closed
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
-    this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
+    this.onClose = onClose || (() => {}) // closed: gets this link's identities (or null)
+    // The link key exchange refused this link: gets the sentence to show.
+    this.onRefused = onRefused || (() => {})
+    // Loads the link key exchange's wasm bindings (pairing.js channelKexApi).
+    // Without one no channel can be keyed, so every link is refused.
+    this.loadKex = loadKex || (() => Promise.reject(new Error('no link key exchange module')))
+    this._keys = null // the wasm ChannelKeys once the link key exchange keyed the channel
+    this._kex = null
+    this._refusal = null
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
@@ -525,7 +534,9 @@ export class PeerLink {
       if (s === 'connected') {
         clearTimeout(this._dcTimer)
         clearTimeout(this._watchdog) // established, watchdog stands down (#8)
-        this.onStatus('ready')
+        // Ready only once the channel is keyed (_onKeyed); until then nothing
+        // can be sent on it.
+        this.onStatus(this.channel ? 'ready' : 'connecting')
         this._diag?.start() // begin the getStats poll now that we're connected
         this._detectRoute() // which physical path did ICE actually pick?
       } else if (s === 'disconnected') {
@@ -703,33 +714,33 @@ export class PeerLink {
   }
 
   // ------------------------------------------------------------- data channel
+  // The channel carries nothing but the link key exchange until it is keyed,
+  // and `this.channel` stays unset until then: every sender and every "is the
+  // link up" check reads `this.channel`, so none of them sees the channel early.
   _setChannel(channel) {
-    this.channel = channel
+    rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite)
+    // One channel per connection, keyed once (the CLI's admit_channel): a
+    // second one is refused and the connection closes, so a link that proved
+    // itself on one exchange never moves to another without a new proof.
+    if (this._raw) {
+      try { channel.close() } catch {}
+      return this._refuseLink('the other device opened a second data channel on a connection that already has one')
+    }
+    this._raw = channel
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = this.chunkSize
     channel.onopen = () => {
-      clearTimeout(this._watchdog) // established, watchdog stands down (#8)
-      this.onStatus('ready')
-      this.onChannelOpen() // the hook re-offers any paused sends to this peer
-      // C30 ph3: tell this peer our truth every ~10s, transfers we hold,
-      // whether we verified them, whether our tab is hidden. One-sided
-      // beliefs (lost END, lost proof, stale away) self-correct.
-      clearInterval(this._stateTimer)
-      this._stateTimer = setInterval(() => this._sendState(), 10000)
-      // P0: arm the in-flight stall watchdog alongside the state ticker. It is
-      // disjoint from the establishment _watchdog (which only runs pre-connected)
-      // and from C4's _dcTimer (which only arms on 'disconnected'): during a
-      // black-hole the pc stays 'connected' and the channel 'open', so only this
-      // detector runs. Reset the baseline so the first tick starts clean.
-      this._stall.reset()
-      this._liveness.reset() // M1: shares this tick; reset its baseline too
-      clearInterval(this._stallTimer)
-      this._stallTimer = setInterval(() => {
-        this._stall.tick()
-        this._liveness.tick() // M1: idle-shell black-hole detector
-      }, STALL_TICK_MS)
+      rlog.debug('channel open, starting the link key exchange', this.id.slice(-6), channel.label)
+      this._startKex(channel)
     }
-    channel.onmessage = (e) => this._onMessage(e.data)
+    channel.onmessage = (e) => {
+      if (this._keys && channel === this.channel) return this._onSealed(e.data)
+      if (this._kex) return this._kex.onMessage(e.data)
+      // Arrived while the wasm module loads: the exchange's first message,
+      // and nothing more than a few can be honest.
+      if ((this._early ||= []).length >= 4) return this._refuseLink('the other device sent data before the link key exchange')
+      this._early.push(e.data)
+    }
     // One persistent drain handler feeds ALL concurrent senders, never
     // clobbered by a per-transfer assignment (#4).
     channel.onbufferedamountlow = () => {
@@ -739,8 +750,98 @@ export class PeerLink {
     }
   }
 
-  _onMessage(data) {
-    if (typeof data === 'string') return this._onControl(decodeControl(data))
+  _startKex(channel) {
+    // The deadline runs from the channel opening, not from the module loading:
+    // a module that never loads must not leave the link waiting forever.
+    clearTimeout(this._kexDeadline)
+    this._kexDeadline = setTimeout(
+      () => this._refuseLink(`the other device did not answer the ML-KEM-768 link key exchange within ${KEX_DEADLINE_MS / 1000}s`),
+      KEX_DEADLINE_MS,
+    )
+    this.loadKex().then(
+      (api) => {
+        if (this._closed || channel !== this._raw) {
+          rlog.debug('link key exchange not started: link closed or channel replaced', this.id.slice(-6))
+          return
+        }
+        const fps = this._dtlsFingerprints()
+        if (!fps) return this._refuseLink('the channel opened before both DTLS fingerprints were known')
+        try {
+          this._kex = new ChannelKex({
+            api,
+            offerer: !this.polite, // the impolite side created the channel
+            fps,
+            send: (bytes) => channel.send(bytes),
+            onKeyed: (keys) => this._onKeyed(channel, keys),
+            onRefused: (line) => this._refuseLink(line),
+          })
+          this._kex.start()
+          rlog.debug('link key exchange started', this.id.slice(-6), this.polite ? 'answerer' : 'offerer', 'early', (this._early || []).length)
+          const early = this._early || []
+          this._early = null
+          early.forEach((d) => this._kex.onMessage(d))
+        } catch (e) {
+          // Never a silent stall: whatever stopped the exchange ends the link visibly.
+          this._refuseLink(`the link key exchange could not run: ${e?.message ?? e}`)
+        }
+      },
+      (err) => this._refuseLink(`the link key exchange could not start: ${err}`),
+    )
+  }
+
+  _onKeyed(channel, keys) {
+    if (this._closed || channel !== this._raw) return
+    if (this._keys) return this._refuseLink('the other device opened a second data channel on a connection that already has one')
+    clearTimeout(this._kexDeadline)
+    this._keys = keys
+    this.channel = channel
+    rlog.debug('link keyed', this.id.slice(-6))
+    linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
+    clearTimeout(this._watchdog) // established, watchdog stands down (#8)
+    this.onStatus('ready')
+    this.onChannelOpen() // the hook re-offers any paused sends to this peer
+    // C30 ph3: tell this peer our truth every ~10s, transfers we hold,
+    // whether we verified them, whether our tab is hidden. One-sided
+    // beliefs (lost END, lost proof, stale away) self-correct.
+    clearInterval(this._stateTimer)
+    this._stateTimer = setInterval(() => this._sendState(), 10000)
+    // P0: arm the in-flight stall watchdog alongside the state ticker. It is
+    // disjoint from the establishment _watchdog (which only runs pre-connected)
+    // and from C4's _dcTimer (which only arms on 'disconnected'): during a
+    // black-hole the pc stays 'connected' and the channel 'open', so only this
+    // detector runs. Reset the baseline so the first tick starts clean.
+    this._stall.reset()
+    this._liveness.reset() // M1: shares this tick; reset its baseline too
+    clearInterval(this._stallTimer)
+    this._stallTimer = setInterval(() => {
+      this._stall.tick()
+      this._liveness.tick() // M1: idle-shell black-hole detector
+    }, STALL_TICK_MS)
+  }
+
+  // The link key exchange refused this link: say why, then end it. Nothing was
+  // sent on it but the exchange.
+  _refuseLink(line) {
+    if (this._refusal || this._closed) return
+    this._refusal = line
+    rlog.error('link refused', this.id.slice(-6), line)
+    linkdiag.record('action', { what: 'refused', reason: line }, this._diagMeta())
+    this.onRefused(line)
+    this.close()
+  }
+
+  _onSealed(data) {
+    let opened
+    try {
+      opened = openSealed(this._keys, data, decodeControl)
+    } catch (e) {
+      return this._refuseLink(String(e?.message ?? e))
+    }
+    if (opened.control) return this._onControl(opened.control)
+    this._onFrame(opened.frame)
+  }
+
+  _onFrame(data) {
     // Binary frame: [4-byte sid][8-byte offset][payload]; parseFrame returns
     // null for a runt.
     const f = wireParseFrame(data)
@@ -786,9 +887,16 @@ export class PeerLink {
     this._control({ type: CTRL.PAIR_PROOF_ACK, ok: !!ok })
   }
 
-  /// Both DTLS fingerprints of THIS link, parsed like the CLI does
-  /// (a=fingerprint: value, trimmed, uppercased), the proof binds to them.
+  /// The link identities every proof on THIS link binds, as the CLI forms
+  /// them: each DTLS fingerprint (a=fingerprint: value, trimmed, uppercased)
+  /// followed by the link key exchange's binding. Null until the channel is
+  /// keyed, so nothing proves or confirms on a link without the exchange.
   fingerprints() {
+    const fps = this._keys && this._dtlsFingerprints()
+    return fps ? { mine: this._keys.linkIdentity(fps.mine), theirs: this._keys.linkIdentity(fps.theirs) } : null
+  }
+
+  _dtlsFingerprints() {
     const grab = (desc) => {
       const line = (desc?.sdp || '').split(/\r?\n/).find((l) => l.startsWith('a=fingerprint:'))
       return line ? line.slice('a=fingerprint:'.length).trim().toUpperCase() : null
@@ -801,7 +909,7 @@ export class PeerLink {
   // ---- web-shell (PTY over the data channel) -------------------------------
   // The browser allocates a HIGH-HALF sid (top bit set) so the CLI acceptor's
   // is_l2_sid router delivers our input frames to the PTY mux (the low range is
-  // file transfer). Output rides the same sid; _onMessage routes it to onPtyData.
+  // file transfer). Output rides the same sid; _onFrame routes it to onPtyData.
   // web-shell: open (or REATTACH to) a PTY. `session` is a stable id chosen by
   // the terminal that survives a reconnect; passing the same one after a dropped
   // channel tells the CLI to rebind the still-running PTY and replay its buffered
@@ -834,7 +942,7 @@ export class PeerLink {
       this._liveness.markFrozenForTest()
       return // drop input on the floor; nothing reaches the wire
     }
-    this.channel.send(wireFrame(this._ptySid, u8, this._ptyOut))
+    this.channel.send(this._keys.sealFrame(wireFrame(this._ptySid, u8, this._ptyOut)))
     this._ptyOut += u8.byteLength
   }
   resizePty(cols, rows) {
@@ -1200,7 +1308,7 @@ export class PeerLink {
         }
         // Healed. Fall through and send normally.
       }
-      this.channel.send(framed)
+      this.channel.send(this._keys.sealFrame(framed))
       offset += buf.byteLength
       sentThisRun += buf.byteLength
       this._bytesMoved += buf.byteLength // P0: outbound file bytes handed to SCTP = progress
@@ -1233,7 +1341,7 @@ export class PeerLink {
   // ------------------------------------------------------------------ helpers
   _control(obj) {
     try {
-      this.channel?.send(encodeControl(obj))
+      if (this.channel) this.channel.send(this._keys.sealControl(encodeControl(obj)))
     } catch {}
   }
   _track(t) {
@@ -1324,7 +1432,9 @@ export class PeerLink {
     this.onStatus = () => {}
     this.onRoute = () => {}
     this.onTransfer = () => {}
-    try { this.channel?.close() } catch {}
+    this._kex?.cancel()
+    clearTimeout(this._kexDeadline)
+    try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }
 }

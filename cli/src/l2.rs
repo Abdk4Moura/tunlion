@@ -1464,6 +1464,17 @@ async fn bring_up_to_known_in_span(
                 // Was fatal; now just rotate, the overall command timeout
                 // (or the user) bounds how long we keep trying.
                 if peer.as_ref().is_some_and(|p| p.id == pid) {
+                    // Unless the link key exchange refused it: another attempt
+                    // meets the same peer, so say why now instead of rotating
+                    // until the timeout.
+                    if let Some(why) = peer.as_ref().and_then(|p| p.refusal()) {
+                        let p = peer.take().unwrap();
+                        p.mark_closed();
+                        tokio::spawn(async move { p.close().await });
+                        let why = format!("the link was refused: {why}");
+                        diag.fail(&why);
+                        return Err(anyhow!(why));
+                    }
                     let p = peer.take().unwrap();
                     p.mark_closed();
                     tokio::spawn(async move { p.close().await });
