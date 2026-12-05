@@ -195,6 +195,8 @@ pub(super) struct MeshState {
     #[cfg(feature = "mesh")]
     pub(super) l3_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) last_expose_tick: Instant,
+    /// The WireGuard key exchange, both roles (`wg_exchange`).
+    pub(super) wg: crate::wg_exchange::Exchange<quinn::Connection>,
 }
 
 /// The periodic phases' clocks and the jobs they started off the loop.

@@ -335,6 +335,8 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 mod candidates;
 mod handshake;
+/// The WireGuard preshared key exported from a direct link.
+pub mod wg_psk;
 use candidates::{dials_claimed, record_observed_ip};
 pub(crate) use candidates::{local_ips, PubIpEntry};
 pub use candidates::{
