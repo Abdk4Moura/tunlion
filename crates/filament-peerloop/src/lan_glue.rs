@@ -306,14 +306,15 @@ pub fn admit_unverified(held: &[(String, IpAddr, Instant)], from: IpAddr) -> Unv
 }
 
 /// A LAN link that only the fleet secret opened and whose fleet-hello has not
-/// verified: no pair-device binding, not pair-proven, and no certificate
-/// proven on it (`admit_fleet` never ran). A verified sibling whose record
-/// could not be written has no name, and is still verified. Pure.
+/// verified: no pair-device binding, not pair-proven, and not admitted as a
+/// sibling (`admit_fleet` never ran). A key proven on it by possession alone
+/// does not verify it. A verified sibling whose record could not be written
+/// has no name, and is still verified. Pure.
 pub fn is_unverified_lan_fleet(link: &crate::conn::Link) -> bool {
     link.direct_route == lan::ROUTE_LAN
         && link.lan_binding.as_ref().is_some_and(|b| b.device.is_none())
         && !link.trusted
-        && link.identity_binding != filament_cap::capability::BindingStrength::Proven
+        && !link.fleet_admitted()
 }
 
 /// Such a link that has had `LAN_FLEET_VERIFY_DEADLINE` to verify. Pure.
@@ -325,7 +326,7 @@ pub fn lan_fleet_overdue(link: &crate::conn::Link, now: Instant) -> bool {
 }
 
 /// The unverified fleet-keyed LAN links held now, for [`admit_unverified`].
-fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
+pub(crate) fn unverified_lan_fleet_held(conn: &Conn) -> Vec<(String, IpAddr, Instant)> {
     conn.links
         .iter()
         .filter(|(_, l)| is_unverified_lan_fleet(l))
@@ -386,16 +387,16 @@ pub fn lan_duplicates(links: &[(String, bool)], ours_is_lower: bool) -> Vec<Stri
 }
 
 /// The LAN links to the verified sibling `device_pub` this end should drop
-/// ([`lan_duplicates`]), given our own certificate key. Only links on which
-/// that key is PROVEN count: a link that merely carries the key unproven is
-/// neither kept nor dropped here.
+/// ([`lan_duplicates`]), given our own certificate key. Only links a verified
+/// fleet-hello admitted as that key count: a link that merely carries the
+/// key, or proved it by possession alone, is neither kept nor dropped here.
 pub fn lan_duplicates_for(conn: &Conn, our_pub: &[u8; 32], device_pub: &[u8; 32]) -> Vec<String> {
     let mut links: Vec<(String, bool)> = conn
         .links
         .iter()
         .filter(|(_, l)| {
             l.direct_route == lan::ROUTE_LAN
-                && l.identity_binding == filament_cap::capability::BindingStrength::Proven
+                && l.fleet_admitted()
                 && l.identity_device_pub.as_ref() == Some(device_pub)
                 && l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead())
         })
