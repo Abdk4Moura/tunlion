@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Stream one offered file from `offset`.
+/// Stream one offered file from `offset`. Once `stop` is set the stream
+/// finishes the frame it is writing and ends without a file-end (it was
+/// replaced, see [`StreamTasks`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_one(
     outgoing: Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
@@ -32,6 +34,7 @@ pub async fn stream_one(
     tx: mpsc::UnboundedSender<Ev>,
     log: Arc<dyn LogSink>,
     present: Arc<dyn Presentation>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let (sid, name, size, path) = {
         let out = outgoing.lock().await;
@@ -60,7 +63,9 @@ pub async fn stream_one(
     let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let remaining = size.saturating_sub(offset);
     let per = remaining / num as u64;
-    let mut handles = Vec::with_capacity(num);
+    // The range tasks belong to this stream: a JoinSet aborts them when the
+    // stream is dropped or aborted (the send is over), so none outlives it.
+    let mut handles = tokio::task::JoinSet::new();
     for i in 0..num {
         let start = offset + i as u64 * per;
         let end = if i == num - 1 { size } else { start + per };
@@ -75,7 +80,8 @@ pub async fn stream_one(
         let tx = tx.clone();
         let active_sid = active_sid.clone();
         let log = log.clone();
-        handles.push(tokio::spawn(async move {
+        let stop = stop.clone();
+        handles.spawn(async move {
             let trace =
                 cfg!(feature = "debug-logs") && std::env::var("TUNLION_TRACE_THROUGHPUT").is_ok();
             use crate::send::source::source_read;
@@ -113,6 +119,9 @@ pub async fn stream_one(
             }
 
             while pos < end {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(());
+                }
                 let stall = test_hooks::transfer_stall_ms();
                 if stall > 0 {
                     let units = (cur_n as u64).div_ceil(64 * 1024).max(1);
@@ -221,10 +230,13 @@ pub async fn stream_one(
             }
             t.flush().await?;
             Ok::<(), anyhow::Error>(())
-        }));
+        });
     }
-    for h in handles {
-        h.await.map_err(|e| anyhow!("stream task join: {e}"))??;
+    while let Some(r) = handles.join_next().await {
+        r.map_err(|e| anyhow!("stream task join: {e}"))??;
+    }
+    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
     }
     transports[0]
         .send_control(&protocol::end_msg(&id, sid))
@@ -242,4 +254,180 @@ pub async fn stream_one(
         }
     }
     Ok(())
+}
+
+/// A send's stream tasks, at most ONE sending per transfer. A second accept
+/// for a transfer that is still streaming (the receiver re-requests after a
+/// stall or an ICE restart, on the same link) REPLACES the running stream: the
+/// old one is told to stop, finishes the frame it is writing, and ends without
+/// a file-end or a done/failed report (its spawner checks the flag).
+///
+/// It is stopped, never aborted: webrtc-sctp numbers an ordered message before
+/// it waits for queue space, so a write cancelled in that wait leaves a gap in
+/// the channel's sequence numbers and the peer delivers nothing after it.
+/// Dropping the holder (the send is over and its links close next) aborts
+/// what is left, so no stream outlives its send.
+#[derive(Default)]
+pub struct StreamTasks {
+    by_id: Vec<(String, Arc<std::sync::atomic::AtomicBool>, tokio::task::JoinHandle<()>)>,
+}
+
+impl StreamTasks {
+    /// Stop the running stream of `id`, if any, and start `spawn(stop)` as
+    /// its replacement; `stop` is the new stream's own flag.
+    pub fn start(
+        &mut self,
+        id: String,
+        spawn: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<()>,
+    ) {
+        // Replaced streams stay listed until the send ends, so Drop still
+        // reaches one that is finishing its last frame.
+        self.by_id.retain(|(_, _, h)| !h.is_finished());
+        for (_, old, _) in self.by_id.iter().filter(|(t, _, _)| *t == id) {
+            old.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = spawn(stop.clone());
+        self.by_id.push((id, stop, task));
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = tokio::task::JoinHandle<()>> + '_ {
+        self.by_id.drain(..).map(|(_, _, h)| h)
+    }
+}
+
+impl Drop for StreamTasks {
+    fn drop(&mut self) {
+        for (_, _, h) in &self.by_id {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A transport that counts the frames it starts and finishes. While
+    /// `hold` is set a write stays in progress, so a test can replace the
+    /// stream exactly while one of its writes is underway.
+    #[derive(Default)]
+    struct Counting {
+        started: AtomicUsize,
+        frames: AtomicUsize,
+        ends: AtomicUsize,
+        hold: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Counting {
+        async fn send_control(&self, msg: &serde_json::Value) -> Result<()> {
+            if msg["type"] == "file-end" {
+                self.ends.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            while self.hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.frames.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            1024
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn spawn_stream(
+        outgoing: &Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
+        t: &Arc<Counting>,
+        offset: u64,
+        stop: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let transports: Vec<Arc<dyn Transport>> = vec![t.clone()];
+        let out = outgoing.clone();
+        tokio::spawn(async move {
+            let _ = stream_one(
+                out,
+                transports,
+                "t1".into(),
+                offset,
+                1024,
+                None,
+                tx,
+                Arc::new(crate::host::NoLog),
+                Arc::new(crate::present::NoScreen),
+                stop,
+            )
+            .await;
+        })
+    }
+
+    /// A replaced stream stops sending, and stops between frames: the write it
+    /// was in finishes (an SCTP write cancelled while it waits for queue space
+    /// leaves a sequence-number gap on the channel), and it sends no file-end.
+    #[tokio::test]
+    async fn a_replaced_stream_stops_between_frames() {
+        let path = std::env::temp_dir().join(format!("tunlion-stream-replace-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![7u8; 1024 * 1024]).unwrap();
+        let outgoing = Arc::new(tokio::sync::Mutex::new(vec![Outgoing {
+            id: "t1".into(),
+            sid: 3,
+            name: "f.bin".into(),
+            size: 1024 * 1024,
+            head: None,
+            full: None,
+            path: path.clone(),
+            temp: false,
+            accepted_once: true,
+            sent: false,
+            acked: false,
+            declined: false,
+            done: false,
+            stream_started: None,
+            stream_bytes: 0,
+        }]));
+        let old = Arc::new(Counting::default());
+        let new = Arc::new(Counting::default());
+        let mut tasks = StreamTasks::default();
+        tasks.start("t1".into(), |stop| spawn_stream(&outgoing, &old, 0, stop));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(old.frames.load(Ordering::SeqCst) > 0, "the first stream was sending");
+
+        // Park the first stream inside a write, then replace it there: the
+        // receiver re-requests from 256 KiB on the same link.
+        old.hold.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            old.started.load(Ordering::SeqCst) > old.frames.load(Ordering::SeqCst),
+            "the first stream is inside a write"
+        );
+        tasks.start("t1".into(), |stop| spawn_stream(&outgoing, &new, 256 * 1024, stop));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        old.hold.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let at_replace = old.started.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(old.started.load(Ordering::SeqCst), at_replace, "the replaced stream kept sending");
+        assert_eq!(
+            old.frames.load(Ordering::SeqCst),
+            old.started.load(Ordering::SeqCst),
+            "a write of the replaced stream was cancelled mid-frame"
+        );
+        assert_eq!(old.ends.load(Ordering::SeqCst), 0, "the replaced stream sent a file-end");
+        assert!(new.frames.load(Ordering::SeqCst) > 0, "the new stream is sending");
+        drop(tasks);
+        let _ = std::fs::remove_file(path);
+    }
 }

@@ -6,7 +6,8 @@
 # host, through the production signaling server and the TURN servers its
 # /api/config hands out. The CLI fetches its own short-lived TURN credentials;
 # no secret is configured here. It also proves UDP still wins when UDP works
-# and that the bridge costs no time to deliver.
+# and that the bridge costs no time to deliver, and (C8/C9) that ICE restarts
+# in the middle of a relayed browser transfer are survived.
 #
 # The path filter is the bridge, the peer-connection code that installs it, the
 # gate, and this file: a browser-only change never starts it (no `changes`
@@ -74,9 +75,18 @@ jobs:
       - name: Build the CLI
         run: cargo build --release -p tunlion --bin tunlion
 
+      # The browser cells run this tree's frontend (served under the
+      # production origin by the gate's browser driver), not the deployed one.
+      - name: Build the frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx vite build
+
       - name: TURN TCP/TLS gates
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TURN_GATE_APP_DIST: ${{ github.workspace }}/frontend/dist
           TURN_GATE_EVIDENCE: ${{ runner.temp }}/turn-stream-evidence
         run: bash cli/tests/turn-stream-gates.sh
 
