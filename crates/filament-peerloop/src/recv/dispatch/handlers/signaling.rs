@@ -851,6 +851,7 @@ impl RecvLoop<'_> {
                 recv_pake_budget,
                 ref mut recv_pake_overall_deadline,
                 ref mut recv_pake_heard,
+                ref mut recv_old_peer,
                 ..
             },
             fleet: FleetLinks {
@@ -1144,7 +1145,7 @@ impl RecvLoop<'_> {
         if recv_code_path
             && matches!(
                 data["type"].as_str(),
-                Some("pake-msg") | Some("pake-confirm")
+                Some("pake-msg") | Some("pake-confirm") | Some("pake-refused")
             )
         {
             // Already authenticated a sender? Ignore stray PAKE traffic
@@ -1235,6 +1236,11 @@ impl RecvLoop<'_> {
                         peer_handoff = cer.peer_supports_handoff();
                     }
                     PakeInbound::Abort(why) => {
+                        // Tell the other side the code did not match, so it ends with
+                        // that instead of waiting out its deadline.
+                        if let Some(refusal) = cer.take_refusal() {
+                            sio.emit("signal", json!({ "to": from, "data": refusal })).await.ok();
+                        }
                         is_abort = true;
                         abort_why = why;
                     }
@@ -1363,6 +1369,9 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
             if is_abort {
+                if abort_why == crate::recv::ceremony::OLD_PEER {
+                    *recv_old_peer = true;
+                }
                 st.recv_cers.remove(&from);
                 st.recv_deadlines.remove(&from);
                 st.recv_pending_offers.remove(&from);

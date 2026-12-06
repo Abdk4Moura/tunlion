@@ -914,7 +914,7 @@ export function useTunlion() {
         // L1-a: PAKE messages ride the opaque `signal` relay. If we have a
         // pending v2 pairing, route pake-msg/pake-confirm into the PAKE machine
         // (creating the PakePairing on first contact), OUT of the WebRTC path.
-        if (data?.type === 'pake-msg' || data?.type === 'pake-confirm') {
+        if (data?.type === 'pake-msg' || data?.type === 'pake-confirm' || data?.type === 'pake-refused') {
           // A copy from the peer we already confirmed: it re-sends until it
           // hears our confirmation, so ours was lost. Its ceremony answers.
           const done = pakeDoneRef.current

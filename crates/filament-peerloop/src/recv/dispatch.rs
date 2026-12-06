@@ -582,6 +582,7 @@ async fn recv_run(
     // Did ANY peer send PAKE traffic? A peer that runs a ceremony is a current
     // build, so the "older version" message is only true when none did.
     let recv_pake_heard = false;
+    let recv_old_peer = false;
     // #211: the control socket must be ACCEPTING before "tunlion up" is printed.
     // A sibling `mint` can race the bind and silently fail to arm otherwise.
     // Create the control channel here (before the banner) and spawn the server
@@ -1611,6 +1612,7 @@ async fn recv_run(
             recv_pake_budget,
             recv_pake_overall_deadline,
             recv_pake_heard,
+            recv_old_peer,
         },
         fleet: FleetLinks {
             bind_ours,

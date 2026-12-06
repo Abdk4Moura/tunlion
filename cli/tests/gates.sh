@@ -1315,14 +1315,13 @@ fi  # want 19
 #
 #   gate L1a-1 mutual-key       gate1_mutual_key.sh  — two real `tunlion pair`
 #       processes, same code → byte-identical pinned secret; confirmation passes.
-#   gate L1a-2 adversarial      adversary (pake bin) — NEGATIVE security test:
-#       a relay/MITM without the password cannot derive K nor substitute a key
-#       (element-MITM, a=fingerprint-rewrite, caps-rewrite all DETECTED → abort,
-#       zero secret). A/B numbers printed. *Required by the ledger NEGATIVE rule.*
+#   gate L1a-2 adversarial      the key schedule's adversaries are the model
+#       (proofs/pairing_key_schedule_model.py) and filament-pair's unit tests.
 #   gate L1a-3 wrongpw-burns    gate3_wrongpw_burn.sh — wrong password REFUSED,
 #       nothing stored, nameplate BURNED (no silent same-code retry).
-#   gate L1a-4 browser<->cli    gate4_interop.mjs — committed browser WASM and
-#       native CLI derive the SAME secret + mutually confirm (deterministic).
+#   gate L1a-4 browser<->cli    known-answer vectors
+#       (crates/filament-pair/vectors/pair_session_v1.json), checked natively and
+#       against the committed browser module (pakeVectors.test.mjs).
 #   gate L1a-5 caps deny-default cargo test capability_deny_by_default — empty
 #       caps refuse a gated action; "transfer" is the L0 baseline; not escalatable.
 #   gate L1a-6 downgrade-refused gate6_downgrade.sh — a v:2-stripping server
