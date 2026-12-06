@@ -155,6 +155,29 @@ Any one of these is enough:
    exists**. Never typed on a server such as dovm. If it is stolen, the clean
    exit is a new identity.
 
+**The Mac's Touch ID key.** On a Mac, `tunlion setup` (on the first device)
+and `tunlion owner add-passkey` with no key create a P-256 key in the Mac's
+Secure Enclave through a small helper, `tunlion-touchid`, that ships beside
+`tunlion` and that tunlion runs only from its own directory after checking
+its digest. The key's access control is `[.privateKeyUsage, .userPresence]`:
+every signature needs Touch ID, or the Mac's login password as the fallback.
+The key never leaves the Mac (it is not synced and is not a recovery method),
+and it counts as a rank-2 passkey. Its signatures reach other devices in the
+WebAuthn assertion shape they already verify, and that shape is **synthetic**:
+no browser runs. tunlion itself writes the clientDataJSON (type
+`webauthn.get`, the challenge, origin `https://tunlion.autumated.com`,
+crossOrigin false) and the authenticatorData (the rpIdHash of
+`tunlion.autumated.com`, the UP and UV flags, counter 0), and the
+device-bound, Touch-ID-gated helper signs them. The origin and flags are
+therefore a convention set by tunlion's code, not a browser's or an
+authenticator's attestation; what the signature actually proves is the
+enclave's access policy, fixed when the key was made. Before storing
+anything, tunlion verifies each such assertion with the same verifier the
+fleet uses. Any program running as the owner on that Mac can ask the helper
+to sign, so the dialog is the only gate: read what it says you are
+approving. The owner prompt offers this key first, then an owner-device
+key, then the phrase.
+
 **Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
 
 - **Genesis.** The phrase if there is one, else the first passkey. Because the

@@ -1,0 +1,88 @@
+# The Mac's Touch ID owner-key helper (cli/macos/touchid, cli/src/touchid.rs).
+#
+# A macOS runner has no Secure Enclave and no Touch ID, so this checks what a
+# runner can: the helper builds for both architectures; its protocol core
+# passes the self-test with a software key standing in for the enclave; the
+# built helper answers the protocol and reports the missing enclave; the
+# digest the CLI pins covers the same bytes after a re-signing and different
+# bytes after a one-byte change, and refuses a fat binary; and a tunlion
+# built with the pin runs the helper found beside it through all its checks.
+# The real enclave and Touch ID are checked by hand on a Mac.
+name: Touch ID helper
+
+on:
+  pull_request:
+    paths:
+      - "cli/macos/touchid/**"
+      - "cli/src/touchid.rs"
+      - "cli/src/touchid_digest.rs"
+      - "cli/build.rs"
+      - ".github/workflows/touchid-helper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: touchid-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helper:
+    name: Touch ID helper (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the helper (arm64 and x86_64) and the self-test
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bash cli/macos/touchid/build.sh helper aarch64-apple-darwin out/arm64/tunlion-touchid
+          bash cli/macos/touchid/build.sh helper x86_64-apple-darwin out/x86_64/tunlion-touchid
+          bash cli/macos/touchid/build.sh selftest out/selftest
+          file out/arm64/tunlion-touchid out/x86_64/tunlion-touchid
+          shasum -a 256 out/arm64/tunlion-touchid out/x86_64/tunlion-touchid
+      - name: Protocol self-test (software key)
+        run: out/selftest
+      - name: The built helper answers and reports no enclave
+        run: |
+          set -euo pipefail
+          h=out/arm64/tunlion-touchid
+          echo '{}' | "$h" version | tee /dev/stderr | grep -q '"protocol":1'
+          rc=0; "$h" frobnicate </dev/null || rc=$?; test "$rc" = 5
+          rc=0; echo 'not json' | "$h" create || rc=$?; test "$rc" = 5
+          rc=0; echo '{}' | "$h" create >out/create.json || rc=$?
+          echo "create exit $rc"; cat out/create.json
+          # 3: no Secure Enclave (a VM). 0 would mean this runner has one.
+          test "$rc" = 3 -o "$rc" = 0
+      - name: Digest pin, re-signed and changed copies
+        run: |
+          set -euo pipefail
+          for arch in arm64 x86_64; do
+            b=out/$arch/tunlion-touchid
+            cp "$b" out/$arch/resigned
+            codesign --force --sign - --identifier org.example.other out/$arch/resigned
+            codesign -dv out/$arch/resigned 2>&1 | grep -E '^(Identifier|CodeDirectory)'
+          done
+          lipo -create out/arm64/tunlion-touchid out/x86_64/tunlion-touchid -output out/fat
+          rustc --edition 2024 --test --cfg touchid_ci cli/src/touchid_digest.rs -o out/digest-tests
+          for arch in arm64 x86_64; do
+            TOUCHID_HELPER_BUILT=out/$arch/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/$arch/resigned \
+              TOUCHID_HELPER_FAT=out/fat out/digest-tests
+          done
+      - name: tunlion with the pin runs the helper beside it
+        env:
+          RUSTFLAGS: --cfg touchid_ci
+        run: |
+          set -euo pipefail
+          export TUNLION_TOUCHID_HELPER="$PWD/out/arm64/tunlion-touchid"
+          bins=$(cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          echo "$bins"
+          for t in $bins; do
+            cp "$TUNLION_TOUCHID_HELPER" "$(dirname "$t")/tunlion-touchid"
+            chmod 755 "$(dirname "$t")/tunlion-touchid"
+            TOUCHID_HELPER_BUILT=out/arm64/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/arm64/resigned \
+              TOUCHID_HELPER_FAT=out/fat "$t" touchid --test-threads=1
+          done

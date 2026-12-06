@@ -836,8 +836,155 @@ fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
 }
 
+/// `tunlion owner add-passkey` with no key, on a Mac: create this Mac's
+/// Touch ID key, prove it signs here (one Touch ID), write its file, then
+/// add it as a rank-2 passkey with rank-2 proof. The key file is written
+/// before the credential exists; until then it is never offered.
+async fn add_touchid_key(
+    config_dir: &Path,
+    mut ps: PersistentAccessStore,
+    label: Option<String>,
+    auth: &OwnerAuthArgs,
+    verifier: &OwnerVerifier,
+    json_output: bool,
+) -> Result<()> {
+    use crate::touchid::Outcome;
+    let helper = crate::touchid::system_helper().map_err(|why| {
+        err(
+            ExitKind::Usage,
+            format!("cannot create a Touch ID key here: {why}. To add a passkey or security key, pass its public key: `tunlion owner add-passkey <HEX>`"),
+        )
+    })?;
+    if let Some(existing) = crate::touchid::load_key(config_dir)? {
+        if crate::touchid::offerable(Some(&existing), &live_passkey_keys(&ps)).is_some() {
+            return Err(err(
+                ExitKind::Denied,
+                format!(
+                    "this Mac already has a Touch ID owner key ({}); remove it first with `tunlion owner remove {}`",
+                    &existing.public_key[..16],
+                    existing.public_key
+                ),
+            ));
+        }
+    }
+    if auth.challenge {
+        bail_usage!("--challenge needs the passkey's public key: `tunlion owner add-passkey <HEX> --challenge`");
+    }
+    ui::say("  Creating this Mac's Touch ID key; confirm with Touch ID once to check it works.");
+    let key = match crate::touchid::create_key(&helper, now_utc_secs(), "add this Mac's Touch ID owner key")? {
+        Outcome::Done(k) => k,
+        Outcome::Cancelled => bail!("cancelled; no key was added"),
+        Outcome::Unusable(why) => return Err(err(ExitKind::Denied, format!("cannot create a Touch ID key here: {why}"))),
+    };
+    crate::touchid::save_key(config_dir, &key)?;
+    let pk_bytes = key.public_key_bytes()?;
+    let label = label.unwrap_or_else(|| format!("{} (Touch ID)", crate::display_name()));
+    let obj = Object::CredAdd {
+        cred: Credential {
+            kind: CredKind::Passkey,
+            key: PublicKey { alg: Alg::P256, key: pk_bytes.to_vec() },
+            label: label.clone(),
+            held_on: None,
+        },
+    };
+    let (signed, counter_upd) = sign_with_owner_auth(config_dir, &ps, obj, auth, false, verifier)?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    persist_counter_update(config_dir, counter_upd)?;
+    let _ = crate::ctl::try_access_sync().await;
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "add-passkey",
+            "object_hash": hash_id(&signed.hash()),
+            "label": label,
+            "public_key": key.public_key,
+            "touch_id": true,
+        }));
+    } else {
+        ui::say(&format!(
+            "{} Added this Mac's Touch ID key '{}' ({})",
+            ui::paint(ui::Tone::Ok, "ok"),
+            label,
+            &key.public_key[..16]
+        ));
+    }
+    Ok(())
+}
+
+/// The ways an interactive owner prompt offers, in order: this device's
+/// Touch ID key (rank 2), its owner-device key (rank 1, where allowed), and
+/// the recovery phrase last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerAuthMethod {
+    TouchId,
+    OwnerDevice,
+    Phrase,
+}
+
+pub(crate) fn interactive_methods(touchid_live: bool, allow_rank1: bool, has_dev_key: bool) -> Vec<OwnerAuthMethod> {
+    let mut out = Vec::new();
+    if touchid_live {
+        out.push(OwnerAuthMethod::TouchId);
+    }
+    if allow_rank1 && has_dev_key {
+        out.push(OwnerAuthMethod::OwnerDevice);
+    }
+    out.push(OwnerAuthMethod::Phrase);
+    out
+}
+
+/// The live passkey credentials' keys, as stored (SEC1 compressed).
+pub(crate) fn live_passkey_keys(ps: &PersistentAccessStore) -> Vec<[u8; 33]> {
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs())
+        .into_iter()
+        .filter(|c| c.live && c.kind == CredKind::Passkey)
+        .filter_map(|c| c.key.key.as_slice().try_into().ok())
+        .collect()
+}
+
+/// This device's Touch ID key, when it is a live passkey credential.
+fn touchid_key_to_offer(config_dir: &Path, ps: &PersistentAccessStore) -> Option<crate::touchid::KeyFile> {
+    let key = match crate::touchid::load_key(config_dir) {
+        Ok(k) => k?,
+        Err(e) => {
+            ui::say(&format!("  Touch ID key not offered: {e}"));
+            return None;
+        }
+    };
+    crate::touchid::offerable(Some(&key), &live_passkey_keys(ps)).cloned()
+}
+
+/// Sign with Touch ID. `None` when nothing was signed and the next way may
+/// be offered (cancelled, or the key cannot sign here); an error when the
+/// signature failed its own check.
+fn sign_with_touchid(key: &crate::touchid::KeyFile, object: &Object) -> Result<Option<Signed>> {
+    use crate::touchid::Outcome;
+    let helper = match crate::touchid::system_helper() {
+        Ok(h) => h,
+        Err(why) => {
+            ui::say(&format!("  Touch ID unavailable: {why}"));
+            return Ok(None);
+        }
+    };
+    ui::say("  Confirm with Touch ID (Cancel to use another way)");
+    let reason = crate::touchid::reason_for(&describe_object(object));
+    match crate::touchid::sign_object(&helper, key, object.clone(), &reason)? {
+        Outcome::Done(s) => Ok(Some(s)),
+        Outcome::Cancelled => {
+            ui::say("  Touch ID cancelled; nothing was signed with it.");
+            Ok(None)
+        }
+        Outcome::Unusable(why) => {
+            ui::say(&format!("  Touch ID could not sign: {why}"));
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
+    ps: &PersistentAccessStore,
     object: Object,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
@@ -883,27 +1030,42 @@ pub(crate) fn sign_with_owner_auth(
     }
 
     if interactive_allowed() {
+        let touchid_key = touchid_key_to_offer(config_dir, ps);
         let has_dev_key = owner_device_key_path(config_dir).exists();
-        if allow_rank1 && has_dev_key {
-            if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
-                let kp = load_owner_device_key(config_dir)?;
-                let pub_bytes: [u8; 32] =
-                    kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-                let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
-                    kp.sign(m).as_ref().to_vec()
-                });
-                return Ok((signed, None));
+        for method in interactive_methods(touchid_key.is_some(), allow_rank1, has_dev_key) {
+            match method {
+                OwnerAuthMethod::TouchId => {
+                    if let Some(key) = &touchid_key {
+                        if let Some(signed) = sign_with_touchid(key, &object)? {
+                            return Ok((signed, None));
+                        }
+                    }
+                }
+                OwnerAuthMethod::OwnerDevice => {
+                    if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
+                        let kp = load_owner_device_key(config_dir)?;
+                        let pub_bytes: [u8; 32] =
+                            kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                        let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
+                            kp.sign(m).as_ref().to_vec()
+                        });
+                        return Ok((signed, None));
+                    }
+                }
+                OwnerAuthMethod::Phrase => {
+                    let words = Zeroizing::new(
+                        crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
+                    );
+                    let phrase = RecoveryPhrase::parse(&words)
+                        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+                    let sk = phrase.signing_key();
+                    let pk = sk.public_key();
+                    let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
+                    return Ok((signed, None));
+                }
             }
         }
-        let words = Zeroizing::new(
-            crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
-        );
-        let phrase = RecoveryPhrase::parse(&words)
-            .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-        let sk = phrase.signing_key();
-        let pk = sk.public_key();
-        let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
-        return Ok((signed, None));
+        bail!("no owner proof was offered");
     }
 
     if allow_rank1 {
@@ -1029,6 +1191,63 @@ pub(crate) struct MigrationSummary {
     pub(crate) exposed: usize,
     pub(crate) routes: usize,
     pub(crate) skipped_expose_peers: Vec<(u16, String)>,
+}
+
+/// `setup` on a Mac: create this Mac's Touch ID key and add it, signed by
+/// the phrase. Skipped, with one line saying how to add it later, when the
+/// Mac or this build cannot, or the person cancels. Off macOS: nothing.
+fn setup_touchid_key(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    genesis_pk: &PublicKey,
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    inserted_count: &mut usize,
+) -> Result<Option<String>> {
+    use crate::touchid::Outcome;
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    if let Some(existing) = crate::touchid::load_key(config_dir)? {
+        if crate::touchid::offerable(Some(&existing), &live_passkey_keys(ps)).is_some() {
+            return Ok(Some(existing.public_key));
+        }
+    }
+    let later = "add one later with `tunlion owner add-passkey`";
+    let helper = match crate::touchid::system_helper() {
+        Ok(h) => h,
+        Err(why) => {
+            ui::say(&format!("  Touch ID key: skipped ({why}); {later}"));
+            return Ok(None);
+        }
+    };
+    ui::say("  Creating this Mac's Touch ID owner key; confirm with Touch ID once.");
+    let key = match crate::touchid::create_key(&helper, now_utc_secs(), "add this Mac's Touch ID owner key")? {
+        Outcome::Done(k) => k,
+        Outcome::Cancelled => {
+            ui::say(&format!("  Touch ID key: skipped (cancelled); {later}"));
+            return Ok(None);
+        }
+        Outcome::Unusable(why) => {
+            ui::say(&format!("  Touch ID key: skipped ({why}); {later}"));
+            return Ok(None);
+        }
+    };
+    crate::touchid::save_key(config_dir, &key)?;
+    record_signed_object(
+        ps,
+        genesis_pk,
+        sign,
+        Object::CredAdd {
+            cred: Credential {
+                kind: CredKind::Passkey,
+                key: PublicKey { alg: Alg::P256, key: key.public_key_bytes()?.to_vec() },
+                label: format!("{} (Touch ID)", crate::display_name()),
+                held_on: None,
+            },
+        },
+        inserted_count,
+    )?;
+    Ok(Some(key.public_key))
 }
 
 fn record_signed_object(
@@ -2103,6 +2322,14 @@ pub(crate) async fn setup_cmd(
         )?;
     }
 
+    // On a Mac, the first device's owner key is its Touch ID key, signed in
+    // here with the phrase already entered (no second phrase entry).
+    let touchid_hex = if interactive && add_passkey.is_none() {
+        setup_touchid_key(&config_dir, &mut ps, &genesis_pk, sign_phrase_fn, &mut inserted_count)?
+    } else {
+        None
+    };
+
     let expose_bindings = crate::expose::load();
     let advertised_routes = crate::l3::advertised_prefixes();
     let explicit_only_setting = match crate::settings::get_str("explicit-only", None).as_deref() {
@@ -2153,6 +2380,7 @@ pub(crate) async fn setup_cmd(
             "owner_device_key": owner_device_pub_hex,
             "phrase_public_key": phrase_pub_hex,
             "passkey_added": passkey_hex,
+            "touchid_key": touchid_hex,
             "objects_inserted": inserted_count,
             "join_code_ttl_secs": DEFAULT_JOIN_CODE_TTL_SECS,
             "join_codes": minted_join_codes.iter().map(|c| json!({
@@ -2191,6 +2419,9 @@ pub(crate) async fn setup_cmd(
         }
         if let Some(ref pk) = passkey_hex {
             ui::say(&format!("  passkey added: {}", &pk[..12]));
+        }
+        if let Some(ref pk) = touchid_hex {
+            ui::say(&format!("  Touch ID key: {}", &pk[..12]));
         }
         if !legacy_hints.is_empty() {
             ui::say(&format!(
@@ -2441,6 +2672,10 @@ pub(crate) async fn owner_cmd(
         OwnerAction::AddPasskey { public_key, label, auth } => {
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
+            let Some(public_key) = public_key else {
+                return add_touchid_key(&config_dir, ps, label, &auth, &verifier, json_output).await;
+            };
+            let label = label.unwrap_or_else(|| "passkey".to_string());
             let pk_bytes = decode_p256_compressed_hex(&public_key, "<HEX>")?;
             let obj = Object::CredAdd {
                 cred: Credential {
@@ -2453,7 +2688,7 @@ pub(crate) async fn owner_cmd(
             if auth.challenge {
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
             }
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             let _ = crate::ctl::try_access_sync().await;
@@ -2524,7 +2759,7 @@ pub(crate) async fn owner_cmd(
                     held_on: Some(target_dev),
                 },
             };
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, true, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, true, &verifier)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             if is_local {
@@ -2574,7 +2809,7 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(
@@ -3086,6 +3321,7 @@ pub(crate) async fn owner_cmd(
 
                 let (signed, counter_update) = match sign_with_owner_auth(
                     &config_dir,
+                    &ps,
                     sign_obj,
                     &auth,
                     true,
@@ -3775,6 +4011,7 @@ pub(crate) async fn pending_cmd(
             let (signed, counter_upd) =
                 sign_with_owner_auth(
                     &config_dir,
+                    &ps,
                     plan.batch_object.clone(),
                     &auth,
                     pending_confirm_allows_rank1(&plan.items, interactive, yes),
@@ -4110,6 +4347,169 @@ mod tests {
             6,
         );
         assert!(verify_and_encode_assertion(&default_v, &sb, &bad_origin, 5).is_err());
+    }
+
+    #[test]
+    fn interactive_prompt_offers_touch_id_then_owner_device_then_phrase() {
+        use OwnerAuthMethod::*;
+        assert_eq!(interactive_methods(true, true, true), vec![TouchId, OwnerDevice, Phrase]);
+        // Touch ID is rank 2: offered where rank 1 is not allowed.
+        assert_eq!(interactive_methods(true, false, true), vec![TouchId, Phrase]);
+        assert_eq!(interactive_methods(false, true, true), vec![OwnerDevice, Phrase]);
+        assert_eq!(interactive_methods(false, false, true), vec![Phrase]);
+        assert_eq!(interactive_methods(true, true, false), vec![TouchId, Phrase]);
+    }
+
+    fn touchid_owner_store(
+        dir: &TempDir,
+        phrase: &RecoveryPhrase,
+        enclave: &crate::touchid::tests::SoftEnclave,
+        devices: &[DeviceKey],
+    ) -> (PersistentAccessStore, crate::touchid::KeyFile, Vec<Signed>) {
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut base = vec![
+            sign_phrase(
+                phrase,
+                Object::Genesis {
+                    cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None },
+                },
+            ),
+            sign_phrase(phrase, Object::Mesh { window: 86_400, until: None }),
+        ];
+        for d in devices {
+            base.push(sign_phrase(phrase, Object::Enrol { device: *d, until: None }));
+        }
+        let key = crate::touchid::tests::new_key(enclave);
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for s in &base {
+            ps.insert_signed(s).unwrap();
+        }
+        (ps, key, base)
+    }
+
+    fn touchid_cred(key: &crate::touchid::KeyFile, label: &str) -> Object {
+        Object::CredAdd {
+            cred: Credential {
+                kind: CredKind::Passkey,
+                key: PublicKey { alg: Alg::P256, key: key.public_key_bytes().unwrap().to_vec() },
+                label: label.into(),
+                held_on: None,
+            },
+        }
+    }
+
+    fn touchid_sign(enclave: &crate::touchid::tests::SoftEnclave, key: &crate::touchid::KeyFile, obj: Object) -> Signed {
+        match crate::touchid::sign_object(enclave, key, obj, "approve").unwrap() {
+            crate::touchid::Outcome::Done(s) => s,
+            other => panic!("not signed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn touch_id_signed_objects_gossip_to_a_second_store() {
+        use filament_peerloop::access_store::{GossipMsg, GossipPeerScope, make_fingerprint_msg};
+        let (dir_a, dir_b) = (TempDir::new("touchid-a"), TempDir::new("touchid-b"));
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (_ak, a_dev) = gen_ed();
+        let (_bk, b_dev) = gen_ed();
+        let mac = crate::touchid::tests::SoftEnclave::new(1);
+        let (mut a, key, base) = touchid_owner_store(&dir_a, &phrase, &mac, &[a_dev, b_dev]);
+
+        // Registered with the phrase, then used for a batch and for adding
+        // another passkey (a rank-2 action).
+        a.insert_signed(&sign_phrase(&phrase, touchid_cred(&key, "mac (Touch ID)"))).unwrap();
+        let tag = Object::Tag { device: b_dev, group: "servers".into() };
+        let entry = build_pending_entry(&tag, a_dev, Some("mac".into())).unwrap();
+        let plan = build_batch_plan(&[entry], &a_dev).unwrap();
+        let batch = touchid_sign(&mac, &key, plan.batch_object.clone());
+        assert!(matches!(a.insert_signed(&batch).unwrap(), Inserted::New(_)));
+        let (_k2, yubikey) = gen_p256();
+        let add_second = touchid_sign(
+            &mac,
+            &key,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: PublicKey { alg: Alg::P256, key: yubikey.to_vec() },
+                    label: "yubikey".into(),
+                    held_on: None,
+                },
+            },
+        );
+        assert!(matches!(a.insert_signed(&add_second).unwrap(), Inserted::New(_)));
+
+        // B knows only the base objects; it is opened with the default
+        // verifier, as every device's store is, and learns the rest by gossip.
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        b.set_root(*a.store().root()).unwrap();
+        for s in &base {
+            b.insert_signed(s).unwrap();
+        }
+        let scope = GossipPeerScope::OwnerEnrolled;
+        let mut to_b = vec![make_fingerprint_msg(a.store(), Some(&a_dev), scope, 500)];
+        let mut to_a: Vec<GossipMsg> = Vec::new();
+        for _ in 0..16 {
+            if to_b.is_empty() && to_a.is_empty() {
+                break;
+            }
+            for m in std::mem::take(&mut to_b) {
+                let m = GossipMsg::from_json(&m.to_json()).unwrap();
+                let (step, _) = b.apply_gossip(Some(&b_dev), Some(&a_dev), scope, m, 500).unwrap();
+                to_a.extend(step.outgoing);
+            }
+            for m in std::mem::take(&mut to_a) {
+                let m = GossipMsg::from_json(&m.to_json()).unwrap();
+                let (step, _) = a.apply_gossip(Some(&a_dev), Some(&b_dev), scope, m, 500).unwrap();
+                to_b.extend(step.outgoing);
+            }
+        }
+        assert_eq!(a.store().fingerprint(), b.store().fingerprint());
+        assert!(b.store().get(&batch.hash()).is_some());
+        assert!(b.store().get(&add_second.hash()).is_some());
+        let creds = collect_credentials(b.store(), Some(&b_dev), b.local_state(), 500);
+        let live = |k: &[u8]| creds.iter().any(|c| c.live && c.kind == CredKind::Passkey && c.key.key == k);
+        assert!(live(&key.public_key_bytes().unwrap()[..]));
+        assert!(live(&yubikey[..]));
+
+        // Denied arms on B: one changed byte in the assertion, and the same
+        // object signed by a Touch ID key that was never registered.
+        let mut bent = add_second.clone();
+        let n = bent.sig.len();
+        bent.sig[n - 3] ^= 1;
+        let (_k3, other) = gen_p256();
+        let obj = Object::CredAdd {
+            cred: Credential { kind: CredKind::Passkey, key: PublicKey { alg: Alg::P256, key: other.to_vec() }, label: "x".into(), held_on: None },
+        };
+        assert!(b.insert_signed(&bent).is_err());
+        let orphan = crate::touchid::tests::new_key(&mac);
+        assert!(b.insert_signed(&touchid_sign(&mac, &orphan, obj.clone())).is_err());
+        // Control: the registered key signs the same object and B takes it.
+        assert!(matches!(b.insert_signed(&touchid_sign(&mac, &key, obj)).unwrap(), Inserted::New(_)));
+    }
+
+    #[test]
+    fn touch_id_key_is_offered_only_once_registered_and_live() {
+        let dir = TempDir::new("touchid-offer");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (_dk, dev) = gen_ed();
+        let mac = crate::touchid::tests::SoftEnclave::new(1);
+        let (mut ps, key, _) = touchid_owner_store(&dir, &phrase, &mac, &[dev]);
+        let live = |ps: &PersistentAccessStore| -> Vec<[u8; 33]> {
+            collect_credentials(ps.store(), Some(&dev), ps.local_state(), 500)
+                .into_iter()
+                .filter(|c| c.live && c.kind == CredKind::Passkey)
+                .map(|c| c.key.key.as_slice().try_into().unwrap())
+                .collect()
+        };
+        // Written but not registered (a failed or cancelled add): not offered.
+        assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_none());
+        ps.insert_signed(&sign_phrase(&phrase, touchid_cred(&key, "mac"))).unwrap();
+        assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_some());
+        // Removed: not offered again.
+        let pk = PublicKey { alg: Alg::P256, key: key.public_key_bytes().unwrap().to_vec() };
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: pk })).unwrap();
+        assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_none());
     }
 
     #[test]
