@@ -87,7 +87,10 @@ pub(crate) fn tour_cmd() -> Result<()> {
         act("tunlion add", "add a device or person");
     } else {
         act("tunlion mount", "open files from another device");
-        act("tunlion shell <device>", "open an authorized terminal");
+        // A real name from this device's list, so the line runs as printed.
+        if let Some((first, _)) = devices_load().first() {
+            act(&format!("tunlion shell {}", crate::refusal::word(first)), "open an authorized terminal");
+        }
     }
     act("tunlion receive", "receive once");
     act("tunlion up", "serve: receive, mount, shell (each as its grants allow)");
@@ -175,6 +178,20 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     };
     // Suspended (SIGSTOP) is told apart from wedged where the kernel says so.
     let suspended = pid_alive.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
+    // A daemon on its way up (or down) is neither "not running" nor wedged.
+    // `up` takes the election lock first and writes its pidfile only after
+    // the inbox and the sweep of what a previous daemon left, and it opens
+    // its control socket after that. A `status` in the first window found no
+    // pidfile and said "not running" right after `launchctl kickstart`; in
+    // the second it found a pid that did not answer and said "wedged". The
+    // first is the lock held with no pidfile (a daemon that is stopping is
+    // in it too: it removes its pidfile before it lets go of the lock); the
+    // second is a pidfile younger than the start grace `up` itself allows.
+    let starting = match pid_alive {
+        None => crate::daemon_stop::election_holder(),
+        Some(p) if responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young() => Some(p),
+        Some(_) => None,
+    };
     // Answering is not serving either: a daemon whose signaling link is down
     // or flapping answers here while no peer can reach it. It reports its link.
     // Nor does a daemon whose store reads have stopped coming back (its read
@@ -239,8 +256,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
         let names_json = {
-            let (n, r) = crate::names_doctor::status_inputs();
-            crate::names_doctor::status_names_json(&n, r)
+            crate::names_doctor::status_names_json(std::env::consts::OS, &crate::names_doctor::facts())
         };
         ui::json_out(&json!({
                 "verb": "status",
@@ -250,6 +266,10 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 "error": departed_error(status_error(code, pid), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
                 "pid": pid,
+                // A daemon holds this config's election and is not serving
+                // yet: it is starting (or, with no pidfile, stopping). The
+                // exit code and `error` are unchanged; ask again shortly.
+                "starting": starting,
                 // false: a process holds the pidfile but does not answer on its
                 // control socket. null: this platform cannot ask.
                 "responding": responding,
@@ -323,6 +343,18 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
     }
     match pid_alive {
+        _ if starting.is_some() => {
+            let pid = starting.unwrap_or_default();
+            let what = if pid_alive.is_some() {
+                "starting: its control socket is not open yet"
+            } else {
+                "starting or stopping: it holds this config's daemon lock and has no pidfile"
+            };
+            ui::say(&format!(
+                "  {} {what} (pid {pid}); `tunlion status` again in a moment",
+                ui::paint(ui::Tone::Warn, "!"),
+            ))
+        }
         Some(pid) if responding == Some(false) && suspended => ui::say(&format!(
             "  {} running but not responding (pid {pid}): it is suspended (SIGSTOP), so it serves nothing. `kill -CONT {pid}` resumes it; `tunlion down` stops it",
             ui::paint(ui::Tone::Err, ui::glyph_err()),
@@ -391,8 +423,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
-    let (names, registered) = crate::names_doctor::status_inputs();
-    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &names, registered)));
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &crate::names_doctor::facts())));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,

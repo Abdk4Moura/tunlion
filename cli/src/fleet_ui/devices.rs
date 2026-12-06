@@ -51,17 +51,22 @@ pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_h
 /// Render the full device list. `roster_heading` is the already-honest heading
 /// for the mesh-roster section (epoch + when received, or the expired note);
 /// `Some` renders the section, `None` omits it.
-/// The one-line resolution under a NEEDS REVIEW row. `owner_here`: this
-/// device holds the owner key, so `add` here is the step that certifies.
+/// The one-line resolution under a NEEDS REVIEW row: what the row is (a
+/// pairing by code with no certificate; an old browser pairing is one), how
+/// to remove it, and how to make it one of yours. `owner_here`: this device
+/// holds the owner key, so `add` here is the step that certifies. Every
+/// command is complete: `add` prints the `join` line to run on the device.
 /// Pure.
 pub fn review_hint(name: &str, owner_here: bool) -> String {
     let n = crate::refusal::word(name);
     let add = if owner_here {
         format!("`tunlion add {n}`")
     } else {
-        format!("`tunlion add {n}` on your owner device")
+        format!("`tunlion add {n}` on the device that holds your identity")
     };
-    format!("\u{21b3} yours? {add}, then `tunlion join <code>` on {n} \u{b7} not yours? keep it, or `tunlion devices forget {n}`")
+    format!(
+        "\u{21b3} no certificate: paired by code, not one of your devices (an old browser pairing looks like this) \u{b7} remove it: `tunlion devices forget {n}` \u{b7} yours? {add} prints what to run on it"
+    )
 }
 
 /// Render the full device list. `owner_here` picks where the NEEDS REVIEW
@@ -303,7 +308,10 @@ pub fn render_invitations(list: &[crate::armed::Outstanding], now: u64) -> Optio
     }
     lines.push(ui::paint(
         Tone::Dim,
-        "       withdraw one so it can never be claimed: tunlion add --withdraw <name>",
+        &format!(
+            "       withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
+            crate::refusal::word(&list[0].label())
+        ),
     ));
     lines.push(String::new());
     Some(lines.join("\n"))
@@ -489,13 +497,19 @@ mod tests {
         assert!(!s.contains("re-pair to scope it"), "a hint with no command: {s}");
         // Owner report: two hint lines per device was a wall. One line, both answers.
         let after_row: Vec<&str> = s.lines().skip_while(|l| !l.contains("old-laptop")).collect();
-        assert!(after_row[1].contains("yours?") && after_row[1].contains("not yours?"), "{s}");
+        assert!(after_row[1].contains("yours?") && after_row[1].contains("remove it:"), "{s}");
         assert!(after_row[1].contains("tunlion devices forget old-laptop"), "{s}");
+        // It says what the row is, in words: no certificate, a pairing by
+        // code, which is what an old browser pairing is.
+        assert!(after_row[1].contains("no certificate") && after_row[1].contains("browser pairing"), "{s}");
+        // Nothing to fill in: no `join <code>` placeholder.
+        assert!(!after_row[1].contains('<'), "{s}");
         assert!(!after_row.get(2).is_some_and(|l| l.contains("\u{21b3}")), "a second hint line: {s}");
-        // On a device without the owner key, `add` is sent to the owner device.
+        // On a device without the owner key, `add` is sent to the device
+        // that holds the identity.
         let member = render_devices_for(&devices, 0, None, false);
-        assert!(member.contains("on your owner device"), "{member}");
-        assert!(!s.contains("on your owner device"), "{s}");
+        assert!(member.contains("on the device that holds your identity"), "{member}");
+        assert!(!s.contains("on the device that holds your identity"), "{s}");
     }
 
     /// Owner report: on a device with no identity, the owner that paired it

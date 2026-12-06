@@ -127,45 +127,42 @@ pub(crate) struct AskCtx {
     pub peer: String,
     /// `exec` or `shell`.
     pub verb: &'static str,
-    /// The command with `--request` added, ready to paste.
-    pub ask_cmd: String,
     /// `--request` (with its `--for`): ask without the menu.
     pub request: Option<Ask>,
     /// A person is at a terminal to answer the menu.
     pub interactive: bool,
 }
 
-/// The command that asks, for a refused `exec`: `tunlion exec <peer>
-/// --request -- <command>`. The remote command is named, never repeated: a
-/// refusal written to stderr must not contain the command's own words, or a
-/// script that reads both streams for the command's output (`exec box -- echo
-/// DONE 2>&1 | grep DONE`) sees them in the refusal and takes the command for
-/// having run. The fleet gates did exactly that. Pure.
-pub(crate) fn exec_ask_cmd(peer: &str, argv: &[String]) -> String {
-    let _ = argv;
-    format!("tunlion exec {} --request -- <command>", crate::refusal::word(peer))
-}
-
-/// `tunlion shell <peer> --request [-- <command>]`, on the same rule. Pure.
-pub(crate) fn shell_ask_cmd(peer: &str, args: &[String]) -> String {
-    let mut s = format!("tunlion shell {} --request", crate::refusal::word(peer));
-    if !args.is_empty() {
-        s.push_str(" -- <command>");
-    }
-    s
+/// The command that asks `peer`'s owner for shell access, which `exec` rides
+/// too: `tunlion shell <peer> --request`, with the name filled in, so it runs
+/// as printed. The refused command is never repeated: a refusal written to
+/// stderr must not contain the command's own words, or a script that reads
+/// both streams for the command's output (`exec box -- echo DONE 2>&1 | grep
+/// DONE`) sees them in the refusal and takes the command for having run (the
+/// fleet gates did exactly that). It used to end in `-- <command>`, a
+/// placeholder a shell cannot even parse. Pure.
+pub(crate) fn ask_cmd(peer: &str) -> String {
+    format!("tunlion shell {} --request", crate::refusal::word(peer))
 }
 
 /// The refusal text when nothing was asked: how to ask, and (because the
-/// owner may be the same person) the direct grant. Pure.
-pub(crate) fn not_asked_text(r: &Refused, ask_cmd: &str) -> String {
+/// owner may be the same person) the direct grant, where one can count: for
+/// a device of the same mesh. `verb` is the refused command.
+pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     if let Some(a) = r.request.as_ref().filter(|a| a.status == "pending") {
         return format!("{}\n  {}", r.head, queued_text(&r.peer, a.id));
     }
+    let again = if verb == "exec" { " (or run the same exec again with --request after the device name)" } else { "" };
+    let grant = if crate::refusal::peer_in_my_mesh(&r.peer) {
+        format!("\n  (or its owner can grant it with owner proof: {})", crate::refusal::owner_grant_shell_on(&r.peer))
+    } else {
+        String::new()
+    };
     format!(
-        "{}\n  No shell access on '{peer}'. To ask its owner for it, run:\n    {ask_cmd}\n  (or its owner can grant it with owner proof: {grant})",
+        "{}\n  No shell access on '{peer}'. To ask its owner for it, run:\n    {ask}{again}{grant}",
         r.head,
         peer = r.peer,
-        grant = crate::refusal::owner_grant_shell_on(&r.peer),
+        ask = ask_cmd(&r.peer),
     )
 }
 
@@ -321,7 +318,7 @@ where
         Some(ask) => (ask, refused),
         None => {
             if !ctx.interactive {
-                return Err(err(ExitKind::Denied, not_asked_text(&refused, &ctx.ask_cmd)));
+                return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
             }
             ui::say(&refused.head);
             let Some(ask) = choose(&ctx.peer)? else {
@@ -335,14 +332,15 @@ where
     };
     let Some(id) = refused.request.as_ref().filter(|a| a.status == "pending").map(|a| a.id) else {
         // The peer did not record it: an older build, or the device is barred.
+        let peer = &refused.peer;
+        let then = if crate::refusal::peer_in_my_mesh(peer) {
+            format!("Its owner can grant it with owner proof ({})", crate::refusal::owner_grant_shell_on(peer))
+        } else {
+            format!("'{peer}' can pair this device again with shell (`tunlion add --for person --allow transfer,shell` there)")
+        };
         return Err(err(
             ExitKind::Denied,
-            format!(
-                "{}\n  '{peer}' did not record an access request (it may run an older tunlion). Its owner can grant it with owner proof ({grant})",
-                refused.head,
-                peer = refused.peer,
-                grant = crate::refusal::owner_grant_shell_on(&refused.peer),
-            ),
+            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
         ));
     };
     ui::say(&format!("  {}", queued_text(&ctx.peer, id)));
@@ -427,8 +425,9 @@ mod tests {
     fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
         let r = e.downcast::<Refused>().expect("serving off is askable");
-        let t = not_asked_text(&r, &exec_ask_cmd("mac", &["echo".into(), "EXEC-MARK".into()]));
-        assert!(t.contains("tunlion exec mac --request -- <command>"), "{t}");
+        let t = not_asked_text(&r, "exec");
+        assert!(t.contains("tunlion shell mac --request") && t.contains("same exec again with --request"), "{t}");
+        assert!(!t.contains('<'), "nothing to fill in: {t}");
         // The refused command's own words never appear: a script reading both
         // streams for its output must not find them in the refusal.
         assert!(!t.contains("EXEC-MARK") && !t.contains("echo"), "{t}");
@@ -440,13 +439,13 @@ mod tests {
         );
         let r = refused_from_reason("exec", "mac", &reason).downcast::<Refused>().unwrap();
         assert_eq!(r.request.as_ref().map(|a| a.id), Some(7));
-        let t = not_asked_text(&r, "x");
+        let t = not_asked_text(&r, "shell");
         assert!(t.contains("tunlion requests approve 7") && !t.contains("--request"), "{t}");
         assert!(!r.head.contains("[request"), "the suffix is not shown: {}", r.head);
         // A ceiling cannot be approved away: a plain error, as before.
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
         assert!(e.downcast_ref::<Refused>().is_none());
-        assert_eq!(shell_ask_cmd("mac", &[]), "tunlion shell mac --request");
-        assert_eq!(shell_ask_cmd("mac", &["uptime".into()]), "tunlion shell mac --request -- <command>");
+        assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
+        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");
     }
 }

@@ -299,7 +299,10 @@ pub(crate) async fn async_main() -> Result<()> {
         && argv.get(2).map(String::as_str) == Some("remove")
     {
         eprintln!("tunlion: `devices remove` is not a command");
-        eprintln!("  did you mean `tunlion devices forget <name>`?");
+        match argv.get(3) {
+            Some(name) => eprintln!("  did you mean `tunlion devices forget {}`?", crate::refusal::word(name)),
+            None => eprintln!("  did you mean to forget a device? `tunlion devices` lists their names"),
+        }
         std::process::exit(2);
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
@@ -796,7 +799,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
                     (Some(m), _) => crate::outln!("{m}"),
                     (None, Some(label)) => ui::say(&format!(
-                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <new-name>` (gossiped in this mesh, never published)"
                     )),
                     (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
@@ -1805,7 +1808,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     devices[selected].0.clone()
                 }
                 None => {
-                    crate::bail_usage!("shell needs a device in non-interactive mode: tunlion shell <device>")
+                    crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
                 }
             };
             require_known_device(&peer)?;
@@ -1855,7 +1858,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
                     verb: "shell",
-                    ask_cmd: crate::access_ask::shell_ask_cmd(&peer, &args),
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
@@ -1890,7 +1892,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 None => {
                     crate::bail_usage!(
-                        "exec needs a device in non-interactive mode: tunlion exec <device> -- <cmd>"
+                        "exec needs a device in non-interactive mode: name one after `tunlion exec` (`tunlion devices` lists them)"
                     )
                 }
             };
@@ -1904,7 +1906,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             if argv.is_empty() {
-                crate::bail_usage!("exec needs a command: tunlion exec <device> -- <cmd>");
+                crate::bail_usage!("exec needs a command: tunlion exec {} -- <command>", crate::refusal::word(&peer));
             }
             // --shell wraps here, visibly, on the initiator side: the receiver
             // never invokes a shell on its own.
@@ -1916,7 +1918,6 @@ pub(crate) async fn async_main() -> Result<()> {
             let ctx = crate::access_ask::AskCtx {
                 peer: peer.clone(),
                 verb: "exec",
-                ask_cmd: crate::access_ask::exec_ask_cmd(&peer, &argv),
                 request: request_window(request, for_.as_deref())?,
                 interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
             };
@@ -1976,9 +1977,15 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {
             if socks {
-                crate::bail_usage!(
-                    "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward <device>:<port> --socks`"
-                );
+                match dev.as_deref() {
+                    Some(d) => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward {}:<port> --socks`",
+                        crate::refusal::word(d)
+                    ),
+                    None => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. `tunlion forward` takes the device and port, then --socks"
+                    ),
+                }
             }
             let json = json || ui_caps.json;
             crate::exit_codes::set_json_mode(json, Some("reach"));
@@ -2008,7 +2015,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     }
                 }
                 None => crate::bail_usage!(
-                    "reach needs a device to probe: `tunlion reach <device>`. To tunnel a port use `tunlion forward <device>:<port>`."
+                    "reach needs a device to probe: name one after `tunlion reach` (`tunlion devices` lists them). To tunnel a port, `tunlion forward` takes the device and port."
                 ),
             }
         }

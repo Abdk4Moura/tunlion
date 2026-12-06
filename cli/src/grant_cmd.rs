@@ -55,6 +55,15 @@ fn verb_text(v: &GrantVerb) -> String {
     }
 }
 
+/// A grant's verb as `grant` takes it on the command line. Pure.
+fn grant_verb_word(v: &GrantVerb) -> String {
+    match v {
+        GrantVerb::Use(v) => verb_name(*v).to_string(),
+        GrantVerb::Connect => "connect".into(),
+        GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+    }
+}
+
 fn grantee_text(g: &Grantee) -> String {
     match g {
         Grantee::Device(d) => label(d),
@@ -193,11 +202,15 @@ pub(crate) fn attach_intro(
     }
     let who = format!("{} ({})", label(&subject), device_id(&subject));
     if !device_layer {
+        // Named by its key name there: the name this device gave it means
+        // nothing on the device that paired it, and its store knows the key.
+        // `enrol` takes only a full key, so that one stays a key.
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} <verb>` on that device, or enrol it first (`tunlion enrol {}`)",
-                device_id(&subject),
+                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first (`tunlion enrol {}`)",
+                filament_peerloop::petname::key_name(&subject),
+                grant_verb_word(&grant.verb),
                 device_id(&subject)
             ),
         ));
@@ -284,7 +297,7 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     for r in &rows {
         ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
     }
-    ui::say("  Revoke one with `tunlion revoke <name>` (the first characters are enough).");
+    ui::say("  Revoke one with `tunlion revoke` and its name from the first column (the first characters are enough).");
     Ok(())
 }
 
@@ -383,7 +396,11 @@ pub(crate) async fn never_cmd(
     if off {
         return Err(err(
             ExitKind::Denied,
-            format!("only {} itself switches its never off: run `tunlion never <this device> {name} --off` there", label(&dev)),
+            format!(
+                "only {} itself switches its never off: run `tunlion never {} {name} --off` there",
+                label(&dev),
+                filament_peerloop::petname::key_name(&dev)
+            ),
         ));
     }
     let object = Object::Never { device: dev, verb: v };

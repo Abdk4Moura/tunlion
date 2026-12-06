@@ -44,28 +44,30 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 /// caller in this module keeps the same rule.
 pub(crate) use filament_peerloop::consent::word;
 
-/// This device's key, hex, or a placeholder when it has none yet.
-fn own_key_hex() -> String {
-    crate::overlay::overlay_pubkey_bytes().map(hex::encode).unwrap_or_else(|_| "<this-device-key>".to_string())
+/// The device that joined this mesh with an auth key and is named `peer`
+/// here (its key name, as `devices` lists it), if `peer` is one.
+fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
+    crate::device_names::key_members_here()
+        .into_iter()
+        .find(|m| filament_peerloop::petname::key_name_matches(peer, &m.device))
 }
 
-/// The key of the device this device knows as `name`, hex, or a placeholder.
-fn known_key_hex(name: &str) -> String {
-    crate::device_view::device_cert_for(name)
-        .map(|c| hex::encode(c.device_pub))
-        .unwrap_or_else(|| format!("<{}-key>", word(name)))
+/// The key of the device this device knows as `peer`: its certificate's, or
+/// a key-joined member's.
+fn peer_key(peer: &str) -> Option<[u8; 32]> {
+    crate::device_view::device_cert_for(peer)
+        .map(|c| c.device_pub)
+        .or_else(|| key_member(peer).map(|m| m.device))
 }
 
 /// Whether this device and `peer` are both members of this device's mesh, so
 /// an owner-proof grant between them counts. A device that is only paired
 /// with `peer` is not: a grant for it is made under the pairing, on `peer`.
+/// A device that joined with an auth key is a member like an enrolled one.
 pub(crate) fn peer_in_my_mesh(peer: &str) -> bool {
     use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
     let dir = crate::settings::config_dir();
-    let (Some(theirs), Ok(mine)) = (
-        crate::device_view::device_cert_for(peer).map(|c| c.device_pub),
-        crate::overlay::overlay_pubkey_bytes(),
-    ) else {
+    let (Some(theirs), Ok(mine)) = (peer_key(peer), crate::overlay::overlay_pubkey_bytes()) else {
         return false;
     };
     if !PersistentAccessStore::has_files(&dir) {
@@ -88,32 +90,45 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
     }
 }
 
-/// The owner-proof command that lets THIS device open a shell on `peer`, with
-/// both keys filled in, so it can be copied and run on the owner's device.
-pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
-    grant_shell_cmd(&own_key_hex(), &known_key_hex(peer))
+/// How a grant command names `peer` as its target: a device that joined
+/// with an auth key by the group the key put it in (one grant then covers it
+/// and every device that joins with that key later, as CI runners do), any
+/// other device by the name it has here. Both are names `grant` resolves;
+/// never a key, never a placeholder. Pure.
+pub(crate) fn grant_target_for(peer: &str, key_groups: Option<&[String]>) -> String {
+    match key_groups.and_then(<[String]>::first) {
+        Some(g) => word(&format!("group:{g}")),
+        None => word(peer),
+    }
 }
 
-/// The grant command that lets `subject` open a shell on `target` (keys in
-/// hex). One spelling for every remedy; `grant_cmd`'s tests run it.
+fn grant_target(peer: &str) -> String {
+    grant_target_for(peer, key_member(peer).as_ref().map(|m| m.groups.as_slice()))
+}
+
+/// The owner-proof command that lets THIS device open a shell on `peer`,
+/// naming both by the names `grant` resolves here, so it runs as printed.
+pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
+    grant_shell_cmd(&word(&crate::display_name()), &grant_target(peer))
+}
+
+/// The grant command that lets `subject` open a shell on `target` (each one
+/// command word). One spelling for every remedy; `grant_cmd`'s tests run it.
 pub(crate) fn grant_shell_cmd(subject: &str, target: &str) -> String {
     format!("tunlion grant {subject} shell --on {target}")
 }
 
-/// The owner-proof command that lets the device known here as `subject` open a
-/// shell on THIS device.
+/// The command, run on THIS device, that lets the device known here as
+/// `subject` open a shell here.
 pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
-    grant_shell_cmd(&known_key_hex(subject), &own_key_hex())
+    grant_shell_cmd(&word(subject), &word(&crate::display_name()))
 }
 
-/// The owner-proof command that lets THIS device connect to a service on
-/// `peer` (the service name is the one `peer` publishes).
+/// The owner-proof command that lets THIS device connect to the services
+/// `peer` publishes (a grant on a device covers every service it publishes;
+/// which one was refused is not known here).
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
-    format!(
-        "tunlion grant {} connect --on {}/<service>",
-        own_key_hex(),
-        known_key_hex(peer)
-    )
+    format!("tunlion grant {} connect --on {}", word(&crate::display_name()), grant_target(peer))
 }
 
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
@@ -223,7 +238,7 @@ pub(crate) fn remedy_for_device(
         ),
         Code::TunnelOff if peer_in_my_mesh(peer) => (
             format!(
-                "this device holds no grant to open that port on '{peer}'. Its owner can grant one with owner proof ({})."
+                "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes, with owner proof ({})."
             , owner_grant_connect_on(peer)),
             None,
         ),
@@ -344,7 +359,7 @@ pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64
     let when = filament_peerloop::consent::clock_text(at, now);
     let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
     let ask = if action == "shell" {
-        format!("tunlion exec {} --request -- <command>", word(peer))
+        crate::access_ask::ask_cmd(peer)
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'")
     };
@@ -498,7 +513,7 @@ mod tests {
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
         let lapse = explain("exec", "macs-macbook-pro", &reason, Some(Code::NotGranted), Some("dovm"));
         assert!(lapse.starts_with("'macs-macbook-pro' refused exec: your shell access on 'macs-macbook-pro' ended at "), "{lapse}");
-        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion exec macs-macbook-pro --request -- <command>"), "{lapse}");
+        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell macs-macbook-pro --request"), "{lapse}");
         assert!(!lapse.contains("froze"), "{lapse}");
         assert_eq!(
             ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
@@ -516,7 +531,7 @@ mod tests {
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
-        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: tunlion exec mac --request -- <command>");
+        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: tunlion shell mac --request");
     }
 
 

@@ -1093,7 +1093,7 @@ pub async fn run_set(
             let peer = match peers {
                 [] => None,
                 [one] => Some(one.as_str()),
-                _ => bail!("read one device's value at a time: tunlion set {} --peer <device>", s.key),
+                _ => bail!("read one device's value at a time: tunlion set {} --peer {}", s.key, crate::refusal::word(&peers[0])),
             };
             if crate::set_menu::opens_menu(peer.is_none(), json_out, crate::set_menu::Terminal::now()) {
                 Box::pin(crate::set_menu::edit_one(s, dry_run)).await
@@ -1391,7 +1391,7 @@ fn readout(json_out: bool) -> Result<()> {
     println!();
     println!(
         "{}",
-        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <key>   change: tunlion set <key> <value> [--peer <peer>]   reset: tunlion set <key> --unset   reset all: tunlion set --reset")
+        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <key>   change: tunlion set <key> <value>   another device's: add --peer and its name   reset: tunlion set <key> --unset   reset all: tunlion set --reset")
     );
     Ok(())
 }

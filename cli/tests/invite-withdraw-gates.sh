@@ -260,7 +260,7 @@ rcA=$?
 rcB=$?
 if [ "$rcA" = "3" ] && grep -q "no outstanding invitation named 'nobody'" "$WORK/W10a.out" \
    && grep -q "outstanding: spare" "$WORK/W10a.out" \
-   && [ "$rcB" = "2" ] && grep -q "tunlion add --withdraw <name>" "$WORK/W10b.out"; then
+   && [ "$rcB" = "2" ] && grep -q "tunlion add --withdraw spare" "$WORK/W10b.out"; then
   ok "gateW10: an unknown name exits 3 naming what is outstanding; no name from a script exits 2 with the usage"
 else
   echo "-- unknown (rc=$rcA) --"; cat "$WORK/W10a.out"; echo "-- missing (rc=$rcB) --"; cat "$WORK/W10b.out"
