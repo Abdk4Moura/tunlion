@@ -791,7 +791,7 @@ export component AppWindow inherits Window {
     in property <string> this-lower: "this Mac";
     // "tunlion 0.9.2 · running".
     in property <string> me-line;
-    // "macOS · holds an owner key · 6 devices, 5 online".
+    // "macOS · primary device · 6 devices, 5 online".
     in property <string> me-sub;
     // What is shown: requests, activity, this, fleet, settings, or a
     // device's name (the device page).
@@ -1971,7 +1971,7 @@ export component AppWindow inherits Window {
                             if root.sel == "fleet": VerticalLayout {
                                 PageHead {
                                     title: "Fleet";
-                                    sub: "Changes to all your devices. " + root.this-word + " holds an owner key, so this page is here.";
+                                    sub: "Changes to all your devices. " + root.this-word + " is your primary device, so this page is here.";
                                 }
                                 VerticalLayout {
                                     padding-top: Space.s16;

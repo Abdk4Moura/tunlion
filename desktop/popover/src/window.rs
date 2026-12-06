@@ -335,7 +335,7 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         Some(t) => format!("asks {}", wm::until_word(t, s.now)),
         None => "asks for no end".into(),
     });
-    let mut note = if q.here { String::new() } else { format!("{} can answer this itself, or you confirm as the owner.", q.target) };
+    let mut note = if q.here { String::new() } else { format!("{} can answer this itself, or you confirm from your primary device.", q.target) };
     if !q.note.is_empty() {
         note = [note, format!("\"{}\"", q.note)].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
     }
@@ -356,7 +356,7 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         // Owner proof from the window (Touch ID, design Q5) is not built:
         // the button says so, and the terminal line is the way today.
         owner_ready: false,
-        owner_why: format!("{} from the window is not available yet. In a terminal: tl requests approve {} --queue", wm::proof_word(), short_id(&q.id)).into(),
+        owner_why: format!("{} from this window is not available yet.", wm::proof_word()).into(),
         step: if s.preview_str("/ask_step/key").is_some_and(|k| k == r.key.to_string()) { s.preview_str("/ask_step/step").unwrap_or_default().into() } else { SharedString::default() },
         focused: s.focus == Some(r.key),
         lengths: list(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()),
@@ -458,7 +458,7 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
     let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
     if s.fleet.here {
-        sub.push("holds an owner key".into());
+        sub.push("primary device".into());
     }
     if !mine_all.is_empty() {
         sub.push(format!("{} devices, {online} online", mine_all.len()));

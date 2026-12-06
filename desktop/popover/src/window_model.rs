@@ -440,7 +440,7 @@ pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u6
                 .flatten()
                 .any(|l| l["subject"].as_str() == Some(subject) && l["state"].as_str() == Some("owner-closed"));
             let nobody = if closed {
-                format!("Nobody: {} holds an owner key, so {} stays closed unless you open it here.", here.to_lowercase_first(), cap_word(c))
+                format!("Nobody: {} is your primary device, so {} stays closed unless you open it here.", here.to_lowercase_first(), cap_word(c))
             } else {
                 "Nobody.".to_string()
             };
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(h[1].who, "nas");
         assert_eq!(h[1].chips, [("nas".to_string(), when_word(5000, 2000))], "an end under 24 h is a chip");
         assert_eq!(h[3].who, "");
-        assert!(h[2].nobody.contains("holds an owner key"), "the view says owner-closed");
+        assert!(h[2].nobody.contains("is your primary device"), "the view says owner-closed");
         assert_eq!(here_lines(&d, "This Mac", None, 0)[2].nobody, "Nobody.", "no view: no reason is invented");
         assert_eq!(here_lines(&d, "This Mac", None, 0)[3].nobody, "Nobody.");
         let mut all = d.clone();
