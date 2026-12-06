@@ -113,7 +113,9 @@ KEY=""
 deadline=$(( $(date +%s) + 900 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   if [ -z "$KEY" ]; then KEY=$(device_key || true); fi
-  if [ -n "$KEY" ] && TUNLION_NO_WARM_REUSE=1 tunlion exec "$KEY" -- true >/dev/null 2>&1; then
+  # A key member is reached only over this daemon's link, so the warm path
+  # stays on (no TUNLION_NO_WARM_REUSE); the key is unique to this lease.
+  if [ -n "$KEY" ] && tunlion exec "$KEY" -- true >/dev/null 2>&1; then
     break
   fi
   sleep 5
