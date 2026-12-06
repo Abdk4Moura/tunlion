@@ -154,6 +154,9 @@ pub(crate) struct CredentialSummary {
     pub(crate) held_on: Option<String>,
     pub(crate) live: bool,
     pub(crate) removed: bool,
+    /// Not live only because no declaration by the phrase or by the key
+    /// itself exists yet: only other keys declared it (KEYDECL).
+    pub(crate) needs_own_declaration: bool,
 }
 
 pub(crate) fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32]> {
@@ -436,6 +439,20 @@ pub(crate) fn collect_credentials(
         }
     }
 
+    let phrase = phrase_key(store);
+    // Keys with a declaration by the genesis, the phrase or themselves.
+    let mut anchored: BTreeSet<PublicKey> = BTreeSet::new();
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Genesis { cred } => {
+                anchored.insert(cred.key.clone());
+            }
+            Object::CredAdd { cred } if s.signer == cred.key || Some(&s.signer) == phrase.as_ref() => {
+                anchored.insert(cred.key.clone());
+            }
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for (_, s) in store.iter() {
@@ -449,6 +466,7 @@ pub(crate) fn collect_credentials(
         let cid = cred_id(&cred.key);
         let live = engine.cred_ok(&AccessSigner::Credential(cid));
         let removed = !live && explicitly_removed.contains(&cred.key);
+        let needs_own_declaration = !live && !removed && !anchored.contains(&cred.key);
         out.push(CredentialSummary {
             kind: cred.kind,
             rank: cred.kind.rank(),
@@ -462,6 +480,7 @@ pub(crate) fn collect_credentials(
             key: cred.key.clone(),
             live,
             removed,
+            needs_own_declaration,
         });
     }
     out
@@ -2394,6 +2413,7 @@ pub(crate) async fn owner_cmd(
                     "object_count": ps.store().len(),
                     "credential_count": creds.len(),
                     "live_credential_count": live_creds,
+                    "needs_own_declaration_count": creds.iter().filter(|c| c.needs_own_declaration).count(),
                     "own_history_count": own_history_count,
                     "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
                     "denied_history_cap": HISTORY_DENIED_CAP,
@@ -2409,7 +2429,17 @@ pub(crate) async fn owner_cmd(
                     .unwrap_or("-");
                 ui::say(&format!("Access store: active (mesh {mesh_short})"));
                 ui::say(&format!("  objects:      {}", ps.store().len()));
-                ui::say(&format!("  credentials:  {}/{} live", live_creds, creds.len()));
+                let unanchored = creds.iter().filter(|c| c.needs_own_declaration).count();
+                ui::say(&format!(
+                    "  credentials:  {}/{} live{}",
+                    live_creds,
+                    creds.len(),
+                    if unanchored > 0 {
+                        format!(" ({unanchored} need their own declaration: run `tunlion up` on the device holding each)")
+                    } else {
+                        String::new()
+                    }
+                ));
                 ui::say(&format!(
                     "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
                 ));
@@ -2509,6 +2539,7 @@ pub(crate) async fn owner_cmd(
                         "held_on": c.held_on,
                         "live": c.live,
                         "removed": c.removed,
+                        "needs_own_declaration": c.needs_own_declaration,
                     })).collect::<Vec<_>>(),
                 }));
             } else {
@@ -2521,6 +2552,8 @@ pub(crate) async fn owner_cmd(
                         "live"
                     } else if c.removed {
                         "removed"
+                    } else if c.needs_own_declaration {
+                        "needs its own declaration: `tunlion up` on the device holding it"
                     } else {
                         "cut"
                     };
@@ -5125,7 +5158,15 @@ mod tests {
         };
         ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
         assert!(!live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)));
+        let state = |ps: &PersistentAccessStore| {
+            collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs())
+                .into_iter()
+                .find(|c| c.key == PublicKey::ed25519(pub_bytes))
+                .map(|c| c.needs_own_declaration)
+        };
+        assert_eq!(state(&ps), Some(true), "owner list does not say it needs its own declaration");
         assert!(declare_own_key(&dir.0, &mut ps, &dev).unwrap());
+        assert_eq!(state(&ps), Some(false));
         assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)), "the upgraded key does not count");
         assert!(!declare_own_key(&dir.0, &mut ps, &dev).unwrap(), "declared twice");
         // A key the phrase declared needs nothing.
