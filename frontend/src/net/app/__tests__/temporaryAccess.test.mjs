@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import {
   sha256, hex, unhex, bindingFrom, bindingJson, temporaryCaps, confirmCanon, sessionValue,
-  possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest, terminalMustClose,
+  possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest, terminalMustClose, scopeLines, specNarrows,
 } from '../temporaryAccess.js'
 import { PakeCeremony } from '../pakePairing.js'
 
@@ -41,6 +41,12 @@ eq(offerProblem(binding, snapshot, guest, v.now), null, 'offer matches')
 eq(offerProblem(binding, snapshot, guest, v.now + 600), 'the offer has expired', 'offer after the time limit')
 eq(offerProblem(binding, { ...snapshot, spec: { ...snapshot.spec, shell: false } }, guest, v.now), 'the offer does not match the code', 'scope changed')
 eq(offerProblem(binding, snapshot, host, v.now), 'the offer does not match the code', 'offer for another guest')
+// A root shell is signed into the offer: the card says so before Accept, a
+// host cannot add it after the code, and it needs a shell.
+eq(scopeLines({ ...snapshot.spec, shell_as_root: true })[0], 'Shell on that device, as root', 'the card names a root shell')
+eq(offerProblem(binding, { ...snapshot, spec: { ...snapshot.spec, shell_as_root: true } }, guest, v.now), 'the offer does not match the code', 'root added after the code')
+eq(canonicalSnapshot({ ...v.snapshot, spec: { ...v.snapshot.spec, shell: false, shell_as_root: true } }), null, 'root without a shell is malformed')
+eq(canonicalSnapshot({ ...v.snapshot, spec: { folders: [], services: [], shell: true, device_network: false } }), null, 'an offer that does not say whether the shell is root is malformed')
 eq(offerProblem(binding, { ...snapshot, spec: { ...snapshot.spec, device_network: true } }, guest, v.now), 'the offer includes device networking, which this page cannot show', 'a grant the card cannot show')
 
 // Not temporary: no binding. A malformed or host-less marker: refused, never ordinary.
@@ -249,6 +255,14 @@ const hostConfirm = { type: 'pake-confirm', v: 2, mac: btoa('mac'), msg: btoa('h
   const sameLimit = await activeGuest()
   await sameLimit.g.onControl(await signRev({ ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, services: [{ id: 'web', target: '127.0.0.1:8080', protocol: 'Tcp' }] }, state: 'Active', accepted_revision: 2 }))
   eq(sameLimit.g.view().phase, 'review', 'a wider scope with the same limit claimed as accepted is reviewed')
+  // Root added to the same shell, the same limit, claimed as accepted: a
+  // widening, so it is reviewed and never applied in place.
+  const rootClaimed = await activeGuest()
+  await rootClaimed.g.onControl(await signRev({ ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, shell_as_root: true }, state: 'Active', accepted_revision: 2 }))
+  eq(rootClaimed.g.view().phase, 'review', 'root added to the shell, claimed as accepted, is reviewed')
+  eq(terminalMustClose(rootClaimed.g.view()), true, 'and the terminal closes until it is accepted again')
+  eq(specNarrows({ ...v.snapshot.spec, shell_as_root: true }, v.snapshot.spec), false, 'adding root is not a narrowing')
+  eq(specNarrows(v.snapshot.spec, { ...v.snapshot.spec, shell_as_root: true }), true, 'dropping root is a narrowing')
   const longerClaimed = await activeGuest()
   await longerClaimed.g.onControl(await signRev({ ...v.snapshot, revision: 2, lifetime: { ExpiresAt: v.now + 1200 }, state: 'Active', accepted_revision: 2 }))
   eq(longerClaimed.g.view().phase, 'review', 'a longer limit claimed as accepted is reviewed')

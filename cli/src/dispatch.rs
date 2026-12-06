@@ -1262,9 +1262,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
                 via: via.as_deref(), nearby,
             };
-            if let crate::add_for::AddPlan::Temporary(spec, lifetime) =
+            if let crate::add_for::AddPlan::Temporary(mut spec, lifetime) =
                 crate::add_for::add_plan(args, crate::identity::now_secs())?
             {
+                // Whose account the shell runs as is settled (or refused)
+                // before the review, so the review shows the signed answer.
+                crate::access_ui::settle_shell_account(&mut spec)?;
                 for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
                     crate::ui::say(&format!("  {line}"));
                 }

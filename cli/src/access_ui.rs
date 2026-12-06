@@ -16,6 +16,9 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 struct Draft {
     spec: AccessSpec,
     next_id: u64,
+    /// A shell chosen here runs as root (`root_terminal_allowed`), so turning
+    /// it on also sets the signed `shell_as_root` the reviews show.
+    as_root: bool,
 }
 
 impl Draft {
@@ -76,7 +79,11 @@ impl Draft {
         )));
         lines.extend(self.spec.services.iter().map(|service| format!("  \u{2713} Service {}", service_label(&service.target))));
         if self.spec.shell {
-            lines.push("  \u{2713} Shell on this device, as your account".into());
+            lines.push(if self.spec.shell_as_root {
+                "  \u{2713} Shell on this device, as root".into()
+            } else {
+                "  \u{2713} Shell on this device, as your account".into()
+            });
         }
         lines.push("Stops when you close this window. Nothing is remembered afterwards.".into());
         Ok(lines)
@@ -176,7 +183,11 @@ fn offer_lines(snapshot: &AgreementSnapshot, now: u64) -> Vec<String> {
         lines.push(format!("  \u{2713} Reach {} on {host}", service_label(&service.target)));
     }
     if snapshot.spec.shell {
-        lines.push(format!("  \u{2713} Open a shell on {host}, as its owner's account"));
+        lines.push(if snapshot.spec.shell_as_root {
+            format!("  \u{2713} Open a shell on {host}, as root")
+        } else {
+            format!("  \u{2713} Open a shell on {host}, as its owner's account")
+        });
     }
     lines
 }
@@ -319,7 +330,7 @@ fn read_line(prompt: &str, stop: &AtomicBool, keep: bool) -> Result<Option<Strin
 fn edit_live(spec: &AccessSpec, stop: &AtomicBool) -> Result<Option<AccessSpec>> {
     let next_id = spec.folders.iter().map(|folder| &folder.id).chain(spec.services.iter().map(|service| &service.id))
         .filter_map(|id| id.rsplit_once('-')?.1.parse::<u64>().ok()).max().unwrap_or(0).saturating_add(1);
-    let mut draft = Draft { spec: spec.clone(), next_id };
+    let mut draft = Draft { spec: spec.clone(), next_id, as_root: this_host_serves_root_terminal() };
     // The recipient reviews and accepts the new revision, so this screen is the
     // host's only review: no second "apply?" confirmation.
     if compose(&mut draft, "CHANGE WHAT'S SHARED", "Apply changes", stop)? && draft.spec != *spec {
@@ -382,7 +393,10 @@ fn compose(draft: &mut Draft, title: &str, finish: &str, stop: &AtomicBool) -> R
         match row {
             0 => edit_folders(draft, stop)?,
             1 => edit_services(draft, stop)?,
-            2 => draft.spec.shell = !draft.spec.shell,
+            2 => {
+                draft.spec.shell = !draft.spec.shell;
+                draft.spec.shell_as_root = draft.spec.shell && draft.as_root;
+            }
             _ => {
                 if draft.is_empty() {
                     ui::say("  Choose a folder, a service, or the shell first.");
@@ -458,7 +472,7 @@ fn add_service_prompt(draft: &mut Draft, stop: &AtomicBool) -> Result<()> {
 /// Safe adapter until authenticated agreement dispatch and endpoint activation
 /// are available. Do not route a temporary offer through permanent `pair_cmd`.
 pub(crate) fn temporary_access() -> Result<AccessSpec> {
-    let mut draft = Draft::default();
+    let mut draft = Draft { as_root: this_host_serves_root_terminal(), ..Draft::default() };
     let never = AtomicBool::new(false);
     ui::say(&ui::paint(ui::Tone::Dim, "  Choose what to share. Nothing is shared until you create a code."));
     // Unsupported device networking, expiry and background controls are not offered.
@@ -477,6 +491,59 @@ pub(crate) fn temporary_access() -> Result<AccessSpec> {
         return Ok(draft.spec);
     }
     bail!("this build cannot share those resources, so no code was created and nothing was shared");
+}
+
+/// Whether a temporary terminal is served as root here: only for an operator
+/// who is root (real and effective) at a terminal, who is shown "as root" in
+/// the review. A root service or script serves no temporary shell. Pure.
+pub(crate) fn root_terminal_allowed(is_root: bool, interactive: bool) -> bool {
+    is_root && interactive
+}
+
+/// This process is root (real and effective).
+pub(crate) fn host_is_root() -> bool {
+    #[cfg(unix)]
+    { unsafe { libc::getuid() == 0 && libc::geteuid() == 0 } }
+    #[cfg(not(unix))]
+    { false }
+}
+
+/// `root_terminal_allowed` for this process.
+pub(crate) fn this_host_serves_root_terminal() -> bool {
+    root_terminal_allowed(host_is_root(), crate::interactive_allowed())
+}
+
+/// Settle whose account a temporary shell runs as, before any code exists:
+/// root only for root at a terminal (`root_terminal_allowed`), signed into
+/// the offer as `shell_as_root` so both reviews say "as root"; otherwise this
+/// machine's own non-root account. A process that cannot serve that account
+/// is refused here, not when the guest opens the shell.
+pub(crate) fn settle_shell_account(spec: &mut AccessSpec) -> Result<()> {
+    use filament_peerloop::shell::standard_account::StandardLocalAccount;
+    spec.shell_as_root = spec.shell && this_host_serves_root_terminal();
+    if !spec.shell {
+        return Ok(());
+    }
+    let account = if spec.shell_as_root { StandardLocalAccount::resolve_allowing_root() } else { StandardLocalAccount::resolve() };
+    if let Err(error) = account {
+        crate::bail_usage!("{}", shell_account_refusal(&error));
+    }
+    Ok(())
+}
+
+/// Why this process cannot serve a temporary shell, in words that say what to
+/// do. Pure. (A temporary shell runs as the machine's own non-root account,
+/// or as root only for root at a terminal; never another account.)
+pub(crate) fn shell_account_refusal(error: &filament_peerloop::shell::standard_account::ShellAccountError) -> String {
+    use filament_peerloop::shell::standard_account::ShellAccountError;
+    match error {
+        ShellAccountError::PrivilegedService => "this is root without a terminal, and a root service or script hands out no temporary shell. \
+Run `tunlion add` yourself at a terminal (the review then says \"as root\"), or as the machine's own user \
+(for example `sudo -u <user> tunlion add --allow shell --expires 10m`). Nothing was shared.".into(),
+        ShellAccountError::IdentityChanged => "a temporary shell needs this process to run as one account (its real and effective user differ). Nothing was shared.".into(),
+        ShellAccountError::Unsupported => "this build cannot serve a temporary shell on this system. Nothing was shared.".into(),
+        ShellAccountError::Unavailable => "this account has no usable login record (name and home directory), so a temporary shell cannot run as it. Nothing was shared.".into(),
+    }
 }
 
 /// The flag form's time limit when `--expires` is not given: temporary access
@@ -535,7 +602,7 @@ pub(crate) fn temporary_from_flags(allow: &[String], expires: Option<&str>, now:
 
 /// The host's review of a flag-made scope, the same lines the picker shows.
 pub(crate) fn flag_review(spec: &AccessSpec, lifetime: Lifetime, guest: Option<&str>) -> Result<Vec<String>> {
-    let mut lines = Draft { spec: spec.clone(), next_id: 0 }.review_with_lifetime(lifetime)?;
+    let mut lines = Draft { spec: spec.clone(), next_id: 0, as_root: spec.shell_as_root }.review_with_lifetime(lifetime)?;
     if let Some(guest) = guest {
         lines.insert(0, format!("Temporary access for {}", terminal_label(guest)));
     }
@@ -545,6 +612,51 @@ pub(crate) fn flag_review(spec: &AccessSpec, lifetime: Lifetime, guest: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_terminal_only_for_root_at_a_terminal() {
+        assert!(root_terminal_allowed(true, true));
+        assert!(!root_terminal_allowed(true, false), "a root service or script serves no temporary shell");
+        assert!(!root_terminal_allowed(false, true) && !root_terminal_allowed(false, false));
+        // The review shows the signed field, nothing else.
+        let mut draft = Draft::default();
+        draft.spec.shell = true;
+        draft.as_root = true;
+        assert!(draft.review_at(Lifetime::UntilEnded, 0).unwrap().iter().any(|l| l.contains("Shell on this device, as your account")));
+        draft.spec.shell_as_root = true;
+        assert!(draft.review_at(Lifetime::UntilEnded, 0).unwrap().iter().any(|l| l.contains("Shell on this device, as root")));
+        let flags = flag_review(&draft.spec, Lifetime::UntilEnded, None).unwrap();
+        assert!(flags.iter().any(|l| l.contains("Shell on this device, as root")), "{flags:?}");
+    }
+
+    #[test]
+    fn this_test_process_is_not_a_root_terminal() {
+        // Tests run without a terminal on stdin: whatever the uid, no root
+        // shell is signed, and a shell is settled as the non-root account.
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) { return; }
+        assert!(!this_host_serves_root_terminal());
+        let mut spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
+        let settled = settle_shell_account(&mut spec);
+        assert!(!spec.shell_as_root, "a non-TTY host never signs \"as root\"");
+        if host_is_root() {
+            let error = settled.unwrap_err().to_string();
+            assert!(error.contains("root without a terminal") && error.contains("Nothing was shared"), "{error}");
+        }
+        let mut none = AccessSpec { shell: false, shell_as_root: true, ..AccessSpec::default() };
+        settle_shell_account(&mut none).unwrap();
+        assert!(!none.shell_as_root);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_be_served_says_why_before_any_code() {
+        use filament_peerloop::shell::standard_account::ShellAccountError;
+        let root = shell_account_refusal(&ShellAccountError::PrivilegedService);
+        assert!(root.contains("root without a terminal") && root.contains("at a terminal") && root.contains("sudo -u") && root.contains("Nothing was shared"), "{root}");
+        for e in [ShellAccountError::IdentityChanged, ShellAccountError::Unsupported, ShellAccountError::Unavailable] {
+            let m = shell_account_refusal(&e);
+            assert!(m.contains("Nothing was shared") && !m.contains("access: Unavailable"), "{m}");
+        }
+    }
 
     #[test]
     fn flag_form_builds_a_shell_scope_that_always_ends() {

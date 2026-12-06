@@ -14,6 +14,12 @@
 //       ends at it on both sides, and nothing runs after it
 //   C1  a CLI guest: `tunlion join <code>` in a pty reviews the same scope,
 //       accepts, opens the shared terminal and runs a command on the host
+//   R1  the host runs as root at a terminal (a VPS's usual login), via
+//       passwordless sudo with its own HOME, in a pty; skipped where sudo is
+//       not available. The host's review and the guest's card both say
+//       "as root" before Accept, and after Accept the shell runs as root
+//       (the marker file is owned by uid 0). A1's card (a non-root host) is
+//       the control: it never says "as root".
 // Denied arms:
 //   D1  a picker-made code that shares only a port: the review shows no
 //       shell, no Open shell button, and a raw shell open sent past the UI is
@@ -21,6 +27,8 @@
 //       the control)
 //   D2  `add --allow transfer --expires 10m`: refused as usage (exit 2),
 //       nothing minted
+//   R2  the same root `add --allow shell` without a terminal (a service or
+//       script): refused as usage (exit 2) before any code, saying why
 //
 //   TUNLION_BIN=... node frontend/tests/temporary-access.spec.cjs
 //   TA_OUT=<dir> keeps screenshots, logs and results.json there.
@@ -200,10 +208,12 @@ async function rawShellOpen(page) {
 
   // ---- A1: desktop, default box, the README line.
   let a1Raw = null;
+  let a1Review = '';
   {
     const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     const review = await redeem(page, host.code);
+    a1Review = review;
     // 10 minutes counted from the end of the 10-minute claim window.
     const reviewOk = /Shell on that device/.test(review) && /for (19|20) min more \(ends at /.test(review)
       && /claim by \d\d:\d\d .* access ends by \d\d:\d\d at the latest/.test(host.log());
@@ -302,6 +312,48 @@ async function rawShellOpen(page) {
     try { g.kill('SIGTERM'); } catch {}
     host.kill();
     await host.done(15000);
+  }
+
+  // ---- R1 / R2: the host runs as root.
+  if (spawnSync('sudo', ['-n', 'true']).status !== 0) {
+    note('R1, R2 skipped: no passwordless sudo here')
+  } else {
+    const rhome = path.join(W, 'root-home');
+    fs.mkdirSync(rhome, { recursive: true });
+    const rootEnv = ['env', `HOME=${rhome}`, `TUNLION_CONFIG_DIR=${path.join(rhome, 'cfg')}`];
+    // R2: no terminal, as a service or script runs it.
+    {
+      const r = spawnSync('sudo', ['-n', ...rootEnv, BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'],
+        { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
+      const out = (r.stdout || '') + (r.stderr || '');
+      record('R2 root without a terminal: refused before any code, says why', r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out) && !/as root/.test(out),
+        `exit ${r.status}: ${JSON.stringify(out.trim().slice(-300))}`);
+    }
+    // R1: at a terminal.
+    {
+      const rlog = path.join(W, 'add-root.log');
+      const rcode = path.join(W, 'code-root');
+      const r = spawn('sudo', ['-n', ...rootEnv, 'PTY_STEPS=[]',
+        PY, path.join(__dirname, 'ptydrive.py'), rlog, rcode, '--', BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'], { stdio: 'ignore' });
+      procs.push(r);
+      const code = await waitFor(() => readOr(rcode).trim(), 30000, 200);
+      const said = readOr(rlog).replace(/\r/g, '');
+      const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
+      let review = ''; let ran = false; let owner = null;
+      if (code) {
+        review = await redeem(page, code);
+        await accept(page, 'r1-root');
+        const shell = await runInShell(page, 'r1');
+        ran = shell.ran;
+        try { owner = fs.statSync(shell.marker).uid; } catch {}
+      }
+      record('R1 root at a terminal: both sides say "as root", the shell runs as root',
+        !!code && /Shell on this device, as root/.test(said) && /Shell on that device, as root/.test(review) && ran && owner === 0
+          && /Shell on that device, as its owner's account/.test(a1Review) && !/as root/.test(a1Review),
+        `code ${code}; host review ${/as root/.test(said)}; card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}; marker ${ran}; owner uid ${owner}; control card ${JSON.stringify(a1Review.replace(/\s+/g, ' ').slice(0, 120))}`);
+      await ctx.close();
+      spawnSync('sudo', ['-n', 'kill', String(r.pid)]);
+    }
   }
 
   await browser.close();
