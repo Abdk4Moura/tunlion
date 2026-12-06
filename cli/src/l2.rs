@@ -3020,6 +3020,7 @@ mod forward_exposed_note_tests {
     /// port; a refusal that has nothing to do with shell does not.
     #[test]
     fn a_shell_refusal_points_to_the_mesh_route_for_exposed_ports() {
+        let _config = crate::tests::scratch_config_dir("exposed_note");
         for reason in [
             crate::capability::CEILING_REASON,
             crate::capability::TUNNEL_OFF_REASON,
@@ -3169,6 +3170,7 @@ mod forward_refusal_tests {
 
     #[test]
     fn a_policy_probe_ends_the_forward_with_the_reason() {
+        let _config = crate::tests::scratch_config_dir("a_policy_probe_ends_the_forward_with_the_reason");
         let e = forward_probe_verdict(
             "bravo",
             8000,
@@ -3273,6 +3275,7 @@ mod forward_refusal_tests {
 
     #[test]
     fn only_a_policy_refusal_signals_the_accept_loop() {
+        let _config = crate::tests::scratch_config_dir("only_a_policy_refusal_signals_the_accept_loop");
         let view = crate::forward_view::ForwardView::new(8000, "bravo", 8000, crate::forward_view::Mode::Lines);
         let (act, mut rx) = ForwardActivity::new("bravo", 8000, view);
         act.refused_once("Connection refused (os error 111)");
