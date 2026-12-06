@@ -1,0 +1,122 @@
+# The Mac's Touch ID owner-key helper (cli/macos/touchid, cli/src/touchid.rs).
+#
+# A macOS runner has no Touch ID and nobody to answer a prompt, so this checks
+# what a runner can: the helper builds for both architectures; its protocol core
+# passes the self-test with a software key standing in for the enclave; the
+# built helper answers the protocol, and with nobody present signs nothing; the
+# digest the CLI pins covers the same bytes after a re-signing and different
+# bytes after a one-byte change, and refuses a fat binary; and a tunlion
+# built with the pin runs the helper found beside it through all its checks.
+# The real enclave and Touch ID are checked by hand on a Mac.
+name: Touch ID helper
+
+on:
+  pull_request:
+    paths:
+      - "cli/macos/touchid/**"
+      - "cli/src/touchid.rs"
+      - "cli/src/touchid_digest.rs"
+      - "cli/src/platform/touchid.rs"
+      - "cli/src/platform/mod.rs"
+      - "cli/src/owner_proof.rs"
+      - "cli/src/main.rs"
+      - "cli/build.rs"
+      - "cli/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/touchid-helper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: touchid-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helper:
+    name: Touch ID helper (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the helper (arm64 and x86_64) and the self-test
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bash cli/macos/touchid/build.sh helper aarch64-apple-darwin out/arm64/tunlion-touchid
+          bash cli/macos/touchid/build.sh helper x86_64-apple-darwin out/x86_64/tunlion-touchid
+          bash cli/macos/touchid/build.sh selftest out/selftest
+          file out/arm64/tunlion-touchid out/x86_64/tunlion-touchid
+          shasum -a 256 out/arm64/tunlion-touchid out/x86_64/tunlion-touchid
+      - name: Protocol self-test (software key)
+        run: out/selftest
+      - name: The built helper answers; with no one present it signs nothing
+        run: |
+          set -euo pipefail
+          h=out/arm64/tunlion-touchid
+          echo '{}' | "$h" version | tee /dev/stderr | grep -q '"protocol":1'
+          rc=0; "$h" frobnicate </dev/null || rc=$?; test "$rc" = 5
+          rc=0; echo 'not json' | "$h" create || rc=$?; test "$rc" = 5
+          rc=0; echo '{}' | "$h" create >out/create.json || rc=$?
+          echo "create exit $rc"
+          # 3: no Secure Enclave. 0: this runner has one (GitHub's arm64
+          # runners report one); then a signature needs user presence, which
+          # nobody can give here. The helper waits for it, is killed by the
+          # alarm (exit 142, SIGALRM), and must have printed no signature.
+          test "$rc" = 3 -o "$rc" = 0
+          if [ "$rc" = 0 ]; then
+            sealed=$(jq -r .sealed out/create.json)
+            jq -n --arg s "$sealed" '{sealed: $s, message: "AAEC", reason: "CI: nobody is present"}' >out/sign.json
+            rc=0; perl -e 'alarm 30; exec @ARGV' "$h" sign <out/sign.json >out/sig.out 2>out/sig.err || rc=$?
+            echo "sign exit $rc"; cat out/sig.err
+            test "$rc" != 0
+            test ! -s out/sig.out
+          fi
+      - name: Digest pin, re-signed and changed copies
+        run: |
+          set -euo pipefail
+          for arch in arm64 x86_64; do
+            b=out/$arch/tunlion-touchid
+            cp "$b" out/$arch/resigned
+            codesign --force --sign - --identifier org.example.other out/$arch/resigned
+            codesign -dv out/$arch/resigned 2>&1 | grep -E '^(Identifier|CodeDirectory)'
+          done
+          lipo -create out/arm64/tunlion-touchid out/x86_64/tunlion-touchid -output out/fat
+          rustc --edition 2024 --test --cfg touchid_ci cli/src/touchid_digest.rs -o out/digest-tests
+          for arch in arm64 x86_64; do
+            export TOUCHID_HELPER_BUILT=out/$arch/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/$arch/resigned TOUCHID_HELPER_FAT=out/fat
+            # The real-binary test by its exact name: exactly one must pass,
+            # so a lost --cfg touchid_ci or a rename fails here.
+            out/digest-tests --exact tests::real_helper_resigned_and_mutated | tee out/digest-one.log
+            grep -q "test result: ok. 1 passed" out/digest-one.log
+            out/digest-tests | tee out/digest-all.log
+            grep -q "test result: ok" out/digest-all.log
+          done
+      - name: tunlion with the pin runs the helper beside it
+        env:
+          RUSTFLAGS: --cfg touchid_ci
+        run: |
+          set -euo pipefail
+          export TUNLION_TOUCHID_HELPER="$PWD/out/arm64/tunlion-touchid"
+          cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run \
+            --message-format=json-render-diagnostics >out/cargo.json
+          t=$(jq -r 'select(.profile.test == true and .executable != null) | .executable' out/cargo.json)
+          n=$(printf '%s\n' "$t" | grep -c . || true)
+          test "$n" = 1 || { echo "expected one test binary, found $n: $t"; exit 1; }
+          cp "$TUNLION_TOUCHID_HELPER" "$(dirname "$t")/tunlion-touchid"
+          chmod 755 "$(dirname "$t")/tunlion-touchid"
+          export TOUCHID_HELPER_BUILT=out/arm64/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/arm64/resigned TOUCHID_HELPER_FAT=out/fat
+          # The CI-only tests by exact name; each must report exactly one pass.
+          for name in platform::touchid::tests::the_pinned_helper_beside_this_binary_runs \
+                      touchid_digest::tests::real_helper_resigned_and_mutated; do
+            "$t" --exact "$name" --test-threads=1 | tee out/one.log
+            grep -q "test result: ok. 1 passed" out/one.log
+          done
+          # Every Touch ID test, the owner prompt's included: touchid::,
+          # platform::touchid::, touchid_digest::, and owner_proof's
+          # touch_id_*, prompt-loop and unreadable-key-file tests.
+          "$t" touchid touch_id prompt_loop interactive_prompt --test-threads=1 | tee out/all.log
+          grep -q "test result: ok" out/all.log
+          grep -q "the_prompt_loop_falls_through_on_cancel_and_stops_on_a_failed_check ... ok" out/all.log
+          grep -q "an_unreadable_touch_id_key_file_is_moved_aside_not_fatal ... ok" out/all.log

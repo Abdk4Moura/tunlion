@@ -1313,13 +1313,16 @@ pub(crate) enum OwnerAction {
     /// Scan and rewrite the local access object log, dropping corrupt frames.
     Repair,
     /// Add a rank-2 P-256 passkey or security key credential (requires rank-2 proof).
+    /// With no HEX on a Mac, create a Touch ID key on this Mac and add it.
     AddPasskey {
         /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars).
+        /// Leave it out on a Mac to create this Mac's Touch ID key.
         #[arg(value_name = "HEX")]
-        public_key: String,
-        /// Human label for this passkey or security key.
-        #[arg(long, default_value = "passkey")]
-        label: String,
+        public_key: Option<String>,
+        /// Human label for this passkey or security key [default: passkey,
+        /// or "<this device> (Touch ID)" for this Mac's key].
+        #[arg(long)]
+        label: Option<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },

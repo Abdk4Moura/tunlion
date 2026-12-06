@@ -82,6 +82,10 @@ mount-windows = ["dep:winfsp", "dep:winfsp-sys"]
 mount-macos = ["dep:fuser"]
 
 
+[build-dependencies]
+# The Touch ID helper's pin (build.rs, src/touchid_digest.rs).
+sha2 = "0.11.0"
+
 [dependencies]
 anyhow = "1.0.102"
 async-trait = "0.1.89"
