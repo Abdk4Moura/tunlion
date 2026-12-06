@@ -1321,6 +1321,14 @@ def fixed_cases():
     e = Engine(objs + [("enrol", "x1", 4, "pk1")], local, 5)
     if e.decide("pop", "x1", "files")[0]:
         return "CASCADE violated: a grant outlived the enrolment it rests on"
+    # a key an owner-device key added (and that declared itself) is cut with
+    # the device of the key that added it, back to rank 2
+    added = [("cred_add", "okZ", "device", "x1", "okmac"), ("cred_add", "okZ", "device", "x1", "okZ"),
+             ("enrol", "ci1", FOREVER, "okZ")]
+    if Engine(objs + added, local, 5).member_until("ci1") <= 5:
+        return "LIVE violated: an enrolment by a key an owner-device key added does not count"
+    if Engine(objs + added + [("freeze", "mac", "pk1")], local, 5).member_until("ci1") > 5:
+        return "FREEZE violated: a key added by a frozen device's key still enrols"
     # a temporary mesh ends: owner-proof grants end, a device's own pairs do not
     temp = [o for o in objs if o[0] != "mesh"] + [("mesh", 4, "pk1")]
     p = ("pair", "pop", "ana", FOREVER, None, "pop")
@@ -2543,7 +2551,7 @@ def replay_rows():
 # run. Each mutant marked * also has a cheap dedicated check that runs in both
 # tiers (adversarial or auth-key mutants).
 FAST_SCENARIOS = 40
-NIGHTLY_ONLY = {"key-lan", "key-in-everyone", "key-no-expiry", "adder-not-followed*", "any-recorder*"}
+NIGHTLY_ONLY = {"key-lan", "key-in-everyone", "key-no-expiry", "any-recorder*"}
 
 
 def main(argv):
