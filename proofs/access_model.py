@@ -2176,14 +2176,17 @@ ENGINE_MUTANTS = [
     ("adder-not-followed", "FREEZE", "a key added by a frozen device's key keeps signing"),
     ("grant-other-side", "GRANT", "a device grants on another device"),
     ("local-only-ignored", "GRANT", "owner proof decides for a device that takes only local decisions"),
-    ("revoke-ignored", "REVOKE", "a revoked grant still counts"),
+    # pairing again revokes the earlier pair's grants, so the fixed INTRO
+    # case (repair-live) sees an ignored revoke first
+    ("revoke-ignored", "REVOKE|INTRO", "a revoked grant still counts"),
     ("route-own-and-overlay", "FILTER", "a route grant covers an own, overlay or special address"),
     ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
     ("ephemeral-forever", "KEYJOIN", "an ephemeral enrolment outlives the device's departure"),
     ("self-left-ignored", "KEYJOIN", "a device that left keeps its key membership in its own view"),
     ("key-in-everyone", "KEYJOIN", "a key-joined device is part of Everyone"),
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
-    ("any-recorder", "KEYJOIN", "a redemption recorded by any device counts"),
+    # a cut recorder's redemption counting is also what FREEZE's strip check sees
+    ("any-recorder", "KEYJOIN|FREEZE", "a redemption recorded by any device counts"),
     ("key-no-expiry", "KEYJOIN", "a key redeemed after expiry or revocation still admits"),
     ("grant-until-raw", "GRANTUNTIL", "the end handed out is a grant's own, not its cascade's"),
     ("grant-until-no-exception", "GRANTUNTIL", "an allow by exception names no end"),
