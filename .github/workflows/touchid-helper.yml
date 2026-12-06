@@ -16,6 +16,7 @@ on:
       - "cli/macos/touchid/**"
       - "cli/src/touchid.rs"
       - "cli/src/touchid_digest.rs"
+      - "cli/src/platform/touchid.rs"
       - "cli/src/owner_proof.rs"
       - "cli/src/main.rs"
       - "cli/build.rs"
@@ -106,7 +107,7 @@ jobs:
           chmod 755 "$(dirname "$t")/tunlion-touchid"
           export TOUCHID_HELPER_BUILT=out/arm64/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/arm64/resigned TOUCHID_HELPER_FAT=out/fat
           # The CI-only tests by exact name; each must report exactly one pass.
-          for name in touchid::tests::the_pinned_helper_beside_this_binary_runs \
+          for name in platform::touchid::tests::the_pinned_helper_beside_this_binary_runs \
                       touchid_digest::tests::real_helper_resigned_and_mutated; do
             "$t" --exact "$name" --test-threads=1 | tee out/one.log
             grep -q "test result: ok. 1 passed" out/one.log

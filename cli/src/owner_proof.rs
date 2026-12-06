@@ -4544,20 +4544,22 @@ mod tests {
         assert!(live(&key.public_key_bytes().unwrap()[..]));
         assert!(live(&yubikey[..]));
 
-        // Denied arms on B: one changed byte in the assertion, and the same
-        // object signed by a Touch ID key that was never registered.
-        let mut bent = add_second.clone();
-        let n = bent.sig.len();
-        bent.sig[n - 3] ^= 1;
+        // Denied arms on B, for an object B does not hold yet: one changed
+        // byte in the assertion, and the object signed by a Touch ID key that
+        // was never registered.
         let (_k3, other) = gen_p256();
         let obj = Object::CredAdd {
             cred: Credential { kind: CredKind::Passkey, key: PublicKey { alg: Alg::P256, key: other.to_vec() }, label: "x".into(), held_on: None },
         };
+        let good = touchid_sign(&mac, &key, obj.clone());
+        let mut bent = good.clone();
+        let n = bent.sig.len();
+        bent.sig[n - 3] ^= 1;
         assert!(b.insert_signed(&bent).is_err());
         let orphan = crate::touchid::tests::new_key(&mac);
-        assert!(b.insert_signed(&touchid_sign(&mac, &orphan, obj.clone())).is_err());
-        // Control: the registered key signs the same object and B takes it.
-        assert!(matches!(b.insert_signed(&touchid_sign(&mac, &key, obj)).unwrap(), Inserted::New(_)));
+        assert!(b.insert_signed(&touchid_sign(&mac, &orphan, obj)).is_err());
+        // Control: the same object, signed by the registered key, is taken.
+        assert!(matches!(b.insert_signed(&good).unwrap(), Inserted::New(_)));
     }
 
     #[test]
