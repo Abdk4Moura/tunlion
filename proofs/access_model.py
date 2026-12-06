@@ -91,6 +91,10 @@ Invariants:
               not live until it declares itself. A declaration is live while its
               signer is; owner devices are the holders named by live deciding
               declarations. No first-by-hash and no arrival order anywhere.
+              A rank-2 key whose deciding declarations disagree is retired
+              like a removal, so the phrase and last-credential rules still
+              apply (a rank-2 signer may already remove it). A key admitted
+              by several keys stays live while any of them is.
               Known limit: a key whose deciding tier is its own (added by a
               rank-1 key) can be retired by itself only; a key declared only by
               foreign signers is not live, so enrolment self-declares.

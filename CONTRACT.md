@@ -1351,8 +1351,15 @@ device's local settings or switches.
   phrase, else the first passkey. A credential's rank is capped at its adder's;
   only rank 2 adds rank 2, and only rank 2 removes any credential; ranks are
   evaluated rank 2 first; the phrase is removable only while another passkey
-  remains. A rank-1 key is cut when its device, or its adder or the adder's
-  device, is cut, back to rank 2. Rank-2 freezes and removals never lapse; a
+  remains. A rank-1 key is cut when its device is cut, or when no live key
+  that declared it remains, back to rank 2. A credential's kind and holder
+  come from its declarations (genesis or credential add): those signed at
+  rank 2 decide, else the key's own; a key declared only by other rank-1 keys
+  counts once it declares itself, which enrolment does. If the deciding
+  declarations disagree in kind or holder, the key counts for nothing (at rank
+  2 that is a removal, so the phrase and last-credential rules still apply).
+  Owner devices are the holders those live declarations name (model: KEYDECL,
+  OWNERDEV). Rank-2 freezes and removals never lapse; a
   rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
   Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
