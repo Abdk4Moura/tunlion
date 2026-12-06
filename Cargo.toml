@@ -137,14 +137,17 @@ opt-level = "z"
 # webrtc-ice 0.17.1 sends on an unvalidated candidate pair while an ICE
 # restart re-converges; the failed send ends the SCTP association (see
 # https://github.com/Abdk4Moura/tunlion/pull/1016). Before nomination it sends
-# only on a pair that passed its checks. Two commits on v0.17.1, tagged
-# tunlion-webrtc-0.17.1-p1.1 in the fork.
+# only on a pair that passed its checks. With no such pair it queues packets
+# (bounded) and sends them once one is selected, so a restart costs no SCTP
+# retransmit backoff. Three commits on v0.17.1, tagged tunlion-webrtc-0.17.1-p2
+# in the fork. scripts/fork-suite-check.sh holds every fork commit to the
+# upstream suites of the crates it touches.
 # util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
 # releases; they come from the same rev only because webrtc-ice depends on
 # them by path, and two copies of webrtc-util do not type-check.
 [patch.crates-io]
-webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
-webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "c72203b9b52506858bc85d668729d385069ddd99" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "c72203b9b52506858bc85d668729d385069ddd99" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "c72203b9b52506858bc85d668729d385069ddd99" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "c72203b9b52506858bc85d668729d385069ddd99" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "c72203b9b52506858bc85d668729d385069ddd99" }
