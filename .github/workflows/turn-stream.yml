@@ -27,11 +27,11 @@ jobs:
       - name: p2 (the pin)
         env:
           FORK_SUITE_WORK: ${{ runner.temp }}/fork-suite
-        run: bash scripts/fork-suite-check.sh | tee $RUNNER_TEMP/p2.txt
+        run: set -o pipefail; bash scripts/fork-suite-check.sh | tee $RUNNER_TEMP/p2.txt
       - name: p1.1
         env:
           FORK_SUITE_WORK: ${{ runner.temp }}/fork-suite
-        run: bash scripts/fork-suite-check.sh fbc1fe673085fc80081640c9a553cf17c1bec8c1 | tee $RUNNER_TEMP/p11.txt
+        run: set -o pipefail; bash scripts/fork-suite-check.sh fbc1fe673085fc80081640c9a553cf17c1bec8c1 | tee $RUNNER_TEMP/p11.txt
       - name: p1 (must fail)
         env:
           FORK_SUITE_WORK: ${{ runner.temp }}/fork-suite
