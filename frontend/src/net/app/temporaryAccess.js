@@ -133,7 +133,8 @@ export function possessionMessage(binding, session, role, sender, receiver) {
 
 function canonicalSpec(s) {
   if (!s || typeof s !== 'object' || !Array.isArray(s.folders) || !Array.isArray(s.services)
-    || typeof s.shell !== 'boolean' || typeof s.device_network !== 'boolean'
+    || typeof s.shell !== 'boolean' || typeof s.device_network !== 'boolean' || typeof s.shell_as_root !== 'boolean'
+    || (s.shell_as_root && !s.shell)
     || s.folders.length + s.services.length > 64) return null
   const folders = []
   for (const f of s.folders) {
@@ -145,7 +146,7 @@ function canonicalSpec(s) {
     if (!v || typeof v.id !== 'string' || typeof v.target !== 'string' || !['Tcp', 'Udp'].includes(v.protocol)) return null
     services.push({ id: v.id, target: v.target, protocol: v.protocol })
   }
-  return { folders, services, shell: s.shell, device_network: s.device_network }
+  return { folders, services, shell: s.shell, device_network: s.device_network, shell_as_root: s.shell_as_root }
 }
 
 function canonicalLifetime(l) {
@@ -220,13 +221,15 @@ export function specProblem(spec) {
 }
 
 /// Rust AccessSpec::is_subset_of: every kept resource byte-for-byte the
-/// same, and nothing added (a shell or device networking). Pure.
+/// same, and nothing added (a shell, root for the shell, or device
+/// networking). Pure.
 export function specNarrows(next, prev) {
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
   return next.folders.every((f) => prev.folders.some((p) => same(p, f)))
     && next.services.every((s) => prev.services.some((p) => same(p, s)))
     && (!next.shell || prev.shell)
     && (!next.device_network || prev.device_network)
+    && (!next.shell_as_root || prev.shell_as_root)
 }
 
 /// Rust Lifetime::no_longer_than. Pure.
@@ -260,7 +263,7 @@ export function scopeLines(spec) {
   const lines = []
   for (const f of spec.folders) lines.push(`Folder ${f.path} · ${f.mode === 'ReadWrite' ? 'read & write' : 'read-only'}`)
   for (const s of spec.services) lines.push(`Service ${s.target}`)
-  if (spec.shell) lines.push("Shell on that device, as its owner's account")
+  if (spec.shell) lines.push(spec.shell_as_root ? 'Shell on that device, as root' : "Shell on that device, as its owner's account")
   return lines
 }
 

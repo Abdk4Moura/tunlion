@@ -41,6 +41,11 @@ Run `tunlion add` in a terminal and choose **Temporary access**:
 - Add an interactive shell scope. The host row toggles `spec.shell`; review states
   that it is a real terminal on this machine's existing nonroot account, with no
   resume/reattach. The recipient reviews the same shell line before accepting.
+  When root itself runs `tunlion add` at a terminal, the shell is root's: the
+  signed `spec.shell_as_root` makes both the host's review and the guest's
+  card say "as root". A root `add` without a terminal (a service or a script)
+  is refused before any code. A revision that adds root is a widening: it
+  never applies in place and needs the guest's fresh Accept.
 - Select services with arrows, Space and Enter. IDs are indices, never labels
   split on commas. Review the complete scope once or cancel without mutation.
 - Create a real one-claim code through the existing signaling and shared PAKE
@@ -75,8 +80,9 @@ The interactive shell is served by `AgreementEngine::serve_pty` with the exact
 accepted revision and proven peer; the host adapter composes the CLI's existing
 `CliExecProcess` and `CliPty` into `ShellRuntime` and never enters standing shell
 admission. `serve_pty` re-checks `spec.shell`, resolves/revalidates
-`StandardLocalAccount`, and refuses root/service identity, UID changes and account
-switching. The recipient terminal forwards input/output over the agreement Mux,
+`StandardLocalAccount`, and refuses root/service identity (unless the accepted
+revision says `shell_as_root` and this host opted in as root at a terminal),
+UID changes and account switching. The recipient terminal forwards input/output over the agreement Mux,
 sends `pty-resize`, and detaches locally with Ctrl-]. End, a removing revision,
 expiry or drop ends the host PTY, forgets its session record and releases the mux
 stream/resizer. Sessions are one-shot: resume/reattach is refused. This is Unix
