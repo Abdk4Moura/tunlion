@@ -19,6 +19,9 @@
 //                      after a gap or a short file-end. Logged as
 //                      "[pw] forced resume at <pct>% from <bytes>".
 // TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
+// With forced restarts it also prints "[pw] longest silence after the first
+// restart: <ms> ms": the longest stretch in which no received byte arrived
+// (sampled every 100 ms), from the first forced restart to the end.
 const { chromium } = require('playwright');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -81,6 +84,22 @@ async function serveDist(context, origin, dist) {
       return frac ? { secs: Number(time.slice(1)), frac: Number(frac), first: true } : { secs: Number(time.slice(1)) };
     });
   let forcing = Promise.resolve();
+  let firstRestartAt = 0, lastBytes = -1, lastMoveAt = 0, longestSilence = 0, sampling = true;
+  const sampler = (async () => {
+    while (sampling && marks.length) {
+      const got = await page.evaluate(() => {
+        let n = -1;
+        for (const l of window.__tunlionTestLinks?.values() || []) {
+          for (const t of l.transfers.values()) if (t.direction === 'receive') n = Math.max(n, Math.round((t.progress ?? 0) * (t.size || 0)));
+        }
+        return n;
+      }).catch(() => -1);
+      const now = Date.now();
+      if (got !== lastBytes) { lastBytes = got; lastMoveAt = now; }
+      if (firstRestartAt) longestSilence = Math.max(longestSilence, now - Math.max(lastMoveAt, firstRestartAt));
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  })();
   if (marks.length) {
     forcing = (async () => {
       const moving = () => page.waitForFunction(() => {
@@ -106,6 +125,7 @@ async function serveDist(context, origin, dist) {
           }
           return false;
         }, [mark.frac || 0, at], { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
+        if (!firstRestartAt) firstRestartAt = Date.now();
         console.log(`[pw] forced restartIce at ${pct}%`);
       }
     })().catch((e) => console.log('[pw] forced restart not reached:', String(e).slice(0, 160)));
@@ -133,6 +153,9 @@ async function serveDist(context, origin, dist) {
   const save = page.getByRole('button', { name: /^save$/i }).first();
   await save.waitFor({ timeout: 300000 });
   console.log('[pw] transfer complete');
+  sampling = false;
+  await sampler;
+  if (marks.length) console.log(`[pw] longest silence after the first restart: ${longestSilence} ms`);
   await Promise.race([forcing, new Promise((r) => setTimeout(r, 1000))]);
 
   // Still connected a moment after completion if it was not seen yet.

@@ -406,6 +406,7 @@ restart_cell() {
   # Connected once, then a gathering round: the CLI's agent took a restart.
   regather=$(sed -n '/\[pc-state\] .* -> connected/,$p' "$EVID/$cell-send.err" | grep -c '\[ice-gathering\] state=gathering')
   builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
+  note "$(grep -oh 'longest silence after the first restart: [0-9]* ms' "$EVID/$cell-browser.log" | tail -1)"
   note "restart offers the CLI held until its gathering finished: $(grep -c 'held a renegotiation offer' "$EVID/$cell-send.err")"
   note "forced restarts=$forced prober restarts=$probed CLI gathering rounds after connect=$regather link builds=$builds"
   if [ "$builds" -eq 1 ]; then ok "$cell: the restarts were absorbed in place (one link build, no rebuild)"
