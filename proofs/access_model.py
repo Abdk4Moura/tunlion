@@ -1481,8 +1481,10 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                     return f"KEYJOIN violated: {d} is a member without a redemption ground truth accepts [scenario {i} step {step}]"
             # KEYDECL and OWNERDEV, from the raw declarations: a live rank-1
             # key is held where a declaration by another key that counts names
-            # it, and every owner device is named so
-            counts = lambda sg: sg == "OWNER" or sg in e.r2 or e.cred_ok(sg)
+            # it (rank 2, or a rank-1 key live against the cuts: as on main, a
+            # key a removed key added is not cut by that removal), and every
+            # owner device is named so
+            counts = lambda sg: sg == "OWNER" or sg in e.r2 or e.r1_live(sg, e.cut)
             named = {}
             for o in e.objs:
                 if o[0] in ("genesis", "cred_add") and o[2] == "device" and o[-1] != o[1] and counts(o[-1]):
@@ -1673,6 +1675,10 @@ def keydecl_check():
             ("two-adders-cut", [add, own, ("cred_add", "okZ", "device", "x1", "okmac"), ("freeze", "mac", g),
                                 ("freeze", "phone", g)], False, False),
             ("adder-cut", [add, own, ("freeze", "phone", g)], False, False),
+            # as on main, removing the key that added it does not cut it (its
+            # device being cut does); full-sample scenario 238 at 6132c1dc3
+            ("adder-removed", [("cred_rm", "okphone", g), add, own], True, True),
+            ("adder-removed-cut", [("cred_rm", "okphone", g), add, own, ("freeze", "x1", g)], False, True),
         ]
         for name, extra, counts, owner in cases:
             n += 1
