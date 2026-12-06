@@ -33,6 +33,33 @@ pub(crate) fn lock_test_config() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Holds TEST_CONFIG_LOCK and points TUNLION_CONFIG_DIR at a fresh, empty
+/// temp dir until dropped, so a test neither reads nor writes the config of
+/// the machine running it (its mesh name, devices, the daemon's requests).
+pub(crate) struct ScratchConfigDir {
+    previous: Option<std::ffi::OsString>,
+    dir: std::path::PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+pub(crate) fn scratch_config_dir(tag: &str) -> ScratchConfigDir {
+    let lock = lock_test_config();
+    let dir = std::env::temp_dir().join(format!("tunlion-scratch-config-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch config dir");
+    let previous = std::env::var_os("TUNLION_CONFIG_DIR");
+    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+    ScratchConfigDir { previous, dir, _lock: lock }
+}
+impl Drop for ScratchConfigDir {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(v) => unsafe { std::env::set_var("TUNLION_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 
 #[test]
 fn send_outcome_refuses_success_for_any_declined_file() {
@@ -3542,6 +3569,7 @@ fn effective_deadline_names_the_binding_clock() {
 /// add_pending_request appends and deduplicates by id.
 #[test]
 fn consent_add_pending_enqueues() {
+    let _config = scratch_config_dir("consent_add_pending_enqueues");
     let mut reqs = Vec::new();
     add_pending_request("alice", [1; 32], "shell", &mut reqs);
     assert_eq!(reqs.len(), 1);
@@ -3556,6 +3584,7 @@ fn consent_add_pending_enqueues() {
 
 #[test]
 fn consent_enqueue_skips_unidentified() {
+    let _config = scratch_config_dir("consent_enqueue_skips_unidentified");
     // The pure function enqueue_if_requestable bails on empty/<unverified>.
     // It reads from disk — test via its guard clauses: empty returns early.
     // For a pure test, verify the add_pending_request guard handles it:
@@ -3599,6 +3628,7 @@ fn consent_enqueue_dedup_same_peer_cap_pending() {
 
 #[test]
 fn consent_expiry_is_terminal() {
+    let _config = scratch_config_dir("consent_expiry_is_terminal");
     let old_ts = crate::capability::now_secs().saturating_sub(REQUEST_TTL_SECS + 1);
     let mut reqs = vec![PendingRequest {
         id: 1,
