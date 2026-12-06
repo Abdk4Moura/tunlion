@@ -1481,13 +1481,20 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                     return f"KEYJOIN violated: {d} is a member without a redemption ground truth accepts [scenario {i} step {step}]"
             # KEYDECL and OWNERDEV, from the raw declarations: a live rank-1
             # key is held where a declaration by another key that counts names
-            # it (rank 2, or a rank-1 key live against the cuts: as on main, a
-            # key a removed key added is not cut by that removal), and every
-            # owner device is named so
-            counts = lambda sg: sg == "OWNER" or sg in e.r2 or e.r1_live(sg, e.cut)
+            # it, and every owner device is named so. What counts is A2's rule,
+            # computed here on its own: rank 2, or a key some counting key
+            # declared on a device not cut (removal cuts nothing it added)
+            decls = [o for o in e.objs if o[0] in ("genesis", "cred_add") and o[2] == "device" and o[-1] != o[1]]
+            counting, grew = set(e.r2) | {"OWNER"}, True
+            while grew:
+                grew = False
+                for o in decls:
+                    if o[1] not in counting and o[-1] in counting and o[3] not in e.cut:
+                        counting.add(o[1])
+                        grew = True
             named = {}
-            for o in e.objs:
-                if o[0] in ("genesis", "cred_add") and o[2] == "device" and o[-1] != o[1] and counts(o[-1]):
+            for o in decls:
+                if o[-1] in counting:
                     named.setdefault(o[1], set()).add(o[3])
             for c in e.r1_all:
                 if e.cred_ok(c) and e.held_on(c) not in named.get(c, ()):
