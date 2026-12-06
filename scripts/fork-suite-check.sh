@@ -8,8 +8,10 @@
 #
 # REV defaults to the webrtc-ice rev pinned in the workspace Cargo.toml.
 # Honors FORK_SUITE_TEST_SECS (default 60) and FORK_SUITE_WORK (scratch dir).
-# Prints one line per crate (stock and pinned counts) and the tests that pass
-# at stock but not at the pinned rev; exits 1 if there are any.
+# Prints one line per crate (tests run and passed at stock and at the pin) and
+# the tests that pass at stock but not at the pin; exits 1 if there are any.
+# Fails closed: a pinned fork that changes files but no crate this finds, or a
+# changed crate whose suite ran no test, exits 2 "NOT EXERCISED".
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FORK=https://github.com/Abdk4Moura/webrtc
@@ -33,7 +35,7 @@ for d in $(printf '%s\n' "$changed" | cut -d/ -f1 | sort -u); do
   git -C "$SRC" cat-file -e "$REV:$d/Cargo.toml" 2>/dev/null || continue
   crates+=("$d:$(git -C "$SRC" show "$REV:$d/Cargo.toml" | sed -n 's/^name = "\(.*\)"/\1/p' | head -1)")
 done
-[ "${#crates[@]}" -gt 0 ] || { echo "the fork at $REV changes files but no crate was found: $changed"; exit 2; }
+[ "${#crates[@]}" -gt 0 ] || { echo "RESULT fork-suite NOT EXERCISED: the fork at $REV changes files but no crate was found: $changed"; exit 2; }
 
 # run_suite DIR CRATE LABEL: one result line per test, "ok NAME" or "FAIL(rc) NAME".
 run_suite() {
@@ -67,7 +69,10 @@ for entry in "${crates[@]}"; do
   run_suite "$dir" "$crate" pinned
   s_ok=$(grep -c '^ok ' "$WORK/$crate-stock.txt" || true); s_all=$(wc -l <"$WORK/$crate-stock.txt")
   p_ok=$(grep -c '^ok ' "$WORK/$crate-pinned.txt" || true); p_all=$(wc -l <"$WORK/$crate-pinned.txt")
-  echo "$crate: stock $STOCK $s_ok/$s_all, pinned ${REV:0:10} $p_ok/$p_all"
+  echo "$crate: stock $STOCK $s_ok/$s_all passed, pinned ${REV:0:10} $p_ok/$p_all passed"
+  if [ "$s_all" -eq 0 ] || [ "$p_all" -eq 0 ]; then
+    echo "RESULT fork-suite NOT EXERCISED: $crate ran no test (stock $s_all, pinned $p_all)"; exit 2
+  fi
   regressions=$(comm -12 <(sed -n 's/^ok //p' "$WORK/$crate-stock.txt" | sort) \
     <(sed -n 's/^FAIL([0-9]*) //p' "$WORK/$crate-pinned.txt" | sort))
   if [ -n "$regressions" ]; then
