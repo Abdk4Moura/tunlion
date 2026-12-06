@@ -176,6 +176,10 @@ owner-device keys rank 1.
   laptop's owner-device key, say) suspends the primary key; the primary key's
   rank-2 freeze of that laptop then ends the rank-1 freeze, and the primary key
   counts again.
+- **Holding a key makes an owner device.** A device that holds an owner key of
+  any kind (an owner-device key, or a hardware passkey made on it) is an owner
+  device: closed to shell and explicit-only by default. A server that holds a
+  hardware passkey therefore takes no shell grant; only an allowance opens it.
 
 - **Genesis.** Always the phrase. It is never removed and never added again.
 - **Adding and removing.** A credential is added only by a signer of at least

@@ -1362,7 +1362,7 @@ device's local settings or switches.
   never lapse; a rank-2 key's lapse when a rank-3 cut removes it (its removal,
   or a freeze or removal of the device holding it or of its adder), and a
   rank-1 key's when it is cut or removed, unless re-signed at a higher rank.
-  Credential changes are never batched (model: RANKS, ESCALATE, PRIMARY).
+  Credential changes are never batched (model: RANKS, ESCALATE, KIND, HELD).
 - A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and
   removals stand first and nothing lifts them; then rank 2's, which only the
   phrase lifts; a rank-2 key's freezes and removals count unless a rank-3 cut

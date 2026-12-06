@@ -3686,6 +3686,61 @@ mod tests {
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
     }
 
+    /// A device holding a hardware passkey (rank 2) is an owner device, like
+    /// one holding an owner-device key: shell into it is closed unless an
+    /// allowance opens it, whatever the grants say.
+    #[test]
+    fn a_server_holding_a_passkey_is_an_owner_device() {
+        let dir = TempDir::new("held-passkey");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
+        for o in [
+            Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
+            Object::Mesh { window: 3600, until: None },
+            Object::Enrol { device: srv, until: None },
+            Object::Enrol { device: mac, until: None },
+            Object::Grant(Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            }),
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let shell = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            Engine::new(&b.objects, &b.local, &b.world, 2500).decide(
+                &device_id(&srv),
+                &device_id(&mac),
+                &Ask::Use(AccessVerb::Shell),
+            )
+        };
+        // Control: a server with no owner key takes the shell grant.
+        assert_eq!(shell(&ps), (true, Reason::Grant));
+        let mut p256 = vec![0x02];
+        p256.extend_from_slice(&[7u8; 32]);
+        let passkey = PublicKey { alg: Alg::P256, key: p256 };
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd { cred: cred(CredKind::Passkey, passkey, Some(srv)) },
+        ))
+        .unwrap();
+        assert_eq!(shell(&ps), (false, Reason::OwnerShell), "a server holding a passkey is closed to shell");
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None },
+        ))
+        .unwrap();
+        assert_eq!(shell(&ps), (true, Reason::Exception), "an allowance opens it");
+    }
+
     /// The mesh label is the same on the owner after setup, after a restart,
     /// after a local mesh name is set, and on a member that joined with the mesh ID;
     /// none before the genesis; another mesh gets another label.
