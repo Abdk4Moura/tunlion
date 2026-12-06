@@ -67,6 +67,7 @@ function peerName(p) {
 // then one next action. Anything not recognised is shown as the hook wrote it.
 function codeFeedback(ps) {
   if (!ps) return null
+  if (ps === 'connecting') return { tone: 'wait', text: 'Connecting to the server, then checking the code…' }
   if (ps === 'pairing') return { tone: 'wait', text: 'Checking the code…' }
   if (ps === 'paired') return { tone: 'ok', text: 'Code accepted. Both sides proved they hold the same code.' }
   if (ps === 'connected') return { tone: 'ok', text: 'Code accepted. Waiting for the file.' }
@@ -77,6 +78,7 @@ function codeFeedback(ps) {
   if (/did not work|expired|already used/i.test(s)) return { tone: 'bad', text: "That code didn't work. It may be mistyped, already used (codes work once), or expired. Ask for a new one.", action: 'Enter another code' }
   if (/left before/i.test(s)) return { tone: 'bad', text: 'The other device left before you connected. Ask for a new code.', action: 'Enter another code' }
   if (/did not finish/i.test(s)) return { tone: 'bad', text: "The other device didn't finish. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
+  if (/reach the tunlion server/i.test(s)) return { tone: 'bad', text: "Couldn't reach the server, so the code was not used. Check your connection and enter it again.", action: 'Try again' }
   if (/too many attempts/i.test(s)) return { tone: 'bad', text: 'Too many tries. Wait a moment, then try again.', action: 'Try again' }
   if (/missing its number|full code|not valid/i.test(s)) return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-3141.', action: 'Try again' }
   if (/runs an? (older|newer) tunlion/i.test(s)) return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) + '. Nothing was kept.' }
@@ -957,7 +959,7 @@ export default function Tunlion(props) {
   const createCustom = (typed) => { setCustomizing(false); onGenerateCode && onGenerateCode(typed) }
 
   const scope = state.roomScope || 'auto'
-  const waiting = scope === 'code' || state.pairStatus === 'pairing' || peers.some((p) => p.status === 'connecting')
+  const waiting = scope === 'code' || state.pairStatus === 'pairing' || state.pairStatus === 'connecting' || peers.some((p) => p.status === 'connecting')
   const asks = (state.pendingKeeps || []).length + (state.pendingPakeKeep || []).length
 
   // ---- header ---------------------------------------------------------------
