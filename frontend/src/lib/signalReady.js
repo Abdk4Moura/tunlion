@@ -106,3 +106,20 @@ export function waitForSignal(gate, ms) {
 export function pairTimeoutReason(pending) {
   return pending?.claim && !pending.sent ? 'unreached' : 'timeout'
 }
+
+// Why an action bounded by a budget got no channel: 'final' when the setup
+// failed after building its channel (only a reload helps), else 'unreached'
+// (a timeout or a failed setup that a retry runs again).
+export function signalUnavailable(gate) {
+  return gate.failed && !gate.retryable ? 'final' : 'unreached'
+}
+
+// Early create clicks share one create only when they ask for the same code:
+// the key is the typed keyword, trimmed and lowercased, or null for a plain
+// "Create a code" (the UI passes the click event, not a string).
+export function createKey(keyword) {
+  return typeof keyword === 'string' ? keyword.trim().toLowerCase() : null
+}
+export function shareEarlyCreate(early, ready, keyword) {
+  return !ready && !!early && early.key === createKey(keyword)
+}

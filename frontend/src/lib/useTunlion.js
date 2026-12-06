@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
-import { signalGate, claimOnce, waitForSignal, pairTimeoutReason } from './signalReady.js'
+import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey } from './signalReady.js'
 import { createSession } from './session.js'
 import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
 import { api } from './api.js'
@@ -50,6 +50,7 @@ const UNREACHED = "couldn't reach the tunlion server, so the code was not used. 
 const NOT_RESPONDING = "the server isn't responding. Check your connection and try again."
 const SEND_FAILED = "this page couldn't send the code, so it was not used. Reload the page and enter it again."
 const SETUP_BROKEN = "this page couldn't set up its connection, so the code was not used. Reload the page and enter it again."
+const SETUP_BROKEN_ACTION = "this page couldn't set up its connection. Reload the page and try again."
 // The budget an early create or room switch waits for the channel.
 const SIGNAL_WAIT_MS = 12000
 
@@ -99,6 +100,9 @@ export function useTunlion() {
   const gateRef = useRef(null)
   if (!gateRef.current) gateRef.current = signalGate()
   const createWaitRef = useRef(null) // an early create in flight (one code per burst of clicks)
+  // What an action that got no channel within its budget says: reload when
+  // no retry can work on this page, else check the connection and try again.
+  const unavailableText = () => (signalUnavailable(gateRef.current) === 'final' ? SETUP_BROKEN_ACTION : NOT_RESPONDING)
   // The page's last away/back hint, kept so one given before the channel
   // exists is sent when it opens instead of being dropped.
   const awayWantedRef = useRef(false)
@@ -752,6 +756,7 @@ export function useTunlion() {
       setRoomScope(scope)
 
       const sig = await createSignaling(cfg)
+      if (cancelled) { sig.leave?.(); sig.suspend?.(); return } // a cleaned-up mount keeps no channel
       sigRef.current = sig
       run.built = true // from here a failure is final: a second channel would fight this one
       installTel(tabUid())
@@ -1515,7 +1520,7 @@ export function useTunlion() {
       sig = await waitForSignal(gateRef.current, SIGNAL_WAIT_MS)
       if (!sig) {
         tel('pair-create-blocked', { afterMs: Date.now() - t0, before: 'signalling' })
-        setPairStatus(NOT_RESPONDING)
+        setPairStatus(unavailableText())
         return null
       }
       setPairStatus((s) => (s === 'connecting-server' ? null : s))
@@ -1680,12 +1685,11 @@ export function useTunlion() {
   // Clicks before the channel is ready share one create, so a burst of early
   // clicks mints one code, not one per click, once it opens.
   const generateCode = useCallback((keyword) => {
-    const kw = typeof keyword === 'string' ? keyword : null // the UI passes the click event
     const early = createWaitRef.current
-    if (!gateRef.current.ready && early && early.kw === kw) return early.p
+    if (shareEarlyCreate(early, gateRef.current.ready, keyword)) return early.p
     const p = generateCodeNow(keyword)
     if (!gateRef.current.ready) {
-      const entry = { kw, p }
+      const entry = { key: createKey(keyword), p }
       createWaitRef.current = entry
       p.finally(() => { if (createWaitRef.current === entry) createWaitRef.current = null })
     }
@@ -1700,7 +1704,7 @@ export function useTunlion() {
     // create budget, showing that, and say so if it does not come.
     if (!gateRef.current.ready) {
       setPairStatus('connecting-server')
-      if (!(await waitForSignal(gateRef.current, SIGNAL_WAIT_MS))) { setPairStatus(NOT_RESPONDING); return }
+      if (!(await waitForSignal(gateRef.current, SIGNAL_WAIT_MS))) { setPairStatus(unavailableText()); return }
       setPairStatus((s) => (s === 'connecting-server' ? null : s))
     }
     const auto = await fetch(api('/api/room')).then((r) => r.json())
