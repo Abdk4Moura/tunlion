@@ -1263,6 +1263,19 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     }
 }
 
+/// This process is root: uid 0 for both the real and the effective user.
+/// Never true off Unix, where a temporary shell is not served.
+pub(crate) fn process_is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Can this build serve a temporary-access SHELL (a real interactive PTY on the
 /// host's account)? Unix builds with the PTY server only, today.
 pub fn temporary_shell_supported() -> bool {

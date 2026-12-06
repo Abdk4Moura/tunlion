@@ -73,6 +73,10 @@ pub struct AccessSpec {
     pub shell: bool,
     /// Device networking is not subnet access. Currently unavailable here.
     pub device_network: bool,
+    /// The shell runs as root: signed into the offer, so the guest is told
+    /// before accepting. Only with `shell`, and served only by a host that
+    /// opted in (`AgreementEngine::allow_root_terminal`).
+    pub shell_as_root: bool,
 }
 
 impl AccessSpec {
@@ -90,6 +94,9 @@ impl AccessSpec {
             || self.services.iter().any(|s| s.target.port() == 0 || s.target.ip().is_unspecified() || s.target.ip().is_multicast()) {
             return Err(AccessError::InvalidSpec);
         }
+        if self.shell_as_root && !self.shell {
+            return Err(AccessError::InvalidSpec);
+        }
         Ok(())
     }
 
@@ -100,6 +107,7 @@ impl AccessSpec {
             && self.services.iter().all(|s| old.services.contains(s))
             && (!self.shell || old.shell)
             && (!self.device_network || old.device_network)
+            && (!self.shell_as_root || old.shell_as_root)
     }
 }
 
@@ -343,6 +351,10 @@ pub struct AgreementEngine {
     local_peer: [u8; 32],
     /// This device's access store, asked for freezes and never switches.
     access: crate::access_store::SharedAccessStore,
+    /// The host opted in to serving the temporary terminal as root: an
+    /// operator who is root at a terminal, told so in the review. Off by
+    /// default; a root process otherwise serves no temporary shell.
+    root_terminal: std::sync::atomic::AtomicBool,
 }
 
 /// What the access engine still says about serving an agreement. The
@@ -441,7 +453,24 @@ impl AgreementEngine {
             state: Arc::new(Mutex::new(state)),
             local_peer,
             access: crate::access_store::SharedAccessStore::new(),
+            root_terminal: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Serve this host's temporary terminal as root when the host is root
+    /// (see `root_terminal`). The host calls it only for an operator who is
+    /// root at a terminal and was shown "as root" in the review.
+    pub fn allow_root_terminal(&self) {
+        self.root_terminal.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// An offer or revision that says its shell is root's comes only from a
+    /// host that opted in: no other host signs "as root".
+    fn check_root(&self, spec: &AccessSpec) -> Result<(), AccessError> {
+        if spec.shell_as_root && !self.root_terminal.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(AccessError::Unsupported);
+        }
+        Ok(())
     }
 
     /// Refuse before admission when the engine refuses the peer or verb.
@@ -478,6 +507,7 @@ impl AgreementEngine {
     fn offer_with_id(&self, peer: ProvenPeer, label: &str, spec: AccessSpec, lifetime: Lifetime,
         claim_expires_at: u64, now: u64, bound_id: Option<String>) -> Result<AgreementSnapshot, AccessError> {
         spec.validate()?;
+        self.check_root(&spec)?;
         if peer.0 == self.local_peer { return Err(AccessError::WrongPeer); }
         if lifetime.expired(now) || claim_expires_at <= now { return Err(AccessError::Expired); }
         let mut random = [0; 32];
@@ -550,6 +580,7 @@ impl AgreementEngine {
     pub fn revise(&self, id: &str, expected_revision: u64, spec: AccessSpec, lifetime: Lifetime, now: u64)
         -> Result<AgreementSnapshot, AccessError> {
         spec.validate()?;
+        self.check_root(&spec)?;
         if lifetime.expired(now) { return Err(AccessError::Expired); }
         let mut state = self.state.lock().map_err(|_| AccessError::Poisoned)?;
         state.expire(now);
@@ -557,7 +588,9 @@ impl AgreementEngine {
         check_revision(&a.snapshot, expected_revision)?;
         let narrowed = spec.is_subset_of(&a.snapshot.spec) && lifetime.no_longer_than(a.snapshot.lifetime);
         a.operations.retain(|op| {
-            let keep = narrowed && lifetime == a.snapshot.lifetime && op.resource.retained_by(&spec) && !op.cancel.is_cancelled();
+            // A shell whose account changes (root dropped) is not the one kept.
+            let same_account = op.resource != ResourceAccess::Shell || spec.shell_as_root == a.snapshot.spec.shell_as_root;
+            let keep = narrowed && lifetime == a.snapshot.lifetime && op.resource.retained_by(&spec) && same_account && !op.cancel.is_cancelled();
             if !keep { op.cancel.cancel(); }
             keep
         });
@@ -651,6 +684,27 @@ impl AgreementEngine {
         let cancel = Cancellation::default();
         a.operations.push(Operation { resource: ResourceAccess::Shell, cancel: cancel.clone() });
         Ok((cancel, a.snapshot.lifetime))
+    }
+
+    /// The account an agreement's PTY runs as: root only when `revision`, the
+    /// accepted one in force, says so on a host that opted in; otherwise the
+    /// process's own non-root account (`resolve` refuses root).
+    #[cfg(all(unix, feature = "dispatch"))]
+    fn pty_account(&self, id: &str, revision: u64)
+        -> Result<crate::shell::standard_account::StandardLocalAccount, crate::shell::standard_account::ShellAccountError> {
+        use crate::shell::standard_account::StandardLocalAccount;
+        if self.root_terminal_for(id, revision) { StandardLocalAccount::resolve_allowing_root() } else { StandardLocalAccount::resolve() }
+    }
+
+    /// Whether `revision`, still the accepted one in force, says its shell is
+    /// root's (and this host opted in): only then is a root account served.
+    fn root_terminal_for(&self, id: &str, revision: u64) -> bool {
+        self.root_terminal.load(std::sync::atomic::Ordering::Acquire)
+            && self.state.lock().ok()
+                .and_then(|s| s.agreements.get(id).map(|a| a.snapshot.state == AgreementState::Active
+                    && a.snapshot.revision == revision && a.snapshot.accepted_revision == Some(revision)
+                    && a.snapshot.spec.shell_as_root))
+                .unwrap_or(false)
     }
 
     /// Serve one agreement-scoped shell-class exec over the EXISTING L2 Mux and
@@ -793,7 +847,7 @@ impl AgreementEngine {
         #[cfg(unix)]
         {
             use crate::recv::servers::shell::attach_pty;
-            use crate::shell::standard_account::{ShellAccountError, StandardLocalAccount};
+            use crate::shell::standard_account::ShellAccountError;
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now = host.now_secs();
@@ -802,7 +856,7 @@ impl AgreementEngine {
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
             let _finish = Finish(cancel.clone());
-            let account = StandardLocalAccount::resolve().map_err(|error| match error {
+            let account = self.pty_account(id, revision).map_err(|error| match error {
                 ShellAccountError::Unsupported => AccessError::Unsupported,
                 ShellAccountError::IdentityChanged => AccessError::Ended,
                 ShellAccountError::PrivilegedService | ShellAccountError::Unavailable
@@ -1229,6 +1283,19 @@ mod tests {
     fn peer(key: &Ed25519KeyPair) -> ProvenPeer {
         ProvenPeer(key.public_key().as_ref().try_into().unwrap(), None)
     }
+    #[test]
+    fn a_root_shell_needs_a_shell_and_is_a_widening() {
+        let mut s = AccessSpec { shell: true, ..AccessSpec::default() };
+        assert!(s.validate().is_ok());
+        let plain = s.clone();
+        s.shell_as_root = true;
+        assert!(s.validate().is_ok());
+        assert!(!s.is_subset_of(&plain), "adding root is a widening, accepted again");
+        assert!(plain.is_subset_of(&s), "dropping root is a narrowing");
+        s.shell = false;
+        assert_eq!(s.validate(), Err(AccessError::InvalidSpec));
+    }
+
     fn spec() -> AccessSpec {
         // `AccessSpec::validate` requires absolute paths; a bare `/docs` is not
         // absolute on Windows, so the fixture uses the platform's root spelling.
@@ -1245,7 +1312,7 @@ mod tests {
             services: vec![
                 ServiceAccess { id: "web".into(), target: "127.0.0.1:8080".parse().unwrap(), protocol: ServiceProtocol::Tcp },
                 ServiceAccess { id: "dns".into(), target: "127.0.0.1:5353".parse().unwrap(), protocol: ServiceProtocol::Udp },
-            ], shell: true, device_network: false,
+            ], shell: true, device_network: false, shell_as_root: false,
         }
     }
     fn engine() -> AgreementEngine { AgreementEngine::new([7; 32], Vec::new()) }
@@ -1326,6 +1393,63 @@ mod tests {
         assert_eq!(e.admit_shell(&s.id, 1, p, 10).err(), Some(AccessError::StaleRevision));
         e.end(&s.id, 10).unwrap();
         assert_eq!(e.admit_shell(&s.id, 2, p, 10).err(), Some(AccessError::Ended));
+    }
+
+    #[test]
+    fn root_is_signed_only_by_a_host_that_opted_in_and_adding_it_needs_a_fresh_accept() {
+        let k = key(); let p = peer(&k);
+        let mut root = spec(); root.shell_as_root = true;
+        // A host that did not opt in signs no "as root", first or revised.
+        let plain = engine();
+        assert_eq!(plain.offer(p, "guest", root.clone(), Lifetime::UntilEnded, 20, 10).err(), Some(AccessError::Unsupported));
+        let s = offer(&plain, p);
+        assert_eq!(plain.revise(&s.id, 1, root.clone(), Lifetime::UntilEnded, 10).err(), Some(AccessError::Unsupported));
+        // A host that opted in: root added to an active shell is a widening.
+        let e = engine(); e.allow_root_terminal();
+        let s = offer(&e, p);
+        accept(&e, &s, &k, 10);
+        let (cancel, _) = e.admit_shell(&s.id, 1, p, 10).unwrap();
+        let revised = e.revise(&s.id, 1, root.clone(), Lifetime::UntilEnded, 10).unwrap();
+        assert_eq!((revised.state, revised.accepted_revision), (AgreementState::Offered, None), "adding root waits for a fresh Accept");
+        assert!(cancel.is_cancelled(), "the non-root shell ends when root is added");
+        assert_eq!(e.admit_shell(&s.id, 2, p, 10).err(), Some(AccessError::NotAccepted));
+        assert!(!e.root_terminal_for(&s.id, 2), "root is not served before the fresh Accept");
+        let active = accept(&e, &revised, &k, 10);
+        assert_eq!(active.accepted_revision, Some(2));
+        assert!(e.root_terminal_for(&s.id, 2), "the accepted revision says root");
+        let (root_shell, _) = e.admit_shell(&s.id, 2, p, 10).unwrap();
+        // Dropping root again is a narrowing: in force without a new Accept,
+        // and the root shell that was running ends.
+        let back = e.revise(&s.id, 2, spec(), Lifetime::UntilEnded, 10).unwrap();
+        assert_eq!(back.accepted_revision, Some(3));
+        assert!(!e.root_terminal_for(&s.id, 3) && !e.root_terminal_for(&s.id, 2));
+        assert!(root_shell.is_cancelled(), "the root shell does not outlive root being dropped");
+    }
+
+    #[cfg(all(unix, feature = "dispatch"))]
+    #[test]
+    fn the_pty_account_allows_root_only_for_a_root_agreement_on_an_opted_in_host() {
+        let k = key(); let p = peer(&k);
+        let mut root = spec(); root.shell_as_root = true;
+        let is_root = unsafe { libc::getuid() == 0 && libc::geteuid() == 0 };
+        // A plain agreement, opted-in host or not: the non-root account, so a
+        // root process is refused rather than served root.
+        for opted_in in [false, true] {
+            let e = engine(); if opted_in { e.allow_root_terminal(); }
+            let s = offer(&e, p); accept(&e, &s, &k, 10);
+            match e.pty_account(&s.id, 1) {
+                Ok(account) => assert!(!is_root && !account.allows_root(), "a plain agreement never resolves root (opted in {opted_in})"),
+                Err(error) => assert!(is_root && error == crate::shell::standard_account::ShellAccountError::PrivilegedService, "{error:?}"),
+            }
+        }
+        // A root agreement, accepted, on an opted-in host: root is allowed.
+        let e = engine(); e.allow_root_terminal();
+        let s = e.offer(p, "guest", root, Lifetime::UntilEnded, 20, 10).unwrap();
+        accept(&e, &s, &k, 10);
+        let account = e.pty_account(&s.id, 1).unwrap();
+        assert!(account.allows_root(), "the accepted root agreement resolves allowing root");
+        // A stale revision of it does not.
+        if let Ok(account) = e.pty_account(&s.id, 2) { assert!(!account.allows_root()); }
     }
 
     #[cfg(all(unix, feature = "exec-server"))]
