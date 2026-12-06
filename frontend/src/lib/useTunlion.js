@@ -48,7 +48,8 @@ const colorFor = (seed) => `hsl(${hueFor(seed)} 70% 55%)`
 // What a person sees when an action of theirs could not reach the server.
 const UNREACHED = "couldn't reach the tunlion server, so the code was not used. Check your connection and enter it again"
 const NOT_RESPONDING = "the server isn't responding. Check your connection and try again."
-const SEND_FAILED = "this page couldn't send the code, so it was not used. Reload the page and enter it again"
+const SEND_FAILED = "this page couldn't send the code, so it was not used. Reload the page and enter it again."
+const SETUP_BROKEN = "this page couldn't set up its connection, so the code was not used. Reload the page and enter it again."
 // The budget an early create or room switch waits for the channel.
 const SIGNAL_WAIT_MS = 12000
 
@@ -722,7 +723,7 @@ export function useTunlion() {
     } catch {}
     // Re-runnable: a failed setup is run again when the person retries (a
     // fresh latch per run, see signalGate), never on its own.
-    const setup = async () => {
+    const setup = async (run) => {
       // Auto room ('people near you' via shared network) unless the URL pins one.
       // Both requests go out together: the room does not depend on the config,
       // and in series they cost one extra round trip before the socket opens.
@@ -752,6 +753,7 @@ export function useTunlion() {
 
       const sig = await createSignaling(cfg)
       sigRef.current = sig
+      run.built = true // from here a failure is final: a second channel would fight this one
       installTel(tabUid())
       linkdiag.installEnv() // link-diagnostics: env/network taps (vis, online, conn, pagehide)
       const myName = myNameRef.current || loadDeviceName()
@@ -1084,7 +1086,8 @@ export function useTunlion() {
       subscribeKnown()
     }
     const runSetup = () => {
-      setup().catch((e) => {
+      const run = { built: false } // per run: a remount's stale sigRef must not count
+      setup(run).catch((e) => {
         if (cancelled) return // a cleaned-up mount's failure is not this page's
         // /api/config or /api/room failed: no channel on this run. Anything
         // waiting for it is told so instead of waiting in silence.
@@ -1092,7 +1095,7 @@ export function useTunlion() {
         tel('signalling-setup-failed', {})
         // Only a run that failed before building its channel can be re-run;
         // a second channel on this page would fight the first.
-        if (sigRef.current) gateRef.current.setSetup(null)
+        if (run.built) gateRef.current.setSetup(null)
         gateRef.current.setupFailed(e)
       })
     }
@@ -1423,6 +1426,7 @@ export function useTunlion() {
     }).then((outcome) => {
       if (pendingPakeRef.current !== attempt) return
       if (outcome === 'unreached') failPairing(UNREACHED, 'no-signalling')
+      else if (outcome === 'final') failPairing(SETUP_BROKEN, 'setup-broken')
       else if (outcome === 'send-failed') failPairing(SEND_FAILED, 'send-failed')
     })
   }, [failPairing])
@@ -1676,11 +1680,14 @@ export function useTunlion() {
   // Clicks before the channel is ready share one create, so a burst of early
   // clicks mints one code, not one per click, once it opens.
   const generateCode = useCallback((keyword) => {
-    if (!gateRef.current.ready && createWaitRef.current) return createWaitRef.current
+    const kw = typeof keyword === 'string' ? keyword : null // the UI passes the click event
+    const early = createWaitRef.current
+    if (!gateRef.current.ready && early && early.kw === kw) return early.p
     const p = generateCodeNow(keyword)
     if (!gateRef.current.ready) {
-      createWaitRef.current = p
-      p.finally(() => { if (createWaitRef.current === p) createWaitRef.current = null })
+      const entry = { kw, p }
+      createWaitRef.current = entry
+      p.finally(() => { if (createWaitRef.current === entry) createWaitRef.current = null })
     }
     return p
   }, [generateCodeNow])

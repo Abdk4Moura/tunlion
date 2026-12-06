@@ -112,6 +112,8 @@ jobs:
         run: node frontend/tests/temporary-access.spec.cjs
 
       - name: known-device (gate 16)
+        # Runs even when E1/E2 above failed: they gate the job, not gate 16.
+        if: ${{ !cancelled() }}
         env:
           TUNLION_TEST_VENV: python3
         run: bash cli/tests/known-device-gates.sh

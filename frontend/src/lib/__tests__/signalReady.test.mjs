@@ -80,7 +80,7 @@ if (mod) {
     const gate = signalGate()
     gate.setupFailed(new Error('x'))
     const a = { nameplate: '5555', claim: true }; current = a
-    check('no re-runnable setup: the claim is unreached', (await claimOnce(gate, a, opts(a, []))) === 'unreached')
+    check('no re-runnable setup: the claim is final (reload), not a retry', (await claimOnce(gate, a, opts(a, []))) === 'final' && !gate.retryable)
   }
   // A send that throws is told apart from an unreachable server.
   {
@@ -140,6 +140,8 @@ if (mod) {
   check('the welcome opens the gate', /gateRef\.current\.opened\(sig\)/.test(src))
   check('a setup failure is ignored for a cleaned-up mount, then fails the gate', /if \(cancelled\) return[^\n]*\n[\s\S]{0,600}gateRef\.current\.setupFailed\(e\)/.test(src))
   check('the setup is re-runnable through the gate', /gateRef\.current\.setSetup\(runSetup\)/.test(src))
+  check('a failure after the run built its channel is final, judged per run', /if \(run\.built\) gateRef\.current\.setSetup\(null\)/.test(src) && /run\.built = true/.test(src))
+  check('a final failure says to reload', /outcome === 'final'\) failPairing\(SETUP_BROKEN/.test(src))
   check('cleanup resets the gate', /gateRef\.current\.reset\(\)/.test(src))
   check('the pair timeout uses the queued reason', /pairTimeoutReason\(pendingPakeRef\.current\)/.test(src))
   check('create and room switch wait within a budget', (src.match(/waitForSignal\(gateRef\.current, SIGNAL_WAIT_MS\)/g) || []).length === 2)

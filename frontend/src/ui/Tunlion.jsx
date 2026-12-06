@@ -81,6 +81,7 @@ function codeFeedback(ps) {
   if (/did not finish/i.test(s)) return { tone: 'bad', text: "The other device didn't finish. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
   // Try again re-sends the same code: the hook sets the connection up again first.
   if (/reach the tunlion server/i.test(s)) return { tone: 'bad', text: "Couldn't reach the server, so the code was not used. Check your connection, then try again.", action: 'Try again', resubmit: true }
+  if (/reload the page/i.test(s)) return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1), action: 'Reload the page', reload: true }
   if (/too many attempts/i.test(s)) return { tone: 'bad', text: 'Too many tries. Wait a moment, then try again.', action: 'Try again' }
   if (/missing its number|full code|not valid/i.test(s)) return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-3141.', action: 'Try again' }
   if (/runs an? (older|newer) tunlion/i.test(s)) return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) + '. Nothing was kept.' }
@@ -456,6 +457,7 @@ function CodeBox({ state, onPairWithCode, onReceiveWithCode, initialCode, openEn
   const invalid = fb && fb.tone === 'bad'
   const retry = () => {
     if (fb && fb.resubmit) { submit(); return }
+    if (fb && fb.reload) { try { window.location.reload() } catch (e) {} ; return }
     if (fb && fb.action === 'Enter another code') setCode('')
     setSubmitted(false)
     try { inputRef.current && inputRef.current.focus() } catch (e) {}
