@@ -1444,8 +1444,8 @@ say "22: exit codes from the blind automation run: usage is 2, an offline known 
 # Each of these exited 1 before. Usage (2): a missing local file for `send`
 # (and its --json names the local file, not the peer), non-interactive `init`
 # without --recovery-file/--yes, `add <name> --for <name>`, `setup
-# --window-secs 0` (this arm was `grant` with an unknown capability until the
-# access redesign removed `grant`). Offline (6): `send --to` a known device whose daemon is
+# --window-secs 0`, and `grant` with an unknown verb (checked before any
+# state, so on any device). Offline (6): `send --to` a known device whose daemon is
 # not running answers after the short offline wait, not the 60 s timeout.
 D22="$WORK/g22-cfg"; rm -rf "$D22"; mkdir -p "$D22"
 TUNLION_CONFIG_DIR="$D22" "$BIN" --server "$SERVER" send "$WORK/g22-no-such-file" --to nobody >"$WORK/g22-send.out" 2>"$WORK/g22-send.err"; R22S=$?
@@ -1459,7 +1459,8 @@ print('ok' if v['ok'] is False and e['code']=='usage' and e['exit']==2 and 'g22-
 D22I="$WORK/g22-init"; rm -rf "$D22I"
 TUNLION_CONFIG_DIR="$D22I" "$BIN" init --no-interactive --name g22 </dev/null >"$WORK/g22-init.log" 2>&1; R22I=$?
 TUNLION_CONFIG_DIR="$D22" "$BIN" add g22a --for g22b </dev/null >"$WORK/g22-add.log" 2>&1; R22A=$?
-TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-grant.log" 2>&1; R22G=$?
+TUNLION_CONFIG_DIR="$D22" "$BIN" setup --window-secs 0 >"$WORK/g22-setup.log" 2>&1; R22W=$?
+TUNLION_CONFIG_DIR="$D22" "$BIN" grant g22peer nosuchcap >"$WORK/g22-grant.log" 2>&1; R22G=$?
 # A known device that never comes online. The secret only names its channel.
 printf '[{"name":"g22off","secret":"%s"}]' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$D22/devices.json"
 T22=$(date +%s)
@@ -1468,13 +1469,14 @@ E22=$(( $(date +%s) - T22 ))
 if [ $R22S -eq 2 ] && [ $R22SJ -eq 2 ] && [ "$J22" = ok ] \
    && [ $R22I -eq 2 ] && grep -q "non-interactive init needs" "$WORK/g22-init.log" \
    && [ $R22A -eq 2 ] && grep -q "named the invitee twice" "$WORK/g22-add.log" \
-   && [ $R22G -eq 2 ] && grep -q "window-secs must be greater than zero" "$WORK/g22-grant.log" \
+   && [ $R22W -eq 2 ] && grep -q "window-secs must be greater than zero" "$WORK/g22-setup.log" \
+   && [ $R22G -eq 2 ] && grep -q "unknown verb 'nosuchcap'" "$WORK/g22-grant.log" \
    && [ $R22O -eq 6 ] && grep -q "is offline" "$WORK/g22-off.err" && [ "$E22" -lt 40 ]; then
-  ok "exit codes: send missing file / init / add twice / a bad setup argument are usage (2), send to an offline known device is 6 in ${E22}s"
+  ok "exit codes: send missing file / init / add twice / a bad setup argument / grant with an unknown verb are usage (2), send to an offline known device is 6 in ${E22}s"
 else
   bad "exit-codes-blind-run"
-  echo "  rc: send-missing=$R22S json=$R22SJ/$J22 init=$R22I add-twice=$R22A grant=$R22G offline=$R22O in ${E22}s"
-  tail -n 3 "$WORK/g22-send.err" "$WORK/g22-sendj.out" "$WORK/g22-init.log" "$WORK/g22-add.log" "$WORK/g22-grant.log" "$WORK/g22-off.err"
+  echo "  rc: send-missing=$R22S json=$R22SJ/$J22 init=$R22I add-twice=$R22A setup=$R22W grant=$R22G offline=$R22O in ${E22}s"
+  tail -n 3 "$WORK/g22-send.err" "$WORK/g22-sendj.out" "$WORK/g22-init.log" "$WORK/g22-add.log" "$WORK/g22-setup.log" "$WORK/g22-grant.log" "$WORK/g22-off.err"
 fi
 fi  # want 22
 

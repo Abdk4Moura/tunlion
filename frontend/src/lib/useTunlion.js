@@ -31,7 +31,7 @@ import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
 import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js'
-import { TemporaryGuest, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
+import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
 import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
@@ -1227,10 +1227,13 @@ export function useTunlion() {
       onChange: (view) => {
         setTemporaryAccess({ peerId, name, ...view })
         updatePeer(peerId, { temporary: view.phase, shell: view.phase === 'active' && view.shell })
+        // A terminal stays open only while the agreement is active AND its
+        // scope has the shell: a narrowing that removed it, or a revision
+        // under review, closes it.
+        if (terminalMustClose(view)) link.closePty()
         if (view.phase === 'ended') {
-          // Close the terminal stream and stop the clock. The host closes
-          // the link when its side of the end exchange finishes.
-          link.closePty()
+          // Stop the clock. The host closes the link when its side of the
+          // end exchange finishes.
           clearInterval(temporaryTickRef.current)
           temporaryTickRef.current = null
         }

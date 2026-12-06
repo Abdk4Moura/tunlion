@@ -13,7 +13,8 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill dashboard requests setup owner pending key keys`. Other commands refuse
+   set reach send receive sync doctor addr devices skill dashboard requests setup owner pending key keys
+   grant grants revoke never enrol freeze unfreeze remove history`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
    `ok` is true exactly when the exit code is 0, and a failure is one object:
@@ -37,7 +38,7 @@ the exit codes that command can return.
 | 1 | `error` | other error | report the message; do not retry |
 | 2 | `usage`, `corrupt_state` | bad flags, local file problem, corrupt state file | fix the command; for `corrupt_state` report the named file, do not delete it |
 | 3 | `unknown_device` | no paired device by that name | run `tunlion devices --json`, pick an exact name or ask the user |
-| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant from the device's owner (owner proof, `tunlion pending add grant`<!--names-->) |
+| 4 | `denied` | the peer, a capability, or the system refused | stop and tell the user; it needs a grant on that device (`tunlion grant <device> <verb>` run there, naming this device; or with owner proof, `--on` that device) |
 | 5 | `still_relayed` | `reach --until-direct` timed out on a relay | the link works; report that it is relayed |
 | 6 | `unreachable` | peer offline or did not answer in time | retry once after `tunlion reach <device> --json`; if still 6, tell the user the device looks offline |
 | 7 | `network` | cannot reach the tunlion server | check this machine's internet; stop |
@@ -48,6 +49,7 @@ the exit codes that command can return.
 | 12 | `local_resource` | disk, quota, open files or memory ran out here | stop and report |
 | 13 | `tls_certificate` | the tunlion server's TLS certificate was not trusted (a TLS-inspecting proxy, or a missing CA) | stop; tell the user to set `SSL_CERT_FILE` to their CA bundle |
 | 16 | | `up` (no `--detach`): a daemon already runs here; nothing was started | it is up: carry on (`tunlion status --json` shows it) |
+| 17 | `queued` | `grant`, `revoke`, `never`, `enrol`, `freeze`, `unfreeze`, `remove`: queued for owner proof, not signed (`"queued": true`) | tell the user to run `tunlion pending confirm`; never sign for them |
 | 126 / 127 | | `exec`: remote command not executable / not on PATH | fix the command name or path |
 | 130 / 143 | | interrupted / terminated | report; do not retry automatically |
 | 141 | | output closed early (`| head`) | expected for piped reads |
@@ -109,12 +111,30 @@ Never enroll someone else's or a borrowed machine as the user's own device just
 to avoid a refusal. Invitation ceilings cannot be widened by a later grant.
 
 What any device may do on another is decided by one access engine on the
-receiving device, from signed objects it holds: an owner-signed grant (made
-with owner proof, `tunlion pending add grant`<!--names--> then `tunlion pending confirm`),
-a grant the device signed itself, and freezes and removals. A pairing or a
-user id grants nothing by itself. A device with no access store (no
-`tunlion setup`, not joined to a mesh) refuses every daemon open. Do not add
-grants to bypass a denial; tell the user.
+receiving device, from signed objects it holds: grants (signed by the target
+device itself, or with owner proof), revokes, nevers, freezes and removals. A
+pairing or a user id grants nothing by itself. A device with no access store
+(no `tunlion setup`, not joined to a mesh) refuses every daemon open.
+
+```bash
+tunlion grant laptop shell                      # on this device: it signs, no owner proof
+tunlion grant group:laptops shell --on group:servers --json   # owner proof: queued
+tunlion grants --json                           # names for revoke
+tunlion revoke <name> --json
+tunlion never pop-os shell                      # this device: local switch; another: owner proof, on only
+tunlion freeze <device> --json                  # queued; a person confirms
+tunlion remove <device> --json                  # lists what it added, with keep defaults
+tunlion history <device> --json                 # verified against its hash chain
+```
+
+A change on this device (a grant on it, a revoke of one, its own never) is
+signed by the device at once. Anything else needs owner proof: with `--json`,
+`--yes` or no terminal it is only queued, and you must tell the user to run
+`tunlion pending confirm`. Never pass a phrase or assertion to get around that.
+`freeze`, `unfreeze` and `remove` without a terminal take a device's full key
+or a name the user gave it, not a key prefix.
+Do not add grants to bypass a denial; tell the user. A never switch wins over
+every grant.
 
 ### Check what is available
 
@@ -242,8 +262,8 @@ try to pair silently.
 Grants are signed objects. With owner proof:
 
 ```bash
-tunlion pending add grant --from device:<hex> --verb shell --target device:<hex> --json
-tunlion pending confirm --phrase-file - --yes --json   # the phrase on stdin
+tunlion grant <device-key> shell --on <device-key> --json   # queued for owner proof
+tunlion pending confirm   # a person confirms; never sign for them
 ```
 
 Withdrawing an invitation stops future claims, not devices already enrolled.

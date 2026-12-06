@@ -428,6 +428,7 @@ X1, X1_PUB = key(13)
 CI1, CI1_PUB = key(14)
 ANA, ANA_PUB = key(20)
 _, BOB_OWNER_PUB = key(30)
+_, SPARE_PUB = key(40)     # named only by the second batch
 KEY_ID = bytes.fromhex("0102030405060708")
 KEY_SECRET = bytes(range(16))
 AK, AK_PUB = None, None
@@ -496,6 +497,19 @@ def samples():
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
                                      ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
+    # A second batch by the same signer. It carries the first batch's grant
+    # again (the same signed value, so the same name), and a grant and a
+    # freeze for a device nothing else uses, which its revoke and unfreeze
+    # name by item name. No other vector's outcome changes.
+    bgrant = {"from": ["group", "laptops"], "verb": ["files"], "target": ["device", POP_PUB]}
+    sgrant = {"from": ["device", SPARE_PUB], "verb": ["files"], "target": ["device", POP_PUB]}
+    sfreeze = {"device": SPARE_PUB}
+    add("batch-names-items", "batch", {"items": [
+        ["grant", POP_PUB, bgrant],
+        ["grant", MAC_PUB, sgrant],
+        ["revoke", MAC_PUB, {"grant": obj_hash("grant", sgrant, ed(P[1]))}],
+        ["freeze", MAC_PUB, sfreeze],
+        ["unfreeze", MAC_PUB, {"freeze": obj_hash("freeze", sfreeze, ed(P[1]))}]]}, P)
     rq = add("request", "request", {"grant": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                               "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 4 * DAY},
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
@@ -601,6 +615,15 @@ def build():
             assert e.reason == r["reason"], (r["name"], e.reason)
     hashes = [bytes.fromhex(o["hash"]) for o in objs]
     hist = [o for o in objs if o["kind"] == "history"]
+    # A batch item's name: the hash it would have signed on its own by the
+    # batch's signer. Revoke and Unfreeze name batch items by it.
+    item_names = []
+    for o in objs:
+        env = dec(bytes.fromhex(o["bytes"]))[0]
+        if env["kind"] == "batch":
+            for i, (kind, _queued_by, body) in enumerate(env["body"]["items"]):
+                item_names.append({"batch": o["name"], "index": i, "kind": kind,
+                                   "name": obj_hash(kind, body, env["signer"]).hex()})
     return {
         "generator": "proofs/object_vectors.py",
         "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18",
@@ -613,6 +636,7 @@ def build():
         "objects": objs,
         "refusals": refs,
         "history_heads": [{"len": i + 1, "hash": h["hash"]} for i, h in enumerate(hist)],
+        "item_names": item_names,
         "set_fingerprint": set_fingerprint(hashes).hex(),
         "buckets": [b.hex() for b in buckets(hashes)],
     }

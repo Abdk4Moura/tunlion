@@ -107,6 +107,8 @@ pub struct Engine<'a> {
     frozen: BTreeSet<Id>,
     removed: BTreeSet<Id>,
     cut: BTreeSet<Id>,
+    /// Cut for good: frozen with the phrase, or removed at rank 2 or 3.
+    final_cut: BTreeSet<Id>,
     revoked: Vec<Grant>,
     revoked_allowances: Vec<Allowance>,
     mesh_until: Time,
@@ -139,6 +141,7 @@ impl<'a> Engine<'a> {
             frozen: BTreeSet::new(),
             removed: BTreeSet::new(),
             cut: BTreeSet::new(),
+            final_cut: BTreeSet::new(),
             revoked: Vec::new(),
             revoked_allowances: Vec::new(),
             mesh_until: 0,
@@ -338,6 +341,7 @@ impl<'a> Engine<'a> {
         let frozen: BTreeSet<Id> = f3.iter().chain(&f2).chain(&f1).cloned().collect();
         let removed: BTreeSet<Id> = rem3.iter().chain(&rem2).chain(&rem1).cloned().collect();
         self.cut = frozen.union(&removed).cloned().collect();
+        self.final_cut = f3.iter().chain(&rem3).chain(&rem2).cloned().collect();
         self.frozen = frozen;
         self.removed = removed;
         self.gone = gone2.union(&gone1).cloned().collect();
@@ -361,6 +365,13 @@ impl<'a> Engine<'a> {
 
     pub fn is_frozen(&self, d: &str) -> bool {
         self.frozen.contains(d)
+    }
+
+    /// Cut for good: frozen with the phrase (nothing lifts that), or removed
+    /// at rank 2 or 3. A device frozen with a passkey is not: the phrase lifts
+    /// that freeze.
+    pub fn is_cut_final(&self, d: &str) -> bool {
+        self.final_cut.contains(d)
     }
 
     /// An allowance is revoked by the device it opens or any live owner
@@ -598,7 +609,9 @@ impl<'a> Engine<'a> {
         linked.then_some(Inside::Linked)
     }
 
-    fn intro_until(&self, t: &str, s: &str) -> Time {
+    /// Until when `t` holds a live introduction of `s` (its own pair, or a
+    /// linked mesh); 0 when none.
+    pub fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
             let Object::Pair(Pair { target, subject, until, signer, .. }) = o else { continue };
@@ -807,7 +820,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    /// Whether a counting revoke names `g`.
+    pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 
