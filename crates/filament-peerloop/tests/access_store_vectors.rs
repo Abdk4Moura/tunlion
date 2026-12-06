@@ -70,7 +70,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     local_pop.last_heard = now + 100;
     local_pop.explicit_only = Some(false);
 
-    // Base 36-vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
+    // Base vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
     let base_bridge = bridge_store(
         &base_store,
         Some(&pop),
@@ -99,7 +99,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     assert_eq!(
         eng_base.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
         (false, Reason::Freeze),
-        "rank-2 phrase freeze on MAC cannot be undone by unfreeze"
+        "the phrase's (rank-3) freeze on MAC cannot be undone by unfreeze"
     );
     assert_eq!(
         eng_base.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
@@ -379,25 +379,25 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-fn model_credential(name: &str, rank: u8) -> Credential {
+/// The model's credential by name. Its kind (and so its rank) follows the
+/// name, as the model's `kind_rank` does, never the rank a tuple states:
+/// `phrase`, passkeys `pk...` (`pkmac` and `pkphone` held on their devices,
+/// which decides liveness only), owner-device keys `ok...`.
+fn model_credential(name: &str) -> Credential {
     let (key, _) = model_signer(name);
     let kind = if name == "phrase" {
         CredKind::Phrase
-    } else if rank == 2 {
+    } else if name.starts_with("pk") {
         CredKind::Passkey
     } else {
         CredKind::Device
     };
-    let held_on = if kind == CredKind::Device {
-        let dev_name = match name {
-            "okmac" => "mac",
-            "okphone" => "phone",
-            "okT" => "eve",
-            other => other,
-        };
-        Some(model_device_key(dev_name))
-    } else {
-        None
+    let held_on = match name {
+        "okmac" | "pkmac" => Some(model_device_key("mac")),
+        "okphone" | "pkphone" => Some(model_device_key("phone")),
+        "okT" => Some(model_device_key("eve")),
+        _ if kind == CredKind::Device => Some(model_device_key(name)),
+        _ => None,
     };
     Credential { kind, key, label: name.to_string(), held_on }
 }
@@ -530,16 +530,8 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     };
     let (signer_pk, signer_kp) = model_signer(signer_name);
     let obj = match k {
-        "genesis" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::Genesis { cred: model_credential(name, rank) }
-        }
-        "cred_add" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::CredAdd { cred: model_credential(name, rank) }
-        }
+        "genesis" => Object::Genesis { cred: model_credential(a[1].as_str().unwrap()) },
+        "cred_add" => Object::CredAdd { cred: model_credential(a[1].as_str().unwrap()) },
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
             Object::CredRm { key: target_pk }
@@ -603,7 +595,7 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             device: model_device_key(a[1].as_str().unwrap()),
             subject: model_device_key(a[2].as_str().unwrap()),
             verb: parse_obj_verb(a[3].as_str().unwrap()),
-            until: a[4].as_u64().unwrap(),
+            until: a[4].as_u64(),
         },
         "authkey" => {
             let kid = model_key_id(a[1].as_str().unwrap());

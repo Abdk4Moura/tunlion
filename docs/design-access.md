@@ -141,46 +141,74 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 
 ## 4. Owner proof
 
-Any one of these is enough:
+Any one of these is enough for routine work, and the phrase for the rest:
 
-1. **Passkeys or security keys**, as many as you like (Mac Touch ID, iPhone,
-   iPad, YubiKey). Each use needs a touch (user presence); a PIN or
-   biometric (user verification) is accepted but not required, because
-   physical access to the key is the boundary and anything more is theatre
-   (a self-hoster may opt in to requiring it). An iCloud-synced passkey
-   counts as one key, and the UI says so.
-2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
-   an owner key, protected by their login.
-3. **Recovery phrase**, on paper. It is **required until at least one passkey
-   exists**. Never typed on a server such as dovm. If it is stolen, the clean
-   exit is a new identity.
+1. **The primary-device key.** The device you run your fleet from (the Mac)
+   holds a key in its secure hardware, unlocked by Touch ID or the OS
+   password. It signs every routine owner action on that device: no phrase.
+2. **Passkeys or security keys**, as many as you like (iPhone, iPad,
+   YubiKey). Each use needs a touch (user presence); a PIN or biometric (user
+   verification) is accepted but not required, because physical access to the
+   key is the boundary and anything more is theatre (a self-hoster may opt in
+   to requiring it). An iCloud-synced passkey counts as one key, and the UI
+   says so.
+3. **Owner devices**: other chosen devices may hold an owner-device key,
+   protected by their login.
+4. **Recovery phrase**, on paper, made at setup and kept forever. It is only
+   for recovery, for handing the owner role to a new primary device, and for
+   owner actions from a device that is not the primary. A routine phrase
+   prompt is a bug. Never typed on a server such as dovm. If it is stolen, the
+   clean exit is a new identity.
 
-**Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
+**Ranks.** A credential's rank is its kind's, never what an object states and
+never where the key is held: the phrase is rank 3; passkeys rank 2 (the
+primary-device key is a passkey like any other, so a passkey on the phone or a
+second Mac ranks 2 too; "primary" names the device you work from, not a rule);
+owner-device keys rank 1.
 
-- **Genesis.** The phrase if there is one, else the first passkey. Because the
-  phrase is required until a passkey exists, a fleet of owner devices alone
-  always has the phrase to settle disputes between them.
-- **Adding and removing.** A credential's rank is capped at its adder's. Only
-  rank-2 credentials add passkeys and the phrase, and **only rank-2
-  credentials remove any credential**; a rank-1 key may add rank-1 keys but
-  never remove one. The phrase can be removed only while another passkey
-  remains.
-- **Evaluation.** Ranks are evaluated one at a time (rank 2, then rank 1), so
-  nothing is circular.
-- **Liveness follows cuts.** A rank-1 key is cut when its device is cut, or when
-  its adder (or the adder's device) is cut, all the way back to rank 2. A cut
-  key's signatures count for nothing, including its freezes and removals; see
-  section 5 for the one exception between rank-1 keys.
-- **Freezes and removals signed at rank 2 never lapse**, even when that passkey
-  is later removed. A rank-1 key's freezes and removals lapse when the key is
-  cut or removed; the removal screen lists them, pre-ticked, and re-signs the
-  ones you keep at rank 2.
+- **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
+  rank-2 claim assumes you register hardware keys that need your presence (a
+  secure enclave behind Touch ID, a phone passkey, a security key), not a
+  software key from a file.
+- **Holding decides liveness.** A key held on a device (an owner-device key,
+  or a passkey made in that device's hardware) counts for nothing while the
+  device is cut, at any rank. So a rank-1 freeze of the primary (a stolen
+  laptop's owner-device key, say) suspends the primary key; the primary key's
+  rank-2 freeze of that laptop then ends the rank-1 freeze, and the primary key
+  counts again.
+
+- **Genesis.** Always the phrase. It is never removed and never added again.
+- **Adding and removing.** A credential is added only by a signer of at least
+  its rank, so the primary-device key adds passkeys and owner-device keys.
+  **Only the phrase removes a rank-2 key** (a lost phone's passkey, or the
+  primary key of a stolen Mac: that is recovery); rank 2 or 3 removes a rank-1
+  key; a rank-1 key may add rank-1 keys but never remove one.
+- **Evaluation.** Ranks are evaluated one at a time (rank 3, then 2, then 1),
+  so nothing is circular.
+- **Liveness follows cuts.** A key is cut when its device is cut, or when every
+  key that added it is cut, all the way back to the genesis. A cut key's
+  signatures count for nothing, including its freezes and removals; see
+  section 5 for the exception between keys of the same rank. A key stays live
+  while any chain of the keys that added it survives; the owner re-signs what
+  it keeps.
+- **Freezes and removals signed with the phrase never lapse.** A rank-2 key's
+  lapse when a rank-3 cut removes the key (its removal, or a freeze or removal
+  of the device holding it). A rank-1 key's lapse when the key is cut or
+  removed. The removal screen lists them, pre-ticked, and re-signs the ones
+  you keep at a higher rank.
 - **Never batched.** Credential additions and removals are each confirmed on
   their own.
 
-**The passkey is the ultimate authority.** It can make any decision on behalf
-of any of your devices. Changes collect in a **pending queue** that one
-confirmation signs as a batch:
+Why the phrase is above the primary key: the primary key also opens with the
+OS password, so a thief with the Mac and its password could otherwise add a
+key of their own and remove the phrase, and so take the fleet. With the phrase
+at rank 3, all such a thief signs lapses when the owner freezes the Mac with
+the phrase, and the phrase and the other passkeys cannot be touched.
+
+**The phrase is the ultimate authority; the primary-device key and passkeys
+do the routine work.** They can make any routine decision on behalf of any of
+your devices. Changes collect in a **pending queue** that one confirmation
+signs as a batch:
 
 - The confirming screen is the phone by default (a separate screen; QR to hand
   over).
@@ -224,7 +252,8 @@ Pending changes (3)
 | Answer a request for *this* device | Device | access to it (or passkey) |
 | Add or remove devices, auth keys, fleet-wide rules, link meshes | Fleet | owner proof |
 | Freeze a lost device | Fleet | owner proof (Face ID on your phone) |
-| Add or remove an owner key | Fleet | owner proof (never batched) |
+| Add an owner key | Fleet | owner proof of at least its rank (never batched) |
+| Remove a passkey or the primary key; hand the owner role to a new primary | Fleet | the recovery phrase |
 
 Any device without owner proof can **report a device lost**. That only prompts
 where owner proof is available, is rate-limited, and changes nothing by itself.
@@ -235,12 +264,16 @@ where owner proof is available, is rate-limited, and changes nothing by itself.
   - A freeze signed by a live credential freezes its target. The frozen
     device's sessions close everywhere, and nothing its keys sign counts,
     including owner keys held on it and keys they added.
-  - Rank-2 freezes apply first. A rank-1 key's freezes, removals and
-    unfreezes count unless the key was cut at rank 2. Two owner devices freezing
-    each other both stay frozen until a passkey or the phrase settles it.
-  - **An unfreeze names the freeze object's hash.** It is signed by owner proof
-    of at least the freeze's rank, not held on the frozen device, and exists
-    only to undo a thief's spite freeze. A rank-2 freeze is final.
+  - The phrase's freezes apply first, then rank 2's, then rank 1's. A rank-2
+    key's freezes and removals count unless a rank-3 cut removed the key; a
+    rank-1 key's count unless the key was cut at rank 2 or 3. Two keys of the
+    same rank freezing each other's devices both hold until a higher rank
+    settles it (the phrase, for two rank-2 keys).
+  - **An unfreeze names the freeze object's hash** and exists only to undo a
+    thief's spite freeze. A rank-1 freeze is lifted by owner proof of rank 1
+    or more not held on the frozen device; a rank-2 freeze only by the phrase.
+    A freeze signed with the phrase is final, even for the phrase: a mistake
+    there is undone only by adding the device back as a new key.
 - **The freeze screen says so:**
 
 ```
@@ -567,17 +600,32 @@ pop-os doesn't allow you a shell.
 Ask Abdul for 1 hour? [Y/n]
 ```
 
-- **Same-mesh override with a passkey:** a device's own never (or an owner
-  device's shell closure) yields to a temporary exception (default 1 hour). It
-  counts as the grant for its hour, is scoped to that exact subject and verb,
-  works inside the mesh only, and is recorded in that device's history. The
-  switch itself is unchanged.
+- **Same-mesh override, an allowance:** a device's own never (or an owner
+  device's shell closure) yields to an allowance, made with owner proof of
+  rank 2 or more (Touch ID on the primary). It names one device, one subject
+  and one verb; the subject must be a device of the same mesh enrolled with
+  owner proof (never a key-joined device or an outsider). Its end is optional:
+  timed, or standing until revoked. It ends when it is revoked (by the device
+  it opens or any owner proof), when its subject is frozen, or when a rank-3
+  cut ends the key that made it. It is recorded in that device's history, and
+  the switch itself is unchanged.
 
 ```
 $ tl shell pop-os
 pop-os has shell switched off for itself.
-Allow it anyway for 1 hour with your passkey? [Y/n]
-✓ Shell open · pop-os allows this for 1 hour (made by your passkey)
+Allow it anyway for 1 hour with Touch ID? [Y/n]
+✓ Shell open · pop-os allows this for 1 hour (made with your Mac's key)
+```
+
+- **Shell into an owner device** is off by default and stays discouraged, not
+  impossible: one explicit allowance on the owner device lets one named device
+  in, with a single plain warning, and the owner device shows that it is open
+  (`status` and the window) until it is revoked or ends:
+
+```
+Let dovm open a shell on this Mac?
+  dovm could then act as you here, including approving devices.
+  Until: [ revoked ▾ ]                    [ Cancel ]  [ Allow with Touch ID ]
 ```
 
 - A request grants nothing until answered; the signed answer is re-checked
@@ -666,9 +714,10 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 
 ## 13. Stolen-laptop walkthrough
 
-The setup after migration: the Mac and the iPhone are owner devices (the Mac
-also holds a passkey); pop-os and dovm are servers; laptops may shell into
-servers.
+The setup after migration: the Mac is the primary device and holds the
+primary-device key (Touch ID or the login password); the iPhone holds a
+passkey; the phrase is on paper; pop-os and dovm are servers; laptops may
+shell into servers.
 
 ```
 10:00  Mac stolen, unlocked.
@@ -680,18 +729,26 @@ servers.
 10:05  The thief copies an auth key saved in the Mac's shell history or a CI
        config, and starts a runner with it → it joins only the key's group (ci),
        which reaches only what ci is granted.
-10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the passkey
-       needs YOUR Touch ID → blocked.
-       (If the Mac held only an owner-device key, the thief could succeed here.
-        That is the honest risk the passkey nudge explains.)
+10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the primary
+       key needs YOUR Touch ID or the Mac's login password → blocked, unless
+       the thief also knows the password. Then it can enrol devices, add a key
+       of its own and freeze your other devices (the honest risk of the
+       password fallback), but it can never remove the phrase or your iPhone's
+       passkey.
 10:20  Your phone: Face ID → Freeze macs-macbook-pro, with "revoke the auth keys
        created on it" ticked → its sessions close everywhere; anything it added,
-       and any key the thief added through its owner key, stops counting.
+       and any key the thief added through its key, stops counting for routine
+       work. A spite freeze the thief signed with the Mac's key still holds,
+       because two rank-2 keys freezing each other both hold.
+10:25  The phrase settles it: Freeze macs-macbook-pro with the phrase → every
+       freeze, removal and key the thief signed with the Mac's key lapses, for
+       good.
 Later  Remove permanently, choosing keep or remove for each thing it added;
        revoke the copied auth key if it was made elsewhere, and remove the runner
-       it joined. pop-os's history shows 10:02-10:20, so you check pop-os for
-       anything planted inside the shell (tunlion can't undo what happens inside
-       a shell). If the thief edited pop-os's history, the chain check says so.
+       it joined. Hand the owner role to the new Mac with the phrase. pop-os's
+       history shows 10:02-10:25, so you check pop-os for anything planted
+       inside the shell (tunlion can't undo what happens inside a shell). If the
+       thief edited pop-os's history, the chain check says so.
 ```
 
 ## 14. Objects
@@ -703,7 +760,7 @@ verify path.
 | Object | Signed by | Fields |
 |---|---|---|
 | `Mesh` | owner key | owner fingerprint, until, fail-closed window |
-| `Credential` add / remove | rank-2 for passkeys and phrase; rank-1 or above for device keys | credential, rank (capped at the adder's), label |
+| `Credential` add / remove | add: a signer of at least its rank (the phrase is only the genesis); remove: the phrase for a rank-2 key, rank 2 or more for a device key; the phrase is never removed | credential (its kind is its rank), label, the device holding it (device keys and primary-device keys) |
 | `Enrol`, `Remove`, `Freeze` | owner proof | device key |
 | `Unfreeze` | owner proof not held on the frozen device | freeze hash |
 | `Group` / `Tag` | owner proof | group, kind, member |
@@ -715,9 +772,9 @@ verify path.
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
-| `Revoke` | grant signer, target, or owner proof | grant hash |
+| `Revoke` | grant signer, target, or owner proof; for an allowance, the device it opens or owner proof | grant or allowance hash |
 | `Never` | owner proof (remote, on only) | device, service |
-| `Exception` | passkey or phrase | device, subject, verb, until |
+| `Exception` (an allowance) | owner proof of rank 2 or more | device, subject, verb, optional until |
 | `Batch` | owner proof | items (never credentials), digest |
 | `Request` / `Answer` | asker / answerer | proposed grant, note / request hash, shown scope |
 | History entry | the target device | time, subject, verb, outcome, previous hash |

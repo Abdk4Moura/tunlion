@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 37);
+    assert_eq!(objs.len(), 39);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -190,7 +190,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 37);
+    assert_eq!(st.len(), 39);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -211,14 +211,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 21);
+    assert_eq!(refusals.len(), 24);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 37);
+    assert_eq!(st.len(), 39);
 }
 
 #[test]

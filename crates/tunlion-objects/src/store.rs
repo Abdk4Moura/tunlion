@@ -93,11 +93,12 @@ impl Store {
 
     fn check_signer(&self, s: &Signed) -> Result<(), Refusal> {
         let kinds = self.credentials.get(&s.signer);
-        let rank2 = kinds.is_some_and(|k| k.iter().any(|c| c.rank() == 2));
+        let rank = kinds.and_then(|k| k.iter().map(|c| c.rank()).max()).unwrap_or(0);
         match s.object.kind().signed_by() {
             SignedBy::Itself => {
+                // The genesis is always the recovery phrase.
                 let Object::Genesis { cred } = &s.object else { unreachable!() };
-                if cred.kind.rank() != 2 || cred.key != s.signer || owner_fingerprint(&s.signer) != self.root {
+                if cred.kind != CredKind::Phrase || cred.key != s.signer || owner_fingerprint(&s.signer) != self.root {
                     return Err(Refusal::SignerNotAllowed);
                 }
             }
@@ -105,14 +106,18 @@ impl Store {
                 if kinds.is_none() {
                     return Err(Refusal::UnknownSigner);
                 }
-                // Only rank 2 adds rank 2, removes any credential (section 4),
-                // or makes an exception (section 10).
-                let needs_rank2 = match &s.object {
-                    Object::CredAdd { cred } => cred.kind.rank() == 2,
-                    Object::CredRm { .. } | Object::Exception { .. } => true,
-                    _ => false,
+                // A credential is added only by a signer of at least its rank,
+                // and the phrase only as the genesis; removing a credential or
+                // making an allowance takes rank 2 (section 4). Which ranks a
+                // removal may reach is the engine's rule: this check stays
+                // monotone in what the store holds.
+                let needs = match &s.object {
+                    Object::CredAdd { cred } if cred.kind == CredKind::Phrase => u8::MAX,
+                    Object::CredAdd { cred } => cred.kind.rank(),
+                    Object::CredRm { .. } | Object::Exception { .. } => 2,
+                    _ => 0,
                 };
-                if needs_rank2 && !rank2 {
+                if rank < needs {
                     return Err(Refusal::SignerNotAllowed);
                 }
             }

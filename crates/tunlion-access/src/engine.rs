@@ -19,7 +19,7 @@ pub enum Reason {
     Grant,
     /// Allowed: a listening port reached by a LAN-like peer (inside the mesh).
     Lan,
-    /// Allowed by a live passkey exception.
+    /// Allowed by a live allowance (an `Exception` object).
     Exception,
     /// Refused: the target or the subject is frozen or removed.
     Freeze,
@@ -93,18 +93,22 @@ pub struct Engine<'a> {
     world: &'a World,
     local: &'a BTreeMap<Id, Local>,
     objs: Vec<Object>,
-    r2: BTreeSet<Id>,
-    r2_ever: BTreeSet<Id>,
-    /// Rank-1 credential -> its adder (`None`: genesis).
-    adder: BTreeMap<Id, Option<Id>>,
+    /// The phrase: the genesis, never removed.
+    r3: BTreeSet<Id>,
+    r2_all: BTreeSet<Id>,
     r1_all: BTreeSet<Id>,
+    /// Credential -> the keys that added it (`None`: genesis).
+    adders: BTreeMap<Id, BTreeSet<Option<Id>>>,
+    /// Rank-2 and rank-1 credentials live against the cuts of higher ranks.
+    s2: BTreeSet<Id>,
     s1: BTreeSet<Id>,
-    f2: BTreeSet<Id>,
-    rem2: BTreeSet<Id>,
+    /// Credentials removed by a signer of a higher rank.
+    gone: BTreeSet<Id>,
     frozen: BTreeSet<Id>,
     removed: BTreeSet<Id>,
     cut: BTreeSet<Id>,
     revoked: Vec<Grant>,
+    revoked_allowances: Vec<Allowance>,
     mesh_until: Time,
 }
 
@@ -125,20 +129,21 @@ impl<'a> Engine<'a> {
             world,
             local,
             objs: Object::expand(objects),
-            r2: BTreeSet::new(),
-            r2_ever: BTreeSet::new(),
-            adder: BTreeMap::new(),
+            r3: BTreeSet::new(),
+            r2_all: BTreeSet::new(),
             r1_all: BTreeSet::new(),
+            adders: BTreeMap::new(),
+            s2: BTreeSet::new(),
             s1: BTreeSet::new(),
-            f2: BTreeSet::new(),
-            rem2: BTreeSet::new(),
+            gone: BTreeSet::new(),
             frozen: BTreeSet::new(),
             removed: BTreeSet::new(),
             cut: BTreeSet::new(),
             revoked: Vec::new(),
+            revoked_allowances: Vec::new(),
             mesh_until: 0,
         };
-        e.rank2();
+        e.ranks();
         e.cuts();
         e.mesh_until = e
             .objs
@@ -149,15 +154,19 @@ impl<'a> Engine<'a> {
             })
             .max()
             .unwrap_or(0);
-        let revoked: Vec<Grant> = e
-            .objs
-            .iter()
-            .filter_map(|o| match o {
-                Object::Revoke { grant, signer } if e.revoke_ok(grant, signer) => Some(grant.clone()),
-                _ => None,
-            })
-            .collect();
+        let mut revoked = Vec::new();
+        let mut revoked_allowances = Vec::new();
+        for o in &e.objs {
+            match o {
+                Object::Revoke { of: Revoked::Grant(g), signer } if e.revoke_ok(g, signer) => revoked.push(g.clone()),
+                Object::Revoke { of: Revoked::Allowance(a), signer } if e.allowance_revoke_ok(a, signer) => {
+                    revoked_allowances.push(a.clone())
+                }
+                _ => {}
+            }
+        }
         e.revoked = revoked;
+        e.revoked_allowances = revoked_allowances;
         e
     }
 
@@ -169,178 +178,170 @@ impl<'a> Engine<'a> {
         self.world.held_on.get(c)
     }
 
-    // --- rank 2: passkeys and the phrase ---
+    // --- ranks: the phrase (3), passkeys and the primary-device key (2), owner-device keys (1) ---
 
-    fn rank2(&mut self) {
+    /// Rank is the credential's kind (the bridge sets it from the kind, never
+    /// from what an object states). A key is added only by a signer of at
+    /// least its rank; who added what is kept, so a key lapses with every key
+    /// it rests on.
+    fn ranks(&mut self) {
         let mut r2: BTreeSet<Id> = BTreeSet::new();
-        let mut phrases: BTreeSet<Id> = BTreeSet::new();
-        for o in &self.objs {
-            match o {
-                Object::Genesis { cred, rank, phrase } => {
-                    if *rank == 2 {
-                        r2.insert(cred.clone());
-                    }
-                    if *phrase {
-                        phrases.insert(cred.clone());
-                    }
-                }
-                Object::CredAdd { cred, phrase: true, .. } => {
-                    phrases.insert(cred.clone());
-                }
-                _ => {}
-            }
-        }
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for o in &self.objs {
-                if let Object::CredAdd { cred: c, rank: 2, signer, .. } = o {
-                    if !r2.contains(c) && cred(signer).is_some_and(|s| r2.contains(s)) {
-                        r2.insert(c.clone());
-                        grew = true;
-                    }
-                }
-            }
-        }
-        let mut gone: BTreeSet<Id> = self
-            .objs
-            .iter()
-            .filter_map(|o| match o {
-                Object::CredRm { cred: c, signer } => {
-                    let s = cred(signer);
-                    (r2.contains(c) && s != Some(c) && s.is_some_and(|s| r2.contains(s))).then(|| c.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        let passkeys_left = r2.iter().any(|c| !gone.contains(c) && !phrases.contains(c));
-        if !passkeys_left {
-            // the phrase stays until a passkey exists
-            gone.retain(|c| !phrases.contains(c));
-        }
-        let left: BTreeSet<Id> = r2.difference(&gone).cloned().collect();
-        // never remove the last rank-2 credential
-        self.r2 = if left.is_empty() { r2.clone() } else { left };
-        // rank-2 freezes and removals never lapse
-        self.r2_ever = r2;
-
         let mut r1: BTreeSet<Id> = BTreeSet::new();
         for o in &self.objs {
-            if let Object::Genesis { cred: c, rank: 1, .. } = o {
-                r1.insert(c.clone());
-                self.adder.insert(c.clone(), None);
+            if let Object::Genesis { cred: c, rank } = o {
+                match rank {
+                    3 => self.r3.insert(c.clone()),
+                    2 => r2.insert(c.clone()),
+                    1 => r1.insert(c.clone()),
+                    _ => continue,
+                };
+                self.adders.entry(c.clone()).or_default().insert(None);
             }
         }
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for o in &self.objs {
-                if let Object::CredAdd { cred: c, rank: 1, signer, .. } = o {
+        for rank in [2u8, 1] {
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for o in &self.objs {
+                    let Object::CredAdd { cred: c, rank: k, signer } = o else { continue };
+                    if *k != rank || self.r3.contains(c) || (rank == 1 && r2.contains(c)) {
+                        continue;
+                    }
                     let Some(s) = cred(signer) else { continue };
-                    if !r1.contains(c) && !self.r2.contains(c) && (self.r2.contains(s) || r1.contains(s)) {
-                        r1.insert(c.clone());
-                        self.adder.insert(c.clone(), Some(s.clone()));
+                    let ok = self.r3.contains(s) || r2.contains(s) || (rank == 1 && r1.contains(s));
+                    if ok && self.adders.entry(c.clone()).or_default().insert(Some(s.clone())) {
+                        if rank == 2 {
+                            r2.insert(c.clone());
+                        } else {
+                            r1.insert(c.clone());
+                        }
                         grew = true;
                     }
                 }
             }
         }
+        self.r2_all = r2;
         self.r1_all = r1;
     }
 
-    /// Rank-1 credential `c` is live against `cut`: its device is not cut and
-    /// its adder (and the adder's device) is live, back to rank 2.
-    fn r1_live(&self, c: &Id, cut: &BTreeSet<Id>) -> bool {
-        let mut seen: Vec<&Id> = Vec::new();
-        let mut c = c;
-        loop {
-            if !self.r1_all.contains(c) || seen.contains(&c) {
-                return false;
-            }
-            if self.held_on(c).is_some_and(|d| cut.contains(d)) {
-                return false;
-            }
-            match self.adder.get(c) {
-                Some(None) => return true,
-                Some(Some(a)) if self.r2.contains(a) => return true,
-                Some(Some(a)) => {
-                    seen.push(c);
-                    c = a;
-                }
-                None => return false,
-            }
+    /// Credential `c` is live against the devices in `cut` and the removed
+    /// credentials in `gone`: its device is not cut and some key that added it
+    /// is live, back to the genesis.
+    fn live(&self, c: &Id, cut: &BTreeSet<Id>, gone: &BTreeSet<Id>) -> bool {
+        self.live_on(c, cut, gone, &mut Vec::new())
+    }
+
+    fn live_on(&self, c: &Id, cut: &BTreeSet<Id>, gone: &BTreeSet<Id>, path: &mut Vec<Id>) -> bool {
+        if self.r3.contains(c) {
+            return true;
         }
+        if path.contains(c) || gone.contains(c) {
+            return false;
+        }
+        let Some(adders) = self.adders.get(c) else { return false };
+        if self.held_on(c).is_some_and(|d| cut.contains(d)) {
+            return false;
+        }
+        path.push(c.clone());
+        let ok = adders.iter().any(|a| match a {
+            None => true,
+            Some(a) => self.live_on(a, cut, gone, path),
+        });
+        path.pop();
+        ok
     }
 
     fn rank(&self, s: &Signer) -> u8 {
         match cred(s) {
-            Some(c) if self.r2.contains(c) => 2,
+            Some(c) if self.r3.contains(c) => 3,
+            Some(c) if self.r2_all.contains(c) => 2,
             Some(c) if self.r1_all.contains(c) => 1,
             _ => 0,
         }
     }
 
-    // --- freezes and removals: rank 2 first, monotone, no timestamps ---
+    // --- freezes and removals: rank 3, then 2, then 1; monotone, no timestamps ---
 
-    fn cuts(&mut self) {
-        let in_r2ever = |s: &Signer| cred(s).is_some_and(|c| self.r2_ever.contains(c));
-        let mut rem2 = BTreeSet::new();
-        let mut f2 = BTreeSet::new();
+    fn signed_in(s: &Signer, set: &BTreeSet<Id>) -> bool {
+        cred(s).is_some_and(|c| set.contains(c))
+    }
+
+    /// The freezes and the removed devices signed by credentials in `set`.
+    fn cuts_by(&self, set: &BTreeSet<Id>) -> (Vec<&Freeze>, BTreeSet<Id>) {
+        let mut freezes = Vec::new();
+        let mut removed = BTreeSet::new();
         for o in &self.objs {
             match o {
-                Object::Remove { device, signer } if in_r2ever(signer) => {
-                    rem2.insert(device.clone());
-                }
-                Object::Freeze(f) if in_r2ever(&f.signer) => {
-                    f2.insert(f.device.clone());
+                Object::Freeze(f) if Self::signed_in(&f.signer, set) => freezes.push(f),
+                Object::Remove { device, signer } if Self::signed_in(signer, set) => {
+                    removed.insert(device.clone());
                 }
                 _ => {}
             }
         }
-        let cut2: BTreeSet<Id> = f2.union(&rem2).cloned().collect();
-        let s1a: BTreeSet<Id> = self.r1_all.iter().filter(|c| self.r1_live(c, &cut2)).cloned().collect();
-        // only rank 2 removes credentials
-        let gone1: BTreeSet<Id> = self
-            .objs
+        (freezes, removed)
+    }
+
+    /// The credentials in `among` that a `cred_rm` signed by a credential in
+    /// `by` removes.
+    fn removed_creds(&self, among: &BTreeSet<Id>, by: &BTreeSet<Id>) -> BTreeSet<Id> {
+        self.objs
             .iter()
             .filter_map(|o| match o {
                 Object::CredRm { cred: c, signer } => {
-                    let s = cred(signer);
-                    (s1a.contains(c) && s != Some(c) && s.is_some_and(|s| self.r2.contains(s))).then(|| c.clone())
+                    (among.contains(c) && cred(signer) != Some(c) && Self::signed_in(signer, by)).then(|| c.clone())
                 }
                 _ => None,
             })
+            .collect()
+    }
+
+    fn cuts(&mut self) {
+        // rank 3: final; nothing lifts it
+        let (f3, rem3) = self.cuts_by(&self.r3);
+        let f3: BTreeSet<Id> = f3.into_iter().map(|f| f.device.clone()).collect();
+        let cut3: BTreeSet<Id> = f3.union(&rem3).cloned().collect();
+        // rank 2: only rank 3 removes a rank-2 key; a rank-2 key lapses when a
+        // rank-3 cut removes it, the device holding it, or its adder
+        let gone2 = self.removed_creds(&self.r2_all, &self.r3);
+        let s2: BTreeSet<Id> = self.r2_all.iter().filter(|c| self.live(c, &cut3, &gone2)).cloned().collect();
+        let (f2, rem2) = self.cuts_by(&s2);
+        // only rank 3 lifts a rank-2 freeze
+        let f2: BTreeSet<Id> = f2
+            .into_iter()
+            .filter(|f| {
+                !self.objs.iter().any(|o| {
+                    matches!(o, Object::Unfreeze { freeze, signer } if freeze == *f && Self::signed_in(signer, &self.r3))
+                })
+            })
+            .map(|f| f.device.clone())
             .collect();
+        let cut32: BTreeSet<Id> = cut3.iter().chain(&f2).chain(&rem2).cloned().collect();
+        // rank 1: against the rank-3 and rank-2 cuts; removed by rank 2 or 3
+        let s1a: BTreeSet<Id> = self.r1_all.iter().filter(|c| self.live(c, &cut32, &gone2)).cloned().collect();
+        let above1: BTreeSet<Id> = self.r3.union(&s2).cloned().collect();
+        let gone1 = self.removed_creds(&s1a, &above1);
         let s1: BTreeSet<Id> = s1a.difference(&gone1).cloned().collect();
-        let in_s1 = |s: &Signer| cred(s).is_some_and(|c| s1.contains(c));
+        let unfreezers: BTreeSet<Id> = above1.union(&s1).cloned().collect();
         let unfrozen = |f: &Freeze| {
             self.objs.iter().any(|o| match o {
                 Object::Unfreeze { freeze, signer } => {
                     freeze == f
                         && cred(signer).and_then(|c| self.held_on(c)) != Some(&f.device)
-                        && (cred(signer).is_some_and(|c| self.r2.contains(c)) || in_s1(signer))
+                        && Self::signed_in(signer, &unfreezers)
                 }
                 _ => false,
             })
         };
-        let mut f1 = BTreeSet::new();
-        let mut rem1 = BTreeSet::new();
-        for o in &self.objs {
-            match o {
-                Object::Freeze(f) if in_s1(&f.signer) && !unfrozen(f) => {
-                    f1.insert(f.device.clone());
-                }
-                Object::Remove { device, signer } if in_s1(signer) => {
-                    rem1.insert(device.clone());
-                }
-                _ => {}
-            }
-        }
-        self.frozen = f2.union(&f1).cloned().collect();
-        self.removed = rem2.union(&rem1).cloned().collect();
-        self.cut = self.frozen.union(&self.removed).cloned().collect();
-        self.f2 = f2;
-        self.rem2 = rem2;
+        let (f1, rem1) = self.cuts_by(&s1);
+        let f1: BTreeSet<Id> = f1.into_iter().filter(|f| !unfrozen(*f)).map(|f| f.device.clone()).collect();
+        let frozen: BTreeSet<Id> = f3.iter().chain(&f2).chain(&f1).cloned().collect();
+        let removed: BTreeSet<Id> = rem3.iter().chain(&rem2).chain(&rem1).cloned().collect();
+        self.cut = frozen.union(&removed).cloned().collect();
+        self.frozen = frozen;
+        self.removed = removed;
+        self.gone = gone2.union(&gone1).cloned().collect();
+        self.s2 = s2;
         self.s1 = s1;
     }
 
@@ -348,10 +349,10 @@ impl<'a> Engine<'a> {
     /// removals?
     pub fn cred_ok(&self, s: &Signer) -> bool {
         let Some(c) = cred(s) else { return false };
-        if self.r2.contains(c) {
+        if self.r3.contains(c) {
             return true;
         }
-        self.s1.contains(c) && self.r1_live(c, &self.cut)
+        (self.s2.contains(c) || self.s1.contains(c)) && self.live(c, &self.cut, &self.gone)
     }
 
     pub fn device_ok(&self, d: &str) -> bool {
@@ -362,9 +363,13 @@ impl<'a> Engine<'a> {
         self.frozen.contains(d)
     }
 
-    /// Cut by a rank-2 freeze or removal.
-    pub fn is_cut_at_rank2(&self, d: &str) -> bool {
-        self.f2.contains(d) || self.rem2.contains(d)
+    /// An allowance is revoked by the device it opens or any live owner
+    /// credential.
+    fn allowance_revoke_ok(&self, a: &Allowance, sg: &Signer) -> bool {
+        match sg {
+            Signer::Device(d) => self.device_ok(d) && *d == a.device,
+            Signer::Credential(_) => self.cred_ok(sg),
+        }
     }
 
     fn revoke_ok(&self, g: &Grant, sg: &Signer) -> bool {
@@ -818,15 +823,34 @@ impl<'a> Engine<'a> {
         (false, Reason::NoGrant)
     }
 
-    fn exception(&self, t: &str, s: &str, verb: Verb) -> bool {
-        if self.local(t).local_only {
-            return false;
-        }
-        self.objs.iter().any(|o| {
-            matches!(o, Object::Exception { device, subject, verb: v, until, signer }
-                if device == t && subject == s && *v == verb && *until > self.now
-                    && self.cred_ok(signer) && self.rank(signer) == 2)
+    /// The live allowances that open `verb` on `t` to `s`: a standing or
+    /// timed rank-2 owner action naming exactly that subject, an
+    /// owner-enrolled member of `t`'s own mesh. It ends when revoked, or when
+    /// a rank-3 cut ends the key that signed it; a frozen subject is refused
+    /// before it is asked.
+    fn allowances<'b>(&'b self, t: &'b str, s: &'b str, verb: Verb) -> impl Iterator<Item = &'b Allowance> + 'b {
+        let open = !self.local(t).local_only
+            && matches!(self.shares_mesh(t, s), Some(Inside::Own))
+            && self.owner_enrolled(s);
+        self.objs.iter().filter_map(move |o| match o {
+            Object::Exception(a)
+                if open
+                    && a.device == t
+                    && a.subject == s
+                    && a.verb == verb
+                    && a.until > self.now
+                    && self.cred_ok(&a.signer)
+                    && self.rank(&a.signer) >= 2
+                    && !self.revoked_allowances.contains(a) =>
+            {
+                Some(a)
+            }
+            _ => None,
         })
+    }
+
+    fn exception(&self, t: &str, s: &str, verb: Verb) -> bool {
+        self.allowances(t, s, verb).next().is_some()
     }
 
     fn never(&self, t: &str, verb: Verb) -> bool {
@@ -920,7 +944,7 @@ impl<'a> Engine<'a> {
                 self.by_grant(t, s, ask)
             }
             Ask::Use(verb) => {
-                if inside.is_some() && self.exception(t, s, *verb) {
+                if self.exception(t, s, *verb) {
                     return (true, Reason::Exception);
                 }
                 if self.never(t, *verb) {
@@ -936,8 +960,8 @@ impl<'a> Engine<'a> {
 
     /// When the allow [`decide`] gives for `ask` ends. For an allow by grant:
     /// the latest end among the live, unrevoked grants that allow it, with
-    /// their cascade applied. For an allow by exception: the latest live
-    /// exception's end. Either way no later than `t` and `s` stay members of
+    /// their cascade applied. For an allow by an allowance: the latest live
+    /// allowance's end (`FOREVER` for a standing one). Either way no later than `t` and `s` stay members of
     /// one mesh (or `t`'s introduction of `s` lasts). `None` for a refusal and for an allow that rests on
     /// neither (the LAN rule). For a caller that hands out something
     /// time-bound (an ssh certificate) and must not let it outlive the allow.
@@ -956,22 +980,7 @@ impl<'a> Engine<'a> {
                 .max(),
             (true, Reason::Exception) => {
                 let Ask::Use(verb) = ask else { return None };
-                self.objs
-                    .iter()
-                    .filter_map(|o| match o {
-                        Object::Exception { device, subject, verb: v, until, signer }
-                            if device == t
-                                && subject == s
-                                && v == verb
-                                && *until > self.now
-                                && self.cred_ok(signer)
-                                && self.rank(signer) == 2 =>
-                        {
-                            Some(*until)
-                        }
-                        _ => None,
-                    })
-                    .max()
+                self.allowances(t, s, *verb).map(|a| a.until).max()
             }
             _ => None,
         }?;

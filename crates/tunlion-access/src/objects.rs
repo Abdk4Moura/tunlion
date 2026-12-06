@@ -104,11 +104,32 @@ pub struct Freeze {
     pub signer: Signer,
 }
 
+/// An allowance: opens `verb` on `device` to `subject`, made with owner proof
+/// of rank 2 or more. `until` is `FOREVER` for a standing one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Allowance {
+    pub device: Id,
+    pub subject: Id,
+    pub verb: Verb,
+    pub until: Time,
+    pub signer: Signer,
+}
+
+/// What a revoke names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Revoked {
+    Grant(Grant),
+    Allowance(Allowance),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Object {
-    /// The first credential(s) of an identity; signed by nobody.
-    Genesis { cred: Id, rank: u8, phrase: bool },
-    CredAdd { cred: Id, rank: u8, phrase: bool, signer: Signer },
+    /// The first credential of an identity (the recovery phrase); signed by
+    /// nobody. `rank` is always the credential kind's: 3 for the phrase, 2
+    /// for a passkey (the primary-device key among them), 1 for an
+    /// owner-device key.
+    Genesis { cred: Id, rank: u8 },
+    CredAdd { cred: Id, rank: u8, signer: Signer },
     CredRm { cred: Id, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
@@ -128,10 +149,10 @@ pub enum Object {
     Pair(Pair),
     Publish { device: Id, service: Id, port: u16, signer: Signer },
     Grant(Grant),
-    /// Names the grant it revokes.
-    Revoke { grant: Grant, signer: Signer },
+    /// Names the grant or the allowance it revokes.
+    Revoke { of: Revoked, signer: Signer },
     Never { device: Id, verb: Verb, signer: Signer },
-    Exception { device: Id, subject: Id, verb: Verb, until: Time, signer: Signer },
+    Exception(Allowance),
     AuthKey {
         key_id: Id,
         groups: Vec<Id>,
@@ -171,13 +192,13 @@ impl Object {
             | Object::Publish { signer, .. }
             | Object::Revoke { signer, .. }
             | Object::Never { signer, .. }
-            | Object::Exception { signer, .. }
             | Object::AuthKey { signer, .. }
             | Object::KeyRevoke { signer, .. }
             | Object::Batch { signer, .. } => *signer = s,
             Object::Freeze(f) => f.signer = s,
             Object::Pair(p) => p.signer = s,
             Object::Grant(g) => g.signer = s,
+            Object::Exception(a) => a.signer = s,
             Object::Genesis { .. } | Object::LinkMember { .. } | Object::LinkEnrol { .. } => {}
             Object::Left { signer, .. } => {
                 if let Signer::Device(d) = s {

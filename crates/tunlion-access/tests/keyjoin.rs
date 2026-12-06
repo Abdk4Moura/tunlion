@@ -17,18 +17,18 @@ fn cred(c: &str) -> Signer {
     Signer::credential(c)
 }
 
-/// The model's `genesis(passkeys=True)`, as far as auth keys need it.
+/// The model's `genesis("passkeys")`, as far as auth keys need it.
 fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
     let mut objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false },
-        Object::CredAdd { cred: "pk2".into(), rank: 2, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, signer: cred("pk1") },
-        Object::CredAdd { cred: "okmac".into(), rank: 1, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "okphone".into(), rank: 1, phrase: false, signer: cred("pk1") },
-        Object::Mesh { until: FOREVER, signer: cred("pk1") },
+        Object::Genesis { cred: "phrase".into(), rank: 3 },
+        Object::CredAdd { cred: "pk1".into(), rank: 2, signer: cred("phrase") },
+        Object::CredAdd { cred: "pk2".into(), rank: 2, signer: cred("phrase") },
+        Object::CredAdd { cred: "pkmac".into(), rank: 2, signer: cred("phrase") },
+        Object::CredAdd { cred: "okphone".into(), rank: 1, signer: cred("phrase") },
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
     ];
     for d in ["mac", "pop", "dovm", "phone"] {
-        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("pk1") });
+        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
     objs.push(Object::Grant(Grant {
         intro: None,
@@ -49,7 +49,7 @@ fn world() -> World {
     World {
         own_mesh: "M".into(),
         owner_devices: ["mac", "phone"].iter().map(|s| s.to_string()).collect(),
-        held_on: [("okmac", "mac"), ("okphone", "phone")]
+        held_on: [("pkmac", "mac"), ("okmac", "mac"), ("okphone", "phone")]
             .iter()
             .map(|(c, d)| (c.to_string(), d.to_string()))
             .collect(),

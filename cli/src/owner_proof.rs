@@ -330,11 +330,8 @@ pub(crate) fn describe_object(obj: &Object) -> String {
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!(
-                "exception {v} on {} for {} until {until}",
-                short_dev(device),
-                short_dev(subject)
-            )
+            let end = until.map_or_else(|| "until revoked".to_string(), |t| format!("until {t}"));
+            format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
         }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
             "create auth key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
@@ -462,10 +459,6 @@ pub(crate) fn collect_credentials(
     out
 }
 
-pub(crate) fn phrase_removal_allowed(creds: &[CredentialSummary]) -> bool {
-    creds.iter().any(|c| c.live && c.kind == CredKind::Passkey)
-}
-
 pub(crate) fn check_cred_removal_allowed(
     store: &Store,
     self_key: Option<&DeviceKey>,
@@ -490,35 +483,27 @@ pub(crate) fn check_cred_removal_allowed(
     if !signer.live {
         return Err(err(ExitKind::Denied, "signing credential is no longer live"));
     }
-    if signer.rank < 2 {
+    if target.kind == CredKind::Phrase {
         return Err(err(
             ExitKind::Denied,
-            "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey or recovery phrase (rank 2)",
+            "the recovery phrase is never removed: it is how you recover and hand over the owner role",
         ));
     }
     if signer_key == target_key {
+        return Err(err(ExitKind::Denied, "a credential cannot remove itself"));
+    }
+    // Only the phrase (rank 3) removes a passkey or a primary-device key
+    // (rank 2); rank 2 or more removes an owner-device key (rank 1).
+    let needs = if target.rank >= 2 { 3 } else { 2 };
+    if signer.rank < needs {
         return Err(err(
             ExitKind::Denied,
-            "a credential cannot remove itself; sign with another rank-2 owner key",
+            if needs == 3 {
+                "removing a passkey or a primary-device key needs the recovery phrase"
+            } else {
+                "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey, this device's primary key, or the recovery phrase"
+            },
         ));
-    }
-    if target.kind == CredKind::Phrase && !phrase_removal_allowed(&creds) {
-        return Err(err(
-            ExitKind::Denied,
-            "cannot remove the recovery phrase until at least one passkey exists",
-        ));
-    }
-    if target.rank == 2 {
-        let remaining_rank2 = creds
-            .iter()
-            .filter(|c| c.live && c.rank == 2 && &c.key != target_key)
-            .count();
-        if remaining_rank2 == 0 {
-            return Err(err(
-                ExitKind::Denied,
-                "cannot remove the last rank-2 owner credential",
-            ));
-        }
     }
     Ok(())
 }
@@ -2265,7 +2250,6 @@ pub(crate) async fn owner_cmd(
             let now = now_utc_secs();
             let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
             let live_creds = creds.iter().filter(|c| c.live).count();
-            let phrase_removable = phrase_removal_allowed(&creds);
             let own_history_count = self_dev
                 .as_ref()
                 .map(|d| ps.store().history(d).len())
@@ -2279,7 +2263,6 @@ pub(crate) async fn owner_cmd(
                     "object_count": ps.store().len(),
                     "credential_count": creds.len(),
                     "live_credential_count": live_creds,
-                    "phrase_removable": phrase_removable,
                     "own_history_count": own_history_count,
                     "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
                     "denied_history_cap": HISTORY_DENIED_CAP,
@@ -2295,12 +2278,7 @@ pub(crate) async fn owner_cmd(
                     .unwrap_or("-");
                 ui::say(&format!("Access store: active (mesh {mesh_short})"));
                 ui::say(&format!("  objects:      {}", ps.store().len()));
-                ui::say(&format!(
-                    "  credentials:  {}/{} live (phrase {})",
-                    live_creds,
-                    creds.len(),
-                    if phrase_removable { "removable" } else { "required" }
-                ));
+                ui::say(&format!("  credentials:  {}/{} live", live_creds, creds.len()));
                 ui::say(&format!(
                     "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
                 ));
@@ -2387,12 +2365,10 @@ pub(crate) async fn owner_cmd(
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
-            let phrase_removable = phrase_removal_allowed(&creds);
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
                     "mesh_id": ps.local_state().root,
-                    "phrase_removable": phrase_removable,
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,
@@ -2431,9 +2407,6 @@ pub(crate) async fn owner_cmd(
                         state,
                         held
                     ));
-                }
-                if !phrase_removable {
-                    ui::say("  recovery phrase stays required until at least one passkey exists");
                 }
             }
             Ok(())
@@ -3913,7 +3886,7 @@ mod tests {
     }
 
     #[test]
-    fn phrase_until_passkey_and_rank_enforcement() {
+    fn phrase_is_never_removed_and_ranks_are_enforced() {
         let dir = TempDir::new("rank");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
@@ -3953,10 +3926,6 @@ mod tests {
         ))
         .unwrap();
 
-        // Denied: cannot remove phrase while no passkey exists.
-        let creds = collect_credentials(ps.store(), Some(&dev_key), ps.local_state(), 100);
-        assert!(!phrase_removal_allowed(&creds));
-
         // Denied: rank-1 owner device cannot add a rank-2 passkey.
         let add_pk_by_r1 = Signed::sign(
             Object::CredAdd {
@@ -3972,7 +3941,7 @@ mod tests {
         );
         assert!(ps.insert_signed(&add_pk_by_r1).is_err());
 
-        // Allowed: rank-2 phrase adds passkey.
+        // Allowed: the phrase (rank 3) adds a passkey.
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::CredAdd {
@@ -3986,40 +3955,37 @@ mod tests {
         ))
         .unwrap();
 
-        // Denied: phrase cannot remove itself.
-        let err_self = check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &phrase_pk,
-            100,
-        )
-        .unwrap_err();
-        assert!(err_self.to_string().contains("cannot remove itself"));
-
-        // Denied: rank-1 cannot remove phrase either.
-        let err_r1 = check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &owner_pk,
-            100,
-        )
-        .unwrap_err();
-        assert!(err_r1.to_string().contains("rank 1"));
-
-        // Allowed: passkey (another rank-2 key) removes phrase once passkey exists.
-        check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &passkey_pk,
-            100,
-        )
+        let removal = |target: &PublicKey, signer: &PublicKey| {
+            check_cred_removal_allowed(ps.store(), Some(&dev_key), ps.local_state(), target, signer, 100)
+        };
+        // Denied: nothing removes the phrase, not even the phrase or a passkey.
+        for signer in [&phrase_pk, &passkey_pk, &owner_pk] {
+            let e = removal(&phrase_pk, signer).unwrap_err();
+            assert!(e.to_string().contains("never removed"), "{e}");
+        }
+        // Denied: a passkey (rank 2) does not remove a passkey; the phrase does.
+        let (_pk2_kp, passkey2_comp) = gen_p256();
+        let passkey2_pk = PublicKey { alg: Alg::P256, key: passkey2_comp.to_vec() };
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Passkey, key: passkey2_pk.clone(), label: "phone".into(), held_on: None },
+            },
+        ))
         .unwrap();
+        let removal = |target: &PublicKey, signer: &PublicKey| {
+            check_cred_removal_allowed(ps.store(), Some(&dev_key), ps.local_state(), target, signer, 100)
+        };
+        let e = removal(&passkey2_pk, &passkey_pk).unwrap_err();
+        assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+        removal(&passkey2_pk, &phrase_pk).unwrap();
+        // A rank-1 key removes nothing; a passkey removes an owner-device key.
+        let e = removal(&passkey_pk, &owner_pk).unwrap_err();
+        assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+        removal(&owner_pk, &passkey_pk).unwrap();
+        // Denied: a credential cannot remove itself.
+        let e = removal(&passkey_pk, &passkey_pk).unwrap_err();
+        assert!(e.to_string().contains("cannot remove itself"), "{e}");
     }
 
     #[test]
