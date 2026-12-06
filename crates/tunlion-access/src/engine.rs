@@ -593,7 +593,9 @@ impl<'a> Engine<'a> {
         linked.then_some(Inside::Linked)
     }
 
-    fn intro_until(&self, t: &str, s: &str) -> Time {
+    /// Until when `t` holds a live introduction of `s` (its own pair, or a
+    /// linked mesh); 0 when none.
+    pub fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
             let Object::Pair(Pair { target, subject, until, signer, .. }) = o else { continue };
@@ -802,7 +804,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    /// Whether a counting revoke names `g`.
+    pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 
