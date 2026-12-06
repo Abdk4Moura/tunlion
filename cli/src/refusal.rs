@@ -91,28 +91,26 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
 /// The owner-proof command that lets THIS device open a shell on `peer`, with
 /// both keys filled in, so it can be copied and run on the owner's device.
 pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
-    format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
-        own_key_hex(),
-        known_key_hex(peer)
-    )
+    grant_shell_cmd(&own_key_hex(), &known_key_hex(peer))
+}
+
+/// The grant command that lets `subject` open a shell on `target` (keys in
+/// hex). One spelling for every remedy; `grant_cmd`'s tests run it.
+pub(crate) fn grant_shell_cmd(subject: &str, target: &str) -> String {
+    format!("tunlion grant {subject} shell --on {target}")
 }
 
 /// The owner-proof command that lets the device known here as `subject` open a
 /// shell on THIS device.
 pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
-    format!(
-        "tunlion pending add grant --from device:{} --verb shell --target device:{}",
-        known_key_hex(subject),
-        own_key_hex()
-    )
+    grant_shell_cmd(&known_key_hex(subject), &own_key_hex())
 }
 
 /// The owner-proof command that lets THIS device connect to a service on
 /// `peer` (the service name is the one `peer` publishes).
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
     format!(
-        "tunlion pending add grant --from device:{} --verb connect --target service:{}:<service>",
+        "tunlion grant {} connect --on {}/<service>",
         own_key_hex(),
         known_key_hex(peer)
     )
@@ -206,9 +204,8 @@ pub(crate) fn remedy_for_device(
             ),
             None,
         ),
-        // A grant is a signed object now: on that device, or with owner
-        // proof (`tunlion pending add grant`); the command that names it for
-        // one device lands with the grant verbs.
+        // A grant is a signed object: on that device (`tunlion grant <device>
+        // shell` there), or with owner proof for a member of the mesh.
         Code::ShellOff | Code::NotGranted if peer_in_my_mesh(peer) => (
             format!(
                 "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."
@@ -486,6 +483,7 @@ mod tests {
         // that would rest on no introduction there.
         assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
         assert!(msg.contains("tunlion add --for person --allow transfer,shell"), "{msg}");
+        assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
         assert!(!msg.contains("pending add grant"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");
     }
@@ -540,7 +538,7 @@ mod tests {
             assert!(!msg.contains("up --shell"), "{msg}");
             // beta is only paired here (no mesh): the ask and pairing again,
             // or (a port) its owner sharing it; no owner-proof grant.
-            assert!(!msg.contains("pending add grant"), "{msg}");
+            assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
             if code == Code::ShellOff {
                 assert!(msg.contains("tunlion shell beta --request"), "{msg}");
             } else {
@@ -554,7 +552,7 @@ mod tests {
         ] {
             assert!(code_from_reason(legacy).is_some(), "{legacy}");
             let msg = explain("exec", "beta", legacy, None, Some("alpha"));
-            assert!(!msg.contains("pending add grant"), "{msg}");
+            assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
             assert!(!msg.contains("up --shell"), "{msg}");
         }
     }

@@ -22,6 +22,6 @@ pub mod net;
 pub mod objects;
 pub mod packet;
 
-pub use engine::{Ask, Engine, Reason, Service};
+pub use engine::{Ask, DeclState, Engine, Reason, Service};
 pub use net::Prefix;
 pub use objects::*;

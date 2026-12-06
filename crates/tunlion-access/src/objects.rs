@@ -106,9 +106,14 @@ pub struct Freeze {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Object {
-    /// The first credential(s) of an identity; signed by nobody.
-    Genesis { cred: Id, rank: u8, phrase: bool },
-    CredAdd { cred: Id, rank: u8, phrase: bool, signer: Signer },
+    /// The first credential(s) of an identity; signed by nobody. `held_on`:
+    /// the device holding an owner-device key (rank 1), as this declaration
+    /// says.
+    Genesis { cred: Id, rank: u8, phrase: bool, held_on: Option<Id> },
+    /// A declaration of credential `cred`: its kind (rank, phrase) and holder.
+    /// A key may be declared more than once; the engine decides which
+    /// declarations count (KEYDECL).
+    CredAdd { cred: Id, rank: u8, phrase: bool, held_on: Option<Id>, signer: Signer },
     CredRm { cred: Id, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
@@ -262,10 +267,6 @@ pub struct Interfaces {
 pub struct World {
     /// Our own mesh's id (`Grantee::Mesh` of it means Everyone).
     pub own_mesh: Id,
-    /// Devices holding an owner key: closed to shell and explicit-only by default.
-    pub owner_devices: BTreeSet<Id>,
-    /// Which device holds each device-held credential.
-    pub held_on: BTreeMap<Id, Id>,
     /// Groups whose members are devices (a service group never matches a device).
     pub device_groups: BTreeSet<Id>,
     /// Listening ports per device; a device not listed listens on nothing.

@@ -59,7 +59,12 @@ impl Session {
         session.host_spec = Some(spec);
         session.lifetime = lifetime;
         session.claim_expires = claim_expires;
-        session.engine = Some(Arc::new(AgreementEngine::new(local, crate::devices_load().into_iter().map(|(name, _)| name))));
+        let engine = AgreementEngine::new(local, crate::devices_load().into_iter().map(|(name, _)| name));
+        // Root at a terminal, told "as root" in the review: the terminal is root's.
+        if crate::access_ui::this_host_serves_root_terminal() {
+            engine.allow_root_terminal();
+        }
+        session.engine = Some(Arc::new(engine));
         session.shell = shell_runtime();
         Ok(session)
     }

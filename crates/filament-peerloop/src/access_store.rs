@@ -299,18 +299,13 @@ pub fn bridge_store(
     now: u64,
 ) -> BridgeOutput {
     let mut creds = BTreeSet::new();
-    let mut held_on: BTreeMap<String, String> = BTreeMap::new();
-    let mut owner_devices: BTreeSet<String> = BTreeSet::new();
     let mut device_groups: BTreeSet<String> = BTreeSet::new();
 
+    // Each declaration carries its own kind and holder; the engine decides
+    // which count and which devices are owner devices.
     for (_, s) in store.iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             creds.insert(cred.key.clone());
-            if let Some(dk) = cred.held_on {
-                let dev = device_id(&dk);
-                held_on.insert(cred_id(&cred.key), dev.clone());
-                owner_devices.insert(dev);
-            }
         }
     }
 
@@ -347,8 +342,6 @@ pub fn bridge_store(
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
-        owner_devices,
-        held_on,
         device_groups,
         listening,
         interfaces,
@@ -461,17 +454,21 @@ fn resolve_pair(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<
     pair_of(&s.signer, subject, *until, introduced_by, signer)
 }
 
+/// The freeze an unfreeze names: a held freeze, or a freeze item of a held
+/// batch (by its item name), as signed by its signer.
 fn resolve_freeze(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Freeze> {
-    let s = store.get(h)?;
-    let Object::Freeze { device } = &s.object else { return None };
-    let signer = signer_for(&s.signer, Kind::Freeze, creds)?;
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Freeze { device } = object else { return None };
+    let signer = signer_for(signer_pk, Kind::Freeze, creds)?;
     Some(tunlion_access::Freeze { device: device_id(device), signer })
 }
 
+/// The grant a revoke names: a held grant or answer, or a grant item of a
+/// held batch (by its item name), as signed by its signer.
 fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessGrant> {
-    let s = store.get(h)?;
-    let signer = signer_for(&s.signer, s.object.kind(), creds)?;
-    match &s.object {
+    let (object, signer_pk) = store.named(h)?;
+    let signer = signer_for(signer_pk, object.kind(), creds)?;
+    match object {
         Object::Grant(g) => convert_grant(store, g, signer, creds),
         Object::Answer { scope: Some(g), .. } => convert_grant(store, g, signer, creds),
         _ => None,
@@ -492,6 +489,7 @@ fn convert_object(
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
             phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
         }),
         Object::Mesh { window, until } => {
             mesh_windows.push((signer.clone(), *window));
@@ -501,6 +499,7 @@ fn convert_object(
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
             phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
             signer,
         }),
         Object::CredRm { key } => Some(AccessObject::CredRm { cred: cred_id(key), signer }),
@@ -767,17 +766,31 @@ pub fn cut_devices(
         .collect()
 }
 
-/// Return every cut device in `store` (across all `Freeze` / `Remove` objects).
+/// Every device whose links must close as cut: each device a `Freeze` or
+/// `Remove` names that the engine cuts, and each device an `Enrol` or a
+/// `Redeem` names of which no membership counts any more (its enrolments, or
+/// the auth key it joined with, were signed or recorded by keys that no longer
+/// count, such as an owner key on a frozen device) and that this device holds
+/// no live introduction of (an outsider with a live pair stays: the engine
+/// still counts its pair grants). A membership that only ended in time (an
+/// enrolment or an invitation that expired, an ephemeral departure, the mesh's
+/// end) is not a cut: the engine refuses it as expired, and live sessions end
+/// on the expiry path with that reason. The local device is listed only when
+/// a freeze or removal cuts it.
 pub fn all_cut_devices(
     store: &Store,
     local_device: Option<&DeviceKey>,
     local_state: &LocalState,
     clock_now: u64,
 ) -> Vec<DeviceKey> {
-    let mut candidates = BTreeSet::new();
+    let mut named = BTreeSet::new();
+    let mut enrolled = BTreeSet::new();
     let mut collect_obj = |o: &Object| match o {
         Object::Freeze { device } | Object::Remove { device } => {
-            candidates.insert(*device);
+            named.insert(*device);
+        }
+        Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+            enrolled.insert(*device);
         }
         _ => {}
     };
@@ -791,8 +804,25 @@ pub fn all_cut_devices(
             other => collect_obj(other),
         }
     }
-    let list: Vec<DeviceKey> = candidates.into_iter().collect();
-    cut_devices(store, local_device, local_state, &list, clock_now)
+    if named.is_empty() && enrolled.is_empty() {
+        return Vec::new();
+    }
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let mut out: BTreeSet<DeviceKey> = named.into_iter().filter(|d| !engine.device_ok(&device_id(d))).collect();
+    // A device that is no longer a member but that this device still holds a
+    // live introduction of is an outsider the engine counts: its pair grants
+    // still apply, so its link stays.
+    let introduced = |d: &DeviceKey| {
+        local_device.is_some_and(|me| engine.intro_until(&device_id(me), &device_id(d)) > now.min(i64::MAX as u64) as i64)
+    };
+    out.extend(
+        enrolled
+            .into_iter()
+            .filter(|d| Some(d) != local_device && engine.member_until(&device_id(d)) == 0 && !introduced(d)),
+    );
+    out.into_iter().collect()
 }
 
 /// Whether `peer` is currently cut (frozen or removed) in `store`.
@@ -804,6 +834,156 @@ pub fn is_device_cut(
     clock_now: u64,
 ) -> bool {
     !cut_devices(store, local_device, local_state, &[*peer], clock_now).is_empty()
+}
+
+/// One grant the store holds, by the name a revoke gives it, with whether it
+/// counts now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantRow {
+    pub name: Hash,
+    pub grant: Grant,
+    pub signer: PublicKey,
+    /// The signer's signature counts (a live credential, or a device that is
+    /// not cut).
+    pub signer_live: bool,
+    /// A counting revoke names it.
+    pub revoked: bool,
+    /// Its `until` has passed.
+    pub ended: bool,
+    /// It names one device, and that device is cut (frozen or removed).
+    pub subject_cut: bool,
+}
+
+impl GrantRow {
+    pub fn counts(&self) -> bool {
+        self.signer_live && !self.revoked && !self.ended && !self.subject_cut
+    }
+}
+
+/// Every grant held, signed on its own, as a batch item, or by answering a
+/// request, named as a revoke names it, in name order. Pure.
+pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<GrantRow> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds: BTreeSet<PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => Some(cred.key.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut named: BTreeMap<Hash, (Grant, PublicKey)> = BTreeMap::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Grant(g) => {
+                named.insert(*h, (g.clone(), s.signer.clone()));
+            }
+            Object::Batch { items } => {
+                for it in items {
+                    if let Object::Grant(g) = &it.object {
+                        named.insert(Signed::item_name(&it.object, &s.signer), (g.clone(), s.signer.clone()));
+                    }
+                }
+            }
+            // A grant made by answering a request (named by the answer).
+            Object::Answer { request, scope: Some(g) }
+                if matches!(store.get(request).map(|r| &r.object), Some(Object::Request { .. })) =>
+            {
+                named.insert(*h, (g.clone(), s.signer.clone()));
+            }
+            _ => {}
+        }
+    }
+    named
+        .into_iter()
+        .map(|(name, (grant, signer))| {
+            // An answer signs as `Either`, like a grant.
+            let converted = signer_for(&signer, Kind::Grant, &creds).and_then(|sg| {
+                let live = match &sg {
+                    AccessSigner::Device(d) => engine.device_ok(d),
+                    AccessSigner::Credential(_) => engine.cred_ok(&sg),
+                };
+                convert_grant(store, &grant, sg, &creds).map(|g| (live, engine.is_revoked(&g)))
+            });
+            let (signer_live, revoked) = converted.unwrap_or((false, false));
+            let ended = grant.until.is_some_and(|u| u <= now);
+            let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
+            GrantRow { name, grant, signer, signer_live, revoked, ended, subject_cut }
+        })
+        .collect()
+}
+
+/// One thing a device added: an object signed by an owner credential held on
+/// it, or an item of a batch such a credential signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedItem {
+    /// Its name (its hash, or its item name in the batch).
+    pub name: Hash,
+    pub object: Object,
+    pub signer: PublicKey,
+}
+
+/// Everything signed by owner credentials held on `device`, in arrival order
+/// by kind. These stop counting when the device is frozen or removed; the
+/// removal screen offers to re-sign each. Pure.
+pub fn added_by_device(store: &Store, device: &DeviceKey) -> Vec<AddedItem> {
+    // the keys the engine holds on `device` (its deciding declarations name
+    // it), not every declaration that names it; a key's holder does not
+    // depend on the time or on cuts
+    let b = bridge_store(store, None, &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 0);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, 0);
+    let dev = device_id(device);
+    let held: BTreeSet<PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred }
+                if engine.credential(&cred_id(&cred.key)).1.and_then(|(_, h)| h).as_ref() == Some(&dev) =>
+            {
+                Some(cred.key.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (h, s) in store.iter() {
+        if !held.contains(&s.signer) || !matches!(s.object.kind().signed_by(), SignedBy::Owner | SignedBy::Either) {
+            continue;
+        }
+        match &s.object {
+            Object::Batch { items } => {
+                for it in items {
+                    out.push(AddedItem {
+                        name: Signed::item_name(&it.object, &s.signer),
+                        object: it.object.clone(),
+                        signer: s.signer.clone(),
+                    });
+                }
+            }
+            o => out.push(AddedItem { name: *h, object: o.clone(), signer: s.signer.clone() }),
+        }
+    }
+    out
+}
+
+/// The freezes of `device` the store holds, signed on their own or as batch
+/// items, by name. Pure.
+pub fn freezes_of(store: &Store, device: &DeviceKey) -> Vec<(Hash, PublicKey)> {
+    let mut out = Vec::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Freeze { device: d } if d == device => out.push((*h, s.signer.clone())),
+            Object::Batch { items } => {
+                for it in items {
+                    if matches!(&it.object, Object::Freeze { device: d } if d == device) {
+                        out.push((Signed::item_name(&it.object, &s.signer), s.signer.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 // ---- Section B: Per-Device History Hash Chain ------------------------------
@@ -848,6 +1028,69 @@ pub fn latest_history_time(store: &Store, device: &DeviceKey) -> Option<u64> {
             _ => None,
         })
         .max()
+}
+
+/// What of a device's history counts here (`proofs/access_model.py`
+/// `history_view`). The held entries are walked from the lowest sequence
+/// number by `prev`: a gap ends the walk; a fork, an entry that does not name
+/// its predecessor, or an entry off the walk is a rewrite. The head this
+/// device held must lie on the walk. On any alert nothing counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryView {
+    /// Indices into the links, in chain order, of the entries that count.
+    pub counted: Vec<usize>,
+    /// `("rewritten" | "truncated", seq)`.
+    pub alert: Option<(&'static str, u64)>,
+}
+
+/// Pure. `links` as [`Store::history`] returns them (sorted by sequence
+/// number, forks included).
+pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
+    let held = held.filter(|h| h.len > 0);
+    let Some(start) = links.iter().map(|l| l.seq).min() else {
+        let alert = held.map(|h| ("truncated", h.len - 1));
+        return HistoryView { counted: Vec::new(), alert };
+    };
+    let mut walk: Vec<usize> = Vec::new();
+    let mut alert = None;
+    let mut prev: Option<Hash> = None;
+    let mut seq = start;
+    loop {
+        let at: Vec<usize> = (0..links.len()).filter(|&i| links[i].seq == seq).collect();
+        if at.is_empty() {
+            break;
+        }
+        if at.len() > 1 {
+            alert = Some(("rewritten", seq));
+            break;
+        }
+        let l = &links[at[0]];
+        let linked = if seq == 0 { l.prev == CHAIN_ZERO } else { prev.is_none_or(|p| l.prev == p) };
+        if !linked {
+            alert = Some(("rewritten", seq));
+            break;
+        }
+        walk.push(at[0]);
+        prev = Some(l.hash);
+        seq += 1;
+    }
+    if alert.is_none() {
+        if let Some(off) = (0..links.len()).filter(|i| !walk.contains(i)).map(|i| links[i].seq).min() {
+            alert = Some(("rewritten", off));
+        }
+    }
+    if let (None, Some(h)) = (alert, held) {
+        let pos = (h.len - 1).checked_sub(start).map(|i| i as usize).filter(|&i| i < walk.len());
+        match pos {
+            None => alert = Some(("truncated", h.len - 1)),
+            Some(i) if links[walk[i]].hash != h.hash => alert = Some(("rewritten", h.len - 1)),
+            Some(_) => {}
+        }
+    }
+    if alert.is_some() {
+        walk.clear();
+    }
+    HistoryView { counted: walk, alert }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4633,6 +4876,338 @@ mod tests {
         assert!(!ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
         ps.insert_signed(&real_grant).unwrap();
         assert!(ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
+    }
+
+    /// A device enrolled only by an owner key held on a device that is then
+    /// frozen stops being a member, so its links close with the freeze,
+    /// although no freeze names it. A device the owner enrolled stays.
+    #[test]
+    fn links_close_for_every_device_the_engine_cuts() {
+        let dir = TempDir::new("sweep-enrolled-by-frozen");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (srv_kp, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (okmac_kp, okmac_pub) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (_, ci1) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, mac, ci1] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert!(cuts(&ps).is_empty(), "nothing is cut before the freeze");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        let got = cuts(&ps);
+        assert!(got.contains(&mac), "the frozen device");
+        assert!(got.contains(&x1), "the device only the frozen device's key enrolled");
+        assert!(!got.contains(&ci1) && !got.contains(&srv), "devices the owner enrolled stay");
+        // a device that joined with an auth key the mac's key made drops too
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (_, runner) = gen_ed25519();
+        let key_id: KeyId = [0x22; 8];
+        let dir2 = TempDir::new("sweep-keyjoined");
+        let mut ps2 = PersistentAccessStore::open(&dir2.0).unwrap();
+        ps2.set_root(root).unwrap();
+        let (rec_kp, rec) = gen_ed25519();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase.signing_key().public_key(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+            sign_phrase(&phrase, Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
+            }),
+            sign_ed(&okmac_kp, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps2.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, 1, 50)).as_ref().try_into().unwrap();
+        ps2.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: 1, at: 50, proof })).unwrap();
+        let cuts2 = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert!(cuts2(&ps2).is_empty(), "the key-joined device is a member before the freeze");
+        ps2.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        assert!(cuts2(&ps2).contains(&runner), "a device joined with a key the frozen device's key made");
+
+        // x1 also paired with srv (a live introduction): it stays linked as an
+        // outsider, although it is no longer a member
+        ps.insert_signed(&sign_ed(&srv_kp, Object::Pair { subject: x1, until: None, introduced_by: None })).unwrap();
+        assert!(!cuts(&ps).contains(&x1), "a live pair keeps an ex-member's link");
+        assert!(cuts(&ps).contains(&mac), "a freeze still cuts whatever pairs it holds");
+
+        // the owner keeps x1 by re-signing its enrolment: it is a member again
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
+        assert!(!cuts(&ps).contains(&x1));
+    }
+
+    /// A credential's holder and kind come from its deciding declarations: an
+    /// owner-device key declared again by itself, on another device, under
+    /// many labels (so some sort after the owner's declaration in any store
+    /// order), is still retired by a freeze of the device the owner declared;
+    /// another owner key's re-declaration of it changes nothing; and neither
+    /// makes the other device an owner device.
+    #[test]
+    fn a_redeclared_owner_key_keeps_the_holder_the_owner_declared() {
+        let dir = TempDir::new("redeclared-owner-key");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (okmac_kp, okmac_pub) = gen_ed25519();
+        let (_, okphone_pub) = gen_ed25519();
+        let device_cred = |key: [u8; 32], label: &str, on: DeviceKey| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(key),
+            label: label.into(),
+            held_on: Some(on),
+        };
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+            sign_phrase(&phrase, Object::CredAdd { cred: device_cred(okmac_pub, "mac", mac) }),
+            sign_phrase(&phrase, Object::CredAdd { cred: device_cred(okphone_pub, "phone", phone) }),
+            sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None }),
+            // okmac declares okphone held elsewhere
+            sign_ed(&okmac_kp, Object::CredAdd { cred: device_cred(okphone_pub, "phone", other) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        for i in 0..32 {
+            let label = format!("mac-{i}");
+            ps.insert_signed(&sign_ed(&okmac_kp, Object::CredAdd { cred: device_cred(okmac_pub, &label, other) }))
+                .unwrap();
+        }
+        let engine_view = |ps: &PersistentAccessStore, check: &dyn Fn(&Engine<'_>)| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+            check(&Engine::new(&b.objects, &b.local, &b.world, 100));
+        };
+        engine_view(&ps, &|e| {
+            assert_eq!(e.credential(&cred_id(&PublicKey::ed25519(okmac_pub))).1.and_then(|(_, h)| h), Some(device_id(&mac)));
+            let (live, declared) = e.credential(&cred_id(&PublicKey::ed25519(okphone_pub)));
+            assert!(live, "another owner key's re-declaration does not retire okphone");
+            assert_eq!(declared.and_then(|(_, h)| h), Some(device_id(&phone)));
+            assert!(!e.owner_devices().contains(&device_id(&other)), "a re-declared holder is no owner device");
+        });
+        assert!(!all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100).contains(&x1));
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        let cut = all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert!(cut.contains(&x1), "the freeze of the declared device retires okmac and what it enrolled");
+        engine_view(&ps, &|e| {
+            assert!(!e.cred_ok(&AccessSigner::Credential(cred_id(&PublicKey::ed25519(okmac_pub)))));
+            assert!(!e.owner_devices().contains(&device_id(&other)));
+        });
+    }
+
+    /// Expiry is not a cut. A device whose enrolment only ended in time is not
+    /// swept as frozen or removed; the engine still refuses it, not as frozen.
+    /// A frozen member, and a runner whose redemption a frozen device
+    /// recorded, are still cut.
+    #[test]
+    fn an_expired_membership_is_refused_as_expired_not_cut() {
+        let dir = TempDir::new("sweep-expiry-not-cut");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (_, guest) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (_, runner) = gen_ed25519();
+        let key_id: KeyId = [0x33; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: laptop, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            // the guest's enrolment ends at 60; the clock below is 100
+            sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60) }),
+            sign_phrase(&phrase, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: 1, at: 50, proof })).unwrap();
+        let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        let use_ask = Ask::Use(AccessVerb::Files);
+
+        let got = cuts(&ps);
+        assert!(!got.contains(&guest), "an expired enrolment is not a cut: {got:?}");
+        let (allowed, reason) = decide(ps.store(), &srv, ps.local_state(), &guest, &use_ask, 100);
+        assert!(!allowed, "the expired guest is still refused");
+        assert_ne!(reason, Reason::Freeze, "and not as frozen or removed");
+        assert!(!got.contains(&runner), "a runner recorded by a live member stays");
+
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: rec })).unwrap();
+        let got = cuts(&ps);
+        assert!(got.contains(&laptop), "a frozen member is cut");
+        assert!(got.contains(&runner), "a runner whose recorder is frozen is cut");
+        assert!(!got.contains(&guest), "the expired guest is still not reported as cut");
+    }
+
+    /// Grants and freezes confirmed in a batch (every `pending confirm`, and
+    /// `freeze` with its key revocations) are named by their item names, so a
+    /// revoke or an unfreeze can name them.
+    #[test]
+    fn revoke_and_unfreeze_name_batch_items() {
+        let dir = TempDir::new("batch-item-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (phone_owner_kp, phone_owner_pub) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, laptop, mac, phone] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(phone_owner_pub), label: "phone".into(), held_on: Some(phone) },
+            },
+        ))
+        .unwrap();
+        let shell = Grant {
+            intro: None,
+            from: Grantee::Device(laptop),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        };
+        let batch = sign_phrase(
+            &phrase,
+            Object::Batch {
+                items: vec![
+                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: "laptops".into() } },
+                    BatchItem { queued_by: srv, object: Object::Grant(shell.clone()) },
+                ],
+            },
+        );
+        ps.insert_signed(&batch).unwrap();
+        let shell_ask = Ask::Use(AccessVerb::Shell);
+        let allowed = |ps: &PersistentAccessStore| {
+            decide(ps.store(), &srv, ps.local_state(), &laptop, &shell_ask, 100).0
+        };
+        assert!(allowed(&ps), "the batched grant counts");
+        let name = Signed::item_name(&Object::Grant(shell), &batch.signer);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Revoke { grant: name })).unwrap();
+        assert!(!allowed(&ps), "a revoke naming the batch item ends it");
+
+        // A rank-1 freeze in a batch, then an unfreeze naming the item.
+        let fb = sign_ed(
+            &phone_owner_kp,
+            Object::Batch {
+                items: vec![
+                    BatchItem { queued_by: phone, object: Object::Freeze { device: mac } },
+                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: "x".into() } },
+                ],
+            },
+        );
+        ps.insert_signed(&fb).unwrap();
+        let ok = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+            Engine::new(&b.objects, &b.local, &b.world, 100).device_ok(&device_id(&mac))
+        };
+        assert!(!ok(&ps), "the batched freeze cuts");
+        let fname = Signed::item_name(&Object::Freeze { device: mac }, &fb.signer);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Unfreeze { freeze: fname })).unwrap();
+        assert!(ok(&ps), "an unfreeze naming the batch item undoes it");
+    }
+
+    /// A grant to a device that is then frozen is listed as not counting,
+    /// although its signer is live and nothing revoked it.
+    #[test]
+    fn a_grant_to_a_cut_device_does_not_count_in_the_list() {
+        let dir = TempDir::new("grant-rows-cut-subject");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, laptop] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        let shell = Grant {
+            intro: None,
+            from: Grantee::Device(laptop),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        };
+        ps.insert_signed(&sign_phrase(&phrase, Object::Grant(shell))).unwrap();
+        let row = |ps: &PersistentAccessStore| {
+            let rows = grant_rows(ps.store(), Some(&srv), ps.local_state(), 100);
+            assert_eq!(rows.len(), 1);
+            rows[0].clone()
+        };
+        let before = row(&ps);
+        assert!(before.counts() && !before.subject_cut, "{before:?}");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        let after = row(&ps);
+        assert!(after.signer_live && !after.revoked && !after.ended, "{after:?}");
+        assert!(after.subject_cut && !after.counts(), "{after:?}");
     }
 
     #[test]

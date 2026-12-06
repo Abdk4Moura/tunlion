@@ -95,8 +95,13 @@ pub struct Engine<'a> {
     objs: Vec<Object>,
     r2: BTreeSet<Id>,
     r2_ever: BTreeSet<Id>,
-    /// Rank-1 credential -> its adder (`None`: genesis).
-    adder: BTreeMap<Id, Option<Id>>,
+    /// Every declaration of each credential key.
+    decl: BTreeMap<Id, Vec<Decl>>,
+    /// Rank-2 keys retired because their declarations disagree.
+    retired2: BTreeSet<Id>,
+    /// The live rank-1 keys against `cut`.
+    live: BTreeSet<Id>,
+    owner_devices: BTreeSet<Id>,
     r1_all: BTreeSet<Id>,
     s1: BTreeSet<Id>,
     f2: BTreeSet<Id>,
@@ -110,6 +115,30 @@ pub struct Engine<'a> {
 
 static NO_LOCAL: Local =
     Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, admin_shell_open: false, local_only: false, left: None };
+
+/// How a credential's declarations stand (see [`Engine::declaration_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclState {
+    /// They agree (whether it is live is [`Engine::cred_ok`]).
+    Agreed,
+    /// Its deciding declarations disagree, or its own disagree with every
+    /// live key that added it: it counts for nothing.
+    Disagree,
+    /// A live key added it, but it has not declared itself yet.
+    NeedsOwn,
+}
+
+/// A credential's kind (rank, phrase) and holder, as its deciding
+/// declarations give them.
+pub type Declared = ((u8, bool), Option<Id>);
+
+/// One declaration of a credential key: its kind (rank, phrase), its holder,
+/// and who signed it (`None`: genesis).
+struct Decl {
+    kind: (u8, bool),
+    holder: Option<Id>,
+    signer: Option<Id>,
+}
 
 fn cred(s: &Signer) -> Option<&Id> {
     match s {
@@ -127,7 +156,10 @@ impl<'a> Engine<'a> {
             objs: Object::expand(objects),
             r2: BTreeSet::new(),
             r2_ever: BTreeSet::new(),
-            adder: BTreeMap::new(),
+            decl: BTreeMap::new(),
+            retired2: BTreeSet::new(),
+            live: BTreeSet::new(),
+            owner_devices: BTreeSet::new(),
             r1_all: BTreeSet::new(),
             s1: BTreeSet::new(),
             f2: BTreeSet::new(),
@@ -140,6 +172,7 @@ impl<'a> Engine<'a> {
         };
         e.rank2();
         e.cuts();
+        e.owner_devices = e.find_owner_devices();
         e.mesh_until = e
             .objs
             .iter()
@@ -165,29 +198,36 @@ impl<'a> Engine<'a> {
         self.local.get(d).unwrap_or(&NO_LOCAL)
     }
 
-    fn held_on(&self, c: &str) -> Option<&Id> {
-        self.world.held_on.get(c)
-    }
+    // --- credentials: declarations, rank 2, rank 1 (KEYDECL) ---
 
-    // --- rank 2: passkeys and the phrase ---
-
-    fn rank2(&mut self) {
-        let mut r2: BTreeSet<Id> = BTreeSet::new();
-        let mut phrases: BTreeSet<Id> = BTreeSet::new();
+    fn declarations(&mut self) {
+        let mut decl: BTreeMap<Id, Vec<Decl>> = BTreeMap::new();
         for o in &self.objs {
             match o {
-                Object::Genesis { cred, rank, phrase } => {
-                    if *rank == 2 {
-                        r2.insert(cred.clone());
-                    }
-                    if *phrase {
-                        phrases.insert(cred.clone());
-                    }
-                }
-                Object::CredAdd { cred, phrase: true, .. } => {
-                    phrases.insert(cred.clone());
+                Object::Genesis { cred, rank, phrase, held_on } => decl.entry(cred.clone()).or_default().push(Decl {
+                    kind: (*rank, *phrase),
+                    holder: held_on.clone(),
+                    signer: None,
+                }),
+                Object::CredAdd { cred: c, rank, phrase, held_on, signer: Signer::Credential(s) } => {
+                    decl.entry(c.clone()).or_default().push(Decl {
+                        kind: (*rank, *phrase),
+                        holder: held_on.clone(),
+                        signer: Some(s.clone()),
+                    })
                 }
                 _ => {}
+            }
+        }
+        self.decl = decl;
+    }
+
+    fn rank2(&mut self) {
+        self.declarations();
+        let mut r2: BTreeSet<Id> = BTreeSet::new();
+        for o in &self.objs {
+            if let Object::Genesis { cred, rank: 2, .. } = o {
+                r2.insert(cred.clone());
             }
         }
         let mut grew = true;
@@ -202,7 +242,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let mut gone: BTreeSet<Id> = self
+        let removed: BTreeSet<Id> = self
             .objs
             .iter()
             .filter_map(|o| match o {
@@ -213,6 +253,36 @@ impl<'a> Engine<'a> {
                 _ => None,
             })
             .collect();
+        // A rank-2 key's declarations by another rank-2 key that is not
+        // removed must agree in kind and holder with each other and with its
+        // genesis; if they do not, it is retired like a removal, so the phrase
+        // and last-credential rules below still hold. Its own declarations, a
+        // second genesis of its own and lower-rank declarations count for
+        // nothing here: retiring it takes another live rank-2 key, which could
+        // remove it anyway.
+        let mut gone = removed.clone();
+        let mut phrases: BTreeSet<Id> = BTreeSet::new();
+        let mut retired: BTreeSet<Id> = BTreeSet::new();
+        for c in &r2 {
+            let ds = self.decl.get(c).map_or(&[][..], |v| v.as_slice());
+            let other: BTreeSet<(&(u8, bool), &Option<Id>)> = ds
+                .iter()
+                .filter(|d| d.signer.as_ref().is_some_and(|s| s != c && r2.contains(s) && !removed.contains(s)))
+                .map(|d| (&d.kind, &d.holder))
+                .collect();
+            let all: BTreeSet<(&(u8, bool), &Option<Id>)> =
+                ds.iter().filter(|d| d.signer.is_none()).map(|d| (&d.kind, &d.holder)).chain(other.iter().copied()).collect();
+            if !other.is_empty() && all.len() > 1 {
+                gone.insert(c.clone());
+                retired.insert(c.clone());
+            }
+            // the phrase: what genesis or a rank-2 key (removed or not, as the
+            // store admitted it) declared the phrase, never the key itself
+            if ds.iter().any(|d| d.kind.1 && d.signer.as_ref().is_none_or(|s| s != c && r2.contains(s))) {
+                phrases.insert(c.clone());
+            }
+        }
+        self.retired2 = retired;
         let passkeys_left = r2.iter().any(|c| !gone.contains(c) && !phrases.contains(c));
         if !passkeys_left {
             // the phrase stays until a passkey exists
@@ -228,7 +298,6 @@ impl<'a> Engine<'a> {
         for o in &self.objs {
             if let Object::Genesis { cred: c, rank: 1, .. } = o {
                 r1.insert(c.clone());
-                self.adder.insert(c.clone(), None);
             }
         }
         let mut grew = true;
@@ -237,9 +306,8 @@ impl<'a> Engine<'a> {
             for o in &self.objs {
                 if let Object::CredAdd { cred: c, rank: 1, signer, .. } = o {
                     let Some(s) = cred(signer) else { continue };
-                    if !r1.contains(c) && !self.r2.contains(c) && (self.r2.contains(s) || r1.contains(s)) {
+                    if !r1.contains(c) && !self.r2.contains(c) && s != c && (self.r2.contains(s) || r1.contains(s)) {
                         r1.insert(c.clone());
-                        self.adder.insert(c.clone(), Some(s.clone()));
                         grew = true;
                     }
                 }
@@ -248,28 +316,137 @@ impl<'a> Engine<'a> {
         self.r1_all = r1;
     }
 
-    /// Rank-1 credential `c` is live against `cut`: its device is not cut and
-    /// its adder (and the adder's device) is live, back to rank 2.
-    fn r1_live(&self, c: &Id, cut: &BTreeSet<Id>) -> bool {
-        let mut seen: Vec<&Id> = Vec::new();
-        let mut c = c;
-        loop {
-            if !self.r1_all.contains(c) || seen.contains(&c) {
-                return false;
-            }
-            if self.held_on(c).is_some_and(|d| cut.contains(d)) {
-                return false;
-            }
-            match self.adder.get(c) {
-                Some(None) => return true,
-                Some(Some(a)) if self.r2.contains(a) => return true,
-                Some(Some(a)) => {
-                    seen.push(c);
-                    c = a;
+    /// Whether `c` has a declaration by the highest authority: genesis or a
+    /// live rank-2 key (tier 1).
+    fn tier1(&self, c: &Id) -> bool {
+        self.decl.get(c).into_iter().flatten().any(|d| d.signer.as_ref().is_none_or(|s| self.r2.contains(s)))
+    }
+
+    /// The (kind, holder) `c`'s deciding declarations give it: tier 1 if it
+    /// has any, else its own. `None` when none decide or they disagree.
+    /// Other keys' declarations never decide; they only admit `c`, and only
+    /// where they agree with this.
+    fn decided(&self, c: &Id) -> Option<Declared> {
+        let ds: &[Decl] = self.decl.get(c).map_or(&[], |v| v.as_slice());
+        let pick: Vec<&Decl> = if self.tier1(c) {
+            ds.iter().filter(|d| d.signer.as_ref().is_none_or(|s| self.r2.contains(s))).collect()
+        } else {
+            ds.iter().filter(|d| d.kind.0 == 1 && d.signer.as_ref() == Some(c)).collect()
+        };
+        let first = pick.first()?;
+        pick.iter().all(|d| d.kind == first.kind && d.holder == first.holder).then(|| (first.kind, first.holder.clone()))
+    }
+
+    /// A declaration by another key in `live` (or by rank 2) admits `c` with
+    /// exactly the (kind, holder) `kh`.
+    fn admits(&self, c: &Id, kh: &Declared, live: &BTreeSet<Id>) -> bool {
+        self.decl.get(c).into_iter().flatten().any(|d| {
+            d.kind.0 == 1
+                && (d.kind, &d.holder) == (kh.0, &kh.1)
+                && d.signer.as_ref().is_some_and(|s| s != c && (live.contains(s) || self.r2.contains(s)))
+        })
+    }
+
+    /// The live rank-1 keys against `cut`: a least fixpoint (monotone, one
+    /// pass per key added). A key is live when its deciding declarations
+    /// agree and name it a device key on a device not cut, and it is decided
+    /// at tier 1 or admitted by a live key whose declaration agrees.
+    fn live_set(&self, cut: &BTreeSet<Id>) -> BTreeSet<Id> {
+        let mut live = BTreeSet::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for c in &self.r1_all {
+                if live.contains(c) {
+                    continue;
                 }
-                None => return false,
+                let Some(kh) = self.decided(c) else { continue };
+                let Some(h) = &kh.1 else { continue };
+                if kh.0.0 != 1 || cut.contains(h) {
+                    continue;
+                }
+                if self.tier1(c) || self.admits(c, &kh, &live) {
+                    live.insert(c.clone());
+                    grew = true;
+                }
             }
         }
+        live
+    }
+
+    /// Where `c`, a rank-1 key, is held as its deciding declarations say.
+    fn held_on(&self, c: &Id) -> Option<Id> {
+        if !self.r1_all.contains(c) {
+            return None;
+        }
+        self.decided(c).and_then(|(_, h)| h)
+    }
+
+    /// The holders named by live deciding declarations: decided at tier 1,
+    /// or admitted by a live key (a key's own device being cut does not
+    /// unmake it an owner device).
+    fn find_owner_devices(&self) -> BTreeSet<Id> {
+        let mut out = BTreeSet::new();
+        for c in &self.r1_all {
+            if let Some(kh @ ((1, _), Some(_))) = self.decided(c) {
+                if self.tier1(c) || self.admits(c, &kh, &self.live) {
+                    out.insert(kh.1.expect("matched Some"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Devices holding a live owner key: closed to shell and explicit-only by
+    /// default.
+    pub fn owner_devices(&self) -> &BTreeSet<Id> {
+        &self.owner_devices
+    }
+
+    /// Whether credential `c` counts for anything beyond freezes and
+    /// removals, and the kind (rank, phrase) and holder its deciding
+    /// declarations give it (`None`: none decide, or they disagree).
+    /// How `c`'s declarations stand, for display: agreed, disagreeing, or
+    /// admitted by a live key but not yet declared by itself.
+    pub fn declaration_state(&self, c: &Id) -> DeclState {
+        if self.retired2.contains(c) {
+            return DeclState::Disagree;
+        }
+        if !self.r1_all.contains(c) || self.tier1(c) {
+            return if self.r1_all.contains(c) && self.decided(c).is_none() { DeclState::Disagree } else { DeclState::Agreed };
+        }
+        let ds: &[Decl] = self.decl.get(c).map_or(&[], |v| v.as_slice());
+        let admitted = ds.iter().any(|d| {
+            d.kind.0 == 1 && d.signer.as_ref().is_some_and(|s| s != c && (self.live.contains(s) || self.r2.contains(s)))
+        });
+        let own = ds.iter().any(|d| d.signer.as_ref() == Some(c));
+        match self.decided(c) {
+            _ if !admitted => DeclState::Agreed,
+            None if !own => DeclState::NeedsOwn,
+            None => DeclState::Disagree,
+            Some(kh) if !self.admits(c, &kh, &self.live) => DeclState::Disagree,
+            Some(_) => DeclState::Agreed,
+        }
+    }
+
+    pub fn credential(&self, c: &Id) -> (bool, Option<Declared>) {
+        let declared = if self.r2_ever.contains(c) {
+            let ds: Vec<&Decl> = self
+                .decl
+                .get(c)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.signer.as_ref().is_none_or(|s| s != c && self.r2.contains(s)))
+                .collect();
+            ds.first()
+                .filter(|f| ds.iter().all(|d| d.kind == f.kind && d.holder == f.holder))
+                .map(|f| (f.kind, f.holder.clone()))
+        } else if self.r1_all.contains(c) {
+            self.decided(c)
+        } else {
+            None
+        };
+        (self.cred_ok(&Signer::Credential(c.clone())), declared)
     }
 
     fn rank(&self, s: &Signer) -> u8 {
@@ -298,7 +475,7 @@ impl<'a> Engine<'a> {
             }
         }
         let cut2: BTreeSet<Id> = f2.union(&rem2).cloned().collect();
-        let s1a: BTreeSet<Id> = self.r1_all.iter().filter(|c| self.r1_live(c, &cut2)).cloned().collect();
+        let s1a: BTreeSet<Id> = self.live_set(&cut2);
         // only rank 2 removes credentials
         let gone1: BTreeSet<Id> = self
             .objs
@@ -317,7 +494,7 @@ impl<'a> Engine<'a> {
             self.objs.iter().any(|o| match o {
                 Object::Unfreeze { freeze, signer } => {
                     freeze == f
-                        && cred(signer).and_then(|c| self.held_on(c)) != Some(&f.device)
+                        && cred(signer).and_then(|c| self.held_on(c)).as_ref() != Some(&f.device)
                         && (cred(signer).is_some_and(|c| self.r2.contains(c)) || in_s1(signer))
                 }
                 _ => false,
@@ -339,6 +516,7 @@ impl<'a> Engine<'a> {
         self.frozen = f2.union(&f1).cloned().collect();
         self.removed = rem2.union(&rem1).cloned().collect();
         self.cut = self.frozen.union(&self.removed).cloned().collect();
+        self.live = self.live_set(&self.cut);
         self.f2 = f2;
         self.rem2 = rem2;
         self.s1 = s1;
@@ -351,7 +529,7 @@ impl<'a> Engine<'a> {
         if self.r2.contains(c) {
             return true;
         }
-        self.s1.contains(c) && self.r1_live(c, &self.cut)
+        self.s1.contains(c) && self.live.contains(c)
     }
 
     pub fn device_ok(&self, d: &str) -> bool {
@@ -593,7 +771,9 @@ impl<'a> Engine<'a> {
         linked.then_some(Inside::Linked)
     }
 
-    fn intro_until(&self, t: &str, s: &str) -> Time {
+    /// Until when `t` holds a live introduction of `s` (its own pair, or a
+    /// linked mesh); 0 when none.
+    pub fn intro_until(&self, t: &str, s: &str) -> Time {
         let mut best = 0;
         for o in &self.objs {
             let Object::Pair(Pair { target, subject, until, signer, .. }) = o else { continue };
@@ -802,7 +982,8 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn is_revoked(&self, g: &Grant) -> bool {
+    /// Whether a counting revoke names `g`.
+    pub fn is_revoked(&self, g: &Grant) -> bool {
         self.revoked.contains(g)
     }
 
@@ -844,7 +1025,7 @@ impl<'a> Engine<'a> {
     }
 
     pub fn explicit_only(&self, t: &str) -> bool {
-        self.local(t).explicit_only.unwrap_or_else(|| self.world.owner_devices.contains(t))
+        self.local(t).explicit_only.unwrap_or_else(|| self.owner_devices.contains(t))
     }
 
     /// The port of `t`'s published service `name`, if `t` published it.
@@ -926,7 +1107,7 @@ impl<'a> Engine<'a> {
                 if self.never(t, *verb) {
                     return (false, Reason::Never);
                 }
-                if *verb == Verb::Shell && self.world.owner_devices.contains(t) && !self.local(t).admin_shell_open {
+                if *verb == Verb::Shell && self.owner_devices.contains(t) && !self.local(t).admin_shell_open {
                     return (false, Reason::OwnerShell);
                 }
                 self.by_grant(t, s, ask)

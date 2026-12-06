@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 37);
+    assert_eq!(objs.len(), 38);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -70,7 +70,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     local_pop.last_heard = now + 100;
     local_pop.explicit_only = Some(false);
 
-    // Base 36-vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
+    // Base vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
     let base_bridge = bridge_store(
         &base_store,
         Some(&pop),
@@ -379,26 +379,16 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-fn model_credential(name: &str, rank: u8) -> Credential {
+/// A model declaration `(name, kind, holder)` as a credential.
+fn model_credential(name: &str, kind: &Json, holder: &Json) -> Credential {
     let (key, _) = model_signer(name);
-    let kind = if name == "phrase" {
-        CredKind::Phrase
-    } else if rank == 2 {
-        CredKind::Passkey
-    } else {
-        CredKind::Device
+    let kind = match kind.as_str().unwrap() {
+        "passkey" => CredKind::Passkey,
+        "phrase" => CredKind::Phrase,
+        "device" => CredKind::Device,
+        k => panic!("unknown credential kind {k}"),
     };
-    let held_on = if kind == CredKind::Device {
-        let dev_name = match name {
-            "okmac" => "mac",
-            "okphone" => "phone",
-            "okT" => "eve",
-            other => other,
-        };
-        Some(model_device_key(dev_name))
-    } else {
-        None
-    };
+    let held_on = holder.as_str().map(model_device_key);
     Credential { kind, key, label: name.to_string(), held_on }
 }
 
@@ -531,14 +521,10 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     let (signer_pk, signer_kp) = model_signer(signer_name);
     let obj = match k {
         "genesis" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::Genesis { cred: model_credential(name, rank) }
+            Object::Genesis { cred: model_credential(a[1].as_str().unwrap(), &a[2], &a[3]) }
         }
         "cred_add" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::CredAdd { cred: model_credential(name, rank) }
+            Object::CredAdd { cred: model_credential(a[1].as_str().unwrap(), &a[2], &a[3]) }
         }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
@@ -845,12 +831,60 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 328, "expected all 328 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 29, "expected 29 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 351, "expected all 351 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 43, "expected 43 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
+}
+
+const HISTORY_VECTORS: &str = include_str!("../../../proofs/history_vectors.json");
+
+/// Replays every history view the model decided (`proofs/history_vectors.json`):
+/// which entries count, and the alert, for each store a thief can leave
+/// against each held head.
+#[test]
+fn history_views_match_the_model() {
+    use filament_peerloop::access_store::history_view;
+    use tunlion_objects::chain::{Head, Link};
+    let d: Json = serde_json::from_str(HISTORY_VECTORS).unwrap();
+    let zero = d["zero"].as_str().unwrap().to_string();
+    let h32 = |s: &str| -> Hash {
+        if s == zero {
+            [0; 32]
+        } else {
+            Sha256::digest(s.as_bytes()).as_slice().try_into().unwrap()
+        }
+    };
+    let cases = d["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 880);
+    for (n, c) in cases.iter().enumerate() {
+        let mut links: Vec<Link> = c["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| Link {
+                seq: e[0].as_u64().unwrap(),
+                prev: h32(e[1].as_str().unwrap()),
+                hash: h32(e[2].as_str().unwrap()),
+            })
+            .collect();
+        links.sort_by_key(|l| (l.seq, l.hash));
+        let held = c["held"].as_array().map(|h| Head { len: h[0].as_u64().unwrap(), hash: h32(h[1].as_str().unwrap()) });
+        let v = history_view(&links, held);
+        assert_eq!(v.counted.len() as u64, c["counted"].as_u64().unwrap(), "case {n}: {c}");
+        let want_entries: Vec<(u64, Hash)> = c["counted_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e[0].as_u64().unwrap(), h32(e[1].as_str().unwrap())))
+            .collect();
+        let got_entries: Vec<(u64, Hash)> = v.counted.iter().map(|&i| (links[i].seq, links[i].hash)).collect();
+        assert_eq!(got_entries, want_entries, "case {n}: the counted entries are the model's, not only as many");
+        let want = c["alert"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap()));
+        assert_eq!(v.alert.map(|(k, s)| (k.to_string(), s)), want, "case {n}: {c}");
+    }
 }

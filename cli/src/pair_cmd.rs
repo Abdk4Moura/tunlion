@@ -1049,11 +1049,12 @@ pub(crate) async fn pair_cmd(
 
 pub(crate) async fn temporary_cmd(
     server: &str,
-    spec: filament_peerloop::access::AccessSpec,
+    mut spec: filament_peerloop::access::AccessSpec,
     lifetime: filament_peerloop::access::Lifetime,
     relay: bool,
 ) -> Result<()> {
     spec.validate()?;
+    crate::access_ui::settle_shell_account(&mut spec)?;
     pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
 }
 
@@ -2965,9 +2966,9 @@ mod promise_tests {
         // made with owner proof.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
         // Copyable: the subject's and this device's keys, or a named placeholder.
-        assert!(hint.contains("tunlion pending add grant --from device:"), "{hint}");
-        assert!(hint.contains(" --verb shell --target device:"), "{hint}");
-        assert!(!hint.contains("device:<key>"), "an unnamed placeholder cannot be copied: {hint}");
+        assert!(hint.contains("tunlion grant "), "{hint}");
+        assert!(hint.contains(" shell --on "), "{hint}");
+        assert!(!hint.contains("<key>"), "an unnamed placeholder cannot be copied: {hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,
